@@ -1,0 +1,21 @@
+{
+  "name": "harbor-edge",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "tail": "wrangler tail"
+  },
+  "dependencies": {
+    "@cloudflare/containers": "^0.3.7",
+    "pg": "^8.16.3"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261025.1",
+    "@types/node": "^26.6.5",
+    "@types/pg": "^8.11.0",
+    "typescript": "^5.6.0",
+    "wrangler": "^4.152.0"
+  }
+}

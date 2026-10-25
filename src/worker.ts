@@ -1,0 +1,236 @@
+/**
+ * Harbor edge gateway: a reverse proxy Worker in front of the Harbor container.
+ *
+ *   /v1/live   WebSocket upgrade → container (101 + socket passed through untouched)
+ *   /mcp       MCP streamable HTTP (POST + SSE) → container, streamed, never buffered
+ *   /*         everything else (REST /v1/*, apex org admin, OAuth consent) → container
+ *   /_edge/*   answered by the Worker itself (health, Hyperdrive probe)
+ *
+ * Harbor picks the org from the hostname (<slug>.<APEX_DOMAIN>). The container
+ * sees the request arrive on localhost, so the Worker stamps X-Forwarded-Host
+ * and X-Forwarded-Proto. Harbor trusts both (deployment.ts, origin.ts, ws.ts),
+ * so org resolution and self-described URLs (MCP and OAuth metadata) stay correct.
+ */
+import { Container, getContainer } from "@cloudflare/containers";
+import { Client } from "pg";
+
+export interface Env {
+  HARBOR: DurableObjectNamespace<HarborContainer>;
+  DATABASE: Hyperdrive;
+
+  // vars
+  PORT: string;
+  AUTH_PUBLISHABLE_KEY: string;
+  APEX_DOMAIN: string;
+  AUTH_ISSUER: string;
+  DATABASE_POOL_MAX?: string;
+  HARBOR_WEB_ORIGINS?: string;
+  HARBOR_WEB_APP_URL?: string;
+  ACCESS_TEAM_DOMAIN?: string;
+  ACCESS_AUD?: string;
+  ACCESS_PROTECTED_PATHS?: string;
+  ACCESS_PROTECT_APEX?: string;
+
+  // secrets
+  DATABASE_URL: string;
+  HARBOR_INTERNAL_KEY?: string;
+  HARBOR_INTEGRATION_KEY?: string;
+  BLOBS_S3_BUCKET?: string;
+  BLOBS_S3_ENDPOINT?: string;
+  BLOBS_S3_ACCESS_KEY_ID?: string;
+  BLOBS_S3_SECRET_ACCESS_KEY?: string;
+}
+
+/** Harbor holds its live hub in memory, so every request goes to one instance. */
+const INSTANCE = "harbor-primary";
+
+/** Drop unset/empty values so Harbor's `process.env.X ?? default` logic still applies. */
+function compact(vars: Record<string, string | undefined>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(vars)) if (v !== undefined && v !== "") out[k] = v;
+  return out;
+}
+
+export class HarborContainer extends Container<Env> {
+  defaultPort = 4272;
+  // Long idle window: an open /v1/live socket or MCP SSE stream keeps it awake
+  // anyway; this only decides how fast an idle Harbor goes to sleep.
+  sleepAfter = "6h";
+  // Outbound is required: Neon, the OIDC issuer's JWKS, R2/S3, platform agents.
+  enableInternet = true;
+
+  constructor(ctx: DurableObjectState<{}>, env: Env) {
+    super(ctx, env);
+    this.defaultPort = Number(env.PORT || 4272);
+    this.envVars = compact({
+      HARBOR_MODE: "deployment",
+      NODE_ENV: "production",
+      // Holds the Node heap to the 512 MB the deployment was sized for.
+      NODE_OPTIONS: "--max-old-space-size=512",
+      PORT: String(this.defaultPort),
+      DATABASE_URL: env.DATABASE_URL,
+      DATABASE_POOL_MAX: env.DATABASE_POOL_MAX,
+      APEX_DOMAIN: env.APEX_DOMAIN,
+      AUTH_ISSUER: env.AUTH_ISSUER,
+      AUTH_PUBLISHABLE_KEY: env.AUTH_PUBLISHABLE_KEY,
+      HARBOR_WEB_ORIGINS: env.HARBOR_WEB_ORIGINS,
+      HARBOR_WEB_APP_URL: env.HARBOR_WEB_APP_URL,
+      HARBOR_INTERNAL_KEY: env.HARBOR_INTERNAL_KEY,
+      HARBOR_INTEGRATION_KEY: env.HARBOR_INTEGRATION_KEY,
+      BLOBS_S3_BUCKET: env.BLOBS_S3_BUCKET,
+      BLOBS_S3_ENDPOINT: env.BLOBS_S3_ENDPOINT,
+      BLOBS_S3_REGION: env.BLOBS_S3_BUCKET ? "auto" : undefined,
+      BLOBS_S3_FORCE_PATH_STYLE: env.BLOBS_S3_BUCKET ? "1" : undefined,
+      BLOBS_S3_ACCESS_KEY_ID: env.BLOBS_S3_ACCESS_KEY_ID,
+      BLOBS_S3_SECRET_ACCESS_KEY: env.BLOBS_S3_SECRET_ACCESS_KEY,
+    });
+  }
+
+  override onStart(): void {
+    console.log(JSON.stringify({ msg: "harbor container started", port: this.defaultPort }));
+  }
+
+  override onError(error: unknown): never {
+    console.error(JSON.stringify({ msg: "harbor container error", error: String(error) }));
+    throw error;
+  }
+}
+
+export default {
+  async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
+
+    if (url.pathname === "/_edge/health") {
+      return Response.json({ ok: true, edge: true, at: new Date().toISOString() });
+    }
+
+    const denied = await enforceAccess(request, env, url);
+    if (denied) return denied;
+
+    if (url.pathname === "/_edge/db") return dbProbe(request, env);
+
+    return proxyToHarbor(request, env, url);
+  },
+} satisfies ExportedHandler<Env>;
+
+// ── proxy ───────────────────────────────────────────────────────────────────
+
+async function proxyToHarbor(request: Request, env: Env, url: URL): Promise<Response> {
+  const isUpgrade = request.headers.get("Upgrade")?.toLowerCase() === "websocket";
+
+  // Harbor only accepts upgrades on /v1/live (ws.ts). Reject others at the edge
+  // so they never wake the container.
+  if (isUpgrade && url.pathname !== "/v1/live") {
+    return new Response("WebSocket upgrades are only served on /v1/live", { status: 426 });
+  }
+
+  // Copy the request as-is (method, body stream, Upgrade/Connection,
+  // Sec-WebSocket-*, Origin, Authorization, cookies) and add forwarding headers.
+  const headers = new Headers(request.headers);
+  headers.set("X-Forwarded-Host", url.host);
+  headers.set("X-Forwarded-Proto", "https");
+  const clientIp = request.headers.get("CF-Connecting-IP");
+  if (clientIp) headers.set("X-Forwarded-For", clientIp);
+
+  const upstream = new Request(request, { headers });
+
+  try {
+    // Return the container's Response object unchanged. Rebuilding it would
+    // drop `webSocket` on a 101 and buffer MCP's SSE stream.
+    return await getContainer(env.HARBOR, INSTANCE).fetch(upstream);
+  } catch (err) {
+    console.error(JSON.stringify({ msg: "container fetch failed", path: url.pathname, error: String(err) }));
+    return Response.json(
+      { code: "unavailable", message: "Harbor is starting or unavailable", retryable: true },
+      { status: 503, headers: { "Retry-After": "5" } },
+    );
+  }
+}
+
+// ── Hyperdrive probe (edge pooling health) ──────────────────────────────────
+
+async function dbProbe(request: Request, env: Env): Promise<Response> {
+  if (!env.HARBOR_INTERNAL_KEY || request.headers.get("Authorization") !== `Bearer ${env.HARBOR_INTERNAL_KEY}`) {
+    return new Response("Not found", { status: 404 });
+  }
+  const started = Date.now();
+  const client = new Client({ connectionString: env.DATABASE.connectionString });
+  try {
+    await client.connect();
+    const { rows } = await client.query("select now() as now, current_database() as db");
+    return Response.json({ ok: true, via: "hyperdrive", ms: Date.now() - started, ...rows[0] });
+  } catch (err) {
+    return Response.json({ ok: false, via: "hyperdrive", error: String(err) }, { status: 502 });
+  } finally {
+    await client.end().catch(() => {});
+  }
+}
+
+// ── Zero Trust (Cloudflare Access) JWT check ────────────────────────────────
+//
+// An Access application on the hostname is enforced by Cloudflare before the
+// Worker runs. This check is the second lock: it rejects requests that reach
+// the Worker without a valid Access token (workers.dev, a misconfigured
+// policy). Scope is deliberately narrow: /mcp, /v1/live and the OAuth
+// endpoints must stay reachable by mobile MCP clients, which authenticate with
+// Harbor's own OIDC tokens and can't complete an Access login.
+
+type Jwk = JsonWebKey & { kid: string };
+let jwksCache: { keys: Jwk[]; fetchedAt: number } | undefined;
+
+function needsAccess(env: Env, url: URL): boolean {
+  if (!env.ACCESS_TEAM_DOMAIN || !env.ACCESS_AUD) return false;
+  const paths = (env.ACCESS_PROTECTED_PATHS ?? "").split(",").map((p) => p.trim()).filter(Boolean);
+  if (paths.some((p) => url.pathname === p || url.pathname.startsWith(`${p}/`))) return true;
+  return env.ACCESS_PROTECT_APEX === "true" && url.hostname === env.APEX_DOMAIN;
+}
+
+async function enforceAccess(request: Request, env: Env, url: URL): Promise<Response | undefined> {
+  if (!needsAccess(env, url)) return undefined;
+  const token = request.headers.get("Cf-Access-Jwt-Assertion");
+  if (!token) return new Response("Forbidden: Cloudflare Access token missing", { status: 403 });
+  try {
+    await verifyAccessJwt(token, env);
+    return undefined;
+  } catch (err) {
+    return new Response(`Forbidden: ${String(err instanceof Error ? err.message : err)}`, { status: 403 });
+  }
+}
+
+function b64urlToBytes(s: string): Uint8Array {
+  const pad = s.length % 4 === 0 ? "" : "=".repeat(4 - (s.length % 4));
+  const bin = atob(s.replace(/-/g, "+").replace(/_/g, "/") + pad);
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+
+async function accessKeys(env: Env, force = false): Promise<Jwk[]> {
+  if (!force && jwksCache && Date.now() - jwksCache.fetchedAt < 10 * 60_000) return jwksCache.keys;
+  const team = env.ACCESS_TEAM_DOMAIN!.replace(/^https?:\/\//, "").replace(/\/$/, "");
+  const res = await fetch(`https://${team}/cdn-cgi/access/certs`);
+  if (!res.ok) throw new Error(`Access certs fetch failed (${res.status})`);
+  const { keys } = (await res.json()) as { keys: Jwk[] };
+  jwksCache = { keys, fetchedAt: Date.now() };
+  return keys;
+}
+
+async function verifyAccessJwt(token: string, env: Env): Promise<void> {
+  const [h, p, s] = token.split(".");
+  if (!h || !p || !s) throw new Error("malformed token");
+  const header = JSON.parse(new TextDecoder().decode(b64urlToBytes(h))) as { kid?: string; alg?: string };
+  if (header.alg !== "RS256") throw new Error("unexpected alg");
+
+  let jwk = (await accessKeys(env)).find((k) => k.kid === header.kid);
+  if (!jwk) jwk = (await accessKeys(env, true)).find((k) => k.kid === header.kid); // key rotation
+  if (!jwk) throw new Error("unknown signing key");
+
+  const key = await crypto.subtle.importKey("jwk", jwk, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
+  const ok = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, b64urlToBytes(s), new TextEncoder().encode(`${h}.${p}`));
+  if (!ok) throw new Error("bad signature");
+
+  const claims = JSON.parse(new TextDecoder().decode(b64urlToBytes(p))) as { aud?: string | string[]; exp?: number; nbf?: number };
+  const now = Math.floor(Date.now() / 1000);
+  const aud = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+  if (!aud.includes(env.ACCESS_AUD)) throw new Error("audience mismatch");
+  if (!claims.exp || claims.exp < now) throw new Error("token expired");
+  if (claims.nbf && claims.nbf > now + 60) throw new Error("token not yet valid");
+}

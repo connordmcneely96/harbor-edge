@@ -1,0 +1,81 @@
+# Harbor (rowboatlabs/rowboat/apps/harbor) on Cloudflare Workers + Containers
+#
+# Placeholders (__LIKE_THIS__) are filled in by setup.sh. If you edit by hand,
+# replace every one before `wrangler deploy`.
+#
+# Topology:
+#   client ──TLS──▶ Worker (this file) ──DO stub──▶ HarborContainer (Node 22, :4272)
+#                     │                                   │
+#                     └─ Hyperdrive "DATABASE" (edge)     └─ Neon pooler (DATABASE_URL secret)
+
+name = "harbor-edge"
+main = "src/worker.ts"
+compatibility_date = "2026-03-01"
+compatibility_flags = ["nodejs_compat"]
+upload_source_maps = true
+workers_dev = true
+
+# Harbor resolves the org from the hostname: the apex serves "create org / my
+# orgs", every org lives at <slug>.<apex>. Both patterns must route here, and
+# both need proxied DNS records (setup.sh creates them when it has an API token).
+# Use a hostname Universal SSL covers: a wildcard one level below the zone
+# (*.zone.com) is free; two levels (*.harbor.zone.com) needs Advanced Certificate Manager.
+routes = [
+  { pattern = "__APEX_DOMAIN__/*", zone_name = "__ZONE_NAME__" },
+  { pattern = "*.__APEX_DOMAIN__/*", zone_name = "__ZONE_NAME__" },
+]
+
+[observability]
+enabled = true
+
+[vars]
+PORT = "4272"
+AUTH_PUBLISHABLE_KEY = "__AUTH_PUBLISHABLE_KEY__"
+APEX_DOMAIN = "__APEX_DOMAIN__"
+AUTH_ISSUER = "__AUTH_ISSUER__"
+# Harbor's pg pool ceiling. Keep it below your Neon plan's pooler limit.
+DATABASE_POOL_MAX = "5"
+# Optional: the Spaces web app's origin(s), comma-separated, and its URL.
+HARBOR_WEB_ORIGINS = ""
+HARBOR_WEB_APP_URL = ""
+# Optional edge-side Zero Trust check (defence in depth behind an Access app).
+# Empty ACCESS_TEAM_DOMAIN = check disabled.
+ACCESS_TEAM_DOMAIN = ""
+ACCESS_AUD = ""
+ACCESS_PROTECTED_PATHS = "/internal,/_edge/db"
+ACCESS_PROTECT_APEX = "false"
+
+# Secrets, set with `wrangler secret put` or `wrangler secret bulk` and never kept in this file:
+#   DATABASE_URL            Neon *pooled* connection string (…-pooler.….neon.tech, sslmode=require)
+#   HARBOR_INTERNAL_KEY     bearer for GET /internal/stats and /_edge/db (optional)
+#   HARBOR_INTEGRATION_KEY  64 hex chars, `openssl rand -hex 32` (optional)
+#   BLOBS_S3_BUCKET / BLOBS_S3_ENDPOINT / BLOBS_S3_ACCESS_KEY_ID / BLOBS_S3_SECRET_ACCESS_KEY
+#                           R2 via its S3 API, for uploads (optional; uploads are refused without it)
+
+# Edge connection pooling for queries made *from the Worker*. The container
+# cannot use this binding: Hyperdrive only works inside the Workers runtime.
+[[hyperdrive]]
+binding = "DATABASE"
+id = "__HYPERDRIVE_ID__"
+
+[[containers]]
+class_name = "HarborContainer"
+image = "./rowboat/apps/harbor/Dockerfile"
+# The Dockerfile COPYs pnpm-workspace.yaml etc. relative to apps/harbor.
+image_build_context = "./rowboat/apps/harbor"
+# Harbor keeps its live fan-out hub in process memory, so exactly one instance.
+# More instances would split WebSocket subscribers across hubs.
+max_instances = 1
+# Requested spec was 512 MB / 1 vCPU, but custom types need >= 3 GiB per vCPU.
+# This is the smallest valid 1-vCPU shape; the Node heap is still capped at
+# 512 MB via NODE_OPTIONS (see src/worker.ts). Cheaper option: instance_type = "basic"
+# (1/4 vCPU, 1 GiB).
+instance_type = { vcpu = 1, memory_mib = 3072, disk_mb = 4000 }
+
+[[durable_objects.bindings]]
+name = "HARBOR"
+class_name = "HarborContainer"
+
+[exports.HarborContainer]
+type = "durable-object"
+storage = "sqlite"
