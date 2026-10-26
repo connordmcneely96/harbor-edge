@@ -42,6 +42,10 @@ jobs:
           . ./harbor.config.env
           echo "HARBOR_WEB_ORIGINS=https://$WEB_DOMAIN" >> "$GITHUB_ENV"
           echo "HARBOR_WEB_APP_URL=https://$WEB_DOMAIN" >> "$GITHUB_ENV"
+          # Uploads: R2 through its S3 API, endpoint derived from the account id.
+          if [ -n "${BLOBS_S3_BUCKET:-}" ] && [ -z "${BLOBS_S3_ENDPOINT:-}" ]; then
+            echo "BLOBS_S3_ENDPOINT=https://${CLOUDFLARE_ACCOUNT_ID}.r2.cloudflarestorage.com" >> "$GITHUB_ENV"
+          fi
 
       - name: Check secrets
         env:
@@ -60,8 +64,6 @@ jobs:
           NEON_DIRECT_URL: ${{ secrets.NEON_DIRECT_URL }}
           HARBOR_INTERNAL_KEY: ${{ secrets.HARBOR_INTERNAL_KEY }}
           HARBOR_INTEGRATION_KEY: ${{ secrets.HARBOR_INTEGRATION_KEY }}
-          BLOBS_S3_BUCKET: ${{ vars.BLOBS_S3_BUCKET }}
-          BLOBS_S3_ENDPOINT: ${{ vars.BLOBS_S3_ENDPOINT }}
           BLOBS_S3_ACCESS_KEY_ID: ${{ secrets.BLOBS_S3_ACCESS_KEY_ID }}
           BLOBS_S3_SECRET_ACCESS_KEY: ${{ secrets.BLOBS_S3_SECRET_ACCESS_KEY }}
           WORK_DIR: ${{ github.workspace }}/build
