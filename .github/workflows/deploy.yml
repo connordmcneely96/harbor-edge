@@ -66,6 +66,8 @@ jobs:
           HARBOR_INTEGRATION_KEY: ${{ secrets.HARBOR_INTEGRATION_KEY }}
           BLOBS_S3_ACCESS_KEY_ID: ${{ secrets.BLOBS_S3_ACCESS_KEY_ID }}
           BLOBS_S3_SECRET_ACCESS_KEY: ${{ secrets.BLOBS_S3_SECRET_ACCESS_KEY }}
+          AGENT_KEY: ${{ secrets.AGENT_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           WORK_DIR: ${{ github.workspace }}/build
         run: bash setup.sh
 

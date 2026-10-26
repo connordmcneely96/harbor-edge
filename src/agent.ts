@@ -1,0 +1,221 @@
+/**
+ * The group's own agent: a Harbor agent member that answers @mentions.
+ *
+ * It follows Harbor's agent contract (SPEC.md §8, CONTRACT.md "Agent
+ * invocations"; the reference is rowboat/apps/harbor/examples/echo-agent.mjs):
+ * list pending invocations → ack → read the thread → reply in the thread →
+ * report done. One Durable Object handles every invocation, so a mention is
+ * answered exactly once even when several kicks arrive together.
+ *
+ * Nothing polls on a timer: the gateway kicks the agent when a message or an
+ * MCP call goes through it (a timer would keep the Harbor container awake).
+ * A failed kick is caught by the next one; a 2-minute alarm re-sweeps once
+ * after each kick as a safety net.
+ *
+ * The model is Workers AI (free daily allowance) unless GEMINI_API_KEY is set,
+ * then Gemini. Whoever owns this Cloudflare / Google account pays; the person
+ * who @mentions the agent pays nothing.
+ */
+import { DurableObject } from "cloudflare:workers";
+import { getContainer } from "@cloudflare/containers";
+import type { Env } from "./worker";
+
+const INSTANCE = "harbor-primary";
+const DEFAULT_WORKERS_AI_MODEL = "@cf/google/gemma-4-26b-a4b-it";
+const DEFAULT_GEMINI_MODEL = "gemini-flash-latest";
+const THREAD_WINDOW = 40;
+const STALE_WORKING_MS = 10 * 60_000;
+
+type Member = { id: string; displayName: string; kind?: string };
+type Message = { id: string; author: { memberId: string }; body: string; deletedAt?: string };
+type Invocation = {
+  id: string;
+  state: string;
+  conversation: { spaceId: string; threadRootId: string };
+  trigger: { messageId: string; authorId: string; body: string };
+  where: { spaceKind: string; spaceName: string };
+  answers?: string;
+  updatedAt: string;
+};
+type ChatTurn = { role: "user" | "assistant"; content: string };
+
+/** Mention tokens → readable "@Name" (what the model sees). */
+const plain = (body: string) =>
+  body
+    .replace(/\[@([^\]]+)\]\(#member:[^)]+\)/g, "@$1")
+    .replace(/\[@here\]\(#here\)/g, "@here")
+    .replace(/\[#([^\]]+)\]\(#space:[^)]+\)/g, "#$1");
+
+export class AgentBrain extends DurableObject<Env> {
+  private sweeping: Promise<void> | null = null;
+  private again = false;
+  private me: Member | null = null;
+  private names = new Map<string, string>();
+
+  /** Called by the gateway after traffic that may have mentioned the agent. */
+  async kick(): Promise<void> {
+    if (!this.env.AGENT_KEY || !this.env.AGENT_ORG) return;
+    const alarm = await this.ctx.storage.getAlarm();
+    if (alarm === null) await this.ctx.storage.setAlarm(Date.now() + 2 * 60_000);
+    await this.sweep();
+  }
+
+  async alarm(): Promise<void> {
+    await this.sweep();
+  }
+
+  /** Coalesces overlapping kicks into one pass plus at most one follow-up. */
+  private async sweep(): Promise<void> {
+    if (this.sweeping) {
+      this.again = true;
+      return this.sweeping;
+    }
+    this.sweeping = (async () => {
+      do {
+        this.again = false;
+        try {
+          await this.sweepOnce();
+        } catch (err) {
+          console.error(JSON.stringify({ msg: "agent sweep failed", error: String(err) }));
+        }
+      } while (this.again);
+    })().finally(() => {
+      this.sweeping = null;
+    });
+    return this.sweeping;
+  }
+
+  private async sweepOnce(): Promise<void> {
+    const { invocations } = (await this.harbor("GET", "/v1/agent/invocations")) as { invocations: Invocation[] };
+    for (const inv of invocations) {
+      if (inv.state === "pending") {
+        await this.handle(inv);
+      } else if (inv.state === "working" && Date.now() - Date.parse(inv.updatedAt) > STALE_WORKING_MS) {
+        // A turn a previous run acknowledged and never finished: release the thread.
+        await this.report(inv.id, { state: "failed", error: "The agent restarted before finishing this." }).catch(() => {});
+      }
+    }
+  }
+
+  private async handle(inv: Invocation): Promise<void> {
+    const key = `done:${inv.id}`;
+    if (await this.ctx.storage.get(key)) return;
+
+    try {
+      // Sweeps run one at a time, so ack-then-mark can't double-handle.
+      await this.harbor("POST", `/v1/agent/invocations/${inv.id}/ack`);
+      await this.ctx.storage.put(key, Date.now());
+      // This agent never waits on a person, so an "answer" has nothing to resume.
+      if (inv.answers) return void (await this.report(inv.id, { state: "done" }));
+
+      await this.report(inv.id, { state: "working", activity: "Reading the thread" });
+      const me = await this.self();
+      const { spaceId, threadRootId } = inv.conversation;
+      const thread = (await this.harbor(
+        "GET",
+        `/v1/spaces/${spaceId}/threads/${threadRootId}?limit=${THREAD_WINDOW}`,
+      )) as { root: Message; messages: Message[] };
+      await this.loadNames();
+
+      const history: ChatTurn[] = [];
+      for (const m of [thread.root, ...thread.messages]) {
+        if (!m || m.deletedAt || !m.body) continue;
+        if (m.author.memberId === me.id) history.push({ role: "assistant", content: plain(m.body) });
+        else history.push({ role: "user", content: `${this.names.get(m.author.memberId) ?? "Someone"}: ${plain(m.body)}` });
+      }
+      // The triggering message is always last, even if the window cut it off.
+      if (!history.length || !history[history.length - 1]!.content.endsWith(plain(inv.trigger.body))) {
+        history.push({ role: "user", content: `${this.names.get(inv.trigger.authorId) ?? "Someone"}: ${plain(inv.trigger.body)}` });
+      }
+
+      await this.report(inv.id, { state: "working", activity: "Thinking" });
+      const system = [
+        `You are ${me.displayName}, an AI teammate in a shared workspace (Rowboat Spaces) used by a small team building a product MVP.`,
+        `You are replying in a thread in "${inv.where.spaceName}". Messages from people are prefixed with their name.`,
+        "Be direct and useful: answer the question, propose next steps, draft text, break work into sprint tasks, or summarize the thread when asked.",
+        "Keep replies short enough to read on a phone unless asked for detail. Use Markdown lists and headings sparingly.",
+        "Never invent facts about the team's work; if something isn't in the thread, say what you'd need.",
+        "Don't write @mentions of people; just use their names.",
+      ].join("\n");
+
+      const reply = (await this.complete(system, history)).trim() || "I couldn't come up with a reply to that.";
+      await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, {
+        threadRoot: threadRootId,
+        body: reply.slice(0, 60_000),
+        actingMode: "direct",
+      });
+      await this.report(inv.id, { state: "done" });
+    } catch (err) {
+      console.error(JSON.stringify({ msg: "agent invocation failed", invocation: inv.id, error: String(err) }));
+      await this.report(inv.id, { state: "failed", error: String(err).slice(0, 900) }).catch(() => {});
+    }
+  }
+
+  // ── model ──────────────────────────────────────────────────────────────────
+
+  private async complete(system: string, history: ChatTurn[]): Promise<string> {
+    if (this.env.GEMINI_API_KEY) return this.gemini(system, history);
+    const model = this.env.AGENT_MODEL || DEFAULT_WORKERS_AI_MODEL;
+    const out = (await this.env.AI.run(model as Parameters<Ai["run"]>[0], {
+      messages: [{ role: "system", content: system }, ...history],
+      max_tokens: 1200,
+    } as never)) as { response?: string; choices?: { message?: { content?: string } }[] };
+    return out.response ?? out.choices?.[0]?.message?.content ?? "";
+  }
+
+  private async gemini(system: string, history: ChatTurn[]): Promise<string> {
+    const model = this.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-goog-api-key": this.env.GEMINI_API_KEY! },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: system }] },
+        contents: history.map((t) => ({ role: t.role === "assistant" ? "model" : "user", parts: [{ text: t.content }] })),
+        generationConfig: { maxOutputTokens: 1200 },
+      }),
+    });
+    const json = (await res.json()) as {
+      candidates?: { content?: { parts?: { text?: string }[] } }[];
+      error?: { message?: string };
+    };
+    if (!res.ok) throw new Error(`Gemini ${res.status}: ${json.error?.message ?? "request failed"}`);
+    return (json.candidates?.[0]?.content?.parts ?? []).map((p) => p.text ?? "").join("");
+  }
+
+  // ── Harbor ─────────────────────────────────────────────────────────────────
+
+  private async self(): Promise<Member> {
+    if (!this.me) this.me = ((await this.harbor("GET", "/v1/me")) as { member: Member }).member;
+    return this.me;
+  }
+
+  private async loadNames(): Promise<void> {
+    const { members } = (await this.harbor("GET", "/v1/members")) as { members: Member[] };
+    for (const m of members) this.names.set(m.id, m.displayName);
+  }
+
+  private report(id: string, update: Record<string, unknown>) {
+    return this.harbor("POST", `/v1/agent/invocations/${id}/update`, update);
+  }
+
+  /** Straight to the container (no public round trip), as the agent, on its org's host. */
+  private async harbor(method: string, path: string, body?: unknown): Promise<unknown> {
+    const host = `${this.env.AGENT_ORG}.${this.env.APEX_DOMAIN}`;
+    const res = await getContainer(this.env.HARBOR, INSTANCE).fetch(
+      new Request(`https://${host}${path}`, {
+        method,
+        headers: {
+          authorization: `Bearer ${this.env.AGENT_KEY}`,
+          "content-type": "application/json",
+          "x-forwarded-host": host,
+          "x-forwarded-proto": "https",
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      }),
+    );
+    const text = await res.text();
+    const json = text ? JSON.parse(text) : {};
+    if (!res.ok) throw new Error(`${method} ${path} → ${res.status} ${text.slice(0, 300)}`);
+    return json;
+  }
+}

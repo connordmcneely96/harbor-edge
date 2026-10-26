@@ -19,6 +19,7 @@
 #   HARBOR_INTERNAL_KEY  HARBOR_INTEGRATION_KEY  HARBOR_WEB_ORIGINS  HARBOR_WEB_APP_URL
 #   BLOBS_S3_BUCKET  BLOBS_S3_ENDPOINT  BLOBS_S3_ACCESS_KEY_ID  BLOBS_S3_SECRET_ACCESS_KEY   (R2 via its S3 API)
 #   ACCESS_TEAM_DOMAIN  ACCESS_AUD   enable the Worker-side Zero Trust JWT check
+#   AGENT_ORG  AGENT_KEY  GEMINI_API_KEY   the group agent (org slug, its rbk_ key, optional Gemini key)
 #   WORK_DIR               default: ./harbor-edge
 #   ROWBOAT_REF            git ref to deploy, default: main
 #   SKIP_DNS=1             don't create proxied DNS records
@@ -44,7 +45,7 @@ if [[ -n "${TERMUX_VERSION:-}" || "${PREFIX:-}" == *com.termux* ]] && [[ -z "${H
   for v in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID APEX_DOMAIN ZONE_NAME AUTH_ISSUER AUTH_PUBLISHABLE_KEY \
            NEON_POOLED_URL NEON_DIRECT_URL HYPERDRIVE_ID HARBOR_IMAGE HARBOR_INTERNAL_KEY HARBOR_INTEGRATION_KEY \
            HARBOR_WEB_ORIGINS HARBOR_WEB_APP_URL BLOBS_S3_BUCKET BLOBS_S3_ENDPOINT BLOBS_S3_ACCESS_KEY_ID \
-           BLOBS_S3_SECRET_ACCESS_KEY ACCESS_TEAM_DOMAIN ACCESS_AUD WORK_DIR ROWBOAT_REF SKIP_DNS; do
+           BLOBS_S3_SECRET_ACCESS_KEY ACCESS_TEAM_DOMAIN ACCESS_AUD AGENT_ORG AGENT_KEY GEMINI_API_KEY WORK_DIR ROWBOAT_REF SKIP_DNS; do
     [[ -n "${!v:-}" ]] && printf 'export %s=%q\n' "$v" "${!v}" >> "$ENV_FILE"
   done
   trap 'rm -f "$ENV_FILE"' EXIT
@@ -95,7 +96,7 @@ fi
 ROWBOAT_SHA="$(git -C rowboat rev-parse --short HEAD)"
 
 # ── 4. Write project files ──────────────────────────────────────────────────
-log "Writing wrangler.toml, src/worker.ts, package.json, tsconfig.json"
+log "Writing wrangler.toml, src/worker.ts, src/agent.ts, package.json, tsconfig.json"
 cat > wrangler.toml <<'HARBOR_EOF'
 # Harbor (rowboatlabs/rowboat/apps/harbor) on Cloudflare Workers + Containers
 #
@@ -143,6 +144,10 @@ ACCESS_TEAM_DOMAIN = ""
 ACCESS_AUD = ""
 ACCESS_PROTECTED_PATHS = "/internal,/_edge/db"
 ACCESS_PROTECT_APEX = "false"
+# The group's agent (src/agent.ts): the org slug it lives in, and its model.
+# Off until the AGENT_KEY secret is set. GEMINI_API_KEY (secret) switches it to Gemini.
+AGENT_ORG = ""
+AGENT_MODEL = "@cf/google/gemma-4-26b-a4b-it"
 
 # Secrets, set with `wrangler secret put` or `wrangler secret bulk` and never kept in this file:
 #   DATABASE_URL            Neon *pooled* connection string (…-pooler.….neon.tech, sslmode=require)
@@ -150,6 +155,8 @@ ACCESS_PROTECT_APEX = "false"
 #   HARBOR_INTEGRATION_KEY  64 hex chars, `openssl rand -hex 32` (optional)
 #   BLOBS_S3_BUCKET / BLOBS_S3_ENDPOINT / BLOBS_S3_ACCESS_KEY_ID / BLOBS_S3_SECRET_ACCESS_KEY
 #                           R2 via its S3 API, for uploads (optional; uploads are refused without it)
+#   AGENT_KEY               the group agent's rbk_ key (optional; agent off without it)
+#   GEMINI_API_KEY          use Gemini instead of Workers AI for the agent (optional)
 
 # Edge connection pooling for queries made *from the Worker*. The container
 # cannot use this binding: Hyperdrive only works inside the Workers runtime.
@@ -175,7 +182,20 @@ instance_type = { vcpu = 1, memory_mib = 3072, disk_mb = 4000 }
 name = "HARBOR"
 class_name = "HarborContainer"
 
+# The group agent's single brain: answers each @mention exactly once.
+[[durable_objects.bindings]]
+name = "AGENT_BRAIN"
+class_name = "AgentBrain"
+
+# Workers AI: the agent's default model (free daily allowance on this account).
+[ai]
+binding = "AI"
+
 [exports.HarborContainer]
+type = "durable-object"
+storage = "sqlite"
+
+[exports.AgentBrain]
 type = "durable-object"
 storage = "sqlite"
 HARBOR_EOF
@@ -196,10 +216,15 @@ cat > src/worker.ts <<'HARBOR_EOF'
  */
 import { Container, getContainer } from "@cloudflare/containers";
 import { Client } from "pg";
+import { AgentBrain } from "./agent";
+
+export { AgentBrain };
 
 export interface Env {
   HARBOR: DurableObjectNamespace<HarborContainer>;
   DATABASE: Hyperdrive;
+  AI: Ai;
+  AGENT_BRAIN: DurableObjectNamespace<AgentBrain>;
 
   // vars
   PORT: string;
@@ -222,6 +247,13 @@ export interface Env {
   BLOBS_S3_ENDPOINT?: string;
   BLOBS_S3_ACCESS_KEY_ID?: string;
   BLOBS_S3_SECRET_ACCESS_KEY?: string;
+
+  // the group's agent (src/agent.ts); off unless AGENT_KEY and AGENT_ORG are set
+  AGENT_KEY?: string;
+  AGENT_ORG?: string;
+  AGENT_MODEL?: string;
+  GEMINI_API_KEY?: string;
+  GEMINI_MODEL?: string;
 }
 
 /** Harbor holds its live hub in memory, so every request goes to one instance. */
@@ -280,7 +312,7 @@ export class HarborContainer extends Container<Env> {
 }
 
 export default {
-  async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
 
     if (url.pathname === "/_edge/health") {
@@ -294,6 +326,16 @@ export default {
 
     if (request.method === "POST" && url.pathname === "/v1/orgs" && url.hostname === env.APEX_DOMAIN) {
       return proxyToHarbor(await withOrgSlug(request), env, url);
+    }
+
+    // A posted message (app/REST) or any MCP call may have @mentioned the agent:
+    // nudge it after the response is on its way. Never touches the response.
+    const mayMention =
+      request.method === "POST" && (url.pathname === "/mcp" || /^\/v1\/spaces\/[^/]+\/messages$/.test(url.pathname));
+    if (mayMention && env.AGENT_KEY && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
+      const response = await proxyToHarbor(request, env, url);
+      if (response.ok) ctx.waitUntil(env.AGENT_BRAIN.get(env.AGENT_BRAIN.idFromName("brain")).kick().catch(() => {}));
+      return response;
     }
 
     return proxyToHarbor(request, env, url);
@@ -465,6 +507,230 @@ async function verifyAccessJwt(token: string, env: Env): Promise<void> {
 }
 HARBOR_EOF
 
+cat > src/agent.ts <<'HARBOR_EOF'
+/**
+ * The group's own agent: a Harbor agent member that answers @mentions.
+ *
+ * It follows Harbor's agent contract (SPEC.md §8, CONTRACT.md "Agent
+ * invocations"; the reference is rowboat/apps/harbor/examples/echo-agent.mjs):
+ * list pending invocations → ack → read the thread → reply in the thread →
+ * report done. One Durable Object handles every invocation, so a mention is
+ * answered exactly once even when several kicks arrive together.
+ *
+ * Nothing polls on a timer: the gateway kicks the agent when a message or an
+ * MCP call goes through it (a timer would keep the Harbor container awake).
+ * A failed kick is caught by the next one; a 2-minute alarm re-sweeps once
+ * after each kick as a safety net.
+ *
+ * The model is Workers AI (free daily allowance) unless GEMINI_API_KEY is set,
+ * then Gemini. Whoever owns this Cloudflare / Google account pays; the person
+ * who @mentions the agent pays nothing.
+ */
+import { DurableObject } from "cloudflare:workers";
+import { getContainer } from "@cloudflare/containers";
+import type { Env } from "./worker";
+
+const INSTANCE = "harbor-primary";
+const DEFAULT_WORKERS_AI_MODEL = "@cf/google/gemma-4-26b-a4b-it";
+const DEFAULT_GEMINI_MODEL = "gemini-flash-latest";
+const THREAD_WINDOW = 40;
+const STALE_WORKING_MS = 10 * 60_000;
+
+type Member = { id: string; displayName: string; kind?: string };
+type Message = { id: string; author: { memberId: string }; body: string; deletedAt?: string };
+type Invocation = {
+  id: string;
+  state: string;
+  conversation: { spaceId: string; threadRootId: string };
+  trigger: { messageId: string; authorId: string; body: string };
+  where: { spaceKind: string; spaceName: string };
+  answers?: string;
+  updatedAt: string;
+};
+type ChatTurn = { role: "user" | "assistant"; content: string };
+
+/** Mention tokens → readable "@Name" (what the model sees). */
+const plain = (body: string) =>
+  body
+    .replace(/\[@([^\]]+)\]\(#member:[^)]+\)/g, "@$1")
+    .replace(/\[@here\]\(#here\)/g, "@here")
+    .replace(/\[#([^\]]+)\]\(#space:[^)]+\)/g, "#$1");
+
+export class AgentBrain extends DurableObject<Env> {
+  private sweeping: Promise<void> | null = null;
+  private again = false;
+  private me: Member | null = null;
+  private names = new Map<string, string>();
+
+  /** Called by the gateway after traffic that may have mentioned the agent. */
+  async kick(): Promise<void> {
+    if (!this.env.AGENT_KEY || !this.env.AGENT_ORG) return;
+    const alarm = await this.ctx.storage.getAlarm();
+    if (alarm === null) await this.ctx.storage.setAlarm(Date.now() + 2 * 60_000);
+    await this.sweep();
+  }
+
+  async alarm(): Promise<void> {
+    await this.sweep();
+  }
+
+  /** Coalesces overlapping kicks into one pass plus at most one follow-up. */
+  private async sweep(): Promise<void> {
+    if (this.sweeping) {
+      this.again = true;
+      return this.sweeping;
+    }
+    this.sweeping = (async () => {
+      do {
+        this.again = false;
+        try {
+          await this.sweepOnce();
+        } catch (err) {
+          console.error(JSON.stringify({ msg: "agent sweep failed", error: String(err) }));
+        }
+      } while (this.again);
+    })().finally(() => {
+      this.sweeping = null;
+    });
+    return this.sweeping;
+  }
+
+  private async sweepOnce(): Promise<void> {
+    const { invocations } = (await this.harbor("GET", "/v1/agent/invocations")) as { invocations: Invocation[] };
+    for (const inv of invocations) {
+      if (inv.state === "pending") {
+        await this.handle(inv);
+      } else if (inv.state === "working" && Date.now() - Date.parse(inv.updatedAt) > STALE_WORKING_MS) {
+        // A turn a previous run acknowledged and never finished: release the thread.
+        await this.report(inv.id, { state: "failed", error: "The agent restarted before finishing this." }).catch(() => {});
+      }
+    }
+  }
+
+  private async handle(inv: Invocation): Promise<void> {
+    const key = `done:${inv.id}`;
+    if (await this.ctx.storage.get(key)) return;
+
+    try {
+      // Sweeps run one at a time, so ack-then-mark can't double-handle.
+      await this.harbor("POST", `/v1/agent/invocations/${inv.id}/ack`);
+      await this.ctx.storage.put(key, Date.now());
+      // This agent never waits on a person, so an "answer" has nothing to resume.
+      if (inv.answers) return void (await this.report(inv.id, { state: "done" }));
+
+      await this.report(inv.id, { state: "working", activity: "Reading the thread" });
+      const me = await this.self();
+      const { spaceId, threadRootId } = inv.conversation;
+      const thread = (await this.harbor(
+        "GET",
+        `/v1/spaces/${spaceId}/threads/${threadRootId}?limit=${THREAD_WINDOW}`,
+      )) as { root: Message; messages: Message[] };
+      await this.loadNames();
+
+      const history: ChatTurn[] = [];
+      for (const m of [thread.root, ...thread.messages]) {
+        if (!m || m.deletedAt || !m.body) continue;
+        if (m.author.memberId === me.id) history.push({ role: "assistant", content: plain(m.body) });
+        else history.push({ role: "user", content: `${this.names.get(m.author.memberId) ?? "Someone"}: ${plain(m.body)}` });
+      }
+      // The triggering message is always last, even if the window cut it off.
+      if (!history.length || !history[history.length - 1]!.content.endsWith(plain(inv.trigger.body))) {
+        history.push({ role: "user", content: `${this.names.get(inv.trigger.authorId) ?? "Someone"}: ${plain(inv.trigger.body)}` });
+      }
+
+      await this.report(inv.id, { state: "working", activity: "Thinking" });
+      const system = [
+        `You are ${me.displayName}, an AI teammate in a shared workspace (Rowboat Spaces) used by a small team building a product MVP.`,
+        `You are replying in a thread in "${inv.where.spaceName}". Messages from people are prefixed with their name.`,
+        "Be direct and useful: answer the question, propose next steps, draft text, break work into sprint tasks, or summarize the thread when asked.",
+        "Keep replies short enough to read on a phone unless asked for detail. Use Markdown lists and headings sparingly.",
+        "Never invent facts about the team's work; if something isn't in the thread, say what you'd need.",
+        "Don't write @mentions of people; just use their names.",
+      ].join("\n");
+
+      const reply = (await this.complete(system, history)).trim() || "I couldn't come up with a reply to that.";
+      await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, {
+        threadRoot: threadRootId,
+        body: reply.slice(0, 60_000),
+        actingMode: "direct",
+      });
+      await this.report(inv.id, { state: "done" });
+    } catch (err) {
+      console.error(JSON.stringify({ msg: "agent invocation failed", invocation: inv.id, error: String(err) }));
+      await this.report(inv.id, { state: "failed", error: String(err).slice(0, 900) }).catch(() => {});
+    }
+  }
+
+  // ── model ──────────────────────────────────────────────────────────────────
+
+  private async complete(system: string, history: ChatTurn[]): Promise<string> {
+    if (this.env.GEMINI_API_KEY) return this.gemini(system, history);
+    const model = this.env.AGENT_MODEL || DEFAULT_WORKERS_AI_MODEL;
+    const out = (await this.env.AI.run(model as Parameters<Ai["run"]>[0], {
+      messages: [{ role: "system", content: system }, ...history],
+      max_tokens: 1200,
+    } as never)) as { response?: string; choices?: { message?: { content?: string } }[] };
+    return out.response ?? out.choices?.[0]?.message?.content ?? "";
+  }
+
+  private async gemini(system: string, history: ChatTurn[]): Promise<string> {
+    const model = this.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-goog-api-key": this.env.GEMINI_API_KEY! },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: system }] },
+        contents: history.map((t) => ({ role: t.role === "assistant" ? "model" : "user", parts: [{ text: t.content }] })),
+        generationConfig: { maxOutputTokens: 1200 },
+      }),
+    });
+    const json = (await res.json()) as {
+      candidates?: { content?: { parts?: { text?: string }[] } }[];
+      error?: { message?: string };
+    };
+    if (!res.ok) throw new Error(`Gemini ${res.status}: ${json.error?.message ?? "request failed"}`);
+    return (json.candidates?.[0]?.content?.parts ?? []).map((p) => p.text ?? "").join("");
+  }
+
+  // ── Harbor ─────────────────────────────────────────────────────────────────
+
+  private async self(): Promise<Member> {
+    if (!this.me) this.me = ((await this.harbor("GET", "/v1/me")) as { member: Member }).member;
+    return this.me;
+  }
+
+  private async loadNames(): Promise<void> {
+    const { members } = (await this.harbor("GET", "/v1/members")) as { members: Member[] };
+    for (const m of members) this.names.set(m.id, m.displayName);
+  }
+
+  private report(id: string, update: Record<string, unknown>) {
+    return this.harbor("POST", `/v1/agent/invocations/${id}/update`, update);
+  }
+
+  /** Straight to the container (no public round trip), as the agent, on its org's host. */
+  private async harbor(method: string, path: string, body?: unknown): Promise<unknown> {
+    const host = `${this.env.AGENT_ORG}.${this.env.APEX_DOMAIN}`;
+    const res = await getContainer(this.env.HARBOR, INSTANCE).fetch(
+      new Request(`https://${host}${path}`, {
+        method,
+        headers: {
+          authorization: `Bearer ${this.env.AGENT_KEY}`,
+          "content-type": "application/json",
+          "x-forwarded-host": host,
+          "x-forwarded-proto": "https",
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      }),
+    );
+    const text = await res.text();
+    const json = text ? JSON.parse(text) : {};
+    if (!res.ok) throw new Error(`${method} ${path} → ${res.status} ${text.slice(0, 300)}`);
+    return json;
+  }
+}
+HARBOR_EOF
+
 cat > package.json <<'HARBOR_EOF'
 {
   "name": "harbor-edge",
@@ -534,6 +800,7 @@ sed -i.bak \
   -e "s|^HARBOR_WEB_APP_URL = \"\"|HARBOR_WEB_APP_URL = \"$(esc "${HARBOR_WEB_APP_URL:-}")\"|" \
   -e "s|^ACCESS_TEAM_DOMAIN = \"\"|ACCESS_TEAM_DOMAIN = \"$(esc "${ACCESS_TEAM_DOMAIN:-}")\"|" \
   -e "s|^ACCESS_AUD = \"\"|ACCESS_AUD = \"$(esc "${ACCESS_AUD:-}")\"|" \
+  -e "s|^AGENT_ORG = \"\"|AGENT_ORG = \"$(esc "${AGENT_ORG:-}")\"|" \
   wrangler.toml && rm -f wrangler.toml.bak
 
 # Image: build from the Dockerfile where Docker works, else use HARBOR_IMAGE.
@@ -571,7 +838,7 @@ fi
 # ── 10. Deploy (secrets ship with the version, so the container never boots without DATABASE_URL) ──
 SECRETS_FILE="$(mktemp)"; chmod 600 "$SECRETS_FILE"; trap 'rm -f "$SECRETS_FILE"' EXIT
 node -e '
-  const keys = ["HARBOR_INTERNAL_KEY","HARBOR_INTEGRATION_KEY","BLOBS_S3_BUCKET","BLOBS_S3_ENDPOINT","BLOBS_S3_ACCESS_KEY_ID","BLOBS_S3_SECRET_ACCESS_KEY"];
+  const keys = ["HARBOR_INTERNAL_KEY","HARBOR_INTEGRATION_KEY","BLOBS_S3_BUCKET","BLOBS_S3_ENDPOINT","BLOBS_S3_ACCESS_KEY_ID","BLOBS_S3_SECRET_ACCESS_KEY","AGENT_KEY","GEMINI_API_KEY"];
   const out = { DATABASE_URL: process.env.NEON_POOLED_URL };
   for (const k of keys) if (process.env[k]) out[k] = process.env[k];
   require("fs").writeFileSync(process.argv[1], JSON.stringify(out));

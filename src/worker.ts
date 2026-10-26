@@ -13,10 +13,15 @@
  */
 import { Container, getContainer } from "@cloudflare/containers";
 import { Client } from "pg";
+import { AgentBrain } from "./agent";
+
+export { AgentBrain };
 
 export interface Env {
   HARBOR: DurableObjectNamespace<HarborContainer>;
   DATABASE: Hyperdrive;
+  AI: Ai;
+  AGENT_BRAIN: DurableObjectNamespace<AgentBrain>;
 
   // vars
   PORT: string;
@@ -39,6 +44,13 @@ export interface Env {
   BLOBS_S3_ENDPOINT?: string;
   BLOBS_S3_ACCESS_KEY_ID?: string;
   BLOBS_S3_SECRET_ACCESS_KEY?: string;
+
+  // the group's agent (src/agent.ts); off unless AGENT_KEY and AGENT_ORG are set
+  AGENT_KEY?: string;
+  AGENT_ORG?: string;
+  AGENT_MODEL?: string;
+  GEMINI_API_KEY?: string;
+  GEMINI_MODEL?: string;
 }
 
 /** Harbor holds its live hub in memory, so every request goes to one instance. */
@@ -97,7 +109,7 @@ export class HarborContainer extends Container<Env> {
 }
 
 export default {
-  async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
 
     if (url.pathname === "/_edge/health") {
@@ -111,6 +123,16 @@ export default {
 
     if (request.method === "POST" && url.pathname === "/v1/orgs" && url.hostname === env.APEX_DOMAIN) {
       return proxyToHarbor(await withOrgSlug(request), env, url);
+    }
+
+    // A posted message (app/REST) or any MCP call may have @mentioned the agent:
+    // nudge it after the response is on its way. Never touches the response.
+    const mayMention =
+      request.method === "POST" && (url.pathname === "/mcp" || /^\/v1\/spaces\/[^/]+\/messages$/.test(url.pathname));
+    if (mayMention && env.AGENT_KEY && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
+      const response = await proxyToHarbor(request, env, url);
+      if (response.ok) ctx.waitUntil(env.AGENT_BRAIN.get(env.AGENT_BRAIN.idFromName("brain")).kick().catch(() => {}));
+      return response;
     }
 
     return proxyToHarbor(request, env, url);
