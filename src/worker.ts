@@ -109,9 +109,55 @@ export default {
 
     if (url.pathname === "/_edge/db") return dbProbe(request, env);
 
+    if (request.method === "POST" && url.pathname === "/v1/orgs" && url.hostname === env.APEX_DOMAIN) {
+      return proxyToHarbor(await withOrgSlug(request), env, url);
+    }
+
     return proxyToHarbor(request, env, url);
   },
 } satisfies ExportedHandler<Env>;
+
+// ── org creation shim ───────────────────────────────────────────────────────
+//
+// Harbor's POST /v1/orgs requires {name, slug}, but the Spaces web app sends
+// only {name} (upstream version skew). When slug is missing, derive one from
+// the name with Harbor's own rule: /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/.
+
+const RESERVED_SLUGS = new Set([
+  "www", "api", "app", "apex", "internal", "admin", "mail", "smtp", "ftp",
+  "auth", "oauth", "consent", "status", "docs", "help", "support", "billing",
+]);
+
+export function slugify(name: string): string {
+  let slug = name
+    .normalize("NFKD")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40)
+    .replace(/-+$/g, "");
+  if (!slug) slug = "team";
+  if (RESERVED_SLUGS.has(slug)) slug = `${slug}-team`;
+  return slug;
+}
+
+async function withOrgSlug(request: Request): Promise<Request> {
+  let body: Record<string, unknown>;
+  try {
+    body = (await request.clone().json()) as Record<string, unknown>;
+  } catch {
+    return request; // not JSON: let Harbor answer
+  }
+  if (typeof body.slug === "string" && body.slug.trim() !== "") return request;
+  if (typeof body.name !== "string") return request;
+  const headers = new Headers(request.headers);
+  headers.delete("content-length");
+  return new Request(request.url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ ...body, slug: slugify(body.name) }),
+  });
+}
 
 // ── proxy ───────────────────────────────────────────────────────────────────
 
