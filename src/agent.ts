@@ -22,7 +22,7 @@ import type { Env } from "./worker";
 
 const INSTANCE = "harbor-primary";
 const DEFAULT_WORKERS_AI_MODEL = "@cf/google/gemma-4-26b-a4b-it";
-const DEFAULT_GEMINI_MODEL = "gemini-flash-latest";
+const DEFAULT_GEMINI_MODEL = "gemini-3.8-flash";
 const THREAD_WINDOW = 40;
 const STALE_WORKING_MS = 10 * 60_000;
 

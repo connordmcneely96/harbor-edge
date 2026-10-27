@@ -68,6 +68,9 @@ jobs:
           BLOBS_S3_SECRET_ACCESS_KEY: ${{ secrets.BLOBS_S3_SECRET_ACCESS_KEY }}
           AGENT_KEY: ${{ secrets.AGENT_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          INTAKE_GH_TOKEN: ${{ secrets.INTAKE_GH_TOKEN }}
+          X_CLIENT_SECRET: ${{ secrets.X_CLIENT_SECRET }}
+          GOOGLE_SA_JSON: ${{ secrets.GOOGLE_SA_JSON }}
           WORK_DIR: ${{ github.workspace }}/build
         run: bash setup.sh
 

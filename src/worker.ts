@@ -14,14 +14,16 @@
 import { Container, getContainer } from "@cloudflare/containers";
 import { Client } from "pg";
 import { AgentBrain } from "./agent";
+import { IntakeBrain } from "./intake";
 
-export { AgentBrain };
+export { AgentBrain, IntakeBrain };
 
 export interface Env {
   HARBOR: DurableObjectNamespace<HarborContainer>;
   DATABASE: Hyperdrive;
   AI: Ai;
   AGENT_BRAIN: DurableObjectNamespace<AgentBrain>;
+  INTAKE: DurableObjectNamespace<IntakeBrain>;
 
   // vars
   PORT: string;
@@ -51,6 +53,18 @@ export interface Env {
   AGENT_MODEL?: string;
   GEMINI_API_KEY?: string;
   GEMINI_MODEL?: string;
+
+  // knowledge intake (src/intake.ts); needs AGENT_KEY + GEMINI_API_KEY
+  YT_PLAYLISTS?: string;
+  YT_CHANNELS?: string;
+  INBOX_SPACE?: string;
+  DIGEST_SPACE?: string;
+  INTAKE_GH_REPO?: string;
+  INTAKE_GH_TOKEN?: string;
+  X_CLIENT_ID?: string;
+  X_CLIENT_SECRET?: string;
+  NOTEBOOK_DOC_ID?: string;
+  GOOGLE_SA_JSON?: string;
 }
 
 /** Harbor holds its live hub in memory, so every request goes to one instance. */
@@ -121,6 +135,22 @@ export default {
 
     if (url.pathname === "/_edge/db") return dbProbe(request, env);
 
+    if (url.pathname.startsWith("/_intake/") && url.hostname === env.APEX_DOMAIN) {
+      return env.INTAKE.get(env.INTAKE.idFromName("intake")).fetch(request);
+    }
+
+    // A ✅ on a digest card: let intake check it right away (the daily run catches any it misses).
+    const reaction = url.pathname.match(/^\/v1\/spaces\/([^/]+)\/messages\/([^/]+)\/reactions$/);
+    if (request.method === "POST" && reaction && env.AGENT_KEY && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
+      const info = (await request.clone().json().catch(() => null)) as { emoji?: string; action?: string } | null;
+      const response = await proxyToHarbor(request, env, url);
+      if (response.ok && info?.action === "add" && info.emoji) {
+        const [, spaceId, messageId] = reaction;
+        ctx.waitUntil(env.INTAKE.get(env.INTAKE.idFromName("intake")).onReaction(spaceId!, messageId!, info.emoji).catch(() => {}));
+      }
+      return response;
+    }
+
     if (request.method === "POST" && url.pathname === "/v1/orgs" && url.hostname === env.APEX_DOMAIN) {
       return proxyToHarbor(await withOrgSlug(request), env, url);
     }
@@ -136,6 +166,11 @@ export default {
     }
 
     return proxyToHarbor(request, env, url);
+  },
+
+  /** Daily knowledge intake (wrangler.toml [triggers]). */
+  async scheduled(_event: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
+    await env.INTAKE.get(env.INTAKE.idFromName("intake")).schedule();
   },
 } satisfies ExportedHandler<Env>;
 
