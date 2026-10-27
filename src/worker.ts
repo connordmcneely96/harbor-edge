@@ -18,6 +18,9 @@ import { IntakeBrain } from "./intake";
 
 export { AgentBrain, IntakeBrain };
 
+/** Must match the weekly entry in wrangler.toml [triggers]. */
+const WEEKLY_CRON = "0 1 * * 1";
+
 export interface Env {
   HARBOR: DurableObjectNamespace<HarborContainer>;
   DATABASE: Hyperdrive;
@@ -61,6 +64,9 @@ export interface Env {
   DIGEST_SPACE?: string;
   INTAKE_GH_REPO?: string;
   INTAKE_GH_TOKEN?: string;
+  KNOWLEDGE_GH_REPO?: string;
+  ENGINE_BUILDER?: string;
+  UI_BUILDER?: string;
   X_CLIENT_ID?: string;
   X_CLIENT_SECRET?: string;
   NOTEBOOK_DOC_ID?: string;
@@ -168,9 +174,9 @@ export default {
     return proxyToHarbor(request, env, url);
   },
 
-  /** Daily knowledge intake (wrangler.toml [triggers]). */
-  async scheduled(_event: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
-    await env.INTAKE.get(env.INTAKE.idFromName("intake")).schedule();
+  /** wrangler.toml [triggers]: the daily intake, and the weekly sprint proposal (Monday 01:00 UTC). */
+  async scheduled(event: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
+    await env.INTAKE.get(env.INTAKE.idFromName("intake")).schedule(event.cron === WEEKLY_CRON ? "weekly" : "daily");
   },
 } satisfies ExportedHandler<Env>;
 

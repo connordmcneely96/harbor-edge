@@ -47,7 +47,7 @@ if [[ -n "${TERMUX_VERSION:-}" || "${PREFIX:-}" == *com.termux* ]] && [[ -z "${H
   for v in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID APEX_DOMAIN ZONE_NAME AUTH_ISSUER AUTH_PUBLISHABLE_KEY \
            NEON_POOLED_URL NEON_DIRECT_URL HYPERDRIVE_ID HARBOR_IMAGE HARBOR_INTERNAL_KEY HARBOR_INTEGRATION_KEY \
            HARBOR_WEB_ORIGINS HARBOR_WEB_APP_URL BLOBS_S3_BUCKET BLOBS_S3_ENDPOINT BLOBS_S3_ACCESS_KEY_ID \
-           BLOBS_S3_SECRET_ACCESS_KEY ACCESS_TEAM_DOMAIN ACCESS_AUD AGENT_ORG AGENT_KEY GEMINI_API_KEY YT_PLAYLISTS YT_CHANNELS INBOX_SPACE DIGEST_SPACE INTAKE_GH_REPO INTAKE_GH_TOKEN X_CLIENT_ID X_CLIENT_SECRET NOTEBOOK_DOC_ID GOOGLE_SA_JSON WORK_DIR ROWBOAT_REF SKIP_DNS; do
+           BLOBS_S3_SECRET_ACCESS_KEY ACCESS_TEAM_DOMAIN ACCESS_AUD AGENT_ORG AGENT_KEY GEMINI_API_KEY YT_PLAYLISTS YT_CHANNELS INBOX_SPACE DIGEST_SPACE INTAKE_GH_REPO KNOWLEDGE_GH_REPO ENGINE_BUILDER UI_BUILDER INTAKE_GH_TOKEN X_CLIENT_ID X_CLIENT_SECRET NOTEBOOK_DOC_ID GOOGLE_SA_JSON WORK_DIR ROWBOAT_REF SKIP_DNS; do
     [[ -n "${!v:-}" ]] && printf 'export %s=%q\n' "$v" "${!v}" >> "$ENV_FILE"
   done
   trap 'rm -f "$ENV_FILE"' EXIT
@@ -156,6 +156,9 @@ YT_CHANNELS = ""
 INBOX_SPACE = "inbox"
 DIGEST_SPACE = ""
 INTAKE_GH_REPO = ""
+KNOWLEDGE_GH_REPO = ""
+ENGINE_BUILDER = "claude"
+UI_BUILDER = "claude"
 X_CLIENT_ID = ""
 NOTEBOOK_DOC_ID = ""
 
@@ -205,9 +208,10 @@ class_name = "AgentBrain"
 name = "INTAKE"
 class_name = "IntakeBrain"
 
-# Daily intake at 13:00 UTC = 7am Central (standard time; 8am during daylight time).
+# Daily intake at 13:00 UTC = 7am Central (8am during daylight time).
+# Weekly sprint proposal Monday 01:00 UTC = Sunday 7pm Central (8pm daylight). Keep in sync with WEEKLY_CRON.
 [triggers]
-crons = ["0 13 * * *"]
+crons = ["0 13 * * *", "0 1 * * 1"]
 
 # Workers AI: the agent's default model (free daily allowance on this account).
 [ai]
@@ -246,6 +250,9 @@ import { AgentBrain } from "./agent";
 import { IntakeBrain } from "./intake";
 
 export { AgentBrain, IntakeBrain };
+
+/** Must match the weekly entry in wrangler.toml [triggers]. */
+const WEEKLY_CRON = "0 1 * * 1";
 
 export interface Env {
   HARBOR: DurableObjectNamespace<HarborContainer>;
@@ -290,6 +297,9 @@ export interface Env {
   DIGEST_SPACE?: string;
   INTAKE_GH_REPO?: string;
   INTAKE_GH_TOKEN?: string;
+  KNOWLEDGE_GH_REPO?: string;
+  ENGINE_BUILDER?: string;
+  UI_BUILDER?: string;
   X_CLIENT_ID?: string;
   X_CLIENT_SECRET?: string;
   NOTEBOOK_DOC_ID?: string;
@@ -397,9 +407,9 @@ export default {
     return proxyToHarbor(request, env, url);
   },
 
-  /** Daily knowledge intake (wrangler.toml [triggers]). */
-  async scheduled(_event: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
-    await env.INTAKE.get(env.INTAKE.idFromName("intake")).schedule();
+  /** wrangler.toml [triggers]: the daily intake, and the weekly sprint proposal (Monday 01:00 UTC). */
+  async scheduled(event: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
+    await env.INTAKE.get(env.INTAKE.idFromName("intake")).schedule(event.cron === WEEKLY_CRON ? "weekly" : "daily");
   },
 } satisfies ExportedHandler<Env>;
 
@@ -794,20 +804,26 @@ HARBOR_EOF
 
 cat > src/intake.ts <<'HARBOR_EOF'
 /**
- * Knowledge intake: X bookmarks + YouTube + Rowboat #inbox → Gemini cards →
- * a daily digest in Rowboat, knowledge/ in the repo, and (optionally) a Google
- * Doc that NotebookLM auto-syncs. A ✅ (or 👍 / 🚀) on a card from a person
- * turns it into a GitHub issue that Claude Code builds.
+ * Knowledge intake for NEXUS Prime: X bookmarks + YouTube + Rowboat #inbox →
+ * Gemini cards scored against the Nexus-Prime-AI-OS MVP plan → a daily digest
+ * in Rowboat → (✅ from a person) a GOAL.md-shaped issue in the Nexus repo that
+ * Claude Code builds. Weekly, the week's best cards become a sprint proposal
+ * for the current MVP session: a Space file plus stories you can ✅ to dispatch.
  *
- * One Durable Object owns all state (seen items, cards, cursors, X tokens), so
- * runs never overlap. The daily cron and /_intake/run only schedule an alarm;
- * the alarm does the work (alarms may run for minutes, a request may not).
+ * NEXUS's rule (docs/02-architecture/system-one-judgments.md) holds here: the
+ * model only *sorts*. Gemini gives sub-scores and a mapping to MVP sessions and
+ * registry nodes; deterministic code below turns them into a priority with
+ * pinned thresholds (SCORE_VERSION); a person's ✅ is the only verdict.
  *
- * Routes (on the apex host, all but the X callback need ?key=HARBOR_INTERNAL_KEY):
- *   /_intake/status      what's configured, last run, counts
- *   /_intake/run         run now (results land in Rowboat in a few minutes)
- *   /_intake/x/login     connect your X account (bookmarks)
- *   /_intake/x/callback  X sends you back here
+ * Where it reads the plan (INTAKE_GH_REPO, default Nexus-Prime-AI-OS):
+ *   shell/src/data/mvp.ts            the S1–S13 MVP sessions and their nodes
+ *   progress/                        which sessions landed (files named …-s<N>-…)
+ *   architecture/nodes.yaml          node ids and names (unknown ids are dropped)
+ *   docs/03-roadmap/reuse-map.md     what each session reuses
+ * and the team context from KNOWLEDGE_GH_REPO's knowledge/context.md.
+ *
+ * Routes (apex host; all but the X callback need ?key=HARBOR_INTERNAL_KEY):
+ *   /_intake/status   /_intake/run   /_intake/sprint   /_intake/x/login   /_intake/x/callback
  */
 import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
@@ -818,51 +834,110 @@ const DEFAULT_GEMINI_MODEL = "gemini-3.8-flash";
 const MAX_ITEMS_PER_RUN = 15;
 const APPROVE = new Set(["✅", "👍", "🚀", "✔️"]);
 const X_SCOPES = "tweet.read users.read bookmark.read offline.access";
+/** Pinned scoring rule. Change the weights or thresholds → bump this, and re-check against labelled examples. */
+export const SCORE_VERSION = "intake-score-v1";
 
 type Source = "youtube" | "x" | "web";
+type Lane = "engine" | "ui";
+type Effort = "S" | "M" | "L";
 type Candidate = { id: string; source: Source; url: string; title: string; author: string; text: string; note?: string };
+type Session = { id: string; builds: string; proof: string; nodes: string[] };
+type Plan = { sessions: Session[]; landed: Set<string>; current: string | null; nodes: Map<string, string>; reuse: Map<string, string>; team: string };
+
+/** What Gemini returns for one item (advisory). */
 type Card = {
   title: string;
   summary: string;
   insights: string[];
   relevance: string;
+  milestone: string; // S1–S13 | later | none
+  node_ids: string[];
+  value: number; // 0–1: how much it advances its milestone
+  risk_reduction: number; // 0–1: how much uncertainty or risk it removes
+  effort: Effort;
+  lane: Lane;
+  reuse: string;
   proposal_kind: "feature" | "script" | "research" | "none";
   proposal_title: string;
   proposal_description: string;
   acceptance_criteria: string[];
-  priority: "P0" | "P1" | "P2" | "skip";
-  owner: "Engine" | "UI" | "Both";
+  required_evidence: string[];
+};
+/** Computed in code from a Card. */
+type Score = { wsjf: number; priority: "P0" | "P1" | "P2" | "skip"; moscow: "Must" | "Should" | "Could" | "Won't"; distance: number | null; version: string };
+/** Everything an issue needs, from a card or from a sprint story. */
+type Spec = {
+  title: string; kind: string; lane: Lane; priority: string; session: string; node_ids: string[]; effort: Effort;
+  description: string; acceptance: string[]; evidence: string[]; reuse: string; contracts?: string;
+  source: string; wsjf?: number; scoreVersion?: string;
 };
 type Msg = { id: string; author: { memberId: string }; body: string; offset: number; reactions?: { emoji: string; memberIds: string[] }[] };
 
+const S = (description?: string) => ({ type: "STRING", ...(description ? { description } : {}) });
+const N = (description: string) => ({ type: "NUMBER", description });
+const LIST = { type: "ARRAY", items: { type: "STRING" } };
 const CARD_SCHEMA = {
   type: "OBJECT",
   properties: {
-    title: { type: "STRING" },
-    summary: { type: "STRING" },
-    insights: { type: "ARRAY", items: { type: "STRING" } },
-    relevance: { type: "STRING" },
+    title: S(), summary: S(), insights: LIST, relevance: S(),
+    milestone: S("One MVP session id (e.g. S6), 'later' for post-MVP, or 'none'"),
+    node_ids: { ...LIST, description: "Registry node ids this touches, only from the list given" },
+    value: N("0-1: how much this advances its milestone"),
+    risk_reduction: N("0-1: how much uncertainty or delivery risk it removes"),
+    effort: { type: "STRING", enum: ["S", "M", "L"] },
+    lane: { type: "STRING", enum: ["engine", "ui"] },
+    reuse: S("What existing ll-cockpit table/service, Cloudflare product or MIT/Apache package to reuse (ADR-0012); 'build' only if nothing fits"),
     proposal_kind: { type: "STRING", enum: ["feature", "script", "research", "none"] },
-    proposal_title: { type: "STRING" },
-    proposal_description: { type: "STRING" },
-    acceptance_criteria: { type: "ARRAY", items: { type: "STRING" } },
-    priority: { type: "STRING", enum: ["P0", "P1", "P2", "skip"] },
-    owner: { type: "STRING", enum: ["Engine", "UI", "Both"] },
+    proposal_title: S(), proposal_description: S(),
+    acceptance_criteria: LIST,
+    required_evidence: { ...LIST, description: "The artifact that proves each criterion: test output, screenshot, D1 read-back, URL + status" },
   },
-  required: ["title", "summary", "insights", "relevance", "proposal_kind", "proposal_title", "proposal_description", "acceptance_criteria", "priority", "owner"],
+  required: ["title", "summary", "insights", "relevance", "milestone", "node_ids", "value", "risk_reduction", "effort", "lane", "reuse", "proposal_kind", "proposal_title", "proposal_description", "acceptance_criteria", "required_evidence"],
+};
+const SPRINT_SCHEMA = {
+  type: "OBJECT",
+  properties: {
+    goal: S("One-sentence sprint goal for the current session"),
+    summary: S(),
+    delta_matrix: {
+      type: "ARRAY",
+      items: {
+        type: "OBJECT",
+        properties: {
+          source: S(), pattern: S(),
+          subsystem: { type: "STRING", enum: ["Engine", "UI Canvas", "MCP Tools", "State"] },
+          complexity: { type: "STRING", enum: ["S", "M", "L"] },
+          synergy: N("1-10 advisory"),
+        },
+        required: ["source", "pattern", "subsystem", "complexity", "synergy"],
+      },
+    },
+    stories: {
+      type: "ARRAY",
+      items: {
+        type: "OBJECT",
+        properties: {
+          title: S(), lane: { type: "STRING", enum: ["engine", "ui"] },
+          moscow: { type: "STRING", enum: ["Must", "Should", "Could"] },
+          user_story: S(), acceptance_criteria: LIST, required_evidence: LIST,
+          data_contracts: S("TypeScript interfaces / API payloads, or empty"),
+          node_ids: LIST, reuse: S(), effort: { type: "STRING", enum: ["S", "M", "L"] },
+        },
+        required: ["title", "lane", "moscow", "user_story", "acceptance_criteria", "required_evidence", "data_contracts", "node_ids", "reuse", "effort"],
+      },
+    },
+  },
+  required: ["goal", "summary", "delta_matrix", "stories"],
 };
 
-const DEFAULT_CONTEXT = `Team: two founders building on their phones with AI agents.
-Workspace: self-hosted Rowboat Spaces (Harbor) on Cloudflare, repo harbor-edge.
-MVP goal (sprint 01): a shared workspace where humans and agents collaborate in Spaces, agents point at GitHub repos, artifacts are reviewed on mobile, and research turns into sprints.
-Umbrella program: NEXUS Prime — an AI business operating system for tech/engineering/STEM services (client acquisition, deliverable fulfillment, operations), Cloudflare-native.`;
+const DEFAULT_TEAM = `Two founders building NEXUS Prime from their phones with AI agents. Rowboat Spaces (harbor-edge) is where they dispatch agents; the build target is the Nexus-Prime-AI-OS repo.`;
 
 const esc = (s: string) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&");
-/** YYYY-MM-DD in the team's time zone, matching the digest's heading. */
 const localDay = () => new Date().toLocaleDateString("en-CA", { timeZone: "America/Chicago" });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const cell = (s: string) => s.replace(/\|/g, "\\|").replace(/\s*\n\s*/g, " ").trim();
 const list = (v?: string) => (v ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+const clamp01 = (n: unknown) => (typeof n === "number" && Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : 0);
 const PRI_ORDER = { P0: 0, P1: 1, P2: 2, skip: 3 } as const;
 const ICON: Record<Source, string> = { youtube: "▶️", x: "𝕏", web: "🔗" };
 
@@ -881,6 +956,15 @@ function b64url(bytes: ArrayBuffer | Uint8Array): string {
 function fromB64(s: string): string {
   const bin = atob(s.replace(/\s/g, ""));
   return new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
+}
+/** ISO week label, e.g. 2026-W44. */
+function isoWeek(d = new Date()): string {
+  const t = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
+  const day = t.getUTCDay() || 7;
+  t.setUTCDate(t.getUTCDate() + 4 - day);
+  const y = t.getUTCFullYear();
+  const w = Math.ceil(((t.getTime() - Date.UTC(y, 0, 1)) / 86_400_000 + 1) / 7);
+  return `${y}-W${String(w).padStart(2, "0")}`;
 }
 
 export function youtubeId(url: string): string | null {
@@ -908,8 +992,43 @@ export function parseFeed(xml: string): { videoId: string; title: string; author
   return out;
 }
 
+/** Nexus's MVP sessions from shell/src/data/mvp.ts (data, not code: parsed, never evaluated). */
+export function parseSessions(src: string): Session[] {
+  const out: Session[] = [];
+  const re = /\{\s*id:\s*'(S\d+)',\s*builds:\s*'((?:[^'\\]|\\.)*)',\s*proof:\s*'((?:[^'\\]|\\.)*)',\s*nodes:\s*\[([^\]]*)\]/g;
+  for (const m of src.matchAll(re)) {
+    out.push({ id: m[1]!, builds: m[2]!.replace(/\\'/g, "'"), proof: m[3]!.replace(/\\'/g, "'"), nodes: [...m[4]!.matchAll(/'([^']+)'/g)].map((x) => x[1]!) });
+  }
+  return out;
+}
+export function parseNodes(yaml: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const m of yaml.matchAll(/\{id:\s*((?:NP|SY)-[A-Z0-9-]+),[^}]*?name:\s*"([^"]+)"/g)) out.set(m[1]!, m[2]!);
+  return out;
+}
+
+/** The pinned rule: weighted shortest job first, with time criticality from distance to the current MVP session. */
+export function score(card: Pick<Card, "milestone" | "value" | "risk_reduction" | "effort">, sessions: string[], current: string | null): Score {
+  const at = sessions.indexOf(card.milestone);
+  const now = current ? sessions.indexOf(current) : -1;
+  const distance = at >= 0 && now >= 0 ? at - now : null;
+  const criticality =
+    card.milestone === "none" ? 0
+      : distance === null ? 0.1 // "later"
+        : distance < 0 ? 0.3 // improves a session that already landed
+          : distance === 0 ? 1 : distance === 1 ? 0.7 : distance <= 3 ? 0.4 : 0.2;
+  const size = { S: 1, M: 2, L: 3 }[card.effort] ?? 2;
+  const wsjf = Math.round(((10 * clamp01(card.value) + 10 * criticality + 5 * clamp01(card.risk_reduction)) / size) * 10) / 10;
+  const raw = wsjf >= 8 && distance !== null && distance >= 0 && distance <= 1 ? "P0" : wsjf >= 4 ? "P1" : wsjf >= 1.5 ? "P2" : "skip";
+  // Post-MVP or unmapped work never competes with the current milestone: at most P2.
+  const priority = distance === null && raw !== "skip" ? "P2" : raw;
+  const moscow = ({ P0: "Must", P1: "Should", P2: "Could", skip: "Won't" } as const)[priority];
+  return { wsjf, priority, moscow, distance, version: SCORE_VERSION };
+}
+
 export class IntakeBrain extends DurableObject<Env> {
   private promoting = new Set<string>();
+  private plan: Plan | null = null;
 
   constructor(ctx: DurableObjectState<{}>, env: Env) {
     super(ctx, env);
@@ -917,31 +1036,47 @@ export class IntakeBrain extends DurableObject<Env> {
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS items (
         id TEXT PRIMARY KEY, source TEXT, url TEXT, title TEXT, author TEXT, created_at INTEGER,
         status TEXT, priority TEXT, card TEXT, space_id TEXT, message_id TEXT, root_id TEXT, issue INTEGER)`);
+      for (const col of ["spec TEXT", "wsjf REAL", "milestone TEXT"]) {
+        try {
+          this.ctx.storage.sql.exec(`ALTER TABLE items ADD COLUMN ${col}`);
+        } catch {
+          /* already there */
+        }
+      }
       this.ctx.storage.sql.exec(`CREATE INDEX IF NOT EXISTS items_msg ON items(message_id)`);
     });
   }
 
   // ── entry points ───────────────────────────────────────────────────────────
 
-  /** Cron and /_intake/run: schedule the run; the alarm does the work. */
-  async schedule(): Promise<void> {
+  /** Cron and the /_intake routes: queue a job; the alarm does the work. */
+  async schedule(job: "daily" | "weekly" = "daily"): Promise<void> {
+    const jobs = new Set((await this.ctx.storage.get<string[]>("jobs")) ?? []);
+    jobs.add(job);
+    await this.ctx.storage.put("jobs", [...jobs]);
     await this.ctx.storage.setAlarm(Date.now() + 1_000);
   }
 
   async alarm(): Promise<void> {
-    const started = Date.now();
-    const log: string[] = [];
-    try {
-      await this.checkApprovals(log);
-      await this.run(log);
-    } catch (err) {
-      log.push(`run failed: ${String(err)}`);
-      console.error(JSON.stringify({ msg: "intake run failed", error: String(err) }));
+    const jobs = (await this.ctx.storage.get<string[]>("jobs")) ?? ["daily"];
+    await this.ctx.storage.put("jobs", []);
+    this.plan = null;
+    for (const job of jobs) {
+      const started = Date.now();
+      const log: string[] = [];
+      try {
+        await this.checkApprovals(log);
+        if (job === "weekly") await this.weekly(log);
+        else await this.run(log);
+      } catch (err) {
+        log.push(`${job} failed: ${String(err)}`);
+        console.error(JSON.stringify({ msg: `intake ${job} failed`, error: String(err) }));
+      }
+      await this.ctx.storage.put(job === "weekly" ? "lastSprint" : "lastRun", { at: new Date(started).toISOString(), ms: Date.now() - started, log: log.slice(-40) });
     }
-    await this.ctx.storage.put("lastRun", { at: new Date(started).toISOString(), ms: Date.now() - started, log: log.slice(-40) });
   }
 
-  /** A reaction went through the gateway: promote if it's an approval on a card. */
+  /** A reaction went through the gateway: promote if it's an approval on a card or story. */
   async onReaction(spaceId: string, messageId: string, emoji: string): Promise<void> {
     if (!APPROVE.has(emoji)) return;
     const row = this.ctx.storage.sql.exec("SELECT id FROM items WHERE message_id = ? AND status = 'posted'", messageId).toArray()[0];
@@ -964,26 +1099,90 @@ export class IntakeBrain extends DurableObject<Env> {
 
     if (url.pathname === "/_intake/status") {
       const counts = this.ctx.storage.sql.exec("SELECT status, COUNT(*) AS n FROM items GROUP BY status").toArray();
+      let plan: unknown = null;
+      try {
+        const p = await this.loadPlan();
+        plan = { currentSession: p.current, landed: [...p.landed], sessions: p.sessions.length, registryNodes: p.nodes.size };
+      } catch (err) {
+        plan = { error: String(err).slice(0, 200) };
+      }
       return Response.json({
         configured: {
           agentKey: !!this.env.AGENT_KEY, gemini: !!this.env.GEMINI_API_KEY, github: !!this.env.INTAKE_GH_TOKEN,
+          buildRepo: this.repo(), knowledgeRepo: this.knowledgeRepo(),
           x: !!(await this.ctx.storage.get("x")), xClientId: !!this.env.X_CLIENT_ID,
           youtubePlaylists: list(this.env.YT_PLAYLISTS).length, youtubeChannels: list(this.env.YT_CHANNELS).length,
-          googleDoc: !!(this.env.GOOGLE_SA_JSON && this.env.NOTEBOOK_DOC_ID),
+          googleDoc: !!(this.env.GOOGLE_SA_JSON && this.env.NOTEBOOK_DOC_ID), scoreVersion: SCORE_VERSION,
         },
+        plan,
         counts: Object.fromEntries(counts.map((r) => [r.status, r.n])),
         lastRun: (await this.ctx.storage.get("lastRun")) ?? null,
+        lastSprint: (await this.ctx.storage.get("lastSprint")) ?? null,
       });
     }
     if (url.pathname === "/_intake/run") {
-      await this.schedule();
+      await this.schedule("daily");
       return page("Intake started", "<p>It's running. The digest shows up in Rowboat in a few minutes.</p>");
+    }
+    if (url.pathname === "/_intake/sprint") {
+      await this.schedule("weekly");
+      return page("Sprint proposal started", "<p>The proposal for the current MVP session shows up in Rowboat in a few minutes.</p>");
     }
     if (url.pathname === "/_intake/x/login") return this.xLogin(page);
     return new Response("Not found", { status: 404 });
   }
 
-  // ── the run ────────────────────────────────────────────────────────────────
+  // ── the plan (Nexus-Prime-AI-OS) ───────────────────────────────────────────
+
+  private async loadPlan(): Promise<Plan> {
+    if (this.plan) return this.plan;
+    const read = async (repo: string, path: string) => {
+      const f = (await this.gh("GET", `/repos/${repo}/contents/${path}`)) as { content: string };
+      return fromB64(f.content);
+    };
+    let team = DEFAULT_TEAM;
+    let sessions: Session[] = [];
+    let landed = new Set<string>();
+    let nodes = new Map<string, string>();
+    const reuse = new Map<string, string>();
+    if (this.env.INTAKE_GH_TOKEN) {
+      team = await read(this.knowledgeRepo(), "knowledge/context.md").catch(() => DEFAULT_TEAM);
+      sessions = parseSessions(await read(this.repo(), "shell/src/data/mvp.ts").catch(() => ""));
+      const progress = (await this.gh("GET", `/repos/${this.repo()}/contents/progress`).catch(() => [])) as { name: string }[];
+      landed = new Set(progress.flatMap((f) => [...f.name.matchAll(/-s(\d+)-/gi)].map((m) => `S${m[1]}`)));
+      nodes = parseNodes(await read(this.repo(), "architecture/nodes.yaml").catch(() => ""));
+      for (const line of (await read(this.repo(), "docs/03-roadmap/reuse-map.md").catch(() => "")).split("\n")) {
+        const m = line.match(/^\|\s*(S\d+)\b/);
+        if (m) reuse.set(m[1]!, line.slice(0, 900));
+      }
+    }
+    const current = sessions.find((s) => !landed.has(s.id))?.id ?? null;
+    this.plan = { sessions, landed, current, nodes, reuse, team: team.slice(0, 6_000) };
+    return this.plan;
+  }
+
+  private planPrompt(p: Plan): string {
+    if (!p.sessions.length) return `TEAM CONTEXT:\n${p.team}`;
+    const now = p.current ? p.sessions.findIndex((s) => s.id === p.current) : p.sessions.length;
+    const ahead = p.sessions.slice(Math.max(0, now));
+    const nodeIds = new Set(p.sessions.flatMap((s) => s.nodes));
+    return [
+      `TEAM CONTEXT:\n${p.team}`,
+      "",
+      `NEXUS PRIME MVP — sessions in build order. Landed: ${[...p.landed].sort().join(", ") || "none"}. CURRENT: ${p.current ?? "all landed"}.`,
+      ...ahead.map((s) => `- ${s.id}${s.id === p.current ? " (CURRENT)" : ""}: ${s.builds} — proof: ${s.proof} — nodes: ${s.nodes.join(", ")}`),
+      "",
+      "REUSE MAP for the next sessions (ADR-0012 — reuse ll-cockpit → Cloudflare product → MIT/Apache package before building):",
+      ...ahead.slice(0, 3).map((s) => p.reuse.get(s.id) ?? "").filter(Boolean),
+      "",
+      "REGISTRY NODES you may cite (id: name). Cite only these ids:",
+      ...[...p.nodes].filter(([id]) => id.startsWith("NP-")).map(([id, name]) => `${id}: ${name}${nodeIds.has(id) ? " [MVP]" : ""}`),
+      "",
+      "Repo rules a proposal must respect: the LLM never originates engineering numbers or verdicts; agents never self-certify (DoD/evidence decides); generated code never deploys straight to production; reuse before build.",
+    ].join("\n");
+  }
+
+  // ── the daily run ──────────────────────────────────────────────────────────
 
   private async run(log: string[]): Promise<void> {
     if (!this.env.AGENT_KEY || !this.env.AGENT_ORG) return void log.push("skipped: AGENT_KEY / AGENT_ORG not set");
@@ -1009,29 +1208,51 @@ export class IntakeBrain extends DurableObject<Env> {
     log.push(`candidates: ${candidates.length}`);
     if (!candidates.length) return;
 
-    const context = await this.teamContext();
+    const plan = await this.loadPlan().catch((err) => {
+      log.push(`plan unavailable, scoring without it: ${String(err).slice(0, 150)}`);
+      return { sessions: [], landed: new Set<string>(), current: null, nodes: new Map(), reuse: new Map(), team: DEFAULT_TEAM } as Plan;
+    });
+    log.push(`current MVP session: ${plan.current ?? "unknown"}`);
+    const context = this.planPrompt(plan);
+    const ids = plan.sessions.map((s) => s.id);
     const batch = candidates.slice(0, MAX_ITEMS_PER_RUN);
-    const done: { c: Candidate; card: Card }[] = [];
+    const done: { c: Candidate; card: Card; score: Score }[] = [];
     for (const c of batch) {
+      let card: Card;
       try {
-        done.push({ c, card: await this.analyze(c, context) });
+        card = await this.analyze(c, context);
       } catch (err) {
         log.push(`analyze ${c.id} failed: ${String(err).slice(0, 200)}`);
         continue; // retried next run (not marked seen)
       }
+      card.node_ids = card.node_ids.filter((id) => !plan.nodes.size || plan.nodes.has(id)); // never cite a node that isn't in the registry
+      if (!ids.includes(card.milestone) && card.milestone !== "later") card.milestone = card.proposal_kind === "none" ? "none" : "later";
+      const sc = card.proposal_kind === "none" ? { ...score(card, ids, plan.current), priority: "skip" as const, moscow: "Won't" as const } : score(card, ids, plan.current);
+      done.push({ c, card, score: sc });
       this.ctx.storage.sql.exec(
-        "INSERT OR REPLACE INTO items (id, source, url, title, author, created_at, status, priority, card) VALUES (?,?,?,?,?,?,?,?,?)",
-        c.id, c.source, c.url, c.title, c.author, Date.now(), "analyzed", done.at(-1)!.card.priority, JSON.stringify(done.at(-1)!.card),
+        "INSERT OR REPLACE INTO items (id, source, url, title, author, created_at, status, priority, card, spec, wsjf, milestone) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        c.id, c.source, c.url, c.title, c.author, Date.now(), "analyzed", sc.priority, JSON.stringify({ ...card, score: sc }),
+        JSON.stringify(this.specFromCard(c, card, sc)), sc.wsjf, card.milestone,
       );
       await sleep(3_000); // stay well inside Gemini's free-tier rate limit
     }
     if (candidates.length > batch.length) log.push(`${candidates.length - batch.length} more wait for the next run`);
     if (!done.length) return;
-    done.sort((a, b) => PRI_ORDER[a.card.priority] - PRI_ORDER[b.card.priority]);
+    done.sort((a, b) => PRI_ORDER[a.score.priority] - PRI_ORDER[b.score.priority] || b.score.wsjf - a.score.wsjf);
 
-    await this.deliverRowboat(done, log);
+    await this.deliverRowboat(done, plan, log);
     await this.deliverRepo(done, log).catch((err) => log.push(`repo delivery failed: ${String(err).slice(0, 200)}`));
     await this.deliverDoc(done, log).catch((err) => log.push(`doc delivery failed: ${String(err).slice(0, 200)}`));
+  }
+
+  private specFromCard(c: Candidate, card: Card, sc: Score): Spec {
+    return {
+      title: card.proposal_title || card.title, kind: card.proposal_kind, lane: card.lane, priority: sc.priority,
+      session: card.milestone, node_ids: card.node_ids, effort: card.effort, description: card.proposal_description,
+      acceptance: card.acceptance_criteria, evidence: card.required_evidence, reuse: card.reuse,
+      source: `${c.source}: [${cell(c.title)}](${c.url})${c.author ? ` · ${cell(c.author)}` : ""}\n\n${card.summary}\n\n${card.insights.map((i) => `- ${i}`).join("\n")}`,
+      wsjf: sc.wsjf, scoreVersion: sc.version,
+    };
   }
 
   // ── collectors ─────────────────────────────────────────────────────────────
@@ -1147,9 +1368,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const res = await fetch(link, { headers: { "user-agent": "Mozilla/5.0 (harbor-intake)" }, redirect: "follow" });
       const html = (await res.text()).slice(0, 400_000);
       const title = esc(html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1]?.trim() ?? "");
-      const text = esc(
-        html.replace(/<(script|style|noscript|svg)[\s\S]*?<\/\1>/gi, " ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " "),
-      ).slice(0, 20_000);
+      const text = esc(html.replace(/<(script|style|noscript|svg)[\s\S]*?<\/\1>/gi, " ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ")).slice(0, 20_000);
       return { title, text };
     } catch {
       return { title: "", text: "" };
@@ -1158,27 +1377,18 @@ export class IntakeBrain extends DurableObject<Env> {
 
   // ── analysis ───────────────────────────────────────────────────────────────
 
-  private async teamContext(): Promise<string> {
-    if (!this.env.INTAKE_GH_TOKEN) return DEFAULT_CONTEXT;
-    try {
-      const file = (await this.gh("GET", `/repos/${this.repo()}/contents/knowledge/context.md`)) as { content: string };
-      return fromB64(file.content).slice(0, 8_000);
-    } catch {
-      return DEFAULT_CONTEXT;
-    }
-  }
-
   private async analyze(c: Candidate, context: string): Promise<Card> {
     const prompt = [
-      "Extract what is useful for this team from the item below, as one card.",
-      "- summary: 2-3 sentences on what it actually says or shows.",
-      "- insights: up to 5 concrete, reusable takeaways (techniques, tools, numbers, prompts, architectures).",
-      "- relevance: one or two sentences on why it matters for THIS team's MVP or NEXUS Prime; be honest if it doesn't.",
-      "- proposal_*: the single best thing to do with it — a feature, a script/automation, or research. Make the description specific enough for a coding agent to start, and give 2-5 testable acceptance criteria. Use proposal_kind 'none' if there's nothing worth building.",
-      "- priority: P0 = unblocks the current MVP sprint, P1 = valuable soon, P2 = someday, skip = not relevant or low quality.",
-      "- owner: Engine (backend, agents, infra), UI (canvas, mobile UX), or Both.",
+      "Extract what is useful for building NEXUS Prime from the item below, as one card. You SORT; you never decide — a person approves.",
+      "- summary: 2-3 sentences on what it actually says or shows. insights: up to 5 concrete, reusable takeaways (techniques, tools, prompts, architectures).",
+      "- relevance: one or two sentences on why it matters for the CURRENT MVP session; be honest if it doesn't.",
+      "- milestone: the MVP session it would most advance (e.g. S6), 'later' if useful only after the MVP, 'none' if irrelevant.",
+      "- node_ids: registry ids it touches, ONLY from the list given. value / risk_reduction: 0-1. effort: S (hours), M (a day or two), L (a week+).",
+      "- lane: engine (backend, agents, MCP, state, infra) or ui (shell, canvas, mobile UX).",
+      "- reuse: name what to reuse per the reuse map (ll-cockpit table/service, Cloudflare product, MIT/Apache package); 'build' only if nothing fits.",
+      "- proposal_*: the single best thing to do with it, specific enough for a coding agent to start. acceptance_criteria: 2-5, checkable by code or a person. required_evidence: one artifact per criterion (test output, screenshot, D1 read-back, URL + status). proposal_kind 'none' if nothing is worth building.",
       "",
-      `TEAM CONTEXT:\n${context}`,
+      context,
       "",
       `ITEM (${c.source}): ${c.title}`,
       c.author && `Author: ${c.author}`,
@@ -1189,106 +1399,111 @@ export class IntakeBrain extends DurableObject<Env> {
 
     const parts: unknown[] = [{ text: prompt }];
     if (c.source === "youtube") parts.push({ file_data: { file_uri: c.url } });
+    let card: Card;
     try {
-      return await this.gemini(parts);
+      card = await this.gemini<Card>(parts, CARD_SCHEMA);
     } catch (err) {
       if (c.source !== "youtube") throw err;
       // Private, too long, or over the daily video allowance: judge it on its title and description.
-      return this.gemini([{ text: prompt + "\n\n(The video itself couldn't be watched; work from the title and description, and say so in the summary.)" }]);
+      card = await this.gemini<Card>([{ text: prompt + "\n\n(The video itself couldn't be watched; work from the title and description, and say so in the summary.)" }], CARD_SCHEMA);
     }
+    card.insights = (card.insights ?? []).slice(0, 5);
+    card.acceptance_criteria = (card.acceptance_criteria ?? []).slice(0, 6);
+    card.required_evidence = (card.required_evidence ?? []).slice(0, 6);
+    card.node_ids = (card.node_ids ?? []).map((n) => n.trim().toUpperCase()).slice(0, 6);
+    card.milestone = (card.milestone ?? "none").trim().replace(/^s/, "S");
+    if (!["S", "M", "L"].includes(card.effort)) card.effort = "M";
+    if (card.lane !== "ui") card.lane = "engine";
+    return card;
   }
 
-  private async gemini(parts: unknown[], attempt = 0): Promise<Card> {
+  private async gemini<T>(parts: unknown[], schema: unknown, attempt = 0, maxOutputTokens = 2048): Promise<T> {
     const model = this.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
     const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-goog-api-key": this.env.GEMINI_API_KEY! },
       body: JSON.stringify({
         contents: [{ role: "user", parts }],
-        generationConfig: { responseMimeType: "application/json", responseSchema: CARD_SCHEMA, maxOutputTokens: 2048, temperature: 0.4 },
+        generationConfig: { responseMimeType: "application/json", responseSchema: schema, maxOutputTokens, temperature: 0.3 },
       }),
     });
     const json = (await res.json()) as { candidates?: { content?: { parts?: { text?: string }[] } }[]; error?: { message?: string } };
     if (res.status === 429 && attempt < 2) {
       await sleep(30_000);
-      return this.gemini(parts, attempt + 1);
+      return this.gemini<T>(parts, schema, attempt + 1, maxOutputTokens);
     }
     if (!res.ok) throw new Error(`Gemini ${res.status}: ${json.error?.message ?? "failed"}`);
-    const text = (json.candidates?.[0]?.content?.parts ?? []).map((p) => p.text ?? "").join("");
-    const card = JSON.parse(text) as Card;
-    card.insights = (card.insights ?? []).slice(0, 5);
-    card.acceptance_criteria = (card.acceptance_criteria ?? []).slice(0, 6);
-    return card;
+    return JSON.parse((json.candidates?.[0]?.content?.parts ?? []).map((p) => p.text ?? "").join("")) as T;
   }
 
-  // ── delivery ───────────────────────────────────────────────────────────────
+  // ── daily delivery ─────────────────────────────────────────────────────────
 
-  private async deliverRowboat(done: { c: Candidate; card: Card }[], log: string[]): Promise<void> {
+  private async deliverRowboat(done: { c: Candidate; card: Card; score: Score }[], plan: Plan, log: string[]): Promise<void> {
     const spaceId = await this.digestSpace();
-    const keep = done.filter((d) => d.card.priority !== "skip");
-    const skipped = done.filter((d) => d.card.priority === "skip");
+    const keep = done.filter((d) => d.score.priority !== "skip");
+    const skipped = done.filter((d) => d.score.priority === "skip");
     const date = new Date().toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric", timeZone: "America/Chicago" });
+    const forNow = keep.filter((d) => d.card.milestone === plan.current).length;
     const head = [
-      `📥 **Daily intake — ${date}**: ${keep.length} item${keep.length === 1 ? "" : "s"} worth a look${skipped.length ? `, ${skipped.length} skipped` : ""}.`,
-      keep.length ? "Open this thread and react ✅ on any card to turn it into a GitHub issue for Claude Code." : "",
+      `📥 **Daily intake — ${date}**: ${keep.length} item${keep.length === 1 ? "" : "s"} worth a look${plan.current ? ` (${forNow} for ${plan.current}, the current MVP session)` : ""}${skipped.length ? `, ${skipped.length} skipped` : ""}.`,
+      keep.length ? `Open this thread and react ✅ on a card to dispatch it as a build issue in ${this.repo().split("/")[1]}.` : "",
       skipped.length ? `\nSkipped: ${skipped.map((d) => `[${cell(d.c.title).slice(0, 60)}](${d.c.url})`).join(" · ")}` : "",
+      `\n_Scores are advisory (${SCORE_VERSION}); your ✅ is the decision._`,
     ].filter(Boolean).join("\n");
     const root = ((await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, {
       body: head,
-      ...(keep.length ? { summary: `Daily intake: ${keep.length} new item(s) — react ✅ to build` } : {}),
+      ...(keep.length ? { summary: `Daily intake: ${keep.length} item(s)${plan.current ? `, ${forNow} for ${plan.current}` : ""} — react ✅ to build` } : {}),
       actingMode: "direct",
     })) as { message: { id: string } }).message;
 
-    for (const { c, card } of skipped) this.ctx.storage.sql.exec("UPDATE items SET status = 'skipped' WHERE id = ?", c.id);
-    for (const { c, card } of keep) {
+    for (const { c } of skipped) this.ctx.storage.sql.exec("UPDATE items SET status = 'skipped' WHERE id = ?", c.id);
+    for (const { c, card, score: sc } of keep) {
+      const nodes = card.node_ids.length ? ` · ${card.node_ids.join(", ")}` : "";
       const body = [
-        `**${card.priority} · ${card.owner}** — **${card.proposal_kind === "none" ? card.title : card.proposal_title}**`,
+        `**${sc.priority} · ${card.milestone}${nodes}** — **${card.proposal_title}**`,
         `${ICON[c.source]} [${cell(c.title).slice(0, 90)}](${c.url})${c.author ? ` · ${cell(c.author)}` : ""}`,
+        `WSJF ${sc.wsjf} · effort ${card.effort} · ${card.lane === "ui" ? "UI lane" : "Engine lane"} · ${sc.moscow}`,
         "",
         card.summary,
         card.insights.length ? "\n" + card.insights.map((i) => `- ${i}`).join("\n") : "",
         `\n**Why it matters:** ${card.relevance}`,
-        card.proposal_kind !== "none" ? `\n**Proposed ${card.proposal_kind}:** ${card.proposal_description}` : "",
-        card.proposal_kind !== "none" ? "\n✅ react to build this" : "",
+        `\n**Proposed ${card.proposal_kind}:** ${card.proposal_description}`,
+        `**Reuse:** ${card.reuse}`,
+        "\n✅ react to dispatch this build",
       ].filter(Boolean).join("\n");
-      const msg = ((await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, {
-        threadRoot: root.id, body, actingMode: "direct",
-      })) as { message: { id: string } }).message;
-      this.ctx.storage.sql.exec(
-        "UPDATE items SET status = ?, space_id = ?, message_id = ?, root_id = ? WHERE id = ?",
-        card.proposal_kind === "none" ? "noted" : "posted", spaceId, msg.id, root.id, c.id,
-      );
+      const msg = ((await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: root.id, body, actingMode: "direct" })) as { message: { id: string } }).message;
+      this.ctx.storage.sql.exec("UPDATE items SET status = 'posted', space_id = ?, message_id = ?, root_id = ? WHERE id = ?", spaceId, msg.id, root.id, c.id);
     }
     log.push(`rowboat: posted ${keep.length} card(s)`);
   }
 
-  private async deliverRepo(done: { c: Candidate; card: Card }[], log: string[]): Promise<void> {
+  private async deliverRepo(done: { c: Candidate; card: Card; score: Score }[], log: string[]): Promise<void> {
     if (!this.env.INTAKE_GH_TOKEN) return;
     const day = localDay();
     const path = `knowledge/inbox/${day}-intake.md`;
     const md = [
-      `Source: harbor-edge daily intake, ${day}`,
+      `Source: harbor-edge daily intake, ${day} (${SCORE_VERSION})`,
       "",
-      ...done.map(({ c, card }) => [
-        `## ${card.priority} — ${card.title}`,
-        `${c.source} · [${cell(c.title)}](${c.url})${c.author ? ` · ${cell(c.author)}` : ""}`,
+      ...done.map(({ c, card, score: sc }) => [
+        `## ${sc.priority} · ${card.milestone} — ${card.title}`,
+        `${c.source} · [${cell(c.title)}](${c.url})${c.author ? ` · ${cell(c.author)}` : ""} · WSJF ${sc.wsjf} · effort ${card.effort} · ${card.lane}${card.node_ids.length ? ` · ${card.node_ids.join(", ")}` : ""}`,
         "",
         card.summary,
         "",
         ...card.insights.map((i) => `- ${i}`),
         "",
         `**Why it matters:** ${card.relevance}`,
-        card.proposal_kind !== "none" ? `\n**Proposed ${card.proposal_kind}: ${card.proposal_title}**\n\n${card.proposal_description}\n\n${card.acceptance_criteria.map((a) => `- [ ] ${a}`).join("\n")}` : "",
+        card.proposal_kind !== "none" ? `\n**Proposed ${card.proposal_kind}: ${card.proposal_title}**\n\n${card.proposal_description}\n\nReuse: ${card.reuse}\n\n${card.acceptance_criteria.map((a) => `- [ ] ${a}`).join("\n")}` : "",
         "",
       ].join("\n")),
     ].join("\n");
-    await this.putFile(path, (prev) => (prev ? prev + "\n" + md.split("\n").slice(2).join("\n") : md), `Intake ${day}: ${done.length} item(s)`);
+    await this.putFile(this.knowledgeRepo(), path, (prev) => (prev ? prev + "\n" + md.split("\n").slice(2).join("\n") : md), `Intake ${day}: ${done.length} item(s)`);
 
     const rows = done
-      .filter((d) => d.card.priority !== "skip")
-      .map(({ c, card }) => `| | ${cell(card.title)} | [${path.split("/").pop()}](inbox/${path.split("/").pop()}) | ${cell(card.relevance)} | ${cell(card.proposal_kind === "none" ? "—" : card.proposal_title)} | ${card.priority} | ${card.owner} |`);
+      .filter((d) => d.score.priority !== "skip")
+      .map(({ card, score: sc }) => `| | ${cell(card.title)} | [${path.split("/").pop()}](inbox/${path.split("/").pop()}) | ${cell(card.relevance)} | ${cell(`${card.milestone}: ${card.proposal_title}`)} | ${sc.priority} | ${card.lane === "ui" ? "UI" : "Engine"} |`);
     if (rows.length) {
-      await this.putFile("knowledge/digest.md", (prev) => {
+      await this.putFile(this.knowledgeRepo(), "knowledge/digest.md", (prev) => {
         const base = (prev ?? "# Knowledge digest\n\n| Pick | Insight | Source file | Why it matters for the MVP | Proposed sprint item | Pri | Owner |\n|---|---|---|---|---|---|---|\n").replace(/\n\| \| \| \| \| \| \| \|\n?$/, "\n");
         return base.replace(/\n*$/, "\n") + rows.join("\n") + "\n";
       }, `Digest: ${rows.length} new row(s)`);
@@ -1296,14 +1511,18 @@ export class IntakeBrain extends DurableObject<Env> {
     log.push(`repo: wrote ${path}`);
   }
 
-  private async deliverDoc(done: { c: Candidate; card: Card }[], log: string[]): Promise<void> {
+  private async deliverDoc(done: { c: Candidate; card: Card; score: Score }[], log: string[]): Promise<void> {
     if (!this.env.GOOGLE_SA_JSON || !this.env.NOTEBOOK_DOC_ID) return;
-    const day = localDay();
     const text =
-      `\n\n===== Intake ${day} =====\n` +
-      done.map(({ c, card }) =>
-        `\n[${card.priority}] ${card.title}\nSource: ${c.url}${c.author ? ` (${c.author})` : ""}\n${card.summary}\n${card.insights.map((i) => `• ${i}`).join("\n")}\nWhy it matters: ${card.relevance}\n${card.proposal_kind !== "none" ? `Proposed ${card.proposal_kind}: ${card.proposal_title} — ${card.proposal_description}\n` : ""}`,
+      `\n\n===== Intake ${localDay()} =====\n` +
+      done.map(({ c, card, score: sc }) =>
+        `\n[${sc.priority} · ${card.milestone}] ${card.title}\nSource: ${c.url}${c.author ? ` (${c.author})` : ""}\n${card.summary}\n${card.insights.map((i) => `• ${i}`).join("\n")}\nWhy it matters: ${card.relevance}\n${card.proposal_kind !== "none" ? `Proposed ${card.proposal_kind}: ${card.proposal_title} — ${card.proposal_description}\n` : ""}`,
       ).join("");
+    await this.appendDoc(text);
+    log.push("google doc: appended");
+  }
+
+  private async appendDoc(text: string): Promise<void> {
     const token = await this.googleToken();
     const res = await fetch(`https://docs.googleapis.com/v1/documents/${this.env.NOTEBOOK_DOC_ID}:batchUpdate`, {
       method: "POST",
@@ -1311,16 +1530,141 @@ export class IntakeBrain extends DurableObject<Env> {
       body: JSON.stringify({ requests: [{ insertText: { endOfSegmentLocation: {}, text } }] }),
     });
     if (!res.ok) throw new Error(`Docs ${res.status}: ${(await res.text()).slice(0, 200)}`);
-    log.push("google doc: appended");
   }
 
-  // ── approvals → GitHub issues ──────────────────────────────────────────────
+  // ── the weekly sprint proposal ─────────────────────────────────────────────
+
+  private async weekly(log: string[]): Promise<void> {
+    if (!this.env.AGENT_KEY || !this.env.AGENT_ORG || !this.env.GEMINI_API_KEY) return void log.push("skipped: AGENT_KEY / AGENT_ORG / GEMINI_API_KEY not set");
+    const plan = await this.loadPlan();
+    if (!plan.current) return void log.push("skipped: no current MVP session (plan unreadable or all landed)");
+    const ids = plan.sessions.map((s) => s.id);
+    const near = new Set(ids.slice(ids.indexOf(plan.current), ids.indexOf(plan.current) + 2));
+    const rows = this.ctx.storage.sql.exec(
+      "SELECT * FROM items WHERE created_at > ? AND id NOT LIKE 'sprint:%' AND (status = 'promoted' OR priority IN ('P0','P1')) ORDER BY wsjf DESC LIMIT 40",
+      Date.now() - 8 * 86_400_000,
+    ).toArray().filter((r) => near.has(String(r.milestone)) || r.status === "promoted");
+    log.push(`weekly: ${rows.length} card(s) for ${[...near].join("/")}`);
+    if (!rows.length) return;
+
+    let open = "";
+    if (this.env.INTAKE_GH_TOKEN) {
+      const issues = (await this.gh("GET", `/repos/${this.repo()}/issues?state=open&labels=intake&per_page=50`).catch(() => [])) as { number: number; title: string }[];
+      open = issues.map((i) => `#${i.number} ${i.title}`).join("\n");
+    }
+    const session = plan.sessions.find((s) => s.id === plan.current)!;
+    const prompt = [
+      `Act as a principal systems architect. Write the sprint proposal for NEXUS Prime MVP session ${session.id}: "${session.builds}" (proof on screen: ${session.proof}; nodes: ${session.nodes.join(", ")}).`,
+      "Use ONLY the cards below as research input. Group overlapping cards. Every story must serve this session's proof (or the next session's, marked Could). Prefer reuse over building, per the reuse map.",
+      "delta_matrix: one row per distinct pattern from the cards (synergy 1-10 is advisory). stories: at most 8, each a bounded run: Must (needed for the proof), Should, Could. Split by lane: engine (backend, agents, MCP, state) and ui (shell, canvas, mobile). Give TypeScript data contracts where an interface crosses lanes.",
+      "Don't duplicate an already-open issue; build on it instead.",
+      "",
+      this.planPrompt(plan),
+      "",
+      open ? `OPEN BUILD ISSUES:\n${open}\n` : "",
+      "CARDS (most valuable first):",
+      ...rows.map((r) => {
+        const card = JSON.parse(String(r.card)) as Card & { score: Score };
+        return `- [${r.status === "promoted" ? "APPROVED" : card.score.priority} ${card.milestone} WSJF ${card.score.wsjf}] ${card.proposal_title} — ${card.proposal_description} (reuse: ${card.reuse}; nodes: ${card.node_ids.join(", ") || "—"}; source: ${r.url})`;
+      }),
+    ].join("\n");
+    const sprint = await this.gemini<{
+      goal: string; summary: string;
+      delta_matrix: { source: string; pattern: string; subsystem: string; complexity: string; synergy: number }[];
+      stories: { title: string; lane: Lane; moscow: "Must" | "Should" | "Could"; user_story: string; acceptance_criteria: string[]; required_evidence: string[]; data_contracts: string; node_ids: string[]; reuse: string; effort: Effort }[];
+    }>([{ text: prompt }], SPRINT_SCHEMA, 0, 8192);
+    const stories = sprint.stories.slice(0, 8).map((s) => ({ ...s, node_ids: s.node_ids.filter((n) => !plan.nodes.size || plan.nodes.has(n)) }));
+    const order = { Must: 0, Should: 1, Could: 2 } as const;
+    stories.sort((a, b) => order[a.moscow] - order[b.moscow]);
+
+    const week = isoWeek();
+    const file = `sprints/${week}-${session.id}.md`;
+    const md = [
+      `# Sprint proposal — ${session.id} · ${session.builds}`,
+      "",
+      `Week ${week} · generated ${localDay()} from ${rows.length} intake card(s) · proof: ${session.proof}`,
+      "",
+      `**Goal:** ${sprint.goal}`,
+      "",
+      sprint.summary,
+      "",
+      "## Feature delta matrix",
+      "",
+      "| Source | Pattern | Subsystem | Complexity | Synergy |",
+      "|---|---|---|---|---|",
+      ...sprint.delta_matrix.map((d) => `| ${cell(d.source)} | ${cell(d.pattern)} | ${d.subsystem} | ${d.complexity} | ${Math.round(d.synergy)} |`),
+      "",
+      "## Stories",
+      ...stories.map((s, i) => [
+        "",
+        `### ${i + 1}. [${s.moscow}] ${s.title} — ${s.lane === "ui" ? "UI lane" : "Engine lane"} · effort ${s.effort}`,
+        "",
+        s.user_story,
+        "",
+        `Nodes: ${s.node_ids.join(", ") || "—"} · Reuse: ${s.reuse}`,
+        "",
+        "Acceptance criteria:",
+        ...s.acceptance_criteria.map((a) => `- [ ] ${a}`),
+        "",
+        "Required evidence:",
+        ...s.required_evidence.map((e) => `- [ ] ${e}`),
+        ...(s.data_contracts.trim() ? ["", "```ts", s.data_contracts.trim(), "```"] : []),
+      ].join("\n")),
+      "",
+      "_Proposal only: nothing is built until someone reacts ✅ on a story in Rowboat._",
+    ].join("\n");
+
+    const spaceId = await this.digestSpace();
+    const root = ((await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, {
+      body: [
+        `🗓️ **Sprint proposal — ${session.id}: ${session.builds}** (week ${week})`,
+        `**Goal:** ${sprint.goal}`,
+        `${stories.filter((s) => s.moscow === "Must").length} Must · ${stories.filter((s) => s.moscow === "Should").length} Should · ${stories.filter((s) => s.moscow === "Could").length} Could — full proposal in the space file \`${file}\`.`,
+        "React ✅ on a story in this thread to dispatch it as a build issue.",
+      ].join("\n"),
+      summary: `Sprint proposal for ${session.id}: ${stories.length} stories — react ✅ to dispatch`,
+      actingMode: "direct",
+    })) as { message: { id: string } }).message;
+
+    await this.harbor("POST", `/v1/spaces/${spaceId}/assets`, {
+      path: file, newContent: md, reason: `Sprint proposal for ${session.id} (week ${week}) · thread:${root.id}`, actingMode: "direct",
+    }).catch((err) => log.push(`space file failed (${String(err).slice(0, 120)}); proposal is in the thread and the repo`));
+    if (this.env.INTAKE_GH_TOKEN) {
+      await this.putFile(this.knowledgeRepo(), file, () => md, `Sprint proposal ${session.id} ${week}`).catch((err) => log.push(`repo copy failed: ${String(err).slice(0, 120)}`));
+    }
+
+    for (const [i, s] of stories.entries()) {
+      const id = `sprint:${week}:${session.id}:${i + 1}`;
+      const spec: Spec = {
+        title: s.title, kind: "story", lane: s.lane, priority: s.moscow === "Must" ? "P0" : s.moscow === "Should" ? "P1" : "P2",
+        session: session.id, node_ids: s.node_ids, effort: s.effort, description: s.user_story, acceptance: s.acceptance_criteria,
+        evidence: s.required_evidence, reuse: s.reuse, ...(s.data_contracts.trim() ? { contracts: s.data_contracts.trim() } : {}),
+        source: `Sprint proposal \`${file}\` (week ${week}), synthesized from ${rows.length} intake card(s).`,
+      };
+      const body = [
+        `**${s.moscow} · ${s.lane === "ui" ? "UI lane" : "Engine lane"} · effort ${s.effort}** — **${s.title}**`,
+        s.user_story,
+        "",
+        ...s.acceptance_criteria.map((a) => `- [ ] ${a}`),
+        s.node_ids.length ? `\nNodes: ${s.node_ids.join(", ")} · Reuse: ${s.reuse}` : `\nReuse: ${s.reuse}`,
+        "\n✅ react to dispatch",
+      ].join("\n");
+      const msg = ((await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: root.id, body, actingMode: "direct" })) as { message: { id: string } }).message;
+      this.ctx.storage.sql.exec(
+        "INSERT OR REPLACE INTO items (id, source, url, title, author, created_at, status, priority, card, spec, wsjf, milestone, space_id, message_id, root_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        id, "sprint", file, s.title, "", Date.now(), "posted", spec.priority, "{}", JSON.stringify(spec), null, session.id, spaceId, msg.id, root.id,
+      );
+    }
+    if (this.env.GOOGLE_SA_JSON && this.env.NOTEBOOK_DOC_ID) await this.appendDoc(`\n\n===== Sprint proposal ${session.id} · ${week} =====\n${md}\n`).catch(() => {});
+    log.push(`weekly: proposed ${stories.length} stor${stories.length === 1 ? "y" : "ies"} → ${file}`);
+  }
+
+  // ── approvals → GOAL.md issues in the build repo ───────────────────────────
 
   private async checkApprovals(log: string[]): Promise<void> {
     if (!this.env.AGENT_KEY || !this.env.AGENT_ORG || !this.env.INTAKE_GH_TOKEN) return;
-    const cutoff = Date.now() - 21 * 86_400_000;
     const rows = this.ctx.storage.sql.exec(
-      "SELECT DISTINCT space_id, root_id FROM items WHERE status = 'posted' AND created_at > ? AND root_id IS NOT NULL", cutoff,
+      "SELECT DISTINCT space_id, root_id FROM items WHERE status = 'posted' AND created_at > ? AND root_id IS NOT NULL", Date.now() - 21 * 86_400_000,
     ).toArray();
     for (const r of rows) {
       const thread = (await this.harbor("GET", `/v1/spaces/${r.space_id}/threads/${r.root_id}?limit=200`)) as { messages: Msg[] };
@@ -1336,40 +1680,76 @@ export class IntakeBrain extends DurableObject<Env> {
     return (m.reactions ?? []).some((r) => APPROVE.has(r.emoji) && r.memberIds.some((id) => id !== me));
   }
 
+  /** Issue body in the shape of the Nexus GOAL.md template (docs/templates/GOAL.md). */
+  goalBody(spec: Spec, mention: boolean): string {
+    const limits = { S: ["4", "20 min", "$1.00"], M: ["8", "45 min", "$3.00"], L: ["12", "90 min", "$6.00"] }[spec.effort] ?? ["8", "45 min", "$3.00"];
+    return [
+      `# GOAL — ${spec.title}`,
+      "",
+      `> Bounded run dispatched from Rowboat (harbor-edge intake). Session **${spec.session}** · lane **${spec.lane}** · ${spec.priority}${spec.wsjf !== undefined ? ` · WSJF ${spec.wsjf} (${spec.scoreVersion}, advisory)` : ""}.`,
+      "",
+      "## Task",
+      spec.description,
+      "",
+      `- Mission: \`${spec.session}\` (MVP session, shell/src/data/mvp.ts)`,
+      `- Nodes: ${spec.node_ids.length ? spec.node_ids.map((n) => `\`${n}\``).join(", ") : "none named; check architecture/nodes.yaml before adding one"}`,
+      `- Reuse choice (ADR-0012): ${spec.reuse}`,
+      "",
+      "## Acceptance criteria",
+      ...spec.acceptance.map((a) => `- [ ] ${a}`),
+      "",
+      "## Required evidence",
+      ...(spec.evidence.length ? spec.evidence : ["Test output for each criterion", "Screenshot or URL + status of the visible proof"]).map((e) => `- [ ] ${e}`),
+      ...(spec.contracts ? ["", "## Data contracts", "```ts", spec.contracts, "```"] : []),
+      "",
+      "## Limits",
+      "| Limit | Value |",
+      "|---|---|",
+      `| Max iterations | ${limits[0]} |`,
+      `| Max runtime | ${limits[1]} |`,
+      `| Spend limit | ${limits[2]} |`,
+      "| Max retries on error | 2 |",
+      "",
+      "## Stop conditions",
+      "- `complete` — every criterion above has its evidence attached",
+      "- `continue` — not done, within limits",
+      "- `blocked` — needs information or approval: Connor",
+      "- `budget_exhausted` — a limit above was hit",
+      "",
+      "## Out of scope",
+      "- Deploying to production (deploys only via `.github/workflows/shell.yml` on `main` after review)",
+      "- Editing `docs/01-sources/artifacts/` or hand-editing `docs/02-architecture/system-map.md`",
+      "- Flipping `verified` or upgrading any node `status` without a live read-back",
+      "",
+      "## Handoff note",
+      "Write it in the PR description at every stop: Changed · Passed (with evidence links) · Remains · Next action.",
+      "",
+      "## Source",
+      spec.source,
+      ...(mention
+        ? ["", "---", "@claude run this GOAL. Follow CLAUDE.md: `npm run check` must exit 0 (and `npm test`, `npm run build`, `npm run verify:bundle` in `shell/` if you touch it). Open a PR; never mark your own work complete — attach the evidence."]
+        : []),
+    ].join("\n");
+  }
+
   private async promote(itemId: string, log: string[]): Promise<void> {
     if (this.promoting.has(itemId) || !this.env.INTAKE_GH_TOKEN) return;
     this.promoting.add(itemId);
     try {
       const row = this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ? AND status = 'posted'", itemId).toArray()[0];
-      if (!row) return;
-      const card = JSON.parse(String(row.card)) as Card;
-      const body = [
-        `**${card.proposal_kind[0]!.toUpperCase() + card.proposal_kind.slice(1)}** · ${card.priority} · owner: ${card.owner}`,
-        "",
-        card.proposal_description,
-        "",
-        "### Acceptance criteria",
-        ...card.acceptance_criteria.map((a) => `- [ ] ${a}`),
-        "",
-        "### Source",
-        `${row.source}: [${cell(String(row.title))}](${row.url})${row.author ? ` · ${cell(String(row.author))}` : ""}`,
-        "",
-        card.summary,
-        "",
-        ...card.insights.map((i) => `- ${i}`),
-        "",
-        "---",
-        "@claude please implement this. Read AGENTS.md first: the owner works only from a phone, keep the change small, and open a PR with a one-line \"how to verify from the phone\" note.",
-      ].join("\n");
-      const labels = ["intake", card.priority.toLowerCase(), card.owner.toLowerCase()];
-      const issue = (await this.gh("POST", `/repos/${this.repo()}/issues`, { title: card.proposal_title, body, labels }).catch((err) => {
+      if (!row || !row.spec) return;
+      const spec = JSON.parse(String(row.spec)) as Spec;
+      const builder = (spec.lane === "ui" ? this.env.UI_BUILDER : this.env.ENGINE_BUILDER) || "claude";
+      const labels = ["intake", spec.priority.toLowerCase(), spec.session.toLowerCase(), `lane:${spec.lane}`];
+      const payload = { title: spec.title, body: this.goalBody(spec, builder === "claude"), labels };
+      const issue = (await this.gh("POST", `/repos/${this.repo()}/issues`, payload).catch((err) => {
         if (!String(err).includes("422")) throw err;
-        return this.gh("POST", `/repos/${this.repo()}/issues`, { title: card.proposal_title, body }); // labels refused: file it bare
+        return this.gh("POST", `/repos/${this.repo()}/issues`, { title: payload.title, body: payload.body }); // labels refused: file it bare
       })) as { number: number; html_url: string };
       this.ctx.storage.sql.exec("UPDATE items SET status = 'promoted', issue = ? WHERE id = ?", issue.number, itemId);
       await this.harbor("POST", `/v1/spaces/${row.space_id}/messages`, {
         threadRoot: row.root_id,
-        body: `📌 **${cell(card.proposal_title)}** → [issue #${issue.number}](${issue.html_url}). Claude Code will open a PR there for you to review.`,
+        body: `📌 **${cell(spec.title)}** → [issue #${issue.number}](${issue.html_url}) in ${this.repo().split("/")[1]}. ${builder === "claude" ? "Claude Code will open a PR there for review." : "Waiting for its builder to pick it up."}`,
         actingMode: "direct",
       }).catch(() => {});
       log.push(`promoted ${itemId} → #${issue.number}`);
@@ -1492,8 +1872,13 @@ export class IntakeBrain extends DurableObject<Env> {
     return text ? JSON.parse(text) : {};
   }
 
+  /** Where approved builds become issues, and where the MVP plan is read from. */
   private repo(): string {
-    return this.env.INTAKE_GH_REPO || "connordmcneely96/harbor-edge";
+    return this.env.INTAKE_GH_REPO || "connordmcneely96/Nexus-Prime-AI-OS";
+  }
+  /** Where knowledge/ (digest, inbox notes, context.md) and sprint copies live. */
+  private knowledgeRepo(): string {
+    return this.env.KNOWLEDGE_GH_REPO || "connordmcneely96/harbor-edge";
   }
 
   private async gh(method: string, path: string, body?: unknown): Promise<unknown> {
@@ -1511,17 +1896,17 @@ export class IntakeBrain extends DurableObject<Env> {
     return text ? JSON.parse(text) : {};
   }
 
-  private async putFile(path: string, update: (prev: string | null) => string, message: string): Promise<void> {
+  private async putFile(repo: string, path: string, update: (prev: string | null) => string, message: string): Promise<void> {
     let prev: string | null = null;
     let sha: string | undefined;
     try {
-      const f = (await this.gh("GET", `/repos/${this.repo()}/contents/${path}`)) as { content: string; sha: string };
+      const f = (await this.gh("GET", `/repos/${repo}/contents/${path}`)) as { content: string; sha: string };
       prev = fromB64(f.content);
       sha = f.sha;
     } catch (err) {
       if (!String(err).includes("404")) throw err;
     }
-    await this.gh("PUT", `/repos/${this.repo()}/contents/${path}`, { message, content: b64(update(prev)), ...(sha ? { sha } : {}) });
+    await this.gh("PUT", `/repos/${repo}/contents/${path}`, { message, content: b64(update(prev)), ...(sha ? { sha } : {}) });
   }
 }
 HARBOR_EOF
@@ -1601,6 +1986,9 @@ sed -i.bak \
   -e "s|^INBOX_SPACE = \"inbox\"|INBOX_SPACE = \"$(esc "${INBOX_SPACE:-inbox}")\"|" \
   -e "s|^DIGEST_SPACE = \"\"|DIGEST_SPACE = \"$(esc "${DIGEST_SPACE:-}")\"|" \
   -e "s|^INTAKE_GH_REPO = \"\"|INTAKE_GH_REPO = \"$(esc "${INTAKE_GH_REPO:-}")\"|" \
+  -e "s|^KNOWLEDGE_GH_REPO = \"\"|KNOWLEDGE_GH_REPO = \"$(esc "${KNOWLEDGE_GH_REPO:-}")\"|" \
+  -e "s|^ENGINE_BUILDER = \"claude\"|ENGINE_BUILDER = \"$(esc "${ENGINE_BUILDER:-claude}")\"|" \
+  -e "s|^UI_BUILDER = \"claude\"|UI_BUILDER = \"$(esc "${UI_BUILDER:-claude}")\"|" \
   -e "s|^X_CLIENT_ID = \"\"|X_CLIENT_ID = \"$(esc "${X_CLIENT_ID:-}")\"|" \
   -e "s|^NOTEBOOK_DOC_ID = \"\"|NOTEBOOK_DOC_ID = \"$(esc "${NOTEBOOK_DOC_ID:-}")\"|" \
   wrangler.toml && rm -f wrangler.toml.bak

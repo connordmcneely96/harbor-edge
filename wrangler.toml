@@ -54,6 +54,9 @@ YT_CHANNELS = ""
 INBOX_SPACE = "inbox"
 DIGEST_SPACE = ""
 INTAKE_GH_REPO = ""
+KNOWLEDGE_GH_REPO = ""
+ENGINE_BUILDER = "claude"
+UI_BUILDER = "claude"
 X_CLIENT_ID = ""
 NOTEBOOK_DOC_ID = ""
 
@@ -103,9 +106,10 @@ class_name = "AgentBrain"
 name = "INTAKE"
 class_name = "IntakeBrain"
 
-# Daily intake at 13:00 UTC = 7am Central (standard time; 8am during daylight time).
+# Daily intake at 13:00 UTC = 7am Central (8am during daylight time).
+# Weekly sprint proposal Monday 01:00 UTC = Sunday 7pm Central (8pm daylight). Keep in sync with WEEKLY_CRON.
 [triggers]
-crons = ["0 13 * * *"]
+crons = ["0 13 * * *", "0 1 * * 1"]
 
 # Workers AI: the agent's default model (free daily allowance on this account).
 [ai]

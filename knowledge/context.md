@@ -5,7 +5,10 @@ The intake reads this file before judging each saved video, post or link. Edit i
 ## Who we are
 Two founders building from our phones with AI agents (Claude, Gemini, ChatGPT). Engine = Creator A (backend, agents, infra). UI = Creator B (canvas, mobile UX).
 
-## Current sprint (sprint 01 — MVP)
+## Where builds land
+Approved items become GOAL.md issues in **Nexus-Prime-AI-OS**. The intake reads the MVP sessions, progress and registry from that repo automatically, so this file only needs what the repo doesn't say.
+
+## This workspace (harbor-edge)
 A shared Rowboat Spaces workspace (self-hosted Harbor on Cloudflare, repo harbor-edge) where we and our agents:
 - talk in Spaces and @mention agents that reply in threads
 - point agents at GitHub repos and review their PRs and artifacts on mobile

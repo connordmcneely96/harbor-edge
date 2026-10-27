@@ -65,7 +65,7 @@ Your part:
 ## Day to day
 
 - **Redeploy:** Actions → Deploy Harbor → Run workflow.
-- **Knowledge → sprints (automatic):** every morning the intake reads your Nexus Inbox YouTube playlist, X bookmarks and Rowboat #inbox links, asks Gemini what's useful, and posts a digest in Rowboat. React ✅ on a card → GitHub issue → Claude Code opens a PR. Run it now: `https://<APEX_DOMAIN>/_intake/run?key=<HARBOR_INTERNAL_KEY>`; check it: `/_intake/status?key=…`.
+- **Knowledge → Nexus Prime builds (automatic):** each morning the intake reads your Nexus Inbox playlist, X bookmarks and #inbox links, scores each against the current Nexus MVP session, and posts a digest in Rowboat. Sunday evening it proposes the next sprint (Space file `sprints/<week>-<session>.md`). React ✅ on any card or story → a GOAL.md issue in Nexus-Prime-AI-OS → Claude Code opens a PR. Run now: `/_intake/run` or `/_intake/sprint` on `https://<APEX_DOMAIN>` with `?key=<HARBOR_INTERNAL_KEY>`; check `/_intake/status?key=…`.
 - **Knowledge → sprints (by hand):** see [`knowledge/README.md`](knowledge/README.md).
 - **Sprint plan:** [`sprints/sprint-01-mvp.md`](sprints/sprint-01-mvp.md).
 - **AI agents working in this repo:** read [`AGENTS.md`](AGENTS.md).

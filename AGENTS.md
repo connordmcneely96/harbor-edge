@@ -12,7 +12,7 @@ The deployment of Rowboat's Harbor (Spaces server) and Spaces web app to Cloudfl
 | `.github/workflows/deploy.yml` | The only way things get deployed. Manual trigger, target `both` / `harbor` / `web`. |
 | `setup.sh` | Builds the Harbor container and deploys the edge Worker. It **embeds** copies of `wrangler.toml`, `src/worker.ts`, `package.json` and `tsconfig.json`. |
 | `deploy-web.sh` | Builds `rowboat/apps/x/apps/renderer` (`build:web`) and serves it from Workers static assets. |
-| `src/intake.ts` | Daily knowledge intake (cron 13:00 UTC): YouTube playlists/channels, X bookmarks and Rowboat #inbox links → Gemini cards → Rowboat digest, `knowledge/`, optional NotebookLM Google Doc. A person's ✅ on a card opens a GitHub issue that mentions @claude. Routes under `/_intake/*` on the apex (key = HARBOR_INTERNAL_KEY). |
+| `src/intake.ts` | Knowledge intake for NEXUS Prime. Daily (13:00 UTC): YouTube/X/#inbox → Gemini cards mapped to the Nexus-Prime-AI-OS MVP sessions (`shell/src/data/mvp.ts`, `progress/`) and registry nodes, priority from the pinned `SCORE_VERSION` rule in code → Rowboat digest + `knowledge/`. Weekly (Mon 01:00 UTC): a sprint proposal for the current session as a Space file + ✅-able stories. A person's ✅ files a GOAL.md issue in Nexus-Prime-AI-OS. Routes `/_intake/{status,run,sprint,x/login}` (key = HARBOR_INTERNAL_KEY). |
 | `.github/workflows/claude.yml` | Claude Code builds issues that mention @claude (needs ANTHROPIC_API_KEY). |
 | `knowledge/context.md` | What the intake judges priority against. Keep it current. |
 | `src/worker.ts`, `src/agent.ts`, `wrangler.toml` | Reference copies of what `setup.sh` writes. `agent.ts` is the group's own agent (answers @mentions; Workers AI, or Gemini when `GEMINI_API_KEY` is set). |
