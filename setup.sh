@@ -23,7 +23,7 @@
 #   YT_PLAYLISTS YT_CHANNELS INBOX_SPACE DIGEST_SPACE INTAKE_GH_REPO INTAKE_GH_TOKEN
 #   X_CLIENT_ID X_CLIENT_SECRET NOTEBOOK_DOC_ID GOOGLE_SA_JSON   knowledge intake (src/intake.ts)
 #   WORK_DIR               default: ./harbor-edge
-#   ROWBOAT_REF            git ref to deploy, default: main
+#   ROWBOAT_REF            rowboat commit SHA (pinned in harbor.config.env) or ref; default: main
 #   SKIP_DNS=1             don't create proxied DNS records
 set -euo pipefail
 
@@ -87,14 +87,30 @@ fi
 # ── 3. Clone rowboat ────────────────────────────────────────────────────────
 mkdir -p "$WORK_DIR/src"
 cd "$WORK_DIR"
-if [[ -d rowboat/.git ]]; then
-  log "Updating rowboat ($ROWBOAT_REF)"
-  git -C rowboat fetch --depth 1 origin "$ROWBOAT_REF" && git -C rowboat checkout -q FETCH_HEAD
+if [[ ! -d rowboat/.git ]]; then
+  log "Fetching rowboatlabs/rowboat ($ROWBOAT_REF)"
+  git init -q rowboat && git -C rowboat remote add origin https://github.com/rowboatlabs/rowboat.git
 else
-  log "Cloning rowboatlabs/rowboat ($ROWBOAT_REF)"
-  git clone --depth 1 --branch "$ROWBOAT_REF" https://github.com/rowboatlabs/rowboat.git rowboat
+  log "Updating rowboat ($ROWBOAT_REF)"
 fi
-[[ -f rowboat/apps/harbor/Dockerfile ]] || die "rowboat/apps/harbor/Dockerfile not found — repo layout changed?"
+# Fetch by ref so a full commit SHA works as well as a branch or tag.
+git -C rowboat fetch -q --depth 1 origin "$ROWBOAT_REF" || die "can't fetch rowboat at $ROWBOAT_REF"
+git -C rowboat checkout -q --force FETCH_HEAD
+# Contract check: everything this deploy relies on must exist at the pinned commit.
+rowboat_contract() {
+  local missing=0 p
+  for p in apps/harbor/Dockerfile apps/harbor/packages/protocol apps/harbor/examples/echo-agent.mjs apps/x/apps/renderer/package.json; do
+    [[ -e "rowboat/$p" ]] || { warn "rowboat contract: $p is missing at $ROWBOAT_REF"; missing=1; }
+  done
+  grep -q '"build:web"' rowboat/apps/x/apps/renderer/package.json 2>/dev/null || { warn "rowboat contract: renderer has no build:web script"; missing=1; }
+  if [[ "$ROWBOAT_REF" =~ ^[0-9a-f]{40}$ && "$(git -C rowboat rev-parse HEAD)" != "$ROWBOAT_REF" ]]; then
+    warn "rowboat contract: checked out $(git -C rowboat rev-parse HEAD), expected $ROWBOAT_REF"; missing=1
+  fi
+  [[ "$ROWBOAT_REF" =~ ^[0-9a-f]{40}$ ]] || warn "ROWBOAT_REF=$ROWBOAT_REF is not a commit SHA — this deploy is not pinned"
+  [[ $missing -eq 0 ]] || die "rowboat at $ROWBOAT_REF breaks the deploy contract — keep the previous ROWBOAT_REF"
+  log "rowboat contract OK at $(git -C rowboat rev-parse --short HEAD)"
+}
+rowboat_contract
 ROWBOAT_SHA="$(git -C rowboat rev-parse --short HEAD)"
 
 # ── 4. Write project files ──────────────────────────────────────────────────

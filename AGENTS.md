@@ -28,7 +28,8 @@ The deployment of Rowboat's Harbor (Spaces server) and Spaces web app to Cloudfl
 5. **Don't put Cloudflare Access in front of `/mcp`, `/v1/live`, `/.well-known/*` or `/oauth/*`.** Mobile MCP clients can't complete an Access login.
 6. **`WEB_DOMAIN` must not be a subdomain of `APEX_DOMAIN`.** Harbor would read it as an org slug.
 7. Wire types come from `rowboat/apps/harbor/packages/protocol`. Import them; don't redeclare.
-8. Keep each change small and in a PR with a one-line "how to verify from the phone" note.
+8. **Rowboat is pinned** by commit SHA (`ROWBOAT_REF` in `harbor.config.env`). Upgrade it in a PR; `rowboat_contract` in `setup.sh` and `deploy-web.sh` must pass at the new commit.
+9. Keep each change small and in a PR with a one-line "how to verify from the phone" note.
 
 ## Verifying without a computer
 
