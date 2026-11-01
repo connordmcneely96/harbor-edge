@@ -80,6 +80,7 @@ jobs:
           X_CLIENT_SECRET: ${{ secrets.X_CLIENT_SECRET }}
           GOOGLE_SA_JSON: ${{ secrets.GOOGLE_SA_JSON }}
           GITHUB_WEBHOOK_SECRET: ${{ secrets.GITHUB_WEBHOOK_SECRET }}
+          CF_AIG_TOKEN: ${{ secrets.CF_AIG_TOKEN }}
           WORK_DIR: ${{ github.workspace }}/build
         run: bash setup.sh
 

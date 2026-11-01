@@ -16,17 +16,16 @@
  * control the intake and build dispatch (630W). Anyone may pause; resume needs a
  * person listed in HARBOR_ADMINS (member ids or display names) when that is set.
  *
- * The model is Workers AI (free daily allowance) unless GEMINI_API_KEY is set,
- * then Gemini. Whoever owns this Cloudflare / Google account pays; the person
- * who @mentions the agent pays nothing.
+ * The model is Workers AI through AI Gateway (src/models.ts, route "lld.answer"):
+ * team threads are private, so they never go to Gemini's free tier (632B). The
+ * reply counts against the agent's weekly cap (AGENT_WEEKLY_USD).
  */
 import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
 import type { Env } from "./worker";
+import { BudgetError, route, workersAI } from "./models";
 
 const INSTANCE = "harbor-primary";
-const DEFAULT_WORKERS_AI_MODEL = "@cf/google/gemma-4-26b-a4b-it";
-const DEFAULT_GEMINI_MODEL = "gemini-3.8-flash";
 const THREAD_WINDOW = 40;
 const STALE_WORKING_MS = 10 * 60_000;
 
@@ -188,33 +187,23 @@ export class AgentBrain extends DurableObject<Env> {
 
   // ── model ──────────────────────────────────────────────────────────────────
 
+  /** Team threads are private, so replies always run on Workers AI through AI Gateway (632B), never Gemini's free tier. */
   private async complete(system: string, history: ChatTurn[]): Promise<string> {
-    if (this.env.GEMINI_API_KEY) return this.gemini(system, history);
-    const model = this.env.AGENT_MODEL || DEFAULT_WORKERS_AI_MODEL;
-    const out = (await this.env.AI.run(model as Parameters<Ai["run"]>[0], {
-      messages: [{ role: "system", content: system }, ...history],
-      max_tokens: 1200,
-    } as never)) as { response?: string; choices?: { message?: { content?: string } }[] };
-    return out.response ?? out.choices?.[0]?.message?.content ?? "";
-  }
-
-  private async gemini(system: string, history: ChatTurn[]): Promise<string> {
-    const model = this.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
-    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-goog-api-key": this.env.GEMINI_API_KEY! },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: system }] },
-        contents: history.map((t) => ({ role: t.role === "assistant" ? "model" : "user", parts: [{ text: t.content }] })),
-        generationConfig: { maxOutputTokens: 1200 },
-      }),
-    });
-    const json = (await res.json()) as {
-      candidates?: { content?: { parts?: { text?: string }[] } }[];
-      error?: { message?: string };
-    };
-    if (!res.ok) throw new Error(`Gemini ${res.status}: ${json.error?.message ?? "request failed"}`);
-    return (json.candidates?.[0]?.content?.parts ?? []).map((p) => p.text ?? "").join("");
+    const r = route("lld.answer", this.env);
+    const intake = this.env.INTAKE.get(this.env.INTAKE.idFromName("intake"));
+    try {
+      await intake.spendCheck(r.agent);
+    } catch (err) {
+      return `I'm out of model budget for this week (${String((err as Error).message).replace(/^.*?: /, "")}). Raise AGENT_WEEKLY_USD in harbor.config.env or wait for Monday.`;
+    }
+    try {
+      const out = await workersAI(this.env, r, [{ role: "system", content: system }, ...history], 1200);
+      await intake.spendRecord(r.agent, out.usd);
+      return out.text;
+    } catch (err) {
+      if (err instanceof BudgetError) return "AI Gateway's spend limit was reached, so I can't answer right now.";
+      throw err;
+    }
   }
 
   // ── Harbor ─────────────────────────────────────────────────────────────────

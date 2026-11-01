@@ -64,6 +64,14 @@ NOTEBOOK_DOC_ID = ""
 MAX_OPEN_PER_LANE = "2"
 INTAKE_DAILY_CAP = "15"
 HARBOR_ADMINS = ""
+# Model routing (src/models.ts): the AI Gateway every Workers AI call goes through ("off" to bypass),
+# optional model overrides, and weekly USD caps per agent. CF_ACCOUNT_ID lets Gemini go through
+# the gateway too once the CF_AIG_TOKEN secret is set.
+AI_GATEWAY = "default"
+SCORE_MODEL = ""
+SPRINT_MODEL = ""
+AGENT_WEEKLY_USD = "intake:3,sprint:2,lld:2"
+CF_ACCOUNT_ID = "__CF_ACCOUNT_ID__"
 
 # Secrets, set with `wrangler secret put` or `wrangler secret bulk` and never kept in this file:
 #   DATABASE_URL            Neon *pooled* connection string (…-pooler.….neon.tech, sslmode=require)
@@ -74,6 +82,7 @@ HARBOR_ADMINS = ""
 #   AGENT_KEY               the group agent's rbk_ key (optional; agent off without it)
 #   GEMINI_API_KEY          use Gemini instead of Workers AI for the agent; required for intake
 #   GITHUB_WEBHOOK_SECRET   shared secret for the build repo's webhook to /_github/hook (status back to Rowboat)
+#   CF_AIG_TOKEN            AI Gateway token, so Gemini (public text only) also goes through the gateway (optional)
 #   INTAKE_GH_TOKEN         fine-grained GitHub token (contents + issues on the repo) for intake
 #   X_CLIENT_SECRET         X app's OAuth 2.0 client secret (only for a confidential X app)
 #   GOOGLE_SA_JSON          Google service account key JSON, to append to the NotebookLM Doc
