@@ -79,6 +79,7 @@ jobs:
           INTAKE_GH_TOKEN: ${{ secrets.INTAKE_GH_TOKEN }}
           X_CLIENT_SECRET: ${{ secrets.X_CLIENT_SECRET }}
           GOOGLE_SA_JSON: ${{ secrets.GOOGLE_SA_JSON }}
+          GITHUB_WEBHOOK_SECRET: ${{ secrets.GITHUB_WEBHOOK_SECRET }}
           WORK_DIR: ${{ github.workspace }}/build
         run: bash setup.sh
 
