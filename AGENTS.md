@@ -38,6 +38,13 @@ The deployment of Rowboat's Harbor (Spaces server) and Spaces web app to Cloudfl
 - **Status back:** the build repo sends webhooks to `https://<APEX_DOMAIN>/_github/hook` (secret `GITHUB_WEBHOOK_SECRET`; events: Issues, Pull requests, Check suites, Workflow runs). Harbor verifies the HMAC signature, ignores duplicates and other repos, and posts PR opened, checks passed/failed (once per commit), merged/closed into the card's thread. A failed Claude builder run posts an alert in the digest channel. PRs are matched to cards by `Closes #<issue>` in the PR body or a `issue-<n>` branch name.
 - **One ID:** each card's Harbor ID is shown on the card, in the GOAL issue header and marker, and on every status line.
 
+## Models (src/models.ts, router-v1 — 632A/632B)
+
+- Pinned code picks the model per job: `intake.read` (public item → summary; Gemini if GEMINI_API_KEY, else Workers AI), `intake.score` and `sprint.plan` (carry the plan and notes → Workers AI), `lld.answer` (team threads → Workers AI). Change a route or model → bump `ROUTER_VERSION`.
+- **Data rule:** Gemini's free tier may train on prompts, so it only receives public source text; `geminiPublic()` refuses any route marked private. The plan, people's notes and threads go only to Workers AI.
+- Every Workers AI call goes through AI Gateway (`AI_GATEWAY`, default `default`, auto-created) with `{agent, task, router, data}` metadata. Gemini goes through the gateway too when the `CF_AIG_TOKEN` secret is set.
+- Weekly caps per agent (`AGENT_WEEKLY_USD`, list prices × reported tokens) are kept in the intake Durable Object's `spend` table; `/_intake/status` shows this week's spend. A gateway spend limit (HTTP 429) or a used-up cap stops the agent cleanly and says so.
+
 ## Verifying without a computer
 
 - `https://<APEX_DOMAIN>/healthz` → `{"ok":true}`

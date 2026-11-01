@@ -78,6 +78,14 @@ export interface Env {
   MAX_OPEN_PER_LANE?: string;
   INTAKE_DAILY_CAP?: string;
   HARBOR_ADMINS?: string;
+
+  // H1 step 2 (632A/632B): model routing through AI Gateway, weekly caps per agent
+  AI_GATEWAY?: string;
+  SCORE_MODEL?: string;
+  SPRINT_MODEL?: string;
+  AGENT_WEEKLY_USD?: string;
+  CF_ACCOUNT_ID?: string;
+  CF_AIG_TOKEN?: string;
 }
 
 /** Harbor holds its live hub in memory, so every request goes to one instance. */
