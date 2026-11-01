@@ -169,7 +169,7 @@ export class AgentBrain extends DurableObject<Env> {
         let reply: string;
         if (cmd === "status") reply = await intake.statusLine();
         else if (cmd === "resume" && !this.mayResume(inv.trigger.authorId, who)) reply = `Only ${this.env.HARBOR_ADMINS} can resume Harbor. It stays paused.`;
-        else if (cmd === "run") reply = !this.mayResume(inv.trigger.authorId, who) ? `Only ${this.env.HARBOR_ADMINS} can start an intake run.` : await intake.runNow(who);
+        else if (cmd === "run") reply = !this.mayResume(inv.trigger.authorId, who) ? `Only ${this.env.HARBOR_ADMINS} can start an intake run.` : await intake.runNow(who, spaceId, threadRootId);
         else reply = await intake.setPaused(cmd === "pause", who);
         await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body: reply, actingMode: "direct" });
         return void (await this.report(inv.id, { state: "done" }));
