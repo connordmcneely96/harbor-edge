@@ -259,9 +259,10 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /** Cron and the /_intake routes: queue a job; the alarm does the work. */
   /** "@LLD Agent run intake": start the daily run now (no key link needed). */
-  async runNow(who: string): Promise<string> {
+  async runNow(who: string, spaceId?: string, rootId?: string): Promise<string> {
     const paused = await this.paused();
     if (paused) return `Harbor is paused (by ${paused.by}), so intake won't run. Say resume first.`;
+    if (spaceId && rootId) await this.ctx.storage.put("runReply", { spaceId, rootId });
     await this.schedule("daily");
     const inbox = this.env.INBOX_SPACE || "inbox";
     return `▶️ Intake run started by ${who}. New links from #${inbox} (and any connected sources) show up as cards in #${this.env.DIGEST_SPACE || "team"} in a few minutes. Nothing new to read → no cards.`;
@@ -295,6 +296,13 @@ export class IntakeBrain extends DurableObject<Env> {
         console.error(JSON.stringify({ msg: `intake ${job} failed`, error: String(err) }));
       }
       await this.ctx.storage.put(job === "weekly" ? "lastSprint" : "lastRun", { at: new Date(started).toISOString(), ms: Date.now() - started, log: log.slice(-40) });
+      // A run started from chat reports back in that thread, so "no cards" always comes with a reason.
+      const reply = job === "daily" ? await this.ctx.storage.get<{ spaceId: string; rootId: string }>("runReply") : undefined;
+      if (reply) {
+        await this.ctx.storage.delete("runReply");
+        const lines = log.filter((l) => !/^approvals?:/i.test(l)).slice(-12).map((l) => `- ${l.slice(0, 220)}`);
+        await this.say(reply.spaceId, reply.rootId, `🧾 Intake run finished in ${Math.round((Date.now() - started) / 1000)}s:\n${lines.join("\n") || "- nothing to report"}`).catch(() => {});
+      }
     }
   }
 
@@ -572,7 +580,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const name = (this.env.INBOX_SPACE || "inbox").toLowerCase();
     const { spaces } = (await this.harbor("GET", "/v1/spaces")) as { spaces: { id: string; name: string; kind: string }[] };
     const inbox = spaces.find((s) => s.kind !== "direct" && s.name.toLowerCase().replace(/^#/, "") === name);
-    if (!inbox) return;
+    if (!inbox) return void log.push(`inbox: no channel named #${name} (create it and post links there)`);
     const me = await this.me();
     const cursorKey = `inbox-cursor:${inbox.id}`;
     const after = (await this.ctx.storage.get<number>(cursorKey)) ?? 0;
