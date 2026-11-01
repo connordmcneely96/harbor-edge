@@ -12,7 +12,7 @@
  * A failed kick is caught by the next one; a 2-minute alarm re-sweeps once
  * after each kick as a safety net.
  *
- * Commands (no model call): "pause", "resume" and "status" (also "harbor pause" etc.)
+ * Commands (no model call): "pause", "resume", "status" and "run intake" (also "harbor pause" etc.)
  * control the intake and build dispatch (630W). Anyone may pause; resume needs a
  * person listed in HARBOR_ADMINS (member ids or display names) when that is set.
  *
@@ -61,7 +61,7 @@ function withoutSelf(body: string, selfName = ""): string {
 }
 
 /** "@LLD Agent pause please" → "pause". Only a message that is just the command counts. */
-export function command(body: string, selfName = ""): "pause" | "resume" | "status" | null {
+export function command(body: string, selfName = ""): "pause" | "resume" | "status" | "run" | null {
   let text = withoutSelf(body, selfName);
   text = text
     .replace(/[^a-z ]/gi, " ")
@@ -69,6 +69,7 @@ export function command(body: string, selfName = ""): "pause" | "resume" | "stat
     .replace(/\b(harbor|please|now)\b/g, " ")
     .trim()
     .replace(/\s+/g, " ");
+  if (text === "run" || text === "run intake" || text === "intake" || text === "intake run") return "run";
   return text === "pause" || text === "resume" || text === "status" ? text : null;
 }
 
@@ -168,6 +169,7 @@ export class AgentBrain extends DurableObject<Env> {
         let reply: string;
         if (cmd === "status") reply = await intake.statusLine();
         else if (cmd === "resume" && !this.mayResume(inv.trigger.authorId, who)) reply = `Only ${this.env.HARBOR_ADMINS} can resume Harbor. It stays paused.`;
+        else if (cmd === "run") reply = !this.mayResume(inv.trigger.authorId, who) ? `Only ${this.env.HARBOR_ADMINS} can start an intake run.` : await intake.runNow(who);
         else reply = await intake.setPaused(cmd === "pause", who);
         await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body: reply, actingMode: "direct" });
         return void (await this.report(inv.id, { state: "done" }));

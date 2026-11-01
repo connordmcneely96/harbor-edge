@@ -258,6 +258,15 @@ export class IntakeBrain extends DurableObject<Env> {
   // ── entry points ───────────────────────────────────────────────────────────
 
   /** Cron and the /_intake routes: queue a job; the alarm does the work. */
+  /** "@LLD Agent run intake": start the daily run now (no key link needed). */
+  async runNow(who: string): Promise<string> {
+    const paused = await this.paused();
+    if (paused) return `Harbor is paused (by ${paused.by}), so intake won't run. Say resume first.`;
+    await this.schedule("daily");
+    const inbox = this.env.INBOX_SPACE || "inbox";
+    return `▶️ Intake run started by ${who}. New links from #${inbox} (and any connected sources) show up as cards in #${this.env.DIGEST_SPACE || "team"} in a few minutes. Nothing new to read → no cards.`;
+  }
+
   async schedule(job: "daily" | "weekly" = "daily"): Promise<void> {
     const jobs = new Set((await this.ctx.storage.get<string[]>("jobs")) ?? []);
     jobs.add(job);
