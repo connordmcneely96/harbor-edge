@@ -2232,13 +2232,28 @@ export class IntakeBrain extends DurableObject<Env> {
   }
 
   /** A repo is onboarded once its builder workflow exists (checked at most every 10 minutes). */
-  private async onboarded(repo: string): Promise<boolean> {
+  private async onboarded(repo: string, fresh = false): Promise<boolean> {
+    return (await this.onboardCheck(repo, fresh)).ok;
+  }
+
+  /** Is the builder workflow there, and if not, what did GitHub say? Only a "ready" answer is cached. */
+  private async onboardCheck(repo: string, fresh = false): Promise<{ ok: boolean; why: string }> {
     const key = `onboarded:${repo}`;
-    const cached = await this.ctx.storage.get<{ ok: boolean; at: number }>(key);
-    if (cached && Date.now() - cached.at < 10 * 60_000) return cached.ok;
-    const ok = await this.gh("GET", `/repos/${repo}/contents/.github/workflows/claude.yml`).then(() => true, () => false);
-    await this.ctx.storage.put(key, { ok, at: Date.now() });
-    return ok;
+    const cached = await this.ctx.storage.get<{ ok: boolean; at: number; why?: string }>(key);
+    if (!fresh && cached && Date.now() - cached.at < 10 * 60_000) return { ok: cached.ok, why: cached.why ?? "" };
+    const why = await this.gh("GET", `/repos/${repo}/contents/.github/workflows/claude.yml`).then(
+      () => "",
+      (err) => {
+        const code = String(err).match(/→ (\d{3})/)?.[1] ?? "";
+        if (code === "404") return "GitHub says 404: either .github/workflows/claude.yml isn't on main, or INTAKE_GH_TOKEN can't read this repo's files (give it Contents: read for this repo)";
+        if (code === "401") return "GitHub says 401: INTAKE_GH_TOKEN is expired or wrong";
+        if (code === "403") return "GitHub says 403: INTAKE_GH_TOKEN isn't allowed to read this repo's files (Contents: read)";
+        return `check failed: ${String(err).slice(0, 120)}`;
+      },
+    );
+    const ok = why === "";
+    await this.ctx.storage.put(key, { ok, at: ok ? Date.now() : 0, why });
+    return { ok, why };
   }
 
   /** Find a card by its full or short Harbor ID. */
@@ -2266,7 +2281,10 @@ export class IntakeBrain extends DurableObject<Env> {
   /** "@agent repos": the allowlist and whether each repo is ready. */
   async reposLine(): Promise<string> {
     const lines = [];
-    for (const r of this.buildRepos()) lines.push(`- ${r}${r === this.repo() ? " (default)" : ""}: ${(await this.onboarded(r)) ? "ready" : "not onboarded — see docs/onboard-a-repo.md"}`);
+    for (const r of this.buildRepos()) {
+      const c = await this.onboardCheck(r, true);
+      lines.push(`- ${r}${r === this.repo() ? " (default)" : ""}: ${c.ok ? "ready" : `not ready — ${c.why}`}`);
+    }
     return `Build repos:\n${lines.join("\n")}`;
   }
 
