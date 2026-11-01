@@ -62,6 +62,7 @@ NOTEBOOK_DOC_ID = ""
 # H1 loop: open builds allowed per lane before new ✅ cards wait, the daily intake cap,
 # and who may say "resume" (member ids or display names, comma-separated; blank = anyone).
 MAX_OPEN_PER_LANE = "2"
+BUILD_REPOS = ""
 INTAKE_DAILY_CAP = "15"
 HARBOR_ADMINS = ""
 # Model routing (src/models.ts): the AI Gateway every Workers AI call goes through ("off" to bypass),

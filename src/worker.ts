@@ -76,6 +76,7 @@ export interface Env {
   // H1 loop (630T/V/W): GitHub status back, lane caps, who may resume
   GITHUB_WEBHOOK_SECRET?: string;
   MAX_OPEN_PER_LANE?: string;
+  BUILD_REPOS?: string;
   INTAKE_DAILY_CAP?: string;
   HARBOR_ADMINS?: string;
 
