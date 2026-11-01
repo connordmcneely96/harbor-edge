@@ -12,6 +12,10 @@
  * A failed kick is caught by the next one; a 2-minute alarm re-sweeps once
  * after each kick as a safety net.
  *
+ * Commands (no model call): "pause", "resume" and "status" (also "harbor pause" etc.)
+ * control the intake and build dispatch (630W). Anyone may pause; resume needs a
+ * person listed in HARBOR_ADMINS (member ids or display names) when that is set.
+ *
  * The model is Workers AI (free daily allowance) unless GEMINI_API_KEY is set,
  * then Gemini. Whoever owns this Cloudflare / Google account pays; the person
  * who @mentions the agent pays nothing.
@@ -38,6 +42,19 @@ type Invocation = {
   updatedAt: string;
 };
 type ChatTurn = { role: "user" | "assistant"; content: string };
+
+/** "@LLD Agent pause please" → "pause". Only a message that is just the command counts. */
+export function command(body: string, selfName = ""): "pause" | "resume" | "status" | null {
+  let text = body.replace(/\[@[^\]]+\]\(#member:[^)]+\)/g, " ");
+  if (selfName) text = text.replace(new RegExp(`@${selfName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "gi"), " ");
+  text = text
+    .replace(/[^a-z ]/gi, " ")
+    .toLowerCase()
+    .replace(/\b(harbor|please|now)\b/g, " ")
+    .trim()
+    .replace(/\s+/g, " ");
+  return text === "pause" || text === "resume" || text === "status" ? text : null;
+}
 
 /** Mention tokens → readable "@Name" (what the model sees). */
 const plain = (body: string) =>
@@ -108,9 +125,22 @@ export class AgentBrain extends DurableObject<Env> {
       // This agent never waits on a person, so an "answer" has nothing to resume.
       if (inv.answers) return void (await this.report(inv.id, { state: "done" }));
 
+      const { spaceId, threadRootId } = inv.conversation;
+      const cmd = command(inv.trigger.body, (await this.self()).displayName);
+      if (cmd) {
+        await this.loadNames();
+        const who = this.names.get(inv.trigger.authorId) ?? "someone";
+        const intake = this.env.INTAKE.get(this.env.INTAKE.idFromName("intake"));
+        let reply: string;
+        if (cmd === "status") reply = await intake.statusLine();
+        else if (cmd === "resume" && !this.mayResume(inv.trigger.authorId, who)) reply = `Only ${this.env.HARBOR_ADMINS} can resume Harbor. It stays paused.`;
+        else reply = await intake.setPaused(cmd === "pause", who);
+        await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body: reply, actingMode: "direct" });
+        return void (await this.report(inv.id, { state: "done" }));
+      }
+
       await this.report(inv.id, { state: "working", activity: "Reading the thread" });
       const me = await this.self();
-      const { spaceId, threadRootId } = inv.conversation;
       const thread = (await this.harbor(
         "GET",
         `/v1/spaces/${spaceId}/threads/${threadRootId}?limit=${THREAD_WINDOW}`,
@@ -149,6 +179,11 @@ export class AgentBrain extends DurableObject<Env> {
       console.error(JSON.stringify({ msg: "agent invocation failed", invocation: inv.id, error: String(err) }));
       await this.report(inv.id, { state: "failed", error: String(err).slice(0, 900) }).catch(() => {});
     }
+  }
+
+  private mayResume(memberId: string, name: string): boolean {
+    const admins = (this.env.HARBOR_ADMINS ?? "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+    return !admins.length || admins.includes(memberId.toLowerCase()) || admins.includes(name.toLowerCase());
   }
 
   // ── model ──────────────────────────────────────────────────────────────────

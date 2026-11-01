@@ -59,6 +59,11 @@ ENGINE_BUILDER = "claude"
 UI_BUILDER = "claude"
 X_CLIENT_ID = ""
 NOTEBOOK_DOC_ID = ""
+# H1 loop: open builds allowed per lane before new ✅ cards wait, the daily intake cap,
+# and who may say "resume" (member ids or display names, comma-separated; blank = anyone).
+MAX_OPEN_PER_LANE = "2"
+INTAKE_DAILY_CAP = "15"
+HARBOR_ADMINS = ""
 
 # Secrets, set with `wrangler secret put` or `wrangler secret bulk` and never kept in this file:
 #   DATABASE_URL            Neon *pooled* connection string (…-pooler.….neon.tech, sslmode=require)
@@ -68,6 +73,7 @@ NOTEBOOK_DOC_ID = ""
 #                           R2 via its S3 API, for uploads (optional; uploads are refused without it)
 #   AGENT_KEY               the group agent's rbk_ key (optional; agent off without it)
 #   GEMINI_API_KEY          use Gemini instead of Workers AI for the agent; required for intake
+#   GITHUB_WEBHOOK_SECRET   shared secret for the build repo's webhook to /_github/hook (status back to Rowboat)
 #   INTAKE_GH_TOKEN         fine-grained GitHub token (contents + issues on the repo) for intake
 #   X_CLIENT_SECRET         X app's OAuth 2.0 client secret (only for a confidential X app)
 #   GOOGLE_SA_JSON          Google service account key JSON, to append to the NotebookLM Doc

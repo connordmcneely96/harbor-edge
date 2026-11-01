@@ -5,6 +5,7 @@
  *   /mcp       MCP streamable HTTP (POST + SSE) → container, streamed, never buffered
  *   /*         everything else (REST /v1/*, apex org admin, OAuth consent) → container
  *   /_edge/*   answered by the Worker itself (health, Hyperdrive probe)
+ *   /_github/hook  GitHub webhook (HMAC-verified) → intake posts PR/check status to the card's thread
  *
  * Harbor picks the org from the hostname (<slug>.<APEX_DOMAIN>). The container
  * sees the request arrive on localhost, so the Worker stamps X-Forwarded-Host
@@ -71,6 +72,12 @@ export interface Env {
   X_CLIENT_SECRET?: string;
   NOTEBOOK_DOC_ID?: string;
   GOOGLE_SA_JSON?: string;
+
+  // H1 loop (630T/V/W): GitHub status back, lane caps, who may resume
+  GITHUB_WEBHOOK_SECRET?: string;
+  MAX_OPEN_PER_LANE?: string;
+  INTAKE_DAILY_CAP?: string;
+  HARBOR_ADMINS?: string;
 }
 
 /** Harbor holds its live hub in memory, so every request goes to one instance. */
@@ -141,6 +148,10 @@ export default {
 
     if (url.pathname === "/_edge/db") return dbProbe(request, env);
 
+    if (url.pathname === "/_github/hook" && request.method === "POST" && url.hostname === env.APEX_DOMAIN) {
+      return githubHook(request, env);
+    }
+
     if (url.pathname.startsWith("/_intake/") && url.hostname === env.APEX_DOMAIN) {
       return env.INTAKE.get(env.INTAKE.idFromName("intake")).fetch(request);
     }
@@ -179,6 +190,43 @@ export default {
     await env.INTAKE.get(env.INTAKE.idFromName("intake")).schedule(event.cron === WEEKLY_CRON ? "weekly" : "daily");
   },
 } satisfies ExportedHandler<Env>;
+
+// ── GitHub webhook (630T) ───────────────────────────────────────────────────
+//
+// Repo → Settings → Webhooks: payload URL https://<APEX_DOMAIN>/_github/hook,
+// content type application/json, secret = GITHUB_WEBHOOK_SECRET, events:
+// Issues, Pull requests, Check suites, Workflow runs. Unsigned or wrongly
+// signed deliveries are refused before anything is parsed.
+
+async function githubHook(request: Request, env: Env): Promise<Response> {
+  if (!env.GITHUB_WEBHOOK_SECRET) return new Response("webhook secret not set", { status: 503 });
+  const raw = await request.text();
+  if (!(await verifyGithubSignature(env.GITHUB_WEBHOOK_SECRET, raw, request.headers.get("x-hub-signature-256")))) {
+    return new Response("bad signature", { status: 401 });
+  }
+  const event = request.headers.get("x-github-event") ?? "";
+  if (event === "ping") return Response.json({ ok: true, pong: true });
+  let payload: Record<string, unknown>;
+  try {
+    payload = JSON.parse(raw) as Record<string, unknown>;
+  } catch {
+    return new Response("bad json", { status: 400 });
+  }
+  const result = await env.INTAKE.get(env.INTAKE.idFromName("intake")).onGitHub(event, request.headers.get("x-github-delivery") ?? "", payload);
+  return Response.json({ ok: true, result });
+}
+
+export async function verifyGithubSignature(secret: string, body: string, header: string | null): Promise<boolean> {
+  if (!header?.startsWith("sha256=")) return false;
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(body)));
+  const expected = [...mac].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const given = header.slice(7);
+  if (given.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < given.length; i++) diff |= given.charCodeAt(i) ^ expected.charCodeAt(i);
+  return diff === 0;
+}
 
 // ── org creation shim ───────────────────────────────────────────────────────
 //

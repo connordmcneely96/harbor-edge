@@ -31,6 +31,13 @@ The deployment of Rowboat's Harbor (Spaces server) and Spaces web app to Cloudfl
 8. **Rowboat is pinned** by commit SHA (`ROWBOAT_REF` in `harbor.config.env`). Upgrade it in a PR; `rowboat_contract` in `setup.sh` and `deploy-web.sh` must pass at the new commit.
 9. Keep each change small and in a PR with a one-line "how to verify from the phone" note.
 
+## H1 loop: pause, lane caps, status back (630T/U/V/W)
+
+- **Pause / resume / status:** in any Rowboat thread, send `@LLD Agent pause`, `@LLD Agent resume` or `@LLD Agent status` (the message must be just the command). Anyone may pause; `HARBOR_ADMINS` (harbor.config.env) limits who may resume. Backup links: `https://<APEX_DOMAIN>/_intake/pause?key=…` and `/_intake/resume?key=…` (HARBOR_INTERNAL_KEY). Paused = no intake runs, no new build issues, no queued dispatches; builds already running in GitHub continue.
+- **Lane caps:** at most `MAX_OPEN_PER_LANE` open intake issues per lane (`lane:ui` / `lane:engine` labels). More ✅ cards wait as `queued`, with a note in their thread, and dispatch when a PR merges or an issue closes. `INTAKE_DAILY_CAP` limits items analyzed per run.
+- **Status back:** the build repo sends webhooks to `https://<APEX_DOMAIN>/_github/hook` (secret `GITHUB_WEBHOOK_SECRET`; events: Issues, Pull requests, Check suites, Workflow runs). Harbor verifies the HMAC signature, ignores duplicates and other repos, and posts PR opened, checks passed/failed (once per commit), merged/closed into the card's thread. A failed Claude builder run posts an alert in the digest channel. PRs are matched to cards by `Closes #<issue>` in the PR body or a `issue-<n>` branch name.
+- **One ID:** each card's Harbor ID is shown on the card, in the GOAL issue header and marker, and on every status line.
+
 ## Verifying without a computer
 
 - `https://<APEX_DOMAIN>/healthz` → `{"ok":true}`
