@@ -12,9 +12,9 @@ on:
         options: [both, harbor, web]
         default: both
       rowboat_ref:
-        description: "rowboat branch or tag"
-        default: "main"
-        required: true
+        description: "rowboat commit, branch or tag (blank = the pin in harbor.config.env)"
+        default: ""
+        required: false
 
 concurrency:
   group: deploy-harbor
@@ -23,7 +23,6 @@ concurrency:
 env:
   CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
   CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-  ROWBOAT_REF: ${{ inputs.rowboat_ref }}
 
 jobs:
   harbor:
@@ -46,6 +45,15 @@ jobs:
           if [ -n "${BLOBS_S3_BUCKET:-}" ] && [ -z "${BLOBS_S3_ENDPOINT:-}" ]; then
             echo "BLOBS_S3_ENDPOINT=https://${CLOUDFLARE_ACCOUNT_ID}.r2.cloudflarestorage.com" >> "$GITHUB_ENV"
           fi
+
+      - name: Rowboat version override
+        if: inputs.rowboat_ref != ''
+        env:
+          REF: ${{ inputs.rowboat_ref }}
+        run: |
+          [[ "$REF" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::rowboat_ref has unexpected characters"; exit 1; }
+          echo "::warning::Deploying rowboat at $REF instead of the pin in harbor.config.env"
+          echo "ROWBOAT_REF=$REF" >> "$GITHUB_ENV"
 
       - name: Check secrets
         env:
@@ -88,6 +96,15 @@ jobs:
         run: |
           grep -q CHANGE_ME harbor.config.env && { echo "::error::Fill in your domain in harbor.config.env first"; exit 1; }
           grep -Ev '^\s*(#|$)' harbor.config.env >> "$GITHUB_ENV"
+      - name: Rowboat version override
+        if: inputs.rowboat_ref != ''
+        env:
+          REF: ${{ inputs.rowboat_ref }}
+        run: |
+          [[ "$REF" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::rowboat_ref has unexpected characters"; exit 1; }
+          echo "::warning::Deploying rowboat at $REF instead of the pin in harbor.config.env"
+          echo "ROWBOAT_REF=$REF" >> "$GITHUB_ENV"
+
       - name: Build and deploy the Spaces web app
         env:
           WORK_DIR: ${{ github.workspace }}/web-build

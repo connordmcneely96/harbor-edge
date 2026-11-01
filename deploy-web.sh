@@ -4,9 +4,10 @@
 # assets) at https://$WEB_DOMAIN. This is the app you open on your phone.
 #
 # Required env: CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID APEX_DOMAIN WEB_DOMAIN
-# Optional:     ROWBOAT_REF (default main), WORK_DIR (default ./web-build)
+# Optional:     ROWBOAT_REF (commit SHA pinned in harbor.config.env; default main), WORK_DIR (default ./web-build)
 set -euo pipefail
 log() { printf '\033[1;36m▸ %s\033[0m\n' "$*"; }
+warn() { printf '\033[1;33m! %s\033[0m\n' "$*" >&2; }
 die() { printf '\033[1;31m✘ %s\033[0m\n' "$*" >&2; exit 1; }
 
 for v in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID APEX_DOMAIN WEB_DOMAIN; do
@@ -18,11 +19,30 @@ WORK_DIR="${WORK_DIR:-$PWD/web-build}"
 ROWBOAT_REF="${ROWBOAT_REF:-main}"
 mkdir -p "$WORK_DIR" && cd "$WORK_DIR"
 
-if [[ -d rowboat/.git ]]; then
-  git -C rowboat fetch --depth 1 origin "$ROWBOAT_REF" && git -C rowboat checkout -q FETCH_HEAD
+if [[ ! -d rowboat/.git ]]; then
+  log "Fetching rowboatlabs/rowboat ($ROWBOAT_REF)"
+  git init -q rowboat && git -C rowboat remote add origin https://github.com/rowboatlabs/rowboat.git
 else
-  git clone --depth 1 --branch "$ROWBOAT_REF" https://github.com/rowboatlabs/rowboat.git rowboat
+  log "Updating rowboat ($ROWBOAT_REF)"
 fi
+# Fetch by ref so a full commit SHA works as well as a branch or tag.
+git -C rowboat fetch -q --depth 1 origin "$ROWBOAT_REF" || die "can't fetch rowboat at $ROWBOAT_REF"
+git -C rowboat checkout -q --force FETCH_HEAD
+# Contract check: everything this deploy relies on must exist at the pinned commit.
+rowboat_contract() {
+  local missing=0 p
+  for p in apps/harbor/Dockerfile apps/harbor/packages/protocol apps/harbor/examples/echo-agent.mjs apps/x/apps/renderer/package.json; do
+    [[ -e "rowboat/$p" ]] || { warn "rowboat contract: $p is missing at $ROWBOAT_REF"; missing=1; }
+  done
+  grep -q '"build:web"' rowboat/apps/x/apps/renderer/package.json 2>/dev/null || { warn "rowboat contract: renderer has no build:web script"; missing=1; }
+  if [[ "$ROWBOAT_REF" =~ ^[0-9a-f]{40}$ && "$(git -C rowboat rev-parse HEAD)" != "$ROWBOAT_REF" ]]; then
+    warn "rowboat contract: checked out $(git -C rowboat rev-parse HEAD), expected $ROWBOAT_REF"; missing=1
+  fi
+  [[ "$ROWBOAT_REF" =~ ^[0-9a-f]{40}$ ]] || warn "ROWBOAT_REF=$ROWBOAT_REF is not a commit SHA — this deploy is not pinned"
+  [[ $missing -eq 0 ]] || die "rowboat at $ROWBOAT_REF breaks the deploy contract — keep the previous ROWBOAT_REF"
+  log "rowboat contract OK at $(git -C rowboat rev-parse --short HEAD)"
+}
+rowboat_contract
 
 log "Building the Spaces web app for https://$APEX_DOMAIN"
 (
