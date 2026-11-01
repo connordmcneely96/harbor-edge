@@ -46,10 +46,23 @@ type Invocation = {
 };
 type ChatTurn = { role: "user" | "assistant"; content: string };
 
-/** "@LLD Agent pause please" → "pause". Only a message that is just the command counts. */
-export function command(body: string, selfName = ""): "pause" | "resume" | "status" | null {
+/**
+ * Drop the mention of the agent and any leftover words of its name at the start.
+ * Picking "@LLD Agent" from the mention list can leave a stray "Agent" behind:
+ * "[@LLD Agent](#member:x) Agent repos" → "repos".
+ */
+function withoutSelf(body: string, selfName = ""): string {
   let text = body.replace(/\[@[^\]]+\]\(#member:[^)]+\)/g, " ");
   if (selfName) text = text.replace(new RegExp(`@${selfName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "gi"), " ");
+  const nameWords = new Set(["agent", ...selfName.toLowerCase().split(/\s+/).filter(Boolean)]);
+  const words = text.trim().split(/\s+/);
+  while (words.length > 1 && nameWords.has(words[0]!.replace(/^@/, "").replace(/[,:]$/, "").toLowerCase())) words.shift();
+  return words.join(" ");
+}
+
+/** "@LLD Agent pause please" → "pause". Only a message that is just the command counts. */
+export function command(body: string, selfName = ""): "pause" | "resume" | "status" | null {
+  let text = withoutSelf(body, selfName);
   text = text
     .replace(/[^a-z ]/gi, " ")
     .toLowerCase()
@@ -61,8 +74,7 @@ export function command(body: string, selfName = ""): "pause" | "resume" | "stat
 
 /** "@LLD Agent target 1a2b3c4d…9f8e7d harbor-edge" → a repo command. IDs keep their "…". */
 export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "repos" } | null {
-  let text = body.replace(/\[@[^\]]+\]\(#member:[^)]+\)/g, " ");
-  if (selfName) text = text.replace(new RegExp(`@${selfName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "gi"), " ");
+  let text = withoutSelf(body, selfName);
   // Drop "harbor"/"please" only as whole words, so a repo named "harbor-edge" survives.
   text = ` ${text.replace(/`/g, " ")} `.replace(/\s(?:harbor|please)(?=\s)/gi, " ").trim().replace(/\s+/g, " ");
   if (/^(list )?repos[.!?]?$/i.test(text)) return { kind: "repos" };
