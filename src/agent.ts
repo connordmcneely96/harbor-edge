@@ -16,6 +16,10 @@
  * control the intake and build dispatch (630W). Anyone may pause; resume needs a
  * person listed in HARBOR_ADMINS (member ids or display names) when that is set.
  *
+ * Repo gateway (635E): "target <ID> <repo>" (or "build <ID> in <repo>") picks the
+ * allowlisted repo a card builds in before its ✅; "repos" lists BUILD_REPOS and
+ * whether each is onboarded.
+ *
  * The model is Workers AI through AI Gateway (src/models.ts, route "lld.answer"):
  * team threads are private, so they never go to Gemini's free tier (632B). The
  * reply counts against the agent's weekly cap (AGENT_WEEKLY_USD).
@@ -53,6 +57,17 @@ export function command(body: string, selfName = ""): "pause" | "resume" | "stat
     .trim()
     .replace(/\s+/g, " ");
   return text === "pause" || text === "resume" || text === "status" ? text : null;
+}
+
+/** "@LLD Agent target 1a2b3c4d…9f8e7d harbor-edge" → a repo command. IDs keep their "…". */
+export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "repos" } | null {
+  let text = body.replace(/\[@[^\]]+\]\(#member:[^)]+\)/g, " ");
+  if (selfName) text = text.replace(new RegExp(`@${selfName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "gi"), " ");
+  // Drop "harbor"/"please" only as whole words, so a repo named "harbor-edge" survives.
+  text = ` ${text.replace(/`/g, " ")} `.replace(/\s(?:harbor|please)(?=\s)/gi, " ").trim().replace(/\s+/g, " ");
+  if (/^(list )?repos[.!?]?$/i.test(text)) return { kind: "repos" };
+  const m = text.match(/^(?:target|build) (\S+) (?:in |to |on )?([\w./-]+)[.!?]?$/i);
+  return m ? { kind: "target", id: m[1]!, repo: m[2]! } : null;
 }
 
 /** Mention tokens → readable "@Name" (what the model sees). */
@@ -125,7 +140,15 @@ export class AgentBrain extends DurableObject<Env> {
       if (inv.answers) return void (await this.report(inv.id, { state: "done" }));
 
       const { spaceId, threadRootId } = inv.conversation;
-      const cmd = command(inv.trigger.body, (await this.self()).displayName);
+      const selfName = (await this.self()).displayName;
+      const rc = repoCommand(inv.trigger.body, selfName);
+      if (rc) {
+        const intake = this.env.INTAKE.get(this.env.INTAKE.idFromName("intake"));
+        const reply = rc.kind === "repos" ? await intake.reposLine() : await intake.setTarget(rc.id, rc.repo);
+        await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body: reply, actingMode: "direct" });
+        return void (await this.report(inv.id, { state: "done" }));
+      }
+      const cmd = command(inv.trigger.body, selfName);
       if (cmd) {
         await this.loadNames();
         const who = this.names.get(inv.trigger.authorId) ?? "someone";

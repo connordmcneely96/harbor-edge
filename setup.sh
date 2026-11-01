@@ -23,6 +23,7 @@
 #   YT_PLAYLISTS YT_CHANNELS INBOX_SPACE DIGEST_SPACE INTAKE_GH_REPO INTAKE_GH_TOKEN
 #   X_CLIENT_ID X_CLIENT_SECRET NOTEBOOK_DOC_ID GOOGLE_SA_JSON   knowledge intake (src/intake.ts)
 #   GITHUB_WEBHOOK_SECRET MAX_OPEN_PER_LANE INTAKE_DAILY_CAP HARBOR_ADMINS   H1 loop: status back, lane caps, resume
+#   BUILD_REPOS                                   H1 repo gateway: repos builds may target
 #   AI_GATEWAY SCORE_MODEL SPRINT_MODEL AGENT_WEEKLY_USD CF_AIG_TOKEN   model routing through AI Gateway (src/models.ts)
 #   WORK_DIR               default: ./harbor-edge
 #   ROWBOAT_REF            rowboat commit SHA (pinned in harbor.config.env) or ref; default: main
@@ -49,7 +50,7 @@ if [[ -n "${TERMUX_VERSION:-}" || "${PREFIX:-}" == *com.termux* ]] && [[ -z "${H
   for v in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID APEX_DOMAIN ZONE_NAME AUTH_ISSUER AUTH_PUBLISHABLE_KEY \
            NEON_POOLED_URL NEON_DIRECT_URL HYPERDRIVE_ID HARBOR_IMAGE HARBOR_INTERNAL_KEY HARBOR_INTEGRATION_KEY \
            HARBOR_WEB_ORIGINS HARBOR_WEB_APP_URL BLOBS_S3_BUCKET BLOBS_S3_ENDPOINT BLOBS_S3_ACCESS_KEY_ID \
-           BLOBS_S3_SECRET_ACCESS_KEY ACCESS_TEAM_DOMAIN ACCESS_AUD AGENT_ORG AGENT_KEY GEMINI_API_KEY YT_PLAYLISTS YT_CHANNELS INBOX_SPACE DIGEST_SPACE INTAKE_GH_REPO KNOWLEDGE_GH_REPO ENGINE_BUILDER UI_BUILDER INTAKE_GH_TOKEN X_CLIENT_ID X_CLIENT_SECRET NOTEBOOK_DOC_ID GOOGLE_SA_JSON GITHUB_WEBHOOK_SECRET MAX_OPEN_PER_LANE INTAKE_DAILY_CAP HARBOR_ADMINS AI_GATEWAY SCORE_MODEL SPRINT_MODEL AGENT_WEEKLY_USD CF_AIG_TOKEN WORK_DIR ROWBOAT_REF SKIP_DNS; do
+           BLOBS_S3_SECRET_ACCESS_KEY ACCESS_TEAM_DOMAIN ACCESS_AUD AGENT_ORG AGENT_KEY GEMINI_API_KEY YT_PLAYLISTS YT_CHANNELS INBOX_SPACE DIGEST_SPACE INTAKE_GH_REPO KNOWLEDGE_GH_REPO ENGINE_BUILDER UI_BUILDER INTAKE_GH_TOKEN X_CLIENT_ID X_CLIENT_SECRET NOTEBOOK_DOC_ID GOOGLE_SA_JSON GITHUB_WEBHOOK_SECRET MAX_OPEN_PER_LANE BUILD_REPOS INTAKE_DAILY_CAP HARBOR_ADMINS AI_GATEWAY SCORE_MODEL SPRINT_MODEL AGENT_WEEKLY_USD CF_AIG_TOKEN WORK_DIR ROWBOAT_REF SKIP_DNS; do
     [[ -n "${!v:-}" ]] && printf 'export %s=%q\n' "$v" "${!v}" >> "$ENV_FILE"
   done
   trap 'rm -f "$ENV_FILE"' EXIT
@@ -182,6 +183,7 @@ NOTEBOOK_DOC_ID = ""
 # H1 loop: open builds allowed per lane before new ✅ cards wait, the daily intake cap,
 # and who may say "resume" (member ids or display names, comma-separated; blank = anyone).
 MAX_OPEN_PER_LANE = "2"
+BUILD_REPOS = ""
 INTAKE_DAILY_CAP = "15"
 HARBOR_ADMINS = ""
 # Model routing (src/models.ts): the AI Gateway every Workers AI call goes through ("off" to bypass),
@@ -342,6 +344,7 @@ export interface Env {
   // H1 loop (630T/V/W): GitHub status back, lane caps, who may resume
   GITHUB_WEBHOOK_SECRET?: string;
   MAX_OPEN_PER_LANE?: string;
+  BUILD_REPOS?: string;
   INTAKE_DAILY_CAP?: string;
   HARBOR_ADMINS?: string;
 
@@ -686,6 +689,10 @@ cat > src/agent.ts <<'HARBOR_EOF'
  * control the intake and build dispatch (630W). Anyone may pause; resume needs a
  * person listed in HARBOR_ADMINS (member ids or display names) when that is set.
  *
+ * Repo gateway (635E): "target <ID> <repo>" (or "build <ID> in <repo>") picks the
+ * allowlisted repo a card builds in before its ✅; "repos" lists BUILD_REPOS and
+ * whether each is onboarded.
+ *
  * The model is Workers AI through AI Gateway (src/models.ts, route "lld.answer"):
  * team threads are private, so they never go to Gemini's free tier (632B). The
  * reply counts against the agent's weekly cap (AGENT_WEEKLY_USD).
@@ -723,6 +730,17 @@ export function command(body: string, selfName = ""): "pause" | "resume" | "stat
     .trim()
     .replace(/\s+/g, " ");
   return text === "pause" || text === "resume" || text === "status" ? text : null;
+}
+
+/** "@LLD Agent target 1a2b3c4d…9f8e7d harbor-edge" → a repo command. IDs keep their "…". */
+export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "repos" } | null {
+  let text = body.replace(/\[@[^\]]+\]\(#member:[^)]+\)/g, " ");
+  if (selfName) text = text.replace(new RegExp(`@${selfName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "gi"), " ");
+  // Drop "harbor"/"please" only as whole words, so a repo named "harbor-edge" survives.
+  text = ` ${text.replace(/`/g, " ")} `.replace(/\s(?:harbor|please)(?=\s)/gi, " ").trim().replace(/\s+/g, " ");
+  if (/^(list )?repos[.!?]?$/i.test(text)) return { kind: "repos" };
+  const m = text.match(/^(?:target|build) (\S+) (?:in |to |on )?([\w./-]+)[.!?]?$/i);
+  return m ? { kind: "target", id: m[1]!, repo: m[2]! } : null;
 }
 
 /** Mention tokens → readable "@Name" (what the model sees). */
@@ -795,7 +813,15 @@ export class AgentBrain extends DurableObject<Env> {
       if (inv.answers) return void (await this.report(inv.id, { state: "done" }));
 
       const { spaceId, threadRootId } = inv.conversation;
-      const cmd = command(inv.trigger.body, (await this.self()).displayName);
+      const selfName = (await this.self()).displayName;
+      const rc = repoCommand(inv.trigger.body, selfName);
+      if (rc) {
+        const intake = this.env.INTAKE.get(this.env.INTAKE.idFromName("intake"));
+        const reply = rc.kind === "repos" ? await intake.reposLine() : await intake.setTarget(rc.id, rc.repo);
+        await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body: reply, actingMode: "direct" });
+        return void (await this.report(inv.id, { state: "done" }));
+      }
+      const cmd = command(inv.trigger.body, selfName);
       if (cmd) {
         await this.loadNames();
         const who = this.names.get(inv.trigger.authorId) ?? "someone";
@@ -944,6 +970,11 @@ cat > src/intake.ts <<'HARBOR_EOF'
  * checks, merged/closed and failed builder runs back into the card's thread; at most
  * MAX_OPEN_PER_LANE builds are open per lane (the rest wait as `queued` and dispatch
  * when one closes); `paused` stops intake and dispatch until someone resumes.
+ *
+ * Repo gateway (635E): BUILD_REPOS is the allowlist of repos Harbor may file build
+ * issues in (first = default). "@agent target <ID> <repo>" picks the repo for a card
+ * before its ✅. A repo is used only once onboarded (its builder workflow exists);
+ * status comes back from each repo's webhook.
  *
  * Models (632A/632B, src/models.ts): reading a PUBLIC source may use Gemini (it can
  * watch a video by URL); scoring against the plan, the person's note and the weekly
@@ -1150,7 +1181,7 @@ export class IntakeBrain extends DurableObject<Env> {
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS items (
         id TEXT PRIMARY KEY, source TEXT, url TEXT, title TEXT, author TEXT, created_at INTEGER,
         status TEXT, priority TEXT, card TEXT, space_id TEXT, message_id TEXT, root_id TEXT, issue INTEGER)`);
-      for (const col of ["spec TEXT", "wsjf REAL", "milestone TEXT"]) {
+      for (const col of ["spec TEXT", "wsjf REAL", "milestone TEXT", "target_repo TEXT", "issue_repo TEXT"]) {
         try {
           this.ctx.storage.sql.exec(`ALTER TABLE items ADD COLUMN ${col}`);
         } catch {
@@ -1160,6 +1191,10 @@ export class IntakeBrain extends DurableObject<Env> {
       this.ctx.storage.sql.exec(`CREATE INDEX IF NOT EXISTS items_msg ON items(message_id)`);
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS prs (pr INTEGER PRIMARY KEY, item_id TEXT, url TEXT, state TEXT, checks TEXT, head TEXT, updated_at INTEGER)`);
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, at INTEGER)`);
+      // PR numbers repeat across repos, so pulls are keyed by (repo, pr). Rows from the single-repo table move over once.
+      this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS pulls (repo TEXT, pr INTEGER, item_id TEXT, url TEXT, state TEXT, checks TEXT, head TEXT, updated_at INTEGER, PRIMARY KEY (repo, pr))`);
+      this.ctx.storage.sql.exec(`INSERT OR IGNORE INTO pulls SELECT ?, pr, item_id, url, state, checks, head, updated_at FROM prs`, this.repo());
+      this.ctx.storage.sql.exec(`UPDATE items SET issue_repo = ? WHERE issue IS NOT NULL AND issue_repo IS NULL`, this.repo());
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS spend (week TEXT, agent TEXT, usd REAL, calls INTEGER, PRIMARY KEY (week, agent))`);
     });
   }
@@ -1238,7 +1273,7 @@ export class IntakeBrain extends DurableObject<Env> {
       return Response.json({
         configured: {
           agentKey: !!this.env.AGENT_KEY, gemini: !!this.env.GEMINI_API_KEY, github: !!this.env.INTAKE_GH_TOKEN,
-          buildRepo: this.repo(), knowledgeRepo: this.knowledgeRepo(),
+          buildRepo: this.repo(), buildRepos: this.buildRepos(), knowledgeRepo: this.knowledgeRepo(),
           x: !!(await this.ctx.storage.get("x")), xClientId: !!this.env.X_CLIENT_ID,
           youtubePlaylists: list(this.env.YT_PLAYLISTS).length, youtubeChannels: list(this.env.YT_CHANNELS).length,
           googleDoc: !!(this.env.GOOGLE_SA_JSON && this.env.NOTEBOOK_DOC_ID), scoreVersion: SCORE_VERSION,
@@ -1655,7 +1690,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const forNow = keep.filter((d) => d.card.milestone === plan.current).length;
     const head = [
       `📥 **Daily intake — ${date}**: ${keep.length} item${keep.length === 1 ? "" : "s"} worth a look${plan.current ? ` (${forNow} for ${plan.current}, the current MVP session)` : ""}${skipped.length ? `, ${skipped.length} skipped` : ""}.`,
-      keep.length ? `Open this thread and react ✅ on a card to dispatch it as a build issue in ${this.repo().split("/")[1]}.` : "",
+      keep.length ? `Open this thread and react ✅ on a card to dispatch it as a build issue in ${this.repo().split("/")[1]}${this.buildRepos().length > 1 ? ` (or first say \`@agent target <ID> <repo>\` to build it in ${this.buildRepos().slice(1).map((r) => r.split("/")[1]).join(" or ")})` : ""}.` : "",
       skipped.length ? `\nSkipped: ${skipped.map((d) => `[${cell(d.c.title).slice(0, 60)}](${d.c.url})`).join(" · ")}` : "",
       this.standup(),
       `\n_Scores are advisory (${SCORE_VERSION}); your ✅ is the decision._`,
@@ -1759,8 +1794,10 @@ export class IntakeBrain extends DurableObject<Env> {
 
     let open = "";
     if (this.env.INTAKE_GH_TOKEN) {
-      const issues = (await this.gh("GET", `/repos/${this.repo()}/issues?state=open&labels=intake&per_page=50`).catch(() => [])) as { number: number; title: string }[];
-      open = issues.map((i) => `#${i.number} ${i.title}`).join("\n");
+      for (const repo of this.buildRepos()) {
+        const issues = (await this.gh("GET", `/repos/${repo}/issues?state=open&labels=intake&per_page=50`).catch(() => [])) as { number: number; title: string }[];
+        open += issues.map((i) => `${repo.split("/")[1]}#${i.number} ${i.title}\n`).join("");
+      }
     }
     const session = plan.sessions.find((s) => s.id === plan.current)!;
     const prompt = [
@@ -1988,20 +2025,29 @@ export class IntakeBrain extends DurableObject<Env> {
         return void log.push(`queued ${itemId}: lane ${spec.lane} at ${open}`);
       }
       const builder = (spec.lane === "ui" ? this.env.UI_BUILDER : this.env.ENGINE_BUILDER) || "claude";
+      // 635E: the card's chosen repo (allowlisted), else the default build repo; it must be onboarded.
+      const repo = this.buildRepos().includes(String(row.target_repo ?? "")) ? String(row.target_repo) : this.repo();
+      if (builder === "claude" && !(await this.onboarded(repo))) {
+        // Each intake run retries approved cards; say why it's held only once per repo.
+        if (await this.ctx.storage.get(`held:${itemId}:${repo}`)) return void log.push(`held ${itemId}: ${repo} not onboarded`);
+        await this.ctx.storage.put(`held:${itemId}:${repo}`, Date.now());
+        await this.say(String(row.space_id), String(row.root_id), `🚧 **${cell(spec.title)}** (ID \`${shortId(itemId)}\`) can't dispatch: ${repo} isn't onboarded yet (no .github/workflows/claude.yml). See harbor-edge docs/onboard-a-repo.md. The ✅ is kept; it dispatches on the next intake run after the repo is ready.`);
+        return void log.push(`held ${itemId}: ${repo} not onboarded`);
+      }
       const labels = ["intake", spec.priority.toLowerCase(), spec.session.toLowerCase(), `lane:${spec.lane}`];
       const payload = { title: spec.title, body: this.goalBody(spec, builder === "claude", itemId), labels };
       // Idempotent: a crash between the POST and the UPDATE below must not file a second issue on retry.
       const marker = `harbor-item:${itemId}`;
-      const recent = (await this.gh("GET", `/repos/${this.repo()}/issues?state=all&per_page=50&sort=created&direction=desc`).catch(() => [])) as { number: number; html_url: string; body?: string | null }[];
+      const recent = (await this.gh("GET", `/repos/${repo}/issues?state=all&per_page=50&sort=created&direction=desc`).catch(() => [])) as { number: number; html_url: string; body?: string | null }[];
       const existing = Array.isArray(recent) ? recent.find((i) => (i.body ?? "").includes(marker)) : undefined;
-      const issue = existing ?? ((await this.gh("POST", `/repos/${this.repo()}/issues`, payload).catch((err) => {
+      const issue = existing ?? ((await this.gh("POST", `/repos/${repo}/issues`, payload).catch((err) => {
         if (!String(err).includes("422")) throw err;
-        return this.gh("POST", `/repos/${this.repo()}/issues`, { title: payload.title, body: payload.body }); // labels refused: file it bare
+        return this.gh("POST", `/repos/${repo}/issues`, { title: payload.title, body: payload.body }); // labels refused: file it bare
       })) as { number: number; html_url: string });
-      this.ctx.storage.sql.exec("UPDATE items SET status = 'promoted', issue = ? WHERE id = ?", issue.number, itemId);
+      this.ctx.storage.sql.exec("UPDATE items SET status = 'promoted', issue = ?, issue_repo = ? WHERE id = ?", issue.number, repo, itemId);
       await this.harbor("POST", `/v1/spaces/${row.space_id}/messages`, {
         threadRoot: row.root_id,
-        body: `📌 **${cell(spec.title)}** (ID \`${shortId(itemId)}\`) → [issue #${issue.number}](${issue.html_url}) in ${this.repo().split("/")[1]}. ${builder === "claude" ? "Claude Code will open a PR there for review; its status will show up here." : "Waiting for its builder to pick it up."}`,
+        body: `📌 **${cell(spec.title)}** (ID \`${shortId(itemId)}\`) → [issue #${issue.number}](${issue.html_url}) in ${repo.split("/")[1]}. ${builder === "claude" ? "Claude Code will open a PR there for review; its status will show up here." : "Waiting for its builder to pick it up."}`,
         actingMode: "direct",
       }).catch(() => {});
       log.push(`promoted ${itemId} → #${issue.number}`);
@@ -2053,8 +2099,12 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /** Open intake issues in a lane (an issue stays open until its PR closes it). */
   private async openInLane(lane: Lane): Promise<number> {
-    const open = (await this.gh("GET", `/repos/${this.repo()}/issues?state=open&labels=${encodeURIComponent(`intake,lane:${lane}`)}&per_page=50`).catch(() => [])) as { pull_request?: unknown }[];
-    return Array.isArray(open) ? open.filter((i) => !i.pull_request).length : 0;
+    let n = 0;
+    for (const repo of this.buildRepos()) {
+      const open = (await this.gh("GET", `/repos/${repo}/issues?state=open&labels=${encodeURIComponent(`intake,lane:${lane}`)}&per_page=50`).catch(() => [])) as { pull_request?: unknown }[];
+      n += Array.isArray(open) ? open.filter((i) => !i.pull_request).length : 0;
+    }
+    return n;
   }
 
   /** Dispatch approved cards that were waiting for a lane slot, oldest first. */
@@ -2069,8 +2119,8 @@ export class IntakeBrain extends DurableObject<Env> {
     const q = (sql: string, ...args: unknown[]) => Number(this.ctx.storage.sql.exec(sql, ...args).toArray()[0]?.n ?? 0);
     const dispatched = q("SELECT COUNT(*) AS n FROM items WHERE status = 'promoted'");
     if (!dispatched) return "";
-    const review = q("SELECT COUNT(*) AS n FROM prs WHERE state = 'open'");
-    const merged = q("SELECT COUNT(*) AS n FROM prs WHERE state = 'merged' AND updated_at > ?", Date.now() - 86_400_000);
+    const review = q("SELECT COUNT(*) AS n FROM pulls WHERE state = 'open'");
+    const merged = q("SELECT COUNT(*) AS n FROM pulls WHERE state = 'merged' AND updated_at > ?", Date.now() - 86_400_000);
     const queued = q("SELECT COUNT(*) AS n FROM items WHERE status = 'queued'");
     return `\n🧭 **Standup:** ${review} PR${review === 1 ? "" : "s"} waiting for review · ${merged} merged in the last day${queued ? ` · ${queued} queued for a lane` : ""}.`;
   }
@@ -2089,26 +2139,27 @@ export class IntakeBrain extends DurableObject<Env> {
       this.ctx.storage.sql.exec("INSERT INTO deliveries (id, at) VALUES (?, ?)", delivery, Date.now());
       this.ctx.storage.sql.exec("DELETE FROM deliveries WHERE at < ?", Date.now() - 7 * 86_400_000);
     }
-    if (payload.repository?.full_name && payload.repository.full_name !== this.repo()) return "other repo";
+    const repo = String(payload.repository?.full_name ?? "");
+    if (!this.buildRepos().includes(repo)) return "other repo";
 
-    const byIssue = (n: number) => this.ctx.storage.sql.exec("SELECT * FROM items WHERE issue = ?", n).toArray()[0];
+    const byIssue = (n: number) => this.ctx.storage.sql.exec("SELECT * FROM items WHERE issue = ? AND issue_repo = ?", n, repo).toArray()[0];
     const tell = async (item: Record<string, unknown> | undefined, text: string) => {
       if (item?.space_id && item.root_id) await this.say(String(item.space_id), String(item.root_id), `${text} · ID \`${shortId(String(item.id))}\``);
     };
 
     if (event === "pull_request") {
       const pr = payload.pull_request as GhPull;
-      const known = this.ctx.storage.sql.exec("SELECT item_id FROM prs WHERE pr = ?", pr.number).toArray()[0];
+      const known = this.ctx.storage.sql.exec("SELECT item_id FROM pulls WHERE repo = ? AND pr = ?", repo, pr.number).toArray()[0];
       const issueNo = Number((pr.body ?? "").match(PR_CLOSES)?.[1] ?? (pr.head?.ref ?? "").match(/issue-(\d+)/)?.[1] ?? 0);
       const item = known ? this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ?", known.item_id).toArray()[0] : issueNo ? byIssue(issueNo) : undefined;
       if (!item) return "no matching card";
       const link = `[PR #${pr.number}](${pr.html_url})`;
       if (payload.action === "opened" || payload.action === "reopened" || payload.action === "ready_for_review") {
-        this.ctx.storage.sql.exec("INSERT OR REPLACE INTO prs (pr, item_id, url, state, checks, head, updated_at) VALUES (?,?,?,?,?,?,?)", pr.number, item.id, pr.html_url, "open", "", pr.head?.sha ?? "", Date.now());
+        this.ctx.storage.sql.exec("INSERT OR REPLACE INTO pulls (repo, pr, item_id, url, state, checks, head, updated_at) VALUES (?,?,?,?,?,?,?,?)", repo, pr.number, item.id, pr.html_url, "open", "", pr.head?.sha ?? "", Date.now());
         await tell(item, `🛠 ${link} opened: **${cell(pr.title)}** — waiting for checks and a review.`);
       } else if (payload.action === "closed") {
         const state = pr.merged ? "merged" : "closed";
-        this.ctx.storage.sql.exec("INSERT OR REPLACE INTO prs (pr, item_id, url, state, checks, head, updated_at) VALUES (?,?,?,?,COALESCE((SELECT checks FROM prs WHERE pr = ?), ''),?,?)", pr.number, item.id, pr.html_url, state, pr.number, pr.head?.sha ?? "", Date.now());
+        this.ctx.storage.sql.exec("INSERT OR REPLACE INTO pulls (repo, pr, item_id, url, state, checks, head, updated_at) VALUES (?,?,?,?,?,COALESCE((SELECT checks FROM pulls WHERE repo = ? AND pr = ?), ''),?,?)", repo, pr.number, item.id, pr.html_url, state, repo, pr.number, pr.head?.sha ?? "", Date.now());
         await tell(item, pr.merged ? `✅ ${link} merged.` : `✗ ${link} closed without merging.`);
         await this.dispatchQueued([]); // a lane slot may have freed up
       }
@@ -2119,11 +2170,11 @@ export class IntakeBrain extends DurableObject<Env> {
       const suite = payload.check_suite as { conclusion?: string; head_sha?: string; app?: { slug?: string }; pull_requests?: { number: number }[] };
       if (suite.app?.slug !== "github-actions") return "other app";
       for (const ref of suite.pull_requests ?? []) {
-        const row = this.ctx.storage.sql.exec("SELECT * FROM prs WHERE pr = ?", ref.number).toArray()[0];
+        const row = this.ctx.storage.sql.exec("SELECT * FROM pulls WHERE repo = ? AND pr = ?", repo, ref.number).toArray()[0];
         if (!row) continue;
         const mark = `${suite.head_sha}:${suite.conclusion}`;
         if (row.checks === mark) continue; // one line per commit and result
-        this.ctx.storage.sql.exec("UPDATE prs SET checks = ?, head = ?, updated_at = ? WHERE pr = ?", mark, suite.head_sha ?? "", Date.now(), ref.number);
+        this.ctx.storage.sql.exec("UPDATE pulls SET checks = ?, head = ?, updated_at = ? WHERE repo = ? AND pr = ?", mark, suite.head_sha ?? "", Date.now(), repo, ref.number);
         const item = this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ?", row.item_id).toArray()[0];
         const ok = suite.conclusion === "success";
         await tell(item, `${ok ? "🟢 Checks passed" : `🔴 Checks ${suite.conclusion ?? "failed"}`} on [PR #${ref.number}](${row.url})${ok ? " — ready for review." : " — the builder or a person needs to look."}`);
@@ -2137,19 +2188,74 @@ export class IntakeBrain extends DurableObject<Env> {
       if (!/claude/i.test(run.name ?? "")) return "not the builder";
       // The run payload doesn't name its issue, so the alert goes to the digest channel.
       const space = await this.digestSpace();
-      await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: `⚠️ A builder run ended **${run.conclusion}**: [${cell(run.name ?? "workflow")}](${run.html_url}). Check its log; the card stays open.`, actingMode: "direct" }).catch(() => {});
+      await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: `⚠️ A builder run in ${repo.split("/")[1]} ended **${run.conclusion}**: [${cell(run.name ?? "workflow")}](${run.html_url}). Check its log; the card stays open.`, actingMode: "direct" }).catch(() => {});
       return "ok";
     }
 
     if (event === "issues" && payload.action === "closed") {
       const issue = payload.issue as { number: number; html_url: string };
       const item = byIssue(issue.number);
-      const viaPr = this.ctx.storage.sql.exec("SELECT 1 FROM prs WHERE item_id = ? AND state = 'merged'", item?.id ?? "").toArray().length;
+      const viaPr = this.ctx.storage.sql.exec("SELECT 1 FROM pulls WHERE item_id = ? AND state = 'merged'", item?.id ?? "").toArray().length;
       if (item && !viaPr) await tell(item, `Issue [#${issue.number}](${issue.html_url}) was closed.`);
       await this.dispatchQueued([]);
       return "ok";
     }
     return "ignored";
+  }
+
+  // ── repo gateway (635E) ────────────────────────────────────────────────────
+
+  /** BUILD_REPOS allowlist, default build repo first; INTAKE_GH_REPO is always included. */
+  buildRepos(): string[] {
+    const listed = list(this.env.BUILD_REPOS).filter((r) => /^[\w.-]+\/[\w.-]+$/.test(r));
+    return [...new Set([this.repo(), ...listed])];
+  }
+
+  /** "harbor-edge", "nexus", "connordmcneely96/harbor-edge" → an allowlisted repo, or null. */
+  matchRepo(name: string): string | null {
+    const n = name.trim().toLowerCase().replace(/^@/, "");
+    if (!n) return null;
+    const repos = this.buildRepos();
+    return repos.find((r) => r.toLowerCase() === n) ?? repos.find((r) => r.split("/")[1]!.toLowerCase() === n) ?? (repos.filter((r) => r.toLowerCase().includes(n)).length === 1 ? repos.find((r) => r.toLowerCase().includes(n))! : null);
+  }
+
+  /** A repo is onboarded once its builder workflow exists (checked at most every 10 minutes). */
+  private async onboarded(repo: string): Promise<boolean> {
+    const key = `onboarded:${repo}`;
+    const cached = await this.ctx.storage.get<{ ok: boolean; at: number }>(key);
+    if (cached && Date.now() - cached.at < 10 * 60_000) return cached.ok;
+    const ok = await this.gh("GET", `/repos/${repo}/contents/.github/workflows/claude.yml`).then(() => true, () => false);
+    await this.ctx.storage.put(key, { ok, at: Date.now() });
+    return ok;
+  }
+
+  /** Find a card by its full or short Harbor ID. */
+  private findItem(id: string): Record<string, unknown> | undefined {
+    const exact = this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ?", id).toArray()[0];
+    if (exact) return exact;
+    const m = id.match(/^(.+)…(.+)$/);
+    if (!m) return undefined;
+    const hits = this.ctx.storage.sql.exec("SELECT * FROM items WHERE id LIKE ? AND id LIKE ?", `${m[1]}%`, `%${m[2]}`).toArray();
+    return hits.length === 1 ? hits[0] : undefined;
+  }
+
+  /** "@agent target <ID> <repo>": choose where a card builds, before its ✅. */
+  async setTarget(id: string, repoName: string): Promise<string> {
+    const item = this.findItem(id.trim());
+    if (!item) return `I can't find a card with ID \`${id}\`. Copy the ID from the card's last line.`;
+    const repo = this.matchRepo(repoName);
+    if (!repo) return `\`${repoName}\` isn't on the build allowlist. Allowed: ${this.buildRepos().map((r) => r.split("/")[1]).join(", ")} (BUILD_REPOS in harbor.config.env).`;
+    if (item.status === "promoted") return `That card already went to ${String(item.issue_repo ?? this.repo()).split("/")[1]} as issue #${item.issue}; the target can't change now.`;
+    this.ctx.storage.sql.exec("UPDATE items SET target_repo = ? WHERE id = ?", repo, item.id);
+    const ready = await this.onboarded(repo);
+    return `🎯 **${cell(String(item.title))}** will build in **${repo.split("/")[1]}** when it gets a ✅.${ready ? "" : " Heads-up: that repo isn't onboarded yet (no builder workflow), so the ✅ will wait until it is."}`;
+  }
+
+  /** "@agent repos": the allowlist and whether each repo is ready. */
+  async reposLine(): Promise<string> {
+    const lines = [];
+    for (const r of this.buildRepos()) lines.push(`- ${r}${r === this.repo() ? " (default)" : ""}: ${(await this.onboarded(r)) ? "ready" : "not onboarded — see docs/onboard-a-repo.md"}`);
+    return `Build repos:\n${lines.join("\n")}`;
   }
 
   // ── X OAuth 2.0 (PKCE, your own account's bookmarks) ───────────────────────
@@ -2521,6 +2627,7 @@ sed -i.bak \
   -e "s|^X_CLIENT_ID = \"\"|X_CLIENT_ID = \"$(esc "${X_CLIENT_ID:-}")\"|" \
   -e "s|^NOTEBOOK_DOC_ID = \"\"|NOTEBOOK_DOC_ID = \"$(esc "${NOTEBOOK_DOC_ID:-}")\"|" \
   -e "s|^MAX_OPEN_PER_LANE = \"2\"|MAX_OPEN_PER_LANE = \"$(esc "${MAX_OPEN_PER_LANE:-2}")\"|" \
+  -e "s|^BUILD_REPOS = \"\"|BUILD_REPOS = \"$(esc "${BUILD_REPOS:-}")\"|" \
   -e "s|^INTAKE_DAILY_CAP = \"15\"|INTAKE_DAILY_CAP = \"$(esc "${INTAKE_DAILY_CAP:-15}")\"|" \
   -e "s|^HARBOR_ADMINS = \"\"|HARBOR_ADMINS = \"$(esc "${HARBOR_ADMINS:-}")\"|" \
   -e "s|^AI_GATEWAY = \"default\"|AI_GATEWAY = \"$(esc "${AI_GATEWAY:-default}")\"|" \
