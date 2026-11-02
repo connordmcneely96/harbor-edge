@@ -1386,6 +1386,9 @@ export function score(card: Pick<Card, "milestone" | "value" | "risk_reduction" 
 }
 
 export class IntakeBrain extends DurableObject<Env> {
+  /** Per run: the threads that saved links, and which links couldn't be read. */
+  private captureReports: { spaceId: string; rootId: string; ids: string[] }[] = [];
+  private unreadableIds: string[] = [];
   private promoting = new Set<string>();
   private plan: Plan | null = null;
 
@@ -1407,6 +1410,11 @@ export class IntakeBrain extends DurableObject<Env> {
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, at INTEGER)`);
       // 🔖 captures from any space, the share page, or "save this": read by the next intake run.
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS captures (key TEXT PRIMARY KEY, body TEXT, note TEXT, by TEXT, space_id TEXT, private INTEGER, at INTEGER, used INTEGER DEFAULT 0)`);
+      try {
+        this.ctx.storage.sql.exec("ALTER TABLE captures ADD COLUMN reply_root TEXT");
+      } catch {
+        /* already there */
+      }
       // PR numbers repeat across repos, so pulls are keyed by (repo, pr). Rows from the single-repo table move over once.
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS pulls (repo TEXT, pr INTEGER, item_id TEXT, url TEXT, state TEXT, checks TEXT, head TEXT, updated_at INTEGER, PRIMARY KEY (repo, pr))`);
       this.ctx.storage.sql.exec(`INSERT OR IGNORE INTO pulls SELECT ?, pr, item_id, url, state, checks, head, updated_at FROM prs`, this.repo());
@@ -1450,7 +1458,10 @@ export class IntakeBrain extends DurableObject<Env> {
       try {
         await this.checkApprovals(log);
         if (job === "weekly") await this.weekly(log);
-        else await this.run(log);
+        else {
+          await this.run(log);
+          await this.reportCaptures(started).catch((err) => log.push(`save reports failed: ${String(err).slice(0, 120)}`));
+        }
       } catch (err) {
         log.push(`${job} failed: ${String(err)}`);
         console.error(JSON.stringify({ msg: `intake ${job} failed`, error: String(err) }));
@@ -1655,6 +1666,7 @@ export class IntakeBrain extends DurableObject<Env> {
       await this.enrich(c).catch(() => {});
       if (isThin(c)) {
         unreadable.push(c);
+        this.unreadableIds.push(c.id);
         log.push(`unreadable ${c.id}: ${substance(c.text).length} characters of content`);
         continue;
       }
@@ -1824,7 +1836,9 @@ export class IntakeBrain extends DurableObject<Env> {
     const rows = this.ctx.storage.sql.exec("SELECT * FROM captures WHERE used = 0 ORDER BY at LIMIT 50").toArray();
     let n = 0;
     for (const r of rows) {
-      n += await this.addLinks(String(r.body), add, { note: String(r.note ?? ""), by: String(r.by ?? ""), ...(r.private ? { privateSpace: String(r.space_id) } : {}) });
+      const ids: string[] = [];
+      n += await this.addLinks(String(r.body), (c) => (ids.push(c.id), add(c)), { note: String(r.note ?? ""), by: String(r.by ?? ""), ...(r.private ? { privateSpace: String(r.space_id) } : {}) });
+      if (r.reply_root) this.captureReports.push({ spaceId: String(r.space_id), rootId: String(r.reply_root), ids });
       this.ctx.storage.sql.exec("UPDATE captures SET used = 1 WHERE key = ?", r.key);
     }
     this.ctx.storage.sql.exec("DELETE FROM captures WHERE used = 1 AND at < ?", Date.now() - 30 * 86_400_000);
@@ -1844,11 +1858,15 @@ export class IntakeBrain extends DurableObject<Env> {
   }
 
   /** Save a message's links for intake, and start a run shortly (several saves in a row make one run). */
-  async capture(body: string, opts: { note?: string; by: string; spaceId: string; key: string; private?: boolean }): Promise<number> {
+  async capture(body: string, opts: { note?: string; by: string; spaceId: string; key: string; private?: boolean; replyRoot?: string }): Promise<number> {
     const links = (body.match(/https?:\/\/[^\s)>\]]+/g) ?? []).length;
     if (!links) return 0;
     const priv = opts.private ?? (await this.isPrivateSpace(opts.spaceId).catch(() => false));
-    this.ctx.storage.sql.exec("INSERT OR IGNORE INTO captures (key, body, note, by, space_id, private, at) VALUES (?,?,?,?,?,?,?)", opts.key, body, opts.note ?? "", opts.by, opts.spaceId, priv ? 1 : 0, Date.now());
+    // Saving the same message again re-queues it (a re-save after ⏭ Skip must be read again, not ignored).
+    this.ctx.storage.sql.exec(
+      "INSERT INTO captures (key, body, note, by, space_id, private, at, used, reply_root) VALUES (?,?,?,?,?,?,?,0,?) ON CONFLICT(key) DO UPDATE SET body = excluded.body, note = excluded.note, by = excluded.by, private = excluded.private, at = excluded.at, used = 0, reply_root = excluded.reply_root",
+      opts.key, body, opts.note ?? "", opts.by, opts.spaceId, priv ? 1 : 0, Date.now(), opts.replyRoot ?? null,
+    );
     const jobs = new Set((await this.ctx.storage.get<string[]>("jobs")) ?? []);
     jobs.add("daily");
     await this.ctx.storage.put("jobs", [...jobs]);
@@ -2736,16 +2754,34 @@ export class IntakeBrain extends DurableObject<Env> {
     const me = await this.me();
     const by = (message.reactions ?? []).find((r) => r.emoji === emoji)?.memberIds.find((id) => id !== me);
     if (!by || !message.body) return;
-    const n = await this.capture(message.body, { by, spaceId, key: `msg:${messageId}` });
     const root = message.threadRoot ?? messageId;
+    const n = await this.capture(message.body, { by, spaceId, key: `msg:${messageId}`, replyRoot: root });
     if (n) await this.say(spaceId, root, `🔖 Saved ${n} link${n === 1 ? "" : "s"} for intake. ${(await this.isPrivateSpace(spaceId).catch(() => false)) ? "The card will come back here (this is a private space)." : `The card shows up in #${this.env.DIGEST_SPACE || "team"} in a couple of minutes.`}`);
+  }
+
+  /** After a run: tell each save's thread what became of its link(s). */
+  private async reportCaptures(runStart: number): Promise<void> {
+    const reports = this.captureReports.splice(0);
+    const unreadable = new Set(this.unreadableIds.splice(0));
+    for (const r of reports) {
+      const lines: string[] = [];
+      for (const id of r.ids) {
+        const row = this.ctx.storage.sql.exec("SELECT title, status, created_at, card FROM items WHERE id = ?", id).toArray()[0];
+        const title = row ? cell(String((JSON.parse(String(row.card ?? "{}")) as Partial<Card>).proposal_title || row.title)).slice(0, 90) : "";
+        if (unreadable.has(id)) lines.push("📭 I couldn't read it, so no card was made. Save it again with one sentence about what it is: `@LLD Agent save this — <what it's about>`.");
+        else if (!row) lines.push("⏳ Not read yet; it waits for the next run (daily cap or model budget).");
+        else if (Number(row.created_at) >= runStart) lines.push(row.status === "skipped" ? `⏭ Read it: **${title}**, but the score says it isn't relevant to the plan right now (skipped).` : `📇 Card posted: **${title}** (${row.status}). Open the 📥 Daily intake thread to build or skip it.`);
+        else lines.push(`↩️ Already a card from before: **${title}** (${row.status}). Tap ⏭ Skip on it, then save again to have it re-read.`);
+      }
+      if (lines.length) await this.say(r.spaceId, r.rootId, lines.join("\n"));
+    }
   }
 
   /** "@LLD Agent save this" in a thread: the links in the thread's first message and in the request itself. */
   async saveFromThread(spaceId: string, rootId: string, requestBody: string, by: string): Promise<string> {
     const { message } = (await this.harbor("GET", `/v1/spaces/${spaceId}/messages/${rootId}`).catch(() => ({ message: { body: "" } }))) as { message: { body: string } };
     const body = [message.body, requestBody].filter(Boolean).join("\n");
-    const n = await this.capture(body, { by, spaceId, key: `save:${rootId}:${Date.now()}` });
+    const n = await this.capture(body, { by, spaceId, key: `save:${rootId}:${Date.now()}`, replyRoot: rootId });
     return n ? `🔖 Saved ${n} link${n === 1 ? "" : "s"} for intake; cards in a couple of minutes.` : "I don't see a link in this thread to save. Paste one with a sentence on why it matters.";
   }
 
