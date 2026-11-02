@@ -6,7 +6,7 @@ url: "https://www.kimi.ai/inspiration"
 source: web
 author: "www.kimi.ai"
 captured: 2026-11-02
-status: carded
+status: spec
 priority: P2
 wsjf: 3
 session: ""
