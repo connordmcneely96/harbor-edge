@@ -16,7 +16,8 @@ registerHooks({
     if (specifier in STUBS) {
       return { url: `data:text/javascript,${encodeURIComponent(STUBS[specifier])}`, shortCircuit: true };
     }
-    if (/^\.\.?\//.test(specifier) && !/\.[cm]?[jt]s$/.test(specifier)) {
+    const inPackage = context.parentURL?.includes("/node_modules/") ?? false;
+    if (!inPackage && /^\.\.?\//.test(specifier) && !/\.[cm]?[jt]s$/.test(specifier)) {
       return nextResolve(`${specifier}.ts`, context);
     }
     return nextResolve(specifier, context);
