@@ -282,6 +282,7 @@ cat > src/worker.ts <<'HARBOR_EOF'
  *   /*         everything else (REST /v1/*, apex org admin, OAuth consent) → container
  *   /_edge/*   answered by the Worker itself (health, Hyperdrive probe)
  *   /_github/hook  GitHub webhook (HMAC-verified) → intake posts PR/check status to the card's thread
+ *   /audio-decisions  audio + questions (multipart, Bearer HARBOR_INTERNAL_KEY) → Hume Audio Decisions (src/agent.ts)
  *
  * Harbor picks the org from the hostname (<slug>.<APEX_DOMAIN>). The container
  * sees the request arrive on localhost, so the Worker stamps X-Forwarded-Host
@@ -290,7 +291,7 @@ cat > src/worker.ts <<'HARBOR_EOF'
  */
 import { Container, getContainer } from "@cloudflare/containers";
 import { Client } from "pg";
-import { AgentBrain } from "./agent";
+import { AgentBrain, audioDecisions } from "./agent";
 import { IntakeBrain } from "./intake";
 
 export { AgentBrain, IntakeBrain };
@@ -369,6 +370,9 @@ export interface Env {
   AGENT_WEEKLY_USD?: string;
   CF_ACCOUNT_ID?: string;
   CF_AIG_TOKEN?: string;
+
+  // Hume Audio Decisions (src/agent.ts audioDecisions): /audio-decisions answers 503 until set
+  HUME_API_KEY?: string;
 }
 
 /** Harbor holds its live hub in memory, so every request goes to one instance. */
@@ -441,6 +445,10 @@ export default {
 
     if (url.pathname === "/_github/hook" && request.method === "POST" && url.hostname === env.APEX_DOMAIN) {
       return githubHook(request, env);
+    }
+
+    if (url.pathname === "/audio-decisions" && url.hostname === env.APEX_DOMAIN) {
+      return audioDecisions(request, env);
     }
 
     if (url.pathname.startsWith("/_intake/") && url.hostname === env.APEX_DOMAIN) {
@@ -1105,6 +1113,111 @@ export class AgentBrain extends DurableObject<Env> {
     const json = text ? JSON.parse(text) : {};
     if (!res.ok) throw new Error(`${method} ${path} → ${res.status} ${text.slice(0, 300)}`);
     return json;
+  }
+}
+
+// ── Hume Audio Decisions (S6 · NP-FABRIC-ADAPTER) ────────────────────────────
+//
+// Lets a coding agent send audio plus structured questions to Hume and get the
+// answers back. POST https://<APEX_DOMAIN>/audio-decisions (Bearer HARBOR_INTERNAL_KEY)
+// with multipart/form-data: `questions` (JSON) and `audio` (a file). The Worker
+// checks the shape, adds the Hume key and forwards it; Hume's Response comes back
+// untouched. Docs: knowledge/llms/hume.md. Off (503) until HUME_API_KEY is set.
+
+/** Skill setup for coding agents: where the docs, the doc index and the MCP server live. */
+export const HUME_SKILL = {
+  id: "hume.audio-decisions",
+  name: "Hume Audio Decisions",
+  docs: "https://dev.hume.ai/audio-decisions/docs/for-coding-agents",
+  /** Doc index for agents; any docs page is also served as Markdown with a `.md` suffix. */
+  llmsTxt: "https://dev.hume.ai/llms.txt",
+  /** UNVERIFIED: dev.hume.ai's docs MCP server (search + fetch). Confirm the URL in Hume's docs. */
+  mcp: "https://dev.hume.ai/_mcp/server",
+  /** UNVERIFIED: the Audio Decisions endpoint. Confirm it in Hume's API reference before relying on it. */
+  endpoint: "https://api.hume.ai/v0/audio-decisions",
+  authHeader: "X-Hume-Api-Key",
+  secret: "HUME_API_KEY",
+  questionTypes: ["noul", "choice", "score", "span"],
+  maxAudioBytes: 25 * 1024 * 1024,
+} as const;
+
+export type HumeQuestionType = (typeof HUME_SKILL.questionTypes)[number];
+/** One question. Any other fields Hume accepts (criteria, text…) pass through unchanged. */
+export type HumeQuestion = { type: HumeQuestionType; options?: string[]; [k: string]: unknown };
+
+/** Parse the `questions` field: one question object, an array of them, or {questions:[…]}. */
+export function parseHumeQuestions(raw: string): { ok: true; questions: HumeQuestion[] } | { ok: false; error: string } {
+  let data: unknown;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return { ok: false, error: "questions must be JSON" };
+  }
+  if (data && typeof data === "object" && !Array.isArray(data) && Array.isArray((data as { questions?: unknown }).questions)) {
+    data = (data as { questions: unknown[] }).questions;
+  }
+  const list = Array.isArray(data) ? data : [data];
+  if (!list.length) return { ok: false, error: "questions is empty" };
+  for (const [i, q] of list.entries()) {
+    if (!q || typeof q !== "object" || Array.isArray(q)) return { ok: false, error: `question ${i} must be an object` };
+    const type = (q as { type?: unknown }).type;
+    if (!(HUME_SKILL.questionTypes as readonly unknown[]).includes(type)) {
+      return { ok: false, error: `question ${i}: type must be one of ${HUME_SKILL.questionTypes.join(", ")}` };
+    }
+    const options = (q as { options?: unknown }).options;
+    if (type === "choice" && !(Array.isArray(options) && options.length >= 2 && options.every((o) => typeof o === "string" && o.trim() !== ""))) {
+      return { ok: false, error: `question ${i}: choice needs at least 2 text options` };
+    }
+  }
+  return { ok: true, questions: list as HumeQuestion[] };
+}
+
+/** The request Hume gets: multipart/form-data with `questions` (JSON text) and `audio` (the file); the key goes in a header. */
+export function buildHumeRequest(questions: HumeQuestion[], audio: Blob, apiKey: string, filename = "audio", endpoint: string = HUME_SKILL.endpoint): Request {
+  const form = new FormData();
+  form.append("questions", JSON.stringify(questions.length === 1 ? questions[0] : questions));
+  form.append("audio", audio, filename);
+  // No content-type header: fetch sets multipart/form-data with its boundary.
+  return new Request(endpoint, { method: "POST", headers: { [HUME_SKILL.authHeader]: apiKey, accept: "application/json" }, body: form });
+}
+
+/** POST /audio-decisions (apex host). `send` is injectable for tests. */
+export async function audioDecisions(
+  request: Request,
+  env: { HUME_API_KEY?: string; HARBOR_INTERNAL_KEY?: string },
+  send: (req: Request) => Promise<Response> = (req) => fetch(req),
+): Promise<Response> {
+  // Hume calls cost money: only callers holding HARBOR_INTERNAL_KEY may spend them.
+  if (!env.HARBOR_INTERNAL_KEY || request.headers.get("authorization") !== `Bearer ${env.HARBOR_INTERNAL_KEY}`) {
+    return new Response("Not found", { status: 404 });
+  }
+  if (request.method !== "POST") return Response.json({ error: "use POST" }, { status: 405, headers: { allow: "POST" } });
+  if (!env.HUME_API_KEY) return Response.json({ error: "Hume Audio Decisions is off: HUME_API_KEY is not set" }, { status: 503 });
+  if (!(request.headers.get("content-type") ?? "").toLowerCase().startsWith("multipart/form-data")) {
+    return Response.json({ error: "send multipart/form-data with fields questions and audio" }, { status: 415 });
+  }
+  const declared = Number(request.headers.get("content-length") ?? 0);
+  if (declared > HUME_SKILL.maxAudioBytes + 1024 * 1024) return Response.json({ error: `audio is over ${HUME_SKILL.maxAudioBytes} bytes` }, { status: 413 });
+  let form: FormData;
+  try {
+    form = await request.formData();
+  } catch {
+    return Response.json({ error: "could not read the form" }, { status: 400 });
+  }
+  const rawQuestions = form.get("questions");
+  const audio = form.get("audio") as unknown;
+  if (typeof rawQuestions !== "string") return Response.json({ error: "missing field: questions" }, { status: 400 });
+  if (!(audio instanceof Blob)) return Response.json({ error: "missing file: audio" }, { status: 400 });
+  if (!audio.size) return Response.json({ error: "audio is empty" }, { status: 400 });
+  if (audio.size > HUME_SKILL.maxAudioBytes) return Response.json({ error: `audio is over ${HUME_SKILL.maxAudioBytes} bytes` }, { status: 413 });
+  const parsed = parseHumeQuestions(rawQuestions);
+  if (!parsed.ok) return Response.json({ error: parsed.error }, { status: 400 });
+  const name = (audio as Blob & { name?: string }).name || "audio";
+  try {
+    return await send(buildHumeRequest(parsed.questions, audio, env.HUME_API_KEY, name));
+  } catch (err) {
+    console.error(JSON.stringify({ msg: "hume audio decisions failed", error: String(err).slice(0, 200) }));
+    return Response.json({ error: "Hume did not answer" }, { status: 502 });
   }
 }
 HARBOR_EOF

@@ -2,7 +2,7 @@
 // Run: npm test
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { cardIntent, command, repoCommand } from "../src/agent.ts";
+import { HUME_SKILL, audioDecisions, buildHumeRequest, cardIntent, command, parseHumeQuestions, repoCommand } from "../src/agent.ts";
 
 const SELF = "LLD Agent";
 const MENTION = "[@LLD Agent](#member:m_123)";
@@ -98,5 +98,102 @@ describe("cardIntent", () => {
     assert.equal(cardIntent("don't skip this"), null);
     assert.equal(cardIntent("pause"), null);
     assert.equal(cardIntent(""), null);
+  });
+});
+
+// ── Hume Audio Decisions ────────────────────────────────────────────────────
+
+const ENV = { HUME_API_KEY: "hume-test", HARBOR_INTERNAL_KEY: "internal" };
+const CHOICE = JSON.stringify({ type: "choice", options: ["A", "B"] });
+const wav = () => new Blob([new Uint8Array([82, 73, 70, 70, 1, 2, 3, 4])], { type: "audio/wav" });
+
+function call(fields, { auth = "Bearer internal", method = "POST" } = {}) {
+  const form = new FormData();
+  for (const [k, v] of Object.entries(fields)) v instanceof Blob ? form.append(k, v, "test.wav") : form.append(k, v);
+  const headers = auth ? { authorization: auth } : {};
+  return new Request("https://example.com/audio-decisions", method === "POST" ? { method, headers, body: form } : { method, headers });
+}
+
+describe("parseHumeQuestions", () => {
+  test("accepts one question, a list, or {questions: [...]}", () => {
+    assert.deepEqual(parseHumeQuestions(CHOICE), { ok: true, questions: [{ type: "choice", options: ["A", "B"] }] });
+    const two = parseHumeQuestions(JSON.stringify([{ type: "score" }, { type: "span" }]));
+    assert.equal(two.ok && two.questions.length, 2);
+    const wrapped = parseHumeQuestions(JSON.stringify({ questions: [{ type: "noul" }] }));
+    assert.equal(wrapped.ok && wrapped.questions[0].type, "noul");
+  });
+
+  test("keeps extra fields (criteria etc.) untouched", () => {
+    const r = parseHumeQuestions(JSON.stringify({ type: "score", criteria: "how calm", min: 0 }));
+    assert.deepEqual(r.ok && r.questions[0], { type: "score", criteria: "how calm", min: 0 });
+  });
+
+  test("rejects bad input", () => {
+    for (const raw of ["not json", "[]", "null", "[1]", JSON.stringify({ type: "yesno" }), JSON.stringify({ type: "choice", options: ["A"] }), JSON.stringify({ type: "choice" })]) {
+      assert.equal(parseHumeQuestions(raw).ok, false, raw);
+    }
+  });
+});
+
+describe("buildHumeRequest", () => {
+  test("multipart/form-data with questions JSON + audio file, key in header", async () => {
+    const req = buildHumeRequest([{ type: "choice", options: ["A", "B"] }], wav(), "k", "test.wav");
+    assert.equal(req.method, "POST");
+    assert.equal(req.url, HUME_SKILL.endpoint);
+    assert.equal(req.headers.get(HUME_SKILL.authHeader), "k");
+    assert.match(req.headers.get("content-type"), /^multipart\/form-data; boundary=/);
+    const form = await req.formData();
+    assert.deepEqual(JSON.parse(form.get("questions")), { type: "choice", options: ["A", "B"] });
+    const audio = form.get("audio");
+    assert.ok(audio instanceof Blob);
+    assert.equal(audio.name, "test.wav");
+    assert.equal(audio.size, 8);
+  });
+
+  test("several questions go as a JSON array", async () => {
+    const form = await buildHumeRequest([{ type: "score" }, { type: "span" }], wav(), "k").formData();
+    assert.equal(JSON.parse(form.get("questions")).length, 2);
+  });
+});
+
+describe("audioDecisions (POST /audio-decisions)", () => {
+  test("forwards a valid request to Hume and returns Hume's response untouched", async () => {
+    let sent;
+    const hume = new Response(JSON.stringify({ answers: [{ choice: "A", probability: 0.9 }] }), { status: 200 });
+    const res = await audioDecisions(call({ questions: CHOICE, audio: wav() }), ENV, async (req) => ((sent = req), hume));
+    assert.equal(res, hume);
+    assert.equal(sent.url, HUME_SKILL.endpoint);
+    assert.equal(sent.headers.get("x-hume-api-key"), "hume-test");
+    assert.equal(sent.headers.get("authorization"), null, "the internal key never goes to Hume");
+    const form = await sent.formData();
+    assert.deepEqual(JSON.parse(form.get("questions")), { type: "choice", options: ["A", "B"] });
+    assert.equal(form.get("audio").name, "test.wav");
+  });
+
+  test("hidden without the internal key; never calls Hume", async () => {
+    const never = async () => assert.fail("should not call Hume");
+    assert.equal((await audioDecisions(call({ questions: CHOICE, audio: wav() }, { auth: null }), ENV, never)).status, 404);
+    assert.equal((await audioDecisions(call({ questions: CHOICE, audio: wav() }, { auth: "Bearer wrong" }), ENV, never)).status, 404);
+    assert.equal((await audioDecisions(call({ questions: CHOICE, audio: wav() }), { HUME_API_KEY: "x" }, never)).status, 404);
+  });
+
+  test("clear errors for off, wrong method and bad forms", async () => {
+    const never = async () => assert.fail("should not call Hume");
+    assert.equal((await audioDecisions(call({ questions: CHOICE, audio: wav() }), { HARBOR_INTERNAL_KEY: "internal" }, never)).status, 503);
+    assert.equal((await audioDecisions(call({}, { method: "GET" }), ENV, never)).status, 405);
+    const json = new Request("https://example.com/audio-decisions", { method: "POST", headers: { authorization: "Bearer internal", "content-type": "application/json" }, body: "{}" });
+    assert.equal((await audioDecisions(json, ENV, never)).status, 415);
+    assert.equal((await audioDecisions(call({ audio: wav() }), ENV, never)).status, 400);
+    assert.equal((await audioDecisions(call({ questions: CHOICE }), ENV, never)).status, 400);
+    assert.equal((await audioDecisions(call({ questions: CHOICE, audio: "text" }), ENV, never)).status, 400);
+    assert.equal((await audioDecisions(call({ questions: CHOICE, audio: new Blob([]) }), ENV, never)).status, 400);
+    const bad = await audioDecisions(call({ questions: '{"type":"choice","options":["A"]}', audio: wav() }), ENV, never);
+    assert.equal(bad.status, 400);
+    assert.match((await bad.json()).error, /choice needs at least 2/);
+  });
+
+  test("502 when Hume can't be reached", async () => {
+    const res = await audioDecisions(call({ questions: CHOICE, audio: wav() }), ENV, async () => { throw new Error("offline"); });
+    assert.equal(res.status, 502);
   });
 });
