@@ -20,6 +20,10 @@
  * allowlisted repo a card builds in before its ✅; "repos" lists BUILD_REPOS and
  * whether each is onboarded. "approve <ID>" is the same as a ✅ on the card.
  *
+ * One-tap actions: the agent declares composer options (Action, Build in), so a
+ * mention + pick + send runs a command with nothing typed; and inside a digest
+ * thread plain words work ("build this in harbor edge", "skip this").
+ *
  * The model is Workers AI through AI Gateway (src/models.ts, route "lld.answer"):
  * team threads are private, so they never go to Gemini's free tier (632B). The
  * reply counts against the agent's weekly cap (AGENT_WEEKLY_USD).
@@ -42,6 +46,8 @@ type Invocation = {
   trigger: { messageId: string; authorId: string; body: string };
   where: { spaceKind: string; spaceName: string };
   answers?: string;
+  /** What the person picked in the composer for the options this agent declares (Action, Build in). */
+  options?: Record<string, string | boolean>;
   updatedAt: string;
 };
 type ChatTurn = { role: "user" | "assistant"; content: string };
@@ -83,6 +89,31 @@ export function repoCommand(body: string, selfName = ""): { kind: "target"; id: 
   if (a) return { kind: "approve", id: a[1]! };
   const m = text.match(/^(?:target|build) (\S+) (?:in |to |on )?([\w./-]+)[.!?]?$/i);
   return m ? { kind: "target", id: m[1]!, repo: m[2]! } : null;
+}
+
+/** Composer picks (declared in declareCapabilities): the Action list. */
+export const ACTIONS = [
+  { id: "chat", label: "💬 Just reply" },
+  { id: "build", label: "🔨 Build this card" },
+  { id: "skip", label: "⏭️ Skip this card" },
+  { id: "run", label: "▶️ Run intake now" },
+  { id: "status", label: "📋 Status" },
+  { id: "repos", label: "📦 Build repos" },
+  { id: "pause", label: "⏸ Pause Harbor" },
+  { id: "resume", label: "▶️ Resume Harbor" },
+] as const;
+export type ActionId = (typeof ACTIONS)[number]["id"];
+
+/**
+ * Plain words inside a digest thread, no ID: "build this in harbor edge", "ship it",
+ * "approve this card", "skip this". The same intents the buttons and (later) voice use.
+ */
+export function cardIntent(body: string, selfName = ""): { kind: "build"; repo?: string } | { kind: "skip" } | null {
+  const text = withoutSelf(body, selfName).replace(/[.!?]+$/, "").trim().toLowerCase();
+  if (/^(?:please )?skip (?:this|it)(?: one| card)?$/.test(text)) return { kind: "skip" };
+  const m = text.match(/^(?:please |go ahead and |let'?s )?(?:build|ship|approve|dispatch) (?:this|it)(?: one| card)?(?: (?:in|to|on|into) (?:the )?([\w./ -]+?)(?: repo)?)?$/);
+  if (!m) return null;
+  return m[1] ? { kind: "build", repo: m[1].trim().replace(/\s+/g, "-") } : { kind: "build" };
 }
 
 /** Mention tokens → readable "@Name" (what the model sees). */
@@ -132,6 +163,7 @@ export class AgentBrain extends DurableObject<Env> {
   }
 
   private async sweepOnce(): Promise<void> {
+    await this.declareCapabilities().catch((err) => console.error(JSON.stringify({ msg: "declare capabilities failed", error: String(err).slice(0, 200) })));
     const { invocations } = (await this.harbor("GET", "/v1/agent/invocations")) as { invocations: Invocation[] };
     for (const inv of invocations) {
       if (inv.state === "pending") {
@@ -156,9 +188,36 @@ export class AgentBrain extends DurableObject<Env> {
 
       const { spaceId, threadRootId } = inv.conversation;
       const selfName = (await this.self()).displayName;
+      const intake = this.env.INTAKE.get(this.env.INTAKE.idFromName("intake"));
+      const say = async (body: string) => {
+        await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body, actingMode: "direct" });
+        await this.report(inv.id, { state: "done" });
+      };
+      // 1) A composer pick (Action / Build in) wins: mention, pick, send — nothing typed.
+      const action = typeof inv.options?.action === "string" ? (inv.options.action as ActionId) : "chat";
+      const pickedRepo = typeof inv.options?.repo === "string" && inv.options.repo !== "default" ? inv.options.repo : undefined;
+      // 2) Plain words in a digest thread: "build this in harbor edge", "skip this".
+      const intent = cardIntent(inv.trigger.body, selfName);
+      if (action === "build" || action === "skip" || intent) {
+        await this.loadNames();
+        const who = this.names.get(inv.trigger.authorId) ?? "someone";
+        const skip = action === "skip" || intent?.kind === "skip";
+        const repo = (intent?.kind === "build" ? intent.repo : undefined) ?? pickedRepo;
+        return void (await say(await intake.approveInThread(threadRootId, repo, who, skip)));
+      }
+      if (action !== "chat") {
+        await this.loadNames();
+        const who = this.names.get(inv.trigger.authorId) ?? "someone";
+        let reply: string;
+        if (action === "status") reply = await intake.statusLine();
+        else if (action === "repos") reply = await intake.reposLine();
+        else if ((action === "resume" || action === "run") && !this.mayResume(inv.trigger.authorId, who)) reply = `Only ${this.env.HARBOR_ADMINS} can do that.`;
+        else if (action === "run") reply = await intake.runNow(who, spaceId, threadRootId);
+        else reply = await intake.setPaused(action === "pause", who);
+        return void (await say(reply));
+      }
       const rc = repoCommand(inv.trigger.body, selfName);
       if (rc) {
-        const intake = this.env.INTAKE.get(this.env.INTAKE.idFromName("intake"));
         await this.loadNames();
         const who = this.names.get(inv.trigger.authorId) ?? "someone";
         const reply = rc.kind === "repos" ? await intake.reposLine() : rc.kind === "approve" ? await intake.approveById(rc.id, who) : await intake.setTarget(rc.id, rc.repo);
@@ -169,7 +228,6 @@ export class AgentBrain extends DurableObject<Env> {
       if (cmd) {
         await this.loadNames();
         const who = this.names.get(inv.trigger.authorId) ?? "someone";
-        const intake = this.env.INTAKE.get(this.env.INTAKE.idFromName("intake"));
         let reply: string;
         if (cmd === "status") reply = await intake.statusLine();
         else if (cmd === "resume" && !this.mayResume(inv.trigger.authorId, who)) reply = `Only ${this.env.HARBOR_ADMINS} can resume Harbor. It stays paused.`;
@@ -219,6 +277,23 @@ export class AgentBrain extends DurableObject<Env> {
       console.error(JSON.stringify({ msg: "agent invocation failed", invocation: inv.id, error: String(err) }));
       await this.report(inv.id, { state: "failed", error: String(err).slice(0, 900) }).catch(() => {});
     }
+  }
+
+  /** The composer's pick-lists for this agent (Rowboat invocation options): re-sent only when they change. */
+  private async declareCapabilities(): Promise<void> {
+    const intake = this.env.INTAKE.get(this.env.INTAKE.idFromName("intake"));
+    const repos = await intake.buildRepos();
+    const caps = {
+      stop: false,
+      options: [
+        { type: "select", key: "action", label: "Action", choices: ACTIONS.map((a) => ({ id: a.id, label: a.label })) },
+        { type: "select", key: "repo", label: "Build in", choices: [{ id: "default", label: `Default (${repos[0]!.split("/")[1]})` }, ...repos.map((r) => ({ id: r, label: r.split("/")[1]! }))] },
+      ],
+    };
+    const sig = JSON.stringify(caps);
+    if ((await this.ctx.storage.get("caps")) === sig) return;
+    await this.harbor("POST", "/v1/agent/capabilities", caps);
+    await this.ctx.storage.put("caps", sig);
   }
 
   private mayResume(memberId: string, name: string): boolean {

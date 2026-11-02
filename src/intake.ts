@@ -86,7 +86,9 @@ type Spec = {
   description: string; acceptance: string[]; evidence: string[]; reuse: string; contracts?: string;
   source: string; wsjf?: number; scoreVersion?: string;
 };
-type Msg = { id: string; author: { memberId: string }; body: string; offset: number; reactions?: { emoji: string; memberIds: string[] }[] };
+type Msg = { id: string; author: { memberId: string }; body: string; offset: number; reactions?: { emoji: string; memberIds: string[] }[]; poll?: { votes?: { answerId: number; memberIds: string[] }[] } };
+/** A card's action poll: answer n (1-based) builds in answers[n-1], or skips the card. */
+type CardPoll = { itemId: string; answers: (string | "skip")[] };
 export type Paused = { by: string; at: string; reason: string };
 type GhPull = { number: number; title: string; html_url: string; body?: string | null; merged?: boolean; head?: { ref?: string; sha?: string } };
 /** A short form of the Harbor ID for status lines (the full ID is in the issue's marker). */
@@ -771,7 +773,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const forNow = keep.filter((d) => d.card.milestone === plan.current).length;
     const head = [
       `📥 **Daily intake — ${date}**: ${keep.length} item${keep.length === 1 ? "" : "s"} worth a look${plan.current ? ` (${forNow} for ${plan.current}, the current MVP session)` : ""}${skipped.length ? `, ${skipped.length} skipped` : ""}.`,
-      keep.length ? `Open this thread and react ✅ on a card to dispatch it as a build issue in ${this.repo().split("/")[1]}${this.buildRepos().length > 1 ? ` (or first say \`@agent target <ID> <repo>\` to build it in ${this.buildRepos().slice(1).map((r) => r.split("/")[1]).join(" or ")})` : ""}.` : "",
+      keep.length ? `Open this thread and tap **🔨 Build in …** under a card to dispatch it (or react ✅ to build in ${this.repo().split("/")[1]}).` : "",
       skipped.length ? `\nSkipped: ${skipped.map((d) => `[${cell(d.c.title).slice(0, 60)}](${d.c.url})`).join(" · ")}` : "",
       this.standup(),
       `\n_Scores are advisory (${SCORE_VERSION}); your ✅ is the decision._`,
@@ -795,10 +797,11 @@ export class IntakeBrain extends DurableObject<Env> {
         `\n**Why it matters:** ${card.relevance}`,
         `\n**Proposed ${card.proposal_kind}:** ${card.proposal_description}`,
         `**Reuse:** ${card.reuse}`,
-        `\nHarbor ID \`${shortId(c.id)}\` · ✅ react to dispatch this build`,
+        `\nHarbor ID \`${shortId(c.id)}\` · tap 🔨 below to build, or react ✅`,
       ].filter(Boolean).join("\n");
       const msg = ((await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: root.id, body, actingMode: "direct" })) as { message: { id: string } }).message;
       this.ctx.storage.sql.exec("UPDATE items SET status = 'posted', space_id = ?, message_id = ?, root_id = ? WHERE id = ?", spaceId, msg.id, root.id, c.id);
+      await this.postCardPoll(spaceId, root.id, c.id, card.proposal_title).catch((err) => log.push(`action buttons for ${c.id} failed: ${String(err).slice(0, 150)}`));
     }
     log.push(`rowboat: posted ${keep.length} card(s)`);
   }
@@ -1020,6 +1023,7 @@ export class IntakeBrain extends DurableObject<Env> {
       for (const m of thread.messages) {
         const item = this.ctx.storage.sql.exec("SELECT id FROM items WHERE message_id = ? AND status = 'posted'", m.id).toArray()[0];
         if (item && (await this.approvedByPerson(m))) await this.promote(String(item.id), log);
+        await this.checkVotes(m, log);
       }
       // A ✅ on the digest message counts when that digest has exactly one waiting card.
       if (thread.root && (await this.approvedByPerson(thread.root))) {
@@ -1302,6 +1306,80 @@ export class IntakeBrain extends DurableObject<Env> {
       return "ok";
     }
     return "ignored";
+  }
+
+  // ── one-tap actions (polls as buttons) ─────────────────────────────────────
+
+  /** Under each card: one-tap buttons "🔨 Build in <repo>" per build repo, plus "⏭ Skip". */
+  private async postCardPoll(spaceId: string, rootId: string, itemId: string, title: string): Promise<void> {
+    const repos = this.buildRepos().slice(0, 8);
+    const answers: CardPoll["answers"] = [...repos, "skip"];
+    const labels = answers.map((a) => (a === "skip" ? "Skip" : `Build in ${a.split("/")[1]}`.slice(0, 55)));
+    const question = `Build "${title.slice(0, 200)}"?`;
+    const { message } = (await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, {
+      threadRoot: rootId,
+      body: `${question}\n${labels.map((l, i) => `${i + 1}. ${l}`).join("\n")}`,
+      poll: { question, answers: labels.map((text, i) => ({ text, emoji: answers[i] === "skip" ? "⏭️" : "🔨" })), durationHours: 21 * 24 },
+      actingMode: "direct",
+    })) as { message: { id: string } };
+    await this.ctx.storage.put(`poll:${message.id}`, { itemId, answers } satisfies CardPoll);
+  }
+
+  /** A vote went through the gateway: act on it if a person tapped a card's button. */
+  async onVote(spaceId: string, messageId: string, answerId: number): Promise<void> {
+    const poll = await this.ctx.storage.get<CardPoll>(`poll:${messageId}`);
+    if (!poll) return;
+    const { message } = (await this.harbor("GET", `/v1/spaces/${spaceId}/messages/${messageId}`)) as { message: Msg };
+    if (!(await this.votedByPerson(message, answerId))) return;
+    await this.actOnVote(poll, answerId, []);
+  }
+
+  private async votedByPerson(m: Msg, answerId: number): Promise<boolean> {
+    const me = await this.me();
+    return (m.poll?.votes ?? []).some((v) => v.answerId === answerId && v.memberIds.some((id) => id !== me));
+  }
+
+  private async actOnVote(poll: CardPoll, answerId: number, log: string[]): Promise<void> {
+    const choice = poll.answers[answerId - 1];
+    const item = this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ?", poll.itemId).toArray()[0];
+    if (!choice || !item || (item.status !== "posted" && item.status !== "queued")) return;
+    if (choice === "skip") {
+      this.ctx.storage.sql.exec("UPDATE items SET status = 'skipped' WHERE id = ?", poll.itemId);
+      await this.say(String(item.space_id), String(item.root_id), `⏭️ Skipped **${cell(String(item.title))}**.`);
+      return void log.push(`skipped ${poll.itemId} by vote`);
+    }
+    if (!this.buildRepos().includes(choice)) return;
+    this.ctx.storage.sql.exec("UPDATE items SET target_repo = ? WHERE id = ?", choice, poll.itemId);
+    if (await this.paused()) {
+      await this.say(String(item.space_id), String(item.root_id), `⏸ Harbor is paused. **${cell(String(item.title))}** will build in ${choice.split("/")[1]} after someone says resume.`);
+      return;
+    }
+    await this.promote(poll.itemId, log);
+  }
+
+  /** The intake run's safety net: votes the gateway didn't see (or that came in while paused). */
+  private async checkVotes(m: Msg, log: string[]): Promise<void> {
+    const poll = await this.ctx.storage.get<CardPoll>(`poll:${m.id}`);
+    if (!poll || !m.poll?.votes?.length) return;
+    const me = await this.me();
+    const picked = m.poll.votes.find((v) => v.memberIds.some((id) => id !== me));
+    if (picked) await this.actOnVote(poll, picked.answerId, log);
+  }
+
+  /** "@LLD Agent build this in harbor-edge" (or the Build option) inside a digest thread: no ID needed. */
+  async approveInThread(rootId: string, repo: string | undefined, who: string, skip = false): Promise<string> {
+    const cards = this.ctx.storage.sql.exec("SELECT * FROM items WHERE root_id = ? AND status IN ('posted','queued')", rootId).toArray();
+    if (!cards.length) return "There's no waiting card in this thread. Open a 📥 Daily intake thread and ask there, or tap 🔨 under the card.";
+    if (cards.length > 1) return `This thread has ${cards.length} waiting cards. Tap **🔨 Build in …** under the one you want.`;
+    const item = cards[0]!;
+    if (skip) {
+      this.ctx.storage.sql.exec("UPDATE items SET status = 'skipped' WHERE id = ?", item.id);
+      return `⏭️ Skipped **${cell(String(item.title))}** (by ${who}).`;
+    }
+    const target = repo ? this.matchRepo(repo) : null;
+    if (repo && !target) return `\`${repo}\` isn't a build repo. Choose: ${this.buildRepos().map((r) => r.split("/")[1]).join(", ")}.`;
+    if (target) this.ctx.storage.sql.exec("UPDATE items SET target_repo = ? WHERE id = ?", target, item.id);
+    return this.approveById(String(item.id), who);
   }
 
   // ── repo gateway (635E) ────────────────────────────────────────────────────
