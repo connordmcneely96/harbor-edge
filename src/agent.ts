@@ -83,12 +83,13 @@ export function command(body: string, selfName = ""): "pause" | "resume" | "stat
 export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | null {
   let text = withoutSelf(body, selfName);
   // Drop "harbor"/"please" only as whole words, so a repo named "harbor-edge" survives.
-  text = ` ${text.replace(/`/g, " ")} `.replace(/\s(?:harbor|please)(?=\s)/gi, " ").trim().replace(/\s+/g, " ");
+  text = text.replace(/`/g, " ").trim().replace(/^(?:(?:harbor|please)\s+)+/i, "").replace(/\s+please$/i, "").trim().replace(/\s+/g, " ");
   if (/^(list )?repos[.!?]?$/i.test(text)) return { kind: "repos" };
   const a = text.match(/^(?:approve|dispatch|go) (\S+?)[.!?]?$/i);
   if (a) return { kind: "approve", id: a[1]! };
-  const m = text.match(/^(?:target|build) (\S+) (?:in |to |on )?([\w./-]+)[.!?]?$/i);
-  return m ? { kind: "target", id: m[1]!, repo: m[2]! } : null;
+  // Repo names may be spoken with spaces ("harbor edge") — join them with dashes, as cardIntent does.
+  const m = text.match(/^(?:target|build) (\S+) (?:in |to |on )?(?:the )?([\w./ -]+?)(?: repo)?[.!?]?$/i);
+  return m ? { kind: "target", id: m[1]!, repo: m[2]!.trim().replace(/\s+/g, "-") } : null;
 }
 
 /** Composer picks (declared in declareCapabilities): the Action list. */

@@ -22,7 +22,7 @@ The deployment of Rowboat's Harbor (Spaces server) and Spaces web app to Cloudfl
 ## Rules
 
 1. **Never commit secrets.** Tokens, database URLs and keys go in GitHub Actions secrets. The Supabase *publishable* key and the issuer URL are public by design and live in `harbor.config.env`.
-2. **Edit `src/*.ts`, `wrangler.toml`, `package.json` or `tsconfig.json` → update `setup.sh` too.** It embeds them between `HARBOR_EOF` markers. Keep them byte-identical.
+2. **Edit `src/*.ts`, `wrangler.toml`, `package.json` or `tsconfig.json` → update `setup.sh` too.** It embeds them between `HARBOR_EOF` markers. Keep them byte-identical. `node scripts/check-embeds.mjs` checks it; CI runs it with `npm run typecheck` and `npm test` on every PR and branch.
 3. **Harbor runs as exactly one container instance** (`max_instances = 1`). Its live hub is in memory.
 4. **The Worker must return the container's `Response` object untouched.** Rebuilding it breaks WebSockets (101) and MCP's SSE streaming.
 5. **Don't put Cloudflare Access in front of `/mcp`, `/v1/live`, `/.well-known/*` or `/oauth/*`.** Mobile MCP clients can't complete an Access login.
