@@ -1,0 +1,61 @@
+# Harbor research garden (Obsidian Bases). Rowboat is where things get decided; this is the view.
+filters:
+  and:
+    - file.inFolder("sources")
+properties:
+  note.status:
+    displayName: Status
+  note.priority:
+    displayName: Priority
+  note.wsjf:
+    displayName: WSJF
+  note.session:
+    displayName: Session
+views:
+  - type: cards
+    name: Inbox (waiting for a decision)
+    filters:
+      or:
+        - status == "carded"
+        - status == "spec"
+    order:
+      - file.name
+      - priority
+      - wsjf
+      - session
+      - source
+    sort:
+      - property: wsjf
+        direction: DESC
+  - type: table
+    name: In flight
+    filters:
+      or:
+        - status == "approved"
+        - status == "building"
+    order:
+      - file.name
+      - status
+      - repo
+      - issue
+      - pr
+  - type: table
+    name: Built
+    filters:
+      and:
+        - status == "built"
+    order:
+      - file.name
+      - session
+      - nodes
+      - pr
+  - type: table
+    name: All sources
+    order:
+      - file.name
+      - status
+      - priority
+      - session
+      - nodes
+      - data_class
+      - captured
