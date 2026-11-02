@@ -309,8 +309,16 @@ export class IntakeBrain extends DurableObject<Env> {
   /** A reaction went through the gateway: promote if it's an approval on a card or story. */
   async onReaction(spaceId: string, messageId: string, emoji: string): Promise<void> {
     if (!APPROVE.has(emoji)) return;
-    const row = this.ctx.storage.sql.exec("SELECT id FROM items WHERE message_id = ? AND status = 'posted'", messageId).toArray()[0];
-    if (!row) return;
+    let row = this.ctx.storage.sql.exec("SELECT id FROM items WHERE message_id = ? AND status = 'posted'", messageId).toArray()[0];
+    if (!row) {
+      // A ✅ on the digest message itself: fine when it holds one waiting card; otherwise say where to react.
+      const cards = this.ctx.storage.sql.exec("SELECT id FROM items WHERE root_id = ? AND status = 'posted'", messageId).toArray();
+      if (cards.length === 1) row = cards[0];
+      else if (cards.length > 1) {
+        await this.say(spaceId, messageId, `This digest holds ${cards.length} cards. React ✅ on the card you want built (inside this thread), or say \`@LLD Agent approve <ID>\`.`).catch(() => {});
+        return;
+      } else return;
+    }
     const { message } = (await this.harbor("GET", `/v1/spaces/${spaceId}/messages/${messageId}`)) as { message: Msg };
     if (!(await this.approvedByPerson(message))) return;
     const paused = await this.paused();
@@ -1008,10 +1016,16 @@ export class IntakeBrain extends DurableObject<Env> {
       "SELECT DISTINCT space_id, root_id FROM items WHERE status = 'posted' AND created_at > ? AND root_id IS NOT NULL", Date.now() - 21 * 86_400_000,
     ).toArray();
     for (const r of rows) {
-      const thread = (await this.harbor("GET", `/v1/spaces/${r.space_id}/threads/${r.root_id}?limit=200`)) as { messages: Msg[] };
+      const thread = (await this.harbor("GET", `/v1/spaces/${r.space_id}/threads/${r.root_id}?limit=200`)) as { root?: Msg; messages: Msg[] };
       for (const m of thread.messages) {
         const item = this.ctx.storage.sql.exec("SELECT id FROM items WHERE message_id = ? AND status = 'posted'", m.id).toArray()[0];
         if (item && (await this.approvedByPerson(m))) await this.promote(String(item.id), log);
+      }
+      // A ✅ on the digest message counts when that digest has exactly one waiting card.
+      if (thread.root && (await this.approvedByPerson(thread.root))) {
+        const cards = this.ctx.storage.sql.exec("SELECT id FROM items WHERE root_id = ? AND status = 'posted'", r.root_id).toArray();
+        if (cards.length === 1) await this.promote(String(cards[0]!.id), log);
+        else if (cards.length > 1) log.push(`digest ✅ ignored: ${cards.length} cards — react on a card`);
       }
     }
   }
@@ -1124,6 +1138,9 @@ export class IntakeBrain extends DurableObject<Env> {
         actingMode: "direct",
       }).catch(() => {});
       log.push(`promoted ${itemId} → #${issue.number}`);
+    } catch (err) {
+      log.push(`dispatch ${itemId} failed: ${String(err).slice(0, 200)}`);
+      throw err;
     } finally {
       this.promoting.delete(itemId);
     }
@@ -1325,6 +1342,19 @@ export class IntakeBrain extends DurableObject<Env> {
     if (!m) return undefined;
     const hits = this.ctx.storage.sql.exec("SELECT * FROM items WHERE id LIKE ? AND id LIKE ?", `${m[1]}%`, `%${m[2]}`).toArray();
     return hits.length === 1 ? hits[0] : undefined;
+  }
+
+  /** "@LLD Agent approve <ID>": the same as a ✅ on the card, for when the card is hard to find. */
+  async approveById(id: string, who: string): Promise<string> {
+    const item = this.findItem(id.trim());
+    if (!item) return `I can't find a card with ID \`${id}\`. Copy the ID from the card's last line.`;
+    if (item.status === "promoted") return `Already dispatched: issue #${item.issue} in ${String(item.issue_repo ?? this.repo()).split("/")[1]}.`;
+    if (item.status !== "posted" && item.status !== "queued") return `That card is ${String(item.status)}, so it can't be dispatched.`;
+    const log: string[] = [];
+    await this.promote(String(item.id), log);
+    const now = this.ctx.storage.sql.exec("SELECT status, issue, issue_repo FROM items WHERE id = ?", item.id).toArray()[0] as Record<string, unknown>;
+    if (now.status === "promoted") return `✅ Approved by ${who}: **${cell(String(item.title))}** → issue #${now.issue} in ${String(now.issue_repo).split("/")[1]}. Status updates go to the card's thread.`;
+    return `Not dispatched yet: ${log.join("; ") || "see the card's thread"}.`;
   }
 
   /** "@agent target <ID> <repo>": choose where a card builds, before its ✅. */

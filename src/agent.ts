@@ -18,7 +18,7 @@
  *
  * Repo gateway (635E): "target <ID> <repo>" (or "build <ID> in <repo>") picks the
  * allowlisted repo a card builds in before its ✅; "repos" lists BUILD_REPOS and
- * whether each is onboarded.
+ * whether each is onboarded. "approve <ID>" is the same as a ✅ on the card.
  *
  * The model is Workers AI through AI Gateway (src/models.ts, route "lld.answer"):
  * team threads are private, so they never go to Gemini's free tier (632B). The
@@ -74,11 +74,13 @@ export function command(body: string, selfName = ""): "pause" | "resume" | "stat
 }
 
 /** "@LLD Agent target 1a2b3c4d…9f8e7d harbor-edge" → a repo command. IDs keep their "…". */
-export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "repos" } | null {
+export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | null {
   let text = withoutSelf(body, selfName);
   // Drop "harbor"/"please" only as whole words, so a repo named "harbor-edge" survives.
   text = ` ${text.replace(/`/g, " ")} `.replace(/\s(?:harbor|please)(?=\s)/gi, " ").trim().replace(/\s+/g, " ");
   if (/^(list )?repos[.!?]?$/i.test(text)) return { kind: "repos" };
+  const a = text.match(/^(?:approve|dispatch|go) (\S+?)[.!?]?$/i);
+  if (a) return { kind: "approve", id: a[1]! };
   const m = text.match(/^(?:target|build) (\S+) (?:in |to |on )?([\w./-]+)[.!?]?$/i);
   return m ? { kind: "target", id: m[1]!, repo: m[2]! } : null;
 }
@@ -157,7 +159,9 @@ export class AgentBrain extends DurableObject<Env> {
       const rc = repoCommand(inv.trigger.body, selfName);
       if (rc) {
         const intake = this.env.INTAKE.get(this.env.INTAKE.idFromName("intake"));
-        const reply = rc.kind === "repos" ? await intake.reposLine() : await intake.setTarget(rc.id, rc.repo);
+        await this.loadNames();
+        const who = this.names.get(inv.trigger.authorId) ?? "someone";
+        const reply = rc.kind === "repos" ? await intake.reposLine() : rc.kind === "approve" ? await intake.approveById(rc.id, who) : await intake.setTarget(rc.id, rc.repo);
         await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body: reply, actingMode: "direct" });
         return void (await this.report(inv.id, { state: "done" }));
       }
