@@ -42,6 +42,7 @@ import { getContainer } from "@cloudflare/containers";
 import type { Env } from "./worker";
 import { BudgetError, ROUTER_VERSION, extractJson, geminiPublic, route, weeklyCaps, workersAI, type Agent } from "./models";
 import { gateSpec, normalizeDraft, renderSpec, writerPrompt, type Draft, type GateResult } from "./spec";
+import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 
 const INSTANCE = "harbor-primary";
 const DEFAULT_GEMINI_MODEL = "gemini-3.8-flash";
@@ -271,7 +272,7 @@ export class IntakeBrain extends DurableObject<Env> {
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS items (
         id TEXT PRIMARY KEY, source TEXT, url TEXT, title TEXT, author TEXT, created_at INTEGER,
         status TEXT, priority TEXT, card TEXT, space_id TEXT, message_id TEXT, root_id TEXT, issue INTEGER)`);
-      for (const col of ["spec TEXT", "wsjf REAL", "milestone TEXT", "target_repo TEXT", "issue_repo TEXT", "draft TEXT"]) {
+      for (const col of ["spec TEXT", "wsjf REAL", "milestone TEXT", "target_repo TEXT", "issue_repo TEXT", "draft TEXT", "note_path TEXT"]) {
         try {
           this.ctx.storage.sql.exec(`ALTER TABLE items ADD COLUMN ${col}`);
         } catch {
@@ -548,6 +549,7 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.deliverRowboat(done, plan, log);
     await this.notebookAddCards(done, log);
     await this.deliverRepo(done, log).catch((err) => log.push(`repo delivery failed: ${String(err).slice(0, 200)}`));
+    await this.gardenSources(done, log).catch((err) => log.push(`garden failed: ${String(err).slice(0, 200)}`));
     await this.deliverDoc(done, log).catch((err) => log.push(`doc delivery failed: ${String(err).slice(0, 200)}`));
   }
 
@@ -881,6 +883,65 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     log.push(`repo: wrote ${path}`);
   }
+  // ── research garden (635A organize; Obsidian Bases view) ───────────────────
+
+  /** One note per source in knowledge/sources/, linked to its session and nodes; plus the Bases file once. */
+  private async gardenSources(done: { c: Candidate; card: Card; score: Score }[], log: string[]): Promise<void> {
+    if (!this.env.INTAKE_GH_TOKEN) return;
+    const day = localDay();
+    const repo = this.knowledgeRepo();
+    await this.putFile(repo, "knowledge/Harbor.base", (prev) => prev ?? HARBOR_BASE, "Garden: Obsidian Bases views").catch((err) => log.push(`garden base failed: ${String(err).slice(0, 120)}`));
+    let n = 0;
+    for (const { c, card, score: sc } of done) {
+      const slug = noteSlug(day, c.id, card.proposal_title || card.title || c.title);
+      const path = `knowledge/sources/${slug}.md`;
+      const md = renderSourceNote({
+        harborId: c.id, title: card.proposal_title || card.title || c.title, url: c.url, source: c.source, author: c.author, captured: day,
+        status: sc.priority === "skip" ? "skipped" : "carded", priority: sc.priority, wsjf: sc.wsjf ?? null,
+        session: /^S\d+$/i.test(card.milestone) ? card.milestone.toUpperCase() : "", nodes: card.node_ids, lane: card.lane, effort: card.effort,
+        proposal: card.proposal_kind !== "none" ? `**${card.proposal_title}** — ${card.proposal_description}` : "",
+        summary: card.summary, insights: card.insights, relevance: card.relevance, ...(c.note ? { note: c.note } : {}),
+      });
+      try {
+        await this.putFile(repo, path, (prev) => prev ?? md, `Garden: ${cell(c.title).slice(0, 60)}`);
+        this.ctx.storage.sql.exec("UPDATE items SET note_path = ? WHERE id = ?", path, c.id);
+        n++;
+      } catch (err) {
+        log.push(`garden note failed (${c.id}): ${String(err).slice(0, 120)}`);
+      }
+    }
+    if (n) log.push(`garden: ${n} source note(s)`);
+  }
+
+  /** Move a source note's memory state along (best effort; the note's body is never touched). */
+  private async gardenUpdate(itemId: string, status: GardenStatus, extra: Record<string, string> = {}): Promise<void> {
+    if (!this.env.INTAKE_GH_TOKEN) return;
+    const row = this.ctx.storage.sql.exec("SELECT note_path FROM items WHERE id = ?", itemId).toArray()[0];
+    const path = row?.note_path ? String(row.note_path) : "";
+    if (!path) return;
+    const props: Record<string, string> = { status };
+    for (const [k, v] of Object.entries(extra)) props[k] = k === "spec" ? yamlLink(v) : yamlString(v);
+    await this.putFile(this.knowledgeRepo(), path, (prev) => (prev ? setProps(prev, props) : ""), `Garden: ${path.split("/").pop()} → ${status}`)
+      .catch((err) => console.error(JSON.stringify({ msg: "garden update failed", error: String(err).slice(0, 200) })));
+  }
+
+  /** Earlier notes that share the card's session or nodes: what the Spec writer should build on. */
+  private relatedNotes(itemId: string): string[] {
+    const me = this.ctx.storage.sql.exec("SELECT milestone, card FROM items WHERE id = ?", itemId).toArray()[0];
+    if (!me) return [];
+    const nodes = new Set<string>((JSON.parse(String(me.card ?? "{}")).node_ids ?? []) as string[]);
+    const rows = this.ctx.storage.sql.exec("SELECT id, title, status, milestone, card, note_path FROM items WHERE id != ? AND status NOT IN ('skipped','analyzed') ORDER BY created_at DESC LIMIT 200", itemId).toArray();
+    const out: string[] = [];
+    for (const r of rows) {
+      const card = JSON.parse(String(r.card ?? "{}")) as Partial<Card>;
+      const shared = (card.node_ids ?? []).filter((x) => nodes.has(x));
+      if (!shared.length && (!me.milestone || r.milestone !== me.milestone)) continue;
+      out.push(`- ${card.proposal_title || r.title} [${r.status}]${shared.length ? ` (nodes ${shared.join(", ")})` : ` (${r.milestone})`}: ${String(card.summary ?? "").slice(0, 300)}${r.note_path ? ` — ${r.note_path}` : ""}`);
+      if (out.length >= 5) break;
+    }
+    return out;
+  }
+
 
   private async deliverDoc(done: { c: Candidate; card: Card; score: Score }[], log: string[]): Promise<void> {
     if (!this.env.GOOGLE_SA_JSON || !this.env.NOTEBOOK_DOC_ID) return;
@@ -1195,6 +1256,7 @@ export class IntakeBrain extends DurableObject<Env> {
         actingMode: "direct",
       }).catch(() => {});
       log.push(`promoted ${itemId} → #${issue.number}`);
+      await this.gardenUpdate(itemId, "building", { repo, issue: issue.html_url });
     } catch (err) {
       log.push(`dispatch ${itemId} failed: ${String(err).slice(0, 200)}`);
       throw err;
@@ -1308,6 +1370,7 @@ export class IntakeBrain extends DurableObject<Env> {
         const state = pr.merged ? "merged" : "closed";
         this.ctx.storage.sql.exec("INSERT OR REPLACE INTO pulls (repo, pr, item_id, url, state, checks, head, updated_at) VALUES (?,?,?,?,?,COALESCE((SELECT checks FROM pulls WHERE repo = ? AND pr = ?), ''),?,?)", repo, pr.number, item.id, pr.html_url, state, repo, pr.number, pr.head?.sha ?? "", Date.now());
         await tell(item, pr.merged ? `✅ ${link} merged.` : `✗ ${link} closed without merging.`);
+        await this.gardenUpdate(String(item.id), pr.merged ? "built" : "closed", { pr: pr.html_url });
         await this.dispatchQueued([]); // a lane slot may have freed up
       }
       return "ok";
@@ -1443,7 +1506,7 @@ export class IntakeBrain extends DurableObject<Env> {
         const prompt = writerPrompt({
           repo, repoRules: rules, session: spec.session ?? "",
           card: { title: String(card.proposal_title ?? row.title), summary: String(card.summary ?? ""), insights: card.insights ?? [], proposal: String(card.proposal_description ?? spec.description ?? ""), acceptance: spec.acceptance ?? [], evidence: spec.evidence ?? [], effort: String(spec.effort ?? "M"), lane: String(spec.lane ?? "engine") },
-          source: { url: String(row.url), title: String(row.title) }, feedback,
+          source: { url: String(row.url), title: String(row.title) }, feedback, related: this.relatedNotes(itemId),
         });
         const out = await workersAI(this.env, r, [{ role: "system", content: "You write bounded build specs and return strict JSON. /no_think" }, { role: "user", content: prompt }], 1400);
         this.spendRecord(r.agent, out.usd);
@@ -1467,6 +1530,7 @@ export class IntakeBrain extends DurableObject<Env> {
       })) as { message: { id: string } };
       await this.ctx.storage.put(`specpoll:${message.id}`, { itemId, answers } satisfies SpecPoll);
       log.push(`spec ${itemId}: ${gate.verdict}`);
+      await this.gardenUpdate(itemId, "spec");
     } finally {
       this.promoting.delete(`spec:${itemId}`);
     }
@@ -1501,6 +1565,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const space = String(row.space_id), root = String(row.root_id);
     if (choice === "drop") {
       this.ctx.storage.sql.exec("UPDATE items SET status = 'skipped' WHERE id = ?", sp.itemId);
+      await this.gardenUpdate(sp.itemId, "skipped");
       return void (await this.say(space, root, `🗑️ Dropped **${cell(String(row.title))}**. Nothing was filed.`));
     }
     const saved = JSON.parse(String(row.draft ?? "null")) as SpecDraft | null;
@@ -1519,7 +1584,16 @@ export class IntakeBrain extends DurableObject<Env> {
       description: [d.description, d.out_of_scope.length ? `\nOut of scope:\n${d.out_of_scope.map((o) => `- ${o}`).join("\n")}` : "", `\n_Spec approved in Rowboat; gate ${saved.gate.version}: ${saved.gate.verdict}${saved.gate.findings.length ? ` (${saved.gate.findings.map((f) => f.text).join("; ")})` : ""}._`].join("\n"),
       ...(d.contracts ? { contracts: d.contracts } : {}),
     };
+    const notePath = row.note_path ? String(row.note_path) : "";
+    if (notePath) approved.source = `${approved.source}\n\nLibrary note: \`${notePath}\` (the research garden).`;
     this.ctx.storage.sql.exec("UPDATE items SET spec = ?, status = 'approved', target_repo = ? WHERE id = ?", JSON.stringify(approved), saved.repo, sp.itemId);
+    if (notePath && this.env.INTAKE_GH_TOKEN) {
+      const sourceSlug = notePath.split("/").pop()!.replace(/\.md$/, "");
+      const specSlug = `spec-${sourceSlug}`;
+      const specMd = renderSpecNote({ title: d.title, slug: specSlug, sourceSlug, repo: saved.repo, gate: `${saved.gate.version}: ${saved.gate.verdict}`, body: renderSpec(d, saved.gate, saved.repo, { url: String(row.url), title: String(row.title) }, cell), day: localDay(), session: /^S\d+$/i.test(String(spec.session)) ? String(spec.session).toUpperCase() : "", nodes: spec.node_ids ?? [] });
+      await this.putFile(this.knowledgeRepo(), `knowledge/specs/${specSlug}.md`, () => specMd, `Garden: spec ${d.title.slice(0, 60)}`).catch(() => {});
+      await this.gardenUpdate(sp.itemId, "approved", { spec: `specs/${specSlug}`, repo: saved.repo });
+    }
     await this.promote(sp.itemId, log);
     await this.notebook("add", { items: [{ title: `Approved spec — ${d.title}`.slice(0, 200), content: renderSpec(d, saved.gate, saved.repo, { url: String(row.url), title: String(row.title) }, cell) }] }).catch(() => {});
   }
@@ -1577,6 +1651,7 @@ export class IntakeBrain extends DurableObject<Env> {
     if (!choice || !item || (item.status !== "posted" && item.status !== "queued")) return;
     if (choice === "skip") {
       this.ctx.storage.sql.exec("UPDATE items SET status = 'skipped' WHERE id = ?", poll.itemId);
+      await this.gardenUpdate(poll.itemId, "skipped");
       await this.say(String(item.space_id), String(item.root_id), `⏭️ Skipped **${cell(String(item.title))}**.`);
       return void log.push(`skipped ${poll.itemId} by vote`);
     }
@@ -1613,6 +1688,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const item = cards[0]!;
     if (skip) {
       this.ctx.storage.sql.exec("UPDATE items SET status = 'skipped' WHERE id = ?", item.id);
+      await this.gardenUpdate(String(item.id), "skipped");
       return `⏭️ Skipped **${cell(String(item.title))}** (by ${who}).`;
     }
     const target = repo ? this.matchRepo(repo) : null;
