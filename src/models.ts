@@ -13,10 +13,10 @@
  */
 import type { Env } from "./worker";
 
-export const ROUTER_VERSION = "router-v1";
+export const ROUTER_VERSION = "router-v2"; // v2: adds spec.write (the Spec writer, 635A)
 
-export type Task = "intake.read" | "intake.score" | "sprint.plan" | "lld.answer";
-export type Agent = "intake" | "sprint" | "lld";
+export type Task = "intake.read" | "intake.score" | "sprint.plan" | "spec.write" | "lld.answer";
+export type Agent = "intake" | "sprint" | "spec" | "lld";
 export type Route = { provider: "workers-ai" | "gemini"; model: string; tier: 0 | 1 | 2; data: "public" | "private"; agent: Agent; task: Task };
 
 const QWEN = "@cf/qwen/qwen3-30b-a3b-fp8";
@@ -33,6 +33,8 @@ export function route(task: Task, env: Env): Route {
       return { provider: "workers-ai", model: env.SCORE_MODEL || QWEN, tier: 1, data: "private", agent: "intake", task };
     case "sprint.plan": // the plan + cards → the weekly proposal
       return { provider: "workers-ai", model: env.SPRINT_MODEL || env.SCORE_MODEL || QWEN, tier: 1, data: "private", agent: "sprint", task };
+    case "spec.write": // a card + its source + the target repo's rules → a GOAL spec (private: plan, notes, repo rules)
+      return { provider: "workers-ai", model: env.SPEC_MODEL || env.SPRINT_MODEL || env.SCORE_MODEL || QWEN, tier: 1, data: "private", agent: "spec", task };
     case "lld.answer": // a team thread → a reply
       return { provider: "workers-ai", model: env.AGENT_MODEL || GEMMA, tier: 0, data: "private", agent: "lld", task };
   }
@@ -123,7 +125,7 @@ export function extractJson<T>(text: string): T {
 
 /** "intake:3,sprint:2,lld:2" → caps in USD per ISO week. */
 export function weeklyCaps(spec?: string): Record<Agent, number> {
-  const caps: Record<Agent, number> = { intake: 3, sprint: 2, lld: 2 };
+  const caps: Record<Agent, number> = { intake: 3, sprint: 2, spec: 1, lld: 2 };
   for (const part of (spec ?? "").split(",")) {
     const [k, v] = part.split(":").map((s) => s.trim());
     if (k && v && k in caps && Number.isFinite(Number(v)) && Number(v) >= 0) caps[k as Agent] = Number(v);
