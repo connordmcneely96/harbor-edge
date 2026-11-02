@@ -182,6 +182,31 @@ export function tweetId(url: string): string | null {
   const m = url.match(/(?:x|twitter)\.com\/[^/]+\/status(?:es)?\/(\d+)/);
   return m ? m[1]! : null;
 }
+/**
+ * One form per intake link, for dedup: no fragment, no utm_* / fbclid, no trailing slash,
+ * and YouTube / X short or alternate forms mapped to one canonical URL. Non-http(s) or
+ * unparseable input comes back trimmed (validation is the caller's job).
+ */
+export function normalizeUrl(raw: string): string {
+  const input = raw.trim();
+  let u: URL;
+  try {
+    u = new URL(input);
+  } catch {
+    return input;
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return input;
+  const yt = youtubeId(u.href);
+  if (yt) return `https://www.youtube.com/watch?v=${yt}`;
+  const tw = tweetId(u.href);
+  if (tw) return `https://x.com/i/status/${tw}`;
+  u.hash = "";
+  for (const k of [...u.searchParams.keys()]) {
+    if (/^utm_/i.test(k) || k.toLowerCase() === "fbclid") u.searchParams.delete(k);
+  }
+  const path = u.pathname.replace(/\/+$/, "");
+  return `${u.origin}${path}${u.search}`;
+}
 export function parseFeed(xml: string): { videoId: string; title: string; author: string; published: string; description: string }[] {
   const out = [];
   for (const entry of xml.split("<entry>").slice(1)) {
@@ -381,6 +406,9 @@ export class IntakeBrain extends DurableObject<Env> {
       });
     }
     if (url.pathname === "/_intake/run") {
+      // ?url=… is a dry check of link normalization: it answers and does not start a run.
+      const link = url.searchParams.get("url");
+      if (link !== null) return Response.json({ url: link, normalized_url: normalizeUrl(link) });
       await this.schedule("daily");
       return page("Intake started", "<p>It's running. The digest shows up in Rowboat in a few minutes.</p>");
     }
