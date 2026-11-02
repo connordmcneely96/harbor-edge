@@ -42,6 +42,7 @@ The deployment of Rowboat's Harbor (Spaces server) and Spaces web app to Cloudfl
 ## Repo gateway: builds in the repo you choose (635E)
 
 - `BUILD_REPOS` (harbor.config.env) is the allowlist of repos Harbor may file build issues in. `INTAKE_GH_REPO` is always included and is the default. Harbor never pushes code; the target repo's own `claude.yml` workflow opens the PR.
+- **Approve:** ✅ on the card (a reply inside the 📥 digest thread), ✅ on the digest itself when it holds one waiting card, or `@LLD Agent approve <ID>`. A digest ✅ with several cards gets a reply saying to react on a card.
 - In a card's thread: `@LLD Agent target <ID> <repo>` (or `build <ID> in <repo>`) before the ✅. Repo names may be short (`harbor-edge`). `@LLD Agent repos` lists the allowlist and whether each repo is onboarded. A target can't change once the issue is filed.
 - A repo counts as **onboarded** once `.github/workflows/claude.yml` exists in it (checked at most every 10 minutes). A ✅ for a repo that isn't onboarded is held with a note and dispatches on a later ✅ pass. Steps: `docs/onboard-a-repo.md`; workflow: `templates/builder/claude.yml`.
 - Builder workflows only run for owners, members and collaborators, one run per issue at a time. Issue text is data, not instructions, and builders never touch `.github/`, secrets or deploy config.
