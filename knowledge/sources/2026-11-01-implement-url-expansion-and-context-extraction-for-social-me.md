@@ -6,7 +6,7 @@ url: "https://x.com/0xcodila/status/2090130749768786050?a=CrZZquJfrsf2nhVKTgU&s=
 source: x
 author: "codila"
 captured: 2026-11-01
-status: carded
+status: skipped
 priority: P0
 wsjf: 9
 session: "[[S6]]"
