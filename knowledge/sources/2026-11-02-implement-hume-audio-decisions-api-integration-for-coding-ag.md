@@ -6,7 +6,7 @@ url: "https://dev.hume.ai/audio-decisions/docs/for-coding-agents"
 source: web
 author: "dev.hume.ai"
 captured: 2026-11-02
-status: carded
+status: spec
 priority: P0
 wsjf: 10.8
 session: "[[S6]]"
