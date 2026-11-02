@@ -1262,6 +1262,10 @@ const SPRINT_SCHEMA = {
 const DEFAULT_TEAM = `Two founders building NEXUS Prime from their phones with AI agents. Rowboat Spaces (harbor-edge) is where they dispatch agents; the build target is the Nexus-Prime-AI-OS repo.`;
 
 const esc = (s: string) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&");
+/** Real content: text minus links and whitespace. */
+export const substance = (t: string) => (t ?? "").replace(/https?:\/\/\S+/g, " ").replace(/\s+/g, " ").trim();
+/** Too little to judge, and no note from the person who saved it. YouTube is exempt (Gemini watches the video). */
+export const isThin = (c: { source: string; text: string; note?: string }) => c.source !== "youtube" && substance(c.text).length < 140 && substance(c.note ?? "").length < 15;
 const squash = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
 const localDay = () => new Date().toLocaleDateString("en-CA", { timeZone: "America/Chicago" });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -1616,7 +1620,9 @@ export class IntakeBrain extends DurableObject<Env> {
     const candidates: Candidate[] = [];
     const add = (c: Candidate) => {
       if (candidates.some((x) => x.id === c.id)) return;
-      if (this.ctx.storage.sql.exec("SELECT 1 FROM items WHERE id = ?", c.id).toArray().length) return;
+      const prev = this.ctx.storage.sql.exec("SELECT status FROM items WHERE id = ?", c.id).toArray()[0];
+      // Seen before → ignored, unless a person deliberately saves a skipped one again (🔖 / share / "save this").
+      if (prev && !(c.by && prev.status === "skipped")) return;
       candidates.push(c);
     };
     for (const [name, collect] of [
@@ -1643,7 +1649,15 @@ export class IntakeBrain extends DurableObject<Env> {
     const ids = plan.sessions.map((s) => s.id);
     const batch = candidates.slice(0, this.dailyCap());
     const done: { c: Candidate; card: Card; score: Score }[] = [];
+    const unreadable: Candidate[] = [];
     for (const c of batch) {
+      // Decision guard: a source we couldn't read (only a link, a login wall, an empty page) never becomes a card.
+      await this.enrich(c).catch(() => {});
+      if (isThin(c)) {
+        unreadable.push(c);
+        log.push(`unreadable ${c.id}: ${substance(c.text).length} characters of content`);
+        continue;
+      }
       let card: Card;
       try {
         card = await this.analyze(c, context);
@@ -1667,6 +1681,7 @@ export class IntakeBrain extends DurableObject<Env> {
       await sleep(3_000); // stay well inside Gemini's free-tier rate limit
     }
     if (candidates.length > batch.length) log.push(`${candidates.length - batch.length} more wait for the next run`);
+    if (unreadable.length) await this.tellUnreadable(unreadable).catch((err) => log.push(`unreadable note failed: ${String(err).slice(0, 120)}`));
     if (!done.length) return;
     done.sort((a, b) => PRI_ORDER[a.score.priority] - PRI_ORDER[b.score.priority] || b.score.wsjf - a.score.wsjf);
 
@@ -1843,7 +1858,34 @@ export class IntakeBrain extends DurableObject<Env> {
     return links;
   }
 
+  /**
+   * A public X post, including the full text of an X Article (long-form post), via FxTwitter's
+   * open, keyless API (github.com/FxEmbed/FxEmbed). Public data only. Falls back to X's oEmbed.
+   */
   private async xEmbed(link: string): Promise<{ title: string; author: string; text: string } | null> {
+    const id = tweetId(link);
+    if (id) {
+      const fx = await this.fxTweet(id).catch(() => null);
+      if (fx && fx.text.replace(/https?:\/\/\S+/g, "").trim().length > 40) return fx;
+    }
+    return this.xOembed(link);
+  }
+
+  private async fxTweet(id: string): Promise<{ title: string; author: string; text: string } | null> {
+    const res = await fetch(`https://api.fxtwitter.com/i/status/${id}`, { headers: { "user-agent": "harbor-intake" } });
+    if (!res.ok) return null;
+    const j = (await res.json()) as { tweet?: { text?: string; author?: { name?: string; screen_name?: string }; article?: { title?: string; content?: { blocks?: { text?: string; type?: string }[] } } } };
+    const t = j.tweet;
+    if (!t) return null;
+    const author = t.author?.screen_name ? `${t.author.name ?? t.author.screen_name} (@${t.author.screen_name})` : (t.author?.name ?? "");
+    const blocks = (t.article?.content?.blocks ?? []).map((b) => `${b.type === "header-one" ? "# " : b.type === "header-two" ? "## " : b.type === "unordered-list-item" ? "- " : ""}${b.text ?? ""}`).filter((x) => x.trim());
+    if (t.article?.title || blocks.length) {
+      return { title: `${t.author?.name ?? "X"}: ${t.article?.title ?? (t.text ?? "").slice(0, 80)}`, author, text: [`X Article: ${t.article?.title ?? ""}`, ...blocks].join("\n\n").slice(0, 30_000) };
+    }
+    return { title: `${t.author?.name ?? "X"}: ${(t.text ?? "").slice(0, 80)}`, author, text: t.text ?? "" };
+  }
+
+  private async xOembed(link: string): Promise<{ title: string; author: string; text: string } | null> {
     const res = await fetch(`https://publish.twitter.com/oembed?omit_script=1&url=${encodeURIComponent(link)}`);
     if (!res.ok) return null;
     const j = (await res.json()) as { author_name?: string; html?: string };
@@ -1860,6 +1902,36 @@ export class IntakeBrain extends DurableObject<Env> {
       return { title, text };
     } catch {
       return { title: "", text: "" };
+    }
+  }
+
+  /** A thin post that is mostly a link (t.co etc.): follow the link and read what it points to. */
+  private async enrich(c: Candidate): Promise<void> {
+    if (!isThin(c) || c.source === "youtube") return;
+    if (c.source === "x") {
+      const id = tweetId(c.url);
+      const fx = id ? await this.fxTweet(id).catch(() => null) : null;
+      if (fx && substance(fx.text).length > substance(c.text).length) Object.assign(c, { text: fx.text, title: fx.title, author: fx.author || c.author });
+      if (!isThin(c)) return;
+    }
+    const inner = (c.text.match(/https?:\/\/[^\s)>\]]+/g) ?? []).find((u) => !tweetId(u));
+    if (!inner) return;
+    const page = await this.webText(inner);
+    if (substance(page.text).length > substance(c.text).length) c.text = `${c.text}\n\nLinked page (${inner}): ${page.title}\n${page.text}`.slice(0, 30_000);
+  }
+
+  /** One line per unreadable link, where its card would have gone (private ones back to their space). */
+  private async tellUnreadable(items: Candidate[]): Promise<void> {
+    const bySpace = new Map<string, Candidate[]>();
+    for (const c of items) {
+      const sp = c.privateSpace ?? (await this.digestSpace());
+      bySpace.set(sp, [...(bySpace.get(sp) ?? []), c]);
+    }
+    for (const [sp, list] of bySpace) {
+      await this.harbor("POST", `/v1/spaces/${sp}/messages`, {
+        body: `📭 I couldn't read ${list.length === 1 ? "this link" : `${list.length} links`}, so no card was made:\n${list.map((c) => `- ${c.url}`).join("\n")}\n\nSave it again with one sentence about what it is (🔖 then reply \`@LLD Agent save this — <what it's about>\`), or paste the text.`,
+        actingMode: "direct",
+      });
     }
   }
 
