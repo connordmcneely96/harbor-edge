@@ -88,6 +88,7 @@ export interface Env {
   SPEC_GATE?: string;
   NOTEBOOK_BRIDGE?: string;
   NOTEBOOK_TITLE?: string;
+  PRIVATE_SPACES?: string;
   LANE_OWNERS?: string;
   AGENT_WEEKLY_USD?: string;
   CF_ACCOUNT_ID?: string;

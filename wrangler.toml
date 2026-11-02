@@ -76,6 +76,7 @@ SPEC_GATE = "on"
 LANE_OWNERS = ""
 NOTEBOOK_BRIDGE = "off"
 NOTEBOOK_TITLE = "Harbor"
+PRIVATE_SPACES = ""
 CF_ACCOUNT_ID = "__CF_ACCOUNT_ID__"
 
 # Secrets, set with `wrangler secret put` or `wrangler secret bulk` and never kept in this file:
