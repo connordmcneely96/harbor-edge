@@ -54,9 +54,9 @@ The deployment of Rowboat's Harbor (Spaces server) and Spaces web app to Cloudfl
 
 ## Collect from anywhere (635A collect, 635B private spaces)
 
-- **📥 (or 🔖) on any message with a link**, in any space, by a person: the link is saved for intake (`captures` table), the thread is told where the card will land, and an intake run starts about 90 seconds later. `@LLD Agent save this` (or the 📥 composer action) does the same for the thread's first message. `#inbox` still works as before.
+- **🔖 (search "save" in the reaction picker; 📬 and 📥 also work) on any message with a link**, in any space, by a person: the link is saved for intake (`captures` table), the thread is told where the card will land, and an intake run starts about 90 seconds later. `@LLD Agent save this` (or the 🔖 composer action) does the same for the thread's first message. `#inbox` still works as before.
 - **Private spaces** (`PRIVATE_SPACES`, e.g. `connors-space,kurts-space`; DMs with the agent always count): a link saved there gets its card back in that space only. It never goes to #team, the repo garden, the notebook or the doc, and its approved spec stays out of the notebook.
-- **Phone share button:** `@LLD Agent my share link` (only in your own space) gives a personal signed link to `/_intake/share`. Open it once, then add it to the home screen. Android lists **Harbor** in the share sheet (web share target); on iPhone use a Shortcut. Shares are saved like 📥, with an optional note and "keep private".
+- **Phone share button:** `@LLD Agent my share link` (only in your own space) gives a personal signed link to `/_intake/share`. Open it once, then add it to the home screen. Android lists **Harbor** in the share sheet (web share target); on iPhone use a Shortcut. Shares are saved like 🔖, with an optional note and "keep private".
 - Web links are keyed by `normalizeUrl`, so one page shared in two forms is one card (636H).
 
 ## Spec writer + spec gate (635A, src/spec.ts)

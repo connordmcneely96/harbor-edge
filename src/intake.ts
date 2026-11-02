@@ -50,8 +50,11 @@ const MAX_ITEMS_PER_RUN = 15; // default daily intake cap (INTAKE_DAILY_CAP over
 const DEFAULT_MAX_OPEN_PER_LANE = 2;
 const PR_CLOSES = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)/i;
 const APPROVE = new Set(["✅", "👍", "🚀", "✔️"]);
-/** React with one of these on any message with a link: it becomes a source for the next intake run (635A collect). */
-const CAPTURE = new Set(["📥", "🔖"]);
+/**
+ * React with one of these on any message with a link: it becomes a source for the next intake run (635A collect).
+ * 🔖 and 📬 are in Rowboat's reaction picker (search "save" / "mail"); 📥 isn't, but is accepted from other clients.
+ */
+const CAPTURE = new Set(["🔖", "📬", "📥"]);
 const X_SCOPES = "tweet.read users.read bookmark.read offline.access";
 /** Pinned scoring rule. Change the weights or thresholds → bump this, and re-check against labelled examples. */
 export const SCORE_VERSION = "intake-score-v1";
@@ -286,7 +289,7 @@ export class IntakeBrain extends DurableObject<Env> {
       this.ctx.storage.sql.exec(`CREATE INDEX IF NOT EXISTS items_msg ON items(message_id)`);
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS prs (pr INTEGER PRIMARY KEY, item_id TEXT, url TEXT, state TEXT, checks TEXT, head TEXT, updated_at INTEGER)`);
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, at INTEGER)`);
-      // 📥 captures from any space, the share page, or "save this": read by the next intake run.
+      // 🔖 captures from any space, the share page, or "save this": read by the next intake run.
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS captures (key TEXT PRIMARY KEY, body TEXT, note TEXT, by TEXT, space_id TEXT, private INTEGER, at INTEGER, used INTEGER DEFAULT 0)`);
       // PR numbers repeat across repos, so pulls are keyed by (repo, pr). Rows from the single-repo table move over once.
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS pulls (repo TEXT, pr INTEGER, item_id TEXT, url TEXT, state TEXT, checks TEXT, head TEXT, updated_at INTEGER, PRIMARY KEY (repo, pr))`);
@@ -689,7 +692,7 @@ export class IntakeBrain extends DurableObject<Env> {
     return n;
   }
 
-  /** Links captured with 📥, the share page or "save this", since the last run. */
+  /** Links captured with 🔖, the share page or "save this", since the last run. */
   private async collectCaptures(add: (c: Candidate) => void, log: string[]): Promise<void> {
     const rows = this.ctx.storage.sql.exec("SELECT * FROM captures WHERE used = 0 ORDER BY at LIMIT 50").toArray();
     let n = 0;
@@ -1543,7 +1546,7 @@ export class IntakeBrain extends DurableObject<Env> {
 
   // ── spec writer + spec gate (635A) ─────────────────────────────────────────
 
-  /** 📥 on any message with a link, by a person: save it for intake and say so in the thread. */
+  /** 🔖 (or 📬/📥) on any message with a link, by a person: save it for intake and say so in the thread. */
   private async onCaptureReaction(spaceId: string, messageId: string, emoji: string): Promise<void> {
     const { message } = (await this.harbor("GET", `/v1/spaces/${spaceId}/messages/${messageId}`)) as { message: Msg & { threadRoot?: string } };
     const me = await this.me();
@@ -1551,7 +1554,7 @@ export class IntakeBrain extends DurableObject<Env> {
     if (!by || !message.body) return;
     const n = await this.capture(message.body, { by, spaceId, key: `msg:${messageId}` });
     const root = message.threadRoot ?? messageId;
-    if (n) await this.say(spaceId, root, `📥 Saved ${n} link${n === 1 ? "" : "s"} for intake. ${(await this.isPrivateSpace(spaceId).catch(() => false)) ? "The card will come back here (this is a private space)." : `The card shows up in #${this.env.DIGEST_SPACE || "team"} in a couple of minutes.`}`);
+    if (n) await this.say(spaceId, root, `🔖 Saved ${n} link${n === 1 ? "" : "s"} for intake. ${(await this.isPrivateSpace(spaceId).catch(() => false)) ? "The card will come back here (this is a private space)." : `The card shows up in #${this.env.DIGEST_SPACE || "team"} in a couple of minutes.`}`);
   }
 
   /** "@LLD Agent save this" in a thread: the links in the thread's first message and in the request itself. */
@@ -1559,7 +1562,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const { message } = (await this.harbor("GET", `/v1/spaces/${spaceId}/messages/${rootId}`).catch(() => ({ message: { body: "" } }))) as { message: { body: string } };
     const body = [message.body, requestBody].filter(Boolean).join("\n");
     const n = await this.capture(body, { by, spaceId, key: `save:${rootId}:${Date.now()}` });
-    return n ? `📥 Saved ${n} link${n === 1 ? "" : "s"} for intake; cards in a couple of minutes.` : "I don't see a link in this thread to save. Paste one with a sentence on why it matters.";
+    return n ? `🔖 Saved ${n} link${n === 1 ? "" : "s"} for intake; cards in a couple of minutes.` : "I don't see a link in this thread to save. Paste one with a sentence on why it matters.";
   }
 
   // ── phone share button (635A collect) ──────────────────────────────────────
@@ -1580,7 +1583,7 @@ export class IntakeBrain extends DurableObject<Env> {
       `📲 **Your share button** — open this once on your phone: ${link}`,
       "- **Android (Chrome):** menu ⋮ → *Add to Home screen* / *Install*. Then *Share → Harbor* from YouTube, X or any page.",
       "- **iPhone:** add it to the Home Screen, or make a Shortcut (*Share Sheet* → *Get URLs from Input* → *Open URL* `…/_intake/share?url=[URL]`).",
-      "Anything you share lands like a 📥 save: a card in #team, or back here if you tick *Keep private*. Treat the link like a password; ask again to see it.",
+      "Anything you share lands like a 🔖 save: a card in #team, or back here if you tick *Keep private*. Treat the link like a password; ask again to see it.",
     ].join("\n");
   }
 

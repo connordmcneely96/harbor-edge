@@ -97,7 +97,7 @@ export const ACTIONS = [
   { id: "chat", label: "💬 Just reply" },
   { id: "build", label: "🔨 Build this card" },
   { id: "skip", label: "⏭️ Skip this card" },
-  { id: "save", label: "📥 Save links here to intake" },
+  { id: "save", label: "🔖 Save links here to intake" },
   { id: "ask", label: "📚 Ask the notebook" },
   { id: "audio", label: "🎧 Notebook audio overview" },
   { id: "run", label: "▶️ Run intake now" },
@@ -123,10 +123,10 @@ export function cardIntent(body: string, selfName = ""): { kind: "build"; repo?:
   return m[1] ? { kind: "build", repo: m[1].trim().replace(/\s+/g, "-") } : { kind: "build" };
 }
 
-/** "save this", "save this link", "📥", "my share link", "share link". */
+/** "save this", "save this link", "🔖", "my share link", "share link". */
 export function captureIntent(body: string, selfName = ""): { kind: "save" } | { kind: "sharelink" } | null {
   const t = withoutSelf(body, selfName).replace(/https?:\/\/\S+/g, " ").replace(/[.!?]+/g, " ").trim().toLowerCase().replace(/\s+/g, " ");
-  if (/^(?:please )?(?:save|capture|📥)(?: (?:this|these|it|that))?(?: (?:link|links|one|post|video|page))?(?: (?:for|to) (?:intake|harbor))?$/.test(t)) return { kind: "save" };
+  if (/^(?:please )?(?:save|capture|bookmark|🔖|📥)(?: (?:this|these|it|that))?(?: (?:link|links|one|post|video|page))?(?: (?:for|to) (?:intake|harbor))?$/.test(t)) return { kind: "save" };
   if (/^(?:send |give |show )?(?:me )?(?:my )?share (?:link|button|page)$/.test(t)) return { kind: "sharelink" };
   return null;
 }
@@ -224,7 +224,7 @@ export class AgentBrain extends DurableObject<Env> {
       // 1) A composer pick (Action / Build in) wins: mention, pick, send — nothing typed.
       const action = typeof inv.options?.action === "string" ? (inv.options.action as ActionId) : "chat";
       const pickedRepo = typeof inv.options?.repo === "string" && inv.options.repo !== "default" ? inv.options.repo : undefined;
-      // Saving links (📥 composer pick, "save this") and the personal share-button link.
+      // Saving links (🔖 composer pick, "save this") and the personal share-button link.
       const cap = captureIntent(inv.trigger.body, selfName);
       if (action === "save" || cap) {
         if (cap?.kind === "sharelink") return void (await say(await intake.shareLink(inv.trigger.authorId, spaceId)));
