@@ -6,7 +6,7 @@ url: "https://www.hume.ai/products/decision-model-api"
 source: web
 author: "www.hume.ai"
 captured: 2026-11-02
-status: spec
+status: approved
 priority: P0
 wsjf: 9.8
 session: "[[S6]]"
@@ -15,10 +15,10 @@ lane: engine
 effort: M
 access: team
 data_class: team-note
-repo: ""
+repo: "connordmcneely96/harbor-edge"
 issue: ""
 pr: ""
-spec: ""
+spec: "[[specs/spec-2026-11-02-integrate-hume-ai-decision-model-api-for-audio-analysis]]"
 tags: [harbor/source, harbor/web, session/S6]
 ---
 
