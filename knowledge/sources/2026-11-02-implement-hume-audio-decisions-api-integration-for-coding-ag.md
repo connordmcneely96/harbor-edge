@@ -6,7 +6,7 @@ url: "https://dev.hume.ai/audio-decisions/docs/for-coding-agents"
 source: web
 author: "dev.hume.ai"
 captured: 2026-11-02
-status: approved
+status: building
 priority: P0
 wsjf: 10.8
 session: "[[S6]]"
@@ -16,7 +16,7 @@ effort: M
 access: team
 data_class: public-source
 repo: "connordmcneely96/harbor-edge"
-issue: ""
+issue: "https://github.com/connordmcneely96/harbor-edge/issues/30"
 pr: ""
 spec: "[[specs/spec-2026-11-02-implement-hume-audio-decisions-api-integration-for-coding-ag]]"
 tags: [harbor/source, harbor/web, session/S6]
