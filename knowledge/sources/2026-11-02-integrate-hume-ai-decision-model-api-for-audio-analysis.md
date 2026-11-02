@@ -6,7 +6,7 @@ url: "https://www.hume.ai/products/decision-model-api"
 source: web
 author: "www.hume.ai"
 captured: 2026-11-02
-status: carded
+status: spec
 priority: P0
 wsjf: 9.8
 session: "[[S6]]"
