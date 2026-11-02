@@ -61,12 +61,16 @@ describe("repoCommand", () => {
     assert.equal(repoCommand("pause"), null);
     assert.equal(repoCommand("approve"), null);
     assert.equal(repoCommand("target abc123"), null);
-    assert.equal(repoCommand("target abc123 some repo"), null);
     assert.equal(repoCommand("tell me about repos"), null);
   });
 
-  test("known quirk: a spaced 'harbor edge' loses 'harbor' (pinned, not endorsed)", () => {
-    assert.deepEqual(repoCommand("target abc123 harbor edge"), { kind: "target", id: "abc123", repo: "edge" });
+  test("an unknown multi-word repo still parses (the allowlist refuses it with a list of choices)", () => {
+    assert.deepEqual(repoCommand("target abc123 some repo"), { kind: "target", id: "abc123", repo: "some" });
+  });
+
+  test("a spaced repo name keeps every word: 'harbor edge' → harbor-edge", () => {
+    assert.deepEqual(repoCommand("target abc123 harbor edge"), { kind: "target", id: "abc123", repo: "harbor-edge" });
+    assert.deepEqual(repoCommand("harbor build abc123 in the harbor edge repo"), { kind: "target", id: "abc123", repo: "harbor-edge" });
   });
 });
 
