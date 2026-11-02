@@ -6,7 +6,7 @@ url: "https://x.com/0xcodila/status/2090130749768786050?a=CrZZquJfrsf2nhVKTgU&s=
 source: x
 author: "codila (@0xCodila)"
 captured: 2026-11-01
-status: carded
+status: spec
 priority: P2
 wsjf: 2.5
 session: ""
