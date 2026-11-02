@@ -50,6 +50,8 @@ const MAX_ITEMS_PER_RUN = 15; // default daily intake cap (INTAKE_DAILY_CAP over
 const DEFAULT_MAX_OPEN_PER_LANE = 2;
 const PR_CLOSES = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)/i;
 const APPROVE = new Set(["✅", "👍", "🚀", "✔️"]);
+/** React with one of these on any message with a link: it becomes a source for the next intake run (635A collect). */
+const CAPTURE = new Set(["📥", "🔖"]);
 const X_SCOPES = "tweet.read users.read bookmark.read offline.access";
 /** Pinned scoring rule. Change the weights or thresholds → bump this, and re-check against labelled examples. */
 export const SCORE_VERSION = "intake-score-v1";
@@ -57,7 +59,8 @@ export const SCORE_VERSION = "intake-score-v1";
 type Source = "youtube" | "x" | "web";
 type Lane = "engine" | "ui";
 type Effort = "S" | "M" | "L";
-type Candidate = { id: string; source: Source; url: string; title: string; author: string; text: string; note?: string };
+/** privateSpace: captured in someone's own space (PRIVATE_SPACES) — its card goes back there and nowhere shared (635B). */
+type Candidate = { id: string; source: Source; url: string; title: string; author: string; text: string; note?: string; privateSpace?: string; by?: string };
 type Session = { id: string; builds: string; proof: string; nodes: string[] };
 type Plan = { sessions: Session[]; landed: Set<string>; current: string | null; nodes: Map<string, string>; reuse: Map<string, string>; team: string };
 
@@ -144,6 +147,7 @@ const SPRINT_SCHEMA = {
 const DEFAULT_TEAM = `Two founders building NEXUS Prime from their phones with AI agents. Rowboat Spaces (harbor-edge) is where they dispatch agents; the build target is the Nexus-Prime-AI-OS repo.`;
 
 const esc = (s: string) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&");
+const squash = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
 const localDay = () => new Date().toLocaleDateString("en-CA", { timeZone: "America/Chicago" });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const cell = (s: string) => s.replace(/\|/g, "\\|").replace(/\s*\n\s*/g, " ").trim();
@@ -272,7 +276,7 @@ export class IntakeBrain extends DurableObject<Env> {
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS items (
         id TEXT PRIMARY KEY, source TEXT, url TEXT, title TEXT, author TEXT, created_at INTEGER,
         status TEXT, priority TEXT, card TEXT, space_id TEXT, message_id TEXT, root_id TEXT, issue INTEGER)`);
-      for (const col of ["spec TEXT", "wsjf REAL", "milestone TEXT", "target_repo TEXT", "issue_repo TEXT", "draft TEXT", "note_path TEXT"]) {
+      for (const col of ["spec TEXT", "wsjf REAL", "milestone TEXT", "target_repo TEXT", "issue_repo TEXT", "draft TEXT", "note_path TEXT", "origin_space TEXT"]) {
         try {
           this.ctx.storage.sql.exec(`ALTER TABLE items ADD COLUMN ${col}`);
         } catch {
@@ -282,6 +286,8 @@ export class IntakeBrain extends DurableObject<Env> {
       this.ctx.storage.sql.exec(`CREATE INDEX IF NOT EXISTS items_msg ON items(message_id)`);
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS prs (pr INTEGER PRIMARY KEY, item_id TEXT, url TEXT, state TEXT, checks TEXT, head TEXT, updated_at INTEGER)`);
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, at INTEGER)`);
+      // 📥 captures from any space, the share page, or "save this": read by the next intake run.
+      this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS captures (key TEXT PRIMARY KEY, body TEXT, note TEXT, by TEXT, space_id TEXT, private INTEGER, at INTEGER, used INTEGER DEFAULT 0)`);
       // PR numbers repeat across repos, so pulls are keyed by (repo, pr). Rows from the single-repo table move over once.
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS pulls (repo TEXT, pr INTEGER, item_id TEXT, url TEXT, state TEXT, checks TEXT, head TEXT, updated_at INTEGER, PRIMARY KEY (repo, pr))`);
       this.ctx.storage.sql.exec(`INSERT OR IGNORE INTO pulls SELECT ?, pr, item_id, url, state, checks, head, updated_at FROM prs`, this.repo());
@@ -343,6 +349,7 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /** A reaction went through the gateway: promote if it's an approval on a card or story. */
   async onReaction(spaceId: string, messageId: string, emoji: string): Promise<void> {
+    if (CAPTURE.has(emoji)) return this.onCaptureReaction(spaceId, messageId, emoji);
     if (!APPROVE.has(emoji)) return;
     let row = this.ctx.storage.sql.exec("SELECT id FROM items WHERE message_id = ? AND status = 'posted'", messageId).toArray()[0];
     if (!row) {
@@ -375,6 +382,7 @@ export class IntakeBrain extends DurableObject<Env> {
       );
 
     if (url.pathname === "/_intake/x/callback") return this.xCallback(url, page);
+    if (url.pathname.startsWith("/_intake/share")) return this.sharePage(request, url);
     if (!keyOk) return new Response("Not found", { status: 404 });
 
     if (url.pathname === "/_intake/status") {
@@ -500,6 +508,7 @@ export class IntakeBrain extends DurableObject<Env> {
       ["youtube", () => this.collectYouTube(add, log)],
       ["x", () => this.collectX(add, log)],
       ["inbox", () => this.collectInbox(add, log)],
+      ["captures", () => this.collectCaptures(add, log)],
     ] as const) {
       try {
         await collect();
@@ -546,11 +555,17 @@ export class IntakeBrain extends DurableObject<Env> {
     if (!done.length) return;
     done.sort((a, b) => PRI_ORDER[a.score.priority] - PRI_ORDER[b.score.priority] || b.score.wsjf - a.score.wsjf);
 
-    await this.deliverRowboat(done, plan, log);
-    await this.notebookAddCards(done, log);
-    await this.deliverRepo(done, log).catch((err) => log.push(`repo delivery failed: ${String(err).slice(0, 200)}`));
-    await this.gardenSources(done, log).catch((err) => log.push(`garden failed: ${String(err).slice(0, 200)}`));
-    await this.deliverDoc(done, log).catch((err) => log.push(`doc delivery failed: ${String(err).slice(0, 200)}`));
+    // 635B: a link saved in someone's own space gets its card there, and goes to no shared place (repo, notebook, doc).
+    const shared = done.filter((d) => !d.c.privateSpace);
+    if (shared.length) await this.deliverRowboat(shared, plan, log);
+    for (const space of new Set(done.filter((d) => d.c.privateSpace).map((d) => d.c.privateSpace!))) {
+      await this.deliverRowboat(done.filter((d) => d.c.privateSpace === space), plan, log, space);
+    }
+    if (!shared.length) return;
+    await this.notebookAddCards(shared, log);
+    await this.deliverRepo(shared, log).catch((err) => log.push(`repo delivery failed: ${String(err).slice(0, 200)}`));
+    await this.gardenSources(shared, log).catch((err) => log.push(`garden failed: ${String(err).slice(0, 200)}`));
+    await this.deliverDoc(shared, log).catch((err) => log.push(`doc delivery failed: ${String(err).slice(0, 200)}`));
   }
 
   private specFromCard(c: Candidate, card: Card, sc: Score): Spec {
@@ -643,26 +658,76 @@ export class IntakeBrain extends DurableObject<Env> {
     for (const m of messages) {
       max = Math.max(max, m.offset);
       if (m.author.memberId === me || !m.body) continue;
-      const note = m.body.replace(/https?:\/\/\S+/g, "").replace(/\[@([^\]]+)\]\(#member:[^)]+\)/g, "@$1").trim();
-      for (const raw of m.body.match(/https?:\/\/[^\s)>\]]+/g) ?? []) {
-        const link = raw.replace(/[.,;!?]+$/, "");
-        const yt = youtubeId(link);
-        const tw = tweetId(link);
-        if (yt) add({ id: `yt:${yt}`, source: "youtube", url: `https://www.youtube.com/watch?v=${yt}`, title: "YouTube video", author: "", text: "", ...(note ? { note } : {}) });
-        else if (tw) {
-          const embed = await this.xEmbed(link);
-          add({ id: `x:${tw}`, source: "x", url: link, title: embed?.title ?? "Post on X", author: embed?.author ?? "", text: embed?.text ?? "", ...(note ? { note } : {}) });
-        } else {
-          const page = await this.webText(link);
-          add({ id: `url:${link.replace(/[#?].*$/, "")}`, source: "web", url: link, title: page.title || link, author: new URL(link).hostname, text: page.text, ...(note ? { note } : {}) });
-        }
-      }
+      await this.addLinks(m.body, add, {});
     }
     if (max > after) await this.ctx.storage.put(cursorKey, max);
     log.push(`inbox: read ${messages.length} message(s)`);
   }
 
   /** Public post text without the paid API (X's oEmbed). */
+  /** Every link in a message becomes a candidate; IDs use the normalized URL so one page shared two ways is one card (636H). */
+  private async addLinks(body: string, add: (c: Candidate) => void, extra: { note?: string; privateSpace?: string; by?: string }): Promise<number> {
+    const own = body.replace(/https?:\/\/\S+/g, "").replace(/\[@([^\]]+)\]\(#member:[^)]+\)/g, "@$1").trim();
+    const note = [extra.note, own].filter(Boolean).join(" — ");
+    const more = { ...(note ? { note } : {}), ...(extra.privateSpace ? { privateSpace: extra.privateSpace } : {}), ...(extra.by ? { by: extra.by } : {}) };
+    let n = 0;
+    for (const raw of body.match(/https?:\/\/[^\s)>\]]+/g) ?? []) {
+      const link = raw.replace(/[.,;!?]+$/, "");
+      const yt = youtubeId(link);
+      const tw = tweetId(link);
+      if (yt) add({ id: `yt:${yt}`, source: "youtube", url: `https://www.youtube.com/watch?v=${yt}`, title: "YouTube video", author: "", text: "", ...more });
+      else if (tw) {
+        const embed = await this.xEmbed(link);
+        add({ id: `x:${tw}`, source: "x", url: link, title: embed?.title ?? "Post on X", author: embed?.author ?? "", text: embed?.text ?? "", ...more });
+      } else {
+        const page = await this.webText(link);
+        const clean = normalizeUrl(link);
+        add({ id: `url:${clean}`, source: "web", url: clean, title: page.title || clean, author: new URL(clean).hostname, text: page.text, ...more });
+      }
+      n++;
+    }
+    return n;
+  }
+
+  /** Links captured with 📥, the share page or "save this", since the last run. */
+  private async collectCaptures(add: (c: Candidate) => void, log: string[]): Promise<void> {
+    const rows = this.ctx.storage.sql.exec("SELECT * FROM captures WHERE used = 0 ORDER BY at LIMIT 50").toArray();
+    let n = 0;
+    for (const r of rows) {
+      n += await this.addLinks(String(r.body), add, { note: String(r.note ?? ""), by: String(r.by ?? ""), ...(r.private ? { privateSpace: String(r.space_id) } : {}) });
+      this.ctx.storage.sql.exec("UPDATE captures SET used = 1 WHERE key = ?", r.key);
+    }
+    this.ctx.storage.sql.exec("DELETE FROM captures WHERE used = 1 AND at < ?", Date.now() - 30 * 86_400_000);
+    log.push(`captures: ${rows.length} saved message(s), ${n} link(s)`);
+  }
+
+  /** Names compared without case, spaces or punctuation: "connors-space" matches "Connor's Space". */
+  private privateSpaceNames(): string[] {
+    return list(this.env.PRIVATE_SPACES).map(squash);
+  }
+
+  /** Is this space someone's own (PRIVATE_SPACES, or a DM)? Captures there stay there. */
+  private async isPrivateSpace(spaceId: string): Promise<boolean> {
+    const { spaces } = (await this.harbor("GET", "/v1/spaces")) as { spaces: { id: string; name: string; kind: string }[] };
+    const sp = spaces.find((x) => x.id === spaceId);
+    return !!sp && (sp.kind === "direct" || this.privateSpaceNames().includes(squash(sp.name)));
+  }
+
+  /** Save a message's links for intake, and start a run shortly (several saves in a row make one run). */
+  async capture(body: string, opts: { note?: string; by: string; spaceId: string; key: string; private?: boolean }): Promise<number> {
+    const links = (body.match(/https?:\/\/[^\s)>\]]+/g) ?? []).length;
+    if (!links) return 0;
+    const priv = opts.private ?? (await this.isPrivateSpace(opts.spaceId).catch(() => false));
+    this.ctx.storage.sql.exec("INSERT OR IGNORE INTO captures (key, body, note, by, space_id, private, at) VALUES (?,?,?,?,?,?,?)", opts.key, body, opts.note ?? "", opts.by, opts.spaceId, priv ? 1 : 0, Date.now());
+    const jobs = new Set((await this.ctx.storage.get<string[]>("jobs")) ?? []);
+    jobs.add("daily");
+    await this.ctx.storage.put("jobs", [...jobs]);
+    const at = Date.now() + 90_000;
+    const cur = await this.ctx.storage.getAlarm();
+    if (cur === null || cur > at) await this.ctx.storage.setAlarm(at);
+    return links;
+  }
+
   private async xEmbed(link: string): Promise<{ title: string; author: string; text: string } | null> {
     const res = await fetch(`https://publish.twitter.com/oembed?omit_script=1&url=${encodeURIComponent(link)}`);
     if (!res.ok) return null;
@@ -809,8 +874,9 @@ export class IntakeBrain extends DurableObject<Env> {
 
   // ── daily delivery ─────────────────────────────────────────────────────────
 
-  private async deliverRowboat(done: { c: Candidate; card: Card; score: Score }[], plan: Plan, log: string[]): Promise<void> {
-    const spaceId = await this.digestSpace();
+  private async deliverRowboat(done: { c: Candidate; card: Card; score: Score }[], plan: Plan, log: string[], toSpace?: string): Promise<void> {
+    const spaceId = toSpace ?? (await this.digestSpace());
+    if (toSpace) for (const d of done) this.ctx.storage.sql.exec("UPDATE items SET origin_space = ? WHERE id = ?", toSpace, d.c.id);
     const keep = done.filter((d) => d.score.priority !== "skip");
     const skipped = done.filter((d) => d.score.priority === "skip");
     const date = new Date().toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric", timeZone: "America/Chicago" });
@@ -1477,6 +1543,89 @@ export class IntakeBrain extends DurableObject<Env> {
 
   // ── spec writer + spec gate (635A) ─────────────────────────────────────────
 
+  /** 📥 on any message with a link, by a person: save it for intake and say so in the thread. */
+  private async onCaptureReaction(spaceId: string, messageId: string, emoji: string): Promise<void> {
+    const { message } = (await this.harbor("GET", `/v1/spaces/${spaceId}/messages/${messageId}`)) as { message: Msg & { threadRoot?: string } };
+    const me = await this.me();
+    const by = (message.reactions ?? []).find((r) => r.emoji === emoji)?.memberIds.find((id) => id !== me);
+    if (!by || !message.body) return;
+    const n = await this.capture(message.body, { by, spaceId, key: `msg:${messageId}` });
+    const root = message.threadRoot ?? messageId;
+    if (n) await this.say(spaceId, root, `📥 Saved ${n} link${n === 1 ? "" : "s"} for intake. ${(await this.isPrivateSpace(spaceId).catch(() => false)) ? "The card will come back here (this is a private space)." : `The card shows up in #${this.env.DIGEST_SPACE || "team"} in a couple of minutes.`}`);
+  }
+
+  /** "@LLD Agent save this" in a thread: the links in the thread's first message and in the request itself. */
+  async saveFromThread(spaceId: string, rootId: string, requestBody: string, by: string): Promise<string> {
+    const { message } = (await this.harbor("GET", `/v1/spaces/${spaceId}/messages/${rootId}`).catch(() => ({ message: { body: "" } }))) as { message: { body: string } };
+    const body = [message.body, requestBody].filter(Boolean).join("\n");
+    const n = await this.capture(body, { by, spaceId, key: `save:${rootId}:${Date.now()}` });
+    return n ? `📥 Saved ${n} link${n === 1 ? "" : "s"} for intake; cards in a couple of minutes.` : "I don't see a link in this thread to save. Paste one with a sentence on why it matters.";
+  }
+
+  // ── phone share button (635A collect) ──────────────────────────────────────
+
+  private async shareSig(who: string, space: string): Promise<string> {
+    const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(`${this.env.HARBOR_INTERNAL_KEY ?? ""}:share`), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`${who}|${space}`)));
+    return [...mac].map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 40);
+  }
+
+  /** "@LLD Agent my share link": a personal link (only in your own space), set up once per phone. */
+  async shareLink(memberId: string, spaceId: string): Promise<string> {
+    if (!this.env.HARBOR_INTERNAL_KEY) return "The share page needs HARBOR_INTERNAL_KEY.";
+    if (!(await this.isPrivateSpace(spaceId).catch(() => false))) return "Ask me for your share link in your own space (or a DM with me), so the link stays yours.";
+    const k = await this.shareSig(memberId, spaceId);
+    const link = `https://${this.env.APEX_DOMAIN}/_intake/share?who=${encodeURIComponent(memberId)}&space=${encodeURIComponent(spaceId)}&k=${k}`;
+    return [
+      `📲 **Your share button** — open this once on your phone: ${link}`,
+      "- **Android (Chrome):** menu ⋮ → *Add to Home screen* / *Install*. Then *Share → Harbor* from YouTube, X or any page.",
+      "- **iPhone:** add it to the Home Screen, or make a Shortcut (*Share Sheet* → *Get URLs from Input* → *Open URL* `…/_intake/share?url=[URL]`).",
+      "Anything you share lands like a 📥 save: a card in #team, or back here if you tick *Keep private*. Treat the link like a password; ask again to see it.",
+    ].join("\n");
+  }
+
+  private async sharePage(request: Request, url: URL): Promise<Response> {
+    const html = (b: string, status = 200) => new Response(b, { status, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer" } });
+    if (url.pathname === "/_intake/share/manifest.webmanifest") {
+      return Response.json({ name: "Harbor", short_name: "Harbor", start_url: "/_intake/share", scope: "/_intake/share", display: "standalone", background_color: "#0b1220", theme_color: "#0b1220",
+        icons: [{ src: "/_intake/share/icon.svg", sizes: "any", type: "image/svg+xml", purpose: "any maskable" }],
+        share_target: { action: "/_intake/share", method: "GET", params: { title: "title", text: "text", url: "url" } } }, { headers: { "content-type": "application/manifest+json" } });
+    }
+    if (url.pathname === "/_intake/share/icon.svg") {
+      return new Response(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" rx="96" fill="#0b1220"/><circle cx="256" cy="256" r="150" fill="none" stroke="#22d3ee" stroke-width="28"/><path d="M256 150v170m-70-60 70 70 70-70" fill="none" stroke="#22d3ee" stroke-width="32" stroke-linecap="round" stroke-linejoin="round"/></svg>`, { headers: { "content-type": "image/svg+xml" } });
+    }
+    if (url.pathname === "/_intake/share/sw.js") {
+      return new Response("self.addEventListener('fetch',()=>{});", { headers: { "content-type": "text/javascript", "service-worker-allowed": "/_intake/share" } });
+    }
+    if (request.method === "POST") {
+      const b = (await request.json().catch(() => null)) as { who?: string; space?: string; k?: string; text?: string; note?: string; private?: boolean } | null;
+      if (!b?.who || !b.space || !b.k || b.k !== (await this.shareSig(b.who, b.space))) return Response.json({ ok: false, error: "This phone isn't set up: open your share link from Rowboat once." }, { status: 403 });
+      const n = await this.capture(String(b.text ?? "").slice(0, 4000), { note: String(b.note ?? "").slice(0, 1000), by: b.who, spaceId: b.space, key: `share:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`, private: !!b.private });
+      if (!n) return Response.json({ ok: false, error: "No link found in what was shared." }, { status: 400 });
+      return Response.json({ ok: true, text: b.private ? "Saved. The card comes back to your own space." : `Saved. The card shows up in #${this.env.DIGEST_SPACE || "team"} in a couple of minutes.` });
+    }
+    const pre = [url.searchParams.get("url"), url.searchParams.get("text"), url.searchParams.get("title")].filter(Boolean).join(" ").slice(0, 2000);
+    return html(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Harbor · share</title>
+<link rel="manifest" href="/_intake/share/manifest.webmanifest"><meta name="theme-color" content="#0b1220"><link rel="icon" href="/_intake/share/icon.svg">
+<style>:root{color-scheme:dark}body{margin:0;background:#0b1220;color:#e2e8f0;font:16px/1.45 system-ui,sans-serif}main{max-width:520px;margin:0 auto;padding:20px 16px}
+h1{font-size:20px;letter-spacing:.06em;text-transform:uppercase;color:#22d3ee;margin:8px 0 16px}label{display:block;font-size:13px;color:#94a3b8;margin:14px 0 6px}
+textarea{width:100%;box-sizing:border-box;background:#0f1a2e;color:#e2e8f0;border:1px solid #1e3a5f;border-radius:10px;padding:12px;font:inherit}
+.row{display:flex;gap:10px;align-items:center;margin-top:14px}button{width:100%;margin-top:18px;padding:14px;border:0;border-radius:12px;background:#22d3ee;color:#0b1220;font-weight:700;font-size:16px}
+#msg{margin-top:14px;min-height:1.4em}.warn{color:#fbbf24}</style></head><body><main><h1>📥 Save to Harbor</h1>
+<label for="t">Link</label><textarea id="t" rows="3"></textarea>
+<label for="n">Why it matters (one sentence)</label><textarea id="n" rows="2" placeholder="e.g. could be the base for the Foreman in H1"></textarea>
+<div class="row"><input type="checkbox" id="p"><label for="p" style="margin:0">Keep private (back to my own space)</label></div>
+<button id="go">Save</button><div id="msg"></div></main>
+<script>(()=>{const q=new URLSearchParams(location.search),g=k=>{try{return localStorage.getItem(k)}catch(e){return null}},s=(k,v)=>{try{localStorage.setItem(k,v)}catch(e){}};
+if(q.get('k')){s('harbor-share',JSON.stringify({who:q.get('who'),space:q.get('space'),k:q.get('k')}));history.replaceState(null,'','/_intake/share')}
+document.getElementById('t').value=${JSON.stringify(pre)};const msg=document.getElementById('msg'),c=JSON.parse(g('harbor-share')||'null');
+if(!c){msg.className='warn';msg.textContent='Set up this phone first: in your own Rowboat space, ask LLD Agent for "my share link" and open it here.'}
+if('serviceWorker' in navigator)navigator.serviceWorker.register('/_intake/share/sw.js',{scope:'/_intake/share'}).catch(()=>{});
+document.getElementById('go').onclick=async()=>{if(!c)return;msg.className='';msg.textContent='Saving…';
+const r=await fetch('/_intake/share',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...c,text:document.getElementById('t').value,note:document.getElementById('n').value,private:document.getElementById('p').checked})}).then(x=>x.json()).catch(()=>({ok:false,error:'No connection.'}));
+msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok){document.getElementById('t').value='';document.getElementById('n').value=''}}})()</script></body></html>`);
+  }
+
   /** A person asked to build a card: draft and gate its spec first (sprint stories and queued cards go straight on). */
   private async requestBuild(itemId: string, log: string[]): Promise<void> {
     const row = this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ?", itemId).toArray()[0];
@@ -1584,7 +1733,7 @@ export class IntakeBrain extends DurableObject<Env> {
       description: [d.description, d.out_of_scope.length ? `\nOut of scope:\n${d.out_of_scope.map((o) => `- ${o}`).join("\n")}` : "", `\n_Spec approved in Rowboat; gate ${saved.gate.version}: ${saved.gate.verdict}${saved.gate.findings.length ? ` (${saved.gate.findings.map((f) => f.text).join("; ")})` : ""}._`].join("\n"),
       ...(d.contracts ? { contracts: d.contracts } : {}),
     };
-    const notePath = row.note_path ? String(row.note_path) : "";
+    const notePath = row.note_path && !row.origin_space ? String(row.note_path) : "";
     if (notePath) approved.source = `${approved.source}\n\nLibrary note: \`${notePath}\` (the research garden).`;
     this.ctx.storage.sql.exec("UPDATE items SET spec = ?, status = 'approved', target_repo = ? WHERE id = ?", JSON.stringify(approved), saved.repo, sp.itemId);
     if (notePath && this.env.INTAKE_GH_TOKEN) {
@@ -1595,7 +1744,7 @@ export class IntakeBrain extends DurableObject<Env> {
       await this.gardenUpdate(sp.itemId, "approved", { spec: `specs/${specSlug}`, repo: saved.repo });
     }
     await this.promote(sp.itemId, log);
-    await this.notebook("add", { items: [{ title: `Approved spec — ${d.title}`.slice(0, 200), content: renderSpec(d, saved.gate, saved.repo, { url: String(row.url), title: String(row.title) }, cell) }] }).catch(() => {});
+    if (!row.origin_space) await this.notebook("add", { items: [{ title: `Approved spec — ${d.title}`.slice(0, 200), content: renderSpec(d, saved.gate, saved.repo, { url: String(row.url), title: String(row.title) }, cell) }] }).catch(() => {});
   }
 
   /** "@LLD Agent revise: only the route, no UI" in a thread with one waiting spec. */

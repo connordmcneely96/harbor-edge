@@ -52,6 +52,13 @@ The deployment of Rowboat's Harbor (Spaces server) and Spaces web app to Cloudfl
 - Builder workflows only run for owners, members and collaborators, one run per issue at a time. Issue text is data, not instructions, and builders never touch `.github/`, secrets or deploy config.
 - Webhook status, PR rows and lane counts are kept per repo (`pulls` table, keyed by repo + PR number).
 
+## Collect from anywhere (635A collect, 635B private spaces)
+
+- **📥 (or 🔖) on any message with a link**, in any space, by a person: the link is saved for intake (`captures` table), the thread is told where the card will land, and an intake run starts about 90 seconds later. `@LLD Agent save this` (or the 📥 composer action) does the same for the thread's first message. `#inbox` still works as before.
+- **Private spaces** (`PRIVATE_SPACES`, e.g. `connors-space,kurts-space`; DMs with the agent always count): a link saved there gets its card back in that space only. It never goes to #team, the repo garden, the notebook or the doc, and its approved spec stays out of the notebook.
+- **Phone share button:** `@LLD Agent my share link` (only in your own space) gives a personal signed link to `/_intake/share`. Open it once, then add it to the home screen. Android lists **Harbor** in the share sheet (web share target); on iPhone use a Shortcut. Shares are saved like 📥, with an optional note and "keep private".
+- Web links are keyed by `normalizeUrl`, so one page shared in two forms is one card (636H).
+
 ## Spec writer + spec gate (635A, src/spec.ts)
 
 - A Build tap (🔨, ✅, `approve <ID>`, "build this") no longer files an issue straight away. The **Spec writer** (Workers AI, route `spec.write`, private, its own weekly cap `spec`) drafts a GOAL spec from the card, its source, the person's note and the **target repo's own AGENTS.md / CLAUDE.md**: title, a tight description, 2–6 checkable acceptance criteria, evidence, a TypeScript data contract when there is new data, what's out of scope, effort, and whether it touches deploy config.
