@@ -2813,6 +2813,7 @@ cat > package.json <<'HARBOR_EOF'
   "scripts": {
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
+    "test": "node --import ./test/hooks.mjs --test test/*.test.mjs",
     "tail": "wrangler tail"
   },
   "dependencies": {
