@@ -177,6 +177,18 @@ export default {
       return response;
     }
 
+    // A tap on a card's 🔨 Build / ⏭ Skip button (a poll vote): let intake act on it right away.
+    const vote = url.pathname.match(/^\/v1\/spaces\/([^/]+)\/messages\/([^/]+)\/poll\/votes$/);
+    if (request.method === "POST" && vote && env.AGENT_KEY && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
+      const info = (await request.clone().json().catch(() => null)) as { answerId?: number; action?: string } | null;
+      const response = await proxyToHarbor(request, env, url);
+      if (response.ok && info?.action === "add" && Number.isInteger(info.answerId)) {
+        const [, spaceId, messageId] = vote;
+        ctx.waitUntil(env.INTAKE.get(env.INTAKE.idFromName("intake")).onVote(spaceId!, messageId!, info.answerId!).catch(() => {}));
+      }
+      return response;
+    }
+
     if (request.method === "POST" && url.pathname === "/v1/orgs" && url.hostname === env.APEX_DOMAIN) {
       return proxyToHarbor(await withOrgSlug(request), env, url);
     }

@@ -42,6 +42,10 @@ The deployment of Rowboat's Harbor (Spaces server) and Spaces web app to Cloudfl
 ## Repo gateway: builds in the repo you choose (635E)
 
 - `BUILD_REPOS` (harbor.config.env) is the allowlist of repos Harbor may file build issues in. `INTAKE_GH_REPO` is always included and is the default. Harbor never pushes code; the target repo's own `claude.yml` workflow opens the PR.
+- **One-tap actions (no typing):**
+  - Each card gets a poll underneath: **🔨 Build in <repo>** (one per build repo) and **⏭ Skip**. A tap dispatches; the gateway sees the vote at once (`/poll/votes`), and every intake run re-checks votes as a safety net. The agent's own votes never count.
+  - LLD Agent declares composer options (Rowboat invocation options): **Action** (Just reply, Build this card, Skip this card, Run intake, Status, Build repos, Pause, Resume) and **Build in** (default or a repo). Mention it, pick, send.
+  - In a digest thread, plain words work: "build this in harbor edge", "ship it", "skip this". These are the same intents the buttons use, and the hook for voice later (635D).
 - **Approve:** ✅ on the card (a reply inside the 📥 digest thread), ✅ on the digest itself when it holds one waiting card, or `@LLD Agent approve <ID>`. A digest ✅ with several cards gets a reply saying to react on a card.
 - In a card's thread: `@LLD Agent target <ID> <repo>` (or `build <ID> in <repo>`) before the ✅. Repo names may be short (`harbor-edge`). `@LLD Agent repos` lists the allowlist and whether each repo is onboarded. A target can't change once the issue is filed.
 - A repo counts as **onboarded** once `.github/workflows/claude.yml` exists in it (checked at most every 10 minutes). A ✅ for a repo that isn't onboarded is held with a note and dispatches on a later ✅ pass. Steps: `docs/onboard-a-repo.md`; workflow: `templates/builder/claude.yml`.
