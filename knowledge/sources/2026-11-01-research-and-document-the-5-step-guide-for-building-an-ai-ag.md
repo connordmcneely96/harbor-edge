@@ -6,7 +6,7 @@ url: "https://x.com/0xcodila/status/2090130749768786050?a=CrZZquJfrsf2nhVKTgU&s=
 source: x
 author: "codila (@0xCodila)"
 captured: 2026-11-01
-status: spec
+status: approved
 priority: P2
 wsjf: 2.5
 session: ""
@@ -15,10 +15,10 @@ lane: engine
 effort: M
 access: team
 data_class: team-note
-repo: ""
+repo: "connordmcneely96/harbor-edge"
 issue: ""
 pr: ""
-spec: ""
+spec: "[[specs/spec-2026-11-01-research-and-document-the-5-step-guide-for-building-an-ai-ag]]"
 tags: [harbor/source, harbor/x]
 ---
 
