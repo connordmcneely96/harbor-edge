@@ -85,6 +85,8 @@ export function writerPrompt(input: {
   source: { url: string; title: string; note?: string };
   session: string;
   feedback?: string;
+  /** Earlier garden notes on the same session or nodes: build on them, don't repeat them. */
+  related?: string[];
 }): string {
   return [
     `Write ONE bounded build spec for the repo ${input.repo}. A coding agent will build it as a single small pull request, and a person reviews it on a phone.`,
@@ -107,6 +109,7 @@ export function writerPrompt(input: {
     `Card effort guess: ${input.card.effort} · lane: ${input.card.lane}`,
     `Source: ${input.source.title} — ${input.source.url}`,
     input.source.note ? `The person's note: ${input.source.note}` : "",
+    input.related?.length ? `\nRelated notes already in the team's library (build on them; don't redo finished work):\n${input.related.join("\n")}` : "",
     input.feedback ? `\nREVISE the previous draft. Feedback to apply:\n${input.feedback}` : "",
     "",
     'Reply with ONE JSON object: {"title": string, "description": string (<=120 words), "acceptance": string[], "evidence": string[], "contracts": string, "out_of_scope": string[], "effort": "S"|"M"|"L", "touches_deploy_config": boolean, "split_suggestion": string}',
