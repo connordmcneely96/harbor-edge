@@ -1,0 +1,79 @@
+# Notebook bridge: Harbor <-> the shared Gemini / NotebookLM notebook (docs/notebook-bridge.md).
+# Started by Harbor (repository_dispatch "notebook") or by hand (Run workflow → ping).
+# Logs in as the DEDICATED Harbor Google account; never a personal one.
+name: Notebook bridge
+
+on:
+  repository_dispatch:
+    types: [notebook]
+  workflow_dispatch:
+    inputs:
+      op:
+        description: "ping (check the login) or ask"
+        default: ping
+      question:
+        description: "for ask"
+        default: ""
+
+permissions:
+  contents: read
+
+# One notebook session at a time; asks queue behind source adds.
+concurrency:
+  group: notebook-bridge
+  cancel-in-progress: false
+
+jobs:
+  bridge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      HAS_LOGIN: ${{ secrets.NOTEBOOKLM_MASTER_TOKEN_JSON != '' }}
+    steps:
+      - name: No notebook login yet
+        if: env.HAS_LOGIN != 'true'
+        run: echo "::notice::Add NOTEBOOKLM_MASTER_TOKEN_JSON (and NOTEBOOKLM_STORAGE_JSON) as repository secrets — see docs/notebook-bridge.md."
+
+      - uses: actions/checkout@v4
+        if: env.HAS_LOGIN == 'true'
+        with:
+          sparse-checkout: |
+            scripts/notebook_bridge.py
+            harbor.config.env
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/setup-python@v5
+        if: env.HAS_LOGIN == 'true'
+        with:
+          python-version: "3.12"
+
+      # Pinned: an unofficial library on undocumented Google endpoints. Upgrade deliberately, in a PR.
+      - name: Install notebooklm-py
+        if: env.HAS_LOGIN == 'true'
+        run: pip install --disable-pip-version-check "notebooklm-py[headless]==0.8.6"
+
+      - name: Restore the Harbor account's login
+        if: env.HAS_LOGIN == 'true'
+        env:
+          MASTER: ${{ secrets.NOTEBOOKLM_MASTER_TOKEN_JSON }}
+          STORAGE: ${{ secrets.NOTEBOOKLM_STORAGE_JSON }}
+        run: |
+          umask 077
+          dir="$RUNNER_TEMP/nblm/profiles/default"
+          mkdir -p "$dir"
+          printf '%s' "$MASTER" > "$dir/master_token.json"
+          if [ -n "$STORAGE" ]; then printf '%s' "$STORAGE" > "$dir/storage_state.json"; else printf '{"cookies":[],"origins":[]}' > "$dir/storage_state.json"; fi
+          echo "NOTEBOOKLM_HOME=$RUNNER_TEMP/nblm" >> "$GITHUB_ENV"
+
+      - name: Run the bridge
+        if: env.HAS_LOGIN == 'true'
+        env:
+          # Passed as data in env vars, never interpolated into the script.
+          NB_OP: ${{ github.event.client_payload.op || inputs.op || 'ping' }}
+          NB_PAYLOAD: ${{ github.event_name == 'repository_dispatch' && toJSON(github.event.client_payload) || toJSON(inputs) }}
+          HARBOR_INTERNAL_KEY: ${{ secrets.HARBOR_INTERNAL_KEY }}
+        run: |
+          set -a; . ./harbor.config.env; set +a
+          export HARBOR_CALLBACK_URL="https://${APEX_DOMAIN}/_intake/notebook"
+          export NOTEBOOK_TITLE="${NOTEBOOK_TITLE:-Harbor}"
+          python scripts/notebook_bridge.py

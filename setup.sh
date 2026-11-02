@@ -26,6 +26,7 @@
 #   BUILD_REPOS                                   H1 repo gateway: repos builds may target
 #   AI_GATEWAY SCORE_MODEL SPRINT_MODEL AGENT_WEEKLY_USD CF_AIG_TOKEN   model routing through AI Gateway (src/models.ts)
 #   SPEC_GATE LANE_OWNERS                         635A: Spec writer + spec gate before a build issue is filed
+#   NOTEBOOK_BRIDGE NOTEBOOK_TITLE                635A: the shared Gemini / NotebookLM notebook (docs/notebook-bridge.md)
 #   WORK_DIR               default: ./harbor-edge
 #   ROWBOAT_REF            rowboat commit SHA (pinned in harbor.config.env) or ref; default: main
 #   SKIP_DNS=1             don't create proxied DNS records
@@ -51,7 +52,7 @@ if [[ -n "${TERMUX_VERSION:-}" || "${PREFIX:-}" == *com.termux* ]] && [[ -z "${H
   for v in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID APEX_DOMAIN ZONE_NAME AUTH_ISSUER AUTH_PUBLISHABLE_KEY \
            NEON_POOLED_URL NEON_DIRECT_URL HYPERDRIVE_ID HARBOR_IMAGE HARBOR_INTERNAL_KEY HARBOR_INTEGRATION_KEY \
            HARBOR_WEB_ORIGINS HARBOR_WEB_APP_URL BLOBS_S3_BUCKET BLOBS_S3_ENDPOINT BLOBS_S3_ACCESS_KEY_ID \
-           BLOBS_S3_SECRET_ACCESS_KEY ACCESS_TEAM_DOMAIN ACCESS_AUD AGENT_ORG AGENT_KEY GEMINI_API_KEY YT_PLAYLISTS YT_CHANNELS INBOX_SPACE DIGEST_SPACE INTAKE_GH_REPO KNOWLEDGE_GH_REPO ENGINE_BUILDER UI_BUILDER INTAKE_GH_TOKEN X_CLIENT_ID X_CLIENT_SECRET NOTEBOOK_DOC_ID GOOGLE_SA_JSON GITHUB_WEBHOOK_SECRET MAX_OPEN_PER_LANE BUILD_REPOS INTAKE_DAILY_CAP HARBOR_ADMINS AI_GATEWAY SCORE_MODEL SPRINT_MODEL AGENT_WEEKLY_USD SPEC_GATE LANE_OWNERS CF_AIG_TOKEN WORK_DIR ROWBOAT_REF SKIP_DNS; do
+           BLOBS_S3_SECRET_ACCESS_KEY ACCESS_TEAM_DOMAIN ACCESS_AUD AGENT_ORG AGENT_KEY GEMINI_API_KEY YT_PLAYLISTS YT_CHANNELS INBOX_SPACE DIGEST_SPACE INTAKE_GH_REPO KNOWLEDGE_GH_REPO ENGINE_BUILDER UI_BUILDER INTAKE_GH_TOKEN X_CLIENT_ID X_CLIENT_SECRET NOTEBOOK_DOC_ID GOOGLE_SA_JSON GITHUB_WEBHOOK_SECRET MAX_OPEN_PER_LANE BUILD_REPOS INTAKE_DAILY_CAP HARBOR_ADMINS AI_GATEWAY SCORE_MODEL SPRINT_MODEL AGENT_WEEKLY_USD SPEC_GATE LANE_OWNERS NOTEBOOK_BRIDGE NOTEBOOK_TITLE CF_AIG_TOKEN WORK_DIR ROWBOAT_REF SKIP_DNS; do
     [[ -n "${!v:-}" ]] && printf 'export %s=%q\n' "$v" "${!v}" >> "$ENV_FILE"
   done
   trap 'rm -f "$ENV_FILE"' EXIT
@@ -196,6 +197,8 @@ SPRINT_MODEL = ""
 AGENT_WEEKLY_USD = "intake:3,sprint:2,spec:1,lld:2"
 SPEC_GATE = "on"
 LANE_OWNERS = ""
+NOTEBOOK_BRIDGE = "off"
+NOTEBOOK_TITLE = "Harbor"
 CF_ACCOUNT_ID = "__CF_ACCOUNT_ID__"
 
 # Secrets, set with `wrangler secret put` or `wrangler secret bulk` and never kept in this file:
@@ -357,6 +360,8 @@ export interface Env {
   SPRINT_MODEL?: string;
   SPEC_MODEL?: string;
   SPEC_GATE?: string;
+  NOTEBOOK_BRIDGE?: string;
+  NOTEBOOK_TITLE?: string;
   LANE_OWNERS?: string;
   AGENT_WEEKLY_USD?: string;
   CF_ACCOUNT_ID?: string;
@@ -788,6 +793,8 @@ export const ACTIONS = [
   { id: "chat", label: "💬 Just reply" },
   { id: "build", label: "🔨 Build this card" },
   { id: "skip", label: "⏭️ Skip this card" },
+  { id: "ask", label: "📚 Ask the notebook" },
+  { id: "audio", label: "🎧 Notebook audio overview" },
   { id: "run", label: "▶️ Run intake now" },
   { id: "status", label: "📋 Status" },
   { id: "repos", label: "📦 Build repos" },
@@ -809,6 +816,19 @@ export function cardIntent(body: string, selfName = ""): { kind: "build"; repo?:
   const m = text.match(/^(?:please |go ahead and |let'?s )?(?:build|ship|approve|dispatch) (?:this|it)(?: one| card)?(?: (?:in|to|on|into) (?:the )?([\w./ -]+?)(?: repo)?)?$/);
   if (!m) return null;
   return m[1] ? { kind: "build", repo: m[1].trim().replace(/\s+/g, "-") } : { kind: "build" };
+}
+
+/**
+ * The shared Gemini / NotebookLM notebook: "ask the notebook: …", "notebook: …",
+ * "notebook audio [about …]", "check the notebook".
+ */
+export function notebookIntent(body: string, selfName = ""): { kind: "ask"; question: string } | { kind: "audio"; instructions: string } | { kind: "ping" } | null {
+  const raw = withoutSelf(body, selfName).trim();
+  if (/^(?:check|ping|test) (?:the )?notebook[.!?]?$/i.test(raw)) return { kind: "ping" };
+  const audio = raw.match(/^(?:make |create )?(?:a |an )?(?:notebook )?audio overview(?:\s+(?:about|on|focusing on|for)\s+([\s\S]+))?[.!?]?$/i) ?? raw.match(/^notebook audio(?:\s+(?:about|on|for)\s+([\s\S]+))?$/i);
+  if (audio) return { kind: "audio", instructions: (audio[1] ?? "").trim() };
+  const ask = raw.match(/^(?:ask (?:the )?notebook|notebook)[:,]?\s+([\s\S]{3,})$/i);
+  return ask ? { kind: "ask", question: ask[1]!.trim() } : null;
 }
 
 /** Mention tokens → readable "@Name" (what the model sees). */
@@ -891,6 +911,16 @@ export class AgentBrain extends DurableObject<Env> {
       // 1) A composer pick (Action / Build in) wins: mention, pick, send — nothing typed.
       const action = typeof inv.options?.action === "string" ? (inv.options.action as ActionId) : "chat";
       const pickedRepo = typeof inv.options?.repo === "string" && inv.options.repo !== "default" ? inv.options.repo : undefined;
+      // Notebook (composer pick or plain words): the bridge answers in this thread.
+      const nb = notebookIntent(inv.trigger.body, selfName);
+      if (action === "ask" || action === "audio" || nb) {
+        await this.loadNames();
+        const who = this.names.get(inv.trigger.authorId) ?? "someone";
+        const text = withoutSelf(inv.trigger.body, selfName).trim();
+        if (nb?.kind === "ping") return void (await say(await intake.notebookPing(spaceId, threadRootId)));
+        if (action === "audio" || nb?.kind === "audio") return void (await say(await intake.notebookAudio(nb?.kind === "audio" ? nb.instructions : text, spaceId, threadRootId)));
+        return void (await say(await intake.askNotebook(nb?.kind === "ask" ? nb.question : text, spaceId, threadRootId, who)));
+      }
       // 2) Plain words in a digest thread: "build this in harbor edge", "skip this".
       const intent = cardIntent(inv.trigger.body, selfName);
       if (intent?.kind === "revise") {
@@ -1156,6 +1186,9 @@ type CardPoll = { itemId: string; answers: (string | "skip")[] };
 /** A spec draft's buttons (635A): approve (only when the gate allows), revise, drop. */
 type SpecPoll = { itemId: string; answers: ("approve" | "revise" | "drop")[] };
 type SpecDraft = { draft: Draft; gate: GateResult; repo: string; at: number };
+/** What the notebook bridge (GitHub Action) reports back to /_intake/notebook. */
+type NotebookReply = { spaceId: string; rootId: string };
+type NotebookResult = { op: string; ok: boolean; auth?: boolean; quiet?: boolean; text?: string; reply?: NotebookReply | null };
 export type Paused = { by: string; at: string; reason: string };
 type GhPull = { number: number; title: string; html_url: string; body?: string | null; merged?: boolean; head?: { ref?: string; sha?: string } };
 /** A short form of the Harbor ID for status lines (the full ID is in the issue's marker). */
@@ -1426,7 +1459,7 @@ export class IntakeBrain extends DurableObject<Env> {
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    const keyOk = !!this.env.HARBOR_INTERNAL_KEY && url.searchParams.get("key") === this.env.HARBOR_INTERNAL_KEY;
+    const keyOk = !!this.env.HARBOR_INTERNAL_KEY && (url.searchParams.get("key") === this.env.HARBOR_INTERNAL_KEY || request.headers.get("authorization") === `Bearer ${this.env.HARBOR_INTERNAL_KEY}`);
     const page = (title: string, body: string, status = 200) =>
       new Response(
         `<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>${title}</title><body style="font:16px system-ui;max-width:640px;margin:24px auto;padding:0 16px"><h2>${title}</h2>${body}</body>`,
@@ -1474,6 +1507,12 @@ export class IntakeBrain extends DurableObject<Env> {
       if (link !== null) return Response.json({ url: link, normalized_url: normalizeUrl(link) });
       await this.schedule("daily");
       return page("Intake started", "<p>It's running. The digest shows up in Rowboat in a few minutes.</p>");
+    }
+    if (url.pathname === "/_intake/notebook" && request.method === "POST") {
+      const body = (await request.json().catch(() => null)) as NotebookResult | null;
+      if (!body) return new Response("bad body", { status: 400 });
+      await this.onNotebookResult(body);
+      return Response.json({ ok: true });
     }
     if (url.pathname === "/_intake/sprint") {
       await this.schedule("weekly");
@@ -1600,6 +1639,7 @@ export class IntakeBrain extends DurableObject<Env> {
     done.sort((a, b) => PRI_ORDER[a.score.priority] - PRI_ORDER[b.score.priority] || b.score.wsjf - a.score.wsjf);
 
     await this.deliverRowboat(done, plan, log);
+    await this.notebookAddCards(done, log);
     await this.deliverRepo(done, log).catch((err) => log.push(`repo delivery failed: ${String(err).slice(0, 200)}`));
     await this.deliverDoc(done, log).catch((err) => log.push(`doc delivery failed: ${String(err).slice(0, 200)}`));
   }
@@ -2403,6 +2443,68 @@ export class IntakeBrain extends DurableObject<Env> {
     return "ignored";
   }
 
+  // ── notebook bridge: Gemini / NotebookLM (635A anchor) ─────────────────────
+
+  private notebookOn(): boolean {
+    return (this.env.NOTEBOOK_BRIDGE ?? "off").toLowerCase() === "on" && !!this.env.INTAKE_GH_TOKEN;
+  }
+
+  /** Start the bridge (GitHub Action in the knowledge repo). Returns false when it's off. */
+  private async notebook(op: "ping" | "add" | "ask" | "audio", payload: Record<string, unknown>): Promise<boolean> {
+    if (!this.notebookOn()) return false;
+    await this.gh("POST", `/repos/${this.knowledgeRepo()}/dispatches`, { event_type: "notebook", client_payload: { op, ...payload } });
+    return true;
+  }
+
+  /** New cards' sources (and their summaries) flow into the shared notebook. */
+  private async notebookAddCards(done: { c: Candidate; card: Card; score: Score }[], log: string[]): Promise<void> {
+    const keep = done.filter((d) => d.score.priority !== "skip");
+    if (!keep.length) return;
+    const items: Record<string, string>[] = keep.filter((d) => /^https?:\/\//.test(d.c.url)).map((d) => ({ url: d.c.url }));
+    items.push({
+      title: `Harbor intake ${localDay()} — ${keep.length} card(s)`,
+      content: keep.map((d) => `## ${d.card.proposal_title || d.card.title}\nSource: ${d.c.url}\nPriority ${d.score.priority} · ${d.card.milestone} · WSJF ${d.score.wsjf}\n\n${d.card.summary}\n\n${d.card.insights.map((i) => `- ${i}`).join("\n")}\n\nWhy it matters: ${d.card.relevance}`).join("\n\n"),
+    });
+    if (await this.notebook("add", { items }).catch((err) => (log.push(`notebook add failed: ${String(err).slice(0, 150)}`), false))) log.push(`notebook: sent ${items.length} source(s)`);
+  }
+
+  /** "📚 Ask the notebook" from Rowboat: the answer comes back into the same thread. */
+  async askNotebook(question: string, spaceId: string, rootId: string, who: string): Promise<string> {
+    if (!question.trim()) return "Ask what? Put the question after the mention, e.g. `@LLD Agent ask the notebook: what did we learn about durable agents?`";
+    if (!this.notebookOn()) return "📚 The notebook bridge isn't on yet (NOTEBOOK_BRIDGE=on plus the Harbor account login; see docs/notebook-bridge.md).";
+    await this.notebook("ask", { question: question.slice(0, 2000), who, reply: { spaceId, rootId } });
+    return `📚 Asking the **${this.env.NOTEBOOK_TITLE || "Harbor"}** notebook… the answer lands here in about a minute.`;
+  }
+
+  /** "🎧 Audio overview": made in the notebook; the thread hears when it's ready. */
+  async notebookAudio(instructions: string, spaceId: string, rootId: string): Promise<string> {
+    if (!this.notebookOn()) return "🎧 The notebook bridge isn't on yet (see docs/notebook-bridge.md).";
+    await this.notebook("audio", { instructions: instructions.slice(0, 500), reply: { spaceId, rootId } });
+    return "🎧 Making an Audio Overview of the notebook. It takes a few minutes; I'll say here when it's ready.";
+  }
+
+  /** "ping": does the bridge's login work? */
+  async notebookPing(spaceId: string, rootId: string): Promise<string> {
+    if (!this.notebookOn()) return "📚 The notebook bridge is off (NOTEBOOK_BRIDGE in harbor.config.env).";
+    await this.notebook("ping", { reply: { spaceId, rootId } });
+    return "📚 Checking the notebook login…";
+  }
+
+  /** The bridge's report. Failures always show; a login failure also says how to fix it (once a day). */
+  private async onNotebookResult(r: NotebookResult): Promise<void> {
+    const text = r.ok ? String(r.text ?? "") : `⚠️ Notebook bridge (${r.op}) failed: ${String(r.text ?? "").slice(0, 300)}`;
+    const fix = r.auth ? "\n\nThe Harbor Google account's login needs refreshing: redo step 3 of docs/notebook-bridge.md. Cards are still saved to knowledge/ in the repo, so nothing is lost." : "";
+    if (r.reply?.spaceId && r.reply.rootId) return void (await this.say(r.reply.spaceId, r.reply.rootId, text + fix));
+    if (r.ok && r.quiet) return;
+    if (r.auth) {
+      const day = localDay();
+      if ((await this.ctx.storage.get("notebook-auth-alert")) === day) return;
+      await this.ctx.storage.put("notebook-auth-alert", day);
+    }
+    const space = await this.digestSpace();
+    await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: text + fix, actingMode: "direct" }).catch(() => {});
+  }
+
   // ── spec writer + spec gate (635A) ─────────────────────────────────────────
 
   /** A person asked to build a card: draft and gate its spec first (sprint stories and queued cards go straight on). */
@@ -2512,6 +2614,7 @@ export class IntakeBrain extends DurableObject<Env> {
     };
     this.ctx.storage.sql.exec("UPDATE items SET spec = ?, status = 'approved', target_repo = ? WHERE id = ?", JSON.stringify(approved), saved.repo, sp.itemId);
     await this.promote(sp.itemId, log);
+    await this.notebook("add", { items: [{ title: `Approved spec — ${d.title}`.slice(0, 200), content: renderSpec(d, saved.gate, saved.repo, { url: String(row.url), title: String(row.title) }, cell) }] }).catch(() => {});
   }
 
   /** "@LLD Agent revise: only the route, no UI" in a thread with one waiting spec. */
@@ -3214,6 +3317,8 @@ sed -i.bak \
   -e "s|^BUILD_REPOS = \"\"|BUILD_REPOS = \"$(esc "${BUILD_REPOS:-}")\"|" \
   -e "s|^SPEC_GATE = \"on\"|SPEC_GATE = \"$(esc "${SPEC_GATE:-on}")\"|" \
   -e "s|^LANE_OWNERS = \"\"|LANE_OWNERS = \"$(esc "${LANE_OWNERS:-}")\"|" \
+  -e "s|^NOTEBOOK_BRIDGE = \"off\"|NOTEBOOK_BRIDGE = \"$(esc "${NOTEBOOK_BRIDGE:-off}")\"|" \
+  -e "s|^NOTEBOOK_TITLE = \"Harbor\"|NOTEBOOK_TITLE = \"$(esc "${NOTEBOOK_TITLE:-Harbor}")\"|" \
   -e "s|^INTAKE_DAILY_CAP = \"15\"|INTAKE_DAILY_CAP = \"$(esc "${INTAKE_DAILY_CAP:-15}")\"|" \
   -e "s|^HARBOR_ADMINS = \"\"|HARBOR_ADMINS = \"$(esc "${HARBOR_ADMINS:-}")\"|" \
   -e "s|^AI_GATEWAY = \"default\"|AI_GATEWAY = \"$(esc "${AI_GATEWAY:-default}")\"|" \

@@ -97,6 +97,8 @@ export const ACTIONS = [
   { id: "chat", label: "💬 Just reply" },
   { id: "build", label: "🔨 Build this card" },
   { id: "skip", label: "⏭️ Skip this card" },
+  { id: "ask", label: "📚 Ask the notebook" },
+  { id: "audio", label: "🎧 Notebook audio overview" },
   { id: "run", label: "▶️ Run intake now" },
   { id: "status", label: "📋 Status" },
   { id: "repos", label: "📦 Build repos" },
@@ -118,6 +120,19 @@ export function cardIntent(body: string, selfName = ""): { kind: "build"; repo?:
   const m = text.match(/^(?:please |go ahead and |let'?s )?(?:build|ship|approve|dispatch) (?:this|it)(?: one| card)?(?: (?:in|to|on|into) (?:the )?([\w./ -]+?)(?: repo)?)?$/);
   if (!m) return null;
   return m[1] ? { kind: "build", repo: m[1].trim().replace(/\s+/g, "-") } : { kind: "build" };
+}
+
+/**
+ * The shared Gemini / NotebookLM notebook: "ask the notebook: …", "notebook: …",
+ * "notebook audio [about …]", "check the notebook".
+ */
+export function notebookIntent(body: string, selfName = ""): { kind: "ask"; question: string } | { kind: "audio"; instructions: string } | { kind: "ping" } | null {
+  const raw = withoutSelf(body, selfName).trim();
+  if (/^(?:check|ping|test) (?:the )?notebook[.!?]?$/i.test(raw)) return { kind: "ping" };
+  const audio = raw.match(/^(?:make |create )?(?:a |an )?(?:notebook )?audio overview(?:\s+(?:about|on|focusing on|for)\s+([\s\S]+))?[.!?]?$/i) ?? raw.match(/^notebook audio(?:\s+(?:about|on|for)\s+([\s\S]+))?$/i);
+  if (audio) return { kind: "audio", instructions: (audio[1] ?? "").trim() };
+  const ask = raw.match(/^(?:ask (?:the )?notebook|notebook)[:,]?\s+([\s\S]{3,})$/i);
+  return ask ? { kind: "ask", question: ask[1]!.trim() } : null;
 }
 
 /** Mention tokens → readable "@Name" (what the model sees). */
@@ -200,6 +215,16 @@ export class AgentBrain extends DurableObject<Env> {
       // 1) A composer pick (Action / Build in) wins: mention, pick, send — nothing typed.
       const action = typeof inv.options?.action === "string" ? (inv.options.action as ActionId) : "chat";
       const pickedRepo = typeof inv.options?.repo === "string" && inv.options.repo !== "default" ? inv.options.repo : undefined;
+      // Notebook (composer pick or plain words): the bridge answers in this thread.
+      const nb = notebookIntent(inv.trigger.body, selfName);
+      if (action === "ask" || action === "audio" || nb) {
+        await this.loadNames();
+        const who = this.names.get(inv.trigger.authorId) ?? "someone";
+        const text = withoutSelf(inv.trigger.body, selfName).trim();
+        if (nb?.kind === "ping") return void (await say(await intake.notebookPing(spaceId, threadRootId)));
+        if (action === "audio" || nb?.kind === "audio") return void (await say(await intake.notebookAudio(nb?.kind === "audio" ? nb.instructions : text, spaceId, threadRootId)));
+        return void (await say(await intake.askNotebook(nb?.kind === "ask" ? nb.question : text, spaceId, threadRootId, who)));
+      }
       // 2) Plain words in a digest thread: "build this in harbor edge", "skip this".
       const intent = cardIntent(inv.trigger.body, selfName);
       if (intent?.kind === "revise") {

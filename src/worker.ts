@@ -86,6 +86,8 @@ export interface Env {
   SPRINT_MODEL?: string;
   SPEC_MODEL?: string;
   SPEC_GATE?: string;
+  NOTEBOOK_BRIDGE?: string;
+  NOTEBOOK_TITLE?: string;
   LANE_OWNERS?: string;
   AGENT_WEEKLY_USD?: string;
   CF_ACCOUNT_ID?: string;
