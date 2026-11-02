@@ -109,8 +109,11 @@ export type ActionId = (typeof ACTIONS)[number]["id"];
  * Plain words inside a digest thread, no ID: "build this in harbor edge", "ship it",
  * "approve this card", "skip this". The same intents the buttons and (later) voice use.
  */
-export function cardIntent(body: string, selfName = ""): { kind: "build"; repo?: string } | { kind: "skip" } | null {
-  const text = withoutSelf(body, selfName).replace(/[.!?]+$/, "").trim().toLowerCase();
+export function cardIntent(body: string, selfName = ""): { kind: "build"; repo?: string } | { kind: "skip" } | { kind: "revise"; feedback: string } | null {
+  const raw = withoutSelf(body, selfName).trim();
+  const rev = raw.match(/^(?:please )?revise(?: (?:the |this )?spec)?[:,]?\s+([\s\S]{3,})$/i);
+  if (rev) return { kind: "revise", feedback: rev[1]!.trim().slice(0, 1000) };
+  const text = raw.replace(/[.!?]+$/, "").trim().toLowerCase();
   if (/^(?:please )?skip (?:this|it)(?: one| card)?$/.test(text)) return { kind: "skip" };
   const m = text.match(/^(?:please |go ahead and |let'?s )?(?:build|ship|approve|dispatch) (?:this|it)(?: one| card)?(?: (?:in|to|on|into) (?:the )?([\w./ -]+?)(?: repo)?)?$/);
   if (!m) return null;
@@ -199,6 +202,10 @@ export class AgentBrain extends DurableObject<Env> {
       const pickedRepo = typeof inv.options?.repo === "string" && inv.options.repo !== "default" ? inv.options.repo : undefined;
       // 2) Plain words in a digest thread: "build this in harbor edge", "skip this".
       const intent = cardIntent(inv.trigger.body, selfName);
+      if (intent?.kind === "revise") {
+        await this.loadNames();
+        return void (await say(await intake.reviseInThread(threadRootId, intent.feedback, this.names.get(inv.trigger.authorId) ?? "someone")));
+      }
       if (action === "build" || action === "skip" || intent) {
         await this.loadNames();
         const who = this.names.get(inv.trigger.authorId) ?? "someone";

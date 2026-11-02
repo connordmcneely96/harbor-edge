@@ -71,7 +71,9 @@ HARBOR_ADMINS = ""
 AI_GATEWAY = "default"
 SCORE_MODEL = ""
 SPRINT_MODEL = ""
-AGENT_WEEKLY_USD = "intake:3,sprint:2,lld:2"
+AGENT_WEEKLY_USD = "intake:3,sprint:2,spec:1,lld:2"
+SPEC_GATE = "on"
+LANE_OWNERS = ""
 CF_ACCOUNT_ID = "__CF_ACCOUNT_ID__"
 
 # Secrets, set with `wrangler secret put` or `wrangler secret bulk` and never kept in this file:

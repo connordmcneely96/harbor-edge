@@ -52,6 +52,13 @@ The deployment of Rowboat's Harbor (Spaces server) and Spaces web app to Cloudfl
 - Builder workflows only run for owners, members and collaborators, one run per issue at a time. Issue text is data, not instructions, and builders never touch `.github/`, secrets or deploy config.
 - Webhook status, PR rows and lane counts are kept per repo (`pulls` table, keyed by repo + PR number).
 
+## Spec writer + spec gate (635A, src/spec.ts)
+
+- A Build tap (🔨, ✅, `approve <ID>`, "build this") no longer files an issue straight away. The **Spec writer** (Workers AI, route `spec.write`, private, its own weekly cap `spec`) drafts a GOAL spec from the card, its source, the person's note and the **target repo's own AGENTS.md / CLAUDE.md**: title, a tight description, 2–6 checkable acceptance criteria, evidence, a TypeScript data contract when there is new data, what's out of scope, effort, and whether it touches deploy config.
+- The **spec gate** (`spec-gate-v1`, pinned code, never a model) checks it. Hard failures (fewer than 2 or more than 7 criteria, vague or too-short criteria, no evidence, effort L, no source) mean no Approve button: only ✏️ Revise (re-draft with the findings) or 🗑️ Drop. Soft notes (deploy config, effort M) keep Approve, labeled "accept the notes".
+- ✅ **Approve spec** files the GOAL issue with the approved spec, contract and gate record. `@LLD Agent revise: <notes>` in the thread re-drafts with your words. `LANE_OWNERS` (e.g. `engine:Connor,ui:Kurt`) limits who may approve per lane; empty = anyone. `SPEC_GATE=off` goes back to filing on the Build tap. Sprint stories (already specs) skip the writer.
+- If the writer is unavailable (budget, model error), the card's own draft is gated and shown, so the decision can still be made.
+
 ## Models (src/models.ts, router-v1 — 632A/632B)
 
 - Pinned code picks the model per job: `intake.read` (public item → summary; Gemini if GEMINI_API_KEY, else Workers AI), `intake.score` and `sprint.plan` (carry the plan and notes → Workers AI), `lld.answer` (team threads → Workers AI). Change a route or model → bump `ROUTER_VERSION`.

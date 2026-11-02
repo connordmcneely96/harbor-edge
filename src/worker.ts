@@ -84,6 +84,9 @@ export interface Env {
   AI_GATEWAY?: string;
   SCORE_MODEL?: string;
   SPRINT_MODEL?: string;
+  SPEC_MODEL?: string;
+  SPEC_GATE?: string;
+  LANE_OWNERS?: string;
   AGENT_WEEKLY_USD?: string;
   CF_ACCOUNT_ID?: string;
   CF_AIG_TOKEN?: string;

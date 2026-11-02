@@ -41,6 +41,7 @@ import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
 import type { Env } from "./worker";
 import { BudgetError, ROUTER_VERSION, extractJson, geminiPublic, route, weeklyCaps, workersAI, type Agent } from "./models";
+import { gateSpec, normalizeDraft, renderSpec, writerPrompt, type Draft, type GateResult } from "./spec";
 
 const INSTANCE = "harbor-primary";
 const DEFAULT_GEMINI_MODEL = "gemini-3.8-flash";
@@ -89,6 +90,9 @@ type Spec = {
 type Msg = { id: string; author: { memberId: string }; body: string; offset: number; reactions?: { emoji: string; memberIds: string[] }[]; poll?: { votes?: { answerId: number; memberIds: string[] }[] } };
 /** A card's action poll: answer n (1-based) builds in answers[n-1], or skips the card. */
 type CardPoll = { itemId: string; answers: (string | "skip")[] };
+/** A spec draft's buttons (635A): approve (only when the gate allows), revise, drop. */
+type SpecPoll = { itemId: string; answers: ("approve" | "revise" | "drop")[] };
+type SpecDraft = { draft: Draft; gate: GateResult; repo: string; at: number };
 export type Paused = { by: string; at: string; reason: string };
 type GhPull = { number: number; title: string; html_url: string; body?: string | null; merged?: boolean; head?: { ref?: string; sha?: string } };
 /** A short form of the Harbor ID for status lines (the full ID is in the issue's marker). */
@@ -239,7 +243,7 @@ export class IntakeBrain extends DurableObject<Env> {
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS items (
         id TEXT PRIMARY KEY, source TEXT, url TEXT, title TEXT, author TEXT, created_at INTEGER,
         status TEXT, priority TEXT, card TEXT, space_id TEXT, message_id TEXT, root_id TEXT, issue INTEGER)`);
-      for (const col of ["spec TEXT", "wsjf REAL", "milestone TEXT", "target_repo TEXT", "issue_repo TEXT"]) {
+      for (const col of ["spec TEXT", "wsjf REAL", "milestone TEXT", "target_repo TEXT", "issue_repo TEXT", "draft TEXT"]) {
         try {
           this.ctx.storage.sql.exec(`ALTER TABLE items ADD COLUMN ${col}`);
         } catch {
@@ -329,7 +333,7 @@ export class IntakeBrain extends DurableObject<Env> {
       if (item) await this.say(String(item.space_id), String(item.root_id), `⏸ Harbor is paused (by ${paused.by}). This ✅ is kept and dispatches after someone says resume.`);
       return;
     }
-    await this.promote(String(row.id), []);
+    await this.requestBuild(String(row.id), []);
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -1022,13 +1026,13 @@ export class IntakeBrain extends DurableObject<Env> {
       const thread = (await this.harbor("GET", `/v1/spaces/${r.space_id}/threads/${r.root_id}?limit=200`)) as { root?: Msg; messages: Msg[] };
       for (const m of thread.messages) {
         const item = this.ctx.storage.sql.exec("SELECT id FROM items WHERE message_id = ? AND status = 'posted'", m.id).toArray()[0];
-        if (item && (await this.approvedByPerson(m))) await this.promote(String(item.id), log);
+        if (item && (await this.approvedByPerson(m))) await this.requestBuild(String(item.id), log);
         await this.checkVotes(m, log);
       }
       // A ✅ on the digest message counts when that digest has exactly one waiting card.
       if (thread.root && (await this.approvedByPerson(thread.root))) {
         const cards = this.ctx.storage.sql.exec("SELECT id FROM items WHERE root_id = ? AND status = 'posted'", r.root_id).toArray();
-        if (cards.length === 1) await this.promote(String(cards[0]!.id), log);
+        if (cards.length === 1) await this.requestBuild(String(cards[0]!.id), log);
         else if (cards.length > 1) log.push(`digest ✅ ignored: ${cards.length} cards — react on a card`);
       }
     }
@@ -1113,7 +1117,7 @@ export class IntakeBrain extends DurableObject<Env> {
     if (this.promoting.has(itemId) || !this.env.INTAKE_GH_TOKEN) return;
     this.promoting.add(itemId);
     try {
-      const row = this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ? AND status IN ('posted','queued')", itemId).toArray()[0];
+      const row = this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ? AND status IN ('posted','queued','approved')", itemId).toArray()[0];
       if (!row || !row.spec) return;
       if (await this.paused()) return void log.push(`held ${itemId}: paused`);
       const spec = JSON.parse(String(row.spec)) as Spec;
@@ -1189,7 +1193,7 @@ export class IntakeBrain extends DurableObject<Env> {
     return [
       p ? `⏸ Paused by ${p.by} since ${p.at}.` : "▶️ Running.",
       this.standup().replace(/^\n?/, ""),
-      `Cards waiting for ✅: ${n("posted")} · queued for a lane: ${n("queued")}. Lane limit ${this.maxOpenPerLane()}, daily intake cap ${this.dailyCap()}.`,
+      `Cards waiting for ✅: ${n("posted")} · specs waiting for approval: ${n("spec")} · queued for a lane: ${n("queued")}. Lane limit ${this.maxOpenPerLane()}, daily intake cap ${this.dailyCap()}.`,
     ].join("\n");
   }
 
@@ -1308,6 +1312,126 @@ export class IntakeBrain extends DurableObject<Env> {
     return "ignored";
   }
 
+  // ── spec writer + spec gate (635A) ─────────────────────────────────────────
+
+  /** A person asked to build a card: draft and gate its spec first (sprint stories and queued cards go straight on). */
+  private async requestBuild(itemId: string, log: string[]): Promise<void> {
+    const row = this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ?", itemId).toArray()[0];
+    if (!row) return;
+    const gateOn = (this.env.SPEC_GATE ?? "on").toLowerCase() !== "off";
+    if (row.status === "queued" || row.status === "approved" || (row.status === "posted" && (!gateOn || row.source === "sprint"))) return this.promote(itemId, log);
+    if (row.status === "posted") await this.draftSpec(itemId, undefined, log);
+  }
+
+  /** The Spec writer (Workers AI, private) → the pinned gate → the spec and its buttons in the card's thread. */
+  private async draftSpec(itemId: string, feedback: string | undefined, log: string[]): Promise<void> {
+    if (this.promoting.has(`spec:${itemId}`)) return;
+    this.promoting.add(`spec:${itemId}`);
+    try {
+      const row = this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ? AND status IN ('posted','spec')", itemId).toArray()[0];
+      if (!row) return;
+      const spec = JSON.parse(String(row.spec ?? "{}")) as Spec;
+      const card = JSON.parse(String(row.card ?? "{}")) as Partial<Card>;
+      const repo = this.buildRepos().includes(String(row.target_repo ?? "")) ? String(row.target_repo) : this.repo();
+      this.ctx.storage.sql.exec("UPDATE items SET status = 'spec' WHERE id = ?", itemId);
+      let draft: Draft;
+      let note = "";
+      try {
+        const r = route("spec.write", this.env);
+        await this.spendCheck(r.agent);
+        const rules = await this.repoRules(repo);
+        const prompt = writerPrompt({
+          repo, repoRules: rules, session: spec.session ?? "",
+          card: { title: String(card.proposal_title ?? row.title), summary: String(card.summary ?? ""), insights: card.insights ?? [], proposal: String(card.proposal_description ?? spec.description ?? ""), acceptance: spec.acceptance ?? [], evidence: spec.evidence ?? [], effort: String(spec.effort ?? "M"), lane: String(spec.lane ?? "engine") },
+          source: { url: String(row.url), title: String(row.title) }, feedback,
+        });
+        const out = await workersAI(this.env, r, [{ role: "system", content: "You write bounded build specs and return strict JSON. /no_think" }, { role: "user", content: prompt }], 1400);
+        this.spendRecord(r.agent, out.usd);
+        draft = normalizeDraft(extractJson<Record<string, unknown>>(out.text), spec.title ?? String(row.title));
+      } catch (err) {
+        // Writer unavailable (budget, model error): gate the card's own draft so the decision can still be made.
+        note = `\n\n_Spec writer unavailable (${String((err as Error).message ?? err).slice(0, 120)}); this is the card's own draft._`;
+        draft = normalizeDraft({ title: spec.title, description: spec.description, acceptance: spec.acceptance, evidence: spec.evidence, contracts: spec.contracts ?? "", effort: spec.effort }, String(row.title));
+      }
+      const gate = gateSpec(draft, String(row.url));
+      this.ctx.storage.sql.exec("UPDATE items SET draft = ? WHERE id = ?", JSON.stringify({ draft, gate, repo, at: Date.now() } satisfies SpecDraft), itemId);
+      const answers: SpecPoll["answers"] = gate.verdict === "fail" ? ["revise", "drop"] : ["approve", "revise", "drop"];
+      const labels = answers.map((a) => (a === "approve" ? (gate.verdict === "pass" ? `Approve spec → build in ${repo.split("/")[1]}` : "Approve (accept the notes)") : a === "revise" ? "Revise (re-draft)" : "Drop it").slice(0, 55));
+      const body = renderSpec(draft, gate, repo, { url: String(row.url), title: String(row.title) }, cell) + note + (feedback ? `\n\n_Revised with: ${cell(feedback).slice(0, 300)}_` : "");
+      await this.say(String(row.space_id), String(row.root_id), body);
+      const { message } = (await this.harbor("POST", `/v1/spaces/${row.space_id}/messages`, {
+        threadRoot: row.root_id,
+        body: `Spec for "${draft.title.slice(0, 120)}"?\n${labels.map((l, i) => `${i + 1}. ${l}`).join("\n")}`,
+        poll: { question: `Spec for "${draft.title.slice(0, 200)}"?`, answers: labels.map((text, i) => ({ text, emoji: answers[i] === "approve" ? "✅" : answers[i] === "revise" ? "✏️" : "🗑️" })), durationHours: 14 * 24 },
+        actingMode: "direct",
+      })) as { message: { id: string } };
+      await this.ctx.storage.put(`specpoll:${message.id}`, { itemId, answers } satisfies SpecPoll);
+      log.push(`spec ${itemId}: ${gate.verdict}`);
+    } finally {
+      this.promoting.delete(`spec:${itemId}`);
+    }
+  }
+
+  /** The target repo's own rules for the Spec writer: AGENTS.md and CLAUDE.md, whichever say more. */
+  private async repoRules(repo: string): Promise<string> {
+    const read = async (path: string) => fromB64(((await this.gh("GET", `/repos/${repo}/contents/${path}`)) as { content: string }).content);
+    const docs = await Promise.all(["AGENTS.md", "CLAUDE.md"].map((p) => read(p).catch(() => "")));
+    return docs.sort((a, b) => b.length - a.length)[0] ?? "";
+  }
+
+  /** Who may approve a spec: LANE_OWNERS ("engine:Connor,ui:Kurt", names or member ids); unset = anyone on the team. */
+  private async mayApproveSpec(lane: string, memberId: string): Promise<boolean> {
+    const owners = list(this.env.LANE_OWNERS).map((x) => x.split(":")).filter((x) => x[0]?.trim().toLowerCase() === lane).map((x) => (x[1] ?? "").trim().toLowerCase());
+    if (!owners.length) return true;
+    if (owners.includes(memberId.toLowerCase())) return true;
+    const { members } = (await this.harbor("GET", "/v1/members")) as { members: { id: string; displayName: string }[] };
+    const name = members.find((m) => m.id === memberId)?.displayName.toLowerCase() ?? "";
+    return owners.some((o) => o && name.includes(o));
+  }
+
+  private async personVoter(m: Msg, answerId: number): Promise<string | undefined> {
+    const meId = await this.me();
+    return (m.poll?.votes ?? []).find((v) => v.answerId === answerId)?.memberIds.find((id) => id !== meId);
+  }
+
+  private async actOnSpecVote(sp: SpecPoll, answerId: number, voter: string, log: string[]): Promise<void> {
+    const choice = sp.answers[answerId - 1];
+    const row = this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ? AND status = 'spec'", sp.itemId).toArray()[0];
+    if (!choice || !row) return;
+    const space = String(row.space_id), root = String(row.root_id);
+    if (choice === "drop") {
+      this.ctx.storage.sql.exec("UPDATE items SET status = 'skipped' WHERE id = ?", sp.itemId);
+      return void (await this.say(space, root, `🗑️ Dropped **${cell(String(row.title))}**. Nothing was filed.`));
+    }
+    const saved = JSON.parse(String(row.draft ?? "null")) as SpecDraft | null;
+    if (!saved) return;
+    if (choice === "revise") {
+      const fb = saved.gate.findings.map((f) => f.text).join("\n") || "Tighten the scope and make every criterion checkable.";
+      return void (await this.draftSpec(sp.itemId, fb, log));
+    }
+    const spec = JSON.parse(String(row.spec ?? "{}")) as Spec;
+    if (!(await this.mayApproveSpec(String(spec.lane ?? "engine"), voter))) {
+      return void (await this.say(space, root, `Only the ${spec.lane} lane owner can approve this spec (LANE_OWNERS). It's still waiting.`));
+    }
+    const d = saved.draft;
+    const approved: Spec = {
+      ...spec, title: d.title, effort: d.effort, acceptance: d.acceptance, evidence: d.evidence,
+      description: [d.description, d.out_of_scope.length ? `\nOut of scope:\n${d.out_of_scope.map((o) => `- ${o}`).join("\n")}` : "", `\n_Spec approved in Rowboat; gate ${saved.gate.version}: ${saved.gate.verdict}${saved.gate.findings.length ? ` (${saved.gate.findings.map((f) => f.text).join("; ")})` : ""}._`].join("\n"),
+      ...(d.contracts ? { contracts: d.contracts } : {}),
+    };
+    this.ctx.storage.sql.exec("UPDATE items SET spec = ?, status = 'approved', target_repo = ? WHERE id = ?", JSON.stringify(approved), saved.repo, sp.itemId);
+    await this.promote(sp.itemId, log);
+  }
+
+  /** "@LLD Agent revise: only the route, no UI" in a thread with one waiting spec. */
+  async reviseInThread(rootId: string, feedback: string, who: string): Promise<string> {
+    const rows = this.ctx.storage.sql.exec("SELECT id, title FROM items WHERE root_id = ? AND status = 'spec'", rootId).toArray();
+    if (!rows.length) return "There's no spec waiting in this thread. Tap 🔨 Build on a card first.";
+    if (rows.length > 1) return `This thread has ${rows.length} specs waiting. Use the ✏️ Revise button under the one you mean.`;
+    await this.draftSpec(String(rows[0]!.id), `${feedback} (from ${who})`, []);
+    return `✏️ Re-drafting **${cell(String(rows[0]!.title))}** with your notes.`;
+  }
+
   // ── one-tap actions (polls as buttons) ─────────────────────────────────────
 
   /** Under each card: one-tap buttons "🔨 Build in <repo>" per build repo, plus "⏭ Skip". */
@@ -1327,6 +1451,13 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /** A vote went through the gateway: act on it if a person tapped a card's button. */
   async onVote(spaceId: string, messageId: string, answerId: number): Promise<void> {
+    const sp = await this.ctx.storage.get<SpecPoll>(`specpoll:${messageId}`);
+    if (sp) {
+      const { message } = (await this.harbor("GET", `/v1/spaces/${spaceId}/messages/${messageId}`)) as { message: Msg };
+      const voter = await this.personVoter(message, answerId);
+      if (voter) await this.actOnSpecVote(sp, answerId, voter, []);
+      return;
+    }
     const poll = await this.ctx.storage.get<CardPoll>(`poll:${messageId}`);
     if (!poll) return;
     const { message } = (await this.harbor("GET", `/v1/spaces/${spaceId}/messages/${messageId}`)) as { message: Msg };
@@ -1354,11 +1485,18 @@ export class IntakeBrain extends DurableObject<Env> {
       await this.say(String(item.space_id), String(item.root_id), `⏸ Harbor is paused. **${cell(String(item.title))}** will build in ${choice.split("/")[1]} after someone says resume.`);
       return;
     }
-    await this.promote(poll.itemId, log);
+    await this.requestBuild(poll.itemId, log);
   }
 
   /** The intake run's safety net: votes the gateway didn't see (or that came in while paused). */
   private async checkVotes(m: Msg, log: string[]): Promise<void> {
+    const sp = await this.ctx.storage.get<SpecPoll>(`specpoll:${m.id}`);
+    if (sp) {
+      const meId = await this.me();
+      const v = (m.poll?.votes ?? []).find((x) => x.memberIds.some((id) => id !== meId));
+      if (v) await this.actOnSpecVote(sp, v.answerId, v.memberIds.find((id) => id !== meId)!, log);
+      return;
+    }
     const poll = await this.ctx.storage.get<CardPoll>(`poll:${m.id}`);
     if (!poll || !m.poll?.votes?.length) return;
     const me = await this.me();
@@ -1368,7 +1506,7 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /** "@LLD Agent build this in harbor-edge" (or the Build option) inside a digest thread: no ID needed. */
   async approveInThread(rootId: string, repo: string | undefined, who: string, skip = false): Promise<string> {
-    const cards = this.ctx.storage.sql.exec("SELECT * FROM items WHERE root_id = ? AND status IN ('posted','queued')", rootId).toArray();
+    const cards = this.ctx.storage.sql.exec("SELECT * FROM items WHERE root_id = ? AND status IN ('posted','queued','spec')", rootId).toArray();
     if (!cards.length) return "There's no waiting card in this thread. Open a 📥 Daily intake thread and ask there, or tap 🔨 under the card.";
     if (cards.length > 1) return `This thread has ${cards.length} waiting cards. Tap **🔨 Build in …** under the one you want.`;
     const item = cards[0]!;
@@ -1438,10 +1576,12 @@ export class IntakeBrain extends DurableObject<Env> {
     const item = this.findItem(id.trim());
     if (!item) return `I can't find a card with ID \`${id}\`. Copy the ID from the card's last line.`;
     if (item.status === "promoted") return `Already dispatched: issue #${item.issue} in ${String(item.issue_repo ?? this.repo()).split("/")[1]}.`;
+    if (item.status === "spec") return "Its spec is waiting for approval in the card's thread: tap ✅ Approve there.";
     if (item.status !== "posted" && item.status !== "queued") return `That card is ${String(item.status)}, so it can't be dispatched.`;
     const log: string[] = [];
-    await this.promote(String(item.id), log);
+    await this.requestBuild(String(item.id), log);
     const now = this.ctx.storage.sql.exec("SELECT status, issue, issue_repo FROM items WHERE id = ?", item.id).toArray()[0] as Record<string, unknown>;
+    if (now.status === "spec") return `📝 ${who} asked to build **${cell(String(item.title))}**. The Spec writer drafted its spec in the card's thread; approve it there to file the issue.`;
     if (now.status === "promoted") return `✅ Approved by ${who}: **${cell(String(item.title))}** → issue #${now.issue} in ${String(now.issue_repo).split("/")[1]}. Status updates go to the card's thread.`;
     return `Not dispatched yet: ${log.join("; ") || "see the card's thread"}.`;
   }
