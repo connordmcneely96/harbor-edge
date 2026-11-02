@@ -93,6 +93,9 @@ type CardPoll = { itemId: string; answers: (string | "skip")[] };
 /** A spec draft's buttons (635A): approve (only when the gate allows), revise, drop. */
 type SpecPoll = { itemId: string; answers: ("approve" | "revise" | "drop")[] };
 type SpecDraft = { draft: Draft; gate: GateResult; repo: string; at: number };
+/** What the notebook bridge (GitHub Action) reports back to /_intake/notebook. */
+type NotebookReply = { spaceId: string; rootId: string };
+type NotebookResult = { op: string; ok: boolean; auth?: boolean; quiet?: boolean; text?: string; reply?: NotebookReply | null };
 export type Paused = { by: string; at: string; reason: string };
 type GhPull = { number: number; title: string; html_url: string; body?: string | null; merged?: boolean; head?: { ref?: string; sha?: string } };
 /** A short form of the Harbor ID for status lines (the full ID is in the issue's marker). */
@@ -363,7 +366,7 @@ export class IntakeBrain extends DurableObject<Env> {
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    const keyOk = !!this.env.HARBOR_INTERNAL_KEY && url.searchParams.get("key") === this.env.HARBOR_INTERNAL_KEY;
+    const keyOk = !!this.env.HARBOR_INTERNAL_KEY && (url.searchParams.get("key") === this.env.HARBOR_INTERNAL_KEY || request.headers.get("authorization") === `Bearer ${this.env.HARBOR_INTERNAL_KEY}`);
     const page = (title: string, body: string, status = 200) =>
       new Response(
         `<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>${title}</title><body style="font:16px system-ui;max-width:640px;margin:24px auto;padding:0 16px"><h2>${title}</h2>${body}</body>`,
@@ -411,6 +414,12 @@ export class IntakeBrain extends DurableObject<Env> {
       if (link !== null) return Response.json({ url: link, normalized_url: normalizeUrl(link) });
       await this.schedule("daily");
       return page("Intake started", "<p>It's running. The digest shows up in Rowboat in a few minutes.</p>");
+    }
+    if (url.pathname === "/_intake/notebook" && request.method === "POST") {
+      const body = (await request.json().catch(() => null)) as NotebookResult | null;
+      if (!body) return new Response("bad body", { status: 400 });
+      await this.onNotebookResult(body);
+      return Response.json({ ok: true });
     }
     if (url.pathname === "/_intake/sprint") {
       await this.schedule("weekly");
@@ -537,6 +546,7 @@ export class IntakeBrain extends DurableObject<Env> {
     done.sort((a, b) => PRI_ORDER[a.score.priority] - PRI_ORDER[b.score.priority] || b.score.wsjf - a.score.wsjf);
 
     await this.deliverRowboat(done, plan, log);
+    await this.notebookAddCards(done, log);
     await this.deliverRepo(done, log).catch((err) => log.push(`repo delivery failed: ${String(err).slice(0, 200)}`));
     await this.deliverDoc(done, log).catch((err) => log.push(`doc delivery failed: ${String(err).slice(0, 200)}`));
   }
@@ -1340,6 +1350,68 @@ export class IntakeBrain extends DurableObject<Env> {
     return "ignored";
   }
 
+  // ── notebook bridge: Gemini / NotebookLM (635A anchor) ─────────────────────
+
+  private notebookOn(): boolean {
+    return (this.env.NOTEBOOK_BRIDGE ?? "off").toLowerCase() === "on" && !!this.env.INTAKE_GH_TOKEN;
+  }
+
+  /** Start the bridge (GitHub Action in the knowledge repo). Returns false when it's off. */
+  private async notebook(op: "ping" | "add" | "ask" | "audio", payload: Record<string, unknown>): Promise<boolean> {
+    if (!this.notebookOn()) return false;
+    await this.gh("POST", `/repos/${this.knowledgeRepo()}/dispatches`, { event_type: "notebook", client_payload: { op, ...payload } });
+    return true;
+  }
+
+  /** New cards' sources (and their summaries) flow into the shared notebook. */
+  private async notebookAddCards(done: { c: Candidate; card: Card; score: Score }[], log: string[]): Promise<void> {
+    const keep = done.filter((d) => d.score.priority !== "skip");
+    if (!keep.length) return;
+    const items: Record<string, string>[] = keep.filter((d) => /^https?:\/\//.test(d.c.url)).map((d) => ({ url: d.c.url }));
+    items.push({
+      title: `Harbor intake ${localDay()} — ${keep.length} card(s)`,
+      content: keep.map((d) => `## ${d.card.proposal_title || d.card.title}\nSource: ${d.c.url}\nPriority ${d.score.priority} · ${d.card.milestone} · WSJF ${d.score.wsjf}\n\n${d.card.summary}\n\n${d.card.insights.map((i) => `- ${i}`).join("\n")}\n\nWhy it matters: ${d.card.relevance}`).join("\n\n"),
+    });
+    if (await this.notebook("add", { items }).catch((err) => (log.push(`notebook add failed: ${String(err).slice(0, 150)}`), false))) log.push(`notebook: sent ${items.length} source(s)`);
+  }
+
+  /** "📚 Ask the notebook" from Rowboat: the answer comes back into the same thread. */
+  async askNotebook(question: string, spaceId: string, rootId: string, who: string): Promise<string> {
+    if (!question.trim()) return "Ask what? Put the question after the mention, e.g. `@LLD Agent ask the notebook: what did we learn about durable agents?`";
+    if (!this.notebookOn()) return "📚 The notebook bridge isn't on yet (NOTEBOOK_BRIDGE=on plus the Harbor account login; see docs/notebook-bridge.md).";
+    await this.notebook("ask", { question: question.slice(0, 2000), who, reply: { spaceId, rootId } });
+    return `📚 Asking the **${this.env.NOTEBOOK_TITLE || "Harbor"}** notebook… the answer lands here in about a minute.`;
+  }
+
+  /** "🎧 Audio overview": made in the notebook; the thread hears when it's ready. */
+  async notebookAudio(instructions: string, spaceId: string, rootId: string): Promise<string> {
+    if (!this.notebookOn()) return "🎧 The notebook bridge isn't on yet (see docs/notebook-bridge.md).";
+    await this.notebook("audio", { instructions: instructions.slice(0, 500), reply: { spaceId, rootId } });
+    return "🎧 Making an Audio Overview of the notebook. It takes a few minutes; I'll say here when it's ready.";
+  }
+
+  /** "ping": does the bridge's login work? */
+  async notebookPing(spaceId: string, rootId: string): Promise<string> {
+    if (!this.notebookOn()) return "📚 The notebook bridge is off (NOTEBOOK_BRIDGE in harbor.config.env).";
+    await this.notebook("ping", { reply: { spaceId, rootId } });
+    return "📚 Checking the notebook login…";
+  }
+
+  /** The bridge's report. Failures always show; a login failure also says how to fix it (once a day). */
+  private async onNotebookResult(r: NotebookResult): Promise<void> {
+    const text = r.ok ? String(r.text ?? "") : `⚠️ Notebook bridge (${r.op}) failed: ${String(r.text ?? "").slice(0, 300)}`;
+    const fix = r.auth ? "\n\nThe Harbor Google account's login needs refreshing: redo step 3 of docs/notebook-bridge.md. Cards are still saved to knowledge/ in the repo, so nothing is lost." : "";
+    if (r.reply?.spaceId && r.reply.rootId) return void (await this.say(r.reply.spaceId, r.reply.rootId, text + fix));
+    if (r.ok && r.quiet) return;
+    if (r.auth) {
+      const day = localDay();
+      if ((await this.ctx.storage.get("notebook-auth-alert")) === day) return;
+      await this.ctx.storage.put("notebook-auth-alert", day);
+    }
+    const space = await this.digestSpace();
+    await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: text + fix, actingMode: "direct" }).catch(() => {});
+  }
+
   // ── spec writer + spec gate (635A) ─────────────────────────────────────────
 
   /** A person asked to build a card: draft and gate its spec first (sprint stories and queued cards go straight on). */
@@ -1449,6 +1521,7 @@ export class IntakeBrain extends DurableObject<Env> {
     };
     this.ctx.storage.sql.exec("UPDATE items SET spec = ?, status = 'approved', target_repo = ? WHERE id = ?", JSON.stringify(approved), saved.repo, sp.itemId);
     await this.promote(sp.itemId, log);
+    await this.notebook("add", { items: [{ title: `Approved spec — ${d.title}`.slice(0, 200), content: renderSpec(d, saved.gate, saved.repo, { url: String(row.url), title: String(row.title) }, cell) }] }).catch(() => {});
   }
 
   /** "@LLD Agent revise: only the route, no UI" in a thread with one waiting spec. */

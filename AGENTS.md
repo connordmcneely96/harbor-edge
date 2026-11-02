@@ -59,6 +59,12 @@ The deployment of Rowboat's Harbor (Spaces server) and Spaces web app to Cloudfl
 - ✅ **Approve spec** files the GOAL issue with the approved spec, contract and gate record. `@LLD Agent revise: <notes>` in the thread re-drafts with your words. `LANE_OWNERS` (e.g. `engine:Connor,ui:Kurt`) limits who may approve per lane; empty = anyone. `SPEC_GATE=off` goes back to filing on the Build tap. Sprint stories (already specs) skip the writer.
 - If the writer is unavailable (budget, model error), the card's own draft is gated and shown, so the decision can still be made.
 
+## Notebook bridge: the shared Gemini / NotebookLM notebook (635A anchor)
+
+- One app, few tabs: new cards' sources and approved specs flow into the **Harbor** notebook (Gemini notebooks and NotebookLM share it), and the team asks it from Rowboat: `@LLD Agent ask the notebook: …`, `audio overview about …`, `check the notebook`, or 📚 / 🎧 in the composer. Answers land in the thread.
+- Harbor sends a `repository_dispatch` (`notebook`) to the knowledge repo, where `.github/workflows/notebook.yml` runs `scripts/notebook_bridge.py` (notebooklm-py 0.8.6, pinned; unofficial). Results come back to `/_intake/notebook` (Bearer HARBOR_INTERNAL_KEY).
+- It logs in as a **dedicated** Google account only (secrets `NOTEBOOKLM_MASTER_TOKEN_JSON`, `NOTEBOOKLM_STORAGE_JSON`). `NOTEBOOK_BRIDGE=on` after the setup in docs/notebook-bridge.md. A login failure posts one notice a day in #team; cards are always in `knowledge/` regardless.
+
 ## Models (src/models.ts, router-v1 — 632A/632B)
 
 - Pinned code picks the model per job: `intake.read` (public item → summary; Gemini if GEMINI_API_KEY, else Workers AI), `intake.score` and `sprint.plan` (carry the plan and notes → Workers AI), `lld.answer` (team threads → Workers AI). Change a route or model → bump `ROUTER_VERSION`.
