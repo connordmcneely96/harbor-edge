@@ -1,0 +1,98 @@
+# Main guard (638E): the free stand-in for branch protection on a private repo.
+# GitHub Free does not enforce branch rules on private repos, so this checks every
+# push to main after it lands and raises an issue that mentions Connor when:
+#   - a commit reaches main without a merged PR (a direct push), unless it is
+#     Harbor's own write: pushed by Connor's account and touching only the paths
+#     in ALLOW_DIRECT_PATHS;
+#   - a PR was merged without a green `check` on its final commit;
+#   - someone other than Connor merged a PR with no approval on its final commit;
+#   - main was force-pushed.
+# Connor merging without an approval is allowed: he is the admin and final call.
+# It detects; it does not block. Read-only except for opening the issue.
+name: Main guard
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
+  issues: write
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      OWNER_LOGIN: connordmcneely96
+      ALLOW_DIRECT_PATHS: knowledge/
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const ownerLogin = process.env.OWNER_LOGIN;
+            const allowPaths = (process.env.ALLOW_DIRECT_PATHS || '').split(',').map(s => s.trim()).filter(Boolean);
+            const p = context.payload;
+            if (p.deleted) return;
+            const after = p.after, before = p.before;
+            const pusher = (p.pusher && p.pusher.name) || context.actor;
+            const short = s => String(s).slice(0, 7);
+            const sleep = ms => new Promise(r => setTimeout(r, ms));
+            const problems = [];
+
+            if (p.forced) problems.push(`main was force-pushed by @${pusher} (${short(before)} → ${short(after)}).`);
+
+            // Find the merged PR whose merge produced this head commit. GitHub can take a few seconds to link them.
+            let pr = null;
+            for (let i = 0; i < 3 && !pr; i++) {
+              const { data } = await github.rest.repos.listPullRequestsAssociatedWithCommit({ owner, repo, commit_sha: after });
+              const hit = data.find(x => x.merged_at && x.base.ref === 'main' && x.merge_commit_sha === after);
+              if (hit) pr = (await github.rest.pulls.get({ owner, repo, pull_number: hit.number })).data;
+              else if (i < 2) await sleep(10000);
+            }
+
+            if (pr) {
+              const { data: runs } = await github.rest.checks.listForRef({ owner, repo, ref: pr.head.sha, check_name: 'check', per_page: 50 });
+              const green = runs.check_runs.some(r => r.conclusion === 'success');
+              if (!green) problems.push(`PR #${pr.number} was merged without a green \`check\` on its final commit ${short(pr.head.sha)}.`);
+              const mergedBy = pr.merged_by ? pr.merged_by.login : pusher;
+              if (mergedBy !== ownerLogin) {
+                const { data: reviews } = await github.rest.pulls.listReviews({ owner, repo, pull_number: pr.number, per_page: 100 });
+                const approved = reviews.some(r => r.state === 'APPROVED' && r.user && r.user.login !== pr.user.login && r.commit_id === pr.head.sha);
+                if (!approved) problems.push(`PR #${pr.number} was merged by @${mergedBy} with no approval on its final commit.`);
+              }
+            } else {
+              const zero = /^0+$/.test(before);
+              const { data: cmp } = zero
+                ? { data: { files: [] } }
+                : await github.rest.repos.compareCommitsWithBasehead({ owner, repo, basehead: `${before}...${after}` });
+              const files = (cmp.files || []).map(f => f.filename);
+              const harborWrite = pusher === ownerLogin && allowPaths.length > 0 && files.length > 0 &&
+                files.every(f => allowPaths.some(a => f.startsWith(a)));
+              if (!harborWrite) {
+                const n = (p.commits || []).length || 1;
+                problems.push(`Direct push to main by @${pusher}: ${n} commit(s), ${files.length} file(s) changed, no merged PR.`);
+              }
+            }
+
+            if (problems.length === 0) {
+              core.info(pr ? `OK: PR #${pr.number} merged cleanly.` : 'OK: Harbor write to allowed paths.');
+              return;
+            }
+
+            const link = `${context.serverUrl}/${owner}/${repo}/compare/${short(before)}...${short(after)}`;
+            const body = [
+              `@${ownerLogin} main guard found something on \`main\` that skipped the PR rules.`,
+              '',
+              ...problems.map(x => `- ${x}`),
+              '',
+              `Push: ${link}`,
+              `Run: ${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`,
+              '',
+              'Close this issue once you have looked. Nothing was reverted.'
+            ].join('\n');
+            await github.rest.issues.create({ owner, repo, title: `🔴 Main guard: ${problems[0].slice(0, 80)}`, body });
+            core.setFailed(problems.join(' '));
