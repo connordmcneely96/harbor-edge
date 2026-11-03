@@ -1,6 +1,6 @@
 # Grok Bot 5-step guide: summary
 
-> File name follows the acceptance criterion in issue #26 exactly (`grov-bot-guide.md`). "grov" is a typo for "Grok" in the spec; it is kept so the criterion matches.
+> First added at the repo root as `grok-bot-guide.md` to match issue #26's criterion, where "grov" was a typo for "Grok". Moved here and renamed in the repo tidy (637M).
 
 | | |
 |---|---|

@@ -1,6 +1,6 @@
 # Adapting the Grok Bot 5-step guide to NEXUS Prime: recommendations
 
-Based on `grov-bot-guide.md` and `nexus-prime-comparison.md`. **These are recommendations only.** Issue #26 rules out implementing them, creating agent workflows or tools, and changing orchestration code. Each one below would become its own GOAL card, sized for one bounded run.
+Based on `grok-bot-guide.md` and `nexus-prime-comparison.md`. **These are recommendations only.** Issue #26 rules out implementing them, creating agent workflows or tools, and changing orchestration code. Each one below would become its own GOAL card, sized for one bounded run.
 
 Order is by value per effort. "Node" is the likely Nexus-Prime-AI-OS node, judged from the node name only. Confirm it in that repo.
 
