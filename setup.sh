@@ -152,6 +152,10 @@ routes = [
 [observability]
 enabled = true
 
+# The Worker reads its own deploy time, so "status" can name merges that are not live yet (637J).
+[version_metadata]
+binding = "CF_VERSION_METADATA"
+
 [vars]
 PORT = "4272"
 AUTH_PUBLISHABLE_KEY = "__AUTH_PUBLISHABLE_KEY__"
@@ -306,6 +310,8 @@ export interface Env {
   AI: Ai;
   AGENT_BRAIN: DurableObjectNamespace<AgentBrain>;
   INTAKE: DurableObjectNamespace<IntakeBrain>;
+  /** This deploy's version id and time (wrangler.toml [version_metadata]); "status" compares main against it. */
+  CF_VERSION_METADATA?: WorkerVersionMetadata;
 
   // vars
   PORT: string;
@@ -2712,7 +2718,27 @@ export class IntakeBrain extends DurableObject<Env> {
       p ? `⏸ Paused by ${p.by} since ${p.at}.` : "▶️ Running.",
       this.standup().replace(/^\n?/, ""),
       `Cards waiting for ✅: ${n("posted")} · specs waiting for approval: ${n("spec")} · queued for a lane: ${n("queued")}. Lane limit ${this.maxOpenPerLane()}, daily intake cap ${this.dailyCap()}.`,
-    ].join("\n");
+      await this.deployLine(),
+    ].filter(Boolean).join("\n");
+  }
+
+  /** "Not live yet" (637J): changes on Harbor's main since this Worker was deployed. Never throws. */
+  private async deployLine(): Promise<string> {
+    const at = this.env.CF_VERSION_METADATA?.timestamp;
+    if (!at) return notLiveLine(undefined, []);
+    try {
+      const repo = this.knowledgeRepo(); // Harbor's own repo: knowledge/ lives beside the Worker's code
+      const raw = (await this.gh("GET", `/repos/${repo}/commits?sha=main&since=${encodeURIComponent(at)}&per_page=100`)) as GhCommit[];
+      const line = mainline(raw.map((c) => ({ sha: c.sha, message: c.commit.message, date: c.commit.committer?.date ?? c.commit.author?.date ?? "", parents: c.parents.map((x) => x.sha) })));
+      const fresh = line.filter((c) => Date.parse(c.date) > Date.parse(at)).slice(0, 10);
+      const withFiles = await Promise.all(fresh.map(async (c) => {
+        const full = (await this.gh("GET", `/repos/${repo}/commits/${c.sha}`)) as { files?: { filename: string }[] };
+        return { ...c, files: (full.files ?? []).map((f) => f.filename) };
+      }));
+      return notLiveLine(at, withFiles);
+    } catch (err) {
+      return `🔴 Deploy check failed: ${String(err).slice(0, 160)}`;
+    }
   }
 
   private maxOpenPerLane(): number {
@@ -3454,6 +3480,41 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     }
     await this.gh("PUT", `/repos/${repo}/contents/${path}`, { message, content: b64(update(prev)), ...(sha ? { sha } : {}) });
   }
+}
+
+// ── Not live yet (637J) ─────────────────────────────────────────────────────
+// Merging does not deploy; only the manual Deploy Harbor workflow does. "status" names the
+// merges on main since this Worker's deploy time that touch files a deploy would ship.
+
+/** Paths whose changes reach people only after a deploy. Docs, knowledge/ and workflows do not. */
+export const DEPLOYABLE = /^(src\/|setup\.sh$|wrangler\.toml$|package(-lock)?\.json$|tsconfig\.json$|deploy-web\.sh$)/;
+
+interface GhCommit { sha: string; commit: { message: string; author?: { date?: string }; committer?: { date?: string } }; parents: { sha: string }[] }
+export interface MainCommit { sha: string; message: string; date: string; parents: string[]; files?: string[] }
+
+/** The commits main itself moved through (first parents from the newest), so a PR's own branch commits are not counted twice. */
+export function mainline(commits: MainCommit[]): MainCommit[] {
+  const bySha = new Map(commits.map((c) => [c.sha, c]));
+  const out: MainCommit[] = [];
+  for (let c: MainCommit | undefined = commits[0]; c; c = bySha.get(c.parents[0])) out.push(c);
+  return out;
+}
+
+/** "#33 Hume Audio Decisions…" for a PR merge, "commit 1a2b3c4 subject" for a direct push. */
+export function commitLabel(c: MainCommit): string {
+  const lines = c.message.split("\n").map((l) => l.trim()).filter(Boolean);
+  const pr = /^Merge pull request #(\d+)\b/.exec(lines[0] ?? "") ?? /\(#(\d+)\)$/.exec(lines[0] ?? "");
+  if (pr && lines[0].startsWith("Merge pull request")) return `#${pr[1]} ${lines[1] ?? ""}`.trim();
+  if (pr) return `#${pr[1]} ${lines[0].replace(/\s*\(#\d+\)$/, "")}`;
+  return `commit ${c.sha.slice(0, 7)} ${lines[0] ?? ""}`.trim();
+}
+
+export function notLiveLine(deployedAt: string | undefined, commits: MainCommit[]): string {
+  if (!deployedAt) return "📭 Deploy check: this deploy does not report its time yet. It will after the next Deploy Harbor.";
+  const when = `${deployedAt.slice(0, 16).replace("T", " ")} UTC`;
+  const waiting = commits.filter((c) => (c.files ?? []).some((f) => DEPLOYABLE.test(f)));
+  if (!waiting.length) return `🟢 Live: every merged change is deployed (last deploy ${when}).`;
+  return `📌 Not live yet (merged after the ${when} deploy): ${waiting.map(commitLabel).join(" · ")}. Run Deploy Harbor to ship ${waiting.length === 1 ? "it" : "them"}.`;
 }
 HARBOR_EOF
 
