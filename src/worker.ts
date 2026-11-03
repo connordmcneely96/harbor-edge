@@ -30,6 +30,8 @@ export interface Env {
   AI: Ai;
   AGENT_BRAIN: DurableObjectNamespace<AgentBrain>;
   INTAKE: DurableObjectNamespace<IntakeBrain>;
+  /** This deploy's version id and time (wrangler.toml [version_metadata]); "status" compares main against it. */
+  CF_VERSION_METADATA?: WorkerVersionMetadata;
 
   // vars
   PORT: string;
