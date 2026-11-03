@@ -7,6 +7,7 @@
  *   /_edge/*   answered by the Worker itself (health, Hyperdrive probe)
  *   /_github/hook  GitHub webhook (HMAC-verified) → intake posts PR/check status to the card's thread
  *   /audio-decisions  audio + questions (multipart, Bearer HARBOR_INTERNAL_KEY) → Hume Audio Decisions (src/agent.ts)
+ *   /_templates    GET, apex only: AI template library metadata (static JSON, answered by the Worker)
  *
  * Harbor picks the org from the hostname (<slug>.<APEX_DOMAIN>). The container
  * sees the request arrive on localhost, so the Worker stamps X-Forwarded-Host
@@ -174,6 +175,7 @@ export default {
     if (url.pathname === "/audio-decisions" && url.hostname === env.APEX_DOMAIN) {
       return audioDecisions(request, env);
     }
+    if (url.pathname === "/_templates" && url.hostname === env.APEX_DOMAIN) return templatesRoute(request);
 
     if (url.pathname.startsWith("/_intake/") && url.hostname === env.APEX_DOMAIN) {
       return env.INTAKE.get(env.INTAKE.idFromName("intake")).fetch(request);
@@ -261,6 +263,38 @@ export async function verifyGithubSignature(secret: string, body: string, header
   let diff = 0;
   for (let i = 0; i < given.length; i++) diff |= given.charCodeAt(i) ^ expected.charCodeAt(i);
   return diff === 0;
+}
+
+// ── AI template library (read-only metadata) ────────────────────────────────
+//
+// GET https://<APEX_DOMAIN>/_templates lists the templates NEXUS Prime can start
+// from. Static, answered by the Worker (never wakes the container), no secrets.
+// First slice only: no customization, storage or workflow wiring yet.
+
+export interface TemplateMeta {
+  id: string;
+  name: string;
+  category: "research" | "slides" | "build" | "3d";
+  description: string;
+}
+
+export const TEMPLATES_VERSION = "templates-v1";
+
+export const TEMPLATES: readonly TemplateMeta[] = [
+  { id: "deep-research", name: "Deep Research Brief", category: "research", description: "Gather sources on a topic and summarize findings with citations." },
+  { id: "slide-deck", name: "Slide Deck Outline", category: "slides", description: "Turn notes or a brief into a titled, ordered slide outline." },
+  { id: "project-starter", name: "Project Starter", category: "build", description: "Scaffold a GOAL issue: task, acceptance criteria and evidence." },
+  { id: "3d-scene", name: "3D Scene Prompt", category: "3d", description: "Describe a 3D object or scene as a structured generation prompt." },
+];
+
+export function templatesRoute(request: Request): Response {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, HEAD" } });
+  }
+  return Response.json(
+    { version: TEMPLATES_VERSION, templates: TEMPLATES },
+    { headers: { "Cache-Control": "public, max-age=300" } },
+  );
 }
 
 // ── org creation shim ───────────────────────────────────────────────────────

@@ -6,7 +6,7 @@ url: "https://www.kimi.ai/inspiration"
 source: web
 author: "www.kimi.ai"
 captured: 2026-11-02
-status: spec
+status: building
 priority: P2
 wsjf: 3
 session: ""
@@ -15,10 +15,10 @@ lane: ui
 effort: M
 access: team
 data_class: public-source
-repo: ""
-issue: ""
+repo: "connordmcneely96/harbor-edge"
+issue: "https://github.com/connordmcneely96/harbor-edge/issues/31"
 pr: ""
-spec: ""
+spec: "[[specs/spec-2026-11-02-create-a-template-based-system-for-nexus-prime-using-ai-temp]]"
 tags: [harbor/source, harbor/web]
 ---
 
