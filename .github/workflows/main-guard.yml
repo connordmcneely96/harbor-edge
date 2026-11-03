@@ -72,14 +72,15 @@ jobs:
               const files = (cmp.files || []).map(f => f.filename);
               const harborWrite = pusher === ownerLogin && allowPaths.length > 0 && files.length > 0 &&
                 files.every(f => allowPaths.some(a => f.startsWith(a)));
-              if (!harborWrite) {
+              const empty = !zero && files.length === 0; // a commit that changes no file can't change anything
+              if (!harborWrite && !empty) {
                 const n = (p.commits || []).length || 1;
                 problems.push(`Direct push to main by @${pusher}: ${n} commit(s), ${files.length} file(s) changed, no merged PR.`);
               }
             }
 
             if (problems.length === 0) {
-              core.info(pr ? `OK: PR #${pr.number} merged cleanly.` : 'OK: Harbor write to allowed paths.');
+              core.info(pr ? `OK: PR #${pr.number} merged cleanly.` : 'OK: Harbor write to allowed paths, or an empty commit.');
               return;
             }
 

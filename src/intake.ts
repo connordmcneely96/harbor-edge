@@ -2396,7 +2396,9 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     } catch (err) {
       if (!String(err).includes("404")) throw err;
     }
-    await this.gh("PUT", `/repos/${repo}/contents/${path}`, { message, content: b64(update(prev)), ...(sha ? { sha } : {}) });
+    const next = update(prev);
+    if (prev !== null && next === prev) return; // nothing changed: no empty commit (the main guard would flag it)
+    await this.gh("PUT", `/repos/${repo}/contents/${path}`, { message, content: b64(next), ...(sha ? { sha } : {}) });
   }
 }
 

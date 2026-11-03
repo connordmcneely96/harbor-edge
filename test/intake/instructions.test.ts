@@ -143,3 +143,22 @@ describe("threadInstruction (638F)", () => {
     assert.deepEqual(brain.reposIn("build it"), []);
   });
 });
+
+describe("garden writes (no empty commits)", () => {
+  test("writing a note with the same content makes no commit; a change does", async () => {
+    const { brain } = makeBrain();
+    const puts: string[] = [];
+    const stored = "---\nstatus: spec\n---\nnote";
+    Object.assign(brain, {
+      gh: async (method: string, path: string) => {
+        if (method === "PUT") return void puts.push(path);
+        return { content: Buffer.from(stored).toString("base64"), sha: "s1" };
+      },
+    });
+    const put = (brain as unknown as { putFile: (r: string, p: string, u: (prev: string | null) => string, m: string) => Promise<void> }).putFile.bind(brain);
+    await put("o/harbor-edge", "knowledge/sources/x.md", (prev) => prev!, "Garden: x → spec");
+    assert.deepEqual(puts, []);
+    await put("o/harbor-edge", "knowledge/sources/x.md", (prev) => prev!.replace("spec", "approved"), "Garden: x → approved");
+    assert.deepEqual(puts, ["/repos/o/harbor-edge/contents/knowledge/sources/x.md"]);
+  });
+});
