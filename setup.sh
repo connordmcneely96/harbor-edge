@@ -779,6 +779,7 @@ import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
 import type { Env } from "./worker";
 import { BudgetError, route, workersAI } from "./models";
+import type { IntakeBrain } from "./intake";
 
 const INSTANCE = "harbor-primary";
 const THREAD_WINDOW = 40;
@@ -868,6 +869,46 @@ export function cardIntent(body: string, selfName = ""): { kind: "build"; repo?:
   const m = text.match(/^(?:please |go ahead and |let'?s )?(?:build|ship|approve|dispatch) (?:this|it)(?: one| card)?(?: (?:in|to|on|into) (?:the )?([\w./ -]+?)(?: repo)?)?$/);
   if (!m) return null;
   return m[1] ? { kind: "build", repo: m[1].trim().replace(/\s+/g, "-") } : { kind: "build" };
+}
+
+/**
+ * What a person asks for in a card's thread, in their own words (638F). Pinned code decides,
+ * never the model, so the same words always do the same thing. Superset of cardIntent:
+ *   "apply this to both Nexus and harbor-edge", "give me specs for both", "build them now",
+ *   "approve", "approve both", "skip this", "revise: …".
+ * Questions ("should we build this?") and holds ("don't build yet") are left to conversation.
+ */
+export type Instruction =
+  | { kind: "build"; all: boolean; now: boolean; text: string }
+  | { kind: "approve"; all: boolean; now: boolean; text: string }
+  | { kind: "skip" }
+  | { kind: "revise"; feedback: string };
+
+export function instructionIntent(body: string, selfName = ""): Instruction | null {
+  const raw = withoutSelf(body, selfName).replace(/https?:\/\/\S+/g, " ").trim();
+  const rev = raw.match(/^(?:please )?revise(?: (?:the |this |both )?specs?)?[:,]?\s+([\s\S]{3,})$/i);
+  if (rev) return { kind: "revise", feedback: rev[1]!.trim().slice(0, 1000) };
+  const t = raw.toLowerCase().replace(/[`*_~]/g, " ").replace(/\s+/g, " ").trim();
+  if (!t) return null;
+  if (/\b(don'?t|do not|not yet|no need|hold off|hold on|wait|stop|cancel|never ?mind)\b/.test(t)) return null;
+  if (/\?\s*$/.test(t) && /^(should|shall|would it|is|are|does|do we|do you think|what|why|how|which|when|where|who)\b/.test(t)) return null;
+  const bare = t.replace(/[.!]+$/, "").trim();
+  if (/^(?:please )?(?:skip|drop) (?:this|it|them|both)(?: one| card| cards)?$/.test(bare)) return { kind: "skip" };
+  const all = /\b(both|all (?:the )?(?:repos|repositories|specs|cards)|each repo|every repo|all of them|them all)\b/.test(t);
+  const now = /\b(now|asap|right away|immediately|priority|urgent|today)\b/.test(t);
+  const plural = all || /\b(them|these|those)\b/.test(t);
+  if (/^(?:yes[, ]*|ok(?:ay)?[, ]*)?(?:please )?(?:approve[ds]?|lgtm|looks good|ship (?:it|them)|go ahead|do it|green ?light)\b/.test(bare) && !/\bspecs? (?:draft|for)\b/.test(bare)) {
+    return { kind: "approve", all: plural, now, text: raw };
+  }
+  const build = /\b(build|builds|built|building|ship|dispatch|apply|applied|implement|kick off)\b/.test(t)
+    || (/\bspecs?\b/.test(t) && /\b(draft|give|write|make|create|need|want|start)\b/.test(t));
+  return build ? { kind: "build", all: plural && all, now, text: raw } : null;
+}
+
+/** Sounds like a request for an action, but didn't parse: answer with the words that work, not with the model. */
+export function soundsLikeAction(body: string, selfName = ""): boolean {
+  const t = withoutSelf(body, selfName).toLowerCase();
+  return /\b(build|built|ship|dispatch|approve|deploy|merge|prioriti[sz]e|priority|sprint|backlog|move (?:it|this|them)|assign|kick off|file (?:it|the issue))\b/.test(t);
 }
 
 /** "save this", "save this link", "🔖", "my share link", "share link". */
@@ -988,8 +1029,18 @@ export class AgentBrain extends DurableObject<Env> {
         if (action === "audio" || nb?.kind === "audio") return void (await say(await intake.notebookAudio(nb?.kind === "audio" ? nb.instructions : text, spaceId, threadRootId)));
         return void (await say(await intake.askNotebook(nb?.kind === "ask" ? nb.question : text, spaceId, threadRootId, who)));
       }
-      // 2) Plain words in a digest thread: "build this in harbor edge", "skip this".
-      const intent = cardIntent(inv.trigger.body, selfName);
+      // 2) Typed instructions in a card's thread (638F): "build this in both", "give me specs for both",
+      //    "build them now", "approve both". Pinned parsing; the reply lists what actually happened.
+      const ins = action === "chat" ? instructionIntent(inv.trigger.body, selfName)
+        : action === "build" ? ({ kind: "build", all: false, now: false, text: pickedRepo ?? "" } as const) : null;
+      if (ins && (ins.kind === "build" || ins.kind === "approve") && inv.trigger.authorId !== (await this.self()).id) {
+        await this.loadNames();
+        const who = this.names.get(inv.trigger.authorId) ?? "someone";
+        await this.report(inv.id, { state: "working", activity: "Acting on your instruction" });
+        return void (await say(await intake.threadInstruction(threadRootId, ins, who, inv.trigger.authorId)));
+      }
+      // Plain words in a digest thread: "build this in harbor edge", "skip this".
+      const intent = ins?.kind === "skip" || ins?.kind === "revise" ? ins : cardIntent(inv.trigger.body, selfName);
       if (intent?.kind === "revise") {
         await this.loadNames();
         return void (await say(await intake.reviseInThread(threadRootId, intent.feedback, this.names.get(inv.trigger.authorId) ?? "someone")));
@@ -1034,6 +1085,10 @@ export class AgentBrain extends DurableObject<Env> {
       }
 
       await this.report(inv.id, { state: "working", activity: "Reading the thread" });
+      // Asked for an action in words Harbor didn't recognise: say which words work instead of letting the model improvise.
+      if (soundsLikeAction(inv.trigger.body, selfName) && (await intake.threadHasWork(threadRootId))) {
+        return void (await say(await this.actionHelp(intake)));
+      }
       const me = await this.self();
       const thread = (await this.harbor(
         "GET",
@@ -1059,6 +1114,9 @@ export class AgentBrain extends DurableObject<Env> {
         "Be direct and useful: answer the question, propose next steps, draft text, break work into sprint tasks, or summarize the thread when asked.",
         "Keep replies short enough to read on a phone unless asked for detail. Use Markdown lists and headings sparingly.",
         "Never invent facts about the team's work; if something isn't in the thread, say what you'd need.",
+        "You cannot take actions. You can't start or approve builds, draft or file specs, change priorities, move cards, update boards, schedule work or notify anyone: Harbor's code does those only when a person taps a button or types the exact words below.",
+        "So never say you did, started, moved, filed, updated, scheduled, prioritised or will do anything, and never report a status (in progress, active, assigned) that isn't written in the thread by Harbor itself.",
+        "If someone asks for an action, tell them the words that do it, in a card's thread: \"build this in <repo>\", \"build this in both\", \"build it now\", \"approve\", \"approve both\", \"revise: <notes>\", \"skip this\"; anywhere: \"status\", \"run intake\", \"pause\", \"resume\".",
         "Don't write @mentions of people; just use their names.",
       ].join("\n");
 
@@ -1073,6 +1131,19 @@ export class AgentBrain extends DurableObject<Env> {
       console.error(JSON.stringify({ msg: "agent invocation failed", invocation: inv.id, error: String(err) }));
       await this.report(inv.id, { state: "failed", error: String(err).slice(0, 900) }).catch(() => {});
     }
+  }
+
+  /** The words that act, with the real repo names. Deterministic: no model, no promises. */
+  private async actionHelp(intake: DurableObjectStub<IntakeBrain>): Promise<string> {
+    const repos = (await intake.buildRepos()).map((r: string) => r.split("/")[1]).join(", ");
+    return [
+      "I didn't act on that: I only act on these words in a card's thread.",
+      "- **build this in <repo>**, or **build this in both** · drafts a spec per repo",
+      "- **build it now** · drafts the spec and files it if the spec gate passes",
+      "- **approve** / **approve both** · files the waiting spec(s)",
+      "- **revise: <what to change>** · **skip this**",
+      `Build repos: ${repos}. Merging and deploying stay with a person.`,
+    ].join("\n");
   }
 
   /** The composer's pick-lists for this agent (Rowboat invocation options): re-sent only when they change. */
@@ -1566,7 +1637,7 @@ export class IntakeBrain extends DurableObject<Env> {
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS items (
         id TEXT PRIMARY KEY, source TEXT, url TEXT, title TEXT, author TEXT, created_at INTEGER,
         status TEXT, priority TEXT, card TEXT, space_id TEXT, message_id TEXT, root_id TEXT, issue INTEGER)`);
-      for (const col of ["spec TEXT", "wsjf REAL", "milestone TEXT", "target_repo TEXT", "issue_repo TEXT", "draft TEXT", "note_path TEXT", "origin_space TEXT", "approved_by TEXT"]) {
+      for (const col of ["spec TEXT", "wsjf REAL", "milestone TEXT", "target_repo TEXT", "issue_repo TEXT", "draft TEXT", "note_path TEXT", "origin_space TEXT", "approved_by TEXT", "sibling_of TEXT"]) {
         try {
           this.ctx.storage.sql.exec(`ALTER TABLE items ADD COLUMN ${col}`);
         } catch {
@@ -3146,13 +3217,28 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const saved = JSON.parse(String(row.draft ?? "null")) as SpecDraft | null;
     if (!saved) return;
     if (choice === "revise") {
-      const fb = saved.gate.findings.map((f) => f.text).join("\n") || "Tighten the scope and make every criterion checkable.";
+      // Soft notes (deploy config, effort M) aren't things to fix; only the gate's hard findings are useful feedback.
+      const fb = saved.gate.findings.filter((f) => f.level === "hard").map((f) => f.text).join("\n") || "Tighten the scope and make every criterion checkable.";
       return void (await this.draftSpec(sp.itemId, fb, log));
     }
-    const spec = JSON.parse(String(row.spec ?? "{}")) as Spec;
-    if (!(await this.mayApproveSpec(String(spec.lane ?? "engine"), voter))) {
-      return void (await this.say(space, root, `Only the ${spec.lane} lane owner can approve this spec (LANE_OWNERS). It's still waiting.`));
+    const r = await this.approveSpec(sp.itemId, voter, log);
+    if (r === "not-owner") {
+      const spec = JSON.parse(String(row.spec ?? "{}")) as Spec;
+      await this.say(space, root, `Only the ${spec.lane} lane owner can approve this spec (LANE_OWNERS). It's still waiting.`);
     }
+  }
+
+  /**
+   * Approve a waiting spec and dispatch it: the ✅ button and typed words ("approve", "build it now") both land here.
+   * The gate still decides: a spec it failed can't be approved, only revised or dropped.
+   */
+  private async approveSpec(itemId: string, voter: string, log: string[], approvedBy = voter): Promise<"approved" | "not-owner" | "gate-fail" | "none"> {
+    const row = this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ? AND status = 'spec'", itemId).toArray()[0];
+    const saved = row ? (JSON.parse(String(row.draft ?? "null")) as SpecDraft | null) : null;
+    if (!row || !saved) return "none";
+    if (saved.gate.verdict === "fail") return "gate-fail";
+    const spec = JSON.parse(String(row.spec ?? "{}")) as Spec;
+    if (!(await this.mayApproveSpec(String(spec.lane ?? "engine"), voter))) return "not-owner";
     const d = saved.draft;
     const approved: Spec = {
       ...spec, title: d.title, effort: d.effort, acceptance: d.acceptance, evidence: d.evidence,
@@ -3161,16 +3247,153 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     };
     const notePath = row.note_path && !row.origin_space ? String(row.note_path) : "";
     if (notePath) approved.source = `${approved.source}\n\nLibrary note: \`${notePath}\` (the research garden).`;
-    this.ctx.storage.sql.exec("UPDATE items SET spec = ?, status = 'approved', target_repo = ?, approved_by = ? WHERE id = ?", JSON.stringify(approved), saved.repo, voter, sp.itemId);
+    this.ctx.storage.sql.exec("UPDATE items SET spec = ?, status = 'approved', target_repo = ?, approved_by = ? WHERE id = ?", JSON.stringify(approved), saved.repo, approvedBy, itemId);
     if (notePath && this.env.INTAKE_GH_TOKEN) {
       const sourceSlug = notePath.split("/").pop()!.replace(/\.md$/, "");
       const specSlug = `spec-${sourceSlug}`;
       const specMd = renderSpecNote({ title: d.title, slug: specSlug, sourceSlug, repo: saved.repo, gate: `${saved.gate.version}: ${saved.gate.verdict}`, body: renderSpec(d, saved.gate, saved.repo, { url: String(row.url), title: String(row.title) }, cell), day: localDay(), session: /^S\d+$/i.test(String(spec.session)) ? String(spec.session).toUpperCase() : "", nodes: spec.node_ids ?? [] });
       await this.putFile(this.knowledgeRepo(), `knowledge/specs/${specSlug}.md`, () => specMd, `Garden: spec ${d.title.slice(0, 60)}`).catch(() => {});
-      await this.gardenUpdate(sp.itemId, "approved", { spec: `specs/${specSlug}`, repo: saved.repo });
+      await this.gardenUpdate(itemId, "approved", { spec: `specs/${specSlug}`, repo: saved.repo });
     }
-    await this.promote(sp.itemId, log);
+    await this.promote(itemId, log);
     if (!row.origin_space) await this.notebook("add", { items: [{ title: `Approved spec — ${d.title}`.slice(0, 200), content: renderSpec(d, saved.gate, saved.repo, { url: String(row.url), title: String(row.title) }, cell) }] }).catch(() => {});
+    return "approved";
+  }
+
+  /** Build repos named in free text: "Nexus-Prime-AI-OS", "harbor edge", "nexus" (a unique first word). */
+  reposIn(text: string): string[] {
+    const t = text.toLowerCase();
+    const repos = this.buildRepos();
+    const firsts = repos.map((r) => r.split("/")[1]!.toLowerCase().split(/[-_.]/)[0]!);
+    return repos.filter((r, i) => {
+      const short = r.split("/")[1]!.toLowerCase();
+      const forms = [r.toLowerCase(), short, short.replace(/[-_.]+/g, " ")];
+      if (firsts[i]!.length >= 5 && firsts.filter((f) => f === firsts[i]).length === 1) forms.push(firsts[i]!);
+      return forms.some((f) => new RegExp(`(^|[^a-z0-9-])${f.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}($|[^a-z0-9-])`).test(t));
+    });
+  }
+
+  /** A repo-looking name after "in/to/on" that isn't on the allowlist ("build this in ll-cockpit"). */
+  private unknownRepo(text: string): string | null {
+    const m = text.toLowerCase().match(/\b(?:in|into|on|to|for)\s+(?:the\s+)?([a-z0-9][\w.]*(?:[-/][\w.]+)+)/);
+    return m && !this.reposIn(m[1]!).length ? m[1]! : null;
+  }
+
+  /** Does this thread hold a card or spec someone could act on? */
+  threadHasWork(rootId: string): boolean {
+    return !!this.ctx.storage.sql.exec("SELECT 1 FROM items WHERE root_id = ? AND status IN ('posted','queued','spec','approved') LIMIT 1", rootId).toArray().length;
+  }
+
+  /** The same card, aimed at a second repo (638F "build this in both"): its own spec, issue, PR and status. */
+  private siblingFor(base: Record<string, unknown>, repo: string): string {
+    const id = `${String(base.id)}|${repo.split("/")[1]}`;
+    if (!this.ctx.storage.sql.exec("SELECT 1 FROM items WHERE id = ?", id).toArray().length) {
+      this.ctx.storage.sql.exec(
+        `INSERT INTO items (id, source, url, title, author, created_at, status, priority, card, spec, wsjf, milestone, space_id, root_id, target_repo, note_path, origin_space, sibling_of)
+         SELECT ?, source, url, title, author, ?, 'posted', priority, card, spec, wsjf, milestone, space_id, root_id, ?, note_path, origin_space, id FROM items WHERE id = ?`,
+        id, Date.now(), repo, String(base.id),
+      );
+    }
+    return id;
+  }
+
+  /**
+   * Typed instructions in a card's thread (638F): build in one repo or several, draft specs, approve them,
+   * "now" to file as soon as the gate passes. The result lines are what actually happened, never a promise.
+   */
+  async threadInstruction(rootId: string, ins: { kind: "build" | "approve"; all: boolean; now: boolean; text: string }, who: string, memberId: string): Promise<string> {
+    const rows = this.ctx.storage.sql.exec("SELECT * FROM items WHERE root_id = ? AND status IN ('posted','queued','spec','approved','promoted') ORDER BY created_at", rootId).toArray();
+    if (!rows.length) return "There's no waiting card in this thread. Open a 📥 Daily intake thread and ask there, or tap 🔨 under the card.";
+    if (await this.paused()) return "⏸ Harbor is paused, so nothing was built or approved. Say resume first.";
+    const unknown = this.unknownRepo(ins.text);
+    if (unknown) return `\`${unknown}\` isn't a build repo. Choose: ${this.buildRepos().map((r) => r.split("/")[1]).join(", ")}.`;
+    const primaries = rows.filter((r) => !r.sibling_of);
+    if (primaries.length > 1) return `This thread has ${primaries.length} cards. Tap **🔨 Build in …** under the one you want, or say **approve <ID>** with the ID from the card's last line.`;
+    const base = primaries[0]!;
+    const family = rows.filter((r) => r.id === base.id || r.sibling_of === base.id);
+    const target = (r: Record<string, unknown>) => (this.buildRepos().includes(String(r.target_repo ?? "")) ? String(r.target_repo) : this.repo());
+    const named = ins.all ? this.buildRepos() : this.reposIn(ins.text);
+    const footer = /\b(deploy|merge)\b/i.test(ins.text) ? "\nMerging and deploying stay with a person: tap Merge on the PR, then Deploy Harbor." : "";
+
+    // Which items this instruction is about: one per named repo (adding a sibling for a repo the card isn't aimed at yet),
+    // or, with no repo named, every live item of this card.
+    let ids: string[];
+    if (named.length) {
+      ids = [];
+      const used = new Set<string>();
+      for (const repo of named) {
+        let item = family.find((r) => target(r) === repo && !used.has(String(r.id)));
+        const baseFree = (base.status === "posted" || base.status === "queued") && !used.has(String(base.id)) && !named.includes(target(base));
+        if (!item && baseFree) {
+          this.ctx.storage.sql.exec("UPDATE items SET target_repo = ? WHERE id = ?", repo, base.id);
+          item = { ...base, target_repo: repo };
+        }
+        const id = item ? String(item.id) : this.siblingFor(base, repo);
+        used.add(id);
+        ids.push(id);
+      }
+    } else {
+      ids = family.filter((r) => r.status !== "promoted" || family.length === 1).map((r) => String(r.id));
+    }
+
+    const waitingSpecs = ids.filter((id) => this.statusOf(id) === "spec");
+    if (ins.kind === "approve" && waitingSpecs.length > 1 && !ins.all && !named.length && !/\b(them|these|those)\b/i.test(ins.text)) {
+      return `This thread has ${waitingSpecs.length} specs waiting (${waitingSpecs.map((id) => this.repoOf(id)).join(", ")}). Say **approve both** to file them all, or tap ✅ under the one you mean.`;
+    }
+
+    const lines: string[] = [];
+    for (const id of ids) {
+      const status = this.statusOf(id);
+      if (status === "posted" || status === "queued") {
+        this.ctx.storage.sql.exec("UPDATE items SET approved_by = ? WHERE id = ?", `${who} (typed)`, id);
+        const log: string[] = [];
+        await this.requestBuild(id, log);
+        lines.push(ins.now ? await this.approveLine(id, memberId, who, true) : this.stateLine(id, log));
+      } else if (status === "spec" && (ins.kind === "approve" || ins.now || !named.length)) {
+        lines.push(await this.approveLine(id, memberId, who, ins.now));
+      } else {
+        lines.push(this.stateLine(id, []));
+      }
+    }
+    return lines.join("\n") + footer;
+  }
+
+  private statusOf(itemId: string): string {
+    return String(this.ctx.storage.sql.exec("SELECT status FROM items WHERE id = ?", itemId).toArray()[0]?.status ?? "");
+  }
+
+  /** Approve one waiting spec for a typed instruction and say what really happened. */
+  private async approveLine(itemId: string, memberId: string, who: string, fresh = false): Promise<string> {
+    const log: string[] = [];
+    const row = this.ctx.storage.sql.exec("SELECT status FROM items WHERE id = ?", itemId).toArray()[0];
+    if (row?.status === "spec") {
+      const r = await this.approveSpec(itemId, memberId, log, `${who} (typed${fresh ? ' "now"' : ""})`);
+      if (r === "gate-fail") return `🔴 ${this.repoOf(itemId)}: the spec gate refused this spec, so it wasn't filed. Say **revise: <what to change>**.`;
+      if (r === "not-owner") return `⏸ ${this.repoOf(itemId)}: only the lane owner can approve this spec (LANE_OWNERS). It's still waiting.`;
+    }
+    return this.stateLine(itemId, log);
+  }
+
+  private repoOf(itemId: string): string {
+    const r = this.ctx.storage.sql.exec("SELECT target_repo FROM items WHERE id = ?", itemId).toArray()[0];
+    return String(r?.target_repo ?? this.repo()).split("/")[1]!;
+  }
+
+  /** One line per item from its stored state: issue filed, spec waiting, queued, or why not. */
+  private stateLine(itemId: string, log: string[]): string {
+    const r = this.ctx.storage.sql.exec("SELECT status, issue, issue_repo, draft FROM items WHERE id = ?", itemId).toArray()[0];
+    const repo = this.repoOf(itemId);
+    if (!r) return `${repo}: not found.`;
+    if (r.status === "promoted") return `📌 ${repo}: filed as issue #${r.issue}. The builder opens a PR there; status comes back here.`;
+    if (r.status === "queued") return `⏳ ${repo}: approved, waiting for a lane slot (lane limit ${this.maxOpenPerLane()}).`;
+    if (r.status === "spec") {
+      const gate = (JSON.parse(String(r.draft ?? "null")) as SpecDraft | null)?.gate;
+      return gate?.verdict === "fail"
+        ? `📝 ${repo}: spec drafted, but the gate failed it (${gate.findings.filter((f) => f.level === "hard").map((f) => f.text).join("; ")}). Say **revise: …**.`
+        : `📝 ${repo}: spec drafted above. Say **approve** (or **approve both**) to file it, or tap ✅.`;
+    }
+    if (r.status === "approved") return `🔴 ${repo}: approved but not filed: ${log.join("; ") || "see the lines above"}.`;
+    return `${repo}: ${String(r.status)}${log.length ? ` (${log.join("; ")})` : ""}.`;
   }
 
   /** "@LLD Agent revise: only the route, no UI" in a thread with one waiting spec. */
