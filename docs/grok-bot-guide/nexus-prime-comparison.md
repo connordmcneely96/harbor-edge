@@ -1,6 +1,6 @@
 # Grok Bot 5-step guide vs. NEXUS Prime agent orchestration
 
-Companion to `grov-bot-guide.md` (summary) and `adaptation-recommendations.md` (what to do). This is documentation only: nothing here changes code.
+Companion to `grok-bot-guide.md` (summary) and `adaptation-recommendations.md` (what to do). This is documentation only: nothing here changes code.
 
 ## Scope and what we compared against
 
