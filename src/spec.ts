@@ -138,3 +138,99 @@ export function renderSpec(d: Draft, gate: GateResult, repo: string, source: { u
     ...gate.findings.map((x) => `- ${x.level === "hard" ? "✖" : "•"} ${x.text}`),
   ].join("\n");
 }
+
+// ── GOAL contract block (633B): harbor.execution/1 subset ────────────────────
+// Every GOAL issue Harbor files carries this block. Pinned code builds it and checks it right
+// before the issue is filed; a failed check refuses the dispatch with its reasons. The builder
+// only reads it. Fields Harbor can't know yet (Sprints ID 630U, gateway key) are left out, not invented.
+
+export const CONTRACT_VERSION = "harbor.execution/1";
+export const ALLOWED_EFFECTS = ["workspace.patch", "test.run", "pr.open"] as const;
+export const EXCLUDED_EFFECTS = ["deploy.production", "secrets", ".github/"] as const;
+
+export type Contract = {
+  harbor_contract: typeof CONTRACT_VERSION;
+  task_id: string;
+  principal: { approver: string; agent: string; grant: string };
+  purpose: string;
+  input: { spec_digest: string; source: string; repo: string };
+  policy: { data_class: "project-private" | "owner-space"; allowed: string[]; excluded: string[]; needs_person: string[] };
+  runtime: { adapter: string; version: string; effort: Effort };
+  scheduling: { max_minutes: number; lane: string; lane_wip: number };
+  budget: { max_usd: number };
+  evidence_bind_to: string[];
+  recovery: { idempotency_key: string; on_ambiguous: "reconcile-first" };
+  termination: { cancel_releases_run: true; keep_evidence: true };
+};
+
+/** Run limits by effort, shared with the GOAL body's Limits table. */
+export const EFFORT_LIMITS: Record<Effort, { iterations: number; minutes: number; usd: number }> = {
+  S: { iterations: 4, minutes: 20, usd: 1 },
+  M: { iterations: 8, minutes: 45, usd: 3 },
+  L: { iterations: 12, minutes: 90, usd: 6 },
+};
+
+export async function specDigest(text: string): Promise<string> {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return `sha256:${[...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+}
+
+export function buildContract(i: {
+  itemId: string; approver: string; agent: string; title: string; goal: string; digest: string; source: string; repo: string;
+  privateSpace: boolean; effort: Effort; lane: string; laneWip: number;
+}): Contract {
+  const lim = EFFORT_LIMITS[i.effort] ?? EFFORT_LIMITS.M;
+  return {
+    harbor_contract: CONTRACT_VERSION,
+    task_id: i.itemId,
+    principal: { approver: i.approver, agent: i.agent, grant: `card:${i.itemId}/✅` },
+    purpose: i.title,
+    input: { spec_digest: i.digest, source: i.source, repo: i.repo },
+    policy: {
+      data_class: i.privateSpace ? "owner-space" : "project-private", // owner-space: saved in someone's own space; their ✅ shares it
+      allowed: [...ALLOWED_EFFECTS],
+      excluded: [...EXCLUDED_EFFECTS],
+      needs_person: DEPLOY_HINT.test(i.goal) ? ["deploy config (bindings, workflows, secrets or deploys)"] : [],
+    },
+    runtime: { adapter: i.agent === "claude" ? "claude-code-action" : i.agent, version: "v1", effort: i.effort },
+    scheduling: { max_minutes: lim.minutes, lane: i.lane, lane_wip: i.laneWip },
+    budget: { max_usd: lim.usd },
+    evidence_bind_to: ["head_commit", "check_runs"],
+    recovery: { idempotency_key: `harbor-item:${i.itemId}`, on_ambiguous: "reconcile-first" },
+    termination: { cancel_releases_run: true, keep_evidence: true },
+  };
+}
+
+/** Pinned dispatch check. Returns the reasons to refuse; empty means it may be filed. */
+export function checkContract(c: Contract | null | undefined, goal: string, digest: string): string[] {
+  if (!c) return ["no contract block"];
+  const r: string[] = [];
+  if (c.harbor_contract !== CONTRACT_VERSION) r.push(`unknown contract version "${String(c.harbor_contract)}"`);
+  if (!c.task_id) r.push("no task ID");
+  if (!c.principal?.approver) r.push("no approver: a person's ✅ must start every build");
+  if (!c.principal?.agent) r.push("no agent named");
+  if (!c.purpose?.trim()) r.push("no purpose");
+  if (!/^sha256:[0-9a-f]{64}$/.test(c.input?.spec_digest ?? "")) r.push("no spec digest");
+  else if (c.input.spec_digest !== digest) r.push("spec digest doesn't match the GOAL text (it changed after approval)");
+  if (!goal.trim()) r.push("empty GOAL text");
+  for (const e of EXCLUDED_EFFECTS) if (!c.policy?.excluded?.includes(e)) r.push(`excluded effects must list ${e}`);
+  const both = (c.policy?.allowed ?? []).filter((a) => (c.policy?.excluded ?? []).includes(a));
+  if (both.length) r.push(`allowed and excluded at once: ${both.join(", ")}`);
+  if (!(c.budget?.max_usd > 0)) r.push("no budget");
+  if (!(c.scheduling?.max_minutes > 0)) r.push("no time limit");
+  if (c.recovery?.idempotency_key !== `harbor-item:${c.task_id}`) r.push("idempotency key doesn't match the task ID");
+  return r;
+}
+
+/** The block as it appears at the end of the GOAL issue. */
+export function renderContract(c: Contract): string {
+  return [
+    "## Contract (harbor.execution/1)",
+    "",
+    "> Machine-readable. Pinned code built and checked this before filing; the builder reads it and stays inside `allowed`, never `excluded`. Anything in `needs_person` waits for Connor.",
+    "",
+    "```json",
+    JSON.stringify(c, null, 2),
+    "```",
+  ].join("\n");
+}

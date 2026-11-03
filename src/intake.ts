@@ -41,7 +41,7 @@ import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
 import type { Env } from "./worker";
 import { BudgetError, ROUTER_VERSION, extractJson, geminiPublic, route, weeklyCaps, workersAI, type Agent } from "./models";
-import { gateSpec, normalizeDraft, renderSpec, writerPrompt, type Draft, type GateResult } from "./spec";
+import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 
 const INSTANCE = "harbor-primary";
@@ -301,7 +301,7 @@ export class IntakeBrain extends DurableObject<Env> {
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS items (
         id TEXT PRIMARY KEY, source TEXT, url TEXT, title TEXT, author TEXT, created_at INTEGER,
         status TEXT, priority TEXT, card TEXT, space_id TEXT, message_id TEXT, root_id TEXT, issue INTEGER)`);
-      for (const col of ["spec TEXT", "wsjf REAL", "milestone TEXT", "target_repo TEXT", "issue_repo TEXT", "draft TEXT", "note_path TEXT", "origin_space TEXT"]) {
+      for (const col of ["spec TEXT", "wsjf REAL", "milestone TEXT", "target_repo TEXT", "issue_repo TEXT", "draft TEXT", "note_path TEXT", "origin_space TEXT", "approved_by TEXT"]) {
         try {
           this.ctx.storage.sql.exec(`ALTER TABLE items ADD COLUMN ${col}`);
         } catch {
@@ -1416,7 +1416,20 @@ export class IntakeBrain extends DurableObject<Env> {
         return void log.push(`held ${itemId}: ${repo} not onboarded`);
       }
       const labels = ["intake", spec.priority.toLowerCase(), spec.session.toLowerCase(), `lane:${spec.lane}`];
-      const payload = { title: spec.title, body: this.goalBody(spec, builder === "claude", itemId, repo), labels };
+      // 633B: the contract block is built and checked by pinned code before anything is filed.
+      const goal = this.goalBody(spec, builder === "claude", itemId, repo);
+      const digest = await specDigest(goal);
+      const approver = String(row.approved_by ?? "") || (row.source === "sprint" ? "Sunday sprint plan" : "card ✅ in Rowboat");
+      const contract = buildContract({
+        itemId, approver, agent: builder, title: spec.title, goal, digest, source: String(row.url ?? spec.source ?? ""), repo,
+        privateSpace: !!row.origin_space, effort: spec.effort, lane: spec.lane, laneWip: this.maxOpenPerLane(),
+      });
+      const refused = checkContract(contract, goal, digest);
+      if (refused.length) {
+        await this.say(String(row.space_id), String(row.root_id), `🔴 **${cell(spec.title)}** (ID \`${shortId(itemId)}\`) was not dispatched. The contract check refused it: ${refused.join("; ")}.`);
+        return void log.push(`refused ${itemId}: ${refused.join("; ")}`);
+      }
+      const payload = { title: spec.title, body: `${goal}\n\n${renderContract(contract)}\n`, labels };
       // Idempotent: a crash between the POST and the UPDATE below must not file a second issue on retry.
       const marker = `harbor-item:${itemId}`;
       const recent = (await this.gh("GET", `/repos/${repo}/issues?state=all&per_page=50&sort=created&direction=desc`).catch(() => [])) as { number: number; html_url: string; body?: string | null }[];
@@ -1883,7 +1896,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     };
     const notePath = row.note_path && !row.origin_space ? String(row.note_path) : "";
     if (notePath) approved.source = `${approved.source}\n\nLibrary note: \`${notePath}\` (the research garden).`;
-    this.ctx.storage.sql.exec("UPDATE items SET spec = ?, status = 'approved', target_repo = ? WHERE id = ?", JSON.stringify(approved), saved.repo, sp.itemId);
+    this.ctx.storage.sql.exec("UPDATE items SET spec = ?, status = 'approved', target_repo = ?, approved_by = ? WHERE id = ?", JSON.stringify(approved), saved.repo, voter, sp.itemId);
     if (notePath && this.env.INTAKE_GH_TOKEN) {
       const sourceSlug = notePath.split("/").pop()!.replace(/\.md$/, "");
       const specSlug = `spec-${sourceSlug}`;
@@ -2053,6 +2066,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     if (item.status === "spec") return "Its spec is waiting for approval in the card's thread: tap ✅ Approve there.";
     if (item.status !== "posted" && item.status !== "queued") return `That card is ${String(item.status)}, so it can't be dispatched.`;
     const log: string[] = [];
+    this.ctx.storage.sql.exec("UPDATE items SET approved_by = ? WHERE id = ?", who, item.id);
     await this.requestBuild(String(item.id), log);
     const now = this.ctx.storage.sql.exec("SELECT status, issue, issue_repo FROM items WHERE id = ?", item.id).toArray()[0] as Record<string, unknown>;
     if (now.status === "spec") return `📝 ${who} asked to build **${cell(String(item.title))}**. The Spec writer drafted its spec in the card's thread; approve it there to file the issue.`;
