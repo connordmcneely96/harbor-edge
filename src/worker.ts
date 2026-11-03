@@ -100,6 +100,11 @@ export interface Env {
 
   // Hume Audio Decisions (src/agent.ts audioDecisions): /audio-decisions answers 503 until set
   HUME_API_KEY?: string;
+  // phone alerts (src/notify.ts, 630T): ntfy topic (free), optional Pushover keys
+  NTFY_TOPIC?: string;
+  NTFY_SERVER?: string;
+  PUSHOVER_TOKEN?: string;
+  PUSHOVER_USER?: string;
 }
 
 /** Harbor holds its live hub in memory, so every request goes to one instance. */

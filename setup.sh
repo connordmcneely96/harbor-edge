@@ -28,6 +28,7 @@
 #   SPEC_GATE LANE_OWNERS                         635A: Spec writer + spec gate before a build issue is filed
 #   NOTEBOOK_BRIDGE NOTEBOOK_TITLE                635A: the shared Gemini / NotebookLM notebook (docs/notebook-bridge.md)
 #   PRIVATE_SPACES                                635B: each person's own space; captures there stay there
+#   NTFY_TOPIC PUSHOVER_TOKEN PUSHOVER_USER       630T: phone alerts (src/notify.ts); ntfy is free, Pushover optional
 #   WORK_DIR               default: ./harbor-edge
 #   ROWBOAT_REF            rowboat commit SHA (pinned in harbor.config.env) or ref; default: main
 #   SKIP_DNS=1             don't create proxied DNS records
@@ -53,7 +54,7 @@ if [[ -n "${TERMUX_VERSION:-}" || "${PREFIX:-}" == *com.termux* ]] && [[ -z "${H
   for v in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID APEX_DOMAIN ZONE_NAME AUTH_ISSUER AUTH_PUBLISHABLE_KEY \
            NEON_POOLED_URL NEON_DIRECT_URL HYPERDRIVE_ID HARBOR_IMAGE HARBOR_INTERNAL_KEY HARBOR_INTEGRATION_KEY \
            HARBOR_WEB_ORIGINS HARBOR_WEB_APP_URL BLOBS_S3_BUCKET BLOBS_S3_ENDPOINT BLOBS_S3_ACCESS_KEY_ID \
-           BLOBS_S3_SECRET_ACCESS_KEY ACCESS_TEAM_DOMAIN ACCESS_AUD AGENT_ORG AGENT_KEY GEMINI_API_KEY YT_PLAYLISTS YT_CHANNELS INBOX_SPACE DIGEST_SPACE INTAKE_GH_REPO KNOWLEDGE_GH_REPO ENGINE_BUILDER UI_BUILDER INTAKE_GH_TOKEN X_CLIENT_ID X_CLIENT_SECRET NOTEBOOK_DOC_ID GOOGLE_SA_JSON GITHUB_WEBHOOK_SECRET MAX_OPEN_PER_LANE BUILD_REPOS INTAKE_DAILY_CAP HARBOR_ADMINS AI_GATEWAY SCORE_MODEL SPRINT_MODEL AGENT_WEEKLY_USD SPEC_GATE LANE_OWNERS NOTEBOOK_BRIDGE NOTEBOOK_TITLE PRIVATE_SPACES CF_AIG_TOKEN WORK_DIR ROWBOAT_REF SKIP_DNS; do
+           BLOBS_S3_SECRET_ACCESS_KEY ACCESS_TEAM_DOMAIN ACCESS_AUD AGENT_ORG AGENT_KEY GEMINI_API_KEY YT_PLAYLISTS YT_CHANNELS INBOX_SPACE DIGEST_SPACE INTAKE_GH_REPO KNOWLEDGE_GH_REPO ENGINE_BUILDER UI_BUILDER INTAKE_GH_TOKEN X_CLIENT_ID X_CLIENT_SECRET NOTEBOOK_DOC_ID GOOGLE_SA_JSON GITHUB_WEBHOOK_SECRET MAX_OPEN_PER_LANE BUILD_REPOS INTAKE_DAILY_CAP HARBOR_ADMINS AI_GATEWAY SCORE_MODEL SPRINT_MODEL AGENT_WEEKLY_USD SPEC_GATE LANE_OWNERS NOTEBOOK_BRIDGE NOTEBOOK_TITLE PRIVATE_SPACES CF_AIG_TOKEN NTFY_TOPIC PUSHOVER_TOKEN PUSHOVER_USER WORK_DIR ROWBOAT_REF SKIP_DNS; do
     [[ -n "${!v:-}" ]] && printf 'export %s=%q\n' "$v" "${!v}" >> "$ENV_FILE"
   done
   trap 'rm -f "$ENV_FILE"' EXIT
@@ -220,6 +221,7 @@ CF_ACCOUNT_ID = "__CF_ACCOUNT_ID__"
 #   INTAKE_GH_TOKEN         fine-grained GitHub token (contents + issues on the repo) for intake
 #   X_CLIENT_SECRET         X app's OAuth 2.0 client secret (only for a confidential X app)
 #   GOOGLE_SA_JSON          Google service account key JSON, to append to the NotebookLM Doc
+#   NTFY_TOPIC              phone alerts: your ntfy topic name (long and unguessable); PUSHOVER_TOKEN / PUSHOVER_USER optional
 
 # Edge connection pooling for queries made *from the Worker*. The container
 # cannot use this binding: Hyperdrive only works inside the Workers runtime.
@@ -380,6 +382,11 @@ export interface Env {
 
   // Hume Audio Decisions (src/agent.ts audioDecisions): /audio-decisions answers 503 until set
   HUME_API_KEY?: string;
+  // phone alerts (src/notify.ts, 630T): ntfy topic (free), optional Pushover keys
+  NTFY_TOPIC?: string;
+  NTFY_SERVER?: string;
+  PUSHOVER_TOKEN?: string;
+  PUSHOVER_USER?: string;
 }
 
 /** Harbor holds its live hub in memory, so every request goes to one instance. */
@@ -759,7 +766,7 @@ cat > src/agent.ts <<'HARBOR_EOF'
  * A failed kick is caught by the next one; a 2-minute alarm re-sweeps once
  * after each kick as a safety net.
  *
- * Commands (no model call): "pause", "resume", "status" and "run intake" (also "harbor pause" etc.)
+ * Commands (no model call): "pause", "resume", "status", "run intake" and "alert test" (also "harbor pause" etc.)
  * control the intake and build dispatch (630W). Anyone may pause; resume needs a
  * person listed in HARBOR_ADMINS (member ids or display names) when that is set.
  *
@@ -814,7 +821,7 @@ function withoutSelf(body: string, selfName = ""): string {
 }
 
 /** "@LLD Agent pause please" → "pause". Only a message that is just the command counts. */
-export function command(body: string, selfName = ""): "pause" | "resume" | "status" | "run" | null {
+export function command(body: string, selfName = ""): "pause" | "resume" | "status" | "run" | "alerttest" | null {
   let text = withoutSelf(body, selfName);
   text = text
     .replace(/[^a-z ]/gi, " ")
@@ -823,6 +830,7 @@ export function command(body: string, selfName = ""): "pause" | "resume" | "stat
     .trim()
     .replace(/\s+/g, " ");
   if (text === "run" || text === "run intake" || text === "intake" || text === "intake run") return "run";
+  if (text === "alert test" || text === "test alert" || text === "test alerts") return "alerttest";
   return text === "pause" || text === "resume" || text === "status" ? text : null;
 }
 
@@ -1026,6 +1034,7 @@ export class AgentBrain extends DurableObject<Env> {
         const who = this.names.get(inv.trigger.authorId) ?? "someone";
         let reply: string;
         if (cmd === "status") reply = await intake.statusLine();
+        else if (cmd === "alerttest") reply = await intake.testAlert(who);
         else if (cmd === "resume" && !this.mayResume(inv.trigger.authorId, who)) reply = `Only ${this.env.HARBOR_ADMINS} can resume Harbor. It stays paused.`;
         else if (cmd === "run") reply = !this.mayResume(inv.trigger.authorId, who) ? `Only ${this.env.HARBOR_ADMINS} can start an intake run.` : await intake.runNow(who, spaceId, threadRootId);
         else reply = await intake.setPaused(cmd === "pause", who);
@@ -1306,6 +1315,7 @@ import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
 import type { Env } from "./worker";
 import { BudgetError, ROUTER_VERSION, extractJson, geminiPublic, route, weeklyCaps, workersAI, type Agent } from "./models";
+import { alertsLine, notify, type Alert } from "./notify";
 import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 
@@ -1634,6 +1644,9 @@ export class IntakeBrain extends DurableObject<Env> {
         log.push(`${job} failed: ${String(err)}`);
         console.error(JSON.stringify({ msg: `intake ${job} failed`, error: String(err) }));
       }
+      // 630T: a job that failed, or ran with errors, buzzes the phone once.
+      const errors = log.filter((l) => /\bfailed\b/i.test(l) && !/^approvals?:/i.test(l));
+      if (errors.length) await this.alert({ level: "high", title: `Harbor ${job} job had ${errors.length} error(s)`, body: errors.slice(0, 4).map((l) => `- ${l.slice(0, 200)}`).join("\n") });
       await this.ctx.storage.put(job === "weekly" ? "lastSprint" : "lastRun", { at: new Date(started).toISOString(), ms: Date.now() - started, log: log.slice(-40) });
       // A run started from chat reports back in that thread, so "no cards" always comes with a reason.
       const reply = job === "daily" ? await this.ctx.storage.get<{ spaceId: string; rootId: string }>("runReply") : undefined;
@@ -2749,7 +2762,22 @@ export class IntakeBrain extends DurableObject<Env> {
       this.standup().replace(/^\n?/, ""),
       `Cards waiting for ✅: ${n("posted")} · specs waiting for approval: ${n("spec")} · queued for a lane: ${n("queued")}. Lane limit ${this.maxOpenPerLane()}, daily intake cap ${this.dailyCap()}.`,
       await this.deployLine(),
+      alertsLine(this.env),
     ].filter(Boolean).join("\n");
+  }
+
+  /** Send a phone alert (630T). Never throws; the caller has already posted in Rowboat. */
+  private async alert(a: Alert): Promise<string[]> {
+    const sent = await notify(this.env, a);
+    if (sent.some((s) => s.includes("failed"))) console.error(JSON.stringify({ msg: "alert failed", sent }));
+    return sent;
+  }
+
+  /** "@LLD Agent alert test": proves the phone path end to end. */
+  async testAlert(who: string): Promise<string> {
+    const sent = await this.alert({ level: "normal", title: "Harbor test alert", body: `Sent by ${who} from Rowboat. If this reached your phone, alerts work.` });
+    if (!sent.length) return "📭 Phone alerts are off: add the NTFY_TOPIC secret in GitHub, then run Deploy Harbor.";
+    return sent.every((s) => s.endsWith("sent")) ? `📟 Test alert sent (${sent.join(", ")}). Check your phone.` : `🔴 Test alert: ${sent.join(", ")}.`;
   }
 
   /** "Not live yet" (637J): changes on Harbor's main since this Worker was deployed. Never throws. */
@@ -2862,6 +2890,9 @@ export class IntakeBrain extends DurableObject<Env> {
         const item = this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ?", row.item_id).toArray()[0];
         const ok = suite.conclusion === "success";
         await tell(item, `${ok ? "🟢 Checks passed" : `🔴 Checks ${suite.conclusion ?? "failed"}`} on [PR #${ref.number}](${row.url})${ok ? " — ready for review." : " — the builder or a person needs to look."}`);
+        await this.alert(ok
+          ? { level: "normal", title: `PR #${ref.number} ready for review`, body: `${String(item?.title ?? "A Harbor build")} passed its checks in ${repo.split("/")[1]}.`, url: String(row.url) }
+          : { level: "high", title: `Build checks ${suite.conclusion ?? "failed"}: PR #${ref.number}`, body: `${String(item?.title ?? "A Harbor build")} in ${repo.split("/")[1]} needs a look.`, url: String(row.url) });
       }
       return "ok";
     }
@@ -2873,6 +2904,7 @@ export class IntakeBrain extends DurableObject<Env> {
       // The run payload doesn't name its issue, so the alert goes to the digest channel.
       const space = await this.digestSpace();
       await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: `⚠️ A builder run in ${repo.split("/")[1]} ended **${run.conclusion}**: [${cell(run.name ?? "workflow")}](${run.html_url}). Check its log; the card stays open.`, actingMode: "direct" }).catch(() => {});
+      await this.alert({ level: "high", title: `Builder run ${run.conclusion} in ${repo.split("/")[1]}`, body: `${run.name ?? "A builder run"} ended ${run.conclusion}. The card stays open.`, url: run.html_url });
       return "ok";
     }
 
@@ -4241,6 +4273,75 @@ export const humeDecisionModel: HumeCapabilityEntry = {
 export default humeDecisionModel;
 HARBOR_EOF
 
+cat > src/notify.ts <<'HARBOR_EOF'
+// Phone alerts (630T): one helper, four levels, free first.
+// ntfy (open source, free app, no account) is the default channel: set NTFY_TOPIC (a long,
+// unguessable topic name, kept as a secret). Pushover is optional: set PUSHOVER_TOKEN and
+// PUSHOVER_USER to send there too. With neither set, alerts are off and nothing is sent.
+// Levels follow Kurt's JARVIS home spec v2: quiet -1, normal 0, high 1, emergency 2.
+// Every alert also lands in a Rowboat thread from its caller, so the phone is never the only record.
+
+export type AlertLevel = "quiet" | "normal" | "high" | "emergency";
+export type Alert = { level: AlertLevel; title: string; body: string; url?: string };
+export type NotifyEnv = { NTFY_TOPIC?: string; NTFY_SERVER?: string; PUSHOVER_TOKEN?: string; PUSHOVER_USER?: string };
+
+const NTFY_PRIORITY: Record<AlertLevel, string> = { quiet: "2", normal: "3", high: "4", emergency: "5" };
+const NTFY_TAGS: Record<AlertLevel, string> = { quiet: "inbox_tray", normal: "anchor", high: "warning", emergency: "rotating_light" };
+const PUSHOVER_PRIORITY: Record<AlertLevel, string> = { quiet: "-1", normal: "0", high: "1", emergency: "2" };
+
+/** Header values must be plain ASCII; emoji and accents are dropped from the title only. */
+const ascii = (s: string) => s.replace(/[^\x20-\x7E]/g, "").replace(/\s+/g, " ").trim();
+
+export function ntfyRequest(env: NotifyEnv, a: Alert): Request | null {
+  const topic = (env.NTFY_TOPIC ?? "").trim();
+  if (!topic) return null;
+  const server = (env.NTFY_SERVER || "https://ntfy.sh").replace(/\/+$/, "");
+  const headers: Record<string, string> = {
+    title: ascii(a.title).slice(0, 120) || "Harbor",
+    priority: NTFY_PRIORITY[a.level],
+    tags: NTFY_TAGS[a.level],
+  };
+  if (a.url) headers.click = a.url;
+  return new Request(`${server}/${encodeURIComponent(topic)}`, { method: "POST", headers, body: a.body.slice(0, 3500) });
+}
+
+export function pushoverRequest(env: NotifyEnv, a: Alert): Request | null {
+  if (!env.PUSHOVER_TOKEN || !env.PUSHOVER_USER) return null;
+  const form = new URLSearchParams({
+    token: env.PUSHOVER_TOKEN, user: env.PUSHOVER_USER, title: a.title.slice(0, 250), message: a.body.slice(0, 1024),
+    priority: PUSHOVER_PRIORITY[a.level],
+  });
+  if (a.level === "emergency") { form.set("retry", "300"); form.set("expire", "3600"); } // repeat every 5 min for an hour until acknowledged
+  if (a.url) form.set("url", a.url);
+  return new Request("https://api.pushover.net/1/messages.json", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: form });
+}
+
+export function alertChannels(env: NotifyEnv): string[] {
+  return [env.NTFY_TOPIC?.trim() ? "ntfy" : "", env.PUSHOVER_TOKEN && env.PUSHOVER_USER ? "Pushover" : ""].filter(Boolean);
+}
+
+/** Sends to every configured channel. Never throws; returns what happened per channel. */
+export async function notify(env: NotifyEnv, a: Alert, send: (r: Request) => Promise<Response> = (r) => fetch(r)): Promise<string[]> {
+  const out: string[] = [];
+  for (const [name, req] of [["ntfy", ntfyRequest(env, a)], ["Pushover", pushoverRequest(env, a)]] as const) {
+    if (!req) continue;
+    try {
+      const res = await send(req);
+      out.push(res.ok ? `${name} sent` : `${name} failed (${res.status})`);
+    } catch (err) {
+      out.push(`${name} failed (${String(err).slice(0, 80)})`);
+    }
+  }
+  return out;
+}
+
+/** The status line for alerts. */
+export function alertsLine(env: NotifyEnv): string {
+  const ch = alertChannels(env);
+  return ch.length ? `📟 Phone alerts on: ${ch.join(" + ")}.` : "📭 Phone alerts off: add the NTFY_TOPIC secret and deploy.";
+}
+HARBOR_EOF
+
 cat > package.json <<'HARBOR_EOF'
 {
   "name": "harbor-edge",
@@ -4373,7 +4474,7 @@ fi
 # ── 10. Deploy (secrets ship with the version, so the container never boots without DATABASE_URL) ──
 SECRETS_FILE="$(mktemp)"; chmod 600 "$SECRETS_FILE"; trap 'rm -f "$SECRETS_FILE"' EXIT
 node -e '
-  const keys = ["HARBOR_INTERNAL_KEY","HARBOR_INTEGRATION_KEY","BLOBS_S3_BUCKET","BLOBS_S3_ENDPOINT","BLOBS_S3_ACCESS_KEY_ID","BLOBS_S3_SECRET_ACCESS_KEY","AGENT_KEY","GEMINI_API_KEY","INTAKE_GH_TOKEN","X_CLIENT_SECRET","GOOGLE_SA_JSON","GITHUB_WEBHOOK_SECRET","CF_AIG_TOKEN"];
+  const keys = ["HARBOR_INTERNAL_KEY","HARBOR_INTEGRATION_KEY","BLOBS_S3_BUCKET","BLOBS_S3_ENDPOINT","BLOBS_S3_ACCESS_KEY_ID","BLOBS_S3_SECRET_ACCESS_KEY","AGENT_KEY","GEMINI_API_KEY","INTAKE_GH_TOKEN","X_CLIENT_SECRET","GOOGLE_SA_JSON","GITHUB_WEBHOOK_SECRET","CF_AIG_TOKEN","NTFY_TOPIC","PUSHOVER_TOKEN","PUSHOVER_USER"];
   const out = { DATABASE_URL: process.env.NEON_POOLED_URL };
   for (const k of keys) if (process.env[k]) out[k] = process.env[k];
   require("fs").writeFileSync(process.argv[1], JSON.stringify(out));
