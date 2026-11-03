@@ -198,9 +198,10 @@ export function tweetId(url: string): string | null {
   return m ? m[1]! : null;
 }
 /**
- * One form per intake link, for dedup: no fragment, no utm_* / fbclid, no trailing slash,
- * and YouTube / X short or alternate forms mapped to one canonical URL. Non-http(s) or
- * unparseable input comes back trimmed (validation is the caller's job).
+ * One form per intake link, for dedup: https, no "www.", no fragment, no tracking tags
+ * (utm_*, fbclid, gclid, mc_cid, mc_eid, igshid, ref_src), no trailing slash, and YouTube / X
+ * short or alternate forms mapped to one canonical URL. Non-http(s) or unparseable input
+ * comes back trimmed (validation is the caller's job). Fetching still uses the link as shared.
  */
 export function normalizeUrl(raw: string): string {
   const input = raw.trim();
@@ -217,10 +218,24 @@ export function normalizeUrl(raw: string): string {
   if (tw) return `https://x.com/i/status/${tw}`;
   u.hash = "";
   for (const k of [...u.searchParams.keys()]) {
-    if (/^utm_/i.test(k) || k.toLowerCase() === "fbclid") u.searchParams.delete(k);
+    if (/^utm_/i.test(k) || TRACKING_PARAMS.has(k.toLowerCase())) u.searchParams.delete(k);
   }
+  const host = u.host.replace(/^www\./, "");
   const path = u.pathname.replace(/\/+$/, "");
-  return `${u.origin}${path}${u.search}`;
+  return `https://${host}${path}${u.search}`;
+}
+const TRACKING_PARAMS = new Set(["fbclid", "gclid", "mc_cid", "mc_eid", "igshid", "ref_src"]);
+
+/**
+ * Web links seen before, keyed by today's normalized form (636H). Rows saved before
+ * normalization kept their raw URL as the ID, so a clean re-share must match them by URL too.
+ */
+export function seenWebLinks(rows: Record<string, unknown>[]): Map<string, string> {
+  const seen = new Map<string, string>();
+  for (const r of rows) {
+    if (typeof r.url === "string" && r.url) seen.set(normalizeUrl(r.url), String(r.status ?? ""));
+  }
+  return seen;
 }
 export function parseFeed(xml: string): { videoId: string; title: string; author: string; published: string; description: string }[] {
   const out = [];
@@ -517,9 +532,11 @@ export class IntakeBrain extends DurableObject<Env> {
     if (!this.env.AGENT_KEY || !this.env.AGENT_ORG) return void log.push("skipped: AGENT_KEY / AGENT_ORG not set");
 
     const candidates: Candidate[] = [];
+    const webSeen = seenWebLinks(this.ctx.storage.sql.exec("SELECT url, status FROM items WHERE source = 'web'").toArray());
     const add = (c: Candidate) => {
       if (candidates.some((x) => x.id === c.id)) return;
-      const prev = this.ctx.storage.sql.exec("SELECT status FROM items WHERE id = ?", c.id).toArray()[0];
+      const byId = this.ctx.storage.sql.exec("SELECT status FROM items WHERE id = ?", c.id).toArray()[0];
+      const prev = byId ? { status: String(byId.status) } : c.source === "web" && webSeen.has(normalizeUrl(c.url)) ? { status: webSeen.get(normalizeUrl(c.url))! } : undefined;
       // Seen before → ignored, unless a person deliberately saves a skipped one again (🔖 / share / "save this").
       if (prev && !(c.by && prev.status === "skipped")) return;
       candidates.push(c);
