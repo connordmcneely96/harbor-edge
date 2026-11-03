@@ -1,7 +1,7 @@
 // Capability registry entry: Hume AI Decision Model API (NEXUS Prime node NP-FABRIC-REGISTRY).
 // Metadata only. The adapter (NP-FABRIC-ADAPTER) and conformance tests (NP-FABRIC-CONFORM) come later.
 // Source: https://www.hume.ai/products/decision-model-api
-// Not imported by the Worker yet, so setup.sh doesn't embed it (AGENTS.md rule 2 covers embedded files).
+// Not imported by the Worker yet; setup.sh still embeds it, like every file under src/ (637K).
 
 /** Data contract from the GOAL issue (#28). */
 export interface CapabilityRegistryEntry {
