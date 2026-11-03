@@ -6,7 +6,7 @@ url: "https://github.com/storytold/craft-anything"
 source: web
 author: "github.com"
 captured: 2026-11-03
-status: carded
+status: spec
 priority: P1
 wsjf: 7.8
 session: "[[S8]]"
