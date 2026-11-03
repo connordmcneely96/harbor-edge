@@ -1,6 +1,6 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { IntakeBrain, normalizeUrl } from "../../src/intake.ts";
+import { IntakeBrain, normalizeUrl, seenWebLinks } from "../../src/intake.ts";
 
 describe("normalizeUrl (intake dedup)", () => {
   test("removes utm_* and fbclid, keeps other params", () => {
@@ -36,5 +36,30 @@ describe("/_intake/run?url=", () => {
     const body = (await res.json()) as { normalized_url: string };
     assert.equal(body.normalized_url, "https://example.com/post");
     assert.equal(scheduled, false);
+  });
+});
+
+describe("one card per page, however it was shared (636H)", () => {
+  test("www, http and tracking tags fold to one form", () => {
+    const one = "https://example.com/blog/post";
+    for (const form of [
+      "http://www.example.com/blog/post/",
+      "https://www.example.com/blog/post?utm_source=x&gclid=123",
+      "https://example.com/blog/post?mc_cid=a&mc_eid=b#comments",
+      "https://EXAMPLE.com/blog/post?igshid=z&ref_src=twsrc",
+    ]) assert.equal(normalizeUrl(form), one, form);
+  });
+  test("real query parameters and paths are kept", () => {
+    assert.equal(normalizeUrl("https://example.com/search?q=pumps&page=2"), "https://example.com/search?q=pumps&page=2");
+    assert.notEqual(normalizeUrl("https://example.com/a"), normalizeUrl("https://example.com/b"));
+    assert.equal(normalizeUrl("https://www2.example.com/a"), "https://www2.example.com/a");
+  });
+  test("a link saved before normalization is still recognised", () => {
+    const seen = seenWebLinks([
+      { url: "http://www.example.com/blog/post/?utm_campaign=old", status: "posted" },
+      { url: null, status: "posted" },
+    ]);
+    assert.equal(seen.get(normalizeUrl("https://example.com/blog/post")), "posted");
+    assert.equal(seen.size, 1);
   });
 });
