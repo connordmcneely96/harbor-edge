@@ -1306,7 +1306,7 @@ import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
 import type { Env } from "./worker";
 import { BudgetError, ROUTER_VERSION, extractJson, geminiPublic, route, weeklyCaps, workersAI, type Agent } from "./models";
-import { gateSpec, normalizeDraft, renderSpec, writerPrompt, type Draft, type GateResult } from "./spec";
+import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 
 const INSTANCE = "harbor-primary";
@@ -1551,7 +1551,7 @@ export class IntakeBrain extends DurableObject<Env> {
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS items (
         id TEXT PRIMARY KEY, source TEXT, url TEXT, title TEXT, author TEXT, created_at INTEGER,
         status TEXT, priority TEXT, card TEXT, space_id TEXT, message_id TEXT, root_id TEXT, issue INTEGER)`);
-      for (const col of ["spec TEXT", "wsjf REAL", "milestone TEXT", "target_repo TEXT", "issue_repo TEXT", "draft TEXT", "note_path TEXT", "origin_space TEXT"]) {
+      for (const col of ["spec TEXT", "wsjf REAL", "milestone TEXT", "target_repo TEXT", "issue_repo TEXT", "draft TEXT", "note_path TEXT", "origin_space TEXT", "approved_by TEXT"]) {
         try {
           this.ctx.storage.sql.exec(`ALTER TABLE items ADD COLUMN ${col}`);
         } catch {
@@ -2664,7 +2664,20 @@ export class IntakeBrain extends DurableObject<Env> {
         return void log.push(`held ${itemId}: ${repo} not onboarded`);
       }
       const labels = ["intake", spec.priority.toLowerCase(), spec.session.toLowerCase(), `lane:${spec.lane}`];
-      const payload = { title: spec.title, body: this.goalBody(spec, builder === "claude", itemId, repo), labels };
+      // 633B: the contract block is built and checked by pinned code before anything is filed.
+      const goal = this.goalBody(spec, builder === "claude", itemId, repo);
+      const digest = await specDigest(goal);
+      const approver = String(row.approved_by ?? "") || (row.source === "sprint" ? "Sunday sprint plan" : "card ✅ in Rowboat");
+      const contract = buildContract({
+        itemId, approver, agent: builder, title: spec.title, goal, digest, source: String(row.url ?? spec.source ?? ""), repo,
+        privateSpace: !!row.origin_space, effort: spec.effort, lane: spec.lane, laneWip: this.maxOpenPerLane(),
+      });
+      const refused = checkContract(contract, goal, digest);
+      if (refused.length) {
+        await this.say(String(row.space_id), String(row.root_id), `🔴 **${cell(spec.title)}** (ID \`${shortId(itemId)}\`) was not dispatched. The contract check refused it: ${refused.join("; ")}.`);
+        return void log.push(`refused ${itemId}: ${refused.join("; ")}`);
+      }
+      const payload = { title: spec.title, body: `${goal}\n\n${renderContract(contract)}\n`, labels };
       // Idempotent: a crash between the POST and the UPDATE below must not file a second issue on retry.
       const marker = `harbor-item:${itemId}`;
       const recent = (await this.gh("GET", `/repos/${repo}/issues?state=all&per_page=50&sort=created&direction=desc`).catch(() => [])) as { number: number; html_url: string; body?: string | null }[];
@@ -3131,7 +3144,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     };
     const notePath = row.note_path && !row.origin_space ? String(row.note_path) : "";
     if (notePath) approved.source = `${approved.source}\n\nLibrary note: \`${notePath}\` (the research garden).`;
-    this.ctx.storage.sql.exec("UPDATE items SET spec = ?, status = 'approved', target_repo = ? WHERE id = ?", JSON.stringify(approved), saved.repo, sp.itemId);
+    this.ctx.storage.sql.exec("UPDATE items SET spec = ?, status = 'approved', target_repo = ?, approved_by = ? WHERE id = ?", JSON.stringify(approved), saved.repo, voter, sp.itemId);
     if (notePath && this.env.INTAKE_GH_TOKEN) {
       const sourceSlug = notePath.split("/").pop()!.replace(/\.md$/, "");
       const specSlug = `spec-${sourceSlug}`;
@@ -3301,6 +3314,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     if (item.status === "spec") return "Its spec is waiting for approval in the card's thread: tap ✅ Approve there.";
     if (item.status !== "posted" && item.status !== "queued") return `That card is ${String(item.status)}, so it can't be dispatched.`;
     const log: string[] = [];
+    this.ctx.storage.sql.exec("UPDATE items SET approved_by = ? WHERE id = ?", who, item.id);
     await this.requestBuild(String(item.id), log);
     const now = this.ctx.storage.sql.exec("SELECT status, issue, issue_repo FROM items WHERE id = ?", item.id).toArray()[0] as Record<string, unknown>;
     if (now.status === "spec") return `📝 ${who} asked to build **${cell(String(item.title))}**. The Spec writer drafted its spec in the card's thread; approve it there to file the issue.`;
@@ -3794,6 +3808,102 @@ export function renderSpec(d: Draft, gate: GateResult, repo: string, source: { u
     "",
     `${head} (${gate.version})`,
     ...gate.findings.map((x) => `- ${x.level === "hard" ? "✖" : "•"} ${x.text}`),
+  ].join("\n");
+}
+
+// ── GOAL contract block (633B): harbor.execution/1 subset ────────────────────
+// Every GOAL issue Harbor files carries this block. Pinned code builds it and checks it right
+// before the issue is filed; a failed check refuses the dispatch with its reasons. The builder
+// only reads it. Fields Harbor can't know yet (Sprints ID 630U, gateway key) are left out, not invented.
+
+export const CONTRACT_VERSION = "harbor.execution/1";
+export const ALLOWED_EFFECTS = ["workspace.patch", "test.run", "pr.open"] as const;
+export const EXCLUDED_EFFECTS = ["deploy.production", "secrets", ".github/"] as const;
+
+export type Contract = {
+  harbor_contract: typeof CONTRACT_VERSION;
+  task_id: string;
+  principal: { approver: string; agent: string; grant: string };
+  purpose: string;
+  input: { spec_digest: string; source: string; repo: string };
+  policy: { data_class: "project-private" | "owner-space"; allowed: string[]; excluded: string[]; needs_person: string[] };
+  runtime: { adapter: string; version: string; effort: Effort };
+  scheduling: { max_minutes: number; lane: string; lane_wip: number };
+  budget: { max_usd: number };
+  evidence_bind_to: string[];
+  recovery: { idempotency_key: string; on_ambiguous: "reconcile-first" };
+  termination: { cancel_releases_run: true; keep_evidence: true };
+};
+
+/** Run limits by effort, shared with the GOAL body's Limits table. */
+export const EFFORT_LIMITS: Record<Effort, { iterations: number; minutes: number; usd: number }> = {
+  S: { iterations: 4, minutes: 20, usd: 1 },
+  M: { iterations: 8, minutes: 45, usd: 3 },
+  L: { iterations: 12, minutes: 90, usd: 6 },
+};
+
+export async function specDigest(text: string): Promise<string> {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return `sha256:${[...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+}
+
+export function buildContract(i: {
+  itemId: string; approver: string; agent: string; title: string; goal: string; digest: string; source: string; repo: string;
+  privateSpace: boolean; effort: Effort; lane: string; laneWip: number;
+}): Contract {
+  const lim = EFFORT_LIMITS[i.effort] ?? EFFORT_LIMITS.M;
+  return {
+    harbor_contract: CONTRACT_VERSION,
+    task_id: i.itemId,
+    principal: { approver: i.approver, agent: i.agent, grant: `card:${i.itemId}/✅` },
+    purpose: i.title,
+    input: { spec_digest: i.digest, source: i.source, repo: i.repo },
+    policy: {
+      data_class: i.privateSpace ? "owner-space" : "project-private", // owner-space: saved in someone's own space; their ✅ shares it
+      allowed: [...ALLOWED_EFFECTS],
+      excluded: [...EXCLUDED_EFFECTS],
+      needs_person: DEPLOY_HINT.test(i.goal) ? ["deploy config (bindings, workflows, secrets or deploys)"] : [],
+    },
+    runtime: { adapter: i.agent === "claude" ? "claude-code-action" : i.agent, version: "v1", effort: i.effort },
+    scheduling: { max_minutes: lim.minutes, lane: i.lane, lane_wip: i.laneWip },
+    budget: { max_usd: lim.usd },
+    evidence_bind_to: ["head_commit", "check_runs"],
+    recovery: { idempotency_key: `harbor-item:${i.itemId}`, on_ambiguous: "reconcile-first" },
+    termination: { cancel_releases_run: true, keep_evidence: true },
+  };
+}
+
+/** Pinned dispatch check. Returns the reasons to refuse; empty means it may be filed. */
+export function checkContract(c: Contract | null | undefined, goal: string, digest: string): string[] {
+  if (!c) return ["no contract block"];
+  const r: string[] = [];
+  if (c.harbor_contract !== CONTRACT_VERSION) r.push(`unknown contract version "${String(c.harbor_contract)}"`);
+  if (!c.task_id) r.push("no task ID");
+  if (!c.principal?.approver) r.push("no approver: a person's ✅ must start every build");
+  if (!c.principal?.agent) r.push("no agent named");
+  if (!c.purpose?.trim()) r.push("no purpose");
+  if (!/^sha256:[0-9a-f]{64}$/.test(c.input?.spec_digest ?? "")) r.push("no spec digest");
+  else if (c.input.spec_digest !== digest) r.push("spec digest doesn't match the GOAL text (it changed after approval)");
+  if (!goal.trim()) r.push("empty GOAL text");
+  for (const e of EXCLUDED_EFFECTS) if (!c.policy?.excluded?.includes(e)) r.push(`excluded effects must list ${e}`);
+  const both = (c.policy?.allowed ?? []).filter((a) => (c.policy?.excluded ?? []).includes(a));
+  if (both.length) r.push(`allowed and excluded at once: ${both.join(", ")}`);
+  if (!(c.budget?.max_usd > 0)) r.push("no budget");
+  if (!(c.scheduling?.max_minutes > 0)) r.push("no time limit");
+  if (c.recovery?.idempotency_key !== `harbor-item:${c.task_id}`) r.push("idempotency key doesn't match the task ID");
+  return r;
+}
+
+/** The block as it appears at the end of the GOAL issue. */
+export function renderContract(c: Contract): string {
+  return [
+    "## Contract (harbor.execution/1)",
+    "",
+    "> Machine-readable. Pinned code built and checked this before filing; the builder reads it and stays inside `allowed`, never `excluded`. Anything in `needs_person` waits for Connor.",
+    "",
+    "```json",
+    JSON.stringify(c, null, 2),
+    "```",
   ].join("\n");
 }
 HARBOR_EOF
