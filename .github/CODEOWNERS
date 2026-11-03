@@ -1,0 +1,19 @@
+# Who reviews what. Later lines win. A person merges; agents never approve.
+# Engine lane: Connor (@connordmcneely96). UI and business lane: Kurt (@ST4RM0N).
+
+# Default: engine lane
+*                        @connordmcneely96
+
+# UI and business lane
+/deploy-web.sh           @ST4RM0N @connordmcneely96
+/templates/              @ST4RM0N @connordmcneely96
+/knowledge/context.md    @ST4RM0N @connordmcneely96
+/docs/                   @ST4RM0N @connordmcneely96
+
+# Guarded: deploys, secrets wiring, config and gates stay with Connor (L3)
+/.github/                @connordmcneely96
+/setup.sh                @connordmcneely96
+/wrangler.toml           @connordmcneely96
+/harbor.config.env       @connordmcneely96
+/src/spec.ts             @connordmcneely96
+/scripts/                @connordmcneely96
