@@ -6,6 +6,7 @@
  *   /*         everything else (REST /v1/*, apex org admin, OAuth consent) → container
  *   /_edge/*   answered by the Worker itself (health, Hyperdrive probe)
  *   /_github/hook  GitHub webhook (HMAC-verified) → intake posts PR/check status to the card's thread
+ *   /audio-decisions  audio + questions (multipart, Bearer HARBOR_INTERNAL_KEY) → Hume Audio Decisions (src/agent.ts)
  *   /_templates    GET, apex only: AI template library metadata (static JSON, answered by the Worker)
  *
  * Harbor picks the org from the hostname (<slug>.<APEX_DOMAIN>). The container
@@ -15,7 +16,7 @@
  */
 import { Container, getContainer } from "@cloudflare/containers";
 import { Client } from "pg";
-import { AgentBrain } from "./agent";
+import { AgentBrain, audioDecisions } from "./agent";
 import { IntakeBrain } from "./intake";
 
 export { AgentBrain, IntakeBrain };
@@ -94,6 +95,9 @@ export interface Env {
   AGENT_WEEKLY_USD?: string;
   CF_ACCOUNT_ID?: string;
   CF_AIG_TOKEN?: string;
+
+  // Hume Audio Decisions (src/agent.ts audioDecisions): /audio-decisions answers 503 until set
+  HUME_API_KEY?: string;
 }
 
 /** Harbor holds its live hub in memory, so every request goes to one instance. */
@@ -168,6 +172,9 @@ export default {
       return githubHook(request, env);
     }
 
+    if (url.pathname === "/audio-decisions" && url.hostname === env.APEX_DOMAIN) {
+      return audioDecisions(request, env);
+    }
     if (url.pathname === "/_templates" && url.hostname === env.APEX_DOMAIN) return templatesRoute(request);
 
     if (url.pathname.startsWith("/_intake/") && url.hostname === env.APEX_DOMAIN) {
