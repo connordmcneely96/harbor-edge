@@ -96,6 +96,7 @@ CF_ACCOUNT_ID = "__CF_ACCOUNT_ID__"
 #   INTAKE_GH_TOKEN         fine-grained GitHub token (contents + issues on the repo) for intake
 #   X_CLIENT_SECRET         X app's OAuth 2.0 client secret (only for a confidential X app)
 #   GOOGLE_SA_JSON          Google service account key JSON, to append to the NotebookLM Doc
+#   NTFY_TOPIC              phone alerts: your ntfy topic name (long and unguessable); PUSHOVER_TOKEN / PUSHOVER_USER optional
 
 # Edge connection pooling for queries made *from the Worker*. The container
 # cannot use this binding: Hyperdrive only works inside the Workers runtime.

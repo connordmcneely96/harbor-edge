@@ -41,6 +41,7 @@ import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
 import type { Env } from "./worker";
 import { BudgetError, ROUTER_VERSION, extractJson, geminiPublic, route, weeklyCaps, workersAI, type Agent } from "./models";
+import { alertsLine, notify, type Alert } from "./notify";
 import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 
@@ -369,6 +370,9 @@ export class IntakeBrain extends DurableObject<Env> {
         log.push(`${job} failed: ${String(err)}`);
         console.error(JSON.stringify({ msg: `intake ${job} failed`, error: String(err) }));
       }
+      // 630T: a job that failed, or ran with errors, buzzes the phone once.
+      const errors = log.filter((l) => /\bfailed\b/i.test(l) && !/^approvals?:/i.test(l));
+      if (errors.length) await this.alert({ level: "high", title: `Harbor ${job} job had ${errors.length} error(s)`, body: errors.slice(0, 4).map((l) => `- ${l.slice(0, 200)}`).join("\n") });
       await this.ctx.storage.put(job === "weekly" ? "lastSprint" : "lastRun", { at: new Date(started).toISOString(), ms: Date.now() - started, log: log.slice(-40) });
       // A run started from chat reports back in that thread, so "no cards" always comes with a reason.
       const reply = job === "daily" ? await this.ctx.storage.get<{ spaceId: string; rootId: string }>("runReply") : undefined;
@@ -1484,7 +1488,22 @@ export class IntakeBrain extends DurableObject<Env> {
       this.standup().replace(/^\n?/, ""),
       `Cards waiting for ✅: ${n("posted")} · specs waiting for approval: ${n("spec")} · queued for a lane: ${n("queued")}. Lane limit ${this.maxOpenPerLane()}, daily intake cap ${this.dailyCap()}.`,
       await this.deployLine(),
+      alertsLine(this.env),
     ].filter(Boolean).join("\n");
+  }
+
+  /** Send a phone alert (630T). Never throws; the caller has already posted in Rowboat. */
+  private async alert(a: Alert): Promise<string[]> {
+    const sent = await notify(this.env, a);
+    if (sent.some((s) => s.includes("failed"))) console.error(JSON.stringify({ msg: "alert failed", sent }));
+    return sent;
+  }
+
+  /** "@LLD Agent alert test": proves the phone path end to end. */
+  async testAlert(who: string): Promise<string> {
+    const sent = await this.alert({ level: "normal", title: "Harbor test alert", body: `Sent by ${who} from Rowboat. If this reached your phone, alerts work.` });
+    if (!sent.length) return "📭 Phone alerts are off: add the NTFY_TOPIC secret in GitHub, then run Deploy Harbor.";
+    return sent.every((s) => s.endsWith("sent")) ? `📟 Test alert sent (${sent.join(", ")}). Check your phone.` : `🔴 Test alert: ${sent.join(", ")}.`;
   }
 
   /** "Not live yet" (637J): changes on Harbor's main since this Worker was deployed. Never throws. */
@@ -1597,6 +1616,9 @@ export class IntakeBrain extends DurableObject<Env> {
         const item = this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ?", row.item_id).toArray()[0];
         const ok = suite.conclusion === "success";
         await tell(item, `${ok ? "🟢 Checks passed" : `🔴 Checks ${suite.conclusion ?? "failed"}`} on [PR #${ref.number}](${row.url})${ok ? " — ready for review." : " — the builder or a person needs to look."}`);
+        await this.alert(ok
+          ? { level: "normal", title: `PR #${ref.number} ready for review`, body: `${String(item?.title ?? "A Harbor build")} passed its checks in ${repo.split("/")[1]}.`, url: String(row.url) }
+          : { level: "high", title: `Build checks ${suite.conclusion ?? "failed"}: PR #${ref.number}`, body: `${String(item?.title ?? "A Harbor build")} in ${repo.split("/")[1]} needs a look.`, url: String(row.url) });
       }
       return "ok";
     }
@@ -1608,6 +1630,7 @@ export class IntakeBrain extends DurableObject<Env> {
       // The run payload doesn't name its issue, so the alert goes to the digest channel.
       const space = await this.digestSpace();
       await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: `⚠️ A builder run in ${repo.split("/")[1]} ended **${run.conclusion}**: [${cell(run.name ?? "workflow")}](${run.html_url}). Check its log; the card stays open.`, actingMode: "direct" }).catch(() => {});
+      await this.alert({ level: "high", title: `Builder run ${run.conclusion} in ${repo.split("/")[1]}`, body: `${run.name ?? "A builder run"} ended ${run.conclusion}. The card stays open.`, url: run.html_url });
       return "ok";
     }
 
