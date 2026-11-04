@@ -6,7 +6,7 @@ url: "https://github.com/goodnight000/api-anything"
 source: web
 author: "github.com"
 captured: 2026-11-04
-status: approved
+status: building
 priority: P0
 wsjf: 10.8
 session: "[[S6]]"
@@ -15,8 +15,8 @@ lane: engine
 effort: M
 access: team
 data_class: public-source
-repo: "connordmcneely96/harbor-edge"
-issue: ""
+repo: "connordmcneely96/Nexus-Prime-AI-OS"
+issue: "https://github.com/connordmcneely96/Nexus-Prime-AI-OS/issues/31"
 pr: ""
 spec: "[[specs/spec-2026-11-04-integrate-api-anything-as-a-nexus-prime-adapter-for-website]]"
 tags: [harbor/source, harbor/web, session/S6]
