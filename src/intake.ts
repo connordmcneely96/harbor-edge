@@ -20,6 +20,7 @@
  * Routes (apex host; all but the X callback need ?key=HARBOR_INTERNAL_KEY):
  *   /_intake/status   /_intake/run   /_intake/sprint   /_intake/x/login   /_intake/x/callback
  *   /_intake/pause    /_intake/resume   (the same as "@agent pause" / "@agent resume" in Rowboat)
+ *   /_intake/craft    Craft Anything CLI: ?cmd=help, ?cmd=study%20<url>, or POST {"command": "…"} from MCP (src/craft-anything.ts)
  *
  * H1 loop (630T/630U/630V/630W): one Harbor ID rides on the card, the issue and every
  * status line; GitHub webhooks (/_github/hook, verified in worker.ts) post PR opened,
@@ -43,6 +44,7 @@ import type { Env } from "./worker";
 import { BudgetError, ROUTER_VERSION, extractJson, geminiPublic, route, weeklyCaps, workersAI, type Agent } from "./models";
 import { alertsLine, notify, type Alert } from "./notify";
 import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
+import { craftRoute } from "./craft-anything";
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 
 const INSTANCE = "harbor-primary";
@@ -477,6 +479,7 @@ export class IntakeBrain extends DurableObject<Env> {
       return page(on ? "Harbor paused" : "Harbor resumed", `<p>${text.replace(/</g, "&lt;")}</p>`);
     }
     if (url.pathname === "/_intake/x/login") return this.xLogin(page);
+    if (url.pathname === "/_intake/craft") return craftRoute(request, url);
     return new Response("Not found", { status: 404 });
   }
 
