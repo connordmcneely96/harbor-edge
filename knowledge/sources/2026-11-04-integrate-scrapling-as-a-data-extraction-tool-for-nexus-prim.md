@@ -6,7 +6,7 @@ url: "https://scrapling.readthedocs.io/en/latest/index.html"
 source: web
 author: "scrapling.readthedocs.io"
 captured: 2026-11-04
-status: carded
+status: spec
 priority: P0
 wsjf: 10.8
 session: "[[S6]]"
