@@ -6,7 +6,7 @@ url: "https://scrapling.readthedocs.io/en/latest/index.html"
 source: web
 author: "scrapling.readthedocs.io"
 captured: 2026-11-04
-status: spec
+status: approved
 priority: P0
 wsjf: 10.8
 session: "[[S6]]"
@@ -15,10 +15,10 @@ lane: engine
 effort: M
 access: team
 data_class: team-note
-repo: ""
+repo: "connordmcneely96/Nexus-Prime-AI-OS"
 issue: ""
 pr: ""
-spec: ""
+spec: "[[specs/spec-2026-11-04-integrate-scrapling-as-a-data-extraction-tool-for-nexus-prim]]"
 tags: [harbor/source, harbor/web, session/S6]
 ---
 
