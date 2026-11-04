@@ -15,7 +15,7 @@ lane: engine
 effort: M
 access: team
 data_class: public-source
-repo: "connordmcneely96/Nexus-Prime-AI-OS"
+repo: "connordmcneely96/harbor-edge"
 issue: ""
 pr: ""
 spec: "[[specs/spec-2026-11-04-integrate-api-anything-as-a-nexus-prime-adapter-for-website]]"
