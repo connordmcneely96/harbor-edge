@@ -1,11 +1,11 @@
 ---
 type: spec
-title: "Integrate Craft Anything reverse-engineering capabilities into NEXUS Prime"
+title: "Integrate Craft Anything reverse-engineering into NEXUS Prime"
 created: 2026-11-03
 source: "[[sources/2026-11-03-integrate-reverse-engineering-and-software-recreation-capabi]]"
 session: "[[S8]]"
 nodes: ["[[NP-FABRIC-REGISTRY]]", "[[NP-FABRIC-ADAPTER]]", "[[NP-FABRIC-CONFORM]]"]
-repo: "connordmcneely96/Nexus-Prime-AI-OS"
+repo: "connordmcneely96/harbor-edge"
 gate: "spec-gate-v1: warn"
 issue: ""
 status: approved
@@ -14,26 +14,25 @@ data_class: team-note
 tags: [harbor/spec]
 ---
 
-📝 **Spec draft — Integrate Craft Anything reverse-engineering capabilities into NEXUS Prime** · builds in **Nexus-Prime-AI-OS** · effort M
+📝 **Spec draft — Integrate Craft Anything reverse-engineering into NEXUS Prime** · builds in **harbor-edge** · effort M
 
-Add a basic reverse-engineering node to NEXUS Prime using Craft Anything's CLI and MCP tools, supporting the Study → Build → Check → Ready workflow.
+Add basic integration for reverse-engineering capabilities from Craft Anything into NEXUS Prime via CLI and MCP tools.
 
 **Acceptance criteria**
-- [ ] A new node NP-CRAFT-ANYTHING-REVERSE is added to architecture/nodes.yaml
-- [ ] The file shell/src/craft-anything.ts is created with a CLI wrapper for Craft Anything
-- [ ] A test file shell/test/craft-anything.test.ts is created with a mocked CLI command
-- [ ] The command 'npm run craft:analyze' runs without error and outputs 'Craft Anything CLI initialized'
+- [ ] A new file 'src/craft-anything.ts' is created with a basic CLI interface for reverse-engineering
+- [ ] A route '/_intake/craft' is added to handle CLI commands from MCP
+- [ ] The 'setup.sh' script includes the new 'craft-anything.ts' file in the Harbor container
+- [ ] A test script 'test-craft-anything.sh' is added to verify CLI command execution
 
 **Evidence the PR must attach**
-- Output of 'npm run craft:analyze' showing CLI initialization
-- Content of architecture/nodes.yaml with NP-CRAFT-ANYTHING-REVERSE entry
-- Test name shell/test/craft-anything.test.ts
+- Output from 'test-craft-anything.sh' showing successful CLI command execution
+- A PR comment with a link to the 'src/craft-anything.ts' file
+- A screenshot of the '/_intake/craft' route in the Harbor Worker logs
 
 **Out of scope**
 - WebAssembly integration
 - Full four-step process implementation
-- Browser-based reverse-engineering
-- Integration with Hume AI or Cloudflare Agents
+- AI agent integration beyond CLI
 
 **Source:** [GitHub - storytold/craft-anything: Craft Anything: understand how any software works, and ](https://github.com/storytold/craft-anything)
 
