@@ -6,7 +6,7 @@ url: "https://github.com/goodnight000/api-anything"
 source: web
 author: "github.com"
 captured: 2026-11-04
-status: carded
+status: spec
 priority: P0
 wsjf: 10.8
 session: "[[S6]]"
