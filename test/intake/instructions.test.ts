@@ -215,3 +215,21 @@ describe("talk to build (638F, part 2)", () => {
     assert.match(describeReading({ kind: "build", cardId: "c2", repos: [], all: true }, [{ id: "c2", title: "api-anything" }], repos), /draft a spec for \*\*api-anything\*\* in both repos\. Nothing is filed until you approve\./);
   });
 });
+
+describe("Harbor actions ping the phone (638H)", () => {
+  test("specs waiting are loud; filed issues are normal; titles from shared cards are shown", async () => {
+    const { brain } = makeBrain();
+    (brain as unknown as { env: Record<string, string> }).env.NTFY_TOPIC = "t";
+    const pings: { title: string; priority: string }[] = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (r: Request) => (pings.push({ title: r.headers.get("title") ?? "", priority: r.headers.get("priority") ?? "" }), new Response("ok"))) as typeof fetch;
+    try {
+      await brain.threadInstruction("root1", { kind: "build", all: true, now: false, text: "both" }, "Connor", "m");
+      assert.deepEqual(pings.map((p) => [p.title, p.priority]), [["Spec waiting for you: Nexus-Prime-AI-OS", "4"], ["Spec waiting for you: harbor-edge", "4"]]);
+      await brain.threadInstruction("root1", { kind: "approve", all: true, now: false, text: "approve both" }, "Connor", "m");
+      assert.deepEqual(pings.slice(2).map((p) => [p.title, p.priority]), [["Issue #101 filed in Nexus-Prime-AI-OS", "3"], ["Issue #102 filed in harbor-edge", "3"]]);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+});

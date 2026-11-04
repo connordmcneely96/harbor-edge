@@ -478,6 +478,7 @@ export default {
       if (response.ok && info?.action === "add" && info.emoji) {
         const [, spaceId, messageId] = reaction;
         ctx.waitUntil(env.INTAKE.get(env.INTAKE.idFromName("intake")).onReaction(spaceId!, messageId!, info.emoji).catch(() => {}));
+        ctx.waitUntil(activity(request, env, url, { kind: "reaction", spaceId: spaceId!, emoji: info.emoji }));
       }
       return response;
     }
@@ -490,6 +491,7 @@ export default {
       if (response.ok && info?.action === "add" && Number.isInteger(info.answerId)) {
         const [, spaceId, messageId] = vote;
         ctx.waitUntil(env.INTAKE.get(env.INTAKE.idFromName("intake")).onVote(spaceId!, messageId!, info.answerId!).catch(() => {}));
+        ctx.waitUntil(activity(request, env, url, { kind: "vote", spaceId: spaceId! }));
       }
       return response;
     }
@@ -503,8 +505,14 @@ export default {
     const mayMention =
       request.method === "POST" && (url.pathname === "/mcp" || /^\/v1\/spaces\/[^/]+\/messages$/.test(url.pathname));
     if (mayMention && env.AGENT_KEY && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
+      const posted = url.pathname !== "/mcp" ? ((await request.clone().json().catch(() => null)) as { threadRoot?: string } | null) : null;
       const response = await proxyToHarbor(request, env, url);
       if (response.ok) ctx.waitUntil(env.AGENT_BRAIN.get(env.AGENT_BRAIN.idFromName("brain")).kick().catch(() => {}));
+      if (response.ok && posted) {
+        const spaceId = url.pathname.split("/")[3]!;
+        const authorId = ((await response.clone().json().catch(() => null)) as { message?: { author?: { memberId?: string } } } | null)?.message?.author?.memberId;
+        ctx.waitUntil(activity(request, env, url, { kind: "message", spaceId, reply: !!posted.threadRoot, ...(authorId ? { authorId } : {}) }));
+      }
       return response;
     }
 
@@ -516,6 +524,24 @@ export default {
     await env.INTAKE.get(env.INTAKE.idFromName("intake")).schedule(event.cron === WEEKLY_CRON ? "weekly" : "daily");
   },
 } satisfies ExportedHandler<Env>;
+
+// ── Activity alerts (638H) ──────────────────────────────────────────────────
+// People's messages, replies, reactions and button taps pass through this Worker on their way to Rowboat.
+// After the response is sent, intake turns them into quiet phone pings (who and where, never what was said).
+// Harbor's own posts go straight to the container, so they never come back here as activity.
+async function activity(request: Request, env: Env, url: URL, ev: { kind: "message" | "reaction" | "vote"; spaceId: string; reply?: boolean; emoji?: string; authorId?: string }): Promise<void> {
+  try {
+    let authorId = ev.authorId;
+    if (!authorId) {
+      const me = new URL("/v1/me", url);
+      const res = await proxyToHarbor(new Request(me, { headers: request.headers }), env, me);
+      authorId = res.ok ? ((await res.json().catch(() => null)) as { member?: { id?: string } } | null)?.member?.id : undefined;
+    }
+    await env.INTAKE.get(env.INTAKE.idFromName("intake")).onActivity({ ...ev, ...(authorId ? { authorId } : {}) });
+  } catch {
+    /* alerts are best-effort; the person's action already went through */
+  }
+}
 
 // ── GitHub webhook (630T) ───────────────────────────────────────────────────
 //
@@ -1456,7 +1482,7 @@ import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
 import type { Env } from "./worker";
 import { BudgetError, ROUTER_VERSION, extractJson, geminiPublic, route, weeklyCaps, workersAI, type Agent } from "./models";
-import { alertsLine, notify, type Alert } from "./notify";
+import { alertChannels, alertsLine, notify, type Alert } from "./notify";
 import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
 import { craftRoute } from "./craft-anything";
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
@@ -1710,6 +1736,7 @@ export class IntakeBrain extends DurableObject<Env> {
   private captureReports: { spaceId: string; rootId: string; ids: string[] }[] = [];
   private unreadableIds: string[] = [];
   private promoting = new Set<string>();
+  private cache = new Map<string, { at: number; value: unknown }>();
   private plan: Plan | null = null;
 
   constructor(ctx: DurableObjectState<{}>, env: Env) {
@@ -2445,6 +2472,10 @@ export class IntakeBrain extends DurableObject<Env> {
       await this.postCardPoll(spaceId, root.id, c.id, card.proposal_title).catch((err) => log.push(`action buttons for ${c.id} failed: ${String(err).slice(0, 150)}`));
     }
     log.push(`rowboat: posted ${keep.length} card(s)`);
+    // 638H: a ping when cards land. Titles only for shared spaces (a private save stays private on the phone too).
+    if (keep.length && !toSpace) {
+      await this.alert({ level: "normal", title: `${keep.length} new card${keep.length === 1 ? "" : "s"} in #${await this.spaceName(spaceId)}`, body: keep.slice(0, 3).map((d) => `- ${d.card.proposal_title}`).join("\n"), url: this.webUrl() });
+    }
   }
 
   private async deliverRepo(done: { c: Candidate; card: Card; score: Score }[], log: string[]): Promise<void> {
@@ -2866,6 +2897,7 @@ export class IntakeBrain extends DurableObject<Env> {
         actingMode: "direct",
       }).catch(() => {});
       log.push(`promoted ${itemId} → #${issue.number}`);
+      if (!existing && !row.origin_space) await this.alert({ level: "normal", title: `Issue #${issue.number} filed in ${repo.split("/")[1]}`, body: `${spec.title}. The builder opens a PR next.`, url: issue.html_url });
       await this.gardenUpdate(itemId, "building", { repo, issue: issue.html_url });
     } catch (err) {
       log.push(`dispatch ${itemId} failed: ${String(err).slice(0, 200)}`);
@@ -2907,6 +2939,52 @@ export class IntakeBrain extends DurableObject<Env> {
       await this.deployLine(),
       alertsLine(this.env),
     ].filter(Boolean).join("\n");
+  }
+
+  /**
+   * People's activity in Rowboat (638H): a quiet ping per message, reply, reaction or button tap in a shared space.
+   * Who and where only, never what was said. Private spaces and DMs never ping. A burst in one space within
+   * 30 seconds becomes one ping with "+N more", so a busy thread doesn't buzz on every line.
+   */
+  async onActivity(ev: { kind: "message" | "reaction" | "vote"; spaceId: string; reply?: boolean; emoji?: string; authorId?: string }): Promise<string> {
+    if (!alertChannels(this.env).length) return "alerts off";
+    if (ev.authorId && ev.authorId === (await this.me().catch(() => ""))) return "Harbor itself";
+    const { spaces } = (await this.cached("spaces", () => this.harbor("GET", "/v1/spaces"))) as { spaces: { id: string; name: string; kind: string }[] };
+    const space = spaces.find((x) => x.id === ev.spaceId);
+    if (!space) return "unknown space";
+    if (space.kind === "direct" || this.privateSpaceNames().includes(squash(space.name))) return "private space";
+    const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; displayName: string }[] };
+    const who = members.find((m) => m.id === ev.authorId)?.displayName.split(" ")[0] ?? "Someone";
+    const key = `act:${ev.spaceId}`;
+    const last = (await this.ctx.storage.get<{ at: number; pending: number }>(key)) ?? { at: 0, pending: 0 };
+    if (Date.now() - last.at < 30_000) {
+      await this.ctx.storage.put(key, { at: last.at, pending: last.pending + 1 });
+      return "batched";
+    }
+    await this.ctx.storage.put(key, { at: Date.now(), pending: 0 });
+    const where = `#${space.name.replace(/^#/, "")}`;
+    const what = ev.kind === "reaction" ? `reacted ${ev.emoji ?? ""} in ${where}`.replace(/\s+/g, " ") : ev.kind === "vote" ? `tapped a button in ${where}` : `${ev.reply ? "replied" : "posted"} in ${where}`;
+    const more = last.pending ? ` (+${last.pending} more)` : "";
+    await this.alert({ level: "quiet", title: `${who} ${what}${more}`, body: "Open Rowboat to see it.", url: this.webUrl() });
+    return "sent";
+  }
+
+  private async cached(key: string, load: () => Promise<unknown>): Promise<unknown> {
+    const hit = this.cache.get(key);
+    if (hit && Date.now() - hit.at < 10 * 60_000) return hit.value;
+    const value = await load();
+    this.cache.set(key, { at: Date.now(), value });
+    return value;
+  }
+
+  private async spaceName(spaceId: string): Promise<string> {
+    const { spaces } = (await this.cached("spaces", () => this.harbor("GET", "/v1/spaces")).catch(() => ({ spaces: [] }))) as { spaces: { id: string; name: string }[] };
+    return (spaces.find((x) => x.id === spaceId)?.name ?? "team").replace(/^#/, "");
+  }
+
+  /** Where a ping opens: the Spaces web app if configured, else the team's Rowboat. */
+  private webUrl(): string {
+    return this.env.HARBOR_WEB_APP_URL || `https://${this.env.AGENT_ORG}.${this.env.APEX_DOMAIN}`;
   }
 
   /** Send a phone alert (630T). Never throws; the caller has already posted in Rowboat. */
@@ -3011,10 +3089,12 @@ export class IntakeBrain extends DurableObject<Env> {
       if (payload.action === "opened" || payload.action === "reopened" || payload.action === "ready_for_review") {
         this.ctx.storage.sql.exec("INSERT OR REPLACE INTO pulls (repo, pr, item_id, url, state, checks, head, updated_at) VALUES (?,?,?,?,?,?,?,?)", repo, pr.number, item.id, pr.html_url, "open", "", pr.head?.sha ?? "", Date.now());
         await tell(item, `🛠 ${link} opened: **${cell(pr.title)}** — waiting for checks and a review.`);
+        await this.alert({ level: "normal", title: `PR #${pr.number} opened in ${repo.split("/")[1]}`, body: `${pr.title}. Waiting for checks.`, url: pr.html_url });
       } else if (payload.action === "closed") {
         const state = pr.merged ? "merged" : "closed";
         this.ctx.storage.sql.exec("INSERT OR REPLACE INTO pulls (repo, pr, item_id, url, state, checks, head, updated_at) VALUES (?,?,?,?,?,COALESCE((SELECT checks FROM pulls WHERE repo = ? AND pr = ?), ''),?,?)", repo, pr.number, item.id, pr.html_url, state, repo, pr.number, pr.head?.sha ?? "", Date.now());
         await tell(item, pr.merged ? `✅ ${link} merged.` : `✗ ${link} closed without merging.`);
+        await this.alert({ level: pr.merged ? "normal" : "quiet", title: `PR #${pr.number} ${pr.merged ? "merged" : "closed"} in ${repo.split("/")[1]}`, body: pr.merged ? `${pr.title}. Run Deploy Harbor if it should go live.` : pr.title, url: pr.html_url });
         await this.gardenUpdate(String(item.id), pr.merged ? "built" : "closed", { pr: pr.html_url });
         await this.dispatchQueued([]); // a lane slot may have freed up
       }
@@ -3034,7 +3114,7 @@ export class IntakeBrain extends DurableObject<Env> {
         const ok = suite.conclusion === "success";
         await tell(item, `${ok ? "🟢 Checks passed" : `🔴 Checks ${suite.conclusion ?? "failed"}`} on [PR #${ref.number}](${row.url})${ok ? " — ready for review." : " — the builder or a person needs to look."}`);
         await this.alert(ok
-          ? { level: "normal", title: `PR #${ref.number} ready for review`, body: `${String(item?.title ?? "A Harbor build")} passed its checks in ${repo.split("/")[1]}.`, url: String(row.url) }
+          ? { level: "high", title: `PR #${ref.number} ready for review`, body: `${String(item?.title ?? "A Harbor build")} passed its checks in ${repo.split("/")[1]}.`, url: String(row.url) }
           : { level: "high", title: `Build checks ${suite.conclusion ?? "failed"}: PR #${ref.number}`, body: `${String(item?.title ?? "A Harbor build")} in ${repo.split("/")[1]} needs a look.`, url: String(row.url) });
       }
       return "ok";
@@ -3042,6 +3122,11 @@ export class IntakeBrain extends DurableObject<Env> {
 
     if (event === "workflow_run" && payload.action === "completed") {
       const run = payload.workflow_run as { name?: string; conclusion?: string; html_url?: string; event?: string };
+      if (/deploy/i.test(run.name ?? "") && run.conclusion && run.conclusion !== "skipped") {
+        const ok = run.conclusion === "success";
+        await this.alert({ level: ok ? "normal" : "high", title: ok ? `${run.name} finished: live` : `${run.name} ${run.conclusion}`, body: ok ? `${repo.split("/")[1]} is deployed.` : `${repo.split("/")[1]}: nothing new went live. Open the run.`, url: run.html_url });
+        return "ok";
+      }
       if (!run.conclusion || ["success", "skipped", "neutral"].includes(run.conclusion)) return "fine";
       if (!/claude/i.test(run.name ?? "")) return "not the builder";
       // The run payload doesn't name its issue, so the alert goes to the digest channel.
@@ -3280,6 +3365,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       })) as { message: { id: string } };
       await this.ctx.storage.put(`specpoll:${message.id}`, { itemId, answers } satisfies SpecPoll);
       log.push(`spec ${itemId}: ${gate.verdict}`);
+      if (!row.origin_space) await this.alert({ level: "high", title: gate.verdict === "fail" ? `Spec needs a revise: ${repo.split("/")[1]}` : `Spec waiting for you: ${repo.split("/")[1]}`, body: `${draft.title}. Approve, revise or drop it in the card's thread.`, url: this.webUrl() });
       await this.gardenUpdate(itemId, "spec");
     } finally {
       this.promoting.delete(`spec:${itemId}`);

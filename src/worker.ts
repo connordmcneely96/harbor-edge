@@ -196,6 +196,7 @@ export default {
       if (response.ok && info?.action === "add" && info.emoji) {
         const [, spaceId, messageId] = reaction;
         ctx.waitUntil(env.INTAKE.get(env.INTAKE.idFromName("intake")).onReaction(spaceId!, messageId!, info.emoji).catch(() => {}));
+        ctx.waitUntil(activity(request, env, url, { kind: "reaction", spaceId: spaceId!, emoji: info.emoji }));
       }
       return response;
     }
@@ -208,6 +209,7 @@ export default {
       if (response.ok && info?.action === "add" && Number.isInteger(info.answerId)) {
         const [, spaceId, messageId] = vote;
         ctx.waitUntil(env.INTAKE.get(env.INTAKE.idFromName("intake")).onVote(spaceId!, messageId!, info.answerId!).catch(() => {}));
+        ctx.waitUntil(activity(request, env, url, { kind: "vote", spaceId: spaceId! }));
       }
       return response;
     }
@@ -221,8 +223,14 @@ export default {
     const mayMention =
       request.method === "POST" && (url.pathname === "/mcp" || /^\/v1\/spaces\/[^/]+\/messages$/.test(url.pathname));
     if (mayMention && env.AGENT_KEY && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
+      const posted = url.pathname !== "/mcp" ? ((await request.clone().json().catch(() => null)) as { threadRoot?: string } | null) : null;
       const response = await proxyToHarbor(request, env, url);
       if (response.ok) ctx.waitUntil(env.AGENT_BRAIN.get(env.AGENT_BRAIN.idFromName("brain")).kick().catch(() => {}));
+      if (response.ok && posted) {
+        const spaceId = url.pathname.split("/")[3]!;
+        const authorId = ((await response.clone().json().catch(() => null)) as { message?: { author?: { memberId?: string } } } | null)?.message?.author?.memberId;
+        ctx.waitUntil(activity(request, env, url, { kind: "message", spaceId, reply: !!posted.threadRoot, ...(authorId ? { authorId } : {}) }));
+      }
       return response;
     }
 
@@ -234,6 +242,24 @@ export default {
     await env.INTAKE.get(env.INTAKE.idFromName("intake")).schedule(event.cron === WEEKLY_CRON ? "weekly" : "daily");
   },
 } satisfies ExportedHandler<Env>;
+
+// ── Activity alerts (638H) ──────────────────────────────────────────────────
+// People's messages, replies, reactions and button taps pass through this Worker on their way to Rowboat.
+// After the response is sent, intake turns them into quiet phone pings (who and where, never what was said).
+// Harbor's own posts go straight to the container, so they never come back here as activity.
+async function activity(request: Request, env: Env, url: URL, ev: { kind: "message" | "reaction" | "vote"; spaceId: string; reply?: boolean; emoji?: string; authorId?: string }): Promise<void> {
+  try {
+    let authorId = ev.authorId;
+    if (!authorId) {
+      const me = new URL("/v1/me", url);
+      const res = await proxyToHarbor(new Request(me, { headers: request.headers }), env, me);
+      authorId = res.ok ? ((await res.json().catch(() => null)) as { member?: { id?: string } } | null)?.member?.id : undefined;
+    }
+    await env.INTAKE.get(env.INTAKE.idFromName("intake")).onActivity({ ...ev, ...(authorId ? { authorId } : {}) });
+  } catch {
+    /* alerts are best-effort; the person's action already went through */
+  }
+}
 
 // ── GitHub webhook (630T) ───────────────────────────────────────────────────
 //
