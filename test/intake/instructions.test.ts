@@ -3,7 +3,7 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { instructionIntent, soundsLikeAction } from "../../src/agent.ts";
+import { checkReading, describeReading, instructionIntent, soundsLikeAction } from "../../src/agent.ts";
 import { IntakeBrain } from "../../src/intake.ts";
 
 const SELF = "LLD Agent";
@@ -160,5 +160,58 @@ describe("garden writes (no empty commits)", () => {
     assert.deepEqual(puts, []);
     await put("o/harbor-edge", "knowledge/sources/x.md", (prev) => prev!.replace("spec", "approved"), "Garden: x → approved");
     assert.deepEqual(puts, ["/repos/o/harbor-edge/contents/knowledge/sources/x.md"]);
+  });
+});
+
+describe("talk to build (638F, part 2)", () => {
+  const addCard = (db: InstanceType<typeof DatabaseSync>, id: string, title: string) => {
+    const spec = { title, kind: "feature", lane: "engine", priority: "P1", session: "S8", node_ids: [], effort: "S", description: "x", reuse: "build", source: "https://example.com/" + id,
+      acceptance: ["`npm test` passes the new test file for this card", "`npm run check` exits 0 after the change"], evidence: ["npm test output"] };
+    db.prepare("INSERT INTO items (id, source, url, title, author, created_at, status, priority, card, spec, space_id, root_id, message_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
+      .run(id, "web", spec.source, title, "x", Date.now() + 1, "posted", "P1", "{}", JSON.stringify(spec), "team", "root1", "card-" + id);
+  };
+
+  test("the card's buttons offer “Build in both”, and tapping it drafts a spec in each repo", async () => {
+    const { brain, issues, said } = makeBrain();
+    const posts: { poll?: { answers: { text: string }[] } }[] = [];
+    Object.assign(brain, { harbor: async (_m: string, _p: string, body: { poll?: { answers: { text: string }[] } }) => (posts.push(body), { message: { id: "poll1" }, member: { id: "agent" } }) });
+    const b = brain as unknown as { postCardPoll: (s: string, r: string, id: string, t: string) => Promise<void>; actOnVote: (p: unknown, a: number, l: string[]) => Promise<void>; ctx: { storage: { get: (k: string) => Promise<unknown> } } };
+    await b.postCardPoll("team", "root1", "url:https://github.com/storytold/craft-anything", "Craft Anything");
+    assert.deepEqual(posts[0]!.poll!.answers.map((a) => a.text), ["Build in Nexus-Prime-AI-OS", "Build in harbor-edge", "Build in both", "Skip"]);
+    const poll = await b.ctx.storage.get("poll:poll1");
+    Object.assign(brain, { harbor: async () => ({ message: { id: "m" }, member: { id: "agent" } }) });
+    await b.actOnVote(poll, 3, []);
+    const summary = said.at(-1)!;
+    assert.match(summary, /📝 Nexus-Prime-AI-OS: spec drafted/);
+    assert.match(summary, /📝 harbor-edge: spec drafted/);
+    assert.equal(issues.length, 0, "a vote drafts specs; filing still needs approval");
+  });
+
+  test("with several cards, a word from the title picks the card; otherwise it asks", async () => {
+    const { brain, db } = makeBrain();
+    addCard(db, "url:https://github.com/goodnight000/api-anything", "Integrate api-anything as a NEXUS Prime adapter");
+    const vague = await brain.threadInstruction("root1", { kind: "build", all: true, now: false, text: "build it in both" }, "Connor", "m");
+    assert.match(vague, /This thread has 2 cards: \*\*1\.\*\* Craft Anything · \*\*2\.\*\* Integrate api-anything/);
+    const picked = await brain.threadInstruction("root1", { kind: "build", all: true, now: false, text: "build the api-anything one in both" }, "Connor", "m");
+    assert.match(picked, /📝 Nexus-Prime-AI-OS: spec drafted/);
+    const rows = db.prepare("SELECT id, status, sibling_of FROM items WHERE id LIKE '%api-anything%' ORDER BY created_at").all() as { status: string; sibling_of: string | null }[];
+    assert.deepEqual(rows.map((r) => r.status), ["spec", "spec"]);
+    const craft = db.prepare("SELECT status FROM items WHERE id = 'url:https://github.com/storytold/craft-anything'").get() as { status: string };
+    assert.equal(craft.status, "posted", "the other card is untouched");
+  });
+
+  test("the model's reading is checked: it can only build or revise listed cards in listed repos", () => {
+    const cards = [{ n: 1, id: "c1" }, { n: 2, id: "c2" }];
+    const repos = [NEXUS, EDGE];
+    assert.deepEqual(checkReading({ action: "build", card: 2, repos: "all" }, cards, repos), { kind: "build", cardId: "c2", repos: [], all: true });
+    assert.deepEqual(checkReading({ action: "build", card: 1, repos: ["harbor-edge"] }, cards, repos), { kind: "build", cardId: "c1", repos: [EDGE], all: false });
+    assert.equal(checkReading({ action: "approve", card: 1 }, cards, repos), null, "never approves");
+    assert.equal(checkReading({ action: "deploy", card: 1 }, cards, repos), null);
+    assert.equal(checkReading({ action: "build", card: 7, repos: "all" }, cards, repos), null, "unknown card");
+    assert.equal(checkReading({ action: "build", card: 1, repos: ["ll-cockpit"] }, cards, repos), null, "unknown repo");
+    assert.equal(checkReading({ action: "revise", card: 1, feedback: "" }, cards, repos), null);
+    assert.deepEqual(checkReading({ action: "build" }, [{ n: 1, id: "only" }], repos), { kind: "build", cardId: "only", repos: [], all: false });
+    assert.equal(checkReading("not json", cards, repos), null);
+    assert.match(describeReading({ kind: "build", cardId: "c2", repos: [], all: true }, [{ id: "c2", title: "api-anything" }], repos), /draft a spec for \*\*api-anything\*\* in both repos\. Nothing is filed until you approve\./);
   });
 });

@@ -99,7 +99,7 @@ type Spec = {
 };
 type Msg = { id: string; author: { memberId: string }; body: string; offset: number; reactions?: { emoji: string; memberIds: string[] }[]; poll?: { votes?: { answerId: number; memberIds: string[] }[] } };
 /** A card's action poll: answer n (1-based) builds in answers[n-1], or skips the card. */
-type CardPoll = { itemId: string; answers: (string | "skip")[] };
+type CardPoll = { itemId: string; answers: (string | "skip" | "all")[] };
 /** A spec draft's buttons (635A): approve (only when the gate allows), revise, drop. */
 type SpecPoll = { itemId: string; answers: ("approve" | "revise" | "drop")[] };
 type SpecDraft = { draft: Draft; gate: GateResult; repo: string; at: number };
@@ -1991,22 +1991,49 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
    * Typed instructions in a card's thread (638F): build in one repo or several, draft specs, approve them,
    * "now" to file as soon as the gate passes. The result lines are what actually happened, never a promise.
    */
-  async threadInstruction(rootId: string, ins: { kind: "build" | "approve"; all: boolean; now: boolean; text: string }, who: string, memberId: string): Promise<string> {
+  async threadInstruction(rootId: string, ins: { kind: "build" | "approve"; all: boolean; now: boolean; text: string; cardId?: string }, who: string, memberId: string): Promise<string> {
     const rows = this.ctx.storage.sql.exec("SELECT * FROM items WHERE root_id = ? AND status IN ('posted','queued','spec','approved','promoted') ORDER BY created_at", rootId).toArray();
     if (!rows.length) return "There's no waiting card in this thread. Open a 📥 Daily intake thread and ask there, or tap 🔨 under the card.";
     if (await this.paused()) return "⏸ Harbor is paused, so nothing was built or approved. Say resume first.";
     const unknown = this.unknownRepo(ins.text);
     if (unknown) return `\`${unknown}\` isn't a build repo. Choose: ${this.buildRepos().map((r) => r.split("/")[1]).join(", ")}.`;
-    const primaries = rows.filter((r) => !r.sibling_of);
-    if (primaries.length > 1) return `This thread has ${primaries.length} cards. Tap **🔨 Build in …** under the one you want, or say **approve <ID>** with the ID from the card's last line.`;
-    const base = primaries[0]!;
-    const family = rows.filter((r) => r.id === base.id || r.sibling_of === base.id);
-    const target = (r: Record<string, unknown>) => (this.buildRepos().includes(String(r.target_repo ?? "")) ? String(r.target_repo) : this.repo());
+    const base = this.pickCard(rows, ins.text, ins.cardId);
+    if (typeof base === "string") return base;
     const named = ins.all ? this.buildRepos() : this.reposIn(ins.text);
     const footer = /\b(deploy|merge)\b/i.test(ins.text) ? "\nMerging and deploying stay with a person: tap Merge on the PR, then Deploy Harbor." : "";
+    return (await this.actOnCard(String(base.id), named, ins, who, memberId)) + footer;
+  }
 
-    // Which items this instruction is about: one per named repo (adding a sibling for a repo the card isn't aimed at yet),
-    // or, with no repo named, every live item of this card.
+  /** Which card a typed instruction is about: the only one, the one named by ID, or the one whose title words it uses. */
+  private pickCard(rows: Record<string, unknown>[], text: string, cardId?: string): Record<string, unknown> | string {
+    const primaries = rows.filter((r) => !r.sibling_of);
+    if (cardId) return primaries.find((r) => r.id === cardId) ?? "I couldn't find that card in this thread.";
+    if (primaries.length === 1) return primaries[0]!;
+    // Score each card by the title words only it has ("api-anything", "craft"), so a word two cards share decides nothing.
+    const t = ` ${text.toLowerCase().replace(/[^a-z0-9-]+/g, " ")} `;
+    const words = primaries.map((r) => titleWords(String(r.title)));
+    const scores = words.map((ws, i) => ws.filter((w) => words.every((o, k) => k === i || !o.includes(w)) && t.includes(` ${w} `)).length);
+    const best = Math.max(...scores);
+    if (best > 0 && scores.filter((x) => x === best).length === 1) return primaries[scores.indexOf(best)]!;
+    return `This thread has ${primaries.length} cards: ${primaries.map((r, n) => `**${n + 1}.** ${cell(String(r.title)).slice(0, 70)}`).join(" · ")}. Say which one by a word from its title (e.g. "build the ${firstWord(String(primaries[0]!.title))} one in both"), or tap 🔨 under it.`;
+  }
+
+  /** Cards in a thread, numbered, for the agent to read a free-form request against. */
+  threadCards(rootId: string): { n: number; id: string; title: string; status: string; repo: string }[] {
+    return this.ctx.storage.sql.exec("SELECT * FROM items WHERE root_id = ? AND sibling_of IS NULL AND status IN ('posted','queued','spec','approved','promoted') ORDER BY created_at", rootId).toArray()
+      .map((r, i) => ({ n: i + 1, id: String(r.id), title: String(r.title), status: String(r.status), repo: this.repoOf(String(r.id)) }));
+  }
+
+  /**
+   * Act on one card (638F): one item per named repo (a sibling for a repo it isn't aimed at yet), or every live item of
+   * the card when none is named. Shared by typed instructions, the "Build in both" button and the agent's reading of a request.
+   */
+  private async actOnCard(baseId: string, named: string[], ins: { kind: "build" | "approve"; all?: boolean; now: boolean; text: string }, who: string, memberId: string): Promise<string> {
+    const base = this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ?", baseId).toArray()[0];
+    if (!base) return "That card is gone.";
+    const family = this.ctx.storage.sql.exec("SELECT * FROM items WHERE (id = ? OR sibling_of = ?) AND status IN ('posted','queued','spec','approved','promoted') ORDER BY created_at", baseId, baseId).toArray();
+    const target = (r: Record<string, unknown>) => (this.buildRepos().includes(String(r.target_repo ?? "")) ? String(r.target_repo) : this.repo());
+
     let ids: string[];
     if (named.length) {
       ids = [];
@@ -2028,24 +2055,24 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
 
     const waitingSpecs = ids.filter((id) => this.statusOf(id) === "spec");
     if (ins.kind === "approve" && waitingSpecs.length > 1 && !ins.all && !named.length && !/\b(them|these|those)\b/i.test(ins.text)) {
-      return `This thread has ${waitingSpecs.length} specs waiting (${waitingSpecs.map((id) => this.repoOf(id)).join(", ")}). Say **approve both** to file them all, or tap ✅ under the one you mean.`;
+      return `This card has ${waitingSpecs.length} specs waiting (${waitingSpecs.map((id) => this.repoOf(id)).join(", ")}). Say **approve both** to file them all, or tap ✅ under the one you mean.`;
     }
 
     const lines: string[] = [];
     for (const id of ids) {
       const status = this.statusOf(id);
       if (status === "posted" || status === "queued") {
-        this.ctx.storage.sql.exec("UPDATE items SET approved_by = ? WHERE id = ?", `${who} (typed)`, id);
+        this.ctx.storage.sql.exec("UPDATE items SET approved_by = ? WHERE id = ?", memberId ? `${who} (typed)` : who, id);
         const log: string[] = [];
         await this.requestBuild(id, log);
-        lines.push(ins.now ? await this.approveLine(id, memberId, who, true) : this.stateLine(id, log));
-      } else if (status === "spec" && (ins.kind === "approve" || ins.now || !named.length)) {
+        lines.push(ins.now && memberId ? await this.approveLine(id, memberId, who, true) : this.stateLine(id, log));
+      } else if (status === "spec" && memberId && (ins.kind === "approve" || ins.now || !named.length)) {
         lines.push(await this.approveLine(id, memberId, who, ins.now));
       } else {
         lines.push(this.stateLine(id, []));
       }
     }
-    return lines.join("\n") + footer;
+    return lines.join("\n");
   }
 
   private statusOf(itemId: string): string {
@@ -2086,6 +2113,14 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     return `${repo}: ${String(r.status)}${log.length ? ` (${log.join("; ")})` : ""}.`;
   }
 
+  /** Re-draft the waiting spec(s) of one card with a person's notes (the agent's reading of "make it smaller", 638F). */
+  async reviseCard(cardId: string, feedback: string, who: string): Promise<string> {
+    const specs = this.ctx.storage.sql.exec("SELECT id, title FROM items WHERE (id = ? OR sibling_of = ?) AND status = 'spec'", cardId, cardId).toArray();
+    if (!specs.length) return "That card has no spec waiting. Ask me to build it first.";
+    for (const r of specs) await this.draftSpec(String(r.id), `${feedback} (from ${who})`, []);
+    return `✏️ Re-drafting ${specs.length === 1 ? "the spec" : `${specs.length} specs`} for **${cell(String(specs[0]!.title))}** with your notes.`;
+  }
+
   /** "@LLD Agent revise: only the route, no UI" in a thread with one waiting spec. */
   async reviseInThread(rootId: string, feedback: string, who: string): Promise<string> {
     const rows = this.ctx.storage.sql.exec("SELECT id, title FROM items WHERE root_id = ? AND status = 'spec'", rootId).toArray();
@@ -2100,13 +2135,14 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   /** Under each card: one-tap buttons "🔨 Build in <repo>" per build repo, plus "⏭ Skip". */
   private async postCardPoll(spaceId: string, rootId: string, itemId: string, title: string): Promise<void> {
     const repos = this.buildRepos().slice(0, 8);
-    const answers: CardPoll["answers"] = [...repos, "skip"];
-    const labels = answers.map((a) => (a === "skip" ? "Skip" : `Build in ${a.split("/")[1]}`.slice(0, 55)));
+    // 638F: one tap to build in every repo ("both" with two), each gets its own spec, issue and PR.
+    const answers: CardPoll["answers"] = [...repos, ...(repos.length > 1 ? (["all"] as const) : []), "skip"];
+    const labels = answers.map((a) => (a === "skip" ? "Skip" : a === "all" ? (repos.length === 2 ? "Build in both" : `Build in all ${repos.length} repos`) : `Build in ${a.split("/")[1]}`.slice(0, 55)));
     const question = `Build "${title.slice(0, 200)}"?`;
     const { message } = (await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, {
       threadRoot: rootId,
       body: `${question}\n${labels.map((l, i) => `${i + 1}. ${l}`).join("\n")}`,
-      poll: { question, answers: labels.map((text, i) => ({ text, emoji: answers[i] === "skip" ? "⏭️" : "🔨" })), durationHours: 21 * 24 },
+      poll: { question, answers: labels.map((text, i) => ({ text, emoji: answers[i] === "skip" ? "⏭️" : answers[i] === "all" ? "🛠️" : "🔨" })), durationHours: 21 * 24 },
       actingMode: "direct",
     })) as { message: { id: string } };
     await this.ctx.storage.put(`poll:${message.id}`, { itemId, answers } satisfies CardPoll);
@@ -2142,6 +2178,12 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       await this.gardenUpdate(poll.itemId, "skipped");
       await this.say(String(item.space_id), String(item.root_id), `⏭️ Skipped **${cell(String(item.title))}**.`);
       return void log.push(`skipped ${poll.itemId} by vote`);
+    }
+    if (choice === "all") {
+      if (await this.paused()) return void (await this.say(String(item.space_id), String(item.root_id), `⏸ Harbor is paused. **${cell(String(item.title))}** will build in every repo after someone says resume.`));
+      const reply = await this.actOnCard(String(item.id), this.buildRepos(), { kind: "build", now: false, text: "" }, "card vote", "");
+      await this.say(String(item.space_id), String(item.root_id), reply);
+      return void log.push(`build-all ${poll.itemId} by vote`);
     }
     if (!this.buildRepos().includes(choice)) return;
     this.ctx.storage.sql.exec("UPDATE items SET target_repo = ? WHERE id = ?", choice, poll.itemId);
@@ -2462,3 +2504,15 @@ export function notLiveLine(deployedAt: string | undefined, commits: MainCommit[
   if (!waiting.length) return `🟢 Live: every merged change is deployed (last deploy ${when}).`;
   return `📌 Not live yet (merged after the ${when} deploy): ${waiting.map(commitLabel).join(" · ")}. Run Deploy Harbor to ship ${waiting.length === 1 ? "it" : "them"}.`;
 }
+
+/** Title words too common to pick a card by. */
+const COMMON = new Set(["build", "integrate", "integration", "nexus", "prime", "harbor", "agent", "agents", "using", "based", "system", "feature", "support", "adapter", "into", "their", "about", "tools", "workflow"]);
+/** A title's distinctive words: hyphenated names kept whole plus their parts, 4+ letters, common words dropped. */
+function titleWords(title: string): string[] {
+  const out = new Set<string>();
+  for (const tok of title.toLowerCase().match(/[a-z0-9][a-z0-9-]*/g) ?? []) {
+    for (const w of [tok, ...tok.split("-")]) if (w.length >= 4 && !COMMON.has(w)) out.add(w);
+  }
+  return [...out];
+}
+const firstWord = (title: string) => titleWords(title).find((w) => !w.includes("-")) ?? "first";
