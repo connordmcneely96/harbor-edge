@@ -32,6 +32,7 @@ import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
 import type { Env } from "./worker";
 import { BudgetError, route, workersAI } from "./models";
+import type { IntakeBrain } from "./intake";
 
 const INSTANCE = "harbor-primary";
 const THREAD_WINDOW = 40;
@@ -121,6 +122,46 @@ export function cardIntent(body: string, selfName = ""): { kind: "build"; repo?:
   const m = text.match(/^(?:please |go ahead and |let'?s )?(?:build|ship|approve|dispatch) (?:this|it)(?: one| card)?(?: (?:in|to|on|into) (?:the )?([\w./ -]+?)(?: repo)?)?$/);
   if (!m) return null;
   return m[1] ? { kind: "build", repo: m[1].trim().replace(/\s+/g, "-") } : { kind: "build" };
+}
+
+/**
+ * What a person asks for in a card's thread, in their own words (638F). Pinned code decides,
+ * never the model, so the same words always do the same thing. Superset of cardIntent:
+ *   "apply this to both Nexus and harbor-edge", "give me specs for both", "build them now",
+ *   "approve", "approve both", "skip this", "revise: …".
+ * Questions ("should we build this?") and holds ("don't build yet") are left to conversation.
+ */
+export type Instruction =
+  | { kind: "build"; all: boolean; now: boolean; text: string }
+  | { kind: "approve"; all: boolean; now: boolean; text: string }
+  | { kind: "skip" }
+  | { kind: "revise"; feedback: string };
+
+export function instructionIntent(body: string, selfName = ""): Instruction | null {
+  const raw = withoutSelf(body, selfName).replace(/https?:\/\/\S+/g, " ").trim();
+  const rev = raw.match(/^(?:please )?revise(?: (?:the |this |both )?specs?)?[:,]?\s+([\s\S]{3,})$/i);
+  if (rev) return { kind: "revise", feedback: rev[1]!.trim().slice(0, 1000) };
+  const t = raw.toLowerCase().replace(/[`*_~]/g, " ").replace(/\s+/g, " ").trim();
+  if (!t) return null;
+  if (/\b(don'?t|do not|not yet|no need|hold off|hold on|wait|stop|cancel|never ?mind)\b/.test(t)) return null;
+  if (/\?\s*$/.test(t) && /^(should|shall|would it|is|are|does|do we|do you think|what|why|how|which|when|where|who)\b/.test(t)) return null;
+  const bare = t.replace(/[.!]+$/, "").trim();
+  if (/^(?:please )?(?:skip|drop) (?:this|it|them|both)(?: one| card| cards)?$/.test(bare)) return { kind: "skip" };
+  const all = /\b(both|all (?:the )?(?:repos|repositories|specs|cards)|each repo|every repo|all of them|them all)\b/.test(t);
+  const now = /\b(now|asap|right away|immediately|priority|urgent|today)\b/.test(t);
+  const plural = all || /\b(them|these|those)\b/.test(t);
+  if (/^(?:yes[, ]*|ok(?:ay)?[, ]*)?(?:please )?(?:approve[ds]?|lgtm|looks good|ship (?:it|them)|go ahead|do it|green ?light)\b/.test(bare) && !/\bspecs? (?:draft|for)\b/.test(bare)) {
+    return { kind: "approve", all: plural, now, text: raw };
+  }
+  const build = /\b(build|builds|built|building|ship|dispatch|apply|applied|implement|kick off)\b/.test(t)
+    || (/\bspecs?\b/.test(t) && /\b(draft|give|write|make|create|need|want|start)\b/.test(t));
+  return build ? { kind: "build", all: plural && all, now, text: raw } : null;
+}
+
+/** Sounds like a request for an action, but didn't parse: answer with the words that work, not with the model. */
+export function soundsLikeAction(body: string, selfName = ""): boolean {
+  const t = withoutSelf(body, selfName).toLowerCase();
+  return /\b(build|built|ship|dispatch|approve|deploy|merge|prioriti[sz]e|priority|sprint|backlog|move (?:it|this|them)|assign|kick off|file (?:it|the issue))\b/.test(t);
 }
 
 /** "save this", "save this link", "🔖", "my share link", "share link". */
@@ -241,8 +282,18 @@ export class AgentBrain extends DurableObject<Env> {
         if (action === "audio" || nb?.kind === "audio") return void (await say(await intake.notebookAudio(nb?.kind === "audio" ? nb.instructions : text, spaceId, threadRootId)));
         return void (await say(await intake.askNotebook(nb?.kind === "ask" ? nb.question : text, spaceId, threadRootId, who)));
       }
-      // 2) Plain words in a digest thread: "build this in harbor edge", "skip this".
-      const intent = cardIntent(inv.trigger.body, selfName);
+      // 2) Typed instructions in a card's thread (638F): "build this in both", "give me specs for both",
+      //    "build them now", "approve both". Pinned parsing; the reply lists what actually happened.
+      const ins = action === "chat" ? instructionIntent(inv.trigger.body, selfName)
+        : action === "build" ? ({ kind: "build", all: false, now: false, text: pickedRepo ?? "" } as const) : null;
+      if (ins && (ins.kind === "build" || ins.kind === "approve") && inv.trigger.authorId !== (await this.self()).id) {
+        await this.loadNames();
+        const who = this.names.get(inv.trigger.authorId) ?? "someone";
+        await this.report(inv.id, { state: "working", activity: "Acting on your instruction" });
+        return void (await say(await intake.threadInstruction(threadRootId, ins, who, inv.trigger.authorId)));
+      }
+      // Plain words in a digest thread: "build this in harbor edge", "skip this".
+      const intent = ins?.kind === "skip" || ins?.kind === "revise" ? ins : cardIntent(inv.trigger.body, selfName);
       if (intent?.kind === "revise") {
         await this.loadNames();
         return void (await say(await intake.reviseInThread(threadRootId, intent.feedback, this.names.get(inv.trigger.authorId) ?? "someone")));
@@ -287,6 +338,10 @@ export class AgentBrain extends DurableObject<Env> {
       }
 
       await this.report(inv.id, { state: "working", activity: "Reading the thread" });
+      // Asked for an action in words Harbor didn't recognise: say which words work instead of letting the model improvise.
+      if (soundsLikeAction(inv.trigger.body, selfName) && (await intake.threadHasWork(threadRootId))) {
+        return void (await say(await this.actionHelp(intake)));
+      }
       const me = await this.self();
       const thread = (await this.harbor(
         "GET",
@@ -312,6 +367,9 @@ export class AgentBrain extends DurableObject<Env> {
         "Be direct and useful: answer the question, propose next steps, draft text, break work into sprint tasks, or summarize the thread when asked.",
         "Keep replies short enough to read on a phone unless asked for detail. Use Markdown lists and headings sparingly.",
         "Never invent facts about the team's work; if something isn't in the thread, say what you'd need.",
+        "You cannot take actions. You can't start or approve builds, draft or file specs, change priorities, move cards, update boards, schedule work or notify anyone: Harbor's code does those only when a person taps a button or types the exact words below.",
+        "So never say you did, started, moved, filed, updated, scheduled, prioritised or will do anything, and never report a status (in progress, active, assigned) that isn't written in the thread by Harbor itself.",
+        "If someone asks for an action, tell them the words that do it, in a card's thread: \"build this in <repo>\", \"build this in both\", \"build it now\", \"approve\", \"approve both\", \"revise: <notes>\", \"skip this\"; anywhere: \"status\", \"run intake\", \"pause\", \"resume\".",
         "Don't write @mentions of people; just use their names.",
       ].join("\n");
 
@@ -326,6 +384,19 @@ export class AgentBrain extends DurableObject<Env> {
       console.error(JSON.stringify({ msg: "agent invocation failed", invocation: inv.id, error: String(err) }));
       await this.report(inv.id, { state: "failed", error: String(err).slice(0, 900) }).catch(() => {});
     }
+  }
+
+  /** The words that act, with the real repo names. Deterministic: no model, no promises. */
+  private async actionHelp(intake: DurableObjectStub<IntakeBrain>): Promise<string> {
+    const repos = (await intake.buildRepos()).map((r: string) => r.split("/")[1]).join(", ");
+    return [
+      "I didn't act on that: I only act on these words in a card's thread.",
+      "- **build this in <repo>**, or **build this in both** · drafts a spec per repo",
+      "- **build it now** · drafts the spec and files it if the spec gate passes",
+      "- **approve** / **approve both** · files the waiting spec(s)",
+      "- **revise: <what to change>** · **skip this**",
+      `Build repos: ${repos}. Merging and deploying stay with a person.`,
+    ].join("\n");
   }
 
   /** The composer's pick-lists for this agent (Rowboat invocation options): re-sent only when they change. */
