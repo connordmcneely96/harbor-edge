@@ -6,7 +6,7 @@ url: "https://github.com/storytold/craft-anything"
 source: web
 author: "github.com"
 captured: 2026-11-03
-status: spec
+status: approved
 priority: P1
 wsjf: 7.8
 session: "[[S8]]"
@@ -15,10 +15,10 @@ lane: engine
 effort: M
 access: team
 data_class: team-note
-repo: ""
+repo: "connordmcneely96/Nexus-Prime-AI-OS"
 issue: ""
 pr: ""
-spec: ""
+spec: "[[specs/spec-2026-11-03-integrate-reverse-engineering-and-software-recreation-capabi]]"
 tags: [harbor/source, harbor/web, session/S8]
 ---
 
