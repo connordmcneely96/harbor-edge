@@ -1365,6 +1365,7 @@ cat > src/intake.ts <<'HARBOR_EOF'
  * Routes (apex host; all but the X callback need ?key=HARBOR_INTERNAL_KEY):
  *   /_intake/status   /_intake/run   /_intake/sprint   /_intake/x/login   /_intake/x/callback
  *   /_intake/pause    /_intake/resume   (the same as "@agent pause" / "@agent resume" in Rowboat)
+ *   /_intake/craft    Craft Anything CLI: ?cmd=help, ?cmd=study%20<url>, or POST {"command": "…"} from MCP (src/craft-anything.ts)
  *
  * H1 loop (630T/630U/630V/630W): one Harbor ID rides on the card, the issue and every
  * status line; GitHub webhooks (/_github/hook, verified in worker.ts) post PR opened,
@@ -1388,6 +1389,7 @@ import type { Env } from "./worker";
 import { BudgetError, ROUTER_VERSION, extractJson, geminiPublic, route, weeklyCaps, workersAI, type Agent } from "./models";
 import { alertsLine, notify, type Alert } from "./notify";
 import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
+import { craftRoute } from "./craft-anything";
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 
 const INSTANCE = "harbor-primary";
@@ -1822,6 +1824,7 @@ export class IntakeBrain extends DurableObject<Env> {
       return page(on ? "Harbor paused" : "Harbor resumed", `<p>${text.replace(/</g, "&lt;")}</p>`);
     }
     if (url.pathname === "/_intake/x/login") return this.xLogin(page);
+    if (url.pathname === "/_intake/craft") return craftRoute(request, url);
     return new Response("Not found", { status: 404 });
   }
 
@@ -4564,6 +4567,164 @@ export async function notify(env: NotifyEnv, a: Alert, send: (r: Request) => Pro
 export function alertsLine(env: NotifyEnv): string {
   const ch = alertChannels(env);
   return ch.length ? `📟 Phone alerts on: ${ch.join(" + ")}.` : "📭 Phone alerts off: add the NTFY_TOPIC secret and deploy.";
+}
+HARBOR_EOF
+
+cat > src/craft-anything.ts <<'HARBOR_EOF'
+// Craft Anything slice (GOAL #45, session S8; nodes NP-FABRIC-REGISTRY / ADAPTER / CONFORM).
+// Idea from https://github.com/storytold/craft-anything: study how software works from the outside
+// (clean room: only what any visitor sees), then craft your own. This is the "Study" step only, as a
+// tiny CLI that MCP clients (or a phone browser) reach through /_intake/craft (HARBOR_INTERNAL_KEY).
+// Build / Check / Ready, WebAssembly and agent integration are out of scope for now.
+//
+// Commands:  help  |  study <https-url>
+
+export const CRAFT_VERSION = "craft-cli-v1";
+
+/** What `study` reports. Only public, outside-visible facts; never anything behind a login. */
+export interface CraftStudy {
+  url: string;
+  status: number;
+  contentType: string;
+  server: string | null;
+  title: string | null;
+  description: string | null;
+  generator: string | null;
+  scripts: number;
+  stylesheets: number;
+  links: number;
+  forms: number;
+  hints: string[];
+}
+
+export interface CraftResult {
+  ok: boolean;
+  version: string;
+  command: string;
+  output?: string;
+  study?: CraftStudy;
+  error?: string;
+}
+
+const HELP = [
+  `craft (${CRAFT_VERSION}): study how software works from the outside, clean room.`,
+  "  help              this text",
+  "  study <url>       fetch a public https page and report its visible structure",
+].join("\n");
+
+const MAX_BYTES = 512 * 1024;
+
+/** Framework / platform fingerprints visible in a page's HTML or headers. */
+const HINTS: [string, RegExp][] = [
+  ["next.js", /__NEXT_DATA__|\/_next\//],
+  ["nuxt", /__NUXT__|\/_nuxt\//],
+  ["react", /data-reactroot|react-dom/],
+  ["vue", /data-v-[0-9a-f]{6,}|vue(\.runtime)?(\.global)?(\.prod)?\.js/],
+  ["svelte", /svelte-[a-z0-9]{5,}|__sveltekit/],
+  ["angular", /ng-version=/],
+  ["astro", /astro-island|data-astro-/],
+  ["wordpress", /wp-content\/|wp-includes\//],
+  ["webassembly", /\.wasm\b/],
+  ["service-worker", /serviceWorker\.register/],
+];
+
+/** Splits a command line into words; "double quotes" keep spaces. */
+export function parseCommand(line: string): string[] {
+  return [...line.matchAll(/"([^"]*)"|(\S+)/g)].map((m) => m[1] ?? m[2] ?? "");
+}
+
+const pick = (html: string, re: RegExp): string | null => {
+  const v = html.match(re)?.[1]?.replace(/\s+/g, " ").trim();
+  return v ? v.slice(0, 300) : null;
+};
+const count = (html: string, re: RegExp) => (html.match(re) ?? []).length;
+
+/** Pure: turns a page's HTML and headers into a study. */
+export function studyHtml(url: string, status: number, headers: Headers, html: string): CraftStudy {
+  const head = [...headers].map(([k, v]) => `${k}: ${v}`).join("\n");
+  const hints = HINTS.filter(([, re]) => re.test(html) || re.test(head)).map(([name]) => name);
+  const powered = headers.get("x-powered-by");
+  if (powered) hints.push(`x-powered-by: ${powered.slice(0, 60)}`);
+  return {
+    url,
+    status,
+    contentType: headers.get("content-type") ?? "",
+    server: headers.get("server"),
+    title: pick(html, /<title[^>]*>([\s\S]*?)<\/title>/i),
+    description: pick(html, /<meta[^>]+name=["']description["'][^>]+content=["']([^"']*)["']/i),
+    generator: pick(html, /<meta[^>]+name=["']generator["'][^>]+content=["']([^"']*)["']/i),
+    scripts: count(html, /<script\b/gi),
+    stylesheets: count(html, /<link\b[^>]*rel=["']?stylesheet/gi),
+    links: count(html, /<a\b[^>]*href=/gi),
+    forms: count(html, /<form\b/gi),
+    hints,
+  };
+}
+
+/** Only public https URLs on a named host; no IP literals, localhost or internal names. */
+export function publicUrl(raw: string): URL | null {
+  let u: URL;
+  try { u = new URL(raw); } catch { return null; }
+  if (u.protocol !== "https:" || u.username || u.password) return null;
+  const host = u.hostname.toLowerCase();
+  if (!host.includes(".") || host === "localhost" || /\.(local|internal|localhost)$/.test(host)) return null;
+  if (/^[\d.]+$/.test(host) || host.startsWith("[")) return null;
+  return u;
+}
+
+async function readCapped(res: Response): Promise<string> {
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  while (size < MAX_BYTES) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    size += value.byteLength;
+  }
+  await reader.cancel().catch(() => {});
+  const all = new Uint8Array(Math.min(size, MAX_BYTES));
+  let at = 0;
+  for (const c of chunks) {
+    const part = c.subarray(0, all.length - at);
+    all.set(part, at);
+    at += part.length;
+    if (at >= all.length) break;
+  }
+  return new TextDecoder().decode(all);
+}
+
+/** Runs one CLI command. `fetcher` is injectable so tests stay offline. */
+export async function runCraft(line: string, fetcher: typeof fetch = fetch): Promise<CraftResult> {
+  const [cmd = "help", ...args] = parseCommand(line.trim());
+  const base = { version: CRAFT_VERSION, command: cmd };
+  if (cmd === "help" || cmd === "--help") return { ...base, ok: true, output: HELP };
+  if (cmd === "study") {
+    const target = args[0] ? publicUrl(args[0]) : null;
+    if (!target) return { ...base, ok: false, error: "study needs a public https URL, e.g. study https://example.com" };
+    try {
+      const res = await fetcher(target.toString(), { redirect: "follow", headers: { "user-agent": `harbor-craft/${CRAFT_VERSION}`, accept: "text/html,*/*;q=0.5" } });
+      const html = await readCapped(res);
+      return { ...base, ok: true, study: studyHtml(target.toString(), res.status, res.headers, html) };
+    } catch (err) {
+      return { ...base, ok: false, error: `fetch failed: ${String(err).slice(0, 200)}` };
+    }
+  }
+  return { ...base, ok: false, error: `unknown command "${cmd}". Try: help` };
+}
+
+/** The route body: GET ?cmd=… or POST {"command": "…"} (what an MCP tool sends). */
+export async function craftRoute(request: Request, url: URL, fetcher: typeof fetch = fetch): Promise<Response> {
+  let line = url.searchParams.get("cmd") ?? "";
+  if (request.method === "POST") {
+    const body = (await request.json().catch(() => null)) as { command?: unknown } | null;
+    if (!body || typeof body.command !== "string") return Response.json({ ok: false, version: CRAFT_VERSION, error: 'POST {"command": "…"}' }, { status: 400 });
+    line = body.command;
+  }
+  const result = await runCraft(line.slice(0, 2000), fetcher);
+  console.log(JSON.stringify({ route: "/_intake/craft", command: result.command, ok: result.ok }));
+  return Response.json(result, { status: result.ok ? 200 : 400 });
 }
 HARBOR_EOF
 
