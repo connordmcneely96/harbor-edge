@@ -6,7 +6,7 @@ url: "https://lld-team.spaces.leadershiplegacydigital.com/s/01M5VCZ41W4EZC60J0RF
 source: web
 author: "lld-team.spaces.leadershiplegacydigital.com"
 captured: 2026-11-04
-status: spec
+status: approved
 priority: P2
 wsjf: 5
 session: ""
@@ -15,10 +15,10 @@ lane: ui
 effort: S
 access: team
 data_class: team-note
-repo: ""
+repo: "connordmcneely96/Nexus-Prime-AI-OS"
 issue: ""
 pr: ""
-spec: ""
+spec: "[[specs/spec-2026-11-04-implement-media-error-handling-and-link-validation]]"
 tags: [harbor/source, harbor/web]
 ---
 
