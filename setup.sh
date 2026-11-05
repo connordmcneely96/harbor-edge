@@ -290,6 +290,7 @@ cat > src/worker.ts <<'HARBOR_EOF'
  *   /_github/hook  GitHub webhook (HMAC-verified) → intake posts PR/check status to the card's thread
  *   /audio-decisions  audio + questions (multipart, Bearer HARBOR_INTERNAL_KEY) → Hume Audio Decisions (src/agent.ts)
  *   /_templates    GET, apex only: AI template library metadata (static JSON, answered by the Worker)
+ *   /api/bots[/:id]  apex only: wrong HTTP method → 405 + Allow (src/http-method-validation.ts); else → container
  *
  * Harbor picks the org from the hostname (<slug>.<APEX_DOMAIN>). The container
  * sees the request arrive on localhost, so the Worker stamps X-Forwarded-Host
@@ -300,6 +301,7 @@ import { Container, getContainer } from "@cloudflare/containers";
 import { Client } from "pg";
 import { AgentBrain, audioDecisions } from "./agent";
 import { IntakeBrain } from "./intake";
+import { validateMethod } from "./http-method-validation";
 
 export { AgentBrain, IntakeBrain };
 
@@ -459,6 +461,11 @@ export default {
     if (denied) return denied;
 
     if (url.pathname === "/_edge/db") return dbProbe(request, env);
+
+    if (url.hostname === env.APEX_DOMAIN) {
+      const notAllowed = validateMethod(url.pathname, request.method);
+      if (notAllowed) return notAllowed;
+    }
 
     if (url.pathname === "/_github/hook" && request.method === "POST" && url.hostname === env.APEX_DOMAIN) {
       return githubHook(request, env);
@@ -777,6 +784,49 @@ async function verifyAccessJwt(token: string, env: Env): Promise<void> {
   if (!aud.includes(env.ACCESS_AUD)) throw new Error("audience mismatch");
   if (!claims.exp || claims.exp < now) throw new Error("token expired");
   if (claims.nbf && claims.nbf > now + 60) throw new Error("token not yet valid");
+}
+HARBOR_EOF
+
+cat > src/http-method-validation.ts <<'HARBOR_EOF'
+/**
+ * HTTP method validation for the edge's API routes (issue #59).
+ *
+ * Each known route lists the methods it accepts. A request on a known route with any
+ * other method gets 405 Method Not Allowed and an `Allow` header (RFC 9110 §15.5.6).
+ * Unknown paths and allowed methods return null, so the caller carries on unchanged
+ * (the container's Response is never touched, AGENTS.md rule 4).
+ */
+
+export interface MethodRule {
+  /** Matches the URL pathname; a trailing slash is ignored. */
+  pattern: RegExp;
+  /** Upper-case methods the route accepts. HEAD goes with GET; OPTIONS keeps CORS preflight working. */
+  allow: readonly string[];
+}
+
+export const METHOD_RULES: readonly MethodRule[] = [
+  { pattern: /^\/api\/bots$/, allow: ["GET", "HEAD", "OPTIONS"] },
+  { pattern: /^\/api\/bots\/[^/]+$/, allow: ["GET", "HEAD", "OPTIONS"] },
+];
+
+/** The allowed methods for a pathname, or null when no rule covers it. */
+export function allowedMethods(pathname: string, rules: readonly MethodRule[] = METHOD_RULES): readonly string[] | null {
+  const path = pathname.length > 1 ? pathname.replace(/\/+$/, "") : pathname;
+  return rules.find((r) => r.pattern.test(path))?.allow ?? null;
+}
+
+/** A 405 Response when `method` isn't allowed on a known route; otherwise null. */
+export function validateMethod(
+  pathname: string,
+  method: string,
+  rules: readonly MethodRule[] = METHOD_RULES,
+): Response | null {
+  const allow = allowedMethods(pathname, rules);
+  if (!allow || allow.includes(method.toUpperCase())) return null;
+  return Response.json(
+    { error: "method_not_allowed", method: method.toUpperCase(), allow },
+    { status: 405, headers: { Allow: allow.join(", ") } },
+  );
 }
 HARBOR_EOF
 
