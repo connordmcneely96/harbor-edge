@@ -6,7 +6,7 @@ url: "https://2026-11-04-1700-destiny-trailer.md"
 source: web
 author: "2026-11-04-1700-destiny-trailer.md"
 captured: 2026-11-04
-status: carded
+status: spec
 priority: P0
 wsjf: 10
 session: "[[S6]]"
