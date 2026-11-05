@@ -82,6 +82,7 @@ NOTEBOOK_BRIDGE = "off"
 NOTEBOOK_TITLE = "Harbor"
 PRIVATE_SPACES = ""
 KNOWLEDGE_MCP_URL = ""
+WEB_DOMAIN = ""
 CF_ACCOUNT_ID = "__CF_ACCOUNT_ID__"
 
 # Secrets, set with `wrangler secret put` or `wrangler secret bulk` and never kept in this file:

@@ -5,12 +5,32 @@
 //   - links harbor-theme.css last in <head>, so it overrides the app's own tokens
 //   - names the tab "Harbor" with the Harbor mark as its icon
 // Fails loudly if an entry doesn't look like Rowboat's web.html, so a Rowboat upgrade can't silently drop the look.
-import { copyFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const FILES = ["harbor-theme.css", "harbor-night.js", "harbor-mark.svg"];
+
+/** The Harbor app's settings, from deploy config: where its Bridge data lives and which Rowboat org it opens. */
+export function appConfig(env) {
+  const apex = (env.APEX_DOMAIN || "").trim();
+  const org = (env.AGENT_ORG || "").trim();
+  if (!/^[a-z0-9.-]+$/i.test(apex) || !/^[a-z0-9-]+$/i.test(org)) throw new Error("APEX_DOMAIN and AGENT_ORG are needed for the Harbor app");
+  return `window.HARBOR = ${JSON.stringify({ api: `https://${org}.${apex}`, org })};\n`;
+}
+
+/** 634D: the Harbor app at /harbor/ on the same site, so it shares the Rowboat sign-in. */
+export function installApp(dist, env) {
+  const src = join(HERE, "..", "harbor-app");
+  const out = join(dist, "harbor");
+  mkdirSync(out, { recursive: true });
+  const files = readdirSync(src).filter((f) => /\.(html|css|js|webmanifest)$/.test(f));
+  for (const f of files) copyFileSync(join(src, f), join(out, f));
+  writeFileSync(join(out, "config.js"), appConfig(env));
+  if (!files.includes("index.html")) throw new Error("harbor-app has no index.html");
+  return `Harbor app installed at /harbor/ (${files.length + 1} files)`;
+}
 
 export function applyToHtml(html) {
   if (!/<head>/i.test(html) || !/<\/head>/i.test(html)) throw new Error("no <head> in the built page");
@@ -39,4 +59,5 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   }
   if (!n) throw new Error("no web.html or index.html in dist");
   console.log(`Harbor look applied to ${n} page(s)`);
+  console.log(installApp(dist, process.env));
 }

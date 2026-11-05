@@ -1,0 +1,10 @@
+{
+  "name": "Harbor",
+  "short_name": "Harbor",
+  "start_url": "/harbor/",
+  "scope": "/harbor/",
+  "display": "standalone",
+  "background_color": "#0b1822",
+  "theme_color": "#0b1822",
+  "icons": [{ "src": "/harbor-mark.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
+}

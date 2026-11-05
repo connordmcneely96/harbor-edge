@@ -1557,6 +1557,59 @@ export class IntakeBrain extends DurableObject<Env> {
     return `▶️ Resumed (was paused by ${was.by} since ${was.at}).${Number(waiting) ? ` ${waiting} queued build(s) will dispatch as lanes free up.` : ""}`;
   }
 
+  // ── Bridge (634D / 638D): the read-only data behind the Harbor app's home screen ────────────
+
+  private bridgeCache: { at: number; data: Record<string, unknown> } | null = null;
+
+  /**
+   * Everything the Harbor app's home screen shows, from Harbor's own records. Read-only: nothing here approves, files,
+   * merges or deploys. Signed-in members only (worker.ts checks the Rowboat session first). Cached 30 seconds.
+   * Every number names its source; anything Harbor doesn't know yet is null, and the app shows a placeholder.
+   */
+  async bridge(): Promise<Record<string, unknown>> {
+    if (this.bridgeCache && Date.now() - this.bridgeCache.at < 30_000) return this.bridgeCache.data;
+    const q = (sql: string, ...a: unknown[]) => this.ctx.storage.sql.exec(sql, ...a).toArray();
+    const n = (status: string) => Number(q("SELECT COUNT(*) AS n FROM items WHERE status = ?", status)[0]?.n ?? 0);
+    const org = this.env.AGENT_ORG ?? "";
+    const thread = (r: Record<string, unknown>) => (r.space_id && r.root_id ? `/${org}/s/${r.space_id}/t/${r.root_id}` : null);
+    const item = (r: Record<string, unknown>) => {
+      const card = JSON.parse(String(r.card ?? "{}")) as { proposal_title?: string; lane?: string; read?: string; milestone?: string };
+      return {
+        id: trackerId(String(r.id)), title: String(card.proposal_title || r.title || ""), priority: String(r.priority ?? ""),
+        lane: card.lane ?? null, session: card.milestone ?? null, read: card.read ?? null, link: thread(r),
+        issue: r.issue ? `https://github.com/${String(r.issue_repo ?? this.repo())}/issues/${r.issue}` : null,
+      };
+    };
+    const decide = [
+      ...q("SELECT * FROM items WHERE status = 'spec' ORDER BY created_at DESC LIMIT 8").map((r) => ({ kind: "spec", ...item(r) })),
+      ...q("SELECT * FROM items WHERE status = 'posted' ORDER BY wsjf DESC, created_at DESC LIMIT 12").map((r) => ({ kind: "card", ...item(r) })),
+    ];
+    const building = q("SELECT * FROM items WHERE status = 'promoted' ORDER BY created_at DESC LIMIT 6").map(item);
+    const pulls = q("SELECT pr, url, state, repo, updated_at FROM pulls ORDER BY updated_at DESC LIMIT 6").map((p) => ({ pr: Number(p.pr), url: String(p.url), state: String(p.state), repo: String(p.repo).split("/")[1], at: Number(p.updated_at) || null }));
+    const day = Date.now() - 86_400_000;
+    const spend = this.spendReport();
+    const used = Object.values(spend).reduce((a, x) => a + x.usd, 0);
+    const cap = Object.values(spend).reduce((a, x) => a + x.cap, 0);
+    const lanes = await Promise.all((["engine", "ui"] as Lane[]).map(async (l) => [l, await this.openInLane(l).catch(() => null)] as const));
+    const deploy = await this.deployLine().catch((err) => `🔴 ${String(err).slice(0, 80)}`);
+    const paused = await this.paused();
+    const last = await this.ctx.storage.get<{ at: string; kind: string; outcome: string }>("act:last");
+    const data = {
+      at: new Date().toISOString(),
+      paused: paused ? { by: paused.by, at: paused.at } : null,
+      queue: { cards: n("posted"), specs: n("spec"), queued: n("queued"), source: "Harbor intake" },
+      lanes: { ...Object.fromEntries(lanes), limit: this.maxOpenPerLane(), source: "GitHub issues" },
+      review: { open: Number(q("SELECT COUNT(*) AS n FROM pulls WHERE state = 'open'")[0]?.n ?? 0), mergedToday: Number(q("SELECT COUNT(*) AS n FROM pulls WHERE state = 'merged' AND updated_at > ?", day)[0]?.n ?? 0), source: "GitHub pull requests" },
+      spend: { usd: Math.round(used * 100) / 100, cap: Math.round(cap * 100) / 100, perAgent: spend, source: "AI Gateway, metered by Harbor (this ISO week)" },
+      deploy: { line: deploy, at: this.env.CF_VERSION_METADATA?.timestamp ?? null, source: "Cloudflare version + GitHub main" },
+      alerts: { channels: alertChannels(this.env), lastActivity: last ?? null, source: "Harbor notify" },
+      sprints: { line: await this.sprintsLine(), source: "Nexus Sprints (knowledge-mcp)" },
+      decide, building, pulls,
+    };
+    this.bridgeCache = { at: Date.now(), data };
+    return data;
+  }
+
   /** One-line status for "@agent status". */
   async statusLine(): Promise<string> {
     const p = await this.paused();

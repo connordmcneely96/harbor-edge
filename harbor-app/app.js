@@ -1,0 +1,137 @@
+// Harbor Bridge (634D): the home screen of the Harbor app, per Kurt's J.A.R.V.I.S. spec v2 (638A).
+// Read-only. Every number comes from GET <org host>/api/v1/bridge, which answers signed-in members only; anything
+// Harbor doesn't know shows "—", never a made-up value. Decisions stay in Rowboat threads (✅ ✏️ ✗).
+// No inline script (the page's CSP forbids it) and no innerHTML with data: text goes in through textContent.
+
+const CFG = (typeof window !== "undefined" && window.HARBOR) || {};
+const $ = (id) => document.getElementById(id);
+const STORE = "harbor-bridge-last";
+const READ = { video: "🎬 video", page: "📄 page", post: "𝕏 post", "note-only": "📝 note only", blocked: "📭 unread" };
+
+function set(id, text) { const el = $(id); if (el) { el.textContent = text; el.classList.remove("skel"); } }
+function hhmm(d) { return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; }
+function money(n) { return n == null ? "—" : `$${Number(n).toFixed(2)}`; }
+function ago(ms) {
+  if (!ms) return "";
+  const m = Math.round((Date.now() - ms) / 60000);
+  return m < 60 ? `${m}m ago` : m < 2880 ? `${Math.round(m / 60)}h ago` : `${Math.round(m / 1440)}d ago`;
+}
+
+/** Harbor's own schedule (src/intake.ts): daily intake 13:00 UTC, sprint proposal Mondays 01:00 UTC. */
+export function nextEvents(now = new Date()) {
+  const at = (days, h) => { const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + days, h)); return d; };
+  let intake = at(0, 13); if (intake <= now) intake = at(1, 13);
+  const toMon = (8 - now.getUTCDay()) % 7;
+  let proposal = at(toMon, 1); if (proposal <= now) proposal = at(toMon + 7, 1);
+  return [{ name: "Daily intake", at: intake }, { name: "Sprint proposal", at: proposal }].sort((a, b) => a.at - b.at);
+}
+
+function tick() {
+  const now = new Date();
+  set("clk", hhmm(now));
+  const [first] = nextEvents(now);
+  const days = Math.floor((first.at - now) / 86_400_000);
+  set("next", `NEXT · ${first.name.toUpperCase()} ${days >= 1 ? `IN ${days}D` : "AT " + hhmm(first.at)}`);
+}
+
+function row(list, { href, tag, tagClass, title, meta }) {
+  const li = document.createElement("li");
+  const el = document.createElement(href ? "a" : "div");
+  el.className = "glass row";
+  if (href) { el.href = href; if (/^https?:/.test(href)) { el.target = "_blank"; el.rel = "noopener"; } }
+  const t = document.createElement("span"); t.className = `tag ${tagClass || ""}`; t.textContent = tag;
+  const h = document.createElement("span"); h.className = "title"; h.textContent = title;
+  const m = document.createElement("span"); m.className = "meta";
+  for (const part of meta.filter(Boolean)) { const s = document.createElement("span"); s.textContent = part; m.append(s); }
+  el.append(t, h, m); li.append(el); list.append(li);
+}
+function empty(list, text) { const li = document.createElement("li"); li.className = "empty"; li.textContent = text; list.append(li); }
+
+export function render(d, { stale = false } = {}) {
+  const online = $("online");
+  online.className = `online ${stale ? "off" : "on"}`;
+  online.querySelector("span").textContent = stale ? "OFFLINE" : d.paused ? "PAUSED" : "ONLINE";
+
+  const live = /^🟢/.test(d.deploy?.line || "");
+  const notLive = /^📌/.test(d.deploy?.line || "") ? ((d.deploy.line.split(": ")[1] || "").split(". Run")[0].split(" · ").length) : 0;
+  set("m-deploy", d.deploy?.at ? hhmm(new Date(d.deploy.at)) : "—");
+  set("m-deploy-s", live ? "all live" : notLive ? `${notLive} not live` : d.deploy?.line ? "check" : " ");
+  const eng = d.lanes?.engine, ui = d.lanes?.ui;
+  const runs = eng == null && ui == null ? null : (eng || 0) + (ui || 0);
+  set("m-runs", runs == null ? "—" : String(runs));
+  set("m-runs-s", runs == null ? " " : "building");
+  set("m-spend", money(d.spend?.usd));
+  $("m-spend-bar").style.width = d.spend?.cap ? `${Math.min(100, (100 * d.spend.usd) / d.spend.cap).toFixed(0)}%` : "0";
+  set("m-review", d.review ? String(d.review.open) : "—");
+  set("m-review-s", d.review ? `${d.review.mergedToday} merged today` : " ");
+
+  const [first, second] = nextEvents();
+  set("n-cal-v", first.name);
+  set("n-cal-s", `${hhmm(first.at)} · then ${second.name.toLowerCase()}`);
+  const toDecide = (d.queue?.cards || 0) + (d.queue?.specs || 0);
+  set("n-task-v", d.queue ? (toDecide ? `${toDecide} to decide` : "Queue clear ✅") : "—");
+  set("n-task-s", d.queue ? `${d.queue.queued} queued for a lane` : " ");
+  set("n-ana-v", d.spend ? `${money(d.spend.usd)} / ${money(d.spend.cap)}` : "—");
+  set("n-ana-s", "AI spend this week");
+  const b = d.building || [];
+  set("n-flow-v", b.length ? `🛠 ${b.length} building` : "Nothing building");
+  set("n-flow-s", b[0] ? `${b[0].id} · ${b[0].lane || "engine"}` : d.queue?.queued ? `${d.queue.queued} waiting` : " ");
+
+  set("g-queue", d.queue ? `${d.queue.cards + d.queue.specs} waiting` : "—");
+  set("g-lanes", d.lanes ? `E ${eng ?? "?"}/${d.lanes.limit} · U ${ui ?? "?"}/${d.lanes.limit}` : "—");
+  set("g-alerts", d.paused ? "⏸ Paused" : d.alerts?.channels?.length ? d.alerts.channels.join(" + ") : "Off");
+
+  const dl = $("decide-rows"); dl.replaceChildren();
+  for (const x of d.decide || []) {
+    row(dl, {
+      href: x.link, tag: x.kind === "spec" ? "SPEC" : x.priority || "CARD", tagClass: x.kind === "spec" ? "spec" : x.priority,
+      title: x.title || "(untitled)", meta: [x.id, x.lane ? `${x.lane} lane` : "", x.session || "", READ[x.read] || ""],
+    });
+  }
+  if (!dl.children.length) empty(dl, "Queue clear ✅ Nothing waiting on you.");
+
+  const bl = $("building-rows"); bl.replaceChildren();
+  for (const x of b) row(bl, { href: x.issue || x.link, tag: "🛠", title: x.title, meta: [x.id, x.lane ? `${x.lane} lane` : ""] });
+  if (!bl.children.length) empty(bl, d.queue?.queued ? `Nothing building. ${d.queue.queued} queued for a lane.` : "Nothing building.");
+  const pl = $("pull-rows"); pl.replaceChildren();
+  for (const p of d.pulls || []) row(pl, { href: p.url, tag: p.state.toUpperCase(), tagClass: p.state, title: `${p.repo} #${p.pr}`, meta: [ago(p.at)] });
+  if (!pl.children.length) empty(pl, "No pull requests yet.");
+
+  const sl = $("spend-rows"); sl.replaceChildren();
+  for (const [agent, s] of Object.entries(d.spend?.perAgent || {})) {
+    row(sl, { tag: `${Math.round(s.cap ? (100 * s.usd) / s.cap : 0)}%`, title: agent, meta: [`${money(s.usd)} of ${money(s.cap)}`, `${s.calls} calls`] });
+  }
+  if (!sl.children.length) empty(sl, "No AI spend recorded this week.");
+  set("deploy-line", d.deploy?.line || "");
+  set("sprints-line", d.sprints?.line || "");
+  set("asof", `${stale ? "Offline · " : ""}as of ${hhmm(new Date(d.at))}${d.you ? ` · ${d.you}` : ""}`);
+  $("app").setAttribute("aria-busy", "false");
+}
+
+async function load() {
+  if (!CFG.api) { set("asof", "Harbor app isn't configured (config.js)."); return; }
+  try {
+    const res = await fetch(`${CFG.api}/api/v1/bridge`, { credentials: "include", headers: { accept: "application/json" } });
+    if (res.status === 401) { $("gate").hidden = false; set("asof", "Signed out"); return; }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const d = await res.json();
+    $("gate").hidden = true;
+    try { localStorage.setItem(STORE, JSON.stringify(d)); } catch { /* storage off: fine */ }
+    render(d);
+  } catch {
+    let last = null;
+    try { last = JSON.parse(localStorage.getItem(STORE) || "null"); } catch { /* none */ }
+    if (last) render(last, { stale: true });
+    else set("asof", "Can't reach Harbor. Retrying…");
+  }
+}
+
+if (typeof document !== "undefined" && document.getElementById("app")) {
+  for (const id of ["m-deploy", "m-runs", "m-spend", "m-review", "n-cal-v", "n-task-v", "n-ana-v", "n-flow-v"]) $(id)?.classList.add("skel");
+  if (CFG.org) $("open-rowboat").href = `/${CFG.org}`;
+  $("dock").addEventListener("submit", (e) => e.preventDefault());
+  $("orb").addEventListener("click", () => { const o = $("orb"); o.classList.add("live"); setTimeout(() => o.classList.remove("live"), 3300); });
+  tick(); setInterval(tick, 15_000);
+  load(); setInterval(load, 30_000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });
+}
