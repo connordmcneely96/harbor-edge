@@ -1,6 +1,7 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { allowedMethods, validateMethod } from "../src/http-method-validation.ts";
+import { validateMethod as validateMethodEntry } from "../src/method-validator.ts";
 import worker from "../src/worker.ts";
 
 const env = { APEX_DOMAIN: "harbor.example.com" };
@@ -18,7 +19,22 @@ describe("validateMethod (unit)", () => {
     const res = validateMethod("/api/bots", "POST");
     assert.equal(res?.status, 405);
     assert.equal(res.headers.get("allow"), "GET, HEAD, OPTIONS");
-    assert.deepEqual(await res.json(), { error: "method_not_allowed", method: "POST", allow: ["GET", "HEAD", "OPTIONS"] });
+    assert.deepEqual(await res.json(), {
+      error: "method_not_allowed",
+      message: "Method not allowed",
+      method: "POST",
+      allow: ["GET", "HEAD", "OPTIONS"],
+    });
+  });
+  test("src/method-validator.ts exposes the same validateMethod (issue #68)", () => {
+    assert.equal(validateMethodEntry, validateMethod);
+  });
+  test("/api/test: POST → 405 'Method not allowed', GET/HEAD/OPTIONS → carry on", async () => {
+    const res = validateMethodEntry("/api/test", "POST");
+    assert.equal(res?.status, 405);
+    assert.equal(res.headers.get("allow"), "GET, HEAD, OPTIONS");
+    assert.equal((await res.json()).message, "Method not allowed");
+    for (const m of ["GET", "HEAD", "OPTIONS"]) assert.equal(validateMethodEntry("/api/test", m), null);
   });
   test("DELETE /api/bots/:id → 405", () => {
     assert.equal(validateMethod("/api/bots/123", "DELETE")?.status, 405);
@@ -53,6 +69,12 @@ describe("worker wiring (apex host)", () => {
       const res = await call(u);
       assert.notEqual(res.status, 405);
     }
+  });
+  test("POST https://<apex>/api/test → 405 'Method not allowed'; GET passes through", async () => {
+    const res = await call("https://harbor.example.com/api/test", { method: "POST" });
+    assert.equal(res.status, 405);
+    assert.equal((await res.json()).message, "Method not allowed");
+    assert.notEqual((await call("https://harbor.example.com/api/test")).status, 405);
   });
   test("org subdomains are left to Harbor", async () => {
     const res = await call("https://acme.harbor.example.com/api/bots", { method: "POST" });

@@ -17,6 +17,7 @@ export interface MethodRule {
 export const METHOD_RULES: readonly MethodRule[] = [
   { pattern: /^\/api\/bots$/, allow: ["GET", "HEAD", "OPTIONS"] },
   { pattern: /^\/api\/bots\/[^/]+$/, allow: ["GET", "HEAD", "OPTIONS"] },
+  { pattern: /^\/api\/test$/, allow: ["GET", "HEAD", "OPTIONS"] },
 ];
 
 /** The allowed methods for a pathname, or null when no rule covers it. */
@@ -34,7 +35,7 @@ export function validateMethod(
   const allow = allowedMethods(pathname, rules);
   if (!allow || allow.includes(method.toUpperCase())) return null;
   return Response.json(
-    { error: "method_not_allowed", method: method.toUpperCase(), allow },
+    { error: "method_not_allowed", message: "Method not allowed", method: method.toUpperCase(), allow },
     { status: 405, headers: { Allow: allow.join(", ") } },
   );
 }
