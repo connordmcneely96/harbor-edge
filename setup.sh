@@ -869,6 +869,7 @@ export interface MethodRule {
 export const METHOD_RULES: readonly MethodRule[] = [
   { pattern: /^\/api\/bots$/, allow: ["GET", "HEAD", "OPTIONS"] },
   { pattern: /^\/api\/bots\/[^/]+$/, allow: ["GET", "HEAD", "OPTIONS"] },
+  { pattern: /^\/api\/test$/, allow: ["GET", "HEAD", "OPTIONS"] },
 ];
 
 /** The allowed methods for a pathname, or null when no rule covers it. */
@@ -886,10 +887,23 @@ export function validateMethod(
   const allow = allowedMethods(pathname, rules);
   if (!allow || allow.includes(method.toUpperCase())) return null;
   return Response.json(
-    { error: "method_not_allowed", method: method.toUpperCase(), allow },
+    { error: "method_not_allowed", message: "Method not allowed", method: method.toUpperCase(), allow },
     { status: 405, headers: { Allow: allow.join(", ") } },
   );
 }
+HARBOR_EOF
+
+cat > src/method-validator.ts <<'HARBOR_EOF'
+/**
+ * Entry point for HTTP method validation (issue #68).
+ *
+ * The rules and the 405 response live in ./http-method-validation (issue #59), which the
+ * Worker already calls for apex requests. This module re-exports them under the name the
+ * GOAL asked for, so there is one implementation and one rule table.
+ */
+
+export { METHOD_RULES, allowedMethods, validateMethod } from "./http-method-validation";
+export type { MethodRule } from "./http-method-validation";
 HARBOR_EOF
 
 cat > src/agent.ts <<'HARBOR_EOF'
