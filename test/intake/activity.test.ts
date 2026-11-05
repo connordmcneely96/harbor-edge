@@ -1,4 +1,4 @@
-// 638H: Rowboat activity → quiet phone pings (who and where, never what was said); Harbor actions ping too.
+// 638H: Rowboat activity → phone pings (who and where, never what was said); Harbor actions ping too.
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
@@ -32,10 +32,10 @@ function brainWith(env: Record<string, string>) {
 }
 
 describe("activity pings (638H)", () => {
-  test("a reply in #team pings quietly with who and where, never the text", async () => {
+  test("a reply in #team pings with who and where, never the text", async () => {
     const { brain, sent } = brainWith({ NTFY_TOPIC: "t" });
     assert.equal(await brain.onActivity({ kind: "message", spaceId: "s-team", reply: true, authorId: "m-kurt" }), "sent");
-    assert.deepEqual(sent[0], { title: "Kurt replied in #team", priority: "2", body: "Open Rowboat to see it." });
+    assert.deepEqual(sent[0], { title: "Kurt replied in #team", priority: "3", body: "Open Rowboat to see it." });
   });
   test("reactions and button taps", async () => {
     const { brain, sent } = brainWith({ NTFY_TOPIC: "t" });
@@ -62,6 +62,18 @@ describe("activity pings (638H)", () => {
     await brain.onActivity({ kind: "message", spaceId: "s-team", authorId: "m-kurt" });
     assert.equal(sent.length, 2);
     assert.equal(sent[1]!.title, "Kurt posted in #team (+2 more)");
+  });
+  test("status shows the last activity and what happened to it", async () => {
+    const { brain, kv } = brainWith({ NTFY_TOPIC: "t" });
+    assert.equal(await (brain as never as { lastActivityLine(): Promise<string> }).lastActivityLine(), "Activity pings: no Rowboat activity seen since the last reset.");
+    await brain.onActivity({ kind: "message", spaceId: "s-team", authorId: "m-kurt" });
+    assert.equal((kv.get("act:last") as { outcome: string }).outcome, "sent");
+    assert.match(await (brain as never as { lastActivityLine(): Promise<string> }).lastActivityLine(), /^Activity pings: last message at \d\d:\d\dZ → sent\.$/);
+  });
+  test("a failed send is reported, not called sent", async () => {
+    const { brain } = brainWith({ NTFY_TOPIC: "t" });
+    globalThis.fetch = (async () => new Response("no", { status: 500 })) as typeof fetch;
+    assert.equal(await brain.onActivity({ kind: "message", spaceId: "s-team", authorId: "m-kurt" }), "ntfy failed (500)");
   });
   test("alerts off: nothing is looked up or sent", async () => {
     const { brain, sent } = brainWith({});

@@ -2938,15 +2938,29 @@ export class IntakeBrain extends DurableObject<Env> {
       `Cards waiting for ✅: ${n("posted")} · specs waiting for approval: ${n("spec")} · queued for a lane: ${n("queued")}. Lane limit ${this.maxOpenPerLane()}, daily intake cap ${this.dailyCap()}.`,
       await this.deployLine(),
       alertsLine(this.env),
+      await this.lastActivityLine(),
     ].filter(Boolean).join("\n");
   }
 
+  /** The last Rowboat activity the Worker passed on (638H), so a missing ping can be traced from Rowboat. */
+  private async lastActivityLine(): Promise<string> {
+    const last = await this.ctx.storage.get<{ at: string; kind: string; outcome: string }>("act:last");
+    if (!last) return "Activity pings: no Rowboat activity seen since the last reset.";
+    return `Activity pings: last ${last.kind} at ${last.at.slice(11, 16)}Z → ${last.outcome}.`;
+  }
+
   /**
-   * People's activity in Rowboat (638H): a quiet ping per message, reply, reaction or button tap in a shared space.
+   * People's activity in Rowboat (638H): a normal-priority ping per message, reply, reaction or button tap in a shared space.
    * Who and where only, never what was said. Private spaces and DMs never ping. A burst in one space within
    * 30 seconds becomes one ping with "+N more", so a busy thread doesn't buzz on every line.
    */
   async onActivity(ev: { kind: "message" | "reaction" | "vote"; spaceId: string; reply?: boolean; emoji?: string; authorId?: string }): Promise<string> {
+    const outcome = await this.activityPing(ev).catch((err) => `failed (${String(err).slice(0, 80)})`);
+    await this.ctx.storage.put("act:last", { at: new Date().toISOString(), kind: ev.kind, outcome }); // evidence for "status"
+    return outcome;
+  }
+
+  private async activityPing(ev: { kind: "message" | "reaction" | "vote"; spaceId: string; reply?: boolean; emoji?: string; authorId?: string }): Promise<string> {
     if (!alertChannels(this.env).length) return "alerts off";
     if (ev.authorId && ev.authorId === (await this.me().catch(() => ""))) return "Harbor itself";
     const { spaces } = (await this.cached("spaces", () => this.harbor("GET", "/v1/spaces"))) as { spaces: { id: string; name: string; kind: string }[] };
@@ -2965,8 +2979,10 @@ export class IntakeBrain extends DurableObject<Env> {
     const where = `#${space.name.replace(/^#/, "")}`;
     const what = ev.kind === "reaction" ? `reacted ${ev.emoji ?? ""} in ${where}`.replace(/\s+/g, " ") : ev.kind === "vote" ? `tapped a button in ${where}` : `${ev.reply ? "replied" : "posted"} in ${where}`;
     const more = last.pending ? ` (+${last.pending} more)` : "";
-    await this.alert({ level: "quiet", title: `${who} ${what}${more}`, body: "Open Rowboat to see it.", url: this.webUrl() });
-    return "sent";
+    // Normal, not quiet: ntfy's low-priority channel is silent and hidden on many Android phones (seen on
+    // Connor's Motorola, 4 Nov), so a quiet ping looked like no ping. The 30s burst batching keeps it calm.
+    const sent = await this.alert({ level: "normal", title: `${who} ${what}${more}`, body: "Open Rowboat to see it.", url: this.webUrl() });
+    return sent.length && sent.every((x) => x.endsWith("sent")) ? "sent" : sent.join(", ") || "not sent";
   }
 
   private async cached(key: string, load: () => Promise<unknown>): Promise<unknown> {
