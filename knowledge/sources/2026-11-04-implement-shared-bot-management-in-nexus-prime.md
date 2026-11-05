@@ -6,7 +6,7 @@ url: "https://docs.x.ai/grok-bot/team-bots"
 source: web
 author: "docs.x.ai"
 captured: 2026-11-04
-status: spec
+status: approved
 priority: P0
 wsjf: 10
 session: "[[S6]]"
@@ -15,10 +15,10 @@ lane: ui
 effort: M
 access: team
 data_class: team-note
-repo: ""
+repo: "connordmcneely96/Nexus-Prime-AI-OS"
 issue: ""
 pr: ""
-spec: ""
+spec: "[[specs/spec-2026-11-04-implement-shared-bot-management-in-nexus-prime]]"
 tags: [harbor/source, harbor/web, session/S6]
 ---
 
