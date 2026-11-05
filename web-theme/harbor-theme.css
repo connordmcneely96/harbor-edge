@@ -1,0 +1,94 @@
+/*
+ * Harbor look for the Rowboat Spaces web app (runway 18a–18c: 637N brand kit, 634C HUD theme, 638B glow).
+ *
+ * Deploy-time only: deploy-web.sh copies this file next to the built app and links it after the app's own CSS,
+ * so it overrides Rowboat's colour tokens without touching Rowboat's source (pinned by ROWBOAT_REF).
+ * Every colour comes from the Harbor brand kit. Night is the default (harbor-night.js); Day follows the same tokens.
+ *
+ *   Night  ground #0b1822 · surface #12232f · raised #1a3040 · ink #eaf2f2 · muted #9db3bc
+ *          line #2a4352 · line-strong #5a7686 · brand (Sea Glass) #5fc4ae · signal #ff7a45 · lamp #f7c948
+ *          tide #5aa6db · danger #ff8a8a
+ *   Day    ground #f2f6f7 · surface #ffffff · raised #e6eef0 · ink #0e1d27 · muted #4a6270
+ *          line #c9d7dc · line-strong #7d929c · brand #0f7262 · signal #c24a16 · lamp #e0a100
+ *          tide #1f5f8b · danger #b3261e
+ *   glow   #00B4D8 (Kurt's cyan, 638B): focus rings and active glow now; HUD hairlines with the Bridge (29). Never body text.
+ *
+ * Contrast (WCAG AA, checked in test/web-theme.test.mjs): ink, muted, brand, tide and signal are all at least
+ * 4.5:1 on ground and surface in both themes; text on a brand fill uses ground.
+ */
+@import url("https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@600;800&family=Instrument+Sans:wght@400;500;600&family=Azeret+Mono:wght@400;500&display=swap");
+
+html:root {
+  --harbor-ground: #f2f6f7; --harbor-surface: #ffffff; --harbor-raised: #e6eef0; --harbor-ink: #0e1d27; --harbor-muted: #4a6270;
+  --harbor-line: #c9d7dc; --harbor-line-strong: #7d929c; --harbor-brand: #0f7262; --harbor-signal: #c24a16; --harbor-lamp: #e0a100;
+  --harbor-tide: #1f5f8b; --harbor-danger: #b3261e; --harbor-panel: #e9f0f2;
+  --harbor-glow: #00b4d8;
+  --harbor-display: "Big Shoulders Display", "Arial Narrow", Impact, sans-serif;
+  --font-sans: "Instrument Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "Azeret Mono", ui-monospace, Menlo, monospace;
+}
+html.dark {
+  --harbor-ground: #0b1822; --harbor-surface: #12232f; --harbor-raised: #1a3040; --harbor-ink: #eaf2f2; --harbor-muted: #9db3bc;
+  --harbor-line: #2a4352; --harbor-line-strong: #5a7686; --harbor-brand: #5fc4ae; --harbor-signal: #ff7a45; --harbor-lamp: #f7c948;
+  --harbor-tide: #5aa6db; --harbor-danger: #ff8a8a; --harbor-panel: #08131b;
+}
+
+/* Rowboat's tokens, mapped onto Harbor's. Same names in both themes; the values above switch. */
+html:root, html.dark {
+  --background: var(--harbor-ground);
+  --foreground: var(--harbor-ink);
+  --card: var(--harbor-surface);
+  --card-foreground: var(--harbor-ink);
+  --popover: var(--harbor-surface);
+  --popover-foreground: var(--harbor-ink);
+  --primary: var(--harbor-brand);
+  --primary-foreground: var(--harbor-ground);
+  --secondary: var(--harbor-raised);
+  --secondary-foreground: var(--harbor-ink);
+  --muted: var(--harbor-raised);
+  --muted-foreground: var(--harbor-muted);
+  --accent: color-mix(in oklab, var(--harbor-brand) 12%, transparent);
+  --accent-foreground: var(--harbor-ink);
+  --destructive: var(--harbor-danger);
+  --border: var(--harbor-line);
+  --input: var(--harbor-line-strong);
+  --ring: var(--harbor-glow);
+  --sidebar: var(--harbor-panel);
+  --sidebar-foreground: var(--harbor-ink);
+  --sidebar-primary: var(--harbor-brand);
+  --sidebar-primary-foreground: var(--harbor-ground);
+  --sidebar-accent: color-mix(in oklab, var(--harbor-brand) 14%, transparent);
+  --sidebar-accent-foreground: var(--harbor-ink);
+  --sidebar-ring: var(--harbor-glow);
+  --card-surface: var(--harbor-surface);
+  --rowboat-panel: var(--harbor-panel);
+  --rowboat-panel-soft: var(--harbor-surface);
+  --rowboat-raised: var(--harbor-surface);
+  --rowboat-wash: var(--harbor-raised);
+  --rowboat-hairline: var(--harbor-line-strong);
+  --rowboat-command: var(--harbor-brand);
+  --rowboat-attention: var(--harbor-signal);
+  --rowboat-link: var(--harbor-tide);
+  --rowboat-success: var(--harbor-brand);
+  --rowboat-bubble: var(--harbor-raised);
+  --rowboat-bubble-foreground: var(--harbor-ink);
+  --rowboat-ink-secondary: var(--harbor-muted);
+  --stream-link: var(--harbor-tide);
+  --stream-mention-wash: color-mix(in oklab, var(--harbor-tide) 20%, transparent);
+  --stream-you-wash: color-mix(in oklab, var(--harbor-lamp) 20%, transparent);
+  --stream-you-ink: var(--harbor-lamp);
+  --stream-alert: var(--harbor-signal);
+  --gm-accent-glow: color-mix(in oklab, var(--harbor-glow) 40%, transparent);
+  --scrollbar-thumb: color-mix(in oklab, var(--harbor-line-strong) 60%, transparent);
+  --scrollbar-thumb-hover: var(--harbor-line-strong);
+}
+
+/* The page behind the app before it paints (Rowboat's web.html sets #252525 / #fff inline). */
+html.dark, html.dark body { background-color: var(--harbor-ground) !important; }
+html.light, html.light body { background-color: var(--harbor-ground) !important; }
+body { font-family: var(--font-sans); }
+
+/* Focus: 2px glow ring, 2px offset, everywhere. */
+:focus-visible { outline: 2px solid var(--harbor-glow); outline-offset: 2px; }
+
+@media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; } }

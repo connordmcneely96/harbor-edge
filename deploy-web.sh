@@ -15,6 +15,7 @@ for v in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID APEX_DOMAIN WEB_DOMAIN; do
 done
 [[ "$WEB_DOMAIN" != *".$APEX_DOMAIN" ]] || die "WEB_DOMAIN can't sit under APEX_DOMAIN (Harbor would treat it as an org). Use e.g. app.<your-zone>."
 export CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID
+HARBOR_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK_DIR="${WORK_DIR:-$PWD/web-build}"
 ROWBOAT_REF="${ROWBOAT_REF:-main}"
 mkdir -p "$WORK_DIR" && cd "$WORK_DIR"
@@ -54,6 +55,8 @@ log "Building the Spaces web app for https://$APEX_DOMAIN"
 DIST="$WORK_DIR/rowboat/apps/x/apps/renderer/dist-web"
 [[ -f "$DIST/web.html" ]] || die "build produced no web.html"
 cp "$DIST/web.html" "$DIST/index.html"   # SPA fallback serves index.html
+# 18a–18c: the Harbor look (brand kit, Night HUD theme, glow), applied after the build; Rowboat's source is untouched.
+node "$HARBOR_DIR/web-theme/apply.mjs" "$DIST" || die "couldn't apply the Harbor look (web-theme/apply.mjs)"
 
 # Same headers as Rowboat's vercel.json, with connect-src pointed at this deployment.
 cat > "$DIST/_headers" <<HDR
