@@ -6,7 +6,7 @@ url: "https://x.ai/bot/guides"
 source: web
 author: "x.ai"
 captured: 2026-11-04
-status: carded
+status: spec
 priority: P0
 wsjf: 10.8
 session: "[[S6]]"
