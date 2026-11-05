@@ -42,7 +42,7 @@ import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
 import type { Env } from "./worker";
 import { BudgetError, ROUTER_VERSION, extractJson, geminiPublic, route, weeklyCaps, workersAI, type Agent } from "./models";
-import { alertChannels, alertsLine, notify, telegramChats, type Alert } from "./notify";
+import { alertChannels, alertsLine, notify, telegramChats, telegramDiagnose, type Alert } from "./notify";
 import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
 import { craftRoute } from "./craft-anything";
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
@@ -1577,7 +1577,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const chats = await telegramChats(this.env);
       const found = chats.length
         ? `The bot can see: ${chats.map((c) => `${c.title} → ${c.id}`).join(" · ")}. Save the group's number as the TELEGRAM_CHAT_ID secret in GitHub, then run Deploy Harbor.`
-        : "The bot hasn't seen your group yet: add the bot to the group, send /start in the group, then say alert test again.";
+        : await telegramDiagnose(this.env);
       return `🧭 Telegram needs the chat ID. ${found}`;
     }
     const sent = await this.alert({ level: "normal", title: "Harbor test alert", body: `Sent by ${who} from Rowboat. If this reached your phone, alerts work.` });
