@@ -3119,6 +3119,7 @@ export class IntakeBrain extends DurableObject<Env> {
         return this.gh("POST", `/repos/${repo}/issues`, { title: payload.title, body: payload.body }); // labels refused: file it bare
       })) as { number: number; html_url: string });
       this.ctx.storage.sql.exec("UPDATE items SET status = 'promoted', issue = ?, issue_repo = ? WHERE id = ?", issue.number, repo, itemId);
+      this.justFiled.set(`${repo}#${issue.number}`, { lane: spec.lane, at: Date.now() });
       // 630U: the same ID in Nexus Sprints. Best-effort: a Sprints outage never blocks the build.
       const sprint = row.sprints_id ? "recorded" : await this.sprintsRecord(itemId, spec, issue.html_url, row).catch((err) => (log.push(`sprints ${itemId}: ${String(err).slice(0, 160)}`), "failed"));
       const sprintNote = sprint === "recorded" ? " Logged in Nexus Sprints." : sprint === "failed" ? " (Nexus Sprints didn't take it; see status.)" : "";
@@ -3287,14 +3288,26 @@ export class IntakeBrain extends DurableObject<Env> {
   }
 
   /** Open intake issues in a lane (an issue stays open until its PR closes it). */
+  /**
+   * Open build issues in a lane. GitHub's issue list can lag a minute behind issues Harbor just opened, so the issues
+   * this Durable Object filed in the last 10 minutes count too, once each (638K: a run once filed 3 against a limit of 2).
+   */
   private async openInLane(lane: Lane): Promise<number> {
-    let n = 0;
+    const seen = new Set<string>();
     for (const repo of this.buildRepos()) {
-      const open = (await this.gh("GET", `/repos/${repo}/issues?state=open&labels=${encodeURIComponent(`intake,lane:${lane}`)}&per_page=50`).catch(() => [])) as { pull_request?: unknown }[];
-      n += Array.isArray(open) ? open.filter((i) => !i.pull_request).length : 0;
+      const open = (await this.gh("GET", `/repos/${repo}/issues?state=open&labels=${encodeURIComponent(`intake,lane:${lane}`)}&per_page=50`).catch(() => [])) as { number?: number; pull_request?: unknown }[];
+      if (Array.isArray(open)) for (const i of open) if (!i.pull_request) seen.add(`${repo}#${i.number}`);
     }
-    return n;
+    const cutoff = Date.now() - 10 * 60_000;
+    for (const [key, f] of this.justFiled) {
+      if (f.at < cutoff) this.justFiled.delete(key);
+      else if (f.lane === lane) seen.add(key);
+    }
+    return seen.size;
   }
+
+  /** Issues filed in the last few minutes, by "owner/repo#n" (see openInLane). */
+  private justFiled = new Map<string, { lane: Lane; at: number }>();
 
   /** Dispatch approved cards that were waiting for a lane slot, oldest first. */
   private async dispatchQueued(log: string[]): Promise<void> {
