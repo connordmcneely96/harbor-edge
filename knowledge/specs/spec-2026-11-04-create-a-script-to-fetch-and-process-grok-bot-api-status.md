@@ -5,7 +5,7 @@ created: 2026-11-04
 source: "[[sources/2026-11-04-create-a-script-to-fetch-and-process-grok-bot-api-status]]"
 session: "[[S6]]"
 nodes: ["[[NP-OBS-HEALTH]]", "[[NP-FABRIC-REGISTRY]]", "[[NP-CORE-GATE]]"]
-repo: "connordmcneely96/Nexus-Prime-AI-OS"
+repo: "connordmcneely96/harbor-edge"
 gate: "spec-gate-v1: warn"
 issue: ""
 status: approved
@@ -14,24 +14,24 @@ data_class: team-note
 tags: [harbor/spec]
 ---
 
-📝 **Spec draft — Fetch and process Grok Bot API status** · builds in **Nexus-Prime-AI-OS** · effort M
+📝 **Spec draft — Fetch and process Grok Bot API status** · builds in **harbor-edge** · effort M
 
-Create a script to fetch and process the Grok Bot API status file, extracting key information like versioning, stability, and new features.
+Create a script to fetch and parse Grok Bot API status data, and log key details for integration with NEXUS Prime.
 
 **Acceptance criteria**
-- [ ] A file named 'fetch-grok-status.js' exists in the root directory
-- [ ] The script outputs the version number from the Grok Bot API status file
-- [ ] The script logs the 'notices' field from the Grok Bot API status file
-- [ ] The script handles HTTP errors and logs them to the console
+- [ ] A file named 'fetch-grok-status.ts' exists in 'src/'
+- [ ] The script logs 'Grok Bot API version: X.Y.Z' when run
+- [ ] The script outputs 'Stability: stable' or 'unstable' based on API response
+- [ ] The script logs 'New features: [list]' if any are present in the API response
 
 **Evidence the PR must attach**
-- Output of 'node fetch-grok-status.js' showing version and notices
-- Console log showing error handling for failed API requests
+- Output of 'node src/fetch-grok-status.ts' showing version and stability
+- File 'src/fetch-grok-status.ts' with correct logic to parse 'status.json'
 
 **Out of scope**
-- Integration with NEXUS Prime system
-- Handling of 'templates' or 'news' fields
-- Pagination with 'next' cursors
+- Integration with NEXUS Prime beyond logging
+- Handling of 'next' cursors or pagination
+- Display of 'notices' or 'templates' fields
 
 **Source:** [https://grokbot.dev/api/v1/status.json](https://grokbot.dev/api/v1/status.json)
 
