@@ -6,7 +6,7 @@ url: "https://docs.x.ai/grok-bot/team-bots"
 source: web
 author: "docs.x.ai"
 captured: 2026-11-04
-status: carded
+status: spec
 priority: P0
 wsjf: 10
 session: "[[S6]]"
