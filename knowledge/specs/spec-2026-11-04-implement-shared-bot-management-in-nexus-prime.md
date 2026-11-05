@@ -1,12 +1,12 @@
 ---
 type: spec
-title: "Implement Shared Bot Management in NEXUS Prime"
+title: "Add HTTP method validation to API endpoints"
 created: 2026-11-04
 source: "[[sources/2026-11-04-implement-shared-bot-management-in-nexus-prime]]"
 session: "[[S6]]"
 nodes: ["[[NP-CORE-ORCH]]", "[[NP-CORE-GATE]]", "[[NP-SHELL-AGENTS]]", "[[NP-SHELL-CONVO]]"]
-repo: "connordmcneely96/Nexus-Prime-AI-OS"
-gate: "spec-gate-v1: warn"
+repo: "connordmcneely96/harbor-edge"
+gate: "spec-gate-v1: pass"
 issue: ""
 status: approved
 access: team
@@ -14,28 +14,30 @@ data_class: team-note
 tags: [harbor/spec]
 ---
 
-📝 **Spec draft — Implement Shared Bot Management in NEXUS Prime** · builds in **Nexus-Prime-AI-OS** · effort M
+📝 **Spec draft — Add HTTP method validation to API endpoints** · builds in **harbor-edge** · effort S
 
-Create a feature to manage shared bots within teams, including access controls and privacy settings.
+Ensure API endpoints return a 405 Method Not Allowed error for invalid HTTP methods. Validate against known allowed methods for each endpoint.
 
 **Acceptance criteria**
-- [ ] A new file 'shared-bot-management.ts' is created in the 'src/modules' directory.
-- [ ] A route '/api/bots/shared' is added to handle shared bot management requests.
-- [ ] A command 'npm run check' runs without errors, confirming no schema or reference issues.
-- [ ] A test file 'shared-bot-management.test.ts' is created with a single test case for bot sharing.
-- [ ] A UI element 'Shared Bots Dashboard' is added to the shell, showing a placeholder for shared bots.
+- [ ] A file named 'http-method-validation.ts' is added to the 'src' directory
+- [ ] The endpoint '/api/bots' returns 405 when POST is used
+- [ ] The endpoint '/api/bots' returns 200 when GET is used
+- [ ] The endpoint '/api/bots/:id' returns 405 when DELETE is used
+- [ ] The endpoint '/api/bots/:id' returns 200 when GET is used
 
 **Evidence the PR must attach**
-- Output of 'npm run check' showing exit code 0.
-- Test name 'shared-bot-management.test.ts' with a passing test case.
-- URL '/api/bots/shared' returns a 200 status code with a JSON response.
+- Output of 'curl -I https://<APEX_DOMAIN>/api/bots' showing 405 status when POST is used
+- Output of 'curl -I https://<APEX_DOMAIN>/api/bots' showing 200 status when GET is used
+- Output of 'curl -I https://<APEX_DOMAIN>/api/bots/123' showing 405 status when DELETE is used
+- Output of 'curl -I https://<APEX_DOMAIN>/api/bots/123' showing 200 status when GET is used
 
 **Out of scope**
-- Cloud deployment of shared bots
-- Integration with external apps and secrets
-- User consent flow for personal accounts
+- Implementing access controls for shared bots
+- Creating a template integration module for NEXUS Prime
+- Creating a script to fetch and process Grok Bot API status
+- Creating a Grok Bot integration module in NEXUS Prime
+- Integrating Grok Bot Guides into NEXUS Prime
 
 **Source:** [Shared Bots \| SpaceXSI Docs](https://docs.x.ai/grok-bot/team-bots)
 
-🟡 Spec gate: pass with notes (spec-gate-v1)
-- • effort M: expect a larger PR
+🟢 Spec gate: pass (spec-gate-v1)
