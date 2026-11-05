@@ -15,8 +15,8 @@ lane: engine
 effort: M
 access: team
 data_class: team-note
-repo: "connordmcneely96/Nexus-Prime-AI-OS"
-issue: "https://github.com/connordmcneely96/Nexus-Prime-AI-OS/issues/44"
+repo: "connordmcneely96/harbor-edge"
+issue: "https://github.com/connordmcneely96/harbor-edge/issues/67"
 pr: ""
 spec: "[[specs/spec-2026-11-04-create-a-template-integration-module-for-nexus-prime]]"
 tags: [harbor/source, harbor/web, session/S6]
