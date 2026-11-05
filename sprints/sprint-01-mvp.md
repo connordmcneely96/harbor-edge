@@ -229,6 +229,7 @@ export type AgentToSpaceResult =
 - [ ] Container restart (redeploy) → clients reconnect with `afterOffset` and receive no gaps and no duplicates.
 - [ ] Access policy is applied to the apex admin and `/internal/*`; `/internal/stats` without an Access token → `403` from the Worker.
 - [ ] No secret appears in `wrangler.toml`, the repo, CI logs or `wrangler tail`.
+- [ ] Grok Bot Guide templates (#61, `src/grok-bot-templates.ts`): test `test-grok-templates-parsed` in `npm test` passes — every template in `GUIDE_TEMPLATE_SOURCES` parses (slug, function, summary, ≥1 step, tools), slugs are unique, and marketing / sales / engineering / recruiting are present. Malformed templates (no slug, unknown key, list item outside `steps:`) are rejected. `curl "https://<apex>/_intake/grok-templates?key=…"` → `200 {"ok":true,"count":6,"templates":[{"slug","function","summary"}…]}`; `?slug=engineering` returns its steps.
 
 ### UI Canvas (Creator B)
 
