@@ -1,6 +1,6 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { alertChannels, alertsLine, notify, ntfyRequest, pushoverRequest, telegramRequest, telegramChats } from "../src/notify.ts";
+import { alertChannels, alertsLine, notify, ntfyRequest, pushoverRequest, telegramRequest, telegramChats, telegramDiagnose } from "../src/notify.ts";
 import { command } from "../src/agent.ts";
 
 const ntfy = { NTFY_TOPIC: "harbor-test-topic-xyz" };
@@ -83,6 +83,15 @@ describe("phone alerts (630T)", () => {
     assert.deepEqual(await telegramChats({ TELEGRAM_BOT_TOKEN: "x" }, async () => Response.json(updates)), [{ id: "-100777", title: "Connor and Kurt" }, { id: "42", title: "Connor" }]);
     assert.deepEqual(await telegramChats({}, async () => { throw new Error("must not call"); }), []);
     assert.deepEqual(await telegramChats({ TELEGRAM_BOT_TOKEN: "x" }, async () => { throw new Error("offline"); }), []);
+  });
+
+  test("telegramDiagnose names the actual problem", async () => {
+    const env = { TELEGRAM_BOT_TOKEN: "x" };
+    const reply = (me, up) => async (r) => Response.json(new URL(r.url).pathname.endsWith("/getMe") ? me : up);
+    assert.match(await telegramDiagnose(env, reply({ ok: false, error_code: 401 })), /^Telegram rejected the bot token \(401\)/);
+    assert.match(await telegramDiagnose(env, reply({ ok: true, result: { username: "lld_harbor_bot" } }, { ok: false, description: "Conflict: can't use getUpdates method while webhook is active" })), /token works \(@lld_harbor_bot\).*webhook is active/);
+    assert.match(await telegramDiagnose(env, reply({ ok: true, result: { username: "lld_harbor_bot" } }, { ok: true, result: [] })), /send \/start@lld_harbor_bot there/);
+    assert.equal(await telegramDiagnose({}), "No TELEGRAM_BOT_TOKEN is set.");
   });
 
   test('"@LLD Agent alert test" is a command', () => {

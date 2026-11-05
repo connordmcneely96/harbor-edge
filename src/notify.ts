@@ -82,6 +82,22 @@ export async function telegramChats(env: NotifyEnv, send: (r: Request) => Promis
 }
 type TgChat = { id: number; title?: string; first_name?: string };
 
+/** Why the bot sees no chats: a wrong token, a webhook blocking getUpdates, or nothing sent to it yet. Never throws. */
+export async function telegramDiagnose(env: NotifyEnv, send: (r: Request) => Promise<Response> = (r) => fetch(r)): Promise<string> {
+  const token = (env.TELEGRAM_BOT_TOKEN ?? "").trim();
+  if (!token) return "No TELEGRAM_BOT_TOKEN is set.";
+  try {
+    const me = (await (await send(new Request(`https://api.telegram.org/bot${token}/getMe`))).json()) as { ok?: boolean; error_code?: number; result?: { username?: string } };
+    if (!me.ok) return `Telegram rejected the bot token (${me.error_code ?? "error"}). Copy it again from BotFather (/mybots → your bot → API Token), update the TELEGRAM_BOT_TOKEN secret, and run Deploy Harbor.`;
+    const bot = `@${me.result?.username ?? "your bot"}`;
+    const up = (await (await send(new Request(`https://api.telegram.org/bot${token}/getUpdates`))).json()) as { ok?: boolean; description?: string };
+    if (!up.ok) return `The token works (${bot}), but Telegram won't hand over its messages: ${up.description ?? "unknown error"}.`;
+    return `The token works (${bot}), but it has no messages from a group yet. Check that ${bot} is in the group, then send /start@${me.result?.username ?? "yourbot"} there and say alert test again.`;
+  } catch (err) {
+    return `Couldn't reach Telegram (${String(err).slice(0, 80)}).`;
+  }
+}
+
 export function alertChannels(env: NotifyEnv): string[] {
   return [
     env.NTFY_TOPIC?.trim() ? "ntfy" : "",
