@@ -291,6 +291,7 @@ cat > src/worker.ts <<'HARBOR_EOF'
  *   /audio-decisions  audio + questions (multipart, Bearer HARBOR_INTERNAL_KEY) → Hume Audio Decisions (src/agent.ts)
  *   /_templates    GET, apex only: AI template library metadata (static JSON, answered by the Worker)
  *   /api/bots[/:id]  apex only: wrong HTTP method → 405 + Allow (src/http-method-validation.ts); else → container
+ *   /api/grokbot/templates  GET, apex only, Bearer HARBOR_INTERNAL_KEY: Grok Bot template registry (answered by the Worker)
  *
  * Harbor picks the org from the hostname (<slug>.<APEX_DOMAIN>). The container
  * sees the request arrive on localhost, so the Worker stamps X-Forwarded-Host
@@ -302,6 +303,7 @@ import { Client } from "pg";
 import { AgentBrain, audioDecisions } from "./agent";
 import { IntakeBrain } from "./intake";
 import { validateMethod } from "./http-method-validation";
+import { GROK_BOT_TEMPLATES } from "./grok-bot-templates";
 
 export { AgentBrain, IntakeBrain };
 
@@ -475,6 +477,7 @@ export default {
       return audioDecisions(request, env);
     }
     if (url.pathname === "/_templates" && url.hostname === env.APEX_DOMAIN) return templatesRoute(request);
+    if (url.pathname === "/api/grokbot/templates" && url.hostname === env.APEX_DOMAIN) return grokbotTemplatesRoute(request, env);
 
     if (url.pathname.startsWith("/_intake/") && url.hostname === env.APEX_DOMAIN) {
       return env.INTAKE.get(env.INTAKE.idFromName("intake")).fetch(request);
@@ -619,6 +622,65 @@ export function templatesRoute(request: Request): Response {
   return Response.json(
     { version: TEMPLATES_VERSION, templates: TEMPLATES },
     { headers: { "Cache-Control": "public, max-age=300" } },
+  );
+}
+
+// ── Grok Bot template registry (GOAL #63, S6; NP-FABRIC-REGISTRY) ───────────
+//
+// GET https://<APEX_DOMAIN>/api/grokbot/templates with `Authorization: Bearer <HARBOR_INTERNAL_KEY>`
+// lists Grok Bot templates NEXUS Prime can integrate: one static sample in the shape grokbot.dev
+// publishes (prompt / plugin / collection), plus our Grok Bot Guide playbooks (src/grok-bot-templates.ts).
+// Static, answered by the Worker, no outbound calls. Not here: running plugins, per-user auth, UI.
+
+export type GrokbotTemplateType = "prompt" | "plugin" | "collection" | "playbook";
+
+export interface GrokbotTemplate {
+  id: string;
+  name: string;
+  description: string;
+  type: GrokbotTemplateType;
+  /** Where the entry comes from. */
+  source: "grokbot-sample" | "grok-guide";
+}
+
+export const GROKBOT_REGISTRY_VERSION = "grokbot-registry-v1";
+
+/** A sample entry modeled on grokbot.dev's catalog (our wording; nothing is fetched from it). */
+export const GROKBOT_SAMPLE_TEMPLATES: readonly GrokbotTemplate[] = [
+  { id: "1", name: "Marketing Prompt", description: "For social media content generation", type: "prompt", source: "grokbot-sample" },
+];
+
+export const GROKBOT_TEMPLATES: readonly GrokbotTemplate[] = [
+  ...GROKBOT_SAMPLE_TEMPLATES,
+  ...GROK_BOT_TEMPLATES.map((t): GrokbotTemplate => ({
+    id: `guide-${t.slug}`,
+    name: `${t.function} playbook`,
+    description: t.summary,
+    type: "playbook",
+    source: "grok-guide",
+  })),
+];
+
+function bearerMatches(header: string | null, key: string | undefined): boolean {
+  if (!key || !header) return false;
+  const expected = `Bearer ${key}`;
+  if (header.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < header.length; i++) diff |= header.charCodeAt(i) ^ expected.charCodeAt(i);
+  return diff === 0;
+}
+
+export function grokbotTemplatesRoute(request: Request, env: Pick<Env, "HARBOR_INTERNAL_KEY">): Response {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, HEAD" } });
+  }
+  if (!env.HARBOR_INTERNAL_KEY) return Response.json({ error: "not_configured" }, { status: 503 });
+  if (!bearerMatches(request.headers.get("Authorization"), env.HARBOR_INTERNAL_KEY)) {
+    return Response.json({ error: "unauthorized" }, { status: 401, headers: { "WWW-Authenticate": "Bearer" } });
+  }
+  return Response.json(
+    { version: GROKBOT_REGISTRY_VERSION, count: GROKBOT_TEMPLATES.length, templates: GROKBOT_TEMPLATES },
+    { headers: { "Cache-Control": "private, no-store" } },
   );
 }
 
