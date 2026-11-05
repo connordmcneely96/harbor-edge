@@ -6,7 +6,7 @@ url: "https://github.com/every-app/every-app"
 source: web
 author: "github.com"
 captured: 2026-11-04
-status: carded
+status: spec
 priority: P0
 wsjf: 10
 session: "[[S6]]"
