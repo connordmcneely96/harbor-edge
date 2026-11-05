@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en" class="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b1822">
+<title>Harbor</title>
+<link rel="icon" type="image/svg+xml" href="/harbor-mark.svg">
+<link rel="manifest" href="/harbor/manifest.webmanifest">
+<link rel="stylesheet" href="/harbor/app.css">
+<script src="/harbor/config.js"></script>
+<script type="module" src="/harbor/app.js"></script>
+</head>
+<body>
+<main class="screen" id="app" aria-busy="true">
+  <section class="glass tele" aria-label="Telemetry">
+    <div class="tele-row">
+      <div class="brandline"><svg class="mark" viewBox="0 0 64 64" aria-hidden="true"><rect x="8" y="10" width="11" height="44" rx="3" fill="#5fc4ae"/><rect x="31" y="10" width="11" height="44" rx="3" fill="#5fc4ae"/><rect x="19" y="27" width="12" height="10" fill="#f7c948"/><polygon points="45,28.5 60,21 60,43 45,35.5" fill="#f7c948"/></svg>HARBOR <span class="g">BRIDGE</span></div>
+      <div class="online" id="online"><i></i><span>CONNECTING</span></div>
+    </div>
+    <div class="meters">
+      <div class="m"><span>DEPLOY</span><b id="m-deploy">—</b><small id="m-deploy-s">&nbsp;</small></div>
+      <div class="m"><span>RUNS</span><b id="m-runs">—</b><small id="m-runs-s">&nbsp;</small></div>
+      <div class="m"><span>SPEND</span><b id="m-spend">—</b><div class="bar"><span id="m-spend-bar" style="width:0"></span></div></div>
+      <div class="m"><span>REVIEW</span><b id="m-review">—</b><small id="m-review-s">&nbsp;</small></div>
+    </div>
+  </section>
+
+  <section class="clock" aria-label="Clock and next event">
+    <div class="t" id="clk">--:--</div>
+    <div class="n" id="next">&nbsp;</div>
+  </section>
+
+  <section class="core" aria-label="Command center">
+    <a class="glass node" id="n-cal" href="#decide"><span class="lbl">Calendar</span><span class="val" id="n-cal-v">—</span><span class="sub" id="n-cal-s">&nbsp;</span></a>
+    <a class="glass node" id="n-task" href="#decide"><span class="lbl">Task Engine</span><span class="val" id="n-task-v">—</span><span class="sub" id="n-task-s">&nbsp;</span></a>
+    <a class="glass node" id="n-ana" href="#spend"><span class="lbl">Analytics</span><span class="val" id="n-ana-v">—</span><span class="sub" id="n-ana-s">&nbsp;</span></a>
+    <a class="glass node" id="n-flow" href="#building"><span class="lbl">Workflows</span><span class="val" id="n-flow-v">—</span><span class="sub" id="n-flow-s">&nbsp;</span></a>
+    <div class="orb-wrap">
+      <div class="ring"></div><div class="ring r2"></div>
+      <button class="orb" id="orb" type="button" aria-label="Voice: coming with runway step 24" aria-describedby="orbstate">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
+      </button>
+      <div class="orb-state" id="orbstate">VOICE · SOON</div>
+    </div>
+  </section>
+
+  <section class="grid3" aria-label="Status">
+    <div class="glass gcell"><div class="lbl">Queue</div><div class="val" id="g-queue">—</div></div>
+    <div class="glass gcell"><div class="lbl">Lanes</div><div class="val" id="g-lanes">—</div></div>
+    <div class="glass gcell"><div class="lbl">Alerts</div><div class="val" id="g-alerts">—</div></div>
+  </section>
+
+  <form class="glass dock" id="dock">
+    <label for="cmd" class="sr">Ask Harbor</label>
+    <input id="cmd" placeholder="Ask Harbor… (coming with 29b)" autocomplete="off" disabled>
+    <a class="btn-signal" id="open-rowboat" href="/">OPEN ROWBOAT</a>
+  </form>
+
+  <section class="list" id="decide" aria-labelledby="h-decide">
+    <h2 id="h-decide">Decide</h2>
+    <p class="hint">Cards and specs waiting on you. Decisions happen in the thread: ✅, ✏️ or ✗.</p>
+    <ol class="rows" id="decide-rows"></ol>
+  </section>
+
+  <section class="list" id="building" aria-labelledby="h-building">
+    <h2 id="h-building">Building</h2>
+    <ol class="rows" id="building-rows"></ol>
+    <h3>Recent PRs</h3>
+    <ol class="rows" id="pull-rows"></ol>
+  </section>
+
+  <section class="list" id="spend" aria-labelledby="h-spend">
+    <h2 id="h-spend">Spend this week</h2>
+    <ol class="rows" id="spend-rows"></ol>
+    <p class="hint" id="deploy-line"></p>
+    <p class="hint" id="sprints-line"></p>
+  </section>
+
+  <footer class="foot">
+    <span id="asof">&nbsp;</span>
+    <a href="/">Rowboat classic</a>
+  </footer>
+
+  <div class="gate" id="gate" hidden>
+    <div class="glass gate-card">
+      <h2>Sign in through Rowboat</h2>
+      <p>Harbor uses your Rowboat sign-in. Open Rowboat once, sign in, then come back here.</p>
+      <a class="btn-signal" href="/">OPEN ROWBOAT</a>
+    </div>
+  </div>
+</main>
+</body>
+</html>

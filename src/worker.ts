@@ -99,6 +99,8 @@ export interface Env {
   PRIVATE_SPACES?: string;
   // 630U: knowledge-mcp (Nexus Sprints) base URL; empty = Sprints sync off
   KNOWLEDGE_MCP_URL?: string;
+  // 634D: the Spaces web app host; the Harbor app at /harbor/ there may read /api/v1/bridge
+  WEB_DOMAIN?: string;
   LANE_OWNERS?: string;
   AGENT_WEEKLY_USD?: string;
   CF_ACCOUNT_ID?: string;
@@ -183,6 +185,11 @@ export default {
     if (denied) return denied;
 
     if (url.pathname === "/_edge/db") return dbProbe(request, env);
+
+    // 634D / 638D: the Harbor app's home screen reads its numbers here (read-only, signed-in members only).
+    if (url.pathname === "/api/v1/bridge" && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
+      return bridgeRoute(request, env, url);
+    }
 
     if (url.hostname === env.APEX_DOMAIN) {
       const notAllowed = validateMethod(url.pathname, request.method);
@@ -274,6 +281,31 @@ async function activity(request: Request, env: Env, url: URL, ev: { kind: "messa
   } catch {
     /* alerts are best-effort; the person's action already went through */
   }
+}
+
+// ── Harbor app: Bridge data (634D / 638D) ───────────────────────────────────
+//
+// GET https://<org>.<APEX_DOMAIN>/api/v1/bridge from the Harbor app at https://<WEB_DOMAIN>/harbor/, with the
+// browser's Rowboat session cookie. The Worker asks Rowboat who the caller is (/v1/me) and answers only members.
+// Read-only by construction: GET only, and the intake method it calls changes nothing.
+
+export function bridgeCors(env: { WEB_DOMAIN?: string }, origin: string | null): Record<string, string> {
+  const allowed = env.WEB_DOMAIN ? `https://${env.WEB_DOMAIN}` : "";
+  return origin && allowed && origin === allowed
+    ? { "Access-Control-Allow-Origin": origin, "Access-Control-Allow-Credentials": "true", Vary: "Origin" }
+    : { Vary: "Origin" };
+}
+
+async function bridgeRoute(request: Request, env: Env, url: URL): Promise<Response> {
+  const cors = bridgeCors(env, request.headers.get("Origin"));
+  if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...cors, "Access-Control-Allow-Methods": "GET", "Access-Control-Max-Age": "600" } });
+  if (request.method !== "GET") return Response.json({ error: "read-only" }, { status: 405, headers: { ...cors, Allow: "GET" } });
+  const me = new URL("/v1/me", url);
+  const who = await proxyToHarbor(new Request(me, { headers: { cookie: request.headers.get("cookie") ?? "", authorization: request.headers.get("authorization") ?? "" } }), env, me).catch(() => null);
+  const member = who?.ok ? ((await who.json().catch(() => null)) as { member?: { id?: string; displayName?: string } } | null)?.member : undefined;
+  if (!member?.id) return Response.json({ error: "signed out", signIn: env.WEB_DOMAIN ? `https://${env.WEB_DOMAIN}/` : null }, { status: 401, headers: { ...cors, "Cache-Control": "no-store" } });
+  const data = (await env.INTAKE.get(env.INTAKE.idFromName("intake")).bridge()) as Record<string, unknown>;
+  return Response.json({ ...data, you: member.displayName ?? null }, { headers: { ...cors, "Cache-Control": "private, no-store" } });
 }
 
 // ── GitHub webhook (630T) ───────────────────────────────────────────────────

@@ -55,7 +55,7 @@ if [[ -n "${TERMUX_VERSION:-}" || "${PREFIX:-}" == *com.termux* ]] && [[ -z "${H
   for v in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID APEX_DOMAIN ZONE_NAME AUTH_ISSUER AUTH_PUBLISHABLE_KEY \
            NEON_POOLED_URL NEON_DIRECT_URL HYPERDRIVE_ID HARBOR_IMAGE HARBOR_INTERNAL_KEY HARBOR_INTEGRATION_KEY \
            HARBOR_WEB_ORIGINS HARBOR_WEB_APP_URL BLOBS_S3_BUCKET BLOBS_S3_ENDPOINT BLOBS_S3_ACCESS_KEY_ID \
-           BLOBS_S3_SECRET_ACCESS_KEY ACCESS_TEAM_DOMAIN ACCESS_AUD AGENT_ORG AGENT_KEY GEMINI_API_KEY YT_PLAYLISTS YT_CHANNELS INBOX_SPACE DIGEST_SPACE INTAKE_GH_REPO KNOWLEDGE_GH_REPO ENGINE_BUILDER UI_BUILDER INTAKE_GH_TOKEN X_CLIENT_ID X_CLIENT_SECRET NOTEBOOK_DOC_ID GOOGLE_SA_JSON GITHUB_WEBHOOK_SECRET MAX_OPEN_PER_LANE BUILD_REPOS INTAKE_DAILY_CAP HARBOR_ADMINS AI_GATEWAY SCORE_MODEL SPRINT_MODEL AGENT_WEEKLY_USD SPEC_GATE LANE_OWNERS NOTEBOOK_BRIDGE NOTEBOOK_TITLE PRIVATE_SPACES KNOWLEDGE_MCP_URL CF_AIG_TOKEN NTFY_TOPIC NTFY_TOKEN TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID PUSHOVER_TOKEN PUSHOVER_USER WORK_DIR ROWBOAT_REF SKIP_DNS; do
+           BLOBS_S3_SECRET_ACCESS_KEY ACCESS_TEAM_DOMAIN ACCESS_AUD AGENT_ORG AGENT_KEY GEMINI_API_KEY YT_PLAYLISTS YT_CHANNELS INBOX_SPACE DIGEST_SPACE INTAKE_GH_REPO KNOWLEDGE_GH_REPO ENGINE_BUILDER UI_BUILDER INTAKE_GH_TOKEN X_CLIENT_ID X_CLIENT_SECRET NOTEBOOK_DOC_ID GOOGLE_SA_JSON GITHUB_WEBHOOK_SECRET MAX_OPEN_PER_LANE BUILD_REPOS INTAKE_DAILY_CAP HARBOR_ADMINS AI_GATEWAY SCORE_MODEL SPRINT_MODEL AGENT_WEEKLY_USD SPEC_GATE LANE_OWNERS NOTEBOOK_BRIDGE NOTEBOOK_TITLE PRIVATE_SPACES KNOWLEDGE_MCP_URL WEB_DOMAIN CF_AIG_TOKEN NTFY_TOPIC NTFY_TOKEN TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID PUSHOVER_TOKEN PUSHOVER_USER WORK_DIR ROWBOAT_REF SKIP_DNS; do
     [[ -n "${!v:-}" ]] && printf 'export %s=%q\n' "$v" "${!v}" >> "$ENV_FILE"
   done
   trap 'rm -f "$ENV_FILE"' EXIT
@@ -208,6 +208,7 @@ NOTEBOOK_BRIDGE = "off"
 NOTEBOOK_TITLE = "Harbor"
 PRIVATE_SPACES = ""
 KNOWLEDGE_MCP_URL = ""
+WEB_DOMAIN = ""
 CF_ACCOUNT_ID = "__CF_ACCOUNT_ID__"
 
 # Secrets, set with `wrangler secret put` or `wrangler secret bulk` and never kept in this file:
@@ -383,6 +384,8 @@ export interface Env {
   PRIVATE_SPACES?: string;
   // 630U: knowledge-mcp (Nexus Sprints) base URL; empty = Sprints sync off
   KNOWLEDGE_MCP_URL?: string;
+  // 634D: the Spaces web app host; the Harbor app at /harbor/ there may read /api/v1/bridge
+  WEB_DOMAIN?: string;
   LANE_OWNERS?: string;
   AGENT_WEEKLY_USD?: string;
   CF_ACCOUNT_ID?: string;
@@ -467,6 +470,11 @@ export default {
     if (denied) return denied;
 
     if (url.pathname === "/_edge/db") return dbProbe(request, env);
+
+    // 634D / 638D: the Harbor app's home screen reads its numbers here (read-only, signed-in members only).
+    if (url.pathname === "/api/v1/bridge" && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
+      return bridgeRoute(request, env, url);
+    }
 
     if (url.hostname === env.APEX_DOMAIN) {
       const notAllowed = validateMethod(url.pathname, request.method);
@@ -558,6 +566,31 @@ async function activity(request: Request, env: Env, url: URL, ev: { kind: "messa
   } catch {
     /* alerts are best-effort; the person's action already went through */
   }
+}
+
+// ── Harbor app: Bridge data (634D / 638D) ───────────────────────────────────
+//
+// GET https://<org>.<APEX_DOMAIN>/api/v1/bridge from the Harbor app at https://<WEB_DOMAIN>/harbor/, with the
+// browser's Rowboat session cookie. The Worker asks Rowboat who the caller is (/v1/me) and answers only members.
+// Read-only by construction: GET only, and the intake method it calls changes nothing.
+
+export function bridgeCors(env: { WEB_DOMAIN?: string }, origin: string | null): Record<string, string> {
+  const allowed = env.WEB_DOMAIN ? `https://${env.WEB_DOMAIN}` : "";
+  return origin && allowed && origin === allowed
+    ? { "Access-Control-Allow-Origin": origin, "Access-Control-Allow-Credentials": "true", Vary: "Origin" }
+    : { Vary: "Origin" };
+}
+
+async function bridgeRoute(request: Request, env: Env, url: URL): Promise<Response> {
+  const cors = bridgeCors(env, request.headers.get("Origin"));
+  if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...cors, "Access-Control-Allow-Methods": "GET", "Access-Control-Max-Age": "600" } });
+  if (request.method !== "GET") return Response.json({ error: "read-only" }, { status: 405, headers: { ...cors, Allow: "GET" } });
+  const me = new URL("/v1/me", url);
+  const who = await proxyToHarbor(new Request(me, { headers: { cookie: request.headers.get("cookie") ?? "", authorization: request.headers.get("authorization") ?? "" } }), env, me).catch(() => null);
+  const member = who?.ok ? ((await who.json().catch(() => null)) as { member?: { id?: string; displayName?: string } } | null)?.member : undefined;
+  if (!member?.id) return Response.json({ error: "signed out", signIn: env.WEB_DOMAIN ? `https://${env.WEB_DOMAIN}/` : null }, { status: 401, headers: { ...cors, "Cache-Control": "no-store" } });
+  const data = (await env.INTAKE.get(env.INTAKE.idFromName("intake")).bridge()) as Record<string, unknown>;
+  return Response.json({ ...data, you: member.displayName ?? null }, { headers: { ...cors, "Cache-Control": "private, no-store" } });
 }
 
 // ── GitHub webhook (630T) ───────────────────────────────────────────────────
@@ -3158,6 +3191,59 @@ export class IntakeBrain extends DurableObject<Env> {
     const waiting = this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM items WHERE status = 'queued'").toArray()[0]?.n ?? 0;
     await this.ctx.storage.setAlarm(Date.now() + 1_000); // pick up approvals made while paused
     return `▶️ Resumed (was paused by ${was.by} since ${was.at}).${Number(waiting) ? ` ${waiting} queued build(s) will dispatch as lanes free up.` : ""}`;
+  }
+
+  // ── Bridge (634D / 638D): the read-only data behind the Harbor app's home screen ────────────
+
+  private bridgeCache: { at: number; data: Record<string, unknown> } | null = null;
+
+  /**
+   * Everything the Harbor app's home screen shows, from Harbor's own records. Read-only: nothing here approves, files,
+   * merges or deploys. Signed-in members only (worker.ts checks the Rowboat session first). Cached 30 seconds.
+   * Every number names its source; anything Harbor doesn't know yet is null, and the app shows a placeholder.
+   */
+  async bridge(): Promise<Record<string, unknown>> {
+    if (this.bridgeCache && Date.now() - this.bridgeCache.at < 30_000) return this.bridgeCache.data;
+    const q = (sql: string, ...a: unknown[]) => this.ctx.storage.sql.exec(sql, ...a).toArray();
+    const n = (status: string) => Number(q("SELECT COUNT(*) AS n FROM items WHERE status = ?", status)[0]?.n ?? 0);
+    const org = this.env.AGENT_ORG ?? "";
+    const thread = (r: Record<string, unknown>) => (r.space_id && r.root_id ? `/${org}/s/${r.space_id}/t/${r.root_id}` : null);
+    const item = (r: Record<string, unknown>) => {
+      const card = JSON.parse(String(r.card ?? "{}")) as { proposal_title?: string; lane?: string; read?: string; milestone?: string };
+      return {
+        id: trackerId(String(r.id)), title: String(card.proposal_title || r.title || ""), priority: String(r.priority ?? ""),
+        lane: card.lane ?? null, session: card.milestone ?? null, read: card.read ?? null, link: thread(r),
+        issue: r.issue ? `https://github.com/${String(r.issue_repo ?? this.repo())}/issues/${r.issue}` : null,
+      };
+    };
+    const decide = [
+      ...q("SELECT * FROM items WHERE status = 'spec' ORDER BY created_at DESC LIMIT 8").map((r) => ({ kind: "spec", ...item(r) })),
+      ...q("SELECT * FROM items WHERE status = 'posted' ORDER BY wsjf DESC, created_at DESC LIMIT 12").map((r) => ({ kind: "card", ...item(r) })),
+    ];
+    const building = q("SELECT * FROM items WHERE status = 'promoted' ORDER BY created_at DESC LIMIT 6").map(item);
+    const pulls = q("SELECT pr, url, state, repo, updated_at FROM pulls ORDER BY updated_at DESC LIMIT 6").map((p) => ({ pr: Number(p.pr), url: String(p.url), state: String(p.state), repo: String(p.repo).split("/")[1], at: Number(p.updated_at) || null }));
+    const day = Date.now() - 86_400_000;
+    const spend = this.spendReport();
+    const used = Object.values(spend).reduce((a, x) => a + x.usd, 0);
+    const cap = Object.values(spend).reduce((a, x) => a + x.cap, 0);
+    const lanes = await Promise.all((["engine", "ui"] as Lane[]).map(async (l) => [l, await this.openInLane(l).catch(() => null)] as const));
+    const deploy = await this.deployLine().catch((err) => `🔴 ${String(err).slice(0, 80)}`);
+    const paused = await this.paused();
+    const last = await this.ctx.storage.get<{ at: string; kind: string; outcome: string }>("act:last");
+    const data = {
+      at: new Date().toISOString(),
+      paused: paused ? { by: paused.by, at: paused.at } : null,
+      queue: { cards: n("posted"), specs: n("spec"), queued: n("queued"), source: "Harbor intake" },
+      lanes: { ...Object.fromEntries(lanes), limit: this.maxOpenPerLane(), source: "GitHub issues" },
+      review: { open: Number(q("SELECT COUNT(*) AS n FROM pulls WHERE state = 'open'")[0]?.n ?? 0), mergedToday: Number(q("SELECT COUNT(*) AS n FROM pulls WHERE state = 'merged' AND updated_at > ?", day)[0]?.n ?? 0), source: "GitHub pull requests" },
+      spend: { usd: Math.round(used * 100) / 100, cap: Math.round(cap * 100) / 100, perAgent: spend, source: "AI Gateway, metered by Harbor (this ISO week)" },
+      deploy: { line: deploy, at: this.env.CF_VERSION_METADATA?.timestamp ?? null, source: "Cloudflare version + GitHub main" },
+      alerts: { channels: alertChannels(this.env), lastActivity: last ?? null, source: "Harbor notify" },
+      sprints: { line: await this.sprintsLine(), source: "Nexus Sprints (knowledge-mcp)" },
+      decide, building, pulls,
+    };
+    this.bridgeCache = { at: Date.now(), data };
+    return data;
   }
 
   /** One-line status for "@agent status". */
@@ -6355,6 +6441,7 @@ sed -i.bak \
   -e "s|^NOTEBOOK_TITLE = \"Harbor\"|NOTEBOOK_TITLE = \"$(esc "${NOTEBOOK_TITLE:-Harbor}")\"|" \
   -e "s|^PRIVATE_SPACES = \"\"|PRIVATE_SPACES = \"$(esc "${PRIVATE_SPACES:-}")\"|" \
   -e "s|^KNOWLEDGE_MCP_URL = \"\"|KNOWLEDGE_MCP_URL = \"$(esc "${KNOWLEDGE_MCP_URL:-}")\"|" \
+  -e "s|^WEB_DOMAIN = \"\"|WEB_DOMAIN = \"$(esc "${WEB_DOMAIN:-}")\"|" \
   -e "s|^INTAKE_DAILY_CAP = \"15\"|INTAKE_DAILY_CAP = \"$(esc "${INTAKE_DAILY_CAP:-15}")\"|" \
   -e "s|^HARBOR_ADMINS = \"\"|HARBOR_ADMINS = \"$(esc "${HARBOR_ADMINS:-}")\"|" \
   -e "s|^AI_GATEWAY = \"default\"|AI_GATEWAY = \"$(esc "${AI_GATEWAY:-default}")\"|" \
