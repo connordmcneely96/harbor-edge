@@ -13,8 +13,8 @@ describe("Harbor app install", () => {
     const dist = mkdtempSync(join(tmpdir(), "dist-"));
     const msg = installApp(dist, { APEX_DOMAIN: "spaces.example.com", AGENT_ORG: "lld-team" });
     assert.match(msg, /installed at \/harbor\//);
-    for (const f of ["index.html", "app.js", "app.css", "manifest.webmanifest", "config.js"]) assert.ok(existsSync(join(dist, "harbor", f)), f);
-    assert.equal(readFileSync(join(dist, "harbor", "config.js"), "utf8"), 'window.HARBOR = {"api":"https://lld-team.spaces.example.com","org":"lld-team"};\n');
+    for (const f of ["index.html", "app.js", "session.js", "app.css", "manifest.webmanifest", "config.js"]) assert.ok(existsSync(join(dist, "harbor", f)), f);
+    assert.equal(readFileSync(join(dist, "harbor", "config.js"), "utf8"), 'window.HARBOR = {"api":"https://lld-team.spaces.example.com","apex":"https://spaces.example.com","org":"lld-team"};\n');
   });
   test("refuses odd config values", () => {
     assert.throws(() => appConfig({ APEX_DOMAIN: "x.com\"><script>", AGENT_ORG: "lld" }));
@@ -47,5 +47,64 @@ describe("Bridge data route CORS", () => {
     assert.deepEqual(bridgeCors({ WEB_DOMAIN: "app.example.com" }, "https://app.example.com"), { "Access-Control-Allow-Origin": "https://app.example.com", "Access-Control-Allow-Credentials": "true", Vary: "Origin" });
     assert.deepEqual(bridgeCors({ WEB_DOMAIN: "app.example.com" }, "https://evil.example"), { Vary: "Origin" });
     assert.deepEqual(bridgeCors({}, "https://app.example.com"), { Vary: "Origin" });
+  });
+});
+
+import { accessToken, mintSession, SESSION_KEY } from "../harbor-app/session.js";
+import { bridgeAuthHeaders } from "../src/worker.ts";
+import { applyToHtml } from "../web-theme/apply.mjs";
+
+function memStore(v) { const m = new Map(v ? [[SESSION_KEY, JSON.stringify(v)]] : []); return { getItem: (k) => m.get(k) ?? null, setItem: (k, x) => m.set(k, x), _m: m }; }
+
+describe("Harbor sign-in (reuses Rowboat's)", () => {
+  test("Rowboat's cookie needs its Origin: the data route passes cookie, Origin and bearer, nothing else", () => {
+    const r = new Request("https://lld-team.spaces.example.com/api/v1/bridge", { headers: { cookie: "harbor_session=t", origin: "https://app.example.com", "x-evil": "1" } });
+    assert.deepEqual(bridgeAuthHeaders(r), { cookie: "harbor_session=t", origin: "https://app.example.com" });
+  });
+  test("no stored sign-in: no token, no request", async () => {
+    let calls = 0;
+    assert.equal(await accessToken({ storage: memStore(null), f: async () => (calls++, new Response()) }), null);
+    assert.equal(await mintSession("https://spaces.example.com", { storage: memStore(null), f: async () => (calls++, new Response()) }), false);
+    assert.equal(calls, 0);
+  });
+  test("a fresh token mints the cookie at the apex with credentials", async () => {
+    const seen = [];
+    const f = async (u, o) => (seen.push([u, o?.method, o?.credentials, o?.headers?.authorization]), new Response(null, { status: 204 }));
+    const ok = await mintSession("https://spaces.example.com", { storage: memStore({ issuer: "https://spaces.example.com", clientId: "c", tokens: { access: "a1", refresh: "r1", expiresAt: Date.now() + 3600e3 } }), f });
+    assert.equal(ok, true);
+    assert.deepEqual(seen, [["https://spaces.example.com/v1/session", "POST", "include", "Bearer a1"]]);
+  });
+  test("a stale token is refreshed first and the new one saved where Rowboat keeps it", async () => {
+    const store = memStore({ issuer: "https://spaces.example.com/", clientId: "c", tokens: { access: "old", refresh: "r1", expiresAt: Date.now() - 1 } });
+    const f = async (u, o) => {
+      if (u.endsWith("/.well-known/oauth-authorization-server")) return Response.json({ token_endpoint: "https://spaces.example.com/oauth/token" });
+      if (u.endsWith("/oauth/token")) { assert.match(o.body, /grant_type=refresh_token&refresh_token=r1&client_id=c/); return Response.json({ access_token: "new", expires_in: 3600 }); }
+      throw new Error(u);
+    };
+    assert.equal(await accessToken({ storage: store, f, locks: null }), "new");
+    const saved = JSON.parse(store._m.get(SESSION_KEY));
+    assert.equal(saved.tokens.access, "new");
+    assert.equal(saved.tokens.refresh, "r1");
+  });
+  test("a refused refresh means signed out, not an error", async () => {
+    const store = memStore({ issuer: "https://i", clientId: "c", tokens: { access: "old", refresh: "r1", expiresAt: 0 } });
+    const f = async (u) => (u.includes("well-known") ? Response.json({ token_endpoint: "https://i/t" }) : Response.json({ error: "invalid_grant" }, { status: 400 }));
+    assert.equal(await accessToken({ storage: store, f, locks: null }), null);
+  });
+});
+
+describe("Harbor is the home page", () => {
+  test("the home redirect runs first, before Night and Rowboat's theme", () => {
+    const out = applyToHtml('<html><head><title>x</title><script src="/theme.js"></script></head><body></body></html>');
+    assert.ok(out.indexOf("/harbor-home.js") < out.indexOf("/harbor-night.js"));
+    assert.ok(out.indexOf("/harbor-night.js") < out.indexOf("/theme.js"));
+  });
+  test("only the bare address goes to /harbor/; ?classic, org pages and the sign-in callback stay on Rowboat", () => {
+    const src = readFileSync(new URL("../web-theme/harbor-home.js", import.meta.url), "utf8");
+    const run = (pathname, search = "") => { let went = null; new Function("location", src)({ pathname, search, hash: "", replace: (u) => { went = u; } }); return went; };
+    assert.equal(run("/"), "/harbor/");
+    assert.equal(run("/", "?classic"), null);
+    assert.equal(run("/lld-team/s/abc"), null);
+    assert.equal(run("/auth/callback", "?code=x"), null);
   });
 });

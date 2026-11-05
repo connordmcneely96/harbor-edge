@@ -581,12 +581,23 @@ export function bridgeCors(env: { WEB_DOMAIN?: string }, origin: string | null):
     : { Vary: "Origin" };
 }
 
+/** The caller's credentials for Rowboat's /v1/me: cookie and Origin together (or a bearer), nothing else. */
+export function bridgeAuthHeaders(request: Request): Record<string, string> {
+  const h: Record<string, string> = {};
+  for (const k of ["cookie", "origin", "authorization"]) {
+    const v = request.headers.get(k);
+    if (v) h[k] = v;
+  }
+  return h;
+}
+
 async function bridgeRoute(request: Request, env: Env, url: URL): Promise<Response> {
   const cors = bridgeCors(env, request.headers.get("Origin"));
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...cors, "Access-Control-Allow-Methods": "GET", "Access-Control-Max-Age": "600" } });
   if (request.method !== "GET") return Response.json({ error: "read-only" }, { status: 405, headers: { ...cors, Allow: "GET" } });
   const me = new URL("/v1/me", url);
-  const who = await proxyToHarbor(new Request(me, { headers: { cookie: request.headers.get("cookie") ?? "", authorization: request.headers.get("authorization") ?? "" } }), env, me).catch(() => null);
+  // Rowboat honours its session cookie only alongside an Origin it trusts (HARBOR_WEB_ORIGINS), so pass that on too.
+  const who = await proxyToHarbor(new Request(me, { headers: bridgeAuthHeaders(request) }), env, me).catch(() => null);
   const member = who?.ok ? ((await who.json().catch(() => null)) as { member?: { id?: string; displayName?: string } } | null)?.member : undefined;
   if (!member?.id) return Response.json({ error: "signed out", signIn: env.WEB_DOMAIN ? `https://${env.WEB_DOMAIN}/` : null }, { status: 401, headers: { ...cors, "Cache-Control": "no-store" } });
   const data = (await env.INTAKE.get(env.INTAKE.idFromName("intake")).bridge()) as Record<string, unknown>;
