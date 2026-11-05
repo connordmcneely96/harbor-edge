@@ -1,11 +1,11 @@
 ---
 type: spec
-title: "Parse and Apply Grok Bot Guide Templates"
+title: "Integrate Grok Bot Guide Templates into NEXUS Prime"
 created: 2026-11-04
 source: "[[sources/2026-11-04-integrate-grok-bot-guides-into-nexus-prime]]"
 session: "[[S6]]"
 nodes: ["[[NP-FABRIC-REGISTRY]]", "[[NP-CORE-GATE]]", "[[NP-FACTORY-DOD]]"]
-repo: "connordmcneely96/Nexus-Prime-AI-OS"
+repo: "connordmcneely96/harbor-edge"
 gate: "spec-gate-v1: warn"
 issue: ""
 status: approved
@@ -14,29 +14,26 @@ data_class: team-note
 tags: [harbor/spec]
 ---
 
-📝 **Spec draft — Parse and Apply Grok Bot Guide Templates** · builds in **Nexus-Prime-AI-OS** · effort M
+📝 **Spec draft — Integrate Grok Bot Guide Templates into NEXUS Prime** · builds in **harbor-edge** · effort M
 
-Integrate Grok Bot Guide templates into NEXUS Prime to enable agents to follow playbooks for different functions.
+Add support to parse and apply Grok Bot Guide templates within NEXUS Prime, enabling agents to follow playbooks for different functions.
 
 **Acceptance criteria**
-- [ ] A new file 'grob-gui-templates.ts' is created with parsed Grok Bot Guide data.
-- [ ] A route '/api/grok-templates' returns a JSON list of Grok Bot Guide templates.
-- [ ] The command 'npm run verify:bundle' passes without errors.
-- [ ] The file 'architecture/nodes.yaml' includes a new node NP-GROK-TEMPLATES.
+- [ ] A new file 'src/grok-bot-templates.ts' is created with parsed Grok Bot Guide templates
+- [ ] A route '/_intake/grok-templates' returns a JSON list of template slugs and summaries
+- [ ] The file 'sprints/sprint-01-mvp.md' includes a test case for template parsing
+- [ ] The command 'npm run check-embeds' passes without errors
 
 **Evidence the PR must attach**
-- Output of 'npm run verify:bundle' showing no errors.
-- Response from '/api/grok-templates' with at least 5 Grok Bot Guide templates.
-
-**Data contract**
-```ts
-interface GrokTemplate { id: string; slug: string; headline: string; summary: string; categories: string[]; share_url?: string; }
-```
+- Output of 'cat src/grok-bot-templates.ts' showing template data structure
+- Response from 'curl https://<APEX_DOMAIN>/_intake/grok-templates' with template list
+- Test name 'test-grok-templates-parsed' in 'npm test' output
+- Output of 'npm run check-embeds' showing no embed errors
 
 **Out of scope**
-- Integration with Linear, Slack, or Notion
-- Shared bot management or user access controls
-- Full playbook execution or agent reasoning trails
+- Full integration with Linear, Slack, and Notion
+- Creating reusable bot configuration templates
+- Implementing Grok Bot agent automation
 
 **Source:** [Grok Bot Guides](https://x.ai/bot/guides)
 
