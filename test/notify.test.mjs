@@ -26,6 +26,16 @@ describe("phone alerts (630T)", () => {
     assert.equal(await r.text(), "needs a look");
   });
 
+  test("NTFY_TOKEN signs the request; a 429 without one says to add it", async () => {
+    assert.equal(ntfyRequest(ntfy, { level: "normal", title: "t", body: "b" }).headers.get("authorization"), null);
+    assert.equal(ntfyRequest({ ...ntfy, NTFY_TOKEN: " tk_abc " }, { level: "normal", title: "t", body: "b" }).headers.get("authorization"), "Bearer tk_abc");
+    const r429 = async () => new Response("", { status: 429 });
+    assert.deepEqual(await notify(ntfy, { level: "normal", title: "t", body: "b" }, r429), ["ntfy failed (429: rate-limited, add the NTFY_TOKEN secret)"]);
+    assert.deepEqual(await notify({ ...ntfy, NTFY_TOKEN: "tk" }, { level: "normal", title: "t", body: "b" }, r429), ["ntfy failed (429)"]);
+    assert.match(alertsLine(ntfy), /no NTFY_TOKEN/);
+    assert.doesNotMatch(alertsLine({ ...ntfy, NTFY_TOKEN: "tk" }), /NTFY_TOKEN/);
+  });
+
   test("Pushover emergency repeats every 5 minutes for an hour until acknowledged", async () => {
     const r = pushoverRequest(both, { level: "emergency", title: "L3 approval waiting", body: "b" });
     const f = new URLSearchParams(await r.text());
@@ -43,7 +53,7 @@ describe("phone alerts (630T)", () => {
     assert.deepEqual(seen, ["ntfy.sh", "api.pushover.net"]);
     assert.equal(out[0], "ntfy sent");
     assert.match(out[1], /^Pushover failed \(Error: offline/);
-    assert.equal(alertsLine(both), "📟 Phone alerts on: ntfy + Pushover.");
+    assert.equal(alertsLine({ ...both, NTFY_TOKEN: "tk" }), "📟 Phone alerts on: ntfy + Pushover.");
   });
 
   test('"@LLD Agent alert test" is a command', () => {

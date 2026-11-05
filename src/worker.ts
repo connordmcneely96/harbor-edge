@@ -102,6 +102,7 @@ export interface Env {
   HUME_API_KEY?: string;
   // phone alerts (src/notify.ts, 630T): ntfy topic (free), optional Pushover keys
   NTFY_TOPIC?: string;
+  NTFY_TOKEN?: string;
   NTFY_SERVER?: string;
   PUSHOVER_TOKEN?: string;
   PUSHOVER_USER?: string;

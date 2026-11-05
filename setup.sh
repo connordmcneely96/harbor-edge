@@ -28,7 +28,7 @@
 #   SPEC_GATE LANE_OWNERS                         635A: Spec writer + spec gate before a build issue is filed
 #   NOTEBOOK_BRIDGE NOTEBOOK_TITLE                635A: the shared Gemini / NotebookLM notebook (docs/notebook-bridge.md)
 #   PRIVATE_SPACES                                635B: each person's own space; captures there stay there
-#   NTFY_TOPIC PUSHOVER_TOKEN PUSHOVER_USER       630T: phone alerts (src/notify.ts); ntfy is free, Pushover optional
+#   NTFY_TOPIC NTFY_TOKEN PUSHOVER_TOKEN PUSHOVER_USER  630T: phone alerts (src/notify.ts); ntfy is free, Pushover optional
 #   WORK_DIR               default: ./harbor-edge
 #   ROWBOAT_REF            rowboat commit SHA (pinned in harbor.config.env) or ref; default: main
 #   SKIP_DNS=1             don't create proxied DNS records
@@ -54,7 +54,7 @@ if [[ -n "${TERMUX_VERSION:-}" || "${PREFIX:-}" == *com.termux* ]] && [[ -z "${H
   for v in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID APEX_DOMAIN ZONE_NAME AUTH_ISSUER AUTH_PUBLISHABLE_KEY \
            NEON_POOLED_URL NEON_DIRECT_URL HYPERDRIVE_ID HARBOR_IMAGE HARBOR_INTERNAL_KEY HARBOR_INTEGRATION_KEY \
            HARBOR_WEB_ORIGINS HARBOR_WEB_APP_URL BLOBS_S3_BUCKET BLOBS_S3_ENDPOINT BLOBS_S3_ACCESS_KEY_ID \
-           BLOBS_S3_SECRET_ACCESS_KEY ACCESS_TEAM_DOMAIN ACCESS_AUD AGENT_ORG AGENT_KEY GEMINI_API_KEY YT_PLAYLISTS YT_CHANNELS INBOX_SPACE DIGEST_SPACE INTAKE_GH_REPO KNOWLEDGE_GH_REPO ENGINE_BUILDER UI_BUILDER INTAKE_GH_TOKEN X_CLIENT_ID X_CLIENT_SECRET NOTEBOOK_DOC_ID GOOGLE_SA_JSON GITHUB_WEBHOOK_SECRET MAX_OPEN_PER_LANE BUILD_REPOS INTAKE_DAILY_CAP HARBOR_ADMINS AI_GATEWAY SCORE_MODEL SPRINT_MODEL AGENT_WEEKLY_USD SPEC_GATE LANE_OWNERS NOTEBOOK_BRIDGE NOTEBOOK_TITLE PRIVATE_SPACES CF_AIG_TOKEN NTFY_TOPIC PUSHOVER_TOKEN PUSHOVER_USER WORK_DIR ROWBOAT_REF SKIP_DNS; do
+           BLOBS_S3_SECRET_ACCESS_KEY ACCESS_TEAM_DOMAIN ACCESS_AUD AGENT_ORG AGENT_KEY GEMINI_API_KEY YT_PLAYLISTS YT_CHANNELS INBOX_SPACE DIGEST_SPACE INTAKE_GH_REPO KNOWLEDGE_GH_REPO ENGINE_BUILDER UI_BUILDER INTAKE_GH_TOKEN X_CLIENT_ID X_CLIENT_SECRET NOTEBOOK_DOC_ID GOOGLE_SA_JSON GITHUB_WEBHOOK_SECRET MAX_OPEN_PER_LANE BUILD_REPOS INTAKE_DAILY_CAP HARBOR_ADMINS AI_GATEWAY SCORE_MODEL SPRINT_MODEL AGENT_WEEKLY_USD SPEC_GATE LANE_OWNERS NOTEBOOK_BRIDGE NOTEBOOK_TITLE PRIVATE_SPACES CF_AIG_TOKEN NTFY_TOPIC NTFY_TOKEN PUSHOVER_TOKEN PUSHOVER_USER WORK_DIR ROWBOAT_REF SKIP_DNS; do
     [[ -n "${!v:-}" ]] && printf 'export %s=%q\n' "$v" "${!v}" >> "$ENV_FILE"
   done
   trap 'rm -f "$ENV_FILE"' EXIT
@@ -384,6 +384,7 @@ export interface Env {
   HUME_API_KEY?: string;
   // phone alerts (src/notify.ts, 630T): ntfy topic (free), optional Pushover keys
   NTFY_TOPIC?: string;
+  NTFY_TOKEN?: string;
   NTFY_SERVER?: string;
   PUSHOVER_TOKEN?: string;
   PUSHOVER_USER?: string;
@@ -4857,14 +4858,16 @@ HARBOR_EOF
 cat > src/notify.ts <<'HARBOR_EOF'
 // Phone alerts (630T): one helper, four levels, free first.
 // ntfy (open source, free app, no account) is the default channel: set NTFY_TOPIC (a long,
-// unguessable topic name, kept as a secret). Pushover is optional: set PUSHOVER_TOKEN and
+// unguessable topic name, kept as a secret). Set NTFY_TOKEN too (a free ntfy.sh account's access token):
+// anonymous senders are rate-limited per IP, and a Worker shares Cloudflare's IPs with everyone else, so
+// without a token ntfy.sh answers 429 (seen 4 Nov). With one, the limit is the account's own. Pushover is optional: set PUSHOVER_TOKEN and
 // PUSHOVER_USER to send there too. With neither set, alerts are off and nothing is sent.
 // Levels follow Kurt's JARVIS home spec v2: quiet -1, normal 0, high 1, emergency 2.
 // Every alert also lands in a Rowboat thread from its caller, so the phone is never the only record.
 
 export type AlertLevel = "quiet" | "normal" | "high" | "emergency";
 export type Alert = { level: AlertLevel; title: string; body: string; url?: string };
-export type NotifyEnv = { NTFY_TOPIC?: string; NTFY_SERVER?: string; PUSHOVER_TOKEN?: string; PUSHOVER_USER?: string };
+export type NotifyEnv = { NTFY_TOPIC?: string; NTFY_SERVER?: string; NTFY_TOKEN?: string; PUSHOVER_TOKEN?: string; PUSHOVER_USER?: string };
 
 const NTFY_PRIORITY: Record<AlertLevel, string> = { quiet: "2", normal: "3", high: "4", emergency: "5" };
 const NTFY_TAGS: Record<AlertLevel, string> = { quiet: "inbox_tray", normal: "anchor", high: "warning", emergency: "rotating_light" };
@@ -4883,6 +4886,8 @@ export function ntfyRequest(env: NotifyEnv, a: Alert): Request | null {
     tags: NTFY_TAGS[a.level],
   };
   if (a.url) headers.click = a.url;
+  const token = (env.NTFY_TOKEN ?? "").trim();
+  if (token) headers.authorization = `Bearer ${token}`;
   return new Request(`${server}/${encodeURIComponent(topic)}`, { method: "POST", headers, body: a.body.slice(0, 3500) });
 }
 
@@ -4908,7 +4913,7 @@ export async function notify(env: NotifyEnv, a: Alert, send: (r: Request) => Pro
     if (!req) continue;
     try {
       const res = await send(req);
-      out.push(res.ok ? `${name} sent` : `${name} failed (${res.status})`);
+      out.push(res.ok ? `${name} sent` : `${name} failed (${res.status}${res.status === 429 && name === "ntfy" && !env.NTFY_TOKEN ? ": rate-limited, add the NTFY_TOKEN secret" : ""})`);
     } catch (err) {
       out.push(`${name} failed (${String(err).slice(0, 80)})`);
     }
@@ -4919,7 +4924,8 @@ export async function notify(env: NotifyEnv, a: Alert, send: (r: Request) => Pro
 /** The status line for alerts. */
 export function alertsLine(env: NotifyEnv): string {
   const ch = alertChannels(env);
-  return ch.length ? `📟 Phone alerts on: ${ch.join(" + ")}.` : "📭 Phone alerts off: add the NTFY_TOPIC secret and deploy.";
+  const anon = ch.includes("ntfy") && !env.NTFY_TOKEN?.trim() ? " ntfy has no NTFY_TOKEN, so it shares Cloudflare's rate limit and may answer 429." : "";
+  return ch.length ? `📟 Phone alerts on: ${ch.join(" + ")}.${anon}` : "📭 Phone alerts off: add the NTFY_TOPIC secret and deploy.";
 }
 HARBOR_EOF
 
@@ -5213,7 +5219,7 @@ fi
 # ── 10. Deploy (secrets ship with the version, so the container never boots without DATABASE_URL) ──
 SECRETS_FILE="$(mktemp)"; chmod 600 "$SECRETS_FILE"; trap 'rm -f "$SECRETS_FILE"' EXIT
 node -e '
-  const keys = ["HARBOR_INTERNAL_KEY","HARBOR_INTEGRATION_KEY","BLOBS_S3_BUCKET","BLOBS_S3_ENDPOINT","BLOBS_S3_ACCESS_KEY_ID","BLOBS_S3_SECRET_ACCESS_KEY","AGENT_KEY","GEMINI_API_KEY","INTAKE_GH_TOKEN","X_CLIENT_SECRET","GOOGLE_SA_JSON","GITHUB_WEBHOOK_SECRET","CF_AIG_TOKEN","NTFY_TOPIC","PUSHOVER_TOKEN","PUSHOVER_USER"];
+  const keys = ["HARBOR_INTERNAL_KEY","HARBOR_INTEGRATION_KEY","BLOBS_S3_BUCKET","BLOBS_S3_ENDPOINT","BLOBS_S3_ACCESS_KEY_ID","BLOBS_S3_SECRET_ACCESS_KEY","AGENT_KEY","GEMINI_API_KEY","INTAKE_GH_TOKEN","X_CLIENT_SECRET","GOOGLE_SA_JSON","GITHUB_WEBHOOK_SECRET","CF_AIG_TOKEN","NTFY_TOPIC","NTFY_TOKEN","PUSHOVER_TOKEN","PUSHOVER_USER"];
   const out = { DATABASE_URL: process.env.NEON_POOLED_URL };
   for (const k of keys) if (process.env[k]) out[k] = process.env[k];
   require("fs").writeFileSync(process.argv[1], JSON.stringify(out));
