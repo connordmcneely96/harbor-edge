@@ -1698,6 +1698,8 @@ type Card = {
   proposal_description: string;
   acceptance_criteria: string[];
   required_evidence: string[];
+  /** 631A: set in code from what intake could read, never by the model. */
+  read?: ReadLevel;
 };
 /** Computed in code from a Card. */
 type Score = { wsjf: number; priority: "P0" | "P1" | "P2" | "skip"; moscow: "Must" | "Should" | "Could" | "Won't"; distance: number | null; version: string };
@@ -1768,6 +1770,27 @@ const esc = (s: string) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace
 export const substance = (t: string) => (t ?? "").replace(/https?:\/\/\S+/g, " ").replace(/\s+/g, " ").trim();
 /** Too little to judge, and no note from the person who saved it. YouTube is exempt (Gemini watches the video). */
 export const isThin = (c: { source: string; text: string; note?: string }) => c.source !== "youtube" && substance(c.text).length < 140 && substance(c.note ?? "").length < 15;
+
+/**
+ * 631A: how much of the source the card was built from, shown on every card and in knowledge/.
+ * video = Gemini watched the YouTube video · page = a web page's text (or a post's linked page) · post = an X post's
+ * own text · note-only = the source couldn't be read, so the card rests on the saver's own words · blocked = nothing
+ * readable and no note, so no card (the 📭 note instead).
+ */
+export type ReadLevel = "video" | "page" | "post" | "note-only" | "blocked";
+export function readLevel(c: { source: string; text: string; note?: string }): ReadLevel {
+  if (c.source === "youtube") return "video";
+  if (isThin(c)) return "blocked";
+  if (substance(c.text).length < 140) return "note-only";
+  return c.source === "x" && !/\n\nLinked page \(/.test(c.text) ? "post" : "page";
+}
+export const READ_LABEL: Record<ReadLevel, string> = {
+  video: "🎬 full video (watched)",
+  page: "📄 page text",
+  post: "𝕏 post text",
+  "note-only": "📝 your note only — the source couldn't be read",
+  blocked: "📭 couldn't read",
+};
 const squash = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
 const localDay = () => new Date().toLocaleDateString("en-CA", { timeZone: "America/Chicago" });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -2210,6 +2233,7 @@ export class IntakeBrain extends DurableObject<Env> {
         log.push(`analyze ${c.id} failed: ${String(err).slice(0, 200)}`);
         continue; // retried next run (not marked seen)
       }
+      card.read = readLevel(c); // 631A: from what was actually read, in code
       card.node_ids = card.node_ids.filter((id) => !plan.nodes.size || plan.nodes.has(id)); // never cite a node that isn't in the registry
       if (!ids.includes(card.milestone) && card.milestone !== "later") card.milestone = card.proposal_kind === "none" ? "none" : "later";
       const sc = card.proposal_kind === "none" ? { ...score(card, ids, plan.current), priority: "skip" as const, moscow: "Won't" as const } : score(card, ids, plan.current);
@@ -2223,6 +2247,7 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     if (candidates.length > batch.length) log.push(`${candidates.length - batch.length} more wait for the next run`);
     if (unreadable.length) await this.tellUnreadable(unreadable).catch((err) => log.push(`unreadable note failed: ${String(err).slice(0, 120)}`));
+    if (unreadable.length) await this.gardenUnreadable(unreadable).catch((err) => log.push(`unreadable log failed: ${String(err).slice(0, 120)}`));
     if (!done.length) return;
     done.sort((a, b) => PRI_ORDER[a.score.priority] - PRI_ORDER[b.score.priority] || b.score.wsjf - a.score.wsjf);
 
@@ -2478,6 +2503,20 @@ export class IntakeBrain extends DurableObject<Env> {
     if (substance(page.text).length > substance(c.text).length) c.text = `${c.text}\n\nLinked page (${inner}): ${page.title}\n${page.text}`.slice(0, 30_000);
   }
 
+  /** 631A: blocked items leave a line in knowledge/unreadable.md (shared ones only; private saves stay private). */
+  private async gardenUnreadable(items: Candidate[]): Promise<void> {
+    const shared = items.filter((c) => !c.privateSpace);
+    if (!shared.length || !this.env.INTAKE_GH_TOKEN) return;
+    const day = localDay();
+    const rows = shared.map((c) => `| ${day} | ${READ_LABEL.blocked} | ${cell(c.title || c.url).slice(0, 80)} | ${c.url} | \`${shortId(c.id)}\` |`);
+    await this.putFile(this.knowledgeRepo(), "knowledge/unreadable.md", (prev) => {
+      const head = "# Sources Harbor couldn't read\n\nRead level `blocked` (631A): nothing readable and no note, so no card was made. Save it again with a sentence about it, or paste the text.\n\n| Day | Read | Title | Link | ID |\n|---|---|---|---|---|\n";
+      const body = prev ?? head;
+      const fresh = rows.filter((r) => !body.includes(r.split(" | ")[3]!));
+      return fresh.length ? body + fresh.join("\n") + "\n" : body;
+    }, `Garden: ${shared.length} unreadable source(s)`);
+  }
+
   /** One line per unreadable link, where its card would have gone (private ones back to their space). */
   private async tellUnreadable(items: Candidate[]): Promise<void> {
     const bySpace = new Map<string, Candidate[]>();
@@ -2646,6 +2685,7 @@ export class IntakeBrain extends DurableObject<Env> {
         `**${sc.priority} · ${card.milestone}${nodes}** — **${card.proposal_title}**`,
         `${ICON[c.source]} [${cell(c.title).slice(0, 90)}](${c.url})${c.author ? ` · ${cell(c.author)}` : ""}`,
         `WSJF ${sc.wsjf} · effort ${card.effort} · ${card.lane === "ui" ? "UI lane" : "Engine lane"} · ${sc.moscow}`,
+        `Read: ${READ_LABEL[card.read ?? readLevel(c)]}`,
         "",
         card.summary,
         card.insights.length ? "\n" + card.insights.map((i) => `- ${i}`).join("\n") : "",
@@ -2715,7 +2755,7 @@ export class IntakeBrain extends DurableObject<Env> {
         status: sc.priority === "skip" ? "skipped" : "carded", priority: sc.priority, wsjf: sc.wsjf ?? null,
         session: /^S\d+$/i.test(card.milestone) ? card.milestone.toUpperCase() : "", nodes: card.node_ids, lane: card.lane, effort: card.effort,
         proposal: card.proposal_kind !== "none" ? `**${card.proposal_title}** — ${card.proposal_description}` : "",
-        summary: card.summary, insights: card.insights, relevance: card.relevance, ...(c.note ? { note: c.note } : {}),
+        summary: card.summary, insights: card.insights, relevance: card.relevance, read: card.read ?? readLevel(c), ...(c.note ? { note: c.note } : {}),
       });
       try {
         await this.putFile(repo, path, (prev) => prev ?? md, `Garden: ${cell(c.title).slice(0, 60)}`);
@@ -4772,6 +4812,7 @@ export type SourceNote = {
   insights: string[];
   relevance: string;
   note?: string; // the person's own words when they shared it (team-private)
+  read?: string; // 631A: video | page | post | note-only | blocked
 };
 
 /** A filesystem- and wikilink-safe slug: "url:https://youtu.be/x" → "2026-11-01-youtu-be-x". */
@@ -4813,6 +4854,7 @@ export function renderSourceNote(n: SourceNote, extra: { issue?: string; pr?: st
     `lane: ${n.lane || "engine"}`,
     `effort: ${n.effort || "M"}`,
     `access: ${cls.access}`,
+    ...(n.read ? [`read: ${n.read}`] : []),
     `data_class: ${cls.data_class}`,
     `repo: ${q(extra.repo ?? "")}`,
     `issue: ${q(extra.issue ?? "")}`,

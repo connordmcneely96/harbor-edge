@@ -31,6 +31,7 @@ export type SourceNote = {
   insights: string[];
   relevance: string;
   note?: string; // the person's own words when they shared it (team-private)
+  read?: string; // 631A: video | page | post | note-only | blocked
 };
 
 /** A filesystem- and wikilink-safe slug: "url:https://youtu.be/x" → "2026-11-01-youtu-be-x". */
@@ -72,6 +73,7 @@ export function renderSourceNote(n: SourceNote, extra: { issue?: string; pr?: st
     `lane: ${n.lane || "engine"}`,
     `effort: ${n.effort || "M"}`,
     `access: ${cls.access}`,
+    ...(n.read ? [`read: ${n.read}`] : []),
     `data_class: ${cls.data_class}`,
     `repo: ${q(extra.repo ?? "")}`,
     `issue: ${q(extra.issue ?? "")}`,
