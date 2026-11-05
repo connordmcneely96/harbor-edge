@@ -5,11 +5,14 @@
 // without a token ntfy.sh answers 429 (seen 4 Nov). With one, the limit is the account's own. Pushover is optional: set PUSHOVER_TOKEN and
 // PUSHOVER_USER to send there too. With neither set, alerts are off and nothing is sent.
 // Levels follow Kurt's JARVIS home spec v2: quiet -1, normal 0, high 1, emergency 2.
+// Telegram (free, no cap trouble from Cloudflare's shared IPs, 4 Nov): set TELEGRAM_BOT_TOKEN (from @BotFather)
+// and TELEGRAM_CHAT_ID (the Connor-and-Kurt group). Without the chat ID, "alert test" finds the group from the
+// bot's recent updates and says which ID to save. Quiet alerts arrive silently; the rest buzz.
 // Every alert also lands in a Rowboat thread from its caller, so the phone is never the only record.
 
 export type AlertLevel = "quiet" | "normal" | "high" | "emergency";
 export type Alert = { level: AlertLevel; title: string; body: string; url?: string };
-export type NotifyEnv = { NTFY_TOPIC?: string; NTFY_SERVER?: string; NTFY_TOKEN?: string; PUSHOVER_TOKEN?: string; PUSHOVER_USER?: string };
+export type NotifyEnv = { NTFY_TOPIC?: string; NTFY_SERVER?: string; NTFY_TOKEN?: string; PUSHOVER_TOKEN?: string; PUSHOVER_USER?: string; TELEGRAM_BOT_TOKEN?: string; TELEGRAM_CHAT_ID?: string };
 
 const NTFY_PRIORITY: Record<AlertLevel, string> = { quiet: "2", normal: "3", high: "4", emergency: "5" };
 const NTFY_TAGS: Record<AlertLevel, string> = { quiet: "inbox_tray", normal: "anchor", high: "warning", emergency: "rotating_light" };
@@ -44,14 +47,53 @@ export function pushoverRequest(env: NotifyEnv, a: Alert): Request | null {
   return new Request("https://api.pushover.net/1/messages.json", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: form });
 }
 
+const TELEGRAM_MARK: Record<AlertLevel, string> = { quiet: "⚓", normal: "⚓", high: "⚠️", emergency: "🚨" };
+
+export function telegramRequest(env: NotifyEnv, a: Alert): Request | null {
+  const token = (env.TELEGRAM_BOT_TOKEN ?? "").trim();
+  const chat = (env.TELEGRAM_CHAT_ID ?? "").trim();
+  if (!token || !chat) return null;
+  const payload: Record<string, unknown> = {
+    chat_id: chat,
+    text: `${TELEGRAM_MARK[a.level]} ${a.title}\n${a.body}`.slice(0, 4000),
+    disable_notification: a.level === "quiet",
+    link_preview_options: { is_disabled: true },
+  };
+  if (a.url?.startsWith("https://")) payload.reply_markup = { inline_keyboard: [[{ text: "Open", url: a.url }]] };
+  return new Request(`https://api.telegram.org/bot${token}/sendMessage`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });
+}
+
+/** Groups and chats the bot has seen lately (getUpdates), so "alert test" can name the chat ID to save. Never throws. */
+export async function telegramChats(env: NotifyEnv, send: (r: Request) => Promise<Response> = (r) => fetch(r)): Promise<{ id: string; title: string }[]> {
+  const token = (env.TELEGRAM_BOT_TOKEN ?? "").trim();
+  if (!token) return [];
+  try {
+    const res = await send(new Request(`https://api.telegram.org/bot${token}/getUpdates?allowed_updates=${encodeURIComponent('["message","my_chat_member"]')}`));
+    const data = (await res.json()) as { result?: { message?: { chat?: TgChat }; my_chat_member?: { chat?: TgChat } }[] };
+    const seen = new Map<string, string>();
+    for (const u of data.result ?? []) {
+      const c = u.message?.chat ?? u.my_chat_member?.chat;
+      if (c) seen.set(String(c.id), c.title ?? c.first_name ?? "private chat");
+    }
+    return [...seen].map(([id, title]) => ({ id, title }));
+  } catch {
+    return [];
+  }
+}
+type TgChat = { id: number; title?: string; first_name?: string };
+
 export function alertChannels(env: NotifyEnv): string[] {
-  return [env.NTFY_TOPIC?.trim() ? "ntfy" : "", env.PUSHOVER_TOKEN && env.PUSHOVER_USER ? "Pushover" : ""].filter(Boolean);
+  return [
+    env.NTFY_TOPIC?.trim() ? "ntfy" : "",
+    env.PUSHOVER_TOKEN && env.PUSHOVER_USER ? "Pushover" : "",
+    env.TELEGRAM_BOT_TOKEN?.trim() && env.TELEGRAM_CHAT_ID?.trim() ? "Telegram" : "",
+  ].filter(Boolean);
 }
 
 /** Sends to every configured channel. Never throws; returns what happened per channel. */
 export async function notify(env: NotifyEnv, a: Alert, send: (r: Request) => Promise<Response> = (r) => fetch(r)): Promise<string[]> {
   const out: string[] = [];
-  for (const [name, req] of [["ntfy", ntfyRequest(env, a)], ["Pushover", pushoverRequest(env, a)]] as const) {
+  for (const [name, req] of [["ntfy", ntfyRequest(env, a)], ["Pushover", pushoverRequest(env, a)], ["Telegram", telegramRequest(env, a)]] as const) {
     if (!req) continue;
     try {
       const res = await send(req);
@@ -67,5 +109,5 @@ export async function notify(env: NotifyEnv, a: Alert, send: (r: Request) => Pro
 export function alertsLine(env: NotifyEnv): string {
   const ch = alertChannels(env);
   const anon = ch.includes("ntfy") && !env.NTFY_TOKEN?.trim() ? " ntfy has no NTFY_TOKEN, so it shares Cloudflare's rate limit and may answer 429." : "";
-  return ch.length ? `📟 Phone alerts on: ${ch.join(" + ")}.${anon}` : "📭 Phone alerts off: add the NTFY_TOPIC secret and deploy.";
+  return ch.length ? `📟 Phone alerts on: ${ch.join(" + ")}.${anon}` : "📭 Phone alerts off: add TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID (or NTFY_TOPIC) and deploy.";
 }

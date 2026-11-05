@@ -28,7 +28,7 @@
 #   SPEC_GATE LANE_OWNERS                         635A: Spec writer + spec gate before a build issue is filed
 #   NOTEBOOK_BRIDGE NOTEBOOK_TITLE                635A: the shared Gemini / NotebookLM notebook (docs/notebook-bridge.md)
 #   PRIVATE_SPACES                                635B: each person's own space; captures there stay there
-#   NTFY_TOPIC NTFY_TOKEN PUSHOVER_TOKEN PUSHOVER_USER  630T: phone alerts (src/notify.ts); ntfy is free, Pushover optional
+#   TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID NTFY_TOPIC NTFY_TOKEN PUSHOVER_TOKEN PUSHOVER_USER  630T: phone alerts (src/notify.ts); ntfy is free, Pushover optional
 #   WORK_DIR               default: ./harbor-edge
 #   ROWBOAT_REF            rowboat commit SHA (pinned in harbor.config.env) or ref; default: main
 #   SKIP_DNS=1             don't create proxied DNS records
@@ -54,7 +54,7 @@ if [[ -n "${TERMUX_VERSION:-}" || "${PREFIX:-}" == *com.termux* ]] && [[ -z "${H
   for v in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID APEX_DOMAIN ZONE_NAME AUTH_ISSUER AUTH_PUBLISHABLE_KEY \
            NEON_POOLED_URL NEON_DIRECT_URL HYPERDRIVE_ID HARBOR_IMAGE HARBOR_INTERNAL_KEY HARBOR_INTEGRATION_KEY \
            HARBOR_WEB_ORIGINS HARBOR_WEB_APP_URL BLOBS_S3_BUCKET BLOBS_S3_ENDPOINT BLOBS_S3_ACCESS_KEY_ID \
-           BLOBS_S3_SECRET_ACCESS_KEY ACCESS_TEAM_DOMAIN ACCESS_AUD AGENT_ORG AGENT_KEY GEMINI_API_KEY YT_PLAYLISTS YT_CHANNELS INBOX_SPACE DIGEST_SPACE INTAKE_GH_REPO KNOWLEDGE_GH_REPO ENGINE_BUILDER UI_BUILDER INTAKE_GH_TOKEN X_CLIENT_ID X_CLIENT_SECRET NOTEBOOK_DOC_ID GOOGLE_SA_JSON GITHUB_WEBHOOK_SECRET MAX_OPEN_PER_LANE BUILD_REPOS INTAKE_DAILY_CAP HARBOR_ADMINS AI_GATEWAY SCORE_MODEL SPRINT_MODEL AGENT_WEEKLY_USD SPEC_GATE LANE_OWNERS NOTEBOOK_BRIDGE NOTEBOOK_TITLE PRIVATE_SPACES CF_AIG_TOKEN NTFY_TOPIC NTFY_TOKEN PUSHOVER_TOKEN PUSHOVER_USER WORK_DIR ROWBOAT_REF SKIP_DNS; do
+           BLOBS_S3_SECRET_ACCESS_KEY ACCESS_TEAM_DOMAIN ACCESS_AUD AGENT_ORG AGENT_KEY GEMINI_API_KEY YT_PLAYLISTS YT_CHANNELS INBOX_SPACE DIGEST_SPACE INTAKE_GH_REPO KNOWLEDGE_GH_REPO ENGINE_BUILDER UI_BUILDER INTAKE_GH_TOKEN X_CLIENT_ID X_CLIENT_SECRET NOTEBOOK_DOC_ID GOOGLE_SA_JSON GITHUB_WEBHOOK_SECRET MAX_OPEN_PER_LANE BUILD_REPOS INTAKE_DAILY_CAP HARBOR_ADMINS AI_GATEWAY SCORE_MODEL SPRINT_MODEL AGENT_WEEKLY_USD SPEC_GATE LANE_OWNERS NOTEBOOK_BRIDGE NOTEBOOK_TITLE PRIVATE_SPACES CF_AIG_TOKEN NTFY_TOPIC NTFY_TOKEN TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID PUSHOVER_TOKEN PUSHOVER_USER WORK_DIR ROWBOAT_REF SKIP_DNS; do
     [[ -n "${!v:-}" ]] && printf 'export %s=%q\n' "$v" "${!v}" >> "$ENV_FILE"
   done
   trap 'rm -f "$ENV_FILE"' EXIT
@@ -385,6 +385,8 @@ export interface Env {
   // phone alerts (src/notify.ts, 630T): ntfy topic (free), optional Pushover keys
   NTFY_TOPIC?: string;
   NTFY_TOKEN?: string;
+  TELEGRAM_BOT_TOKEN?: string;
+  TELEGRAM_CHAT_ID?: string;
   NTFY_SERVER?: string;
   PUSHOVER_TOKEN?: string;
   PUSHOVER_USER?: string;
@@ -1483,7 +1485,7 @@ import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
 import type { Env } from "./worker";
 import { BudgetError, ROUTER_VERSION, extractJson, geminiPublic, route, weeklyCaps, workersAI, type Agent } from "./models";
-import { alertChannels, alertsLine, notify, type Alert } from "./notify";
+import { alertChannels, alertsLine, notify, telegramChats, type Alert } from "./notify";
 import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
 import { craftRoute } from "./craft-anything";
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
@@ -2983,7 +2985,7 @@ export class IntakeBrain extends DurableObject<Env> {
     // Normal, not quiet: ntfy's low-priority channel is silent and hidden on many Android phones (seen on
     // Connor's Motorola, 4 Nov), so a quiet ping looked like no ping. The 30s burst batching keeps it calm.
     const sent = await this.alert({ level: "normal", title: `${who} ${what}${more}`, body: "Open Rowboat to see it.", url: this.webUrl() });
-    return sent.length && sent.every((x) => x.endsWith("sent")) ? "sent" : sent.join(", ") || "not sent";
+    return sent.some((x) => x.endsWith("sent")) ? (sent.every((x) => x.endsWith("sent")) ? "sent" : sent.join(", ")) : sent.join(", ") || "not sent";
   }
 
   private async cached(key: string, load: () => Promise<unknown>): Promise<unknown> {
@@ -3013,9 +3015,18 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /** "@LLD Agent alert test": proves the phone path end to end. */
   async testAlert(who: string): Promise<string> {
+    // Telegram set up halfway (bot token, no chat ID): name the chats the bot can see, so the right ID gets saved.
+    if (this.env.TELEGRAM_BOT_TOKEN?.trim() && !this.env.TELEGRAM_CHAT_ID?.trim()) {
+      const chats = await telegramChats(this.env);
+      const found = chats.length
+        ? `The bot can see: ${chats.map((c) => `${c.title} → ${c.id}`).join(" · ")}. Save the group's number as the TELEGRAM_CHAT_ID secret in GitHub, then run Deploy Harbor.`
+        : "The bot hasn't seen your group yet: add the bot to the group, send /start in the group, then say alert test again.";
+      return `🧭 Telegram needs the chat ID. ${found}`;
+    }
     const sent = await this.alert({ level: "normal", title: "Harbor test alert", body: `Sent by ${who} from Rowboat. If this reached your phone, alerts work.` });
-    if (!sent.length) return "📭 Phone alerts are off: add the NTFY_TOPIC secret in GitHub, then run Deploy Harbor.";
-    return sent.every((s) => s.endsWith("sent")) ? `📟 Test alert sent (${sent.join(", ")}). Check your phone.` : `🔴 Test alert: ${sent.join(", ")}.`;
+    if (!sent.length) return "📭 Phone alerts are off: add TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID (or NTFY_TOPIC) in GitHub, then run Deploy Harbor.";
+    if (sent.every((s) => s.endsWith("sent"))) return `📟 Test alert sent (${sent.join(", ")}). Check your phone.`;
+    return sent.some((s) => s.endsWith("sent")) ? `🟡 Test alert: ${sent.join(", ")}. Check your phone.` : `🔴 Test alert: ${sent.join(", ")}.`;
   }
 
   /** "Not live yet" (637J): changes on Harbor's main since this Worker was deployed. Never throws. */
@@ -4863,11 +4874,14 @@ cat > src/notify.ts <<'HARBOR_EOF'
 // without a token ntfy.sh answers 429 (seen 4 Nov). With one, the limit is the account's own. Pushover is optional: set PUSHOVER_TOKEN and
 // PUSHOVER_USER to send there too. With neither set, alerts are off and nothing is sent.
 // Levels follow Kurt's JARVIS home spec v2: quiet -1, normal 0, high 1, emergency 2.
+// Telegram (free, no cap trouble from Cloudflare's shared IPs, 4 Nov): set TELEGRAM_BOT_TOKEN (from @BotFather)
+// and TELEGRAM_CHAT_ID (the Connor-and-Kurt group). Without the chat ID, "alert test" finds the group from the
+// bot's recent updates and says which ID to save. Quiet alerts arrive silently; the rest buzz.
 // Every alert also lands in a Rowboat thread from its caller, so the phone is never the only record.
 
 export type AlertLevel = "quiet" | "normal" | "high" | "emergency";
 export type Alert = { level: AlertLevel; title: string; body: string; url?: string };
-export type NotifyEnv = { NTFY_TOPIC?: string; NTFY_SERVER?: string; NTFY_TOKEN?: string; PUSHOVER_TOKEN?: string; PUSHOVER_USER?: string };
+export type NotifyEnv = { NTFY_TOPIC?: string; NTFY_SERVER?: string; NTFY_TOKEN?: string; PUSHOVER_TOKEN?: string; PUSHOVER_USER?: string; TELEGRAM_BOT_TOKEN?: string; TELEGRAM_CHAT_ID?: string };
 
 const NTFY_PRIORITY: Record<AlertLevel, string> = { quiet: "2", normal: "3", high: "4", emergency: "5" };
 const NTFY_TAGS: Record<AlertLevel, string> = { quiet: "inbox_tray", normal: "anchor", high: "warning", emergency: "rotating_light" };
@@ -4902,14 +4916,53 @@ export function pushoverRequest(env: NotifyEnv, a: Alert): Request | null {
   return new Request("https://api.pushover.net/1/messages.json", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: form });
 }
 
+const TELEGRAM_MARK: Record<AlertLevel, string> = { quiet: "⚓", normal: "⚓", high: "⚠️", emergency: "🚨" };
+
+export function telegramRequest(env: NotifyEnv, a: Alert): Request | null {
+  const token = (env.TELEGRAM_BOT_TOKEN ?? "").trim();
+  const chat = (env.TELEGRAM_CHAT_ID ?? "").trim();
+  if (!token || !chat) return null;
+  const payload: Record<string, unknown> = {
+    chat_id: chat,
+    text: `${TELEGRAM_MARK[a.level]} ${a.title}\n${a.body}`.slice(0, 4000),
+    disable_notification: a.level === "quiet",
+    link_preview_options: { is_disabled: true },
+  };
+  if (a.url?.startsWith("https://")) payload.reply_markup = { inline_keyboard: [[{ text: "Open", url: a.url }]] };
+  return new Request(`https://api.telegram.org/bot${token}/sendMessage`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });
+}
+
+/** Groups and chats the bot has seen lately (getUpdates), so "alert test" can name the chat ID to save. Never throws. */
+export async function telegramChats(env: NotifyEnv, send: (r: Request) => Promise<Response> = (r) => fetch(r)): Promise<{ id: string; title: string }[]> {
+  const token = (env.TELEGRAM_BOT_TOKEN ?? "").trim();
+  if (!token) return [];
+  try {
+    const res = await send(new Request(`https://api.telegram.org/bot${token}/getUpdates?allowed_updates=${encodeURIComponent('["message","my_chat_member"]')}`));
+    const data = (await res.json()) as { result?: { message?: { chat?: TgChat }; my_chat_member?: { chat?: TgChat } }[] };
+    const seen = new Map<string, string>();
+    for (const u of data.result ?? []) {
+      const c = u.message?.chat ?? u.my_chat_member?.chat;
+      if (c) seen.set(String(c.id), c.title ?? c.first_name ?? "private chat");
+    }
+    return [...seen].map(([id, title]) => ({ id, title }));
+  } catch {
+    return [];
+  }
+}
+type TgChat = { id: number; title?: string; first_name?: string };
+
 export function alertChannels(env: NotifyEnv): string[] {
-  return [env.NTFY_TOPIC?.trim() ? "ntfy" : "", env.PUSHOVER_TOKEN && env.PUSHOVER_USER ? "Pushover" : ""].filter(Boolean);
+  return [
+    env.NTFY_TOPIC?.trim() ? "ntfy" : "",
+    env.PUSHOVER_TOKEN && env.PUSHOVER_USER ? "Pushover" : "",
+    env.TELEGRAM_BOT_TOKEN?.trim() && env.TELEGRAM_CHAT_ID?.trim() ? "Telegram" : "",
+  ].filter(Boolean);
 }
 
 /** Sends to every configured channel. Never throws; returns what happened per channel. */
 export async function notify(env: NotifyEnv, a: Alert, send: (r: Request) => Promise<Response> = (r) => fetch(r)): Promise<string[]> {
   const out: string[] = [];
-  for (const [name, req] of [["ntfy", ntfyRequest(env, a)], ["Pushover", pushoverRequest(env, a)]] as const) {
+  for (const [name, req] of [["ntfy", ntfyRequest(env, a)], ["Pushover", pushoverRequest(env, a)], ["Telegram", telegramRequest(env, a)]] as const) {
     if (!req) continue;
     try {
       const res = await send(req);
@@ -4925,7 +4978,7 @@ export async function notify(env: NotifyEnv, a: Alert, send: (r: Request) => Pro
 export function alertsLine(env: NotifyEnv): string {
   const ch = alertChannels(env);
   const anon = ch.includes("ntfy") && !env.NTFY_TOKEN?.trim() ? " ntfy has no NTFY_TOKEN, so it shares Cloudflare's rate limit and may answer 429." : "";
-  return ch.length ? `📟 Phone alerts on: ${ch.join(" + ")}.${anon}` : "📭 Phone alerts off: add the NTFY_TOPIC secret and deploy.";
+  return ch.length ? `📟 Phone alerts on: ${ch.join(" + ")}.${anon}` : "📭 Phone alerts off: add TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID (or NTFY_TOPIC) and deploy.";
 }
 HARBOR_EOF
 
@@ -5219,7 +5272,7 @@ fi
 # ── 10. Deploy (secrets ship with the version, so the container never boots without DATABASE_URL) ──
 SECRETS_FILE="$(mktemp)"; chmod 600 "$SECRETS_FILE"; trap 'rm -f "$SECRETS_FILE"' EXIT
 node -e '
-  const keys = ["HARBOR_INTERNAL_KEY","HARBOR_INTEGRATION_KEY","BLOBS_S3_BUCKET","BLOBS_S3_ENDPOINT","BLOBS_S3_ACCESS_KEY_ID","BLOBS_S3_SECRET_ACCESS_KEY","AGENT_KEY","GEMINI_API_KEY","INTAKE_GH_TOKEN","X_CLIENT_SECRET","GOOGLE_SA_JSON","GITHUB_WEBHOOK_SECRET","CF_AIG_TOKEN","NTFY_TOPIC","NTFY_TOKEN","PUSHOVER_TOKEN","PUSHOVER_USER"];
+  const keys = ["HARBOR_INTERNAL_KEY","HARBOR_INTEGRATION_KEY","BLOBS_S3_BUCKET","BLOBS_S3_ENDPOINT","BLOBS_S3_ACCESS_KEY_ID","BLOBS_S3_SECRET_ACCESS_KEY","AGENT_KEY","GEMINI_API_KEY","INTAKE_GH_TOKEN","X_CLIENT_SECRET","GOOGLE_SA_JSON","GITHUB_WEBHOOK_SECRET","CF_AIG_TOKEN","NTFY_TOPIC","NTFY_TOKEN","TELEGRAM_BOT_TOKEN","TELEGRAM_CHAT_ID","PUSHOVER_TOKEN","PUSHOVER_USER"];
   const out = { DATABASE_URL: process.env.NEON_POOLED_URL };
   for (const k of keys) if (process.env[k]) out[k] = process.env[k];
   require("fs").writeFileSync(process.argv[1], JSON.stringify(out));

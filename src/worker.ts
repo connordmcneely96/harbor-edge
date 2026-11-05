@@ -103,6 +103,8 @@ export interface Env {
   // phone alerts (src/notify.ts, 630T): ntfy topic (free), optional Pushover keys
   NTFY_TOPIC?: string;
   NTFY_TOKEN?: string;
+  TELEGRAM_BOT_TOKEN?: string;
+  TELEGRAM_CHAT_ID?: string;
   NTFY_SERVER?: string;
   PUSHOVER_TOKEN?: string;
   PUSHOVER_USER?: string;

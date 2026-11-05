@@ -75,6 +75,16 @@ describe("activity pings (638H)", () => {
     globalThis.fetch = (async () => new Response("no", { status: 500 })) as typeof fetch;
     assert.equal(await brain.onActivity({ kind: "message", spaceId: "s-team", authorId: "m-kurt" }), "ntfy failed (500)");
   });
+  test("alert test with a bot token but no chat ID names the group to save", async () => {
+    const { brain } = brainWith({ TELEGRAM_BOT_TOKEN: "123:abc" });
+    globalThis.fetch = (async () => Response.json({ result: [{ my_chat_member: { chat: { id: -100777, title: "Connor and Kurt" } } }] })) as typeof fetch;
+    assert.equal(await brain.testAlert("Connor"), "🧭 Telegram needs the chat ID. The bot can see: Connor and Kurt → -100777. Save the group's number as the TELEGRAM_CHAT_ID secret in GitHub, then run Deploy Harbor.");
+  });
+  test("one channel failing doesn't hide another that worked", async () => {
+    const { brain } = brainWith({ NTFY_TOPIC: "t", TELEGRAM_BOT_TOKEN: "123:abc", TELEGRAM_CHAT_ID: "-1" });
+    globalThis.fetch = (async (r: Request) => new Response("", { status: new URL(r.url).host === "ntfy.sh" ? 429 : 200 })) as typeof fetch;
+    assert.equal(await brain.testAlert("Connor"), "🟡 Test alert: ntfy failed (429: rate-limited, add the NTFY_TOKEN secret), Telegram sent. Check your phone.");
+  });
   test("alerts off: nothing is looked up or sent", async () => {
     const { brain, sent } = brainWith({});
     assert.equal(await brain.onActivity({ kind: "message", spaceId: "s-team", authorId: "m-kurt" }), "alerts off");

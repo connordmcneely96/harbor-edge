@@ -1,6 +1,6 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { alertChannels, alertsLine, notify, ntfyRequest, pushoverRequest } from "../src/notify.ts";
+import { alertChannels, alertsLine, notify, ntfyRequest, pushoverRequest, telegramRequest, telegramChats } from "../src/notify.ts";
 import { command } from "../src/agent.ts";
 
 const ntfy = { NTFY_TOPIC: "harbor-test-topic-xyz" };
@@ -11,7 +11,7 @@ describe("phone alerts (630T)", () => {
     assert.equal(ntfyRequest({}, { level: "high", title: "x", body: "y" }), null);
     assert.deepEqual(alertChannels({}), []);
     assert.deepEqual(await notify({}, { level: "high", title: "x", body: "y" }, () => { throw new Error("must not send"); }), []);
-    assert.match(alertsLine({}), /^📭 Phone alerts off: add the NTFY_TOPIC secret/);
+    assert.match(alertsLine({}), /^📭 Phone alerts off: add TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID/);
   });
 
   test("ntfy gets the four levels as priorities 2 to 5, an ASCII title and the link", async () => {
@@ -54,6 +54,35 @@ describe("phone alerts (630T)", () => {
     assert.equal(out[0], "ntfy sent");
     assert.match(out[1], /^Pushover failed \(Error: offline/);
     assert.equal(alertsLine({ ...both, NTFY_TOKEN: "tk" }), "📟 Phone alerts on: ntfy + Pushover.");
+  });
+
+  test("Telegram: needs token and chat; quiet arrives silent; Open button for https links", async () => {
+    const tg = { TELEGRAM_BOT_TOKEN: "123:abc", TELEGRAM_CHAT_ID: "-100777" };
+    assert.equal(telegramRequest({ TELEGRAM_BOT_TOKEN: "123:abc" }, { level: "normal", title: "t", body: "b" }), null);
+    assert.deepEqual(alertChannels({ TELEGRAM_BOT_TOKEN: "123:abc" }), []);
+    assert.deepEqual(alertChannels(tg), ["Telegram"]);
+    const r = telegramRequest(tg, { level: "quiet", title: "Kurt posted in #team", body: "Open Rowboat to see it.", url: "https://lld-team.example.com" });
+    assert.equal(r.url, "https://api.telegram.org/bot123:abc/sendMessage");
+    const j = JSON.parse(await r.text());
+    assert.equal(j.chat_id, "-100777");
+    assert.equal(j.text, "\u2693 Kurt posted in #team\nOpen Rowboat to see it.");
+    assert.equal(j.disable_notification, true);
+    assert.deepEqual(j.reply_markup, { inline_keyboard: [[{ text: "Open", url: "https://lld-team.example.com" }]] });
+    const loud = JSON.parse(await telegramRequest(tg, { level: "high", title: "PR ready", body: "b" }).text());
+    assert.equal(loud.disable_notification, false);
+    assert.equal(loud.reply_markup, undefined);
+    assert.deepEqual(await notify(tg, { level: "normal", title: "t", body: "b" }, async () => new Response("{}")), ["Telegram sent"]);
+  });
+
+  test("telegramChats lists the groups the bot has seen, once each", async () => {
+    const updates = { result: [
+      { my_chat_member: { chat: { id: -100777, title: "Connor and Kurt" } } },
+      { message: { chat: { id: -100777, title: "Connor and Kurt" } } },
+      { message: { chat: { id: 42, first_name: "Connor" } } },
+    ] };
+    assert.deepEqual(await telegramChats({ TELEGRAM_BOT_TOKEN: "x" }, async () => Response.json(updates)), [{ id: "-100777", title: "Connor and Kurt" }, { id: "42", title: "Connor" }]);
+    assert.deepEqual(await telegramChats({}, async () => { throw new Error("must not call"); }), []);
+    assert.deepEqual(await telegramChats({ TELEGRAM_BOT_TOKEN: "x" }, async () => { throw new Error("offline"); }), []);
   });
 
   test('"@LLD Agent alert test" is a command', () => {
