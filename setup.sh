@@ -2270,14 +2270,25 @@ export class IntakeBrain extends DurableObject<Env> {
   }
 
   private async webText(link: string): Promise<{ title: string; text: string }> {
+    const none = { title: "", text: "" };
     try {
+      // Rowboat's own links (uploads, messages) sit behind sign-in: there's nothing public to read (4 Nov: a 404 on
+      // an uploaded video became a card, then a build nobody could do).
+      const host = new URL(link).hostname;
+      if (this.env.APEX_DOMAIN && (host === this.env.APEX_DOMAIN || host.endsWith(`.${this.env.APEX_DOMAIN}`))) return none;
       const res = await fetch(link, { headers: { "user-agent": "Mozilla/5.0 (harbor-intake)" }, redirect: "follow" });
+      // An error page or a file (video, image, PDF) is not the item's content: leave it thin so no card is made.
+      const type = (res.headers.get("content-type") ?? "").toLowerCase();
+      if (!res.ok || (type && !/text\/|html|xml|json/.test(type))) {
+        await res.body?.cancel().catch(() => {});
+        return none;
+      }
       const html = (await res.text()).slice(0, 400_000);
       const title = esc(html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1]?.trim() ?? "");
       const text = esc(html.replace(/<(script|style|noscript|svg)[\s\S]*?<\/\1>/gi, " ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ")).slice(0, 20_000);
       return { title, text };
     } catch {
-      return { title: "", text: "" };
+      return none;
     }
   }
 
