@@ -1113,6 +1113,25 @@ export function notebookIntent(body: string, selfName = ""): { kind: "ask"; ques
   return ask ? { kind: "ask", question: ask[1]!.trim() } : null;
 }
 
+/**
+ * EveryApp CLI (GOAL #69, session S6): "everyapp --version" / "everyapp help". No model call, nothing
+ * deployed or executed; it reports the CLI version pinned in package.json (`config.everyappCli`, kept
+ * equal by test/agent.test.mjs). Locally / in Actions: `npm run everyapp -- --version`.
+ */
+export const EVERYAPP_CLI_VERSION = "unpinned";
+export function everyappCommand(body: string, selfName = ""): string | null {
+  const m = withoutSelf(body, selfName).trim().replace(/`/g, "").match(/^everyapp(?:\s+(\S+))?\s*$/i);
+  if (!m) return null;
+  const arg = (m[1] ?? "help").toLowerCase();
+  if (arg === "--version" || arg === "-v" || arg === "version") {
+    return EVERYAPP_CLI_VERSION === "unpinned"
+      ? "everyapp: no version pinned yet (package.json config.everyappCli is \"unpinned\")."
+      : `everyapp ${EVERYAPP_CLI_VERSION}`;
+  }
+  if (arg === "help" || arg === "--help") return "everyapp: `everyapp --version` shows the EveryApp CLI version pinned in package.json. Deploy commands are not wired in.";
+  return `everyapp: unknown command "${arg}". Try: everyapp help`;
+}
+
 /** Mention tokens → readable "@Name" (what the model sees). */
 const plain = (body: string) =>
   body
@@ -1252,6 +1271,8 @@ export class AgentBrain extends DurableObject<Env> {
         await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body: reply, actingMode: "direct" });
         return void (await this.report(inv.id, { state: "done" }));
       }
+      const ea = everyappCommand(inv.trigger.body, selfName);
+      if (ea) return void (await say(ea));
       const cmd = command(inv.trigger.body, selfName);
       if (cmd) {
         await this.loadNames();
@@ -5648,7 +5669,11 @@ cat > package.json <<'HARBOR_EOF'
     "typecheck": "tsc --noEmit",
     "check-embeds": "node scripts/check-embeds.mjs",
     "test": "node --import ./test/hooks.mjs --test test/*.test.mjs test/*.test.ts test/intake/*.test.ts",
-    "tail": "wrangler tail"
+    "tail": "wrangler tail",
+    "everyapp": "node scripts/everyapp.mjs"
+  },
+  "config": {
+    "everyappCli": "unpinned"
   },
   "dependencies": {
     "@cloudflare/containers": "^0.3.7",

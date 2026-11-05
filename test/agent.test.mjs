@@ -2,7 +2,9 @@
 // Run: npm test
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { HUME_SKILL, audioDecisions, buildHumeRequest, cardIntent, command, parseHumeQuestions, repoCommand } from "../src/agent.ts";
+import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { EVERYAPP_CLI_VERSION, HUME_SKILL, audioDecisions, buildHumeRequest, cardIntent, command, everyappCommand, parseHumeQuestions, repoCommand } from "../src/agent.ts";
 
 const SELF = "LLD Agent";
 const MENTION = "[@LLD Agent](#member:m_123)";
@@ -32,6 +34,32 @@ describe("command", () => {
     assert.equal(command("what is the status of card 12?"), null);
     assert.equal(command(""), null);
     assert.equal(command(`${MENTION} hello`, SELF), null);
+  });
+});
+
+describe("everyappCommand (GOAL #69)", () => {
+  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+
+  test("the agent's version is the one pinned in package.json", () => {
+    assert.equal(EVERYAPP_CLI_VERSION, pkg.config.everyappCli);
+  });
+
+  test("everyapp --version reports the pinned version", () => {
+    const reply = everyappCommand(`${MENTION} everyapp --version`, SELF);
+    assert.ok(reply?.includes(pkg.config.everyappCli), reply ?? "null");
+    assert.equal(everyappCommand("`everyapp -v`"), reply);
+  });
+
+  test("help, unknown, and non-commands", () => {
+    assert.match(everyappCommand("everyapp") ?? "", /--version/);
+    assert.match(everyappCommand("everyapp deploy") ?? "", /unknown command "deploy"/);
+    assert.equal(everyappCommand("what is everyapp?"), null);
+    assert.equal(everyappCommand("pause"), null);
+  });
+
+  test("npm run everyapp -- --version prints the package.json version", () => {
+    const out = execFileSync(process.execPath, ["scripts/everyapp.mjs", "--version"], { encoding: "utf8" });
+    assert.equal(out.trim(), `everyapp ${pkg.config.everyappCli}`);
   });
 });
 
