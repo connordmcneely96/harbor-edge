@@ -99,13 +99,17 @@ describe("Harbor is the home page", () => {
     assert.ok(out.indexOf("/harbor-home.js") < out.indexOf("/harbor-night.js"));
     assert.ok(out.indexOf("/harbor-night.js") < out.indexOf("/theme.js"));
   });
-  test("only the bare address goes to /harbor/; ?classic, org pages and the sign-in callback stay on Rowboat", () => {
+  test("every Rowboat page opens inside Harbor; ?classic and the sign-in callback stay on Rowboat", () => {
     const src = readFileSync(new URL("../web-theme/harbor-home.js", import.meta.url), "utf8");
-    const run = (pathname, search = "", framed = false) => { let went = null; const w = {}; w.top = framed ? {} : w; new Function("location", "window", src)({ pathname, search, hash: "", replace: (u) => { went = u; } }, w); return went; };
+    const store = new Map();
+    const ss = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
+    const run = (pathname, search = "", framed = false) => { let went = null; const w = {}; w.top = framed ? {} : w; new Function("location", "window", "sessionStorage", src)({ pathname, search, hash: "", replace: (u) => { went = u; } }, w, ss); return went; };
     assert.equal(run("/"), "/harbor/");
-    assert.equal(run("/", "?classic"), null);
-    assert.equal(run("/lld-team/s/abc"), null);
+    assert.equal(run("/lld-team/s/abc"), "/harbor/#/r/lld-team/s/abc", "a Rowboat page opens inside Harbor");
+    assert.equal(run("/lld-team/activity", "?x=1"), "/harbor/#/r/lld-team/activity?x=1");
     assert.equal(run("/auth/callback", "?code=x"), null);
+    assert.equal(run("/", "?classic"), null);
+    assert.equal(run("/lld-team/s/abc"), null, "after ?classic this tab stays plain Rowboat");
     assert.equal(run("/", "", true), null, "inside Harbor's own frame it never redirects");
   });
 });
@@ -120,6 +124,7 @@ describe("Harbor shell routes (638O)", () => {
   });
   test("a thread link opens inside Harbor under Spaces", () => {
     assert.deepEqual(resolveRoute("#/r/lld-team/s/sp/t/rt", "lld-team"), { tab: "spaces", path: "/lld-team/s/sp/t/rt" });
+    assert.deepEqual(resolveRoute("#/r/lld-team/activity?x=1", "lld-team"), { tab: "activity", path: "/lld-team/activity?x=1" });
   });
   test("nothing outside the org is ever framed", () => {
     for (const h of ["#/r//evil.com/x", "#/r/other-org/s/x", "#/r/lld-teamX/s", "#/r/lld-team/\"x", "#/nope"]) assert.equal(resolveRoute(h, "lld-team").path, null, h);
