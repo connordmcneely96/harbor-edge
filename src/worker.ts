@@ -8,6 +8,7 @@
  *   /_github/hook  GitHub webhook (HMAC-verified) → intake posts PR/check status to the card's thread
  *   /audio-decisions  audio + questions (multipart, Bearer HARBOR_INTERNAL_KEY) → Hume Audio Decisions (src/agent.ts)
  *   /_templates    GET, apex only: AI template library metadata (static JSON, answered by the Worker)
+ *   /api/bots[/:id]  apex only: wrong HTTP method → 405 + Allow (src/http-method-validation.ts); else → container
  *
  * Harbor picks the org from the hostname (<slug>.<APEX_DOMAIN>). The container
  * sees the request arrive on localhost, so the Worker stamps X-Forwarded-Host
@@ -18,6 +19,7 @@ import { Container, getContainer } from "@cloudflare/containers";
 import { Client } from "pg";
 import { AgentBrain, audioDecisions } from "./agent";
 import { IntakeBrain } from "./intake";
+import { validateMethod } from "./http-method-validation";
 
 export { AgentBrain, IntakeBrain };
 
@@ -177,6 +179,11 @@ export default {
     if (denied) return denied;
 
     if (url.pathname === "/_edge/db") return dbProbe(request, env);
+
+    if (url.hostname === env.APEX_DOMAIN) {
+      const notAllowed = validateMethod(url.pathname, request.method);
+      if (notAllowed) return notAllowed;
+    }
 
     if (url.pathname === "/_github/hook" && request.method === "POST" && url.hostname === env.APEX_DOMAIN) {
       return githubHook(request, env);
