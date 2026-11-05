@@ -1464,6 +1464,7 @@ cat > src/intake.ts <<'HARBOR_EOF'
  *   /_intake/status   /_intake/run   /_intake/sprint   /_intake/x/login   /_intake/x/callback
  *   /_intake/pause    /_intake/resume   (the same as "@agent pause" / "@agent resume" in Rowboat)
  *   /_intake/craft    Craft Anything CLI: ?cmd=help, ?cmd=study%20<url>, or POST {"command": "…"} from MCP (src/craft-anything.ts)
+ *   /_intake/scrape   Scrapling setup status (200); ?url=<https-url> runs the `scrape` placeholder (src/scrapling/config.ts)
  *
  * H1 loop (630T/630U/630V/630W): one Harbor ID rides on the card, the issue and every
  * status line; GitHub webhooks (/_github/hook, verified in worker.ts) post PR opened,
@@ -1487,7 +1488,7 @@ import type { Env } from "./worker";
 import { BudgetError, ROUTER_VERSION, extractJson, geminiPublic, route, weeklyCaps, workersAI, type Agent } from "./models";
 import { alertChannels, alertsLine, notify, telegramChats, telegramDiagnose, type Alert } from "./notify";
 import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
-import { craftRoute } from "./craft-anything";
+import { craftRoute, scrapeRoute } from "./craft-anything";
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 
 const INSTANCE = "harbor-primary";
@@ -1924,6 +1925,7 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     if (url.pathname === "/_intake/x/login") return this.xLogin(page);
     if (url.pathname === "/_intake/craft") return craftRoute(request, url);
+    if (url.pathname === "/_intake/scrape") return scrapeRoute(url);
     return new Response("Not found", { status: 404 });
   }
 
@@ -5005,7 +5007,9 @@ cat > src/craft-anything.ts <<'HARBOR_EOF'
 // tiny CLI that MCP clients (or a phone browser) reach through /_intake/craft (HARBOR_INTERNAL_KEY).
 // Build / Check / Ready, WebAssembly and agent integration are out of scope for now.
 //
-// Commands:  help  |  study <https-url>
+// Commands:  help  |  study <https-url>  |  scrape <https-url> (placeholder; Scrapling, GOAL #55)
+
+import { scraplingConfig, type ScraplingConfig } from "./scrapling/config";
 
 export const CRAFT_VERSION = "craft-cli-v1";
 
@@ -5025,12 +5029,22 @@ export interface CraftStudy {
   hints: string[];
 }
 
+/** What `scrape` reports for now: a placeholder until a Scrapling MCP server is wired in. */
+export interface CraftScrape {
+  url: string;
+  placeholder: true;
+  engine: "scrapling";
+  config: ScraplingConfig;
+  note: string;
+}
+
 export interface CraftResult {
   ok: boolean;
   version: string;
   command: string;
   output?: string;
   study?: CraftStudy;
+  scrape?: CraftScrape;
   error?: string;
 }
 
@@ -5038,6 +5052,7 @@ const HELP = [
   `craft (${CRAFT_VERSION}): study how software works from the outside, clean room.`,
   "  help              this text",
   "  study <url>       fetch a public https page and report its visible structure",
+  "  scrape <url>      placeholder: will scrape a public https page through Scrapling",
 ].join("\n");
 
 const MAX_BYTES = 512 * 1024;
@@ -5124,7 +5139,7 @@ async function readCapped(res: Response): Promise<string> {
 }
 
 /** Runs one CLI command. `fetcher` is injectable so tests stay offline. */
-export async function runCraft(line: string, fetcher: typeof fetch = fetch): Promise<CraftResult> {
+export async function runCraft(line: string, fetcher: typeof fetch = fetch, env: { SCRAPLING_MCP_URL?: string } = {}): Promise<CraftResult> {
   const [cmd = "help", ...args] = parseCommand(line.trim());
   const base = { version: CRAFT_VERSION, command: cmd };
   if (cmd === "help" || cmd === "--help") return { ...base, ok: true, output: HELP };
@@ -5139,7 +5154,25 @@ export async function runCraft(line: string, fetcher: typeof fetch = fetch): Pro
       return { ...base, ok: false, error: `fetch failed: ${String(err).slice(0, 200)}` };
     }
   }
+  if (cmd === "scrape") {
+    const target = args[0] ? publicUrl(args[0]) : null;
+    if (!target) return { ...base, ok: false, error: "scrape needs a public https URL, e.g. scrape https://example.com" };
+    const config = scraplingConfig(env);
+    const note = config.enabled
+      ? "Scrapling server configured; scraping through it is not built yet (placeholder)."
+      : "Scrapling is not set up yet (no SCRAPLING_MCP_URL); nothing was fetched (placeholder).";
+    return { ...base, ok: true, scrape: { url: target.toString(), placeholder: true, engine: "scrapling", config, note } };
+  }
   return { ...base, ok: false, error: `unknown command "${cmd}". Try: help` };
+}
+
+/** /_intake/scrape: GET alone = Scrapling setup status (200); GET ?url=<https-url> = the `scrape` placeholder. */
+export async function scrapeRoute(url: URL, env: { SCRAPLING_MCP_URL?: string } = {}): Promise<Response> {
+  const target = url.searchParams.get("url");
+  if (target === null) return Response.json({ ok: true, version: CRAFT_VERSION, command: "scrape", config: scraplingConfig(env) });
+  const result = await runCraft(`scrape ${target.replace(/\s+/g, "").slice(0, 2000)}`, fetch, env);
+  console.log(JSON.stringify({ route: "/_intake/scrape", ok: result.ok }));
+  return Response.json(result, { status: result.ok ? 200 : 400 });
 }
 
 /** The route body: GET ?cmd=… or POST {"command": "…"} (what an MCP tool sends). */
@@ -5156,6 +5189,41 @@ export async function craftRoute(request: Request, url: URL, fetcher: typeof fet
 }
 HARBOR_EOF
 
+mkdir -p src/scrapling
+cat > src/scrapling/config.ts <<'HARBOR_EOF'
+// Scrapling setup (GOAL #55, session S6; nodes NP-FABRIC-REGISTRY / MCP-IN / ADAPTER / CONFORM).
+// Scrapling (https://scrapling.readthedocs.io) is a Python scraping framework with its own MCP server.
+// Python can't run inside this Worker, so Harbor will reach a Scrapling MCP server running elsewhere.
+// This file is configuration only: where that server is and what Harbor may ask of it. No fetching yet.
+// Out of scope here: the full Scrapling API, anti-bot (StealthyFetcher), export formats, AI extraction.
+
+export const SCRAPLING_CONFIG_VERSION = "scrapling-config-v1";
+
+export interface ScraplingConfig {
+  version: string;
+  /** The Scrapling MCP server Harbor would call, from SCRAPLING_MCP_URL. null = not set up yet. */
+  mcpUrl: string | null;
+  /** The plain HTTP fetcher only: no browser, no stealth. */
+  fetcher: "http";
+  timeoutMs: number;
+  maxBytes: number;
+  /** True only once a server URL is set; until then `scrape` answers as a placeholder. */
+  enabled: boolean;
+}
+
+export const SCRAPLING_DEFAULTS = { fetcher: "http", timeoutMs: 15_000, maxBytes: 512 * 1024 } as const;
+
+/** Reads the config from the environment. Only an https URL counts; anything else is ignored. */
+export function scraplingConfig(env: { SCRAPLING_MCP_URL?: string } = {}): ScraplingConfig {
+  let mcpUrl: string | null = null;
+  try {
+    const u = new URL(env.SCRAPLING_MCP_URL ?? "");
+    if (u.protocol === "https:" && !u.username && !u.password) mcpUrl = u.toString();
+  } catch { /* not set or not a URL */ }
+  return { version: SCRAPLING_CONFIG_VERSION, mcpUrl, ...SCRAPLING_DEFAULTS, enabled: mcpUrl !== null };
+}
+HARBOR_EOF
+
 cat > package.json <<'HARBOR_EOF'
 {
   "name": "harbor-edge",
@@ -5164,7 +5232,7 @@ cat > package.json <<'HARBOR_EOF'
   "scripts": {
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
-    "test": "node --import ./test/hooks.mjs --test test/*.test.mjs test/intake/*.test.ts",
+    "test": "node --import ./test/hooks.mjs --test test/*.test.mjs test/*.test.ts test/intake/*.test.ts",
     "tail": "wrangler tail"
   },
   "dependencies": {

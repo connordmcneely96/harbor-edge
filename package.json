@@ -5,7 +5,7 @@
   "scripts": {
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
-    "test": "node --import ./test/hooks.mjs --test test/*.test.mjs test/intake/*.test.ts",
+    "test": "node --import ./test/hooks.mjs --test test/*.test.mjs test/*.test.ts test/intake/*.test.ts",
     "tail": "wrangler tail"
   },
   "dependencies": {
