@@ -6,7 +6,7 @@ url: "https://postman.com/xapidevelopers/x-api-public-workspace/collection/34902
 source: web
 author: "postman.com"
 captured: 2026-11-04
-status: carded
+status: spec
 priority: P0
 wsjf: 9.3
 session: "[[S6]]"
