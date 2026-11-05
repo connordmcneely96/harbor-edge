@@ -61,7 +61,7 @@ node "$HARBOR_DIR/web-theme/apply.mjs" "$DIST" || die "couldn't apply the Harbor
 # Same headers as Rowboat's vercel.json, with connect-src pointed at this deployment.
 cat > "$DIST/_headers" <<HDR
 /*
-  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob: https:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' https://$APEX_DOMAIN https://*.$APEX_DOMAIN wss://*.$APEX_DOMAIN https://*.supabase.co; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'
+  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob: https:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' https://$APEX_DOMAIN https://*.$APEX_DOMAIN wss://*.$APEX_DOMAIN https://*.supabase.co; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'
   X-Content-Type-Options: nosniff
   Referrer-Policy: strict-origin-when-cross-origin
   Permissions-Policy: camera=(), microphone=(), geolocation=()

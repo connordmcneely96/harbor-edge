@@ -86,14 +86,14 @@ export function render(d, { stale = false } = {}) {
   const dl = $("decide-rows"); dl.replaceChildren();
   for (const x of d.decide || []) {
     row(dl, {
-      href: x.link, tag: x.kind === "spec" ? "SPEC" : x.priority || "CARD", tagClass: x.kind === "spec" ? "spec" : x.priority,
+      href: x.link ? `#/r${x.link}` : null, tag: x.kind === "spec" ? "SPEC" : x.priority || "CARD", tagClass: x.kind === "spec" ? "spec" : x.priority,
       title: x.title || "(untitled)", meta: [x.id, x.lane ? `${x.lane} lane` : "", x.session || "", READ[x.read] || ""],
     });
   }
   if (!dl.children.length) empty(dl, "Queue clear ✅ Nothing waiting on you.");
 
   const bl = $("building-rows"); bl.replaceChildren();
-  for (const x of b) row(bl, { href: x.issue || x.link, tag: "🛠", title: x.title, meta: [x.id, x.lane ? `${x.lane} lane` : ""] });
+  for (const x of b) row(bl, { href: x.issue || (x.link ? `#/r${x.link}` : null), tag: "🛠", title: x.title, meta: [x.id, x.lane ? `${x.lane} lane` : ""] });
   if (!bl.children.length) empty(bl, d.queue?.queued ? `Nothing building. ${d.queue.queued} queued for a lane.` : "Nothing building.");
   const pl = $("pull-rows"); pl.replaceChildren();
   for (const p of d.pulls || []) row(pl, { href: p.url, tag: p.state.toUpperCase(), tagClass: p.state, title: `${p.repo} #${p.pr}`, meta: [ago(p.at)] });
@@ -108,6 +108,35 @@ export function render(d, { stale = false } = {}) {
   set("sprints-line", d.sprints?.line || "");
   set("asof", `${stale ? "Offline · " : ""}as of ${hhmm(new Date(d.at))}${d.you ? ` · ${d.you}` : ""}`);
   $("app").setAttribute("aria-busy", "false");
+}
+
+// ── Harbor shell (638O): Bridge is native; the other tabs show Rowboat's own screens in the frame. ──────────
+export const TABS = ["bridge", "spaces", "activity", "agents", "browse"];
+
+/** "#/activity" → { tab, path }. Only paths inside this org are ever framed; anything else falls back to the Bridge. */
+export function resolveRoute(hash, org) {
+  const h = (hash || "").replace(/^#/, "");
+  const base = `/${org}`;
+  const tabPath = { spaces: base, activity: `${base}/activity`, agents: `${base}/agents`, browse: `${base}/browse` };
+  const m = h.match(/^\/r(\/.*)$/);
+  if (m && org) {
+    const path = m[1];
+    const safe = (path === base || path.startsWith(`${base}/`)) && !path.includes("//") && !/[\s<>"']/.test(path);
+    if (safe) return { tab: /\/(activity|agents|browse)$/.test(path) ? path.split("/").pop() : "spaces", path };
+    return { tab: "bridge", path: null };
+  }
+  const tab = h.replace(/^\//, "") || "bridge";
+  if (tab !== "bridge" && TABS.includes(tab) && org) return { tab, path: tabPath[tab] };
+  return { tab: "bridge", path: null };
+}
+
+function route() {
+  const { tab, path } = resolveRoute(location.hash, CFG.org);
+  for (const a of document.querySelectorAll(".tabs a")) { if (a.dataset.tab === tab) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); }
+  const frame = $("frame");
+  if (tab === "bridge") { frame.hidden = true; $("app").hidden = false; load(); return; }
+  if (frame.dataset.path !== path) { frame.src = path; frame.dataset.path = path; }
+  $("app").hidden = true; frame.hidden = false;
 }
 
 async function load() {
@@ -133,10 +162,11 @@ async function load() {
 
 if (typeof document !== "undefined" && document.getElementById("app")) {
   for (const id of ["m-deploy", "m-runs", "m-spend", "m-review", "n-cal-v", "n-task-v", "n-ana-v", "n-flow-v"]) $(id)?.classList.add("skel");
-  if (CFG.org) { $("open-rowboat").href = `/${CFG.org}`; $("classic").href = `/${CFG.org}`; }
+  if (CFG.org) $("classic").href = `/${CFG.org}`;
   $("dock").addEventListener("submit", (e) => e.preventDefault());
   $("orb").addEventListener("click", () => { const o = $("orb"); o.classList.add("live"); setTimeout(() => o.classList.remove("live"), 3300); });
   tick(); setInterval(tick, 15_000);
-  load(); setInterval(load, 30_000);
+  addEventListener("hashchange", route);
+  route(); setInterval(() => { if (!$("app").hidden) load(); }, 30_000);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });
 }
