@@ -15,8 +15,8 @@ lane: engine
 effort: M
 access: team
 data_class: team-note
-repo: "connordmcneely96/Nexus-Prime-AI-OS"
-issue: "https://github.com/connordmcneely96/Nexus-Prime-AI-OS/issues/47"
+repo: "connordmcneely96/harbor-edge"
+issue: "https://github.com/connordmcneely96/harbor-edge/issues/69"
 pr: ""
 spec: "[[specs/spec-2026-11-04-create-a-nexus-prime-integration-for-everyapp-framework]]"
 tags: [harbor/source, harbor/web, session/S6]
