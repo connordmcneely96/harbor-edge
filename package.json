@@ -7,7 +7,11 @@
     "typecheck": "tsc --noEmit",
     "check-embeds": "node scripts/check-embeds.mjs",
     "test": "node --import ./test/hooks.mjs --test test/*.test.mjs test/*.test.ts test/intake/*.test.ts",
-    "tail": "wrangler tail"
+    "tail": "wrangler tail",
+    "everyapp": "node scripts/everyapp.mjs"
+  },
+  "config": {
+    "everyappCli": "unpinned"
   },
   "dependencies": {
     "@cloudflare/containers": "^0.3.7",
