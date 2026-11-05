@@ -4,7 +4,9 @@
 // tiny CLI that MCP clients (or a phone browser) reach through /_intake/craft (HARBOR_INTERNAL_KEY).
 // Build / Check / Ready, WebAssembly and agent integration are out of scope for now.
 //
-// Commands:  help  |  study <https-url>
+// Commands:  help  |  study <https-url>  |  scrape <https-url> (placeholder; Scrapling, GOAL #55)
+
+import { scraplingConfig, type ScraplingConfig } from "./scrapling/config";
 
 export const CRAFT_VERSION = "craft-cli-v1";
 
@@ -24,12 +26,22 @@ export interface CraftStudy {
   hints: string[];
 }
 
+/** What `scrape` reports for now: a placeholder until a Scrapling MCP server is wired in. */
+export interface CraftScrape {
+  url: string;
+  placeholder: true;
+  engine: "scrapling";
+  config: ScraplingConfig;
+  note: string;
+}
+
 export interface CraftResult {
   ok: boolean;
   version: string;
   command: string;
   output?: string;
   study?: CraftStudy;
+  scrape?: CraftScrape;
   error?: string;
 }
 
@@ -37,6 +49,7 @@ const HELP = [
   `craft (${CRAFT_VERSION}): study how software works from the outside, clean room.`,
   "  help              this text",
   "  study <url>       fetch a public https page and report its visible structure",
+  "  scrape <url>      placeholder: will scrape a public https page through Scrapling",
 ].join("\n");
 
 const MAX_BYTES = 512 * 1024;
@@ -123,7 +136,7 @@ async function readCapped(res: Response): Promise<string> {
 }
 
 /** Runs one CLI command. `fetcher` is injectable so tests stay offline. */
-export async function runCraft(line: string, fetcher: typeof fetch = fetch): Promise<CraftResult> {
+export async function runCraft(line: string, fetcher: typeof fetch = fetch, env: { SCRAPLING_MCP_URL?: string } = {}): Promise<CraftResult> {
   const [cmd = "help", ...args] = parseCommand(line.trim());
   const base = { version: CRAFT_VERSION, command: cmd };
   if (cmd === "help" || cmd === "--help") return { ...base, ok: true, output: HELP };
@@ -138,7 +151,25 @@ export async function runCraft(line: string, fetcher: typeof fetch = fetch): Pro
       return { ...base, ok: false, error: `fetch failed: ${String(err).slice(0, 200)}` };
     }
   }
+  if (cmd === "scrape") {
+    const target = args[0] ? publicUrl(args[0]) : null;
+    if (!target) return { ...base, ok: false, error: "scrape needs a public https URL, e.g. scrape https://example.com" };
+    const config = scraplingConfig(env);
+    const note = config.enabled
+      ? "Scrapling server configured; scraping through it is not built yet (placeholder)."
+      : "Scrapling is not set up yet (no SCRAPLING_MCP_URL); nothing was fetched (placeholder).";
+    return { ...base, ok: true, scrape: { url: target.toString(), placeholder: true, engine: "scrapling", config, note } };
+  }
   return { ...base, ok: false, error: `unknown command "${cmd}". Try: help` };
+}
+
+/** /_intake/scrape: GET alone = Scrapling setup status (200); GET ?url=<https-url> = the `scrape` placeholder. */
+export async function scrapeRoute(url: URL, env: { SCRAPLING_MCP_URL?: string } = {}): Promise<Response> {
+  const target = url.searchParams.get("url");
+  if (target === null) return Response.json({ ok: true, version: CRAFT_VERSION, command: "scrape", config: scraplingConfig(env) });
+  const result = await runCraft(`scrape ${target.replace(/\s+/g, "").slice(0, 2000)}`, fetch, env);
+  console.log(JSON.stringify({ route: "/_intake/scrape", ok: result.ok }));
+  return Response.json(result, { status: result.ok ? 200 : 400 });
 }
 
 /** The route body: GET ?cmd=… or POST {"command": "…"} (what an MCP tool sends). */
