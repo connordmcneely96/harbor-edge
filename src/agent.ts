@@ -82,11 +82,15 @@ export function command(body: string, selfName = ""): "pause" | "resume" | "stat
 }
 
 /** "@LLD Agent target 1a2b3c4d…9f8e7d harbor-edge" → a repo command. IDs keep their "…". */
-export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | null {
+export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "trace"; id: string } | { kind: "connect" } | null {
   let text = withoutSelf(body, selfName);
   // Drop "harbor"/"please" only as whole words, so a repo named "harbor-edge" survives.
   text = text.replace(/`/g, " ").trim().replace(/^(?:(?:harbor|please)\s+)+/i, "").replace(/\s+please$/i, "").trim().replace(/\s+/g, " ");
   if (/^(list )?repos[.!?]?$/i.test(text)) return { kind: "repos" };
+  // 630U: "trace H-7K2Q9F" walks card → Sprints → issue → PR; "connect sprints" signs Harbor in to Nexus Sprints.
+  const t = text.match(/^(?:trace|where is) (\S+?)[.!?]?$/i);
+  if (t) return { kind: "trace", id: t[1]! };
+  if (/^connect (?:nexus )?sprints[.!?]?$/i.test(text)) return { kind: "connect" };
   const a = text.match(/^(?:approve|dispatch|go) (\S+?)[.!?]?$/i);
   if (a) return { kind: "approve", id: a[1]! };
   // Repo names may be spoken with spaces ("harbor edge") — join them with dashes, as cardIntent does.
@@ -372,7 +376,12 @@ export class AgentBrain extends DurableObject<Env> {
       if (rc) {
         await this.loadNames();
         const who = this.names.get(inv.trigger.authorId) ?? "someone";
-        const reply = rc.kind === "repos" ? await intake.reposLine() : rc.kind === "approve" ? await intake.approveById(rc.id, who) : await intake.setTarget(rc.id, rc.repo);
+        const reply =
+          rc.kind === "repos" ? await intake.reposLine()
+          : rc.kind === "trace" ? await intake.trace(rc.id)
+          : rc.kind === "connect" ? (this.mayResume(inv.trigger.authorId, who) ? await intake.sprintsConnectLink(who) : `Only ${this.env.HARBOR_ADMINS} can connect Nexus Sprints.`)
+          : rc.kind === "approve" ? await intake.approveById(rc.id, who)
+          : await intake.setTarget(rc.id, rc.repo);
         await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body: reply, actingMode: "direct" });
         return void (await this.report(inv.id, { state: "done" }));
       }

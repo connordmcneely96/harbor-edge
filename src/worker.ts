@@ -97,6 +97,8 @@ export interface Env {
   NOTEBOOK_BRIDGE?: string;
   NOTEBOOK_TITLE?: string;
   PRIVATE_SPACES?: string;
+  // 630U: knowledge-mcp (Nexus Sprints) base URL; empty = Sprints sync off
+  KNOWLEDGE_MCP_URL?: string;
   LANE_OWNERS?: string;
   AGENT_WEEKLY_USD?: string;
   CF_ACCOUNT_ID?: string;
