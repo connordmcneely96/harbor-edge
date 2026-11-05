@@ -23,6 +23,7 @@
  *   /_intake/craft    Craft Anything CLI: ?cmd=help, ?cmd=study%20<url>, or POST {"command": "…"} from MCP (src/craft-anything.ts)
  *   /_intake/scrape   Scrapling setup status (200); ?url=<https-url> runs the `scrape` placeholder (src/scrapling/config.ts)
  *   /_intake/grok-templates   Grok Bot Guide playbooks: slugs + summaries; ?slug=<slug> for one in full (src/grok-bot-templates.ts)
+ *   /_intake/grokbot   live grokbot.dev feed.json, parsed: count + first ?limit= templates (src/fetch-grokbot-templates.ts)
  *
  * H1 loop (630T/630U/630V/630W): one Harbor ID rides on the card, the issue and every
  * status line; GitHub webhooks (/_github/hook, verified in worker.ts) post PR opened,
@@ -48,6 +49,7 @@ import { alertChannels, alertsLine, notify, telegramChats, telegramDiagnose, typ
 import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
 import { craftRoute, scrapeRoute } from "./craft-anything";
 import { grokTemplatesRoute } from "./grok-bot-templates";
+import { grokbotFeedRoute } from "./fetch-grokbot-templates";
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 
 const INSTANCE = "harbor-primary";
@@ -486,6 +488,7 @@ export class IntakeBrain extends DurableObject<Env> {
     if (url.pathname === "/_intake/craft") return craftRoute(request, url);
     if (url.pathname === "/_intake/scrape") return scrapeRoute(url);
     if (url.pathname === "/_intake/grok-templates") return grokTemplatesRoute(url);
+    if (url.pathname === "/_intake/grokbot" && request.method === "GET") return grokbotFeedRoute(url);
     return new Response("Not found", { status: 404 });
   }
 
