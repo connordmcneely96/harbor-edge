@@ -6,7 +6,7 @@ url: "https://grokbot.dev/api/v1/feed.json"
 source: web
 author: "grokbot.dev"
 captured: 2026-11-04
-status: carded
+status: spec
 priority: P0
 wsjf: 10.8
 session: "[[S6]]"
