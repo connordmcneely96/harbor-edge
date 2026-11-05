@@ -6,7 +6,7 @@ url: "https://lld-team.spaces.leadershiplegacydigital.com/s/01M5VCZ41W4EZC60J0RF
 source: web
 author: "lld-team.spaces.leadershiplegacydigital.com"
 captured: 2026-11-04
-status: approved
+status: building
 priority: P2
 wsjf: 5
 session: ""
@@ -16,7 +16,7 @@ effort: S
 access: team
 data_class: team-note
 repo: "connordmcneely96/harbor-edge"
-issue: "https://github.com/connordmcneely96/Nexus-Prime-AI-OS/issues/35"
+issue: "https://github.com/connordmcneely96/harbor-edge/issues/57"
 pr: ""
 spec: "[[specs/spec-2026-11-04-implement-media-error-handling-and-link-validation]]"
 tags: [harbor/source, harbor/web]
