@@ -6,7 +6,7 @@ url: "https://grokbot.dev"
 source: web
 author: "grokbot.dev"
 captured: 2026-11-04
-status: approved
+status: building
 priority: P0
 wsjf: 10.8
 session: "[[S6]]"
@@ -15,8 +15,8 @@ lane: engine
 effort: M
 access: team
 data_class: team-note
-repo: "connordmcneely96/harbor-edge"
-issue: ""
+repo: "connordmcneely96/Nexus-Prime-AI-OS"
+issue: "https://github.com/connordmcneely96/Nexus-Prime-AI-OS/issues/37"
 pr: ""
 spec: "[[specs/spec-2026-11-04-create-a-grok-bot-integration-module-in-nexus-prime]]"
 tags: [harbor/source, harbor/web, session/S6]
