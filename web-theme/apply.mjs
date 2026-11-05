@@ -10,14 +10,14 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-export const FILES = ["harbor-theme.css", "harbor-night.js", "harbor-mark.svg"];
+export const FILES = ["harbor-theme.css", "harbor-night.js", "harbor-home.js", "harbor-mark.svg"];
 
 /** The Harbor app's settings, from deploy config: where its Bridge data lives and which Rowboat org it opens. */
 export function appConfig(env) {
   const apex = (env.APEX_DOMAIN || "").trim();
   const org = (env.AGENT_ORG || "").trim();
   if (!/^[a-z0-9.-]+$/i.test(apex) || !/^[a-z0-9-]+$/i.test(org)) throw new Error("APEX_DOMAIN and AGENT_ORG are needed for the Harbor app");
-  return `window.HARBOR = ${JSON.stringify({ api: `https://${org}.${apex}`, org })};\n`;
+  return `window.HARBOR = ${JSON.stringify({ api: `https://${org}.${apex}`, apex: `https://${apex}`, org })};\n`;
 }
 
 /** 634D: the Harbor app at /harbor/ on the same site, so it shares the Rowboat sign-in. */
@@ -36,7 +36,7 @@ export function applyToHtml(html) {
   if (!/<head>/i.test(html) || !/<\/head>/i.test(html)) throw new Error("no <head> in the built page");
   if (html.includes("/harbor-theme.css")) return html; // already applied
   let out = html;
-  const night = '<script src="/harbor-night.js"></script>';
+  const night = '<script src="/harbor-home.js"></script><script src="/harbor-night.js"></script>';
   out = /<script src="\/theme\.js"><\/script>/.test(out)
     ? out.replace(/<script src="\/theme\.js"><\/script>/, `${night}<script src="/theme.js"></script>`)
     : out.replace(/<head>/i, `<head>${night}`);

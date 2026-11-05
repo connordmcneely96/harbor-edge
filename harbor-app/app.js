@@ -3,6 +3,8 @@
 // Harbor doesn't know shows "—", never a made-up value. Decisions stay in Rowboat threads (✅ ✏️ ✗).
 // No inline script (the page's CSP forbids it) and no innerHTML with data: text goes in through textContent.
 
+import { mintSession } from "./session.js";
+
 const CFG = (typeof window !== "undefined" && window.HARBOR) || {};
 const $ = (id) => document.getElementById(id);
 const STORE = "harbor-bridge-last";
@@ -111,7 +113,10 @@ export function render(d, { stale = false } = {}) {
 async function load() {
   if (!CFG.api) { set("asof", "Harbor app isn't configured (config.js)."); return; }
   try {
-    const res = await fetch(`${CFG.api}/api/v1/bridge`, { credentials: "include", headers: { accept: "application/json" } });
+    const get = () => fetch(`${CFG.api}/api/v1/bridge`, { credentials: "include", headers: { accept: "application/json" } });
+    let res = await get();
+    // Signed out on Harbor's side: start the session from this browser's Rowboat sign-in, then try once more.
+    if (res.status === 401 && CFG.apex && (await mintSession(CFG.apex))) res = await get();
     if (res.status === 401) { $("gate").hidden = false; set("asof", "Signed out"); return; }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const d = await res.json();
@@ -128,7 +133,7 @@ async function load() {
 
 if (typeof document !== "undefined" && document.getElementById("app")) {
   for (const id of ["m-deploy", "m-runs", "m-spend", "m-review", "n-cal-v", "n-task-v", "n-ana-v", "n-flow-v"]) $(id)?.classList.add("skel");
-  if (CFG.org) $("open-rowboat").href = `/${CFG.org}`;
+  if (CFG.org) { $("open-rowboat").href = `/${CFG.org}`; $("classic").href = `/${CFG.org}`; }
   $("dock").addEventListener("submit", (e) => e.preventDefault());
   $("orb").addEventListener("click", () => { const o = $("orb"); o.classList.add("live"); setTimeout(() => o.classList.remove("live"), 3300); });
   tick(); setInterval(tick, 15_000);
