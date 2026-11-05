@@ -101,10 +101,27 @@ describe("Harbor is the home page", () => {
   });
   test("only the bare address goes to /harbor/; ?classic, org pages and the sign-in callback stay on Rowboat", () => {
     const src = readFileSync(new URL("../web-theme/harbor-home.js", import.meta.url), "utf8");
-    const run = (pathname, search = "") => { let went = null; new Function("location", src)({ pathname, search, hash: "", replace: (u) => { went = u; } }); return went; };
+    const run = (pathname, search = "", framed = false) => { let went = null; const w = {}; w.top = framed ? {} : w; new Function("location", "window", src)({ pathname, search, hash: "", replace: (u) => { went = u; } }, w); return went; };
     assert.equal(run("/"), "/harbor/");
     assert.equal(run("/", "?classic"), null);
     assert.equal(run("/lld-team/s/abc"), null);
     assert.equal(run("/auth/callback", "?code=x"), null);
+    assert.equal(run("/", "", true), null, "inside Harbor's own frame it never redirects");
+  });
+});
+
+import { resolveRoute } from "../harbor-app/app.js";
+describe("Harbor shell routes (638O)", () => {
+  test("tabs map to Rowboat's own screens in this org", () => {
+    assert.deepEqual(resolveRoute("", "lld-team"), { tab: "bridge", path: null });
+    assert.deepEqual(resolveRoute("#/spaces", "lld-team"), { tab: "spaces", path: "/lld-team" });
+    assert.deepEqual(resolveRoute("#/activity", "lld-team"), { tab: "activity", path: "/lld-team/activity" });
+    assert.deepEqual(resolveRoute("#/agents", "lld-team"), { tab: "agents", path: "/lld-team/agents" });
+  });
+  test("a thread link opens inside Harbor under Spaces", () => {
+    assert.deepEqual(resolveRoute("#/r/lld-team/s/sp/t/rt", "lld-team"), { tab: "spaces", path: "/lld-team/s/sp/t/rt" });
+  });
+  test("nothing outside the org is ever framed", () => {
+    for (const h of ["#/r//evil.com/x", "#/r/other-org/s/x", "#/r/lld-teamX/s", "#/r/lld-team/\"x", "#/nope"]) assert.equal(resolveRoute(h, "lld-team").path, null, h);
   });
 });

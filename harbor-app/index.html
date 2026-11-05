@@ -54,7 +54,7 @@
   <form class="glass dock" id="dock">
     <label for="cmd" class="sr">Ask Harbor</label>
     <input id="cmd" placeholder="Ask Harbor… (coming with 29b)" autocomplete="off" disabled>
-    <a class="btn-signal" id="open-rowboat" href="/?classic">OPEN ROWBOAT</a>
+    <a class="btn-signal" id="open-rowboat" href="#/spaces">OPEN SPACES</a>
   </form>
 
   <section class="list" id="decide" aria-labelledby="h-decide">
@@ -90,5 +90,15 @@
     </div>
   </div>
 </main>
+
+<iframe id="frame" class="frame" title="Rowboat" hidden></iframe>
+
+<nav class="tabs" aria-label="Harbor">
+  <a href="#/bridge" data-tab="bridge"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/></svg><span>Bridge</span></a>
+  <a href="#/spaces" data-tab="spaces"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"/></svg><span>Spaces</span></a>
+  <a href="#/activity" data-tab="activity"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg><span>Activity</span></a>
+  <a href="#/agents" data-tab="agents"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="8" width="14" height="11" rx="3"/><path d="M12 4v4M9 13h.01M15 13h.01"/></svg><span>Agents</span></a>
+  <a href="#/browse" data-tab="browse"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg><span>Browse</span></a>
+</nav>
 </body>
 </html>
