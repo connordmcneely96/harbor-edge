@@ -6,7 +6,7 @@ url: "https://aistudio.google.com/apps"
 source: web
 author: "aistudio.google.com"
 captured: 2026-11-05
-status: spec
+status: approved
 priority: P0
 wsjf: 9.3
 session: "[[S6]]"
@@ -16,10 +16,10 @@ effort: M
 access: team
 read: page
 data_class: team-note
-repo: ""
+repo: "connordmcneely96/Nexus-Prime-AI-OS"
 issue: ""
 pr: ""
-spec: ""
+spec: "[[specs/spec-2026-11-05-create-a-modular-css-framework-for-interactive-ui-components]]"
 tags: [harbor/source, harbor/web, session/S6]
 ---
 
