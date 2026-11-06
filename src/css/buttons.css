@@ -1,0 +1,147 @@
+/*
+ * Harbor buttons (H-FGM0AW, session S6, lane ui). Plain CSS, no build step, no JavaScript.
+ * Block `.button`, variants `.button--primary | --secondary | --ghost | --danger`, sizes `.button--sm | --lg`,
+ * `.button--block` for full width, `.button--inline` to stay content-width on phones. Focus ring comes from focus.css (load both).
+ * Colours fall back to the Harbor Day tokens (web-theme/harbor-theme.css) when that theme is not loaded.
+ * Out of scope: tooltips, other components, dark mode / theme switching.
+ */
+:root {
+  --button-font: var(--font-sans, system-ui, -apple-system, "Segoe UI", sans-serif);
+  --button-font-size: 0.9375rem;
+  --button-font-weight: 600;
+  --button-pad-y: 0.625rem;
+  --button-pad-x: 1.125rem;
+  --button-gap: 0.5rem;
+  --button-radius: 0.625rem;
+  --button-border-width: 1px;
+  --button-min-target: 44px; /* WCAG 2.5.5 touch target */
+
+  --button-bg: var(--harbor-raised, #e6eef0);
+  --button-fg: var(--harbor-ink, #0e1d27);
+  --button-border: var(--harbor-line-strong, #7d929c);
+  --button-bg-hover: var(--harbor-panel, #e9f0f2);
+
+  --button-primary-bg: var(--harbor-brand, #0f7262);
+  --button-primary-fg: var(--harbor-ground, #f2f6f7);
+  --button-danger-bg: var(--harbor-danger, #b3261e);
+  --button-danger-fg: var(--harbor-ground, #f2f6f7);
+
+  --button-duration: 160ms;
+  --button-ease: cubic-bezier(0.2, 0, 0, 1);
+  --button-lift: -1px;
+  --button-shadow-hover: 0 2px 8px rgb(0 0 0 / 0.18);
+}
+
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--button-gap);
+  min-height: var(--button-min-target);
+  padding: var(--button-pad-y) var(--button-pad-x);
+  font: var(--button-font-weight) var(--button-font-size) / 1.2 var(--button-font);
+  color: var(--button-fg);
+  background: var(--button-bg);
+  border: var(--button-border-width) solid var(--button-border);
+  border-radius: var(--button-radius);
+  text-decoration: none;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    background-color var(--button-duration) var(--button-ease),
+    border-color var(--button-duration) var(--button-ease),
+    box-shadow var(--button-duration) var(--button-ease),
+    transform var(--button-duration) var(--button-ease);
+}
+
+.button:hover {
+  background: var(--button-bg-hover);
+  box-shadow: var(--button-shadow-hover);
+  transform: translateY(var(--button-lift));
+}
+
+.button:active {
+  box-shadow: none;
+  transform: translateY(0);
+}
+
+.button:disabled,
+.button[aria-disabled="true"] {
+  cursor: not-allowed;
+  opacity: 0.55;
+  box-shadow: none;
+  transform: none;
+}
+
+/* Variants: each only swaps the tokens, so the rules above stay the single source. */
+.button--primary {
+  --button-bg: var(--button-primary-bg);
+  --button-bg-hover: var(--button-primary-bg);
+  --button-fg: var(--button-primary-fg);
+  --button-border: var(--button-primary-bg);
+}
+.button--primary:hover { filter: brightness(1.08); }
+
+.button--secondary {
+  --button-bg: transparent;
+  --button-bg-hover: var(--harbor-raised, #e6eef0);
+}
+
+.button--ghost {
+  --button-bg: transparent;
+  --button-bg-hover: var(--harbor-raised, #e6eef0);
+  --button-border: transparent;
+  --button-shadow-hover: none;
+}
+
+.button--danger {
+  --button-bg: var(--button-danger-bg);
+  --button-bg-hover: var(--button-danger-bg);
+  --button-fg: var(--button-danger-fg);
+  --button-border: var(--button-danger-bg);
+}
+.button--danger:hover { filter: brightness(1.08); }
+
+/* Sizes */
+.button--sm {
+  --button-pad-y: 0.375rem;
+  --button-pad-x: 0.75rem;
+  --button-font-size: 0.8125rem;
+  --button-min-target: 36px;
+}
+.button--lg {
+  --button-pad-y: 0.875rem;
+  --button-pad-x: 1.5rem;
+  --button-font-size: 1.0625rem;
+}
+.button--block { display: flex; width: 100%; }
+
+/* Phones: full-width, keep 44px targets even for --sm. */
+@media (max-width: 600px) {
+  .button { width: 100%; }
+  .button--sm { --button-min-target: 44px; }
+  .button--inline { width: auto; }
+}
+
+/* Touch screens have no hover: no lift that would stick after a tap. */
+@media (hover: none) {
+  .button:hover { box-shadow: none; transform: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .button { transition: none; }
+  .button:hover { transform: none; }
+}
+
+/* Windows High Contrast and similar: let system colours draw the button. */
+@media (forced-colors: active) {
+  .button {
+    border-color: ButtonText;
+    color: ButtonText;
+    background: ButtonFace;
+    forced-color-adjust: none;
+  }
+  .button:hover { border-color: Highlight; }
+  .button:disabled,
+  .button[aria-disabled="true"] { color: GrayText; border-color: GrayText; }
+}
