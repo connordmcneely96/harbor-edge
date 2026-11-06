@@ -45,6 +45,29 @@ describe("Bridge data (634D)", () => {
     assert.ok(d.deploy.source && d.queue.source && d.spend.source, "every number names its source");
     assert.deepEqual(writes, [], "reading the Bridge writes nothing");
   });
+  test("Builds board (638R): pre-approved work only, in four columns", async () => {
+    const { brain, db, writes } = brainWith();
+    const add = (id: string, status: string, issue: number | null = null) =>
+      db.prepare("INSERT INTO items (id, title, status, priority, card, issue, issue_repo, target_repo, wsjf, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)")
+        .run(id, `T ${id}`, status, "P1", JSON.stringify({ proposal_title: `Do ${id}`, lane: "ui" }), issue, issue ? "o/nexus" : null, "o/nexus", 1, Date.now());
+    const pull = (pr: number, id: string, state: string) =>
+      db.prepare("INSERT INTO pulls (repo, pr, item_id, url, state, checks, head, updated_at) VALUES (?,?,?,?,?,?,?,?)").run("o/nexus", pr, id, `https://github.com/o/nexus/pull/${pr}`, state, state === "open" ? "success" : "", "", Date.now());
+    add("posted", "posted"); add("ready", "approved"); add("wait", "queued"); add("b", "promoted", 1); add("r", "promoted", 2); add("s", "promoted", 3); add("skip", "skipped");
+    pull(10, "r", "open"); pull(11, "s", "merged");
+    globalThis.fetch = (async () => Response.json([])) as typeof fetch;
+    writes.length = 0;
+    const { builds } = (await brain.bridge()) as Record<string, any>;
+    const ids = (col: { id: string }[]) => col.map((x) => x.id).sort();
+    assert.deepEqual(ids(builds.onDeck), [trackerId("ready"), trackerId("wait")].sort(), "cards still waiting for ✅ are not on the board");
+    assert.equal(builds.onDeck.find((x: any) => x.id === trackerId("wait")).waiting, "lane");
+    assert.deepEqual(ids(builds.building), [trackerId("b")]);
+    assert.deepEqual(ids(builds.review), [trackerId("r")]);
+    assert.equal(builds.review[0].pull.checks, "success");
+    assert.equal(builds.review[0].repo, "o/nexus");
+    assert.deepEqual(ids(builds.shipped), [trackerId("s")]);
+    assert.equal(builds.shippedWeek, 1);
+    assert.deepEqual(writes, [], "the board is read-only");
+  });
   test("cached for 30 seconds", async () => {
     const { brain } = brainWith();
     let calls = 0;

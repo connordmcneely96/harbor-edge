@@ -82,23 +82,55 @@
     <a id="classic" href="/?classic">Rowboat classic</a>
   </footer>
 
-  <div class="gate" id="gate" hidden>
-    <div class="glass gate-card">
-      <h2>Sign in through Rowboat</h2>
-      <p>Harbor uses your Rowboat sign-in. Sign in once and you’ll come straight back here.</p>
-      <a class="btn-signal" href="/?classic">SIGN IN WITH ROWBOAT</a>
-    </div>
-  </div>
 </main>
 
+<main class="screen" id="builds" hidden aria-labelledby="h-builds">
+  <section class="glass tele" aria-label="Builds this week">
+    <div class="tele-row">
+      <h1 class="brandline" id="h-builds"><svg class="mark" viewBox="0 0 64 64" aria-hidden="true"><rect x="8" y="10" width="11" height="44" rx="3" fill="#5fc4ae"/><rect x="31" y="10" width="11" height="44" rx="3" fill="#5fc4ae"/><rect x="19" y="27" width="12" height="10" fill="#f7c948"/><polygon points="45,28.5 60,21 60,43 45,35.5" fill="#f7c948"/></svg>HARBOR <span class="g">BUILDS</span></h1>
+      <div class="online" id="b-online"><i></i><span>CONNECTING</span></div>
+    </div>
+    <div class="streak">
+      <div class="streak-n" id="b-week">—</div>
+      <div class="streak-t"><b>shipped this week</b><span id="b-new">&nbsp;</span></div>
+      <ol class="anchors" id="b-anchors" aria-hidden="true"></ol>
+    </div>
+  </section>
+
+  <nav class="stages" id="stages" aria-label="Build stages">
+    <button type="button" data-col="onDeck" aria-current="true"><span>On deck</span><b id="c-onDeck">0</b></button>
+    <button type="button" data-col="building"><span>Building</span><b id="c-building">0</b></button>
+    <button type="button" data-col="review"><span>Review</span><b id="c-review">0</b></button>
+    <button type="button" data-col="shipped"><span>Shipped</span><b id="c-shipped">0</b></button>
+  </nav>
+
+  <div class="board" id="board">
+    <section class="col s-onDeck" id="col-onDeck" aria-labelledby="hc-onDeck"><h2 id="hc-onDeck">On deck</h2><p class="hint">Approved. Waiting for a free lane, then it builds.</p><ol class="rows" id="r-onDeck"></ol></section>
+    <section class="col s-building" id="col-building" aria-labelledby="hc-building"><h2 id="hc-building">Building</h2><p class="hint">An agent has the issue. No PR yet.</p><ol class="rows" id="r-building"></ol></section>
+    <section class="col s-review" id="col-review" aria-labelledby="hc-review"><h2 id="hc-review">In review</h2><p class="hint">PR open. A person reviews and merges.</p><ol class="rows" id="r-review"></ol></section>
+    <section class="col s-shipped" id="col-shipped" aria-labelledby="hc-shipped"><h2 id="hc-shipped">Shipped</h2><p class="hint">Merged in the last 7 days.</p><ol class="rows" id="r-shipped"></ol></section>
+  </div>
+  <p class="hint how">Only pre-approved work lands here. Tap ✅ on a card in #team and it joins <b>On deck</b>.</p>
+  <footer class="foot"><span id="b-asof">&nbsp;</span><a href="#/bridge">Back to Bridge</a></footer>
+</main>
+
+<div class="gate" id="gate" hidden>
+  <div class="glass gate-card">
+    <h2>Sign in through Rowboat</h2>
+    <p>Harbor uses your Rowboat sign-in. Sign in once and you’ll come straight back here.</p>
+    <a class="btn-signal" href="/?classic">SIGN IN WITH ROWBOAT</a>
+  </div>
+</div>
+
+<div class="loadbar" id="loadbar" hidden></div>
 <iframe id="frame" class="frame" title="Rowboat" hidden></iframe>
 
 <nav class="tabs" aria-label="Harbor">
   <a href="#/bridge" data-tab="bridge"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/></svg><span>Bridge</span></a>
+  <a href="#/builds" data-tab="builds"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18h18M6 18V9l6-4 6 4v9M10 18v-5h4v5"/></svg><span>Builds</span><i class="badge" id="tab-badge" hidden></i></a>
   <a href="#/spaces" data-tab="spaces"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"/></svg><span>Spaces</span></a>
   <a href="#/activity" data-tab="activity"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg><span>Activity</span></a>
   <a href="#/agents" data-tab="agents"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="8" width="14" height="11" rx="3"/><path d="M12 4v4M9 13h.01M15 13h.01"/></svg><span>Agents</span></a>
-  <a href="#/browse" data-tab="browse"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg><span>Browse</span></a>
 </nav>
 </body>
 </html>

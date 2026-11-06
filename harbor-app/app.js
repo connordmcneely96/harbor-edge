@@ -50,9 +50,11 @@ function row(list, { href, tag, tagClass, title, meta }) {
 function empty(list, text) { const li = document.createElement("li"); li.className = "empty"; li.textContent = text; list.append(li); }
 
 export function render(d, { stale = false } = {}) {
-  const online = $("online");
-  online.className = `online ${stale ? "off" : "on"}`;
-  online.querySelector("span").textContent = stale ? "OFFLINE" : d.paused ? "PAUSED" : "ONLINE";
+  for (const id of ["online", "b-online"]) {
+    const online = $(id); if (!online) continue;
+    online.className = `online ${stale ? "off" : "on"}`;
+    online.querySelector("span").textContent = stale ? "OFFLINE" : d.paused ? "PAUSED" : "ONLINE";
+  }
 
   const live = /^🟢/.test(d.deploy?.line || "");
   const notLive = /^📌/.test(d.deploy?.line || "") ? ((d.deploy.line.split(": ")[1] || "").split(". Run")[0].split(" · ").length) : 0;
@@ -108,10 +110,100 @@ export function render(d, { stale = false } = {}) {
   set("sprints-line", d.sprints?.line || "");
   set("asof", `${stale ? "Offline · " : ""}as of ${hhmm(new Date(d.at))}${d.you ? ` · ${d.you}` : ""}`);
   $("app").setAttribute("aria-busy", "false");
+  renderBuilds(d, { stale });
+}
+
+// ── Builds (638R): pre-approved work as a board. On a phone the columns swipe; the stage chips follow. ────────
+export const COLS = ["onDeck", "building", "review", "shipped"];
+const CHECK = { success: "✓ checks", failure: "✗ checks", pending: "● checks" };
+const SEEN = "harbor-builds-seen";
+
+/** Where a build card opens: its PR once there is one, else its issue, else its thread in Rowboat. */
+export function buildHref(x) {
+  if (x.pull?.url) return x.pull.url;
+  if (x.issue) return x.issue;
+  return x.link ? `#/r${x.link}` : null;
+}
+
+/** The meta line on a build card. Only what Harbor knows; nothing invented. */
+export function buildMeta(x, col) {
+  const repo = (x.repo || "").split("/").pop();
+  return [
+    x.id,
+    x.lane ? `${x.lane} lane` : "",
+    repo,
+    x.pull ? `PR #${x.pull.pr}` : "",
+    col === "review" && x.pull?.checks ? CHECK[x.pull.checks] || x.pull.checks : "",
+    col === "onDeck" ? (x.waiting === "lane" ? "waiting for a lane" : "dispatching") : "",
+    col === "shipped" && x.pull?.at ? `merged ${ago(x.pull.at)}` : "",
+  ];
+}
+
+/** "+2 since you last looked", from this browser's last count. Never negative; first visit says nothing. */
+export function newSince(now, seen) {
+  if (seen == null || !(now > seen)) return "";
+  return `+${now - seen} since you last looked`;
+}
+
+function renderBuilds(d, { stale = false } = {}) {
+  if (!$("builds")) return;
+  const b = d.builds;
+  const empties = {
+    onDeck: "Nothing on deck. ✅ a card in #team to line one up.",
+    building: "No agent is building right now.",
+    review: "No PRs waiting on review. 🎉",
+    shipped: "Nothing merged this week yet. The first one lights an anchor.",
+  };
+  for (const col of COLS) {
+    const list = $(`r-${col}`); list.replaceChildren();
+    const items = b?.[col] || [];
+    set(`c-${col}`, b ? String(items.length) : "—");
+    for (const x of items) {
+      row(list, { href: buildHref(x), tag: x.priority || "CARD", tagClass: col === "shipped" ? "merged" : x.priority, title: x.title || "(untitled)", meta: buildMeta(x, col) });
+      list.lastElementChild.firstElementChild.classList.add(`s-${col}`);
+    }
+    if (!items.length) empty(list, b ? empties[col] : "Update Harbor (Deploy Harbor → harbor) to see this column.");
+  }
+  const week = b ? b.shippedWeek : null;
+  set("b-week", week == null ? "—" : String(week));
+  const anchors = $("b-anchors"); anchors.replaceChildren();
+  for (let i = 0; i < Math.min(week || 0, 10); i++) { const li = document.createElement("li"); li.textContent = "⚓"; anchors.append(li); }
+  let seen = null;
+  try { const v = localStorage.getItem(SEEN); seen = v == null ? null : Number(v); } catch { /* storage off */ }
+  const fresh = week == null || stale ? "" : newSince(week, seen);
+  set("b-new", fresh || (week ? "Nice work, crew." : " "));
+  $("b-week").classList.toggle("pop", !!fresh && !$("builds").hidden);
+  const badge = $("tab-badge");
+  const review = b?.review?.length || 0;
+  if (badge) { badge.hidden = !review; badge.textContent = review ? String(review) : ""; badge.setAttribute("aria-label", `${review} in review`); }
+  if (!$("builds").hidden && week != null && !stale) { try { localStorage.setItem(SEEN, String(week)); } catch { /* fine */ } }
+  set("b-asof", $("asof")?.textContent || "");
+  $("builds").setAttribute("aria-busy", "false");
+}
+
+function wireBoard() {
+  const board = $("board"), chips = [...document.querySelectorAll("#stages button")];
+  const mark = (col) => { for (const c of chips) { if (c.dataset.col === col) c.setAttribute("aria-current", "true"); else c.removeAttribute("aria-current"); } };
+  for (const c of chips) c.addEventListener("click", () => {
+    const col = $(`col-${c.dataset.col}`);
+    mark(c.dataset.col);
+    board.scrollTo({ left: col.offsetLeft - board.offsetLeft, behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+    if (getComputedStyle(board).overflowX === "visible") col.scrollIntoView({ block: "start" });
+  });
+  let t = 0;
+  board.addEventListener("scroll", () => {
+    cancelAnimationFrame(t);
+    t = requestAnimationFrame(() => {
+      const x = board.scrollLeft + board.clientWidth / 2;
+      const hit = COLS.find((col) => { const el = $(`col-${col}`); const l = el.offsetLeft - board.offsetLeft; return x >= l && x < l + el.offsetWidth; });
+      if (hit) mark(hit);
+    });
+  }, { passive: true });
 }
 
 // ── Harbor shell (638O): Bridge is native; the other tabs show Rowboat's own screens in the frame. ──────────
-export const TABS = ["bridge", "spaces", "activity", "agents", "browse"];
+export const TABS = ["bridge", "builds", "spaces", "activity", "agents", "browse"];
+const NATIVE = { bridge: "app", builds: "builds" };
 
 /** "#/activity" → { tab, path }. Only paths inside this org are ever framed; anything else falls back to the Bridge. */
 export function resolveRoute(hash, org) {
@@ -127,6 +219,7 @@ export function resolveRoute(hash, org) {
     return { tab: "bridge", path: null };
   }
   const tab = h.replace(/^\//, "") || "bridge";
+  if (tab === "builds") return { tab, path: null };
   if (tab !== "bridge" && TABS.includes(tab) && org) return { tab, path: tabPath[tab] };
   return { tab: "bridge", path: null };
 }
@@ -135,9 +228,30 @@ function route() {
   const { tab, path } = resolveRoute(location.hash, CFG.org);
   for (const a of document.querySelectorAll(".tabs a")) { if (a.dataset.tab === tab) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); }
   const frame = $("frame");
-  if (tab === "bridge") { frame.hidden = true; $("app").hidden = false; load(); return; }
-  if (frame.dataset.path !== path) { frame.src = path; frame.dataset.path = path; }
-  $("app").hidden = true; frame.hidden = false;
+  for (const [t, id] of Object.entries(NATIVE)) $(id).hidden = t !== tab;
+  if (NATIVE[tab]) { frame.hidden = true; load(); return; }
+  if (frame.dataset.path !== path) { $("loadbar").hidden = false; frame.src = path; frame.dataset.path = path; }
+  frame.hidden = false;
+}
+
+/** Phones (638P): Rowboat's sidebar starts tucked away so the conversation gets the width. Only until someone pins it. */
+export function tuckRailOnPhone(width, storage) {
+  try {
+    if (width >= 700 || storage.getItem("spaces:railOpen") != null) return false;
+    storage.setItem("spaces:railOpen", "0");
+    return true;
+  } catch { return false; }
+}
+
+/** Tapping the tab you're already on goes back to its start: top of a native screen, the tab's own page in the frame. */
+function retap(e) {
+  const a = e.target.closest(".tabs a");
+  if (!a || a.getAttribute("aria-current") !== "page") return;
+  e.preventDefault();
+  const tab = a.dataset.tab;
+  if (NATIVE[tab]) { scrollTo({ top: 0, behavior: "smooth" }); if (tab === "builds") $("board").scrollTo({ left: 0, behavior: "smooth" }); return; }
+  const frame = $("frame"); const { path } = resolveRoute(`#/${tab}`, CFG.org);
+  if (path) { $("loadbar").hidden = false; frame.src = path; frame.dataset.path = path; }
 }
 
 async function load() {
@@ -147,7 +261,7 @@ async function load() {
     let res = await get();
     // Signed out on Harbor's side: start the session from this browser's Rowboat sign-in, then try once more.
     if (res.status === 401 && CFG.apex && (await mintSession(CFG.apex))) res = await get();
-    if (res.status === 401) { $("gate").hidden = false; set("asof", "Signed out"); return; }
+    if (res.status === 401) { $("gate").hidden = false; set("asof", "Signed out"); set("b-asof", "Signed out"); return; }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const d = await res.json();
     $("gate").hidden = true;
@@ -157,7 +271,7 @@ async function load() {
     let last = null;
     try { last = JSON.parse(localStorage.getItem(STORE) || "null"); } catch { /* none */ }
     if (last) render(last, { stale: true });
-    else set("asof", "Can't reach Harbor. Retrying…");
+    else { set("asof", "Can't reach Harbor. Retrying…"); set("b-asof", "Can't reach Harbor. Retrying…"); }
   }
 }
 
@@ -167,7 +281,11 @@ if (typeof document !== "undefined" && document.getElementById("app")) {
   $("dock").addEventListener("submit", (e) => e.preventDefault());
   $("orb").addEventListener("click", () => { const o = $("orb"); o.classList.add("live"); setTimeout(() => o.classList.remove("live"), 3300); });
   tick(); setInterval(tick, 15_000);
+  try { tuckRailOnPhone(innerWidth, localStorage); } catch { /* storage off: the rail just starts docked */ }
+  wireBoard();
+  document.querySelector(".tabs").addEventListener("click", retap);
+  $("frame").addEventListener("load", () => { $("loadbar").hidden = true; });
   addEventListener("hashchange", route);
-  route(); setInterval(() => { if (!$("app").hidden) load(); }, 30_000);
+  route(); setInterval(() => { if (!$("app").hidden || !$("builds").hidden) load(); }, 30_000);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });
 }

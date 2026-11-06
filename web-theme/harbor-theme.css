@@ -92,3 +92,23 @@ body { font-family: var(--font-sans); }
 :focus-visible { outline: 2px solid var(--harbor-glow); outline-offset: 2px; }
 
 @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; } }
+
+/*
+ * Phone fit (638P). Rowboat's space header is one row: sidebar, server, title, Messages/Threads/Files, search,
+ * people, board. On a phone it ran off the right edge. Here it wraps: the title row stays on top and the three
+ * views get their own full-width row underneath. Tap targets grow to 40px. The tab highlight re-measures itself.
+ */
+@media (max-width: 640px) {
+  .spaces-header { flex-wrap: wrap; row-gap: 6px; column-gap: 6px !important; padding-top: 6px; padding-bottom: 6px; }
+  .spaces-header > * { min-width: 0; }
+  .spaces-title-button { max-width: 52vw; flex: 1 1 auto; }
+  .spaces-header-button { height: 40px; min-width: 40px; }
+  .spaces-header-search { width: 40px; }
+  .spaces-header-search:focus-within { width: calc(100vw - 32px); }
+  .spaces-segmented { order: 99; flex: 1 0 100%; display: flex; }
+  .spaces-segmented-tab { flex: 1 1 0; justify-content: center; height: 34px; padding: 0 6px; }
+  /* Page headers (Activity, Agents, Browse): actions drop under the title instead of squeezing it. */
+  header.flex.flex-wrap > .shrink-0 { flex-wrap: wrap; }
+  /* Popovers never wider than the screen. */
+  [data-radix-popper-content-wrapper] > * { max-width: calc(100vw - 16px); }
+}

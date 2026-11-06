@@ -1644,6 +1644,7 @@ export class IntakeBrain extends DurableObject<Env> {
       ...q("SELECT * FROM items WHERE status = 'posted' ORDER BY wsjf DESC, created_at DESC LIMIT 12").map((r) => ({ kind: "card", ...item(r) })),
     ];
     const building = q("SELECT * FROM items WHERE status = 'promoted' ORDER BY created_at DESC LIMIT 6").map(item);
+    const builds = this.buildsBoard(q, item);
     const pulls = q("SELECT pr, url, state, repo, updated_at FROM pulls ORDER BY updated_at DESC LIMIT 6").map((p) => ({ pr: Number(p.pr), url: String(p.url), state: String(p.state), repo: String(p.repo).split("/")[1], at: Number(p.updated_at) || null }));
     const day = Date.now() - 86_400_000;
     const spend = this.spendReport();
@@ -1663,10 +1664,37 @@ export class IntakeBrain extends DurableObject<Env> {
       deploy: { line: deploy, at: this.env.CF_VERSION_METADATA?.timestamp ?? null, source: "Cloudflare version + GitHub main" },
       alerts: { channels: alertChannels(this.env), lastActivity: last ?? null, source: "Harbor notify" },
       sprints: { line: await this.sprintsLine(), source: "Nexus Sprints (knowledge-mcp)" },
-      decide, building, pulls,
+      decide, building, pulls, builds,
     };
     this.bridgeCache = { at: Date.now(), data };
     return data;
+  }
+
+  /**
+   * The Builds board (638R): pre-approved work only, in four columns. On deck = approved or queued for a lane;
+   * Building = an issue is open and no PR yet; In review = its PR is open; Shipped = its PR merged in the last 7 days.
+   * Read-only, from Harbor's own items and pulls tables.
+   */
+  private buildsBoard(q: (sql: string, ...a: unknown[]) => Record<string, unknown>[], item: (r: Record<string, unknown>) => { id: string } & Record<string, unknown>) {
+    const week = Date.now() - 7 * 86_400_000;
+    const pr = (id: unknown) => {
+      const p = q("SELECT pr, url, state, checks, repo, updated_at FROM pulls WHERE item_id = ? ORDER BY updated_at DESC LIMIT 1", id)[0];
+      return p ? { pr: Number(p.pr), url: String(p.url), state: String(p.state), checks: String(p.checks || "") || null, at: Number(p.updated_at) || null } : null;
+    };
+    const card = (r: Record<string, unknown>) => ({ ...item(r), repo: String(r.issue_repo || r.target_repo || this.repo()), pull: pr(r.id) });
+    const onDeck = q("SELECT * FROM items WHERE status IN ('approved','queued') ORDER BY wsjf DESC, created_at LIMIT 20")
+      .map((r) => ({ ...card(r), waiting: r.status === "queued" ? "lane" : "dispatch" }));
+    const live = q("SELECT * FROM items WHERE status = 'promoted' ORDER BY created_at DESC LIMIT 40").map(card);
+    const shipped = q("SELECT i.* FROM items i JOIN pulls p ON p.item_id = i.id WHERE p.state = 'merged' AND p.updated_at > ? GROUP BY i.id ORDER BY MAX(p.updated_at) DESC LIMIT 20", week).map(card);
+    const done = new Set(shipped.map((s) => s.id));
+    return {
+      onDeck,
+      building: live.filter((b) => !b.pull && !done.has(b.id)),
+      review: live.filter((b) => b.pull?.state === "open"),
+      shipped,
+      shippedWeek: Number(q("SELECT COUNT(*) AS n FROM pulls WHERE state = 'merged' AND updated_at > ?", week)[0]?.n ?? 0),
+      source: "Harbor items + GitHub pull requests",
+    };
   }
 
   /** One-line status for "@agent status". */

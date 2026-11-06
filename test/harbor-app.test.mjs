@@ -130,3 +130,53 @@ describe("Harbor shell routes (638O)", () => {
     for (const h of ["#/r//evil.com/x", "#/r/other-org/s/x", "#/r/lld-teamX/s", "#/r/lld-team/\"x", "#/nope"]) assert.equal(resolveRoute(h, "lld-team").path, null, h);
   });
 });
+
+import { buildHref, buildMeta, newSince, tuckRailOnPhone, COLS } from "../harbor-app/app.js";
+describe("Builds tab (638R)", () => {
+  test("is native, sits second in the tab bar, and the phone keeps five tabs", () => {
+    assert.deepEqual(resolveRoute("#/builds", "lld-team"), { tab: "builds", path: null });
+    assert.deepEqual(resolveRoute("#/builds", ""), { tab: "builds", path: null });
+    const html = readFileSync(new URL("../harbor-app/index.html", import.meta.url), "utf8");
+    const tabs = [...html.matchAll(/data-tab="(\w+)"/g)].map((m) => m[1]);
+    assert.deepEqual(tabs, ["bridge", "builds", "spaces", "activity", "agents"]);
+    assert.deepEqual(resolveRoute("#/browse", "lld-team"), { tab: "browse", path: "/lld-team/browse" }, "Browse still opens from the Spaces sidebar");
+    for (const c of COLS) assert.match(html, new RegExp(`id="r-${c}"`));
+  });
+  test("a card opens its PR, else its issue, else its thread inside Harbor", () => {
+    assert.equal(buildHref({ pull: { url: "https://github.com/o/r/pull/9" }, issue: "https://github.com/o/r/issues/8", link: "/lld-team/s/a/t/b" }), "https://github.com/o/r/pull/9");
+    assert.equal(buildHref({ issue: "https://github.com/o/r/issues/8", link: "/lld-team/s/a/t/b" }), "https://github.com/o/r/issues/8");
+    assert.equal(buildHref({ link: "/lld-team/s/a/t/b" }), "#/r/lld-team/s/a/t/b");
+    assert.equal(buildHref({}), null);
+  });
+  test("the meta line says only what Harbor knows", () => {
+    const x = { id: "H-ABC123", lane: "ui", repo: "o/nexus", pull: { pr: 4, checks: "failure" }, waiting: "lane" };
+    assert.deepEqual(buildMeta(x, "review").filter(Boolean), ["H-ABC123", "ui lane", "nexus", "PR #4", "✗ checks"]);
+    assert.deepEqual(buildMeta({ id: "H-1", waiting: "lane" }, "onDeck").filter(Boolean), ["H-1", "waiting for a lane"]);
+  });
+  test("the shipped streak only celebrates real gains", () => {
+    assert.equal(newSince(3, null), "", "first visit: nothing to compare");
+    assert.equal(newSince(3, 3), "");
+    assert.equal(newSince(1, 4), "", "a new week resets; never negative");
+    assert.equal(newSince(5, 3), "+2 since you last looked");
+  });
+});
+
+describe("Phone fit (638P)", () => {
+  const store = (v) => { const m = new Map(v == null ? [] : [["spaces:railOpen", v]]); return { getItem: (k) => m.get(k) ?? null, setItem: (k, x) => m.set(k, x), m }; };
+  test("Rowboat's sidebar starts tucked on a phone, never overriding someone's own choice", () => {
+    const s = store(null); assert.equal(tuckRailOnPhone(390, s), true); assert.equal(s.m.get("spaces:railOpen"), "0");
+    const pinned = store("1"); assert.equal(tuckRailOnPhone(390, pinned), false); assert.equal(pinned.m.get("spaces:railOpen"), "1");
+    const wide = store(null); assert.equal(tuckRailOnPhone(1200, wide), false); assert.equal(wide.m.size, 0);
+    assert.equal(tuckRailOnPhone(390, { getItem: () => { throw new Error("blocked"); } }), false);
+  });
+  test("the space header wraps on a phone and its views get their own row", () => {
+    const css = readFileSync(new URL("../web-theme/harbor-theme.css", import.meta.url), "utf8");
+    const phone = css.slice(css.indexOf("@media (max-width: 640px)"));
+    assert.match(phone, /\.spaces-header \{[^}]*flex-wrap: wrap/);
+    assert.match(phone, /\.spaces-segmented \{[^}]*flex: 1 0 100%/);
+    assert.match(phone, /\.spaces-header-button \{[^}]*min-width: 40px/);
+  });
+  test("the framed screen clears the notch", () => {
+    assert.match(readFileSync(new URL("../harbor-app/app.css", import.meta.url), "utf8"), /\.frame\{top:env\(safe-area-inset-top\)/);
+  });
+});
