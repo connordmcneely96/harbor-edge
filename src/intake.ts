@@ -2616,16 +2616,25 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   /** Re-draft the waiting spec(s) of one card with a person's notes (the agent's reading of "make it smaller", 638F). */
   async reviseCard(cardId: string, feedback: string, who: string): Promise<string> {
     // 638W: an approved spec that hasn't been filed yet (waiting for a lane) can still be corrected.
-    const specs = this.ctx.storage.sql.exec("SELECT id, title FROM items WHERE (id = ? OR sibling_of = ?) AND (status = 'spec' OR (status IN ('approved','queued') AND issue IS NULL AND draft IS NOT NULL))", cardId, cardId).toArray();
+    const specs = this.ctx.storage.sql.exec("SELECT id, title, space_id, root_id FROM items WHERE (id = ? OR sibling_of = ?) AND (status = 'spec' OR (status IN ('approved','queued') AND issue IS NULL AND draft IS NOT NULL))", cardId, cardId).toArray();
+    if (specs.length && specs.every((r) => Date.now() - (this.redrafted.get(String(r.id)) ?? 0) < 120_000)) {
+      return "Already re-drafted with an earlier ID in this message (it's the same card). The new draft is in the card's own thread."; // "revise A and B" where B is A's sibling
+    }
     if (!specs.length) {
       const st = this.ctx.storage.sql.exec("SELECT status, issue FROM items WHERE id = ?", cardId).toArray()[0];
       if (st?.issue) return `That card is already filed as issue #${st.issue}. Comment on the issue, or close it and save the link again.`;
       if (st?.status === "posted" || st?.status === "queued") return "That card has no spec yet. Tap 🔨 Build under it (or say `@LLD Agent approve <ID>`) and I'll draft one.";
       return st ? `That card is ${String(st.status)}, so there's no spec to revise.` : "That card has no spec waiting. Ask me to build it first.";
     }
-    for (const r of specs) await this.redraft(String(r.id), `${feedback} (from ${who})`);
-    return `✏️ Re-drafting ${specs.length === 1 ? "the spec" : `${specs.length} specs`} for **${cell(String(specs[0]!.title))}** with your notes.`;
+    for (const r of specs) { this.redrafted.set(String(r.id), Date.now()); await this.redraft(String(r.id), `${feedback} (from ${who})`); }
+    // The draft posts in the card's own thread, usually not where the person typed: link it (6 Nov).
+    const r0 = specs[0]!;
+    const where = r0.space_id && r0.root_id ? ` [Open the new draft →](https://${this.env.AGENT_ORG}.${this.env.APEX_DOMAIN}/s/${r0.space_id}/m/${r0.root_id}) (it's in the card's own thread, with ✅ ✏️ 🗑️ under it).` : "";
+    return `✏️ Re-drafted ${specs.length === 1 ? "the spec" : `${specs.length} specs`} for **${cell(String(r0.title))}** with your notes.${where}`;
   }
+
+  /** When each item was last re-drafted by a revise command, so a sibling named twice is drafted once. */
+  private redrafted = new Map<string, number>();
 
   /** Re-draft one spec. An approved-but-unfiled spec goes back to waiting for approval first, so the new draft is approved again by a person. */
   private async redraft(itemId: string, notes: string): Promise<void> {
