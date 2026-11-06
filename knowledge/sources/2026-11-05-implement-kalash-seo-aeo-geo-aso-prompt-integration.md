@@ -6,7 +6,7 @@ url: "https://x.com/kalashvasaniya/status/2118328918797140331?a=g8twSuG8G_4isNR7
 source: x
 author: "Kalash (@kalashvasaniya)"
 captured: 2026-11-05
-status: carded
+status: spec
 priority: P1
 wsjf: 7
 session: "[[S8]]"
