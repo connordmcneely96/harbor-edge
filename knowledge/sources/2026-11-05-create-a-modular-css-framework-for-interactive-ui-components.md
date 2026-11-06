@@ -6,7 +6,7 @@ url: "https://aistudio.google.com/apps"
 source: web
 author: "aistudio.google.com"
 captured: 2026-11-05
-status: carded
+status: spec
 priority: P0
 wsjf: 9.3
 session: "[[S6]]"
