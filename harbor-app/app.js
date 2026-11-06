@@ -78,7 +78,8 @@ export function render(d, { stale = false } = {}) {
   set("n-ana-v", d.spend ? `${money(d.spend.usd)} / ${money(d.spend.cap)}` : "—");
   set("n-ana-s", "AI spend this week");
   const b = d.building || [];
-  set("n-flow-v", b.length ? `🛠 ${b.length} building` : "Nothing building");
+  const fails = d.builds?.failed || 0;
+  set("n-flow-v", fails ? `⚠ ${fails} failed` : b.length ? `🛠 ${b.length} in flight` : "Nothing building");
   set("n-flow-s", b[0] ? `${b[0].id} · ${b[0].lane || "engine"}` : d.queue?.queued ? `${d.queue.queued} waiting` : " ");
 
   set("g-queue", d.queue ? `${d.queue.cards + d.queue.specs} waiting` : "—");
@@ -95,7 +96,9 @@ export function render(d, { stale = false } = {}) {
   if (!dl.children.length) empty(dl, "Queue clear ✅ Nothing waiting on you.");
 
   const bl = $("building-rows"); bl.replaceChildren();
-  for (const x of b) row(bl, { href: x.issue || (x.link ? `#/r${x.link}` : null), tag: "🛠", title: x.title, meta: [x.id, x.lane ? `${x.lane} lane` : ""] });
+  for (const x of b) {
+    row(bl, { href: x.failed ? x.failed.job || x.issue : buildHref(x), tag: x.failed ? "⚠ FAILED" : x.pull ? "REVIEW" : "🛠", tagClass: x.failed ? "fail" : x.pull ? "open" : "", title: x.title, meta: [x.id, x.lane ? `${x.lane} lane` : "", x.failed ? failLine(x.failed) : ""] });
+  }
   if (!bl.children.length) empty(bl, d.queue?.queued ? `Nothing building. ${d.queue.queued} queued for a lane.` : "Nothing building.");
   const pl = $("pull-rows"); pl.replaceChildren();
   for (const p of d.pulls || []) row(pl, { href: p.url, tag: p.state.toUpperCase(), tagClass: p.state, title: `${p.repo} #${p.pr}`, meta: [ago(p.at)] });
@@ -135,8 +138,15 @@ export function buildMeta(x, col) {
     x.pull ? `PR #${x.pull.pr}` : "",
     col === "review" && x.pull?.checks ? CHECK[x.pull.checks] || x.pull.checks : "",
     col === "onDeck" ? (x.waiting === "lane" ? "waiting for a lane" : "dispatching") : "",
+    col === "building" && x.failed ? failLine(x.failed) : "",
     col === "shipped" && x.pull?.at ? `merged ${ago(x.pull.at)}` : "",
   ];
+}
+
+/** "builder errored after 0s · check API credit", or a plain "builder errored". Tap opens the job log. */
+export function failLine(f) {
+  if (!f) return "";
+  return f.after && /^\d+s$/.test(f.after) && parseInt(f.after, 10) < 10 ? `builder errored after ${f.after} · check API credit` : `builder errored${f.after ? ` after ${f.after}` : ""} · tap for the log`;
 }
 
 /** "+2 since you last looked", from this browser's last count. Never negative; first visit says nothing. */
@@ -159,7 +169,8 @@ function renderBuilds(d, { stale = false } = {}) {
     const items = b?.[col] || [];
     set(`c-${col}`, b ? String(items.length) : "—");
     for (const x of items) {
-      row(list, { href: buildHref(x), tag: x.priority || "CARD", tagClass: col === "shipped" ? "merged" : x.priority, title: x.title || "(untitled)", meta: buildMeta(x, col) });
+      const f = col === "building" && x.failed;
+      row(list, { href: f ? x.failed.job || x.issue || buildHref(x) : buildHref(x), tag: f ? "⚠ FAILED" : x.priority || "CARD", tagClass: f ? "fail" : col === "shipped" ? "merged" : x.priority, title: x.title || "(untitled)", meta: buildMeta(x, col) });
       list.lastElementChild.firstElementChild.classList.add(`s-${col}`);
     }
     if (!items.length) empty(list, b ? empties[col] : "Update Harbor (Deploy Harbor → harbor) to see this column.");
@@ -174,8 +185,15 @@ function renderBuilds(d, { stale = false } = {}) {
   set("b-new", fresh || (week ? "Nice work, crew." : " "));
   $("b-week").classList.toggle("pop", !!fresh && !$("builds").hidden);
   const badge = $("tab-badge");
-  const review = b?.review?.length || 0;
-  if (badge) { badge.hidden = !review; badge.textContent = review ? String(review) : ""; badge.setAttribute("aria-label", `${review} in review`); }
+  const review = b?.review?.length || 0, failed = b?.failed || 0;
+  if (badge) {
+    badge.hidden = !review && !failed;
+    badge.textContent = failed ? `!${failed}` : review ? String(review) : "";
+    badge.classList.toggle("fail", !!failed);
+    badge.setAttribute("aria-label", failed ? `${failed} build${failed === 1 ? "" : "s"} failed` : `${review} in review`);
+  }
+  const alertRow = $("b-alert");
+  if (alertRow) { alertRow.hidden = !failed; alertRow.textContent = failed ? `⚠ ${failed} build${failed === 1 ? "" : "s"} failed. Tap a red card for the log; comment @claude on its issue to retry.` : ""; }
   if (!$("builds").hidden && week != null && !stale) { try { localStorage.setItem(SEEN, String(week)); } catch { /* fine */ } }
   set("b-asof", $("asof")?.textContent || "");
   $("builds").setAttribute("aria-busy", "false");

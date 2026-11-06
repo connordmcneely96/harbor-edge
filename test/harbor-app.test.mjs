@@ -180,3 +180,16 @@ describe("Phone fit (638P)", () => {
     assert.match(readFileSync(new URL("../harbor-app/app.css", import.meta.url), "utf8"), /\.frame\{top:env\(safe-area-inset-top\)/);
   });
 });
+
+import { failLine } from "../harbor-app/app.js";
+describe("Build failures in the app (638V)", () => {
+  test("a fast error points at API credit; a slow one at the log", () => {
+    assert.equal(failLine({ after: "0s" }), "builder errored after 0s · check API credit");
+    assert.equal(failLine({ after: "58s" }), "builder errored after 58s · tap for the log");
+    assert.equal(failLine({ after: null }), "builder errored · tap for the log");
+    assert.equal(failLine(null), "");
+  });
+  test("a failed card on the board links to its job log and says why", () => {
+    assert.deepEqual(buildMeta({ id: "H-1", lane: "engine", repo: "o/harbor-edge", failed: { after: "0s" } }, "building").filter(Boolean), ["H-1", "engine lane", "harbor-edge", "builder errored after 0s · check API credit"]);
+  });
+});
