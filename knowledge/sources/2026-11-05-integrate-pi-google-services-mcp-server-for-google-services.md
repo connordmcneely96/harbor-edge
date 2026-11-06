@@ -6,7 +6,7 @@ url: "https://pi.dev/packages/pi-google-services"
 source: web
 author: "pi.dev"
 captured: 2026-11-05
-status: spec
+status: approved
 priority: P0
 wsjf: 10.8
 session: "[[S6]]"
@@ -16,10 +16,10 @@ effort: M
 access: team
 read: page
 data_class: team-note
-repo: ""
+repo: "connordmcneely96/harbor-edge"
 issue: ""
 pr: ""
-spec: ""
+spec: "[[specs/spec-2026-11-05-integrate-pi-google-services-mcp-server-for-google-services]]"
 tags: [harbor/source, harbor/web, session/S6]
 ---
 
