@@ -6,7 +6,7 @@ url: "https://grokbotclass.com/en"
 source: web
 author: "grokbotclass.com"
 captured: 2026-11-05
-status: approved
+status: building
 priority: P1
 wsjf: 7
 session: "[[S8]]"
@@ -17,7 +17,7 @@ access: team
 read: page
 data_class: team-note
 repo: "connordmcneely96/harbor-edge"
-issue: "https://github.com/connordmcneely96/Nexus-Prime-AI-OS/issues/51"
+issue: "https://github.com/connordmcneely96/harbor-edge/issues/85"
 pr: ""
 spec: "[[specs/spec-2026-11-05-integrate-grok-bot-class-educational-content-into-nexus-prim]]"
 tags: [harbor/source, harbor/web, session/S8]
