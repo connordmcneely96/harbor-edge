@@ -6,7 +6,7 @@ url: "https://pi.dev/packages/pi-google-services"
 source: web
 author: "pi.dev"
 captured: 2026-11-05
-status: approved
+status: spec
 priority: P0
 wsjf: 10.8
 session: "[[S6]]"
