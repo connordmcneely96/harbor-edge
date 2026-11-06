@@ -47,3 +47,30 @@ describe("revise or skip an approved spec before it's filed (638W)", () => {
     assert.match(await b.approveInThread("root-t", undefined, "Connor", false), /no waiting card/);
   });
 });
+
+import { repoCommand, instructionIntent, cardIntent } from "../../src/agent.ts";
+import { trackerId } from "../../src/sprints.ts";
+describe("skip and revise by tracker ID (638W)", () => {
+  test("parsing: by ID, and thread-level revise doesn't swallow an ID", () => {
+    assert.deepEqual(repoCommand("@LLD Agent skip H-7K2Q9F", "LLD Agent"), { kind: "skip", id: "H-7K2Q9F" });
+    assert.deepEqual(repoCommand("@LLD Agent revise H-7K2Q9F: vendor the skill, no adapter", "LLD Agent"), { kind: "revise", id: "H-7K2Q9F", notes: "vendor the skill, no adapter" });
+    assert.equal(instructionIntent("@LLD Agent revise H-7K2Q9F: vendor the skill", "LLD Agent"), null);
+    assert.equal(cardIntent("revise H-7K2Q9F: vendor the skill"), null);
+    assert.deepEqual(instructionIntent("@LLD Agent revise: make it smaller", "LLD Agent"), { kind: "revise", feedback: "make it smaller" });
+  });
+  test("skip by ID reaches an unfiled approved spec but not a filed one", async () => {
+    const { b, add, status } = brain();
+    add("x", "approved"); add("y", "promoted", 9);
+    assert.match(await b.skipById(trackerId("x"), "Connor"), /Skipped/);
+    assert.equal(status("x"), "skipped");
+    assert.match(await b.skipById(trackerId("y"), "Connor"), /Close the issue on GitHub/);
+    assert.equal(status("y"), "promoted");
+  });
+  test("revise by ID re-drafts an approved spec", async () => {
+    const { b, add, status, drafted } = brain();
+    add("r", "approved");
+    assert.match(await b.reviseById(trackerId("r"), "vendor it", "Connor"), /Re-drafting/);
+    assert.equal(status("r"), "spec");
+    assert.equal(drafted.length, 1);
+  });
+});

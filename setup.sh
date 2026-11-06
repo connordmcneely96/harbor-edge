@@ -1042,7 +1042,7 @@ export function command(body: string, selfName = ""): "pause" | "resume" | "stat
 }
 
 /** "@LLD Agent target 1a2b3c4d…9f8e7d harbor-edge" → a repo command. IDs keep their "…". */
-export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "trace"; id: string } | { kind: "connect" } | null {
+export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; id: string } | { kind: "revise"; id: string; notes: string } | null {
   let text = withoutSelf(body, selfName);
   // Drop "harbor"/"please" only as whole words, so a repo named "harbor-edge" survives.
   text = text.replace(/`/g, " ").trim().replace(/^(?:(?:harbor|please)\s+)+/i, "").replace(/\s+please$/i, "").trim().replace(/\s+/g, " ");
@@ -1053,6 +1053,11 @@ export function repoCommand(body: string, selfName = ""): { kind: "target"; id: 
   if (/^connect (?:nexus )?sprints[.!?]?$/i.test(text)) return { kind: "connect" };
   const a = text.match(/^(?:approve|dispatch|go) (\S+?)[.!?]?$/i);
   if (a) return { kind: "approve", id: a[1]! };
+  // 638W: by tracker ID, so it works in a digest thread that holds several cards.
+  const sk = text.match(/^(?:skip|drop) ((?:h-)?[0-9a-z]{6})[.!]?$/i);
+  if (sk) return { kind: "skip", id: sk[1]! };
+  const rv = text.match(/^revise ((?:h-)?[0-9a-z]{6})\s*[:,]\s*(.{3,})$/i);
+  if (rv) return { kind: "revise", id: rv[1]!, notes: rv[2]!.trim().slice(0, 1000) };
   // Repo names may be spoken with spaces ("harbor edge") — join them with dashes, as cardIntent does.
   const m = text.match(/^(?:target|build) (\S+) (?:in |to |on )?(?:the )?([\w./ -]+?)(?: repo)?[.!?]?$/i);
   return m ? { kind: "target", id: m[1]!, repo: m[2]!.trim().replace(/\s+/g, "-") } : null;
@@ -1080,7 +1085,7 @@ export type ActionId = (typeof ACTIONS)[number]["id"];
  */
 export function cardIntent(body: string, selfName = ""): { kind: "build"; repo?: string } | { kind: "skip" } | { kind: "revise"; feedback: string } | null {
   const raw = withoutSelf(body, selfName).trim();
-  const rev = raw.match(/^(?:please )?revise(?: (?:the |this )?spec)?[:,]?\s+([\s\S]{3,})$/i);
+  const rev = raw.match(/^(?:please )?revise(?: (?:the |this )?spec)?[:,]?\s+(?!(?:h-)?[0-9a-z]{6}\s*[:,])([\s\S]{3,})$/i);
   if (rev) return { kind: "revise", feedback: rev[1]!.trim().slice(0, 1000) };
   const text = raw.replace(/[.!?]+$/, "").trim().toLowerCase();
   if (/^(?:please )?skip (?:this|it)(?: one| card)?$/.test(text)) return { kind: "skip" };
@@ -1104,7 +1109,7 @@ export type Instruction =
 
 export function instructionIntent(body: string, selfName = ""): Instruction | null {
   const raw = withoutSelf(body, selfName).replace(/https?:\/\/\S+/g, " ").trim();
-  const rev = raw.match(/^(?:please )?revise(?: (?:the |this |both )?specs?)?[:,]?\s+([\s\S]{3,})$/i);
+  const rev = raw.match(/^(?:please )?revise(?: (?:the |this |both )?specs?)?[:,]?\s+(?!(?:h-)?[0-9a-z]{6}\s*[:,])([\s\S]{3,})$/i);
   if (rev) return { kind: "revise", feedback: rev[1]!.trim().slice(0, 1000) };
   const t = raw.toLowerCase().replace(/[`*_~]/g, " ").replace(/\s+/g, " ").trim();
   if (!t) return null;
@@ -1341,6 +1346,8 @@ export class AgentBrain extends DurableObject<Env> {
           : rc.kind === "trace" ? await intake.trace(rc.id)
           : rc.kind === "connect" ? (this.mayResume(inv.trigger.authorId, who) ? await intake.sprintsConnectLink(who) : `Only ${this.env.HARBOR_ADMINS} can connect Nexus Sprints.`)
           : rc.kind === "approve" ? await intake.approveById(rc.id, who)
+          : rc.kind === "skip" ? await intake.skipById(rc.id, who)
+          : rc.kind === "revise" ? await intake.reviseById(rc.id, rc.notes, who)
           : await intake.setTarget(rc.id, rc.repo);
         await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body: reply, actingMode: "direct" });
         return void (await this.report(inv.id, { state: "done" }));
@@ -4512,6 +4519,26 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   }
 
   /** "@LLD Agent approve <ID>": the same as a ✅ on the card, for when the card is hard to find. */
+  /** "@LLD Agent skip H-XXXXXX" (638W): a waiting card, or an approved spec not filed yet. Filed work is closed on GitHub instead. */
+  async skipById(id: string, who: string): Promise<string> {
+    const item = this.findItem(id.trim());
+    if (!item) return `I can't find a card with ID \`${id}\`. Copy the ID from the card's last line.`;
+    const waiting = ["posted", "queued", "spec"].includes(String(item.status)) || (item.status === "approved" && item.issue == null);
+    if (!waiting) return item.status === "promoted" ? `Already filed as issue #${item.issue}. Close the issue on GitHub to drop it.` : `That card is ${String(item.status)} already.`;
+    this.ctx.storage.sql.exec("UPDATE items SET status = 'skipped' WHERE id = ?", item.id);
+    this.bridgeCache = null;
+    await this.gardenUpdate(String(item.id), "skipped");
+    if (item.space_id && item.root_id) await this.say(String(item.space_id), String(item.root_id), `⏭️ Skipped **${cell(String(item.title))}** (by ${who}). · ID \`${shortId(String(item.id))}\``).catch(() => {});
+    return `⏭️ Skipped **${cell(String(item.title))}** (by ${who}).`;
+  }
+
+  /** "@LLD Agent revise H-XXXXXX: notes" (638W): re-draft its spec, even an approved one still waiting for a lane. */
+  async reviseById(id: string, notes: string, who: string): Promise<string> {
+    const item = this.findItem(id.trim());
+    if (!item) return `I can't find a card with ID \`${id}\`. Copy the ID from the card's last line.`;
+    return this.reviseCard(String(item.id), notes, who);
+  }
+
   async approveById(id: string, who: string): Promise<string> {
     const item = this.findItem(id.trim());
     if (!item) return `I can't find a card with ID \`${id}\`. Copy the ID from the card's last line.`;

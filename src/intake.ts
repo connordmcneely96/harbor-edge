@@ -2862,6 +2862,26 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   }
 
   /** "@LLD Agent approve <ID>": the same as a ✅ on the card, for when the card is hard to find. */
+  /** "@LLD Agent skip H-XXXXXX" (638W): a waiting card, or an approved spec not filed yet. Filed work is closed on GitHub instead. */
+  async skipById(id: string, who: string): Promise<string> {
+    const item = this.findItem(id.trim());
+    if (!item) return `I can't find a card with ID \`${id}\`. Copy the ID from the card's last line.`;
+    const waiting = ["posted", "queued", "spec"].includes(String(item.status)) || (item.status === "approved" && item.issue == null);
+    if (!waiting) return item.status === "promoted" ? `Already filed as issue #${item.issue}. Close the issue on GitHub to drop it.` : `That card is ${String(item.status)} already.`;
+    this.ctx.storage.sql.exec("UPDATE items SET status = 'skipped' WHERE id = ?", item.id);
+    this.bridgeCache = null;
+    await this.gardenUpdate(String(item.id), "skipped");
+    if (item.space_id && item.root_id) await this.say(String(item.space_id), String(item.root_id), `⏭️ Skipped **${cell(String(item.title))}** (by ${who}). · ID \`${shortId(String(item.id))}\``).catch(() => {});
+    return `⏭️ Skipped **${cell(String(item.title))}** (by ${who}).`;
+  }
+
+  /** "@LLD Agent revise H-XXXXXX: notes" (638W): re-draft its spec, even an approved one still waiting for a lane. */
+  async reviseById(id: string, notes: string, who: string): Promise<string> {
+    const item = this.findItem(id.trim());
+    if (!item) return `I can't find a card with ID \`${id}\`. Copy the ID from the card's last line.`;
+    return this.reviseCard(String(item.id), notes, who);
+  }
+
   async approveById(id: string, who: string): Promise<string> {
     const item = this.findItem(id.trim());
     if (!item) return `I can't find a card with ID \`${id}\`. Copy the ID from the card's last line.`;
