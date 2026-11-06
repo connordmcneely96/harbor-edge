@@ -1,11 +1,11 @@
 ---
 type: spec
-title: "Implement modular CSS variables and focus ring animations"
+title: "Modular CSS framework for buttons and focus states"
 created: 2026-11-05
 source: "[[sources/2026-11-05-create-a-modular-css-framework-for-interactive-ui-components]]"
 session: "[[S6]]"
 nodes: ["[[NP-SHELL-CHASSIS]]", "[[NP-SHELL-SETTINGS]]", "[[NP-SHELL-RAIL]]"]
-repo: "connordmcneely96/Nexus-Prime-AI-OS"
+repo: "connordmcneely96/harbor-edge"
 gate: "spec-gate-v1: warn"
 issue: ""
 status: approved
@@ -14,25 +14,28 @@ data_class: team-note
 tags: [harbor/spec]
 ---
 
-📝 **Spec draft — Implement modular CSS variables and focus ring animations** · builds in **Nexus-Prime-AI-OS** · effort M
+📝 **Spec draft — Modular CSS framework for buttons and focus states** · builds in **harbor-edge** · effort M
 
-Create CSS variables for theming and add focus ring animations for accessibility and user feedback.
+Implement CSS variables, hover/focus animations, and modular classes for buttons and focus rings. Ensure accessibility with media queries.
 
 **Acceptance criteria**
-- [ ] A file named 'variables.css' defines CSS variables for colors, spacing, and shapes
-- [ ] A file named 'focus-rings.css' contains keyframe animations for focus states
-- [ ] The 'variables.css' file is imported in 'shell/index.css'
-- [ ] The 'focus-rings.css' file is imported in 'shell/index.css'
-- [ ] The 'shell/index.css' file includes a class '.focus-ring' with animation properties
+- [ ] File 'src/css/buttons.css' exists with CSS variables for theming
+- [ ] Button hover and focus states have transition animations defined in 'src/css/buttons.css'
+- [ ] Focus ring animation uses keyframes in 'src/css/focus.css'
+- [ ] Media query for mobile responsiveness is present in 'src/css/buttons.css'
+- [ ] CSS class names are modular and follow 'button--variant' naming in 'src/css/buttons.css'
 
 **Evidence the PR must attach**
-- Output of 'npm run check' confirming no registry errors
-- URL: https://nexus-prime-ai-os.example.com (expected response: 200 OK)
+- Output of 'grep -r 'var\(--' src/css/'
+- Output of 'grep -r 'transition\s*:' src/css/buttons.css'
+- Output of 'grep -r '@keyframes' src/css/focus.css'
+- Output of 'grep -r '@media' src/css/buttons.css'
+- Output of 'grep -r 'button--' src/css/buttons.css'
 
 **Out of scope**
-- Tooltips and button hover effects
-- Responsive design and media queries
-- Modular class structure and nested selectors
+- Tooltips and other UI components
+- Dark mode or theme switching
+- JavaScript interactions
 
 **Source:** [https://aistudio.google.com/apps](https://aistudio.google.com/apps)
 
