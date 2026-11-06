@@ -82,7 +82,14 @@ export function command(body: string, selfName = ""): "pause" | "resume" | "stat
 }
 
 /** "@LLD Agent target 1a2b3c4d…9f8e7d harbor-edge" → a repo command. IDs keep their "…". */
-export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; id: string } | { kind: "revise"; id: string; notes: string } | null {
+/** Run one command per ID, in order, and answer with one line each. */
+async function eachId(ids: string[], run: (id: string) => Promise<string>): Promise<string> {
+  const out: string[] = [];
+  for (const id of ids) out.push(ids.length > 1 ? `\`${id.toUpperCase()}\`: ${await run(id)}` : await run(id));
+  return out.join("\n");
+}
+
+export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | null {
   let text = withoutSelf(body, selfName);
   // Drop "harbor"/"please" only as whole words, so a repo named "harbor-edge" survives.
   text = text.replace(/`/g, " ").trim().replace(/^(?:(?:harbor|please)\s+)+/i, "").replace(/\s+please$/i, "").trim().replace(/\s+/g, " ");
@@ -94,10 +101,13 @@ export function repoCommand(body: string, selfName = ""): { kind: "target"; id: 
   const a = text.match(/^(?:approve|dispatch|go) (\S+?)[.!?]?$/i);
   if (a) return { kind: "approve", id: a[1]! };
   // 638W: by tracker ID, so it works in a digest thread that holds several cards.
-  const sk = text.match(/^(?:skip|drop) ((?:h-)?[0-9a-z]{6})[.!]?$/i);
-  if (sk) return { kind: "skip", id: sk[1]! };
-  const rv = text.match(/^revise ((?:h-)?[0-9a-z]{6})\s*[:,]\s*(.{3,})$/i);
-  if (rv) return { kind: "revise", id: rv[1]!, notes: rv[2]!.trim().slice(0, 1000) };
+  // Several IDs at once, joined any way a person types them: "skip H-4R9AT4, then H-ZB4CYM", "skip A B and C".
+  const ID = String.raw`(?:h-)?[0-9a-z]{6}`;
+  const ids = (list: string) => [...list.matchAll(new RegExp(String.raw`\b(${ID})\b`, "gi"))].map((m) => m[1]!);
+  const sk = text.match(new RegExp(String.raw`^(?:skip|drop) (${ID}(?:(?:\s*,\s*|\s+)(?:(?:and|then|also|&)\s+)?${ID})*)[.!]?$`, "i"));
+  if (sk) return { kind: "skip", ids: ids(sk[1]!) };
+  const rv = text.match(new RegExp(String.raw`^revise (${ID}(?:(?:\s*,\s*|\s+)(?:(?:and|then|also|&)\s+)?${ID})*)\s*[:,]\s*(.{3,})$`, "i"));
+  if (rv) return { kind: "revise", ids: ids(rv[1]!), notes: rv[2]!.trim().slice(0, 1000) };
   // Repo names may be spoken with spaces ("harbor edge") — join them with dashes, as cardIntent does.
   const m = text.match(/^(?:target|build) (\S+) (?:in |to |on )?(?:the )?([\w./ -]+?)(?: repo)?[.!?]?$/i);
   return m ? { kind: "target", id: m[1]!, repo: m[2]!.trim().replace(/\s+/g, "-") } : null;
@@ -386,8 +396,7 @@ export class AgentBrain extends DurableObject<Env> {
           : rc.kind === "trace" ? await intake.trace(rc.id)
           : rc.kind === "connect" ? (this.mayResume(inv.trigger.authorId, who) ? await intake.sprintsConnectLink(who) : `Only ${this.env.HARBOR_ADMINS} can connect Nexus Sprints.`)
           : rc.kind === "approve" ? await intake.approveById(rc.id, who)
-          : rc.kind === "skip" ? await intake.skipById(rc.id, who)
-          : rc.kind === "revise" ? await intake.reviseById(rc.id, rc.notes, who)
+          : rc.kind === "skip" || rc.kind === "revise" ? await eachId(rc.ids, (id) => (rc.kind === "skip" ? intake.skipById(id, who) : intake.reviseById(id, rc.notes, who)))
           : await intake.setTarget(rc.id, rc.repo);
         await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body: reply, actingMode: "direct" });
         return void (await this.report(inv.id, { state: "done" }));

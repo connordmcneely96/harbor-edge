@@ -62,8 +62,13 @@ import { repoCommand, instructionIntent, cardIntent } from "../../src/agent.ts";
 import { trackerId } from "../../src/sprints.ts";
 describe("skip and revise by tracker ID (638W)", () => {
   test("parsing: by ID, and thread-level revise doesn't swallow an ID", () => {
-    assert.deepEqual(repoCommand("@LLD Agent skip H-7K2Q9F", "LLD Agent"), { kind: "skip", id: "H-7K2Q9F" });
-    assert.deepEqual(repoCommand("@LLD Agent revise H-7K2Q9F: vendor the skill, no adapter", "LLD Agent"), { kind: "revise", id: "H-7K2Q9F", notes: "vendor the skill, no adapter" });
+    assert.deepEqual(repoCommand("@LLD Agent skip H-7K2Q9F", "LLD Agent"), { kind: "skip", ids: ["H-7K2Q9F"] });
+    assert.deepEqual(repoCommand("@LLD Agent revise H-7K2Q9F: vendor the skill, no adapter", "LLD Agent"), { kind: "revise", ids: ["H-7K2Q9F"], notes: "vendor the skill, no adapter" });
+    // Connor's 6 Nov message, as Rowboat delivers it (code formatting, ", then").
+    assert.deepEqual(repoCommand("@LLD Agent `skip H-4R9AT4`, then `H-ZB4CYM`", "LLD Agent"), { kind: "skip", ids: ["H-4R9AT4", "H-ZB4CYM"] });
+    assert.deepEqual(repoCommand("@LLD Agent skip H-K7DX24 H-TG4B6M and H-ABCDEF", "LLD Agent"), { kind: "skip", ids: ["H-K7DX24", "H-TG4B6M", "H-ABCDEF"] });
+    assert.deepEqual(repoCommand("@LLD Agent revise H-23CXAT and H-7D6VKE: vendor it", "LLD Agent"), { kind: "revise", ids: ["H-23CXAT", "H-7D6VKE"], notes: "vendor it" });
+    assert.equal(repoCommand("@LLD Agent skip this one please", "LLD Agent"), null, "plain words are not IDs");
     assert.equal(instructionIntent("@LLD Agent revise H-7K2Q9F: vendor the skill", "LLD Agent"), null);
     assert.equal(cardIntent("revise H-7K2Q9F: vendor the skill"), null);
     assert.deepEqual(instructionIntent("@LLD Agent revise: make it smaller", "LLD Agent"), { kind: "revise", feedback: "make it smaller" });
