@@ -122,7 +122,8 @@ export function resolveRoute(hash, org) {
   if (m && org) {
     const path = m[1];
     const safe = (path === base || path.startsWith(`${base}/`)) && !path.includes("//") && !/[\s<>"']/.test(path);
-    if (safe) return { tab: /\/(activity|agents|browse)$/.test(path) ? path.split("/").pop() : "spaces", path };
+    const bare = path.split("?")[0];
+    if (safe) return { tab: /\/(activity|agents|browse)$/.test(bare) ? bare.split("/").pop() : "spaces", path };
     return { tab: "bridge", path: null };
   }
   const tab = h.replace(/^\//, "") || "bridge";
