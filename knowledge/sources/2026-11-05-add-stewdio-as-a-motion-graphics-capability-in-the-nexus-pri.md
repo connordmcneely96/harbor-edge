@@ -6,7 +6,7 @@ url: "https://stewdio.ai"
 source: web
 author: "stewdio.ai"
 captured: 2026-11-05
-status: approved
+status: skipped
 priority: P1
 wsjf: 7.8
 session: "[[S8]]"
