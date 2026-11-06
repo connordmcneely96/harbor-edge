@@ -13,7 +13,7 @@
  */
 import type { Env } from "./worker";
 
-export const ROUTER_VERSION = "router-v2"; // v2: adds spec.write (the Spec writer, 635A)
+export const ROUTER_VERSION = "router-v3"; // v3: team items read on Workers AI, never Gemini's free tier (630Y, runway 19)
 
 export type Task = "intake.read" | "intake.score" | "sprint.plan" | "spec.write" | "lld.answer";
 export type Agent = "intake" | "sprint" | "spec" | "lld";
@@ -23,9 +23,31 @@ const QWEN = "@cf/qwen/qwen3-30b-a3b-fp8";
 const GEMMA = "@cf/google/gemma-4-26b-a4b-it";
 const GEMINI = "gemini-3.8-flash";
 
-export function route(task: Task, env: Env): Route {
+/**
+ * 630Y (runway 19): what a provider may receive. Workers AI open models (Cloudflare) and Anthropic's API don't
+ * train on customer data. Gemini's free tier may, so it gets public items only. Pinned; a test holds it.
+ */
+export const NO_TRAINING: readonly Route["provider"][] = ["workers-ai"];
+export type DataClass = "public" | "team";
+
+/** Throws before any call that would send team data to a provider that may train on it. */
+export function assertDataRule(r: Route, cls: DataClass): void {
+  if (cls === "team" && !NO_TRAINING.includes(r.provider)) {
+    throw new Error(`data rule: ${r.task} would send team data to ${r.provider}; team data goes only to ${NO_TRAINING.join(", ")}`);
+  }
+}
+
+/** The status line for the data rules. */
+export function dataRulesLine(env: Env): string {
+  return env.GEMINI_API_KEY
+    ? "🔒 Data rules: plans, notes, threads, private-Space saves and secret links → Workers AI only (no training). Gemini's free tier reads public pages and videos only."
+    : "🔒 Data rules: everything goes to Workers AI (no training). Gemini is off.";
+}
+
+export function route(task: Task, env: Env, cls: DataClass = "public"): Route {
   switch (task) {
     case "intake.read": // public source → summary and insights; Gemini can watch a YouTube video by URL
+      if (cls === "team") return { provider: "workers-ai", model: env.SCORE_MODEL || QWEN, tier: 1, data: "private", agent: "intake", task };
       return env.GEMINI_API_KEY
         ? { provider: "gemini", model: env.GEMINI_MODEL || GEMINI, tier: 0, data: "public", agent: "intake", task }
         : { provider: "workers-ai", model: env.SCORE_MODEL || QWEN, tier: 0, data: "public", agent: "intake", task };
