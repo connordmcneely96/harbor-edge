@@ -5,7 +5,12 @@
 // Rowboat for this tab until it's closed). Runs before Rowboat loads.
 (function () {
   try {
-    if (window.top !== window) return; // inside Harbor's own frame: never redirect (no Harbor-in-Harbor)
+    if (window.top !== window) {
+      // Inside Harbor's own frame: never redirect (no Harbor-in-Harbor). Mark the page so the theme can drop Rowboat's
+      // own left dock on phones; Harbor's bottom tabs do that job there (638X).
+      document.documentElement.classList.add('harbor-framed');
+      return;
+    }
     var path = location.pathname, search = location.search;
     if (/(^|[?&])classic\b/.test(search)) { try { sessionStorage.setItem('harbor-classic', '1'); } catch (e) {} return; }
     try { if (sessionStorage.getItem('harbor-classic') === '1') return; } catch (e) {}
