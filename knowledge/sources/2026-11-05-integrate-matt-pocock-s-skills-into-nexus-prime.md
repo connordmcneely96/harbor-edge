@@ -6,7 +6,7 @@ url: "https://github.com/mattpocock/skills"
 source: web
 author: "github.com"
 captured: 2026-11-05
-status: carded
+status: spec
 priority: P0
 wsjf: 10.8
 session: "[[S6]]"
