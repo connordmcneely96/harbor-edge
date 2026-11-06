@@ -1,12 +1,12 @@
 ---
 type: spec
-title: "Integrate Matt Pocock's Skills into NEXUS Prime"
-created: 2026-11-05
+title: "Vendor Matt Pocock's Skills into NEXUS Prime"
+created: 2026-11-06
 source: "[[sources/2026-11-05-integrate-matt-pocock-s-skills-into-nexus-prime]]"
 session: "[[S6]]"
 nodes: ["[[NP-FABRIC-REGISTRY]]", "[[NP-FABRIC-ADAPTER]]", "[[NP-FABRIC-CONFORM]]"]
-repo: "connordmcneely96/harbor-edge"
-gate: "spec-gate-v1: warn"
+repo: "connordmcneely96/Nexus-Prime-AI-OS"
+gate: "spec-gate-v2: warn"
 issue: ""
 status: approved
 access: team
@@ -14,31 +14,28 @@ data_class: team-note
 tags: [harbor/spec]
 ---
 
-📝 **Spec draft — Integrate Matt Pocock's Skills into NEXUS Prime** · builds in **harbor-edge** · effort M
+📝 **Spec draft — Vendor Matt Pocock's Skills into NEXUS Prime** · builds in **Nexus-Prime-AI-OS** · effort M
 
-Add Matt Pocock's skills to the NEXUS Prime environment for improved agent alignment and productivity.
+Vendor the SKILL.md folders from mattpocock/skills into .claude/skills at a pinned commit, preserving the MIT license and mapping them to the pipeline in AGENTS.md.
 
 **Acceptance criteria**
-- [ ] A new file 'skills.config.ts' is added with Matt Pocock's skill configurations.
-- [ ] A command 'npm run setup-matt-pocock-skills' is added to setup.sh and runs without error.
-- [ ] The 'GLOSSARY.md' file is updated with key terms from Matt Pocock's skills.
-- [ ] A new route '/_intake/skills' is added to src/intake.ts and returns 200 OK.
-- [ ] The 'package.json' includes a new 'matt-pocock-skills' dependency.
-- [ ] The 'setup.sh' script embeds the new 'skills.config.ts' file.
+- [ ] A directory .claude/skills exists with SKILL.md folders from mattpocock/skills at a pinned commit.
+- [ ] The MIT license file is present in .claude/skills.
+- [ ] AGENTS.md references the new skill nodes without changes to existing nodes.
+- [ ] The 'npm run check' command passes without errors related to the new skill integration.
 
 **Evidence the PR must attach**
-- Output of 'npm run setup-matt-pocock-skills' from GitHub Actions workflow.
-- Response from GET '/_intake/skills' via curl or browser.
-- Commit diff showing 'skills.config.ts' and 'GLOSSARY.md' changes.
-- Output of 'node scripts/check-embeds.mjs' confirming new file is embedded.
+- Output of 'ls -R .claude/skills' showing SKILL.md folders.
+- Output of 'cat .claude/skills/LICENSE' confirming MIT license.
+- Diff of AGENTS.md showing new skill references.
+- Output of 'npm run check' confirming no errors.
 
 **Out of scope**
-- Implementing all skills in full
-- Connecting to external APIs for skill execution
-- Adding skill-specific UI components
+- Creating new nodes in architecture/nodes.yaml
+- Modifying existing agent pipelines
+- Adding new workflows or deployment configurations
 
 **Source:** [GitHub - mattpocock/skills: Skills for Real Engineers. Straight from my .agents directory.](https://github.com/mattpocock/skills)
 
-🟡 Spec gate: pass with notes (spec-gate-v1)
-- • touches deploy config (bindings, workflows, secrets or deploys): the builder will stop and ask unless you approve that part
+🟡 Spec gate: pass with notes (spec-gate-v2)
 - • effort M: expect a larger PR
