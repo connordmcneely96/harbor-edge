@@ -97,6 +97,7 @@
     </div>
   </section>
 
+  <p class="glass failbar" id="b-alert" role="status" hidden></p>
   <nav class="stages" id="stages" aria-label="Build stages">
     <button type="button" data-col="onDeck" aria-current="true"><span>On deck</span><b id="c-onDeck">0</b></button>
     <button type="button" data-col="building"><span>Building</span><b id="c-building">0</b></button>
@@ -106,7 +107,7 @@
 
   <div class="board" id="board">
     <section class="col s-onDeck" id="col-onDeck" aria-labelledby="hc-onDeck"><h2 id="hc-onDeck">On deck</h2><p class="hint">Approved. Waiting for a free lane, then it builds.</p><ol class="rows" id="r-onDeck"></ol></section>
-    <section class="col s-building" id="col-building" aria-labelledby="hc-building"><h2 id="hc-building">Building</h2><p class="hint">An agent has the issue. No PR yet.</p><ol class="rows" id="r-building"></ol></section>
+    <section class="col s-building" id="col-building" aria-labelledby="hc-building"><h2 id="hc-building">Building</h2><p class="hint">An agent has the issue. No PR yet. Red means the builder errored.</p><ol class="rows" id="r-building"></ol></section>
     <section class="col s-review" id="col-review" aria-labelledby="hc-review"><h2 id="hc-review">In review</h2><p class="hint">PR open. A person reviews and merges.</p><ol class="rows" id="r-review"></ol></section>
     <section class="col s-shipped" id="col-shipped" aria-labelledby="hc-shipped"><h2 id="hc-shipped">Shipped</h2><p class="hint">Merged in the last 7 days.</p><ol class="rows" id="r-shipped"></ol></section>
   </div>

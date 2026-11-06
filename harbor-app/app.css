@@ -128,3 +128,10 @@ h1.brandline{margin:0}
 .how{margin-top:4px}
 @media (min-width:900px){#builds.screen{max-width:1180px}.board{grid-auto-flow:row;grid-template-columns:repeat(4,minmax(0,1fr));overflow:visible;scroll-snap-type:none}.stages{display:none}}
 @media (prefers-reduced-motion:reduce){.loadbar,.streak-n.pop,.anchors li,.s-building .row.s-building .tag{animation:none}.tabs a:active{transform:none}}
+
+/* Build failures (638V): red tag, red edge, a banner above the stages and a red tab badge. */
+.row .tag.fail{background:var(--danger);color:var(--ground)}
+.row:has(.tag.fail){border-left-color:var(--danger)!important}
+.failbar{margin:0;padding:10px 12px;border-color:var(--danger);color:var(--danger);font-weight:600;font-size:14px}
+.failbar[hidden]{display:none}
+.tabs .badge.fail{background:var(--danger);color:var(--ground)}

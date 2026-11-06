@@ -117,6 +117,48 @@ type NotebookReply = { spaceId: string; rootId: string };
 type NotebookResult = { op: string; ok: boolean; auth?: boolean; quiet?: boolean; text?: string; reply?: NotebookReply | null };
 export type Paused = { by: string; at: string; reason: string };
 type GhPull = { number: number; title: string; html_url: string; body?: string | null; merged?: boolean; head?: { ref?: string; sha?: string } };
+// ── Build state from GitHub (638V) ──────────────────────────────────────────
+// Harbor learns about PRs from webhooks; a missed delivery used to leave a merged build stuck under "Building".
+// syncBuilds() reads GitHub itself and fixes the record. A builder run that errors (the Claude workflow comments
+// "Claude encountered an error") marks the card failed, pings the phone and shows red on the Builds board.
+
+export type BuilderComment = { user?: { login?: string } | null; body?: string | null; created_at?: string; html_url?: string };
+export type BuilderVerdict = { state: "failed" | "ok"; at: string; job: string | null; after: string | null } | null;
+
+/** The latest builder comment decides: "encountered an error" → failed, "finished" → ok. Anyone else's comments don't count. */
+export function builderVerdict(comments: BuilderComment[]): BuilderVerdict {
+  const bot = comments.filter((c) => /claude/i.test(c.user?.login ?? "") && /^\*\*Claude (encountered an error|finished)/.test(c.body ?? ""));
+  const last = bot.sort((a, b) => String(a.created_at).localeCompare(String(b.created_at))).pop();
+  if (!last) return null;
+  const body = last.body ?? "";
+  const failed = /^\*\*Claude encountered an error/.test(body);
+  return {
+    state: failed ? "failed" : "ok",
+    at: String(last.created_at ?? ""),
+    job: body.match(/\[View job\]\((https:\/\/github\.com\/[^)\s]+)\)/)?.[1] ?? last.html_url ?? null,
+    after: failed ? body.match(/encountered an error after ([0-9hms ]+?)\*\*/)?.[1]?.trim() ?? null : null,
+  };
+}
+
+/** Stored checks are "sha:conclusion"; the board wants the word ("success", "failure", …) or null. */
+export function checkWord(raw: string): string | null {
+  const w = raw.includes(":") ? raw.split(":").pop()! : raw;
+  return w ? w : null;
+}
+
+/** Issue number → its PR, from a page of the repo's PRs. Same matcher as the webhook ("Closes #N" or claude/issue-N-…). Merged wins, then open. */
+export function pullsByIssue(pulls: (GhPull & { state?: string; merged_at?: string | null; updated_at?: string })[]): Map<number, GhPull & { state?: string; merged_at?: string | null }> {
+  const rank = (p: { state?: string; merged_at?: string | null }) => (p.merged_at ? 2 : p.state === "open" ? 1 : 0);
+  const out = new Map<number, GhPull & { state?: string; merged_at?: string | null }>();
+  for (const p of pulls) {
+    const n = Number((p.body ?? "").match(PR_CLOSES)?.[1] ?? (p.head?.ref ?? "").match(/issue-(\d+)/)?.[1] ?? 0);
+    if (!n) continue;
+    const had = out.get(n);
+    if (!had || rank(p) > rank(had)) out.set(n, p);
+  }
+  return out;
+}
+
 /** A short form of the Harbor ID for status lines (the full ID is in the issue's marker). */
 /** The short ID people see on cards, issues, PRs and Nexus Sprints (630U): "H-7K2Q9F". */
 export const shortId = (id: string) => trackerId(id);
@@ -382,7 +424,7 @@ export class IntakeBrain extends DurableObject<Env> {
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS items (
         id TEXT PRIMARY KEY, source TEXT, url TEXT, title TEXT, author TEXT, created_at INTEGER,
         status TEXT, priority TEXT, card TEXT, space_id TEXT, message_id TEXT, root_id TEXT, issue INTEGER)`);
-      for (const col of ["spec TEXT", "wsjf REAL", "milestone TEXT", "target_repo TEXT", "issue_repo TEXT", "draft TEXT", "note_path TEXT", "origin_space TEXT", "approved_by TEXT", "sibling_of TEXT", "sprints_id TEXT"]) {
+      for (const col of ["spec TEXT", "wsjf REAL", "milestone TEXT", "target_repo TEXT", "issue_repo TEXT", "draft TEXT", "note_path TEXT", "origin_space TEXT", "approved_by TEXT", "sibling_of TEXT", "sprints_id TEXT", "build TEXT"]) {
         try {
           this.ctx.storage.sql.exec(`ALTER TABLE items ADD COLUMN ${col}`);
         } catch {
@@ -441,6 +483,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const log: string[] = [];
       try {
         await this.checkApprovals(log);
+        await this.syncBuilds(log, true).catch((err) => log.push(`build sync failed: ${String(err).slice(0, 120)}`));
         if (job === "weekly") await this.weekly(log);
         else {
           await this.run(log);
@@ -1616,6 +1659,80 @@ export class IntakeBrain extends DurableObject<Env> {
     return `▶️ Resumed (was paused by ${was.by} since ${was.at}).${Number(waiting) ? ` ${waiting} queued build(s) will dispatch as lanes free up.` : ""}`;
   }
 
+  // ── Build sync (638V): GitHub is the record; Harbor's board follows it ─────────────────────
+
+  private lastBuildSync = 0;
+
+  /**
+   * Reconcile every dispatched card that has no merged PR on record: find its PR (merged / open / closed), or read the
+   * builder's last comment on the issue. New failures ping the phone and the card's thread once. Throttled to one pass
+   * per 2 minutes per instance; best-effort, never throws.
+   */
+  async syncBuilds(log: string[] = [], force = false): Promise<{ checked: number; fixed: number; failed: number }> {
+    const tally = { checked: 0, fixed: 0, failed: 0 };
+    if (!this.env.INTAKE_GH_TOKEN || (!force && Date.now() - this.lastBuildSync < 120_000)) return tally;
+    this.lastBuildSync = Date.now();
+    const sql = (q: string, ...a: unknown[]) => this.ctx.storage.sql.exec(q, ...a).toArray();
+    const rows = sql("SELECT * FROM items WHERE status = 'promoted' AND issue IS NOT NULL AND id NOT IN (SELECT item_id FROM pulls WHERE state = 'merged' AND item_id IS NOT NULL) ORDER BY created_at DESC LIMIT 30");
+    const prMaps = new Map<string, Map<number, GhPull & { state?: string; merged_at?: string | null }>>();
+    for (const r of rows) {
+      const repo = String(r.issue_repo || this.repo());
+      if (!this.buildRepos().includes(repo) && repo !== this.repo()) continue;
+      tally.checked++;
+      try {
+        if (!prMaps.has(repo)) {
+          const page = (await this.gh("GET", `/repos/${repo}/pulls?state=all&sort=updated&direction=desc&per_page=100`).catch(() => [])) as (GhPull & { state?: string; merged_at?: string | null })[];
+          prMaps.set(repo, pullsByIssue(Array.isArray(page) ? page : []));
+        }
+        const pr = prMaps.get(repo)!.get(Number(r.issue));
+        if (pr) {
+          const state = pr.merged_at ? "merged" : pr.state === "open" ? "open" : "closed";
+          const have = sql("SELECT state FROM pulls WHERE repo = ? AND pr = ?", repo, pr.number)[0];
+          if (have?.state !== state) {
+            sql("INSERT OR REPLACE INTO pulls (repo, pr, item_id, url, state, checks, head, updated_at) VALUES (?,?,?,?,?,COALESCE((SELECT checks FROM pulls WHERE repo = ? AND pr = ?), ''),?,?)",
+              repo, pr.number, r.id, pr.html_url, state, repo, pr.number, pr.head?.sha ?? "", pr.merged_at ? Date.parse(pr.merged_at) || Date.now() : Date.now());
+            if (r.build) sql("UPDATE items SET build = NULL WHERE id = ?", r.id);
+            tally.fixed++;
+            log.push(`build sync: ${shortId(String(r.id))} → PR #${pr.number} ${state}`);
+            if (state === "merged") await this.gardenUpdate(String(r.id), "built", { pr: pr.html_url }).catch(() => {});
+          }
+          continue;
+        }
+        const issue = (await this.gh("GET", `/repos/${repo}/issues/${r.issue}`)) as { state?: string; state_reason?: string | null; html_url?: string };
+        const prev = r.build ? (JSON.parse(String(r.build)) as { state?: string }) : null;
+        if (issue.state === "closed") {
+          if (prev?.state !== "closed") { sql("UPDATE items SET build = ? WHERE id = ?", JSON.stringify({ state: "closed", reason: issue.state_reason ?? null, at: new Date().toISOString() }), r.id); tally.fixed++; }
+          continue;
+        }
+        const comments = (await this.gh("GET", `/repos/${repo}/issues/${r.issue}/comments?per_page=100`).catch(() => [])) as BuilderComment[];
+        const verdict = builderVerdict(Array.isArray(comments) ? comments : []);
+        if (verdict?.state === "failed") {
+          tally.failed++;
+          if (prev?.state === "failed" && (prev as { at?: string }).at === verdict.at) continue;
+          sql("UPDATE items SET build = ? WHERE id = ?", JSON.stringify({ state: "failed", at: verdict.at, job: verdict.job, after: verdict.after, issue: issue.html_url ?? null }), r.id);
+          tally.fixed++;
+          await this.builderFailed(r, repo, verdict, String(issue.html_url ?? ""));
+        } else if (prev) {
+          sql("UPDATE items SET build = NULL WHERE id = ?", r.id);
+          tally.fixed++;
+        }
+      } catch (err) {
+        log.push(`build sync ${shortId(String(r.id))} failed: ${String(err).slice(0, 100)}`);
+      }
+    }
+    if (tally.fixed) this.bridgeCache = null;
+    return tally;
+  }
+
+  /** One ping and one thread line per new builder failure, with where to look and how to retry. */
+  private async builderFailed(item: Record<string, unknown>, repo: string, v: NonNullable<BuilderVerdict>, issueUrl: string): Promise<void> {
+    const tid = shortId(String(item.id));
+    const quick = v.after && /^[0-9]s$/.test(v.after) ? " It stopped at the first API call, which usually means the Anthropic API credit or key." : "";
+    const where = v.job ? `[the job log](${v.job})` : `[the issue](${issueUrl})`;
+    if (item.space_id && item.root_id) await this.say(String(item.space_id), String(item.root_id), `⚠️ The builder couldn't build this (${repo.split("/")[1]} [#${item.issue}](${issueUrl})).${quick} See ${where}. To retry, comment \`@claude\` on the issue. · ID \`${tid}\``).catch(() => {});
+    await this.alert({ level: "high", title: `Build failed: ${tid}`, body: `${String(item.title ?? "A Harbor build")} in ${repo.split("/")[1]} errored${v.after ? ` after ${v.after}` : ""}.${quick}`, url: v.job ?? issueUrl }).catch(() => []);
+  }
+
   // ── Bridge (634D / 638D): the read-only data behind the Harbor app's home screen ────────────
 
   private bridgeCache: { at: number; data: Record<string, unknown> } | null = null;
@@ -1626,6 +1743,7 @@ export class IntakeBrain extends DurableObject<Env> {
    * Every number names its source; anything Harbor doesn't know yet is null, and the app shows a placeholder.
    */
   async bridge(): Promise<Record<string, unknown>> {
+    await this.syncBuilds().catch(() => null); // GitHub is the record (638V); throttled, never throws
     if (this.bridgeCache && Date.now() - this.bridgeCache.at < 30_000) return this.bridgeCache.data;
     const q = (sql: string, ...a: unknown[]) => this.ctx.storage.sql.exec(sql, ...a).toArray();
     const n = (status: string) => Number(q("SELECT COUNT(*) AS n FROM items WHERE status = ?", status)[0]?.n ?? 0);
@@ -1643,8 +1761,9 @@ export class IntakeBrain extends DurableObject<Env> {
       ...q("SELECT * FROM items WHERE status = 'spec' ORDER BY created_at DESC LIMIT 8").map((r) => ({ kind: "spec", ...item(r) })),
       ...q("SELECT * FROM items WHERE status = 'posted' ORDER BY wsjf DESC, created_at DESC LIMIT 12").map((r) => ({ kind: "card", ...item(r) })),
     ];
-    const building = q("SELECT * FROM items WHERE status = 'promoted' ORDER BY created_at DESC LIMIT 6").map(item);
     const builds = this.buildsBoard(q, item);
+    // In flight = building or in review, failures first; merged and abandoned builds are not "building" (638V).
+    const building = [...builds.building, ...builds.review].slice(0, 6);
     const pulls = q("SELECT pr, url, state, repo, updated_at FROM pulls ORDER BY updated_at DESC LIMIT 6").map((p) => ({ pr: Number(p.pr), url: String(p.url), state: String(p.state), repo: String(p.repo).split("/")[1], at: Number(p.updated_at) || null }));
     const day = Date.now() - 86_400_000;
     const spend = this.spendReport();
@@ -1678,24 +1797,30 @@ export class IntakeBrain extends DurableObject<Env> {
   private buildsBoard(q: (sql: string, ...a: unknown[]) => Record<string, unknown>[], item: (r: Record<string, unknown>) => { id: string } & Record<string, unknown>) {
     const week = Date.now() - 7 * 86_400_000;
     const pr = (id: unknown) => {
-      const p = q("SELECT pr, url, state, checks, repo, updated_at FROM pulls WHERE item_id = ? ORDER BY updated_at DESC LIMIT 1", id)[0];
-      return p ? { pr: Number(p.pr), url: String(p.url), state: String(p.state), checks: String(p.checks || "") || null, at: Number(p.updated_at) || null } : null;
+      const p = q("SELECT pr, url, state, checks, repo, updated_at FROM pulls WHERE item_id = ? ORDER BY CASE state WHEN 'merged' THEN 0 WHEN 'open' THEN 1 ELSE 2 END, updated_at DESC LIMIT 1", id)[0];
+      return p ? { pr: Number(p.pr), url: String(p.url), state: String(p.state), checks: checkWord(String(p.checks || "")), at: Number(p.updated_at) || null } : null;
     };
-    const card = (r: Record<string, unknown>) => ({ ...item(r), repo: String(r.issue_repo || r.target_repo || this.repo()), pull: pr(r.id) });
+    const build = (r: Record<string, unknown>) => { try { return r.build ? (JSON.parse(String(r.build)) as { state: string; job?: string | null; after?: string | null; at?: string }) : null; } catch { return null; } };
+    const card = (r: Record<string, unknown>) => {
+      const b = build(r);
+      return { ...item(r), repo: String(r.issue_repo || r.target_repo || this.repo()), pull: pr(r.id), failed: b?.state === "failed" ? { job: b.job ?? null, after: b.after ?? null, at: b.at ?? null } : null, closed: b?.state === "closed" };
+    };
     const onDeck = q("SELECT * FROM items WHERE status IN ('approved','queued') ORDER BY wsjf DESC, created_at LIMIT 20")
       .map((r) => ({ ...card(r), waiting: r.status === "queued" ? "lane" : "dispatch" }));
-    const live = q("SELECT * FROM items WHERE status = 'promoted' ORDER BY created_at DESC LIMIT 40").map(card);
-    const shipped = q("SELECT i.* FROM items i JOIN pulls p ON p.item_id = i.id WHERE p.state = 'merged' AND p.updated_at > ? GROUP BY i.id ORDER BY MAX(p.updated_at) DESC LIMIT 20", week).map(card);
-    const done = new Set(shipped.map((s) => s.id));
+    const live = q("SELECT * FROM items WHERE status = 'promoted' ORDER BY created_at DESC LIMIT 60").map(card);
+    const shipped = live.filter((b) => b.pull?.state === "merged" && (b.pull.at ?? 0) > week).sort((a, b) => (b.pull!.at ?? 0) - (a.pull!.at ?? 0)).slice(0, 20);
+    const building = live.filter((b) => !b.pull && !b.closed).sort((a, b) => Number(!!b.failed) - Number(!!a.failed));
     return {
       onDeck,
-      building: live.filter((b) => !b.pull && !done.has(b.id)),
+      building,
       review: live.filter((b) => b.pull?.state === "open"),
       shipped,
+      failed: building.filter((b) => b.failed).length,
       shippedWeek: Number(q("SELECT COUNT(*) AS n FROM pulls WHERE state = 'merged' AND updated_at > ?", week)[0]?.n ?? 0),
-      source: "Harbor items + GitHub pull requests",
+      source: "Harbor items + GitHub pull requests and builder comments (synced from GitHub)",
     };
   }
+
 
   /** One-line status for "@agent status". */
   async statusLine(): Promise<string> {
@@ -1947,9 +2072,23 @@ export class IntakeBrain extends DurableObject<Env> {
       return "ok";
     }
 
+    if (event === "issue_comment" && payload.action === "created") {
+      const issue = payload.issue as { number: number; html_url: string; pull_request?: unknown };
+      const item = issue.pull_request ? undefined : byIssue(issue.number);
+      const v = item ? builderVerdict([payload.comment as BuilderComment]) : null;
+      if (!item || !v) return "not a builder verdict";
+      if (v.state === "failed") {
+        this.ctx.storage.sql.exec("UPDATE items SET build = ? WHERE id = ?", JSON.stringify({ state: "failed", at: v.at, job: v.job, after: v.after, issue: issue.html_url }), item.id);
+        await this.builderFailed(item, repo, v, issue.html_url);
+      } else this.ctx.storage.sql.exec("UPDATE items SET build = NULL WHERE id = ?", item.id);
+      this.bridgeCache = null;
+      return "ok";
+    }
+
     if (event === "issues" && payload.action === "closed") {
-      const issue = payload.issue as { number: number; html_url: string };
+      const issue = payload.issue as { number: number; html_url: string; state_reason?: string | null };
       const item = byIssue(issue.number);
+      if (item) this.ctx.storage.sql.exec("UPDATE items SET build = ? WHERE id = ? AND id NOT IN (SELECT item_id FROM pulls WHERE state IN ('merged','open') AND item_id IS NOT NULL)", JSON.stringify({ state: "closed", reason: issue.state_reason ?? null, at: new Date().toISOString() }), item.id);
       const viaPr = this.ctx.storage.sql.exec("SELECT 1 FROM pulls WHERE item_id = ? AND state = 'merged'", item?.id ?? "").toArray().length;
       if (item && !viaPr) await tell(item, `Issue [#${issue.number}](${issue.html_url}) was closed.`);
       await this.dispatchQueued([]);
