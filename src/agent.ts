@@ -135,7 +135,7 @@ export type ActionId = (typeof ACTIONS)[number]["id"];
  */
 export function cardIntent(body: string, selfName = ""): { kind: "build"; repo?: string } | { kind: "skip" } | { kind: "revise"; feedback: string } | null {
   const raw = withoutSelf(body, selfName).trim();
-  const rev = raw.match(/^(?:please )?revise(?: (?:the |this )?spec)?[:,]?\s+(?!(?:h-)?[0-9a-z]{6}\s*[:,])([\s\S]{3,})$/i);
+  const rev = raw.match(/^(?:please )?revise(?: (?:the |this )?spec)?[:,]?\s+(?!h-[0-9a-z]{6}\b)([\s\S]{3,})$/i);
   if (rev) return { kind: "revise", feedback: rev[1]!.trim().slice(0, 1000) };
   const text = raw.replace(/[.!?]+$/, "").trim().toLowerCase();
   if (/^(?:please )?skip (?:this|it)(?: one| card)?$/.test(text)) return { kind: "skip" };
@@ -159,7 +159,7 @@ export type Instruction =
 
 export function instructionIntent(body: string, selfName = ""): Instruction | null {
   const raw = withoutSelf(body, selfName).replace(/https?:\/\/\S+/g, " ").trim();
-  const rev = raw.match(/^(?:please )?revise(?: (?:the |this |both )?specs?)?[:,]?\s+(?!(?:h-)?[0-9a-z]{6}\s*[:,])([\s\S]{3,})$/i);
+  const rev = raw.match(/^(?:please )?revise(?: (?:the |this |both )?specs?)?[:,]?\s+(?!h-[0-9a-z]{6}\b)([\s\S]{3,})$/i);
   if (rev) return { kind: "revise", feedback: rev[1]!.trim().slice(0, 1000) };
   const t = raw.toLowerCase().replace(/[`*_~]/g, " ").replace(/\s+/g, " ").trim();
   if (!t) return null;
@@ -355,7 +355,11 @@ export class AgentBrain extends DurableObject<Env> {
       }
       // 2) Typed instructions in a card's thread (638F): "build this in both", "give me specs for both",
       //    "build them now", "approve both". Pinned parsing; the reply lists what actually happened.
-      const ins = action === "chat" ? instructionIntent(inv.trigger.body, selfName)
+      // A command that names tracker IDs ("revise H-23CXAT and H-7D6VKE: …", "skip H-…") is never a thread instruction:
+      // it goes to step 3 below, whatever thread it was typed in (6 Nov: "revise A and B" was caught here).
+      const byId = action === "chat" ? repoCommand(inv.trigger.body, selfName) : null;
+      const idCommand = byId?.kind === "skip" || byId?.kind === "revise";
+      const ins = idCommand ? null : action === "chat" ? instructionIntent(inv.trigger.body, selfName)
         : action === "build" ? ({ kind: "build", all: false, now: false, text: pickedRepo ?? "" } as const) : null;
       if (ins && (ins.kind === "build" || ins.kind === "approve") && inv.trigger.authorId !== (await this.self()).id) {
         await this.loadNames();
@@ -364,7 +368,7 @@ export class AgentBrain extends DurableObject<Env> {
         return void (await say(await intake.threadInstruction(threadRootId, ins, who, inv.trigger.authorId)));
       }
       // Plain words in a digest thread: "build this in harbor edge", "skip this".
-      const intent = ins?.kind === "skip" || ins?.kind === "revise" ? ins : cardIntent(inv.trigger.body, selfName);
+      const intent = idCommand ? null : ins?.kind === "skip" || ins?.kind === "revise" ? ins : cardIntent(inv.trigger.body, selfName);
       if (intent?.kind === "revise") {
         await this.loadNames();
         return void (await say(await intake.reviseInThread(threadRootId, intent.feedback, this.names.get(inv.trigger.authorId) ?? "someone")));
