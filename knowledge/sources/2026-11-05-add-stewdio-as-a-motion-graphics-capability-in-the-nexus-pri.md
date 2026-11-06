@@ -6,7 +6,7 @@ url: "https://stewdio.ai"
 source: web
 author: "stewdio.ai"
 captured: 2026-11-05
-status: spec
+status: approved
 priority: P1
 wsjf: 7.8
 session: "[[S8]]"
@@ -16,10 +16,10 @@ effort: M
 access: team
 read: page
 data_class: public-source
-repo: ""
+repo: "connordmcneely96/Nexus-Prime-AI-OS"
 issue: ""
 pr: ""
-spec: ""
+spec: "[[specs/spec-2026-11-05-add-stewdio-as-a-motion-graphics-capability-in-the-nexus-pri]]"
 tags: [harbor/source, harbor/web, session/S8]
 ---
 
