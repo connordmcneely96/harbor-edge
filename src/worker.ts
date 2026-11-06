@@ -10,6 +10,7 @@
  *   /_templates    GET, apex only: AI template library metadata (static JSON, answered by the Worker)
  *   /api/bots[/:id]  apex only: wrong HTTP method → 405 + Allow (src/http-method-validation.ts); else → container
  *   /api/grokbot/templates  GET, apex only, Bearer HARBOR_INTERNAL_KEY: Grok Bot template registry (answered by the Worker)
+ *   /onboarding/grok  GET, apex only: Grok Bot Class onboarding page (static HTML, src/grok-onboarding.ts)
  *
  * Harbor picks the org from the hostname (<slug>.<APEX_DOMAIN>). The container
  * sees the request arrive on localhost, so the Worker stamps X-Forwarded-Host
@@ -22,6 +23,7 @@ import { AgentBrain, audioDecisions } from "./agent";
 import { IntakeBrain } from "./intake";
 import { validateMethod } from "./http-method-validation";
 import { GROK_BOT_TEMPLATES } from "./grok-bot-templates";
+import { grokOnboardingRoute } from "./grok-onboarding";
 
 export { AgentBrain, IntakeBrain };
 
@@ -205,6 +207,7 @@ export default {
     }
     if (url.pathname === "/_templates" && url.hostname === env.APEX_DOMAIN) return templatesRoute(request);
     if (url.pathname === "/api/grokbot/templates" && url.hostname === env.APEX_DOMAIN) return grokbotTemplatesRoute(request, env);
+    if (url.pathname === "/onboarding/grok" && url.hostname === env.APEX_DOMAIN) return grokOnboardingRoute(request);
 
     if (url.pathname.startsWith("/_intake/") && url.hostname === env.APEX_DOMAIN) {
       return env.INTAKE.get(env.INTAKE.idFromName("intake")).fetch(request);
