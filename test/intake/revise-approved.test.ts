@@ -17,7 +17,7 @@ function brain() {
   const b = new IntakeBrain(ctx as never, { AGENT_ORG: "o", INTAKE_GH_REPO: "o/harbor-edge" } as never);
   const drafted: string[] = [];
   (b as unknown as { draftSpec: (id: string, notes: string) => Promise<void> }).draftSpec = async (id, notes) => { drafted.push(`${id}:${notes}`); };
-  const add = (id: string, status: string, issue: number | null = null) => db.prepare("INSERT INTO items (id, title, status, root_id, issue, created_at) VALUES (?,?,?,?,?,?)").run(id, `T ${id}`, status, `root-${id}`, issue, Date.now());
+  const add = (id: string, status: string, issue: number | null = null) => db.prepare("INSERT INTO items (id, title, status, root_id, issue, draft, created_at) VALUES (?,?,?,?,?,?,?)").run(id, `T ${id}`, status, `root-${id}`, issue, status === "posted" ? null : "{}", Date.now());
   const status = (id: string) => (db.prepare("SELECT status FROM items WHERE id = ?").get(id) as { status: string }).status;
   return { b, add, status, drafted };
 }
@@ -31,10 +31,20 @@ describe("revise or skip an approved spec before it's filed (638W)", () => {
     assert.equal(status("a"), "spec");
     assert.deepEqual(drafted, ["a:vendor the SKILL.md files, no npm package (from Connor)"]);
   });
+  test("a spec queued for a lane (6 Nov: 'no spec waiting') is revised too", async () => {
+    const { b, add, status, drafted } = brain();
+    add("q", "queued");
+    assert.match(await b.reviseById(trackerId("q"), "vendor the skill folders", "Connor"), /Re-drafting/);
+    assert.equal(status("q"), "spec");
+    assert.equal(drafted.length, 1);
+    add("p", "posted");
+    assert.match(await b.reviseById(trackerId("p"), "x y z", "Connor"), /no spec yet/, "a card that never had a spec says how to start one");
+  });
   test("a filed spec (issue open) is not touched", async () => {
     const { b, add, status, drafted } = brain();
     add("f", "approved", 12);
     assert.match(await b.reviseInThread("root-f", "change it", "Connor"), /no spec waiting/);
+    assert.match(await b.reviseById(trackerId("f"), "change it", "Connor"), /already filed as issue #12/);
     assert.equal(status("f"), "approved");
     assert.equal(drafted.length, 0);
   });
