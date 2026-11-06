@@ -1,11 +1,11 @@
 ---
 type: spec
-title: "Integrate pi-google-services MCP Server for Google Services Management"
+title: "Integrate pi-google-services MCP Server"
 created: 2026-11-05
 source: "[[sources/2026-11-05-integrate-pi-google-services-mcp-server-for-google-services]]"
 session: "[[S6]]"
 nodes: ["[[NP-FABRIC-REGISTRY]]", "[[NP-FABRIC-ADAPTER]]", "[[NP-FABRIC-CONFORM]]"]
-repo: "connordmcneely96/harbor-edge"
+repo: "connordmcneely96/Nexus-Prime-AI-OS"
 gate: "spec-gate-v1: warn"
 issue: ""
 status: approved
@@ -14,30 +14,27 @@ data_class: team-note
 tags: [harbor/spec]
 ---
 
-📝 **Spec draft — Integrate pi-google-services MCP Server for Google Services Management** · builds in **harbor-edge** · effort M
+📝 **Spec draft — Integrate pi-google-services MCP Server** · builds in **Nexus-Prime-AI-OS** · effort M
 
-Add the pi-google-services MCP server to NEXUS Prime for managing Google services via an AI agent with OAuth2 PKCE flow.
+Add pi-google-services as a node to enable Google services management via MCP server in NEXUS Prime.
 
 **Acceptance criteria**
-- [ ] A new file 'src/mcp/pi-google-services.ts' exists with the MCP server setup code
-- [ ] The 'pi-google-services setup' command is available and runs without error
-- [ ] The OAuth2 PKCE flow is implemented in 'src/auth/google-oauth.ts'
-- [ ] The 'pi install' command is recognized and logs a success message
-- [ ] A test file 'tests/mcp/pi-google-services.test.ts' exists with a passing test
+- [ ] File 'architecture/nodes.yaml' includes 'NP-GOOGLE-SERVICES-MCP' with type 'mcp-server'
+- [ ] Command 'pi install pi-google-services' is available in the shell
+- [ ] Command 'pi-google-services setup' is available in the shell
+- [ ] File 'docs/02-architecture/system-map.md' includes 'NP-GOOGLE-SERVICES-MCP' in the system map
 
 **Evidence the PR must attach**
-- Output of 'npm run test' showing the new test passes
-- URL: https://<APEX_DOMAIN>/_intake/pause?key=... (HARBOR_INTERNAL_KEY) to verify server status
-- File 'src/mcp/pi-google-services.ts' content
-- File 'tests/mcp/pi-google-services.test.ts' content
+- Output of 'npm run map' showing 'NP-GOOGLE-SERVICES-MCP' in system map
+- Output of 'pi --help' showing 'pi-google-services setup' command
 
 **Out of scope**
-- Full integration with Pi's agent system
-- Implementation of all 36 tools
-- Customization of OAuth client with user credentials.json
+- OAuth2 PKCE implementation
+- Attachments feature for emails
+- 36 tools integration
+- CLI features beyond setup
 
 **Source:** [pi-google-services · Packages · Pi](https://pi.dev/packages/pi-google-services)
 
 🟡 Spec gate: pass with notes (spec-gate-v1)
-- • touches deploy config (bindings, workflows, secrets or deploys): the builder will stop and ask unless you approve that part
 - • effort M: expect a larger PR
