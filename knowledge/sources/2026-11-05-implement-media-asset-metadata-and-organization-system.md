@@ -6,7 +6,7 @@ url: "https://lld-team.spaces.leadershiplegacydigital.com/s/01M6AS8XV94MTAD3TWM2
 source: web
 author: "lld-team.spaces.leadershiplegacydigital.com"
 captured: 2026-11-05
-status: carded
+status: spec
 priority: P0
 wsjf: 9
 session: "[[S6]]"
