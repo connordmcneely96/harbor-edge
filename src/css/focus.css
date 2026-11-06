@@ -1,0 +1,56 @@
+/*
+ * Harbor focus rings (H-FGM0AW, session S6, lane ui). Plain CSS, no JavaScript.
+ * Applies to `.button` and to anything with `.focus-ring`. Keyboard focus only (:focus-visible).
+ * Glow #00B4D8 is for focus and active glow only, never text (web-theme/harbor-theme.css, 638B).
+ */
+:root {
+  --focus-ring-color: var(--harbor-glow, #00b4d8);
+  --focus-ring-width: 2px;
+  --focus-ring-offset: 2px;
+  --focus-ring-glow: 0 0 0 calc(var(--focus-ring-width) + 3px) rgb(0 180 216 / 0.35);
+  --focus-ring-duration: 220ms;
+  --focus-ring-ease: cubic-bezier(0.2, 0, 0, 1);
+}
+
+@keyframes focus-ring-in {
+  from {
+    outline-offset: calc(var(--focus-ring-offset) + 4px);
+    outline-color: transparent;
+    box-shadow: 0 0 0 0 rgb(0 180 216 / 0);
+  }
+  to {
+    outline-offset: var(--focus-ring-offset);
+    outline-color: var(--focus-ring-color);
+    box-shadow: var(--focus-ring-glow);
+  }
+}
+
+.button:focus,
+.focus-ring:focus {
+  outline: none;
+}
+
+.button:focus-visible,
+.focus-ring:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset);
+  box-shadow: var(--focus-ring-glow);
+  animation: focus-ring-in var(--focus-ring-duration) var(--focus-ring-ease) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .button:focus-visible,
+  .focus-ring:focus-visible {
+    animation: none;
+  }
+}
+
+/* High contrast: a solid system-coloured outline, no glow (box-shadow is dropped there). */
+@media (forced-colors: active) {
+  .button:focus-visible,
+  .focus-ring:focus-visible {
+    outline: 3px solid Highlight;
+    outline-offset: var(--focus-ring-offset);
+    animation: none;
+  }
+}
