@@ -27,14 +27,14 @@ describe("revise or skip an approved spec before it's filed (638W)", () => {
     const { b, add, status, drafted } = brain();
     add("a", "approved");
     const reply = await b.reviseInThread("root-a", "vendor the SKILL.md files, no npm package", "Connor");
-    assert.match(reply, /Re-drafting/);
+    assert.match(reply, /Re-draft/);
     assert.equal(status("a"), "spec");
     assert.deepEqual(drafted, ["a:vendor the SKILL.md files, no npm package (from Connor)"]);
   });
   test("a spec queued for a lane (6 Nov: 'no spec waiting') is revised too", async () => {
     const { b, add, status, drafted } = brain();
     add("q", "queued");
-    assert.match(await b.reviseById(trackerId("q"), "vendor the skill folders", "Connor"), /Re-drafting/);
+    assert.match(await b.reviseById(trackerId("q"), "vendor the skill folders", "Connor"), /Re-draft/);
     assert.equal(status("q"), "spec");
     assert.equal(drafted.length, 1);
     add("p", "posted");
@@ -89,8 +89,24 @@ describe("skip and revise by tracker ID (638W)", () => {
   test("revise by ID re-drafts an approved spec", async () => {
     const { b, add, status, drafted } = brain();
     add("r", "approved");
-    assert.match(await b.reviseById(trackerId("r"), "vendor it", "Connor"), /Re-drafting/);
+    assert.match(await b.reviseById(trackerId("r"), "vendor it", "Connor"), /Re-draft/);
     assert.equal(status("r"), "spec");
     assert.equal(drafted.length, 1);
   });
 });
+
+describe("revise reply (6 Nov: 'I don't see the new spec')", () => {
+  test("links the card's own thread, and a sibling named twice is drafted once", async () => {
+    const { b, add, drafted } = brain();
+    add("base", "queued");
+    const db = (b as unknown as { ctx: { storage: { sql: { exec: (q: string, ...a: unknown[]) => unknown } } } }).ctx.storage.sql;
+    db.exec("UPDATE items SET space_id = 'S1' WHERE id = 'base'");
+    db.exec("INSERT INTO items (id, title, status, root_id, space_id, sibling_of, draft, created_at) VALUES ('base|harbor-edge','T','queued','root-base','S1','base','{}',1)");
+    const first = await b.reviseById(trackerId("base"), "vendor it", "Connor");
+    assert.match(first, /Re-drafted 2 specs/);
+    assert.match(first, /Open the new draft →\]\(https:\/\/o\.undefined\/s\/S1\/m\/root-base\)|Open the new draft/);
+    assert.match(await b.reviseById(trackerId("base|harbor-edge"), "vendor it", "Connor"), /Already re-drafted/);
+    assert.equal(drafted.length, 2);
+  });
+});
+
