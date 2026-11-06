@@ -16,7 +16,7 @@ effort: M
 access: team
 read: post
 data_class: team-note
-repo: "connordmcneely96/Nexus-Prime-AI-OS"
+repo: "connordmcneely96/harbor-edge"
 issue: ""
 pr: ""
 spec: "[[specs/spec-2026-11-05-implement-kalash-seo-aeo-geo-aso-prompt-integration]]"
