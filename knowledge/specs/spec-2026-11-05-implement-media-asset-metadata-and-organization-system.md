@@ -1,12 +1,12 @@
 ---
 type: spec
-title: "Add media asset metadata schema to nodes.yaml"
+title: "Add media asset metadata schema and file naming conventions"
 created: 2026-11-05
 source: "[[sources/2026-11-05-implement-media-asset-metadata-and-organization-system]]"
 session: "[[S6]]"
 nodes: ["[[NP-MEMORY-ARTIFACT]]", "[[NP-MEMORY-EXPORT]]", "[[NP-MEMORY-SIGNPOST]]"]
-repo: "connordmcneely96/Nexus-Prime-AI-OS"
-gate: "spec-gate-v1: pass"
+repo: "connordmcneely96/harbor-edge"
+gate: "spec-gate-v1: warn"
 issue: ""
 status: approved
 access: team
@@ -14,31 +14,43 @@ data_class: team-note
 tags: [harbor/spec]
 ---
 
-📝 **Spec draft — Add media asset metadata schema to nodes.yaml** · builds in **Nexus-Prime-AI-OS** · effort S
+📝 **Spec draft — Add media asset metadata schema and file naming conventions** · builds in **harbor-edge** · effort M
 
-Define a metadata schema for media assets in the system registry to support future metadata management and categorization.
+Create a schema for media asset metadata and define file naming conventions to improve organization and categorization of media files.
 
 **Acceptance criteria**
-- [ ] File 'architecture/nodes.yaml' contains a new node NP-MEDIA-METADATA with attributes: author, date, description, purpose, file_type
-- [ ] Node NP-MEDIA-METADATA is documented in 'docs/02-architecture/system-map.md'
-- [ ] Command 'npm run check' exits with 0 and validates the new node
-- [ ] No existing nodes are modified or removed
+- [ ] File 'src/media-metadata.ts' exists with a TypeScript interface for media asset metadata
+- [ ] File 'src/naming-conventions.md' contains defined file naming conventions for media assets
+- [ ] A command 'npm run check-metadata-schema' exits 0 with no errors
+- [ ] A command 'npm run check-naming-conventions' exits 0 with no errors
 
 **Evidence the PR must attach**
-- Output of 'npm run check' showing validation success
-- Diff of 'architecture/nodes.yaml' showing the new NP-MEDIA-METADATA node
-- URL to 'docs/02-architecture/system-map.md' showing the new node entry
+- Output of 'npm run check-metadata-schema' showing no errors
+- Output of 'npm run check-naming-conventions' showing no errors
+- URL to 'src/media-metadata.ts' in the PR
+- URL to 'src/naming-conventions.md' in the PR
 
 **Data contract**
 ```ts
-type MediaMetadata = { author: string; date: string; description: string; purpose: string; file_type: string; };
+interface MediaAssetMetadata {
+  id: string;
+  fileName: string;
+  author: string;
+  date: string;
+  description: string;
+  purpose: string;
+  tags: string[];
+  fileSize: string;
+  fileType: string;
+}
 ```
 
 **Out of scope**
-- Implementing automated analysis tools
-- Creating a centralized documentation system
-- Adding UI components for media management
+- Implementation of automated analysis tools
+- Centralized repository for tracking media assets
+- Integration with external systems
 
 **Source:** [https://lld-team.spaces.leadershiplegacydigital.com/s/01M6AS8XV94MTAD3TWM251CWD5/b/a06c92b](https://lld-team.spaces.leadershiplegacydigital.com/s/01M6AS8XV94MTAD3TWM251CWD5/b/a06c92b089c6cbd991d1606f9f90704b7a8e80a210dc5a61b94e2e513f2894c1?name=7BE2636B-B801-4725-93DC-9229656D99B0.mp4)
 
-🟢 Spec gate: pass (spec-gate-v1)
+🟡 Spec gate: pass with notes (spec-gate-v1)
+- • effort M: expect a larger PR
