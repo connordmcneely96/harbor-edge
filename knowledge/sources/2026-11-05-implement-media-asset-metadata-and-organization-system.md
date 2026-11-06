@@ -6,7 +6,7 @@ url: "https://lld-team.spaces.leadershiplegacydigital.com/s/01M6AS8XV94MTAD3TWM2
 source: web
 author: "lld-team.spaces.leadershiplegacydigital.com"
 captured: 2026-11-05
-status: spec
+status: approved
 priority: P0
 wsjf: 9
 session: "[[S6]]"
@@ -16,10 +16,10 @@ effort: M
 access: team
 read: note-only
 data_class: team-note
-repo: ""
+repo: "connordmcneely96/Nexus-Prime-AI-OS"
 issue: ""
 pr: ""
-spec: ""
+spec: "[[specs/spec-2026-11-05-implement-media-asset-metadata-and-organization-system]]"
 tags: [harbor/source, harbor/web, session/S6]
 ---
 
