@@ -1844,6 +1844,29 @@ export function secretLink(raw: string): boolean {
   }
 }
 
+/**
+ * The reply to "@LLD Agent run intake", from the run's own log: what it found first, then the details. Only what the
+ * log says happened; a run that posted nothing says so, and why when the log knows.
+ */
+export function summarizeRun(log: string[], seconds: number, team = "team"): string {
+  const num = (re: RegExp) => log.reduce((n, l) => n + Number(l.match(re)?.[1] ?? 0), 0);
+  const posted = num(/^rowboat: posted (\d+) card/);
+  const unreadable = log.filter((l) => /^unreadable /.test(l)).length;
+  const queued = log.filter((l) => /^queued /.test(l)).length;
+  const promoted = log.filter((l) => /^promoted /.test(l)).length;
+  const errors = log.filter((l) => /\bfailed\b/i.test(l) && !/^approvals?:/i.test(l));
+  const head = [
+    posted ? `📇 ${posted} new card${posted === 1 ? "" : "s"} in #${team}` : "No new cards",
+    unreadable ? `📭 ${unreadable} couldn't be read (noted in the thread where it was saved)` : "",
+    promoted ? `📌 ${promoted} filed for building` : "",
+    queued ? `⏳ ${queued} still waiting for a free lane` : "",
+    errors.length ? `🔴 ${errors.length} error${errors.length === 1 ? "" : "s"}` : "",
+  ].filter(Boolean);
+  const why = !posted && !unreadable ? log.find((l) => /^(candidates: 0|skipped|.* more wait for the next run|daily cap)/i.test(l)) : undefined;
+  const details = log.filter((l) => !/^approvals?:/i.test(l) && !/^queued /.test(l)).slice(-10).map((l) => `- ${l.slice(0, 200)}`);
+  return [`🧾 Intake run finished in ${seconds}s. ${head.join(" · ")}.`, why ? `(${why})` : "", details.length ? `Details:\n${details.join("\n")}` : ""].filter(Boolean).join("\n");
+}
+
 export type ReadLevel = "video" | "page" | "post" | "note-only" | "blocked";
 export function readLevel(c: { source: string; text: string; note?: string }): ReadLevel {
   if (c.source === "youtube") return "video";
@@ -2041,7 +2064,7 @@ export class IntakeBrain extends DurableObject<Env> {
     if (spaceId && rootId) await this.ctx.storage.put("runReply", { spaceId, rootId });
     await this.schedule("daily");
     const inbox = this.env.INBOX_SPACE || "inbox";
-    return `▶️ Intake run started by ${who}. New links from #${inbox} (and any connected sources) show up as cards in #${this.env.DIGEST_SPACE || "team"} in a few minutes. Nothing new to read → no cards.`;
+    return `▶️ Intake run started by ${who}: reading #${inbox} and connected sources now. I'll post what it found right here when it finishes, usually within a minute. New cards go to #${this.env.DIGEST_SPACE || "team"}.`;
   }
 
   async schedule(job: "daily" | "weekly" = "daily"): Promise<void> {
@@ -2082,8 +2105,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const reply = job === "daily" ? await this.ctx.storage.get<{ spaceId: string; rootId: string }>("runReply") : undefined;
       if (reply) {
         await this.ctx.storage.delete("runReply");
-        const lines = log.filter((l) => !/^approvals?:/i.test(l)).slice(-12).map((l) => `- ${l.slice(0, 220)}`);
-        await this.say(reply.spaceId, reply.rootId, `🧾 Intake run finished in ${Math.round((Date.now() - started) / 1000)}s:\n${lines.join("\n") || "- nothing to report"}`).catch(() => {});
+        await this.say(reply.spaceId, reply.rootId, summarizeRun(log, Math.round((Date.now() - started) / 1000), this.env.DIGEST_SPACE || "team")).catch(() => {});
       }
     }
   }
@@ -2436,6 +2458,7 @@ export class IntakeBrain extends DurableObject<Env> {
     let n = 0;
     for (const raw of body.match(/https?:\/\/[^\s)>\]]+/g) ?? []) {
       const link = raw.replace(/[.,;!?]+$/, "");
+      if (this.ownLink(link)) continue; // a Rowboat upload or message link is the team's own file, not a source to research
       const yt = youtubeId(link);
       const tw = tweetId(link);
       if (yt) add({ id: `yt:${yt}`, source: "youtube", url: `https://www.youtube.com/watch?v=${yt}`, title: "YouTube video", author: "", text: "", ...more });
@@ -2450,6 +2473,17 @@ export class IntakeBrain extends DurableObject<Env> {
       n++;
     }
     return n;
+  }
+
+  /** Links into this Harbor (uploads, messages, the web app): never research sources. */
+  private ownLink(link: string): boolean {
+    try {
+      const host = new URL(link).hostname;
+      const own = [this.env.APEX_DOMAIN, this.env.WEB_DOMAIN].filter(Boolean) as string[];
+      return own.some((d) => host === d || host.endsWith(`.${d}`));
+    } catch {
+      return false;
+    }
   }
 
   /** Links captured with 🔖, the share page or "save this", since the last run. */
