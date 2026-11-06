@@ -6,7 +6,7 @@ url: "https://grokbotclass.com/en"
 source: web
 author: "grokbotclass.com"
 captured: 2026-11-05
-status: carded
+status: spec
 priority: P1
 wsjf: 7
 session: "[[S8]]"
