@@ -6,7 +6,7 @@ url: "https://github.com/StewdioAI/blank-page"
 source: web
 author: "github.com"
 captured: 2026-11-05
-status: carded
+status: spec
 priority: P1
 wsjf: 7
 session: "[[S8]]"
