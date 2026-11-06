@@ -112,3 +112,31 @@ body { font-family: var(--font-sans); }
   /* Popovers never wider than the screen. */
   [data-radix-popper-content-wrapper] > * { max-width: calc(100vw - 16px); }
 }
+
+/*
+ * Phone fit, round 2 (638X), from Connor's Android screenshots (6 Nov):
+ * - Inside Harbor's frame, Rowboat's left icon dock is gone on phones (Harbor's bottom tabs replace it) and its gutter with it.
+ * - The space header's first row keeps only what a phone needs: sidebar, the server's badge (no name: Harbor is one
+ *   server), the space title, search, people and the board. The search shortcut hint (⇧⌘K) no longer spills off the edge.
+ * - Touch screens: Rowboat showed every message's action bar (react · Reply · agent · ⋯) all the time, with 44px under
+ *   each message. Now the bar shows for the message you tap; long-press still opens the full menu.
+ */
+@media (max-width: 640px) {
+  html.harbor-framed .rowboat-dock { display: none !important; }
+  html.harbor-framed [data-slot="sidebar-wrapper"] { padding-left: 0 !important; }
+  .spaces-header button[aria-label^="Switch server"] > :not(:first-child) { display: none; }
+  .spaces-header button[aria-label^="Switch server"] { padding-inline: 2px; }
+  .spaces-header > span[aria-hidden="true"] { display: none; }
+  .spaces-header-search kbd { display: none; }
+  .spaces-header-search > label { overflow: hidden; }
+  .spaces-title-button { max-width: none; }
+}
+@media (pointer: coarse) {
+  .spaces-message { padding-bottom: 8px; }
+  .spaces-message--continuation { padding-bottom: 2px; }
+  .spaces-message .spaces-message-actions { visibility: hidden; opacity: 0; }
+  .spaces-message:focus-within { padding-bottom: 48px; }
+  .spaces-message:focus-within .spaces-message-actions,
+  .spaces-message .spaces-message-actions--open { visibility: visible; opacity: 1; }
+}
+

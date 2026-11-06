@@ -193,3 +193,21 @@ describe("Build failures in the app (638V)", () => {
     assert.deepEqual(buildMeta({ id: "H-1", lane: "engine", repo: "o/harbor-edge", failed: { after: "0s" } }, "building").filter(Boolean), ["H-1", "engine lane", "harbor-edge", "builder errored after 0s · check API credit"]);
   });
 });
+
+describe("Phone fit round 2 (638X)", () => {
+  const css = readFileSync(new URL("../web-theme/harbor-theme.css", import.meta.url), "utf8");
+  test("inside Harbor's frame on a phone, Rowboat's left dock and its gutter are gone", () => {
+    assert.match(css, /html\.harbor-framed \.rowboat-dock \{ display: none/);
+    assert.match(css, /html\.harbor-framed \[data-slot="sidebar-wrapper"\] \{ padding-left: 0/);
+    const home = readFileSync(new URL("../web-theme/harbor-home.js", import.meta.url), "utf8");
+    assert.match(home, /window\.top !== window\) \{[\s\S]*classList\.add\('harbor-framed'\)[\s\S]*return;/);
+  });
+  test("touch screens show a message's actions only for the message you tap", () => {
+    const touch = css.slice(css.lastIndexOf("@media (pointer: coarse)"));
+    assert.match(touch, /\.spaces-message \.spaces-message-actions \{ visibility: hidden/);
+    assert.match(touch, /\.spaces-message:focus-within \.spaces-message-actions/);
+  });
+  test("the search shortcut hint can't spill off a phone screen", () => {
+    assert.match(css, /\.spaces-header-search kbd \{ display: none/);
+  });
+});
