@@ -96,3 +96,19 @@ The deployment of Rowboat's Harbor (Spaces server) and Spaces web app to Cloudfl
 - `https://<APEX_DOMAIN>/healthz` → `{"ok":true}`
 - `https://<APEX_DOMAIN>/_edge/health` → edge only, doesn't wake the container
 - Actions run logs show build and deploy output. The deploy ends with a smoke test.
+
+## Grounded cards and specs (638Y)
+
+A card and its spec must come from what the source really is, not from a summary. `src/source-facts.ts` reads it in code:
+a GitHub repo or org through the GitHub API (description, license, README, files, SKILL.md folders, the package it
+declares, install commands in its README); Harbor's own upload links are files; any other page is classified from its
+text (a sign-in wall or a CSS/JS app shell is not content). A sign-in wall, app shell or upload makes no card unless the
+saver's note says what it is.
+
+- The card prompt and the reader see a SOURCE FACTS block. Card kinds now include **adopt** (use a skill, CLI, MCP server
+  or package as it is) and **reference** (worth knowing, nothing to build; scored like "none").
+- The spec writer sees the facts plus up to 5,000 characters of the README or page, and is told never to invent a
+  package, command, endpoint or file.
+- **Spec gate v2** (pinned code): a spec that names a package neither the source nor the target repo's package.json
+  shows fails; a spec for an agent skill that doesn't vendor its SKILL.md folders fails; a spec from an unreadable
+  source fails; a local-only tool placed in a Worker gets a note. Cards made before this get their facts when re-drafted.
