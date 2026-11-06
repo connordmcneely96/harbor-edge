@@ -6,7 +6,7 @@ url: "https://x.com/kalashvasaniya/status/2118328918797140331?a=g8twSuG8G_4isNR7
 source: x
 author: "Kalash (@kalashvasaniya)"
 captured: 2026-11-05
-status: spec
+status: approved
 priority: P1
 wsjf: 7
 session: "[[S8]]"
@@ -16,10 +16,10 @@ effort: M
 access: team
 read: post
 data_class: team-note
-repo: ""
+repo: "connordmcneely96/Nexus-Prime-AI-OS"
 issue: ""
 pr: ""
-spec: ""
+spec: "[[specs/spec-2026-11-05-implement-kalash-seo-aeo-geo-aso-prompt-integration]]"
 tags: [harbor/source, harbor/x, session/S8]
 ---
 
