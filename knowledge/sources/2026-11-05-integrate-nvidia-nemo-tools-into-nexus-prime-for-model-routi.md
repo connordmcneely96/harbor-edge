@@ -6,7 +6,7 @@ url: "https://github.com/NVIDIA-NeMo"
 source: web
 author: "github.com"
 captured: 2026-11-05
-status: approved
+status: spec
 priority: P1
 wsjf: 7.8
 session: "[[S8]]"
