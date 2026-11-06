@@ -2565,18 +2565,26 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
 
   /** Re-draft the waiting spec(s) of one card with a person's notes (the agent's reading of "make it smaller", 638F). */
   async reviseCard(cardId: string, feedback: string, who: string): Promise<string> {
-    const specs = this.ctx.storage.sql.exec("SELECT id, title FROM items WHERE (id = ? OR sibling_of = ?) AND status = 'spec'", cardId, cardId).toArray();
+    // 638W: an approved spec that hasn't been filed yet (waiting for a lane) can still be corrected.
+    const specs = this.ctx.storage.sql.exec("SELECT id, title FROM items WHERE (id = ? OR sibling_of = ?) AND (status = 'spec' OR (status = 'approved' AND issue IS NULL))", cardId, cardId).toArray();
     if (!specs.length) return "That card has no spec waiting. Ask me to build it first.";
-    for (const r of specs) await this.draftSpec(String(r.id), `${feedback} (from ${who})`, []);
+    for (const r of specs) await this.redraft(String(r.id), `${feedback} (from ${who})`);
     return `✏️ Re-drafting ${specs.length === 1 ? "the spec" : `${specs.length} specs`} for **${cell(String(specs[0]!.title))}** with your notes.`;
+  }
+
+  /** Re-draft one spec. An approved-but-unfiled spec goes back to waiting for approval first, so the new draft is approved again by a person. */
+  private async redraft(itemId: string, notes: string): Promise<void> {
+    this.ctx.storage.sql.exec("UPDATE items SET status = 'spec' WHERE id = ? AND status = 'approved' AND issue IS NULL", itemId);
+    this.bridgeCache = null;
+    await this.draftSpec(itemId, notes, []);
   }
 
   /** "@LLD Agent revise: only the route, no UI" in a thread with one waiting spec. */
   async reviseInThread(rootId: string, feedback: string, who: string): Promise<string> {
-    const rows = this.ctx.storage.sql.exec("SELECT id, title FROM items WHERE root_id = ? AND status = 'spec'", rootId).toArray();
+    const rows = this.ctx.storage.sql.exec("SELECT id, title FROM items WHERE root_id = ? AND (status = 'spec' OR (status = 'approved' AND issue IS NULL))", rootId).toArray();
     if (!rows.length) return "There's no spec waiting in this thread. Tap 🔨 Build on a card first.";
     if (rows.length > 1) return `This thread has ${rows.length} specs waiting. Use the ✏️ Revise button under the one you mean.`;
-    await this.draftSpec(String(rows[0]!.id), `${feedback} (from ${who})`, []);
+    await this.redraft(String(rows[0]!.id), `${feedback} (from ${who})`);
     return `✏️ Re-drafting **${cell(String(rows[0]!.title))}** with your notes.`;
   }
 
@@ -2662,7 +2670,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
 
   /** "@LLD Agent build this in harbor-edge" (or the Build option) inside a digest thread: no ID needed. */
   async approveInThread(rootId: string, repo: string | undefined, who: string, skip = false): Promise<string> {
-    const cards = this.ctx.storage.sql.exec("SELECT * FROM items WHERE root_id = ? AND status IN ('posted','queued','spec')", rootId).toArray();
+    // Skip also reaches an approved spec that hasn't been filed yet (638W); approving still needs a posted/queued/spec card.
+    const cards = this.ctx.storage.sql.exec(`SELECT * FROM items WHERE root_id = ? AND (status IN ('posted','queued','spec')${skip ? " OR (status = 'approved' AND issue IS NULL)" : ""})`, rootId).toArray();
     if (!cards.length) return "There's no waiting card in this thread. Open a 📥 Daily intake thread and ask there, or tap 🔨 under the card.";
     if (cards.length > 1) return `This thread has ${cards.length} waiting cards. Tap **🔨 Build in …** under the one you want.`;
     const item = cards[0]!;
@@ -2853,6 +2862,26 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   }
 
   /** "@LLD Agent approve <ID>": the same as a ✅ on the card, for when the card is hard to find. */
+  /** "@LLD Agent skip H-XXXXXX" (638W): a waiting card, or an approved spec not filed yet. Filed work is closed on GitHub instead. */
+  async skipById(id: string, who: string): Promise<string> {
+    const item = this.findItem(id.trim());
+    if (!item) return `I can't find a card with ID \`${id}\`. Copy the ID from the card's last line.`;
+    const waiting = ["posted", "queued", "spec"].includes(String(item.status)) || (item.status === "approved" && item.issue == null);
+    if (!waiting) return item.status === "promoted" ? `Already filed as issue #${item.issue}. Close the issue on GitHub to drop it.` : `That card is ${String(item.status)} already.`;
+    this.ctx.storage.sql.exec("UPDATE items SET status = 'skipped' WHERE id = ?", item.id);
+    this.bridgeCache = null;
+    await this.gardenUpdate(String(item.id), "skipped");
+    if (item.space_id && item.root_id) await this.say(String(item.space_id), String(item.root_id), `⏭️ Skipped **${cell(String(item.title))}** (by ${who}). · ID \`${shortId(String(item.id))}\``).catch(() => {});
+    return `⏭️ Skipped **${cell(String(item.title))}** (by ${who}).`;
+  }
+
+  /** "@LLD Agent revise H-XXXXXX: notes" (638W): re-draft its spec, even an approved one still waiting for a lane. */
+  async reviseById(id: string, notes: string, who: string): Promise<string> {
+    const item = this.findItem(id.trim());
+    if (!item) return `I can't find a card with ID \`${id}\`. Copy the ID from the card's last line.`;
+    return this.reviseCard(String(item.id), notes, who);
+  }
+
   async approveById(id: string, who: string): Promise<string> {
     const item = this.findItem(id.trim());
     if (!item) return `I can't find a card with ID \`${id}\`. Copy the ID from the card's last line.`;
