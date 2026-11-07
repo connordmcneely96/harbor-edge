@@ -6,7 +6,7 @@ url: "https://github.com/NVIDIA-NeMo"
 source: web
 author: "github.com"
 captured: 2026-11-05
-status: spec
+status: approved
 priority: P1
 wsjf: 7.8
 session: "[[S8]]"
@@ -16,7 +16,7 @@ effort: M
 access: team
 read: page
 data_class: public-source
-repo: "connordmcneely96/harbor-edge"
+repo: "connordmcneely96/Nexus-Prime-AI-OS"
 issue: ""
 pr: ""
 spec: "[[specs/spec-2026-11-05-integrate-nvidia-nemo-tools-into-nexus-prime-for-model-routi]]"
