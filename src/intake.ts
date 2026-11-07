@@ -1708,16 +1708,31 @@ export class IntakeBrain extends DurableObject<Env> {
     if (!this.env.INTAKE_GH_TOKEN || (!force && Date.now() - this.lastBuildSync < 120_000)) return tally;
     this.lastBuildSync = Date.now();
     const sql = (q: string, ...a: unknown[]) => this.ctx.storage.sql.exec(q, ...a).toArray();
-    const rows = sql("SELECT * FROM items WHERE status = 'promoted' AND issue IS NOT NULL AND id NOT IN (SELECT item_id FROM pulls WHERE state = 'merged' AND item_id IS NOT NULL) ORDER BY created_at DESC LIMIT 30");
+    // Every dispatched card still open on the board. Settled ones (closed without a PR) drop out, so a long tail of
+    // them can't crowd older builds out of the check (7 Nov: six merged 2 Nov builds sat under "Building").
+    const rows = sql(`SELECT * FROM items WHERE status = 'promoted' AND issue IS NOT NULL
+      AND id NOT IN (SELECT item_id FROM pulls WHERE state = 'merged' AND item_id IS NOT NULL)
+      AND (build IS NULL OR build NOT LIKE '%"state":"closed"%') ORDER BY created_at DESC LIMIT 100`);
     const prMaps = new Map<string, Map<number, GhPull & { state?: string; merged_at?: string | null }>>();
+    const wanted = new Map<string, Set<number>>();
+    for (const r of rows) { const repo = String(r.issue_repo || this.repo()); if (!wanted.has(repo)) wanted.set(repo, new Set()); wanted.get(repo)!.add(Number(r.issue)); }
+    let freed = false;
     for (const r of rows) {
       const repo = String(r.issue_repo || this.repo());
       if (!this.buildRepos().includes(repo) && repo !== this.repo()) continue;
       tally.checked++;
       try {
         if (!prMaps.has(repo)) {
-          const page = (await this.gh("GET", `/repos/${repo}/pulls?state=all&sort=updated&direction=desc&per_page=100`).catch(() => [])) as (GhPull & { state?: string; merged_at?: string | null })[];
-          prMaps.set(repo, pullsByIssue(Array.isArray(page) ? page : []));
+          // Newest first, up to 3 pages, stopping once every wanted issue has its PR.
+          const all: (GhPull & { state?: string; merged_at?: string | null })[] = [];
+          for (let p = 1; p <= 3; p++) {
+            const page = (await this.gh("GET", `/repos/${repo}/pulls?state=all&sort=created&direction=desc&per_page=100&page=${p}`).catch(() => [])) as (GhPull & { state?: string; merged_at?: string | null })[];
+            if (!Array.isArray(page) || !page.length) break;
+            all.push(...page);
+            const found = pullsByIssue(all);
+            if (page.length < 100 || [...(wanted.get(repo) ?? [])].every((n) => found.has(n))) break;
+          }
+          prMaps.set(repo, pullsByIssue(all));
         }
         const pr = prMaps.get(repo)!.get(Number(r.issue));
         if (pr) {
@@ -1728,15 +1743,16 @@ export class IntakeBrain extends DurableObject<Env> {
               repo, pr.number, r.id, pr.html_url, state, repo, pr.number, pr.head?.sha ?? "", pr.merged_at ? Date.parse(pr.merged_at) || Date.now() : Date.now());
             if (r.build) sql("UPDATE items SET build = NULL WHERE id = ?", r.id);
             tally.fixed++;
+            if (state !== "open") freed = true;
             log.push(`build sync: ${shortId(String(r.id))} → PR #${pr.number} ${state}`);
             if (state === "merged") await this.gardenUpdate(String(r.id), "built", { pr: pr.html_url }).catch(() => {});
           }
-          continue;
+          if (state !== "closed") continue; // merged or in review: settled. A closed-unmerged PR falls through to the issue.
         }
         const issue = (await this.gh("GET", `/repos/${repo}/issues/${r.issue}`)) as { state?: string; state_reason?: string | null; html_url?: string };
         const prev = r.build ? (JSON.parse(String(r.build)) as { state?: string }) : null;
         if (issue.state === "closed") {
-          if (prev?.state !== "closed") { sql("UPDATE items SET build = ? WHERE id = ?", JSON.stringify({ state: "closed", reason: issue.state_reason ?? null, at: new Date().toISOString() }), r.id); tally.fixed++; }
+          if (prev?.state !== "closed") { sql("UPDATE items SET build = ? WHERE id = ?", JSON.stringify({ state: "closed", reason: issue.state_reason ?? null, at: new Date().toISOString() }), r.id); tally.fixed++; freed = true; }
           continue;
         }
         const comments = (await this.gh("GET", `/repos/${repo}/issues/${r.issue}/comments?per_page=100`).catch(() => [])) as BuilderComment[];
@@ -1746,6 +1762,7 @@ export class IntakeBrain extends DurableObject<Env> {
           if (prev?.state === "failed" && (prev as { at?: string }).at === verdict.at) continue;
           sql("UPDATE items SET build = ? WHERE id = ?", JSON.stringify({ state: "failed", at: verdict.at, job: verdict.job, after: verdict.after, issue: issue.html_url ?? null }), r.id);
           tally.fixed++;
+          freed = true; // a failed build no longer holds its lane (openInLane)
           await this.builderFailed(r, repo, verdict, String(issue.html_url ?? ""));
         } else if (prev) {
           sql("UPDATE items SET build = NULL WHERE id = ?", r.id);
@@ -1755,7 +1772,20 @@ export class IntakeBrain extends DurableObject<Env> {
         log.push(`build sync ${shortId(String(r.id))} failed: ${String(err).slice(0, 100)}`);
       }
     }
+    // Pull requests Harbor recorded as open but wasn't told about since (hand-made PRs, missed webhooks): ask GitHub.
+    for (const p of sql("SELECT repo, pr FROM pulls WHERE state = 'open' ORDER BY updated_at DESC LIMIT 20")) {
+      try {
+        const g = (await this.gh("GET", `/repos/${String(p.repo)}/pulls/${p.pr}`)) as { state?: string; merged_at?: string | null; closed_at?: string | null };
+        const now = g.merged_at ? "merged" : g.state === "open" ? "open" : g.state ? "closed" : null;
+        if (now && now !== "open") {
+          sql("UPDATE pulls SET state = ?, updated_at = ? WHERE repo = ? AND pr = ?", now, Date.parse(g.merged_at ?? g.closed_at ?? "") || Date.now(), p.repo, p.pr);
+          tally.fixed++; freed = true;
+        }
+      } catch { /* best-effort */ }
+    }
     if (tally.fixed) this.bridgeCache = null;
+    // A slot may have opened: let waiting approved specs take it, the same as after a merge.
+    if (freed && this.ctx.storage.sql.exec("SELECT 1 FROM items WHERE status = 'queued' LIMIT 1").toArray().length) await this.dispatchQueued(log).catch(() => {});
     return tally;
   }
 
@@ -1844,7 +1874,8 @@ export class IntakeBrain extends DurableObject<Env> {
       .map((r) => ({ ...card(r), waiting: r.status === "queued" ? "lane" : "dispatch" }));
     const live = q("SELECT * FROM items WHERE status = 'promoted' ORDER BY created_at DESC LIMIT 60").map(card);
     const shipped = live.filter((b) => b.pull?.state === "merged" && (b.pull.at ?? 0) > week).sort((a, b) => (b.pull!.at ?? 0) - (a.pull!.at ?? 0)).slice(0, 20);
-    const building = live.filter((b) => !b.pull && !b.closed).sort((a, b) => Number(!!b.failed) - Number(!!a.failed));
+    // Building = issue still open and no PR in review or merged (a PR closed without merging means it's being reworked).
+    const building = live.filter((b) => (!b.pull || b.pull.state === "closed") && !b.closed).sort((a, b) => Number(!!b.failed) - Number(!!a.failed));
     return {
       onDeck,
       building,
@@ -1995,6 +2026,10 @@ export class IntakeBrain extends DurableObject<Env> {
     for (const repo of this.buildRepos()) {
       const open = (await this.gh("GET", `/repos/${repo}/issues?state=open&labels=${encodeURIComponent(`intake,lane:${lane}`)}&per_page=50`).catch(() => [])) as { number?: number; pull_request?: unknown }[];
       if (Array.isArray(open)) for (const i of open) if (!i.pull_request) seen.add(`${repo}#${i.number}`);
+    }
+    // 7 Nov: a build whose builder errored isn't running. Its open issue no longer holds a lane slot.
+    for (const f of this.ctx.storage.sql.exec(`SELECT issue, issue_repo FROM items WHERE status = 'promoted' AND build LIKE '%"state":"failed"%'`).toArray()) {
+      seen.delete(`${String(f.issue_repo || this.repo())}#${f.issue}`);
     }
     const cutoff = Date.now() - 10 * 60_000;
     for (const [key, f] of this.justFiled) {
