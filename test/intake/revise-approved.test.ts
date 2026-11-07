@@ -104,7 +104,7 @@ describe("revise reply (6 Nov: 'I don't see the new spec')", () => {
     db.exec("INSERT INTO items (id, title, status, root_id, space_id, sibling_of, draft, created_at) VALUES ('base|harbor-edge','T','queued','root-base','S1','base','{}',1)");
     const first = await b.reviseById(trackerId("base"), "vendor it", "Connor");
     assert.match(first, /Re-drafted 2 specs/);
-    assert.match(first, /Open the new draft →\]\(https:\/\/o\.undefined\/s\/S1\/m\/root-base\)|Open the new draft/);
+    assert.match(first, /Open the new draft →\]\(https:\/\/o\.undefined\/o\/s\/S1\/t\/root-base\)/, "the Bridge's thread path, not /m/");
     assert.match(await b.reviseById(trackerId("base|harbor-edge"), "vendor it", "Connor"), /Already re-drafted/);
     assert.equal(drafted.length, 2);
   });

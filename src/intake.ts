@@ -2629,8 +2629,14 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     for (const r of specs) { this.redrafted.set(String(r.id), Date.now()); await this.redraft(String(r.id), `${feedback} (from ${who})`); }
     // The draft posts in the card's own thread, usually not where the person typed: link it (6 Nov).
     const r0 = specs[0]!;
-    const where = r0.space_id && r0.root_id ? ` [Open the new draft →](https://${this.env.AGENT_ORG}.${this.env.APEX_DOMAIN}/s/${r0.space_id}/m/${r0.root_id}) (it's in the card's own thread, with ✅ ✏️ 🗑️ under it).` : "";
+    const where = r0.space_id && r0.root_id ? ` [Open the new draft →](${this.threadLink(String(r0.space_id), String(r0.root_id))}) (it's in the card's own thread, with ✅ ✏️ 🗑️ under it).` : "";
     return `✏️ Re-drafted ${specs.length === 1 ? "the spec" : `${specs.length} specs`} for **${cell(String(r0.title))}** with your notes.${where}`;
+  }
+
+  /** A card's thread, opened inside the Harbor app (same path the Bridge's Decide rows use). */
+  private threadLink(space: string, root: string): string {
+    const path = `/${this.env.AGENT_ORG}/s/${space}/t/${root}`;
+    return this.env.WEB_DOMAIN ? `https://${this.env.WEB_DOMAIN}/harbor/#/r${path}` : `https://${this.env.AGENT_ORG}.${this.env.APEX_DOMAIN}${path}`;
   }
 
   /** When each item was last re-drafted by a revise command, so a sibling named twice is drafted once. */
