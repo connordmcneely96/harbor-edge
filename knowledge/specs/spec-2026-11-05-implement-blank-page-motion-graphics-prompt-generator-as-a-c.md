@@ -1,12 +1,12 @@
 ---
 type: spec
-title: "Register 'blank-page' as a motion graphics capability in NP-FABRIC-REGISTRY"
-created: 2026-11-05
+title: "Vendor 'blank-page' skill into NEXUS Prime"
+created: 2026-11-07
 source: "[[sources/2026-11-05-implement-blank-page-motion-graphics-prompt-generator-as-a-c]]"
 session: "[[S8]]"
 nodes: ["[[NP-FABRIC-REGISTRY]]", "[[NP-FABRIC-ADAPTER]]", "[[NP-FABRIC-CONFORM]]"]
-repo: "connordmcneely96/harbor-edge"
-gate: "spec-gate-v1: warn"
+repo: "connordmcneely96/Nexus-Prime-AI-OS"
+gate: "spec-gate-v2: pass"
 issue: ""
 status: approved
 access: team
@@ -14,24 +14,26 @@ data_class: team-note
 tags: [harbor/spec]
 ---
 
-📝 **Spec draft — Register 'blank-page' as a motion graphics capability in NP-FABRIC-REGISTRY** · builds in **harbor-edge** · effort M
+📝 **Spec draft — Vendor 'blank-page' skill into NEXUS Prime** · builds in **Nexus-Prime-AI-OS** · effort S
 
-Register the 'blank-page' repository as a motion graphics capability in the NEXUS Prime tool fabric, ensuring it has a registry entry with metadata.
+Vendor the 'blank-page' skill from StewdioAI/blank-page into .claude/skills/blank-page at a pinned commit, keeping the MIT license and structure.
 
 **Acceptance criteria**
-- [ ] File 'np-fabric-registry.json' exists and contains an entry for 'blank-page' with name, description, and type.
-- [ ] The registry entry includes a 'source' field pointing to 'https://github.com/StewdioAI/blank-page'.
-- [ ] The 'type' field in the registry entry is 'motion-graphics'.
+- [ ] File '.claude/skills/blank-page/SKILL.md' exists with content from the source
+- [ ] File '.claude/skills/blank-page/agents/openai.yaml' exists with content from the source
+- [ ] File '.claude/skills/blank-page/references/examples.md' exists with content from the source
+- [ ] License file '.claude/skills/blank-page/LICENSE' exists and contains MIT license text
+- [ ] Command 'npm run check' exits 0 without errors related to the new skill
 
 **Evidence the PR must attach**
-- Output of 'cat np-fabric-registry.json' showing the 'blank-page' entry.
-- URL 'https://github.com/StewdioAI/blank-page' as the source for the capability.
+- Output of 'ls -R .claude/skills/blank-page' showing all files
+- Output of 'cat .claude/skills/blank-page/LICENSE' showing MIT license
 
 **Out of scope**
-- Implementing the adapter or conformance tests for 'blank-page'.
-- Connecting 'blank-page' to AI agents or motion design tools.
+- Creating a registry node for the skill
+- Implementing an adapter or workflow for the skill
+- Integrating the skill with AI agents
 
 **Source:** [GitHub - StewdioAI/blank-page: A repository for expand-motion · GitHub](https://github.com/StewdioAI/blank-page)
 
-🟡 Spec gate: pass with notes (spec-gate-v1)
-- • effort M: expect a larger PR
+🟢 Spec gate: pass (spec-gate-v2)
