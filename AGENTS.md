@@ -112,3 +112,8 @@ saver's note says what it is.
 - **Spec gate v2** (pinned code): a spec that names a package neither the source nor the target repo's package.json
   shows fails; a spec for an agent skill that doesn't vendor its SKILL.md folders fails; a spec from an unreadable
   source fails; a local-only tool placed in a Worker gets a note. Cards made before this get their facts when re-drafted.
+
+## Vendored skills (H-JYJNAE)
+
+`.claude/skills/` holds 11 skills from mattpocock/skills at a pinned commit (MIT). `.claude/skills/README.md` records the pin and says where each skill fits: spec writer → `to-spec`, builder → `implement-spec` + `tdd`, advisory reviewer → `code-review`. They're committed files. `setup.sh`, the Worker build and the workflows never fetch them. This file and `CLAUDE.md` win over any skill.
+
