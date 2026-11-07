@@ -6,7 +6,7 @@ url: "https://github.com/StewdioAI/blank-page"
 source: web
 author: "github.com"
 captured: 2026-11-05
-status: spec
+status: approved
 priority: P1
 wsjf: 7
 session: "[[S8]]"
@@ -16,7 +16,7 @@ effort: M
 access: team
 read: page
 data_class: team-note
-repo: "connordmcneely96/harbor-edge"
+repo: "connordmcneely96/Nexus-Prime-AI-OS"
 issue: ""
 pr: ""
 spec: "[[specs/spec-2026-11-05-implement-blank-page-motion-graphics-prompt-generator-as-a-c]]"
