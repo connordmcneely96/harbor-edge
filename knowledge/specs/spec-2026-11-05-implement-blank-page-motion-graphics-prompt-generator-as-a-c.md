@@ -1,11 +1,11 @@
 ---
 type: spec
-title: "Vendor 'blank-page' skill into NEXUS Prime"
+title: "Vendor blank-page skill into NEXUS Prime"
 created: 2026-11-07
 source: "[[sources/2026-11-05-implement-blank-page-motion-graphics-prompt-generator-as-a-c]]"
 session: "[[S8]]"
 nodes: ["[[NP-FABRIC-REGISTRY]]", "[[NP-FABRIC-ADAPTER]]", "[[NP-FABRIC-CONFORM]]"]
-repo: "connordmcneely96/Nexus-Prime-AI-OS"
+repo: "connordmcneely96/harbor-edge"
 gate: "spec-gate-v2: pass"
 issue: ""
 status: approved
@@ -14,24 +14,23 @@ data_class: team-note
 tags: [harbor/spec]
 ---
 
-📝 **Spec draft — Vendor 'blank-page' skill into NEXUS Prime** · builds in **Nexus-Prime-AI-OS** · effort S
+📝 **Spec draft — Vendor blank-page skill into NEXUS Prime** · builds in **harbor-edge** · effort S
 
-Vendor the 'blank-page' skill from StewdioAI/blank-page into .claude/skills/blank-page at a pinned commit, keeping the MIT license and structure.
+Vendor the blank-page skill from StewdioAI/blank-page into .claude/skills/blank-page at a pinned commit, preserving MIT license and structure.
 
 **Acceptance criteria**
-- [ ] File '.claude/skills/blank-page/SKILL.md' exists with content from the source
-- [ ] File '.claude/skills/blank-page/agents/openai.yaml' exists with content from the source
-- [ ] File '.claude/skills/blank-page/references/examples.md' exists with content from the source
-- [ ] License file '.claude/skills/blank-page/LICENSE' exists and contains MIT license text
-- [ ] Command 'npm run check' exits 0 without errors related to the new skill
+- [ ] File .claude/skills/blank-page/SKILL.md exists and matches the source at the pinned commit.
+- [ ] File .claude/skills/blank-page/agents/openai.yaml exists and matches the source at the pinned commit.
+- [ ] File .claude/skills/blank-page/references/examples.md exists and matches the source at the pinned commit.
+- [ ] Directory .claude/skills/blank-page/references exists and contains files matching the source at the pinned commit.
 
 **Evidence the PR must attach**
-- Output of 'ls -R .claude/skills/blank-page' showing all files
-- Output of 'cat .claude/skills/blank-page/LICENSE' showing MIT license
+- Output of `git diff -- .claude/skills/blank-page` showing no changes from the pinned commit.
+- Output of `find .claude/skills/blank-page -type f -exec sha256sum {} +` to verify file hashes match the source.
 
 **Out of scope**
-- Creating a registry node for the skill
-- Implementing an adapter or workflow for the skill
+- Implementing a registry entry for the skill
+- Creating an adapter or wrapper for the skill
 - Integrating the skill with AI agents
 
 **Source:** [GitHub - StewdioAI/blank-page: A repository for expand-motion · GitHub](https://github.com/StewdioAI/blank-page)
