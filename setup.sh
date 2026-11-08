@@ -3543,9 +3543,13 @@ export class IntakeBrain extends DurableObject<Env> {
       const b = build(r);
       return { ...item(r), repo: String(r.issue_repo || r.target_repo || this.repo()), pull: pr(r.id), failed: b?.state === "failed" ? { job: b.job ?? null, after: b.after ?? null, at: b.at ?? null } : null, closed: b?.state === "closed" };
     };
+    const liveRows = q("SELECT * FROM items WHERE status = 'promoted' ORDER BY created_at DESC LIMIT 60");
+    const live = liveRows.map(card);
+    // A sibling whose twin is already promoted should not appear on deck (638W): same base, one repo already building.
+    const promotedBases = new Set(liveRows.map((r) => String(r.sibling_of ?? r.id)));
     const onDeck = q("SELECT * FROM items WHERE status IN ('approved','queued') ORDER BY wsjf DESC, created_at LIMIT 20")
+      .filter((r) => !promotedBases.has(String(r.sibling_of ?? r.id)))
       .map((r) => ({ ...card(r), waiting: r.status === "queued" ? "lane" : "dispatch" }));
-    const live = q("SELECT * FROM items WHERE status = 'promoted' ORDER BY created_at DESC LIMIT 60").map(card);
     const shipped = live.filter((b) => b.pull?.state === "merged" && (b.pull.at ?? 0) > week).sort((a, b) => (b.pull!.at ?? 0) - (a.pull!.at ?? 0)).slice(0, 20);
     // Building = issue still open and no PR in review or merged (a PR closed without merging means it's being reworked).
     const building = live.filter((b) => (!b.pull || b.pull.state === "closed") && !b.closed).sort((a, b) => Number(!!b.failed) - Number(!!a.failed));

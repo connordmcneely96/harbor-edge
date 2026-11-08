@@ -68,6 +68,21 @@ describe("Bridge data (634D)", () => {
     assert.equal(builds.shippedWeek, 1);
     assert.deepEqual(writes, [], "the board is read-only");
   });
+  test("Builds board (638W): a sibling whose twin is building leaves On deck", async () => {
+    const { brain, db } = brainWith();
+    const add = (id: string, status: string, sibling: string | null, issue: number | null = null) =>
+      db.prepare("INSERT INTO items (id, title, status, priority, card, issue, issue_repo, target_repo, sibling_of, wsjf, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+        .run(id, `T ${id}`, status, "P1", JSON.stringify({ proposal_title: `Do ${id}`, lane: "ui" }), issue, issue ? "o/nexus" : null, "o/nexus", sibling, 1, Date.now());
+    add("base", "promoted", null, 1); add("twin", "approved", "base");      // base building → twin hidden
+    add("b2", "queued", null); add("t2", "promoted", "b2", 2);               // twin building → base hidden
+    add("solo", "approved", null);                                          // nothing building → stays
+    add("p3", "approved", null); add("t3", "queued", "p3");                  // neither building → both stay
+    globalThis.fetch = (async () => Response.json([])) as typeof fetch;
+    const { builds } = (await brain.bridge()) as Record<string, any>;
+    const ids = (col: { id: string }[]) => col.map((x) => x.id).sort();
+    assert.deepEqual(ids(builds.onDeck), [trackerId("solo"), trackerId("p3"), trackerId("t3")].sort());
+    assert.deepEqual(ids(builds.building), [trackerId("base"), trackerId("t2")].sort());
+  });
   test("cached for 30 seconds", async () => {
     const { brain } = brainWith();
     let calls = 0;
