@@ -17,7 +17,7 @@ access: team
 data_class: team-note
 repo: "connordmcneely96/harbor-edge"
 issue: "https://github.com/connordmcneely96/harbor-edge/issues/67"
-pr: "https://github.com/connordmcneely96/harbor-edge/pull/72"
+pr: "https://github.com/connordmcneely96/Nexus-Prime-AI-OS/pull/46"
 spec: "[[specs/spec-2026-11-04-create-a-template-integration-module-for-nexus-prime]]"
 tags: [harbor/source, harbor/web, session/S6]
 ---
