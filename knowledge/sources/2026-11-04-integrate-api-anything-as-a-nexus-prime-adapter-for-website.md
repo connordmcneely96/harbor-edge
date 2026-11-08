@@ -17,7 +17,7 @@ access: team
 data_class: public-source
 repo: "connordmcneely96/harbor-edge"
 issue: "https://github.com/connordmcneely96/harbor-edge/issues/49"
-pr: "https://github.com/connordmcneely96/harbor-edge/pull/50"
+pr: "https://github.com/connordmcneely96/Nexus-Prime-AI-OS/pull/32"
 spec: "[[specs/spec-2026-11-04-integrate-api-anything-as-a-nexus-prime-adapter-for-website]]"
 tags: [harbor/source, harbor/web, session/S6]
 ---
