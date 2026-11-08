@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { appConfig, installApp } from "../web-theme/apply.mjs";
-import { nextEvents, blockedLine } from "../harbor-app/app.js";
+import { nextEvents, blockedLine, waitedLine } from "../harbor-app/app.js";
 import { bridgeCors } from "../src/worker.ts";
 
 describe("Harbor app install", () => {
@@ -220,4 +220,12 @@ describe("Builds board: stopped builds say so (8 Nov)", () => {
     const meta = buildMeta({ id: "H-7D6VKE", lane: "engine", repo: "o/harbor-edge", blocked: { reason: "blocked" } }, "building").filter(Boolean);
     assert.deepEqual(meta, ["H-7D6VKE", "engine lane", "harbor-edge", "builder stopped: blocked · tap for its note"]);
   });
+});
+
+test("Decide rows say how long they have waited (8 Nov)", () => {
+  const now = Date.UTC(2026, 10, 8, 7);
+  assert.equal(waitedLine(null, now), "");
+  assert.equal(waitedLine(now - 20 * 60_000, now), "");
+  assert.equal(waitedLine(now - 5 * 3_600_000, now), "waiting 5h");
+  assert.equal(waitedLine(now - 3 * 86_400_000, now), "waiting 3d");
 });

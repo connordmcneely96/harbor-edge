@@ -89,9 +89,13 @@ export function render(d, { stale = false } = {}) {
 
   const dl = $("decide-rows"); dl.replaceChildren();
   for (const x of d.decide || []) {
+    // 8 Nov: work that already merged is flagged so it can be skipped; every row says how long it has waited.
     row(dl, {
-      href: x.link ? `#/r${x.link}` : null, tag: x.kind === "spec" ? "SPEC" : x.priority || "CARD", tagClass: x.kind === "spec" ? "spec" : x.priority,
-      title: x.title || "(untitled)", meta: [x.id, x.lane ? `${x.lane} lane` : "", x.session || "", READ[x.read] || ""],
+      href: x.link ? `#/r${x.link}` : null,
+      tag: x.shipped ? "✅ SHIPPED" : x.kind === "spec" ? "SPEC" : x.priority || "CARD",
+      tagClass: x.shipped ? "merged" : x.kind === "spec" ? "spec" : x.priority,
+      title: x.title || "(untitled)",
+      meta: [x.id, x.lane ? `${x.lane} lane` : "", x.session || "", x.shipped ? `already merged as ${x.shipped.repo} #${x.shipped.pr} · skip it` : READ[x.read] || "", waitedLine(x.since)],
     });
   }
   if (!dl.children.length) empty(dl, "Queue clear ✅ Nothing waiting on you.");
@@ -150,6 +154,14 @@ export function buildMeta(x, col) {
 export function failLine(f) {
   if (!f) return "";
   return f.after && /^\d+s$/.test(f.after) && parseInt(f.after, 10) < 10 ? `builder errored after ${f.after} · check API credit` : `builder errored${f.after ? ` after ${f.after}` : ""} · tap for the log`;
+}
+
+/** "waiting 2d" for a Decide row; "" when unknown or under an hour. */
+export function waitedLine(since, now = Date.now()) {
+  if (!since) return "";
+  const h = Math.floor((now - since) / 3_600_000);
+  if (h < 1) return "";
+  return h < 48 ? `waiting ${h}h` : `waiting ${Math.floor(h / 24)}d`;
 }
 
 /** Why a build stopped and waits for a person (8 Nov). Tap opens the issue with the builder's note. */

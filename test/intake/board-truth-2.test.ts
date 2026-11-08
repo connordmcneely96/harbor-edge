@@ -139,3 +139,35 @@ describe("the 8 Nov screenshots, replayed", () => {
     assert.equal(d.review.open, 0);
   });
 });
+
+describe("Bridge Decide list (8 Nov: shipped work still waiting on a decision)", () => {
+  test("a spec for work that already merged is flagged with its PR; new work is not; each row knows how long it waited", async () => {
+    const { b, db } = brain({});
+    const put = (id: string, status: string, extra: Record<string, unknown> = {}) =>
+      db.prepare("INSERT INTO items (id, title, url, status, priority, card, sibling_of, created_at) VALUES (?,?,?,?,?,?,?,?)").run(
+        id, String(extra.title ?? id), (extra.url as string) ?? null, status, "P1", JSON.stringify({ proposal_title: extra.proposal ?? "" }), (extra.sibling_of as string) ?? null, Number(extra.at ?? Date.now()));
+    const postman = "https://x.com/i/status/1";
+    put(`url:${postman}|harbor-edge`, "promoted", { url: postman, sibling_of: `url:${postman}`, proposal: "Create a script to import and execute the Postman X API collection" });
+    db.prepare("INSERT INTO pulls (repo, pr, item_id, url, state, checks, head, updated_at) VALUES (?,?,?,?,?,?,?,?)").run("o/harbor-edge", 100, `url:${postman}|harbor-edge`, "https://github.com/o/harbor-edge/pull/100", "merged", "", "", Date.now());
+    put(`url:${postman}`, "spec", { url: postman, proposal: "Create a script to import and execute the Postman X API collection", at: Date.now() - 30 * 3_600_000 });
+    put("sprint:2026-W45:S6:1", "posted", { title: "Implement Run Ledger for NEXUS Prime" });
+    put("url:https://example.com/other", "posted", { url: "https://example.com/other", title: "Create a script to import and execute the Postman X API collection" });
+    const d = (await b.bridge()) as Record<string, any>;
+    const by = (id: string) => d.decide.find((x: any) => x.id === trackerId(id));
+    assert.deepEqual(by(`url:${postman}`).shipped, { pr: 100, repo: "harbor-edge", url: "https://github.com/o/harbor-edge/pull/100" });
+    assert.ok(Date.now() - by(`url:${postman}`).since >= 30 * 3_600_000);
+    assert.equal(by("sprint:2026-W45:S6:1").shipped, null, "the S6 stories are new work");
+    assert.equal(by("url:https://example.com/other").shipped?.pr, 100, "same title from another link is the same work");
+  });
+
+  test("Shipped holds the whole week, so the tab count equals the header", async () => {
+    const { b, db } = brain({});
+    for (let i = 0; i < 25; i++) {
+      db.prepare("INSERT INTO items (id, title, status, priority, card, issue, issue_repo, created_at) VALUES (?,?,?,?,?,?,?,?)").run(`c${i}`, `C${i}`, "promoted", "P1", "{}", i + 1, "o/harbor-edge", Date.now() - i);
+      db.prepare("INSERT INTO pulls (repo, pr, item_id, url, state, checks, head, updated_at) VALUES (?,?,?,?,?,?,?,?)").run("o/harbor-edge", 200 + i, `c${i}`, "u", "merged", "", "", Date.now() - i);
+    }
+    const d = (await b.bridge()) as Record<string, any>;
+    assert.equal(d.builds.shippedWeek, 25);
+    assert.equal(d.builds.shipped.length, 25);
+  });
+});
