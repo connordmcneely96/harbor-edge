@@ -18,7 +18,7 @@ read: page
 data_class: team-note
 repo: "connordmcneely96/harbor-edge"
 issue: "https://github.com/connordmcneely96/harbor-edge/issues/85"
-pr: "https://github.com/connordmcneely96/harbor-edge/pull/86"
+pr: "https://github.com/connordmcneely96/Nexus-Prime-AI-OS/pull/52"
 spec: "[[specs/spec-2026-11-05-integrate-grok-bot-class-educational-content-into-nexus-prim]]"
 tags: [harbor/source, harbor/web, session/S8]
 ---
