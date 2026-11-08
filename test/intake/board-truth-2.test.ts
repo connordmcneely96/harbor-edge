@@ -1,0 +1,141 @@
+// 8 Nov: the Builds tab and Bridge showed false data. H-7D6VKE sat under Building after its builder stopped as
+// `blocked`; merged PR #104 (H-68NQ2B) never reached Shipped; "Recent PRs" said "No pull requests yet". Harbor's token
+// couldn't read pull requests in the private repo and the 403 was read as "no PRs".
+import { test, describe } from "node:test";
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { IntakeBrain, builderVerdict, mainMerges, mergeFor } from "../../src/intake.ts";
+import { trackerId } from "../../src/sprints.ts";
+
+const bot = (body: string, at: string) => ({ user: { login: "claude[bot]" }, body, created_at: at, html_url: "https://github.com/o/r/issues/1#c" });
+
+// The real note from harbor-edge #103 (trimmed).
+const BLOCKED_NOTE = `**Claude finished @connordmcneely96's task in 40s** —— [View job](https://github.com/o/harbor-edge/actions/runs/42425743556)
+
+---
+### H-7D6VKE · Vendor blank-page skill: **blocked** (no network access to the source)
+
+So I made **no changes**, pushed nothing and opened no PR.
+
+Stop condition: \`blocked\`, needs approval from Connor.`;
+
+const merge = (pr: number, branch: string, title: string, date: string) => ({ sha: `m${pr}`, commit: { message: `Merge pull request #${pr} from connordmcneely96/${branch}\n\n${title}`, committer: { date } } });
+const plain = (msg: string, date: string) => ({ sha: "p", commit: { message: msg, committer: { date } } });
+
+describe("reading GitHub (8 Nov)", () => {
+  test("a builder that finishes as blocked is blocked, not building", () => {
+    const v = builderVerdict([bot(BLOCKED_NOTE, "2026-11-07T23:33:13Z")]);
+    assert.equal(v?.state, "blocked");
+    assert.equal(v?.reason, "blocked");
+    assert.equal(v?.job, "https://github.com/o/harbor-edge/actions/runs/42425743556");
+    assert.equal(builderVerdict([bot("**Claude finished @c's task in 9m**\n\nStop condition: `budget_exhausted`", "2026-11-07T23:00Z")])?.reason, "budget_exhausted");
+    assert.equal(builderVerdict([bot("**Claude finished @c's task in 2m**\n\nStop condition: `complete`", "2026-11-07T23:00Z")])?.state, "ok");
+  });
+  test("a retry that is still working clears the old verdict", () => {
+    assert.equal(builderVerdict([bot(BLOCKED_NOTE, "2026-11-07T23:33:13Z"), bot("**Claude Code is working…** <img src=x>", "2026-11-08T04:00:00Z")]), null);
+  });
+  test("merges on main are read from merge commits; other commits are skipped", () => {
+    const m = mainMerges("o/harbor-edge", [
+      merge(104, "claude/issue-102-20261107-2333", "H-68NQ2B · Nemotron 3.5 Lightning routing candidate", "2026-11-08T03:45:34Z"),
+      plain("Add import-x-api-collection.sh: run the X API Postman collection (#73)", "2026-11-07T17:59:18Z"),
+      merge(101, "h1/board-truth", "Board truth: merged builds leave Building", "2026-11-07T19:27:00Z"),
+    ]);
+    assert.deepEqual(m.map((x) => x.pr), [104, 101], "a '(#73)' in a commit title is an issue, not a merge");
+    assert.equal(m[0].url, "https://github.com/o/harbor-edge/pull/104");
+    assert.equal(mergeFor(m, 102, "H-XXXXXX")?.pr, 104, "by builder branch");
+    assert.equal(mergeFor(m, 10, "H-68NQ2B")?.pr, 104, "by tracker ID in the title");
+    assert.equal(mergeFor(m, 1, "H-NOPE00"), undefined);
+    assert.equal(mergeFor(m, 10, ""), undefined);
+  });
+});
+
+function brain(routes: Record<string, unknown>) {
+  const db = new DatabaseSync(":memory:");
+  const kv = new Map<string, unknown>();
+  const ctx = {
+    blockConcurrencyWhile: (fn: () => unknown) => fn(),
+    storage: {
+      sql: { exec: (q: string, ...a: unknown[]) => { const st = db.prepare(q); if (/^\s*SELECT/i.test(q)) return { toArray: () => st.all(...(a as never[])) }; st.run(...(a as never[])); return { toArray: () => [] }; } },
+      get: async (k: string) => kv.get(k), put: async (k: string, v: unknown) => { kv.set(k, v); }, delete: async () => {}, setAlarm: async () => {},
+    },
+  };
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+    const v = routes[url.pathname] as { __status?: number } | undefined;
+    if (v && typeof v === "object" && "__status" in v) return new Response('{"message":"Resource not accessible by personal access token"}', { status: v.__status });
+    return url.pathname in routes ? Response.json(v) : Response.json([]);
+  }) as typeof fetch;
+  const b = new IntakeBrain(ctx as never, { AGENT_ORG: "lld-team", APEX_DOMAIN: "spaces.example.com", INTAKE_GH_TOKEN: "t", INTAKE_GH_REPO: "o/harbor-edge", BUILD_REPOS: "o/harbor-edge" } as never);
+  const add = (id: string, issue: number, build: unknown = null, at = Date.now()) =>
+    db.prepare("INSERT INTO items (id, title, status, priority, card, issue, issue_repo, build, created_at) VALUES (?,?,?,?,?,?,?,?,?)").run(id, `T ${id}`, "promoted", "P1", JSON.stringify({ lane: "engine" }), issue, "o/harbor-edge", build ? JSON.stringify(build) : null, at);
+  return { b, db, add };
+}
+
+const now = () => new Date().toISOString();
+const ago = (h: number) => new Date(Date.now() - h * 3_600_000).toISOString();
+
+describe("the 8 Nov screenshots, replayed", () => {
+  test("no PR access: merged builds still reach Shipped, the blocked one says so, and the gap is named", async () => {
+    const { b, add } = brain({
+      "/repos/o/harbor-edge/pulls": { __status: 403 },
+      "/repos/o/harbor-edge/pulls/7": { __status: 403 },
+      "/repos/o/harbor-edge/commits": [
+        merge(106, "claude/638W-deck-dedup", "638W · Fix on-deck duplication on Builds board", now()),
+        merge(104, "claude/issue-102-20261107-2333", "H-68NQ2B · Nemotron 3.5 Lightning routing candidate", ago(1)),
+        merge(33, "claude/issue-30-20261102-2241", "Hume Audio Decisions", ago(24 * 5)),
+      ],
+      "/repos/o/harbor-edge/issues/102": { state: "closed", state_reason: "completed" },
+      "/repos/o/harbor-edge/issues/103": { state: "open", html_url: "https://github.com/o/harbor-edge/issues/103" },
+      "/repos/o/harbor-edge/issues/103/comments": [bot(BLOCKED_NOTE, "2026-11-07T23:33:13Z")],
+    });
+    add("nemotron", 102);
+    add("blank-page", 103);
+    // Settled as "closed as completed" by the 7 Nov sync, which couldn't see the PR: it must come back as Shipped.
+    add("hume", 30, { state: "closed", reason: "completed", at: ago(20) }, Date.now() - 5 * 86_400_000);
+    await b.syncBuilds([], true);
+    const d = (await b.bridge()) as Record<string, any>;
+    const ids = (xs: any[]) => xs.map((x) => x.id);
+    assert.deepEqual(ids(d.builds.shipped), [trackerId("nemotron"), trackerId("hume")]);
+    assert.equal(d.builds.shippedWeek, d.builds.shipped.length, "the header agrees with the column");
+    assert.equal(d.builds.shipped[0].pull.pr, 104);
+    assert.deepEqual(ids(d.builds.building), [trackerId("blank-page")]);
+    assert.equal(d.builds.building[0].blocked.reason, "blocked");
+    assert.equal(d.builds.blocked, 1);
+    assert.equal(d.builds.failed, 0);
+    assert.deepEqual(d.pulls.map((p: any) => p.pr), [106, 104, 33], "Recent PRs come from GitHub, not only Harbor's webhook records");
+    assert.equal(d.review.mergedToday, 2);
+    assert.equal(d.review.open, null, "open PRs can't be seen without PR access, so no number is shown");
+    assert.match(d.github.line, /can't read pull requests in harbor-edge \(403\)/);
+  });
+
+  test("a blocked build frees its lane; it is announced once; a retry puts it back to building", async () => {
+    const routes: Record<string, unknown> = {
+      "/repos/o/harbor-edge/issues": [{ number: 103 }],
+      "/repos/o/harbor-edge/issues/103": { state: "open", html_url: "u" },
+      "/repos/o/harbor-edge/issues/103/comments": [bot(BLOCKED_NOTE, "2026-11-07T23:33:13Z")],
+    };
+    const { b, add } = brain(routes);
+    add("blank-page", 103);
+    const lanes = () => (b as unknown as { openInLane: (l: string) => Promise<number> }).openInLane("engine");
+    assert.equal(await lanes(), 1);
+    assert.equal((await b.syncBuilds([], true)).fixed, 1);
+    assert.equal(await lanes(), 0, "a stopped build doesn't hold a lane slot");
+    assert.equal((await b.syncBuilds([], true)).fixed, 0, "announced once");
+    routes["/repos/o/harbor-edge/issues/103/comments"] = [bot(BLOCKED_NOTE, "2026-11-07T23:33:13Z"), bot("**Claude Code is working…**", "2026-11-08T04:00:00Z")];
+    await b.syncBuilds([], true);
+    const d = (await b.bridge()) as Record<string, any>;
+    assert.equal(d.builds.building[0].blocked, null, "retrying: building again");
+  });
+
+  test("with PR access, nothing changes: PRs come from the PR list and no warning shows", async () => {
+    const { b, add } = brain({
+      "/repos/o/harbor-edge/pulls": [{ number: 104, title: "x", html_url: "https://github.com/o/harbor-edge/pull/104", body: "Closes #102", state: "closed", merged_at: now(), head: { ref: "claude/issue-102-x", sha: "s" } }],
+    });
+    add("nemotron", 102);
+    await b.syncBuilds([], true);
+    const d = (await b.bridge()) as Record<string, any>;
+    assert.deepEqual(d.builds.shipped.map((x: any) => x.id), [trackerId("nemotron")]);
+    assert.equal(d.github.line, null);
+    assert.equal(d.review.open, 0);
+  });
+});

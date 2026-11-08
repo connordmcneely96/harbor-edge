@@ -135,3 +135,7 @@ h1.brandline{margin:0}
 .failbar{margin:0;padding:10px 12px;border-color:var(--danger);color:var(--danger);font-weight:600;font-size:14px}
 .failbar[hidden]{display:none}
 .tabs .badge.fail{background:var(--danger);color:var(--ground)}
+/* 8 Nov: a build that stopped and waits for a person (blocked, budget used, finished without a PR) */
+.row .tag.blocked{background:var(--lamp);color:var(--ground)}
+.row:has(.tag.blocked){border-left-color:var(--lamp)!important}
+.failbar.warn{border-color:var(--lamp);color:var(--lamp)}

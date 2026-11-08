@@ -66,7 +66,7 @@ export function render(d, { stale = false } = {}) {
   set("m-runs-s", runs == null ? " " : "building");
   set("m-spend", money(d.spend?.usd));
   $("m-spend-bar").style.width = d.spend?.cap ? `${Math.min(100, (100 * d.spend.usd) / d.spend.cap).toFixed(0)}%` : "0";
-  set("m-review", d.review ? String(d.review.open) : "—");
+  set("m-review", d.review?.open == null ? "—" : String(d.review.open)); // null = Harbor can't see open PRs (8 Nov)
   set("m-review-s", d.review ? `${d.review.mergedToday} merged today` : " ");
 
   const [first, second] = nextEvents();
@@ -78,8 +78,9 @@ export function render(d, { stale = false } = {}) {
   set("n-ana-v", d.spend ? `${money(d.spend.usd)} / ${money(d.spend.cap)}` : "—");
   set("n-ana-s", "AI spend this week");
   const b = d.building || [];
-  const fails = d.builds?.failed || 0;
-  set("n-flow-v", fails ? `⚠ ${fails} failed` : b.length ? `🛠 ${b.length} in flight` : "Nothing building");
+  const fails = d.builds?.failed || 0, stuck = d.builds?.blocked || 0;
+  const working = b.filter((x) => !x.failed && !x.blocked).length;
+  set("n-flow-v", fails ? `⚠ ${fails} failed` : stuck ? `⏸ ${stuck} need${stuck === 1 ? "s" : ""} you` : working ? `🛠 ${working} in flight` : "Nothing building");
   set("n-flow-s", b[0] ? `${b[0].id} · ${b[0].lane || "engine"}` : d.queue?.queued ? `${d.queue.queued} waiting` : " ");
 
   set("g-queue", d.queue ? `${d.queue.cards + d.queue.specs} waiting` : "—");
@@ -97,7 +98,7 @@ export function render(d, { stale = false } = {}) {
 
   const bl = $("building-rows"); bl.replaceChildren();
   for (const x of b) {
-    row(bl, { href: x.failed ? x.failed.job || x.issue : buildHref(x), tag: x.failed ? "⚠ FAILED" : x.pull ? "REVIEW" : "🛠", tagClass: x.failed ? "fail" : x.pull ? "open" : "", title: x.title, meta: [x.id, x.lane ? `${x.lane} lane` : "", x.failed ? failLine(x.failed) : ""] });
+    row(bl, { href: x.failed ? x.failed.job || x.issue : x.blocked ? x.issue || buildHref(x) : buildHref(x), tag: x.failed ? "⚠ FAILED" : x.blocked ? "⏸ NEEDS YOU" : x.pull ? "REVIEW" : "🛠", tagClass: x.failed ? "fail" : x.blocked ? "blocked" : x.pull ? "open" : "", title: x.title, meta: [x.id, x.lane ? `${x.lane} lane` : "", x.failed ? failLine(x.failed) : x.blocked ? blockedLine(x.blocked) : ""] });
   }
   if (!bl.children.length) empty(bl, d.queue?.queued ? `Nothing building. ${d.queue.queued} queued for a lane.` : "Nothing building.");
   const pl = $("pull-rows"); pl.replaceChildren();
@@ -110,6 +111,7 @@ export function render(d, { stale = false } = {}) {
   }
   if (!sl.children.length) empty(sl, "No AI spend recorded this week.");
   set("deploy-line", d.deploy?.line || "");
+  set("github-line", d.github?.line || "");
   set("sprints-line", d.sprints?.line || "");
   set("asof", `${stale ? "Offline · " : ""}as of ${hhmm(new Date(d.at))}${d.you ? ` · ${d.you}` : ""}`);
   $("app").setAttribute("aria-busy", "false");
@@ -139,6 +141,7 @@ export function buildMeta(x, col) {
     col === "review" && x.pull?.checks ? CHECK[x.pull.checks] || x.pull.checks : "",
     col === "onDeck" ? (x.waiting === "lane" ? "waiting for a lane" : "dispatching") : "",
     col === "building" && x.failed ? failLine(x.failed) : "",
+    col === "building" && !x.failed && x.blocked ? blockedLine(x.blocked) : "",
     col === "shipped" && x.pull?.at ? `merged ${ago(x.pull.at)}` : "",
   ];
 }
@@ -147,6 +150,14 @@ export function buildMeta(x, col) {
 export function failLine(f) {
   if (!f) return "";
   return f.after && /^\d+s$/.test(f.after) && parseInt(f.after, 10) < 10 ? `builder errored after ${f.after} · check API credit` : `builder errored${f.after ? ` after ${f.after}` : ""} · tap for the log`;
+}
+
+/** Why a build stopped and waits for a person (8 Nov). Tap opens the issue with the builder's note. */
+export function blockedLine(bk) {
+  if (!bk) return "";
+  if (bk.reason === "no_pr") return "builder finished, no PR · tap for its note";
+  if (bk.reason === "budget_exhausted") return "builder used its budget · tap for its note";
+  return "builder stopped: blocked · tap for its note";
 }
 
 /** "+2 since you last looked", from this browser's last count. Never negative; first visit says nothing. */
@@ -170,10 +181,13 @@ function renderBuilds(d, { stale = false } = {}) {
     set(`c-${col}`, b ? String(items.length) : "—");
     for (const x of items) {
       const f = col === "building" && x.failed;
-      row(list, { href: f ? x.failed.job || x.issue || buildHref(x) : buildHref(x), tag: f ? "⚠ FAILED" : x.priority || "CARD", tagClass: f ? "fail" : col === "shipped" ? "merged" : x.priority, title: x.title || "(untitled)", meta: buildMeta(x, col) });
+      const bk = col === "building" && !f && x.blocked;
+      row(list, { href: f ? x.failed.job || x.issue || buildHref(x) : bk ? x.issue || buildHref(x) : buildHref(x), tag: f ? "⚠ FAILED" : bk ? "⏸ NEEDS YOU" : x.priority || "CARD", tagClass: f ? "fail" : bk ? "blocked" : col === "shipped" ? "merged" : x.priority, title: x.title || "(untitled)", meta: buildMeta(x, col) });
       list.lastElementChild.firstElementChild.classList.add(`s-${col}`);
     }
-    if (!items.length) empty(list, b ? empties[col] : "Update Harbor (Deploy Harbor → harbor) to see this column.");
+    // Without PR access Harbor can't see open PRs: say so instead of a cheerful "nothing waiting" (8 Nov).
+    const blindReview = col === "review" && d.review && d.review.open == null;
+    if (!items.length) empty(list, !b ? "Update Harbor (Deploy Harbor → harbor) to see this column." : blindReview ? "Can't see open PRs yet. Harbor's GitHub token needs Pull requests: Read." : empties[col]);
   }
   const week = b ? b.shippedWeek : null;
   set("b-week", week == null ? "—" : String(week));
@@ -185,15 +199,24 @@ function renderBuilds(d, { stale = false } = {}) {
   set("b-new", fresh || (week ? "Nice work, crew." : " "));
   $("b-week").classList.toggle("pop", !!fresh && !$("builds").hidden);
   const badge = $("tab-badge");
-  const review = b?.review?.length || 0, failed = b?.failed || 0;
+  const review = b?.review?.length || 0, failed = b?.failed || 0, blocked = b?.blocked || 0;
   if (badge) {
-    badge.hidden = !review && !failed;
-    badge.textContent = failed ? `!${failed}` : review ? String(review) : "";
+    badge.hidden = !review && !failed && !blocked;
+    badge.textContent = failed ? `!${failed}` : blocked ? `!${blocked}` : review ? String(review) : "";
     badge.classList.toggle("fail", !!failed);
-    badge.setAttribute("aria-label", failed ? `${failed} build${failed === 1 ? "" : "s"} failed` : `${review} in review`);
+    badge.setAttribute("aria-label", failed ? `${failed} build${failed === 1 ? "" : "s"} failed` : blocked ? `${blocked} build${blocked === 1 ? "" : "s"} need you` : `${review} in review`);
   }
   const alertRow = $("b-alert");
-  if (alertRow) { alertRow.hidden = !failed; alertRow.textContent = failed ? `⚠ ${failed} build${failed === 1 ? "" : "s"} failed. Tap a red card for the log; comment @claude on its issue to retry.` : ""; }
+  if (alertRow) {
+    const lines = [
+      failed ? `⚠ ${failed} build${failed === 1 ? "" : "s"} failed. Tap a red card for the log; comment @claude on its issue to retry.` : "",
+      blocked ? `⏸ ${blocked} build${blocked === 1 ? "" : "s"} stopped and need${blocked === 1 ? "s" : ""} you. Tap the amber card, read the builder's note, then comment @claude to retry or close the issue.` : "",
+      d.github?.line || "",
+    ].filter(Boolean);
+    alertRow.hidden = !lines.length;
+    alertRow.textContent = lines.join(" ");
+    alertRow.classList.toggle("warn", !failed && !!lines.length);
+  }
   if (!$("builds").hidden && week != null && !stale) { try { localStorage.setItem(SEEN, String(week)); } catch { /* fine */ } }
   set("b-asof", $("asof")?.textContent || "");
   $("builds").setAttribute("aria-busy", "false");
