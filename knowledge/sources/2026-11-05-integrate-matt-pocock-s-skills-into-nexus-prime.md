@@ -6,7 +6,7 @@ url: "https://github.com/mattpocock/skills"
 source: web
 author: "github.com"
 captured: 2026-11-05
-status: building
+status: built
 priority: P0
 wsjf: 10.8
 session: "[[S6]]"
@@ -18,7 +18,7 @@ read: page
 data_class: team-note
 repo: "connordmcneely96/harbor-edge"
 issue: "https://github.com/connordmcneely96/harbor-edge/issues/97"
-pr: ""
+pr: "https://github.com/connordmcneely96/harbor-edge/pull/99"
 spec: "[[specs/spec-2026-11-05-integrate-matt-pocock-s-skills-into-nexus-prime]]"
 tags: [harbor/source, harbor/web, session/S6]
 ---
