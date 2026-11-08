@@ -18,7 +18,7 @@ read: page
 data_class: public-source
 repo: "connordmcneely96/harbor-edge"
 issue: "https://github.com/connordmcneely96/harbor-edge/issues/102"
-pr: "https://github.com/connordmcneely96/harbor-edge/pull/104"
+pr: "https://github.com/connordmcneely96/Nexus-Prime-AI-OS/pull/60"
 spec: "[[specs/spec-2026-11-05-integrate-nvidia-nemo-tools-into-nexus-prime-for-model-routi]]"
 tags: [harbor/source, harbor/web, session/S8]
 ---
