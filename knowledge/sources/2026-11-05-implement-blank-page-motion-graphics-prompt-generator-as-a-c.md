@@ -18,7 +18,7 @@ read: page
 data_class: team-note
 repo: "connordmcneely96/harbor-edge"
 issue: "https://github.com/connordmcneely96/harbor-edge/issues/103"
-pr: "https://github.com/connordmcneely96/harbor-edge/pull/107"
+pr: "https://github.com/connordmcneely96/Nexus-Prime-AI-OS/pull/61"
 spec: "[[specs/spec-2026-11-05-implement-blank-page-motion-graphics-prompt-generator-as-a-c]]"
 tags: [harbor/source, harbor/web, session/S8]
 ---
