@@ -156,6 +156,17 @@ export function builderVerdict(comments: BuilderComment[]): BuilderVerdict {
   };
 }
 
+/** Keys that say two items are the same work: base card ID (siblings share it), source URL, normalized title. */
+export function decideKeys(r: Record<string, unknown>): string[] {
+  let proposal = "";
+  try { proposal = String((JSON.parse(String(r.card ?? "{}")) as { proposal_title?: string }).proposal_title ?? ""); } catch { /* not JSON */ }
+  const norm = (t: string) => t.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  const keys = [`id:${String(r.sibling_of || r.id).split("|")[0]}`];
+  if (r.url) keys.push(`url:${String(r.url)}`);
+  for (const t of [proposal, String(r.title ?? "")]) if (norm(t).length >= 12) keys.push(`t:${norm(t)}`);
+  return keys;
+}
+
 /** A PR merged into the default branch, read from its merge commit (8 Nov). Needs only Contents: read. */
 export type MainMerge = { pr: number; branch: string; title: string; at: number; url: string };
 type MergeCommit = { sha?: string; commit?: { message?: string; committer?: { date?: string } | null } };
@@ -1931,9 +1942,20 @@ export class IntakeBrain extends DurableObject<Env> {
         issue: r.issue ? `https://github.com/${String(r.issue_repo ?? this.repo())}/issues/${r.issue}` : null,
       };
     };
+    // 8 Nov: a card or spec whose work already merged (same source, same base card, or same title as a shipped build)
+    // is flagged with that PR instead of sitting in Decide as if it were new work. Flagged, never hidden: a person skips it.
+    const shippedBy = new Map<string, { pr: number; repo: string; url: string }>();
+    for (const r of q("SELECT i.id, i.url, i.title, i.card, i.sibling_of, p.pr, p.repo, p.url AS pr_url FROM items i JOIN pulls p ON p.item_id = i.id WHERE p.state = 'merged'")) {
+      const hit = { pr: Number(r.pr), repo: String(r.repo).split("/")[1], url: String(r.pr_url) };
+      for (const k of decideKeys(r)) if (!shippedBy.has(k)) shippedBy.set(k, hit);
+    }
+    const waiting = (r: Record<string, unknown>) => {
+      const k = decideKeys(r).find((x) => shippedBy.has(x));
+      return { since: Number(r.created_at) || null, shipped: k ? shippedBy.get(k)! : null };
+    };
     const decide = [
-      ...q("SELECT * FROM items WHERE status = 'spec' ORDER BY created_at DESC LIMIT 8").map((r) => ({ kind: "spec", ...item(r) })),
-      ...q("SELECT * FROM items WHERE status = 'posted' ORDER BY wsjf DESC, created_at DESC LIMIT 12").map((r) => ({ kind: "card", ...item(r) })),
+      ...q("SELECT * FROM items WHERE status = 'spec' ORDER BY created_at DESC LIMIT 8").map((r) => ({ kind: "spec", ...item(r), ...waiting(r) })),
+      ...q("SELECT * FROM items WHERE status = 'posted' ORDER BY wsjf DESC, created_at DESC LIMIT 12").map((r) => ({ kind: "card", ...item(r), ...waiting(r) })),
     ];
     const builds = this.buildsBoard(q, item);
     // In flight = building or in review, failures first; merged and abandoned builds are not "building" (638V).
@@ -2011,7 +2033,8 @@ export class IntakeBrain extends DurableObject<Env> {
       .filter((r) => !promotedBases.has(String(r.sibling_of ?? r.id)))
       .map((r) => ({ ...card(r), waiting: r.status === "queued" ? "lane" : "dispatch" }));
     const shippedAll = live.filter((b) => b.pull?.state === "merged" && (b.pull.at ?? 0) > week).sort((a, b) => (b.pull!.at ?? 0) - (a.pull!.at ?? 0));
-    const shipped = shippedAll.slice(0, 20);
+    // The whole week, so the Shipped tab count and the header always agree (8 Nov: header 30, tab 20).
+    const shipped = shippedAll;
     // Building = issue still open and no PR in review or merged (a PR closed without merging means it's being reworked).
     // Failed first, then blocked (waiting on a person), then the ones an agent is really working on.
     const rank = (b: { failed: unknown; blocked: unknown }) => (b.failed ? 2 : b.blocked ? 1 : 0);
