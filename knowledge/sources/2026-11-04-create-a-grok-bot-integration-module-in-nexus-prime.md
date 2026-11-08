@@ -17,7 +17,7 @@ access: team
 data_class: team-note
 repo: "connordmcneely96/harbor-edge"
 issue: "https://github.com/connordmcneely96/harbor-edge/issues/63"
-pr: "https://github.com/connordmcneely96/harbor-edge/pull/65"
+pr: "https://github.com/connordmcneely96/Nexus-Prime-AI-OS/pull/41"
 spec: "[[specs/spec-2026-11-04-create-a-grok-bot-integration-module-in-nexus-prime]]"
 tags: [harbor/source, harbor/web, session/S6]
 ---
