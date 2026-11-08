@@ -17,7 +17,7 @@ access: team
 data_class: team-note
 repo: "connordmcneely96/harbor-edge"
 issue: "https://github.com/connordmcneely96/harbor-edge/issues/45"
-pr: "https://github.com/connordmcneely96/harbor-edge/pull/47"
+pr: "https://github.com/connordmcneely96/Nexus-Prime-AI-OS/pull/30"
 spec: "[[specs/spec-2026-11-03-integrate-reverse-engineering-and-software-recreation-capabi]]"
 tags: [harbor/source, harbor/web, session/S8]
 ---
