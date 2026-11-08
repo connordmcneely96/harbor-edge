@@ -92,10 +92,11 @@ export function render(d, { stale = false } = {}) {
     // 8 Nov: work that already merged is flagged so it can be skipped; every row says how long it has waited.
     row(dl, {
       href: x.link ? `#/r${x.link}` : null,
-      tag: x.shipped ? "✅ SHIPPED" : x.kind === "spec" ? "SPEC" : x.priority || "CARD",
-      tagClass: x.shipped ? "merged" : x.kind === "spec" ? "spec" : x.priority,
+      // Earlier work from the same link is shown as context, not as a reason to skip (Connor, 8 Nov: keep the Postman card).
+      tag: x.kind === "spec" ? "SPEC" : x.priority || "CARD",
+      tagClass: x.kind === "spec" ? "spec" : x.priority,
       title: x.title || "(untitled)",
-      meta: [x.id, x.lane ? `${x.lane} lane` : "", x.session || "", x.shipped ? `already merged as ${x.shipped.repo} #${x.shipped.pr} · skip it` : READ[x.read] || "", waitedLine(x.since)],
+      meta: [x.id, x.lane ? `${x.lane} lane` : "", x.session || "", x.shipped ? `↻ part built in ${x.shipped.repo} #${x.shipped.pr}` : READ[x.read] || "", waitedLine(x.since)],
     });
   }
   if (!dl.children.length) empty(dl, "Queue clear ✅ Nothing waiting on you.");
