@@ -6,7 +6,7 @@ url: "https://github.com/storytold/craft-anything"
 source: web
 author: "github.com"
 captured: 2026-11-03
-status: building
+status: built
 priority: P1
 wsjf: 7.8
 session: "[[S8]]"
@@ -17,7 +17,7 @@ access: team
 data_class: team-note
 repo: "connordmcneely96/harbor-edge"
 issue: "https://github.com/connordmcneely96/harbor-edge/issues/45"
-pr: ""
+pr: "https://github.com/connordmcneely96/harbor-edge/pull/47"
 spec: "[[specs/spec-2026-11-03-integrate-reverse-engineering-and-software-recreation-capabi]]"
 tags: [harbor/source, harbor/web, session/S8]
 ---
