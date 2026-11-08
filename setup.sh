@@ -3556,6 +3556,24 @@ export class IntakeBrain extends DurableObject<Env> {
         if (m) { sql("UPDATE pulls SET state = 'merged', updated_at = ? WHERE repo = ? AND pr = ?", m.at || Date.now(), p.repo, p.pr); tally.fixed++; freed = true; }
       }
     }
+    // A person's own PR whose title starts with a waiting card's tracker ID ("H-44PKCG · …") ships that card when it
+    // merges, link and all (8 Nov). The merge is the person's approval, so no spec ✅ and no builder run are needed.
+    const waitingRows = sql("SELECT * FROM items WHERE status IN ('posted','spec','approved','queued') ORDER BY created_at DESC LIMIT 100");
+    if (waitingRows.length) {
+      for (const repo of this.buildRepos()) if (!mergeState.has(repo)) await mergesPage(repo).catch(() => false);
+      for (const r of waitingRows) {
+        const t = trackerId(String(r.id));
+        for (const repo of this.buildRepos()) {
+          const m = (mergeState.get(repo)?.list ?? []).find((x) => x.title.startsWith(`${t} `) || x.title.startsWith(`${t}:`));
+          if (!m) continue;
+          sql("UPDATE items SET status = 'promoted', issue_repo = COALESCE(issue_repo, ?), approved_by = COALESCE(approved_by, ?) WHERE id = ?", repo, `merged ${repo.split("/")[1]} #${m.pr}`, r.id);
+          await recordPull(r, repo, fromMerge(m), "merged");
+          freed = true;
+          if (r.space_id && r.root_id) await this.say(String(r.space_id), String(r.root_id), `✅ Shipped: ${repo.split("/")[1]} [#${m.pr}](${m.url}) carries this card's ID and merged. · ID \`${t}\``).catch(() => {});
+          break;
+        }
+      }
+    }
     // What the Bridge shows as "Recent PRs" and whether Harbor can see pull requests, per build repo (8 Nov).
     const recent: Record<string, MainMerge[]> = {};
     for (const repo of this.buildRepos()) {

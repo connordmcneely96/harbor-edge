@@ -171,3 +171,23 @@ describe("Bridge Decide list (8 Nov: shipped work still waiting on a decision)",
     assert.equal(d.builds.shipped.length, 25);
   });
 });
+
+describe("a person's PR ships a waiting card by its tracker ID (8 Nov: keep the Postman card)", () => {
+  test("H-44PKCG waits as a spec; a merged PR titled 'H-44PKCG · …' moves it to Shipped with its link", async () => {
+    const postman = "https://postman.com/xapidevelopers/x-api-public-workspace/collection/34902927-2efc5689-99c6-4ab6-8091-996f35c2fd80";
+    const id = `url:${postman}`;
+    assert.equal(trackerId(id), "H-44PKCG");
+    const { b, db } = brain({
+      "/repos/o/harbor-edge/commits": [merge(111, "claude/H-44PKCG-x-api-live-run", "H-44PKCG · X API collection: manual live run workflow", now())],
+    });
+    db.prepare("INSERT INTO items (id, title, url, status, priority, card, created_at) VALUES (?,?,?,?,?,?,?)").run(id, "Create a script to import and execute the Postman X API collection", postman, "spec", "P0", "{}", Date.now() - 86_400_000);
+    db.prepare("INSERT INTO items (id, title, url, status, priority, card, created_at) VALUES (?,?,?,?,?,?,?)").run("sprint:2026-W45:S6:1", "Implement Run Ledger for NEXUS Prime", null, "posted", "P0", "{}", Date.now());
+    await b.syncBuilds([], true);
+    const d = (await b.bridge()) as Record<string, any>;
+    assert.ok(!d.decide.some((x: any) => x.id === "H-44PKCG"), "no longer waiting on a decision");
+    assert.ok(d.decide.some((x: any) => x.id === trackerId("sprint:2026-W45:S6:1")), "other cards untouched");
+    const s = d.builds.shipped.find((x: any) => x.id === "H-44PKCG");
+    assert.equal(s?.pull?.pr, 111);
+    assert.equal(db.prepare("SELECT url FROM items WHERE id = ?").get(id)?.url, postman, "the link stays on the card");
+  });
+});
