@@ -8,7 +8,7 @@ Add it to `BUILD_REPOS` in `harbor.config.env` as `owner/repo`, comma-separated.
 
 ## 2. Let Harbor's token reach it
 
-The `INTAKE_GH_TOKEN` fine-grained token must include this repo, with **Issues: read and write** and **Contents: read** (Contents is used to check step 3). Edit it at GitHub → Settings → Developer settings → Fine-grained tokens. Use a token owned by a person with write access. The builder only runs for issues from owners, members and collaborators.
+The `INTAKE_GH_TOKEN` fine-grained token must include this repo, with **Issues: read and write**, **Contents: read** (Contents is used to check step 3) and **Pull requests: read** (the Builds board and Bridge read PRs from GitHub; without it, Shipped falls back to merges on main and open PRs can't be seen, and the Bridge says so). Edit it at GitHub → Settings → Developer settings → Fine-grained tokens. Use a token owned by a person with write access. The builder only runs for issues from owners, members and collaborators.
 
 ## 3. Add the builder workflow
 

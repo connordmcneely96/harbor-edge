@@ -74,6 +74,7 @@
     <h2 id="h-spend">Spend this week</h2>
     <ol class="rows" id="spend-rows"></ol>
     <p class="hint" id="deploy-line"></p>
+    <p class="hint" id="github-line"></p>
     <p class="hint" id="sprints-line"></p>
   </section>
 
@@ -107,7 +108,7 @@
 
   <div class="board" id="board">
     <section class="col s-onDeck" id="col-onDeck" aria-labelledby="hc-onDeck"><h2 id="hc-onDeck">On deck</h2><p class="hint">Approved. Waiting for a free lane, then it builds.</p><ol class="rows" id="r-onDeck"></ol></section>
-    <section class="col s-building" id="col-building" aria-labelledby="hc-building"><h2 id="hc-building">Building</h2><p class="hint">An agent has the issue. No PR yet. Red means the builder errored.</p><ol class="rows" id="r-building"></ol></section>
+    <section class="col s-building" id="col-building" aria-labelledby="hc-building"><h2 id="hc-building">Building</h2><p class="hint">An agent has the issue. No PR yet. Red means the builder errored. Amber means it stopped and needs you.</p><ol class="rows" id="r-building"></ol></section>
     <section class="col s-review" id="col-review" aria-labelledby="hc-review"><h2 id="hc-review">In review</h2><p class="hint">PR open. A person reviews and merges.</p><ol class="rows" id="r-review"></ol></section>
     <section class="col s-shipped" id="col-shipped" aria-labelledby="hc-shipped"><h2 id="hc-shipped">Shipped</h2><p class="hint">Merged in the last 7 days.</p><ol class="rows" id="r-shipped"></ol></section>
   </div>

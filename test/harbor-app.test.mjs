@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { appConfig, installApp } from "../web-theme/apply.mjs";
-import { nextEvents } from "../harbor-app/app.js";
+import { nextEvents, blockedLine } from "../harbor-app/app.js";
 import { bridgeCors } from "../src/worker.ts";
 
 describe("Harbor app install", () => {
@@ -209,5 +209,15 @@ describe("Phone fit round 2 (638X)", () => {
   });
   test("the search shortcut hint can't spill off a phone screen", () => {
     assert.match(css, /\.spaces-header-search kbd \{ display: none/);
+  });
+});
+
+describe("Builds board: stopped builds say so (8 Nov)", () => {
+  test("a blocked build reads as waiting on a person, not as building", () => {
+    assert.equal(blockedLine({ reason: "blocked" }), "builder stopped: blocked · tap for its note");
+    assert.equal(blockedLine({ reason: "no_pr" }), "builder finished, no PR · tap for its note");
+    assert.equal(blockedLine(null), "");
+    const meta = buildMeta({ id: "H-7D6VKE", lane: "engine", repo: "o/harbor-edge", blocked: { reason: "blocked" } }, "building").filter(Boolean);
+    assert.deepEqual(meta, ["H-7D6VKE", "engine lane", "harbor-edge", "builder stopped: blocked · tap for its note"]);
   });
 });

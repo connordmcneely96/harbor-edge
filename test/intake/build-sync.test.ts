@@ -49,6 +49,8 @@ function brain(routes: Record<string, unknown>) {
     const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
     const key = url.pathname;
     seen.push(key);
+    const v = routes[key] as { __status?: number } | undefined;
+    if (v && typeof v === "object" && "__status" in v) return new Response('{"message":"Resource not accessible by personal access token"}', { status: v.__status });
     return key in routes ? Response.json(routes[key]) : Response.json([]);
   }) as typeof fetch;
   const b = new IntakeBrain(ctx as never, { AGENT_ORG: "lld-team", APEX_DOMAIN: "spaces.example.com", INTAKE_GH_TOKEN: "t", INTAKE_GH_REPO: "o/harbor-edge", BUILD_REPOS: "o/harbor-edge,o/nexus" } as never);
@@ -69,14 +71,15 @@ describe("syncBuilds (638V)", () => {
     });
     add("merged", 87); add("failed", 74); add("dropped", 57); add("fine", 50, "o/nexus");
     const tally = await b.syncBuilds([], true);
-    assert.deepEqual(tally, { checked: 4, fixed: 3, failed: 1 });
+    // "fine" finished with its issue open and no PR: since 8 Nov that is a stopped build (needs a person), not one in progress.
+    assert.deepEqual(tally, { checked: 4, fixed: 4, failed: 1 });
     const { builds } = (await b.bridge()) as Record<string, any>;
     assert.deepEqual(builds.shipped.map((x: any) => x.id), [trackerId("merged")]);
     assert.equal(builds.building[0].id, trackerId("failed"), "failures sort first");
     assert.equal(builds.building[0].failed.job, "https://github.com/o/harbor-edge/actions/runs/1");
     assert.equal(builds.failed, 1);
     assert.ok(!builds.building.some((x: any) => x.id === trackerId("dropped")), "an issue closed without a PR leaves the board");
-    assert.ok(builds.building.some((x: any) => x.id === trackerId("fine") && !x.failed));
+    assert.ok(builds.building.some((x: any) => x.id === trackerId("fine") && !x.failed && x.blocked?.reason === "no_pr"));
   });
   test("a failure is announced once, not on every sync", async () => {
     const { b, add, seen } = brain({
