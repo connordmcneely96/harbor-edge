@@ -17,7 +17,7 @@ access: team
 data_class: team-note
 repo: "connordmcneely96/harbor-edge"
 issue: "https://github.com/connordmcneely96/harbor-edge/issues/55"
-pr: "https://github.com/connordmcneely96/harbor-edge/pull/56"
+pr: "https://github.com/connordmcneely96/Nexus-Prime-AI-OS/pull/34"
 spec: "[[specs/spec-2026-11-04-integrate-scrapling-as-a-data-extraction-tool-for-nexus-prim]]"
 tags: [harbor/source, harbor/web, session/S6]
 ---
