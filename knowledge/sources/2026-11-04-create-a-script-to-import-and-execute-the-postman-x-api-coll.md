@@ -6,7 +6,7 @@ url: "https://postman.com/xapidevelopers/x-api-public-workspace/collection/34902
 source: web
 author: "postman.com"
 captured: 2026-11-04
-status: building
+status: built
 priority: P0
 wsjf: 9.3
 session: "[[S6]]"
@@ -17,7 +17,7 @@ access: team
 data_class: team-note
 repo: "connordmcneely96/harbor-edge"
 issue: "https://github.com/connordmcneely96/harbor-edge/issues/73"
-pr: ""
+pr: "https://github.com/connordmcneely96/harbor-edge/pull/100"
 spec: "[[specs/spec-2026-11-04-create-a-script-to-import-and-execute-the-postman-x-api-coll]]"
 tags: [harbor/source, harbor/web, session/S6]
 ---
