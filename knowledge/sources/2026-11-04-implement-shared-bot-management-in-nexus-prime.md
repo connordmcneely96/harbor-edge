@@ -6,7 +6,7 @@ url: "https://docs.x.ai/grok-bot/team-bots"
 source: web
 author: "docs.x.ai"
 captured: 2026-11-04
-status: building
+status: built
 priority: P0
 wsjf: 10
 session: "[[S6]]"
@@ -17,7 +17,7 @@ access: team
 data_class: team-note
 repo: "connordmcneely96/harbor-edge"
 issue: "https://github.com/connordmcneely96/harbor-edge/issues/59"
-pr: ""
+pr: "https://github.com/connordmcneely96/harbor-edge/pull/60"
 spec: "[[specs/spec-2026-11-04-implement-shared-bot-management-in-nexus-prime]]"
 tags: [harbor/source, harbor/web, session/S6]
 ---
