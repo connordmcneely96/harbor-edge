@@ -59,3 +59,16 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+# Vendored skill: StewdioAI/blank-page (H-7D6VKE)
+
+| | |
+|---|---|
+| Source | https://github.com/StewdioAI/blank-page (`skills/blank-page/`) |
+| Pinned commit | `cd42b37fa7cd0a5550e51f45cc8f82f63377b98c` (4 Nov 2026) |
+| Copied | 8 Nov 2026 for H-7D6VKE (issue #103). Byte-identical to the pinned commit. `LICENSE` is the repo-root MIT license (Copyright (c) 2026 Cekura, Inc.), copied into the folder |
+| Install | Committed folder only. Nothing in `setup.sh`, the Worker build or the workflows installs, fetches or runs it. `scripts/find_refs.py` is upstream's reference finder (curl, ffmpeg); nothing in Harbor runs it |
+
+**Do not edit this folder.** To update it, copy again from a newer commit and change the pin above in the same PR.
+
+Use: turning a one-line motion / design brief into a full prompt with references and beats. It is a writing method, not a Harbor capability; registry, adapter and agent wiring are out of scope (issue #103).
