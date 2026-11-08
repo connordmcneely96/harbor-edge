@@ -79,7 +79,9 @@ jobs:
           INTAKE_GH_TOKEN: ${{ secrets.INTAKE_GH_TOKEN }}
           X_CLIENT_SECRET: ${{ secrets.X_CLIENT_SECRET }}
           GOOGLE_SA_JSON: ${{ secrets.GOOGLE_SA_JSON }}
-          GITHUB_WEBHOOK_SECRET: ${{ secrets.GITHUB_WEBHOOK_SECRET }}
+          # GitHub refuses secret names starting with GITHUB_, so the repo secret is HARBOR_WEBHOOK_SECRET.
+          # The Worker still reads it as GITHUB_WEBHOOK_SECRET (8 Nov).
+          GITHUB_WEBHOOK_SECRET: ${{ secrets.HARBOR_WEBHOOK_SECRET }}
           CF_AIG_TOKEN: ${{ secrets.CF_AIG_TOKEN }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}

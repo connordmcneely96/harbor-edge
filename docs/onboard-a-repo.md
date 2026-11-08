@@ -28,7 +28,7 @@ In Settings → Webhooks → Add webhook:
 
 - Payload URL: `https://<your harbor domain>/_github/hook`
 - Content type: `application/json`
-- Secret: the same value as the `GITHUB_WEBHOOK_SECRET` repo secret in harbor-edge
+- Secret: the same value as the `HARBOR_WEBHOOK_SECRET` repo secret in harbor-edge (GitHub refuses secret names that start with `GITHUB_`; the Worker reads it as `GITHUB_WEBHOOK_SECRET`)
 - Events: **Issues**, **Pull requests**, **Check suites** and **Workflow runs**
 
 ## Use it
