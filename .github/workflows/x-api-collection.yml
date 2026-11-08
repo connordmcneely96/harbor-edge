@@ -1,0 +1,85 @@
+# H-44PKCG · Runs the X API Postman collection for real and keeps the run ledger.
+# Source: https://postman.com/xapidevelopers/x-api-public-workspace/collection/34902927-2efc5689-99c6-4ab6-8091-996f35c2fd80
+# Script: import-x-api-collection.sh (harbor-edge #100). Manual only: Actions → X API collection → Run workflow.
+# Secrets (repo secrets, values never in code or logs): POSTMAN_API_KEY to fetch the collection,
+# X_BEARER_TOKEN for the X API. Optional OAuth 1.0a: X_CONSUMER_KEY, X_CONSUMER_SECRET, X_ACCESS_TOKEN, X_TOKEN_SECRET.
+name: X API collection
+
+on:
+  workflow_dispatch:
+    inputs:
+      delay_ms:
+        description: "Pause between requests, in ms (X rate limits)"
+        required: false
+        default: "1000"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: x-api-collection
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check secrets are set (names only)
+        env:
+          POSTMAN_API_KEY: ${{ secrets.POSTMAN_API_KEY }}
+          X_BEARER_TOKEN: ${{ secrets.X_BEARER_TOKEN }}
+        run: |
+          missing=""
+          [ -n "$POSTMAN_API_KEY" ] || missing="$missing POSTMAN_API_KEY"
+          [ -n "$X_BEARER_TOKEN" ] || missing="$missing X_BEARER_TOKEN"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing repo secret(s):$missing. Add them in Settings → Secrets and variables → Actions."
+            exit 2
+          fi
+
+      - name: Run the collection
+        id: run
+        env:
+          POSTMAN_API_KEY: ${{ secrets.POSTMAN_API_KEY }}
+          X_BEARER_TOKEN: ${{ secrets.X_BEARER_TOKEN }}
+          X_CONSUMER_KEY: ${{ secrets.X_CONSUMER_KEY }}
+          X_CONSUMER_SECRET: ${{ secrets.X_CONSUMER_SECRET }}
+          X_ACCESS_TOKEN: ${{ secrets.X_ACCESS_TOKEN }}
+          X_TOKEN_SECRET: ${{ secrets.X_TOKEN_SECRET }}
+          DELAY_MS: ${{ inputs.delay_ms }}
+        run: ./import-x-api-collection.sh
+
+      - name: Summary
+        if: always()
+        run: |
+          [ -f run_ledger.json ] || { echo "No run_ledger.json was written." >> "$GITHUB_STEP_SUMMARY"; exit 0; }
+          node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            const r = JSON.parse(readFileSync("run_ledger.json", "utf8")).runs.at(-1) ?? {};
+            const t = r.totals ?? {};
+            const glyph = r.status === "passed" ? "🟢" : "🔴";
+            const lines = [
+              `### ${glyph} X API collection: ${r.status ?? "unknown"}`,
+              `Run \`${r.run_id}\` · ${r.collection ?? "collection not read"}${r.reason ? " · " + r.reason : ""}`,
+              `Requests ${t.requests ?? 0} (failed ${t.requests_failed ?? 0}) · assertions ${t.assertions ?? 0} (failed ${t.assertions_failed ?? 0})`,
+              "", "| Request | Method | Path | Code | ms |", "|---|---|---|---|---|",
+              ...(r.items ?? []).map((i) => `| ${i.name} | ${i.method} | ${i.path} | ${i.code ?? ""} | ${i.ms ?? ""} |`),
+            ];
+            console.log(lines.join("\n"));
+          ' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the run ledger
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: run-ledger
+          path: run_ledger.json
+          if-no-files-found: warn
+          retention-days: 30
