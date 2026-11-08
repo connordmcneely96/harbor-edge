@@ -6,7 +6,7 @@ url: "https://github.com/every-app/every-app"
 source: web
 author: "github.com"
 captured: 2026-11-04
-status: building
+status: built
 priority: P0
 wsjf: 10
 session: "[[S6]]"
@@ -17,7 +17,7 @@ access: team
 data_class: team-note
 repo: "connordmcneely96/harbor-edge"
 issue: "https://github.com/connordmcneely96/harbor-edge/issues/69"
-pr: ""
+pr: "https://github.com/connordmcneely96/harbor-edge/pull/71"
 spec: "[[specs/spec-2026-11-04-create-a-nexus-prime-integration-for-everyapp-framework]]"
 tags: [harbor/source, harbor/web, session/S6]
 ---
