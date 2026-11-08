@@ -17,7 +17,7 @@ access: team
 data_class: team-note
 repo: "connordmcneely96/harbor-edge"
 issue: "https://github.com/connordmcneely96/harbor-edge/issues/64"
-pr: "https://github.com/connordmcneely96/harbor-edge/pull/66"
+pr: "https://github.com/connordmcneely96/Nexus-Prime-AI-OS/pull/40"
 spec: "[[specs/spec-2026-11-04-create-a-script-to-fetch-and-process-grok-bot-api-status]]"
 tags: [harbor/source, harbor/web, session/S6]
 ---
