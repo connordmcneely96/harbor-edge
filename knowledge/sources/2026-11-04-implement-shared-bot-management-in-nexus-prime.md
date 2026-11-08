@@ -17,7 +17,7 @@ access: team
 data_class: team-note
 repo: "connordmcneely96/harbor-edge"
 issue: "https://github.com/connordmcneely96/harbor-edge/issues/59"
-pr: "https://github.com/connordmcneely96/harbor-edge/pull/60"
+pr: "https://github.com/connordmcneely96/Nexus-Prime-AI-OS/pull/43"
 spec: "[[specs/spec-2026-11-04-implement-shared-bot-management-in-nexus-prime]]"
 tags: [harbor/source, harbor/web, session/S6]
 ---
