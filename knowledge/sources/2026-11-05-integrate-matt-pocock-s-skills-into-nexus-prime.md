@@ -18,7 +18,7 @@ read: page
 data_class: team-note
 repo: "connordmcneely96/harbor-edge"
 issue: "https://github.com/connordmcneely96/harbor-edge/issues/97"
-pr: "https://github.com/connordmcneely96/harbor-edge/pull/99"
+pr: "https://github.com/connordmcneely96/Nexus-Prime-AI-OS/pull/57"
 spec: "[[specs/spec-2026-11-05-integrate-matt-pocock-s-skills-into-nexus-prime]]"
 tags: [harbor/source, harbor/web, session/S6]
 ---
