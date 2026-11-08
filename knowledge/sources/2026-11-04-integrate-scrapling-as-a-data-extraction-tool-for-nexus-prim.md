@@ -6,7 +6,7 @@ url: "https://scrapling.readthedocs.io/en/latest/index.html"
 source: web
 author: "scrapling.readthedocs.io"
 captured: 2026-11-04
-status: building
+status: built
 priority: P0
 wsjf: 10.8
 session: "[[S6]]"
@@ -17,7 +17,7 @@ access: team
 data_class: team-note
 repo: "connordmcneely96/harbor-edge"
 issue: "https://github.com/connordmcneely96/harbor-edge/issues/55"
-pr: ""
+pr: "https://github.com/connordmcneely96/harbor-edge/pull/56"
 spec: "[[specs/spec-2026-11-04-integrate-scrapling-as-a-data-extraction-tool-for-nexus-prim]]"
 tags: [harbor/source, harbor/web, session/S6]
 ---
