@@ -25,6 +25,7 @@
  *   /_intake/grok-templates   Grok Bot Guide playbooks: slugs + summaries; ?slug=<slug> for one in full (src/grok-bot-templates.ts)
  *   /_intake/sprints/connect?n=…  /_intake/sprints/callback   one-use sign-in to Nexus Sprints (knowledge-mcp, OAuth + PKCE; src/sprints.ts)
  *   /_intake/grokbot   live grokbot.dev feed.json, parsed: count + first ?limit= templates (src/fetch-grokbot-templates.ts)
+ *   /_intake/model-routing/nemotron   Nemotron 3.5 Lightning routing candidate + its note vs router-v3 (src/nemo-nemotron-routing.ts)
  *
  * H1 loop (630T/630U/630V/630W): one Harbor ID rides on the card, the issue and every
  * status line; GitHub webhooks (/_github/hook, verified in worker.ts) post PR opened,
@@ -51,6 +52,7 @@ import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract,
 import { craftRoute, scrapeRoute } from "./craft-anything";
 import { grokTemplatesRoute } from "./grok-bot-templates";
 import { grokbotFeedRoute } from "./fetch-grokbot-templates";
+import { nemotronRoutingRoute } from "./nemo-nemotron-routing";
 import { factsBlock, githubFacts, githubTarget, pageFacts, type SourceFacts } from "./source-facts";
 import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId, randomToken, refreshTokens, sprintItem, sprintsBase, trackerId, type SprintStatus, type SprintsTokens } from "./sprints";
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
@@ -612,6 +614,7 @@ export class IntakeBrain extends DurableObject<Env> {
     if (url.pathname === "/_intake/scrape") return scrapeRoute(url);
     if (url.pathname === "/_intake/grok-templates") return grokTemplatesRoute(url);
     if (url.pathname === "/_intake/grokbot" && request.method === "GET") return grokbotFeedRoute(url);
+    if (url.pathname === "/_intake/model-routing/nemotron") return nemotronRoutingRoute(request, { NEMOTRON_API_KEY: (this.env as unknown as Record<string, string | undefined>).NEMOTRON_API_KEY });
     return new Response("Not found", { status: 404 });
   }
 

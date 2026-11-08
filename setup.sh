@@ -1695,6 +1695,7 @@ cat > src/intake.ts <<'HARBOR_EOF'
  *   /_intake/grok-templates   Grok Bot Guide playbooks: slugs + summaries; ?slug=<slug> for one in full (src/grok-bot-templates.ts)
  *   /_intake/sprints/connect?n=…  /_intake/sprints/callback   one-use sign-in to Nexus Sprints (knowledge-mcp, OAuth + PKCE; src/sprints.ts)
  *   /_intake/grokbot   live grokbot.dev feed.json, parsed: count + first ?limit= templates (src/fetch-grokbot-templates.ts)
+ *   /_intake/model-routing/nemotron   Nemotron 3.5 Lightning routing candidate + its note vs router-v3 (src/nemo-nemotron-routing.ts)
  *
  * H1 loop (630T/630U/630V/630W): one Harbor ID rides on the card, the issue and every
  * status line; GitHub webhooks (/_github/hook, verified in worker.ts) post PR opened,
@@ -1721,6 +1722,7 @@ import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract,
 import { craftRoute, scrapeRoute } from "./craft-anything";
 import { grokTemplatesRoute } from "./grok-bot-templates";
 import { grokbotFeedRoute } from "./fetch-grokbot-templates";
+import { nemotronRoutingRoute } from "./nemo-nemotron-routing";
 import { factsBlock, githubFacts, githubTarget, pageFacts, type SourceFacts } from "./source-facts";
 import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId, randomToken, refreshTokens, sprintItem, sprintsBase, trackerId, type SprintStatus, type SprintsTokens } from "./sprints";
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
@@ -2282,6 +2284,7 @@ export class IntakeBrain extends DurableObject<Env> {
     if (url.pathname === "/_intake/scrape") return scrapeRoute(url);
     if (url.pathname === "/_intake/grok-templates") return grokTemplatesRoute(url);
     if (url.pathname === "/_intake/grokbot" && request.method === "GET") return grokbotFeedRoute(url);
+    if (url.pathname === "/_intake/model-routing/nemotron") return nemotronRoutingRoute(request, { NEMOTRON_API_KEY: (this.env as unknown as Record<string, string | undefined>).NEMOTRON_API_KEY });
     return new Response("Not found", { status: 404 });
   }
 
@@ -7063,6 +7066,100 @@ async function main(arg?: string): Promise<number> {
 const entry = typeof process !== "undefined" ? process.argv?.[1] : undefined;
 if (entry && import.meta.url === new URL(`file://${entry}`).href) {
   main(process.argv[2]).then((code) => { process.exitCode = code; });
+}
+HARBOR_EOF
+
+cat > src/routing-notes.ts <<'HARBOR_EOF'
+// Routing notes (H-68NQ2B, session S8): pinned, human-readable notes on model routing candidates.
+// A note explains a candidate; it never changes which model a job uses. That is src/models.ts route(),
+// and changing it means bumping ROUTER_VERSION in its own PR.
+
+export interface RoutingNote {
+  candidate: string;
+  /** The router the note compares against (the live ROUTER_VERSION when it was written). */
+  comparedTo: string;
+  status: "candidate" | "routed";
+  summary: string;
+  differences: readonly string[];
+  openQuestions: readonly string[];
+}
+
+export const ROUTING_NOTES: readonly RoutingNote[] = [
+  {
+    candidate: "nemotron-3.5-lightning",
+    comparedTo: "router-v3",
+    status: "candidate",
+    summary:
+      "Nemotron 3.5 Lightning (NVIDIA Nemotron family) is listed as a routing candidate only. router-v3 still sends every job " +
+      "to Workers AI open models (or Gemini for public intake reads), and nothing calls Nemotron yet.",
+    differences: [
+      "Provider: router-v3 uses Workers AI (in NO_TRAINING) and Gemini (public text only); Nemotron would be a third provider reached over its own API.",
+      "Data rule: Nemotron is not in NO_TRAINING, so under router-v3's rule it could receive public source text only, never plans, notes or threads.",
+      "Gateway and cost: router-v3 calls go through AI Gateway with list prices in PRICES; Nemotron has no pinned price, so costUsd would treat it as expensive.",
+      "Keys: router-v3 needs no extra secret for Workers AI; Nemotron would need a NEMOTRON_API_KEY secret wired by the deploy workflow.",
+    ],
+    openQuestions: [
+      "The exact model id and endpoint, taken from NVIDIA's own docs (not pinned here so nothing is invented).",
+      "Whether NVIDIA's API trains on prompts, which decides if Nemotron may join NO_TRAINING.",
+      "Which task (if any) it should take over; doing so is router-v4.",
+    ],
+  },
+];
+
+export function routingNote(candidate: string): RoutingNote | undefined {
+  return ROUTING_NOTES.find((n) => n.candidate === candidate);
+}
+HARBOR_EOF
+
+cat > src/nemo-nemotron-routing.ts <<'HARBOR_EOF'
+// Nemotron 3.5 Lightning as a model-routing candidate (H-68NQ2B, session S8; nodes NP-FABRIC-REGISTRY / ADAPTER / CONFORM).
+// Describes the candidate and how it would be allowed to route under the current data rule. It makes no model call and
+// does not change route() in src/models.ts, so ROUTER_VERSION stays as it is. Out of scope: training, GPUs, Switchyard.
+import { NO_TRAINING, ROUTER_VERSION } from "./models";
+import { routingNote } from "./routing-notes";
+
+export const NEMOTRON_ROUTING_VERSION = "nemotron-routing-v1";
+
+export interface NemotronCandidate {
+  id: "nemotron-3.5-lightning";
+  family: "NVIDIA Nemotron";
+  provider: "nvidia";
+  /** null until a model id is pinned from NVIDIA's docs. */
+  model: string | null;
+  /** Under the current data rule a provider outside NO_TRAINING may receive public source text only. */
+  allowedData: "public" | "public+team";
+  /** True only when a key is configured AND a router version routes a task to it. Always false in v1. */
+  routed: false;
+  keyConfigured: boolean;
+}
+
+export function nemotronCandidate(env: { NEMOTRON_API_KEY?: string } = {}): NemotronCandidate {
+  const provider = "nvidia" as const;
+  return {
+    id: "nemotron-3.5-lightning",
+    family: "NVIDIA Nemotron",
+    provider,
+    model: null,
+    allowedData: (NO_TRAINING as readonly string[]).includes(provider) ? "public+team" : "public",
+    routed: false,
+    keyConfigured: !!env.NEMOTRON_API_KEY,
+  };
+}
+
+/** GET/HEAD /_intake/model-routing/nemotron: the candidate and its note vs the live router. Caller checks the key. */
+export function nemotronRoutingRoute(request: Request, env: { NEMOTRON_API_KEY?: string } = {}): Response {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response("Method not allowed", { status: 405, headers: { allow: "GET, HEAD" } });
+  }
+  const candidate = nemotronCandidate(env);
+  const body = JSON.stringify({
+    ok: true,
+    version: NEMOTRON_ROUTING_VERSION,
+    router: ROUTER_VERSION,
+    candidate,
+    note: routingNote(candidate.id) ?? null,
+  });
+  return new Response(request.method === "HEAD" ? null : body, { status: 200, headers: { "content-type": "application/json" } });
 }
 HARBOR_EOF
 
