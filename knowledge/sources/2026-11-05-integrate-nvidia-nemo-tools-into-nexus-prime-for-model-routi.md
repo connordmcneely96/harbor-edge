@@ -6,7 +6,7 @@ url: "https://github.com/NVIDIA-NeMo"
 source: web
 author: "github.com"
 captured: 2026-11-05
-status: building
+status: built
 priority: P1
 wsjf: 7.8
 session: "[[S8]]"
@@ -18,7 +18,7 @@ read: page
 data_class: public-source
 repo: "connordmcneely96/harbor-edge"
 issue: "https://github.com/connordmcneely96/harbor-edge/issues/102"
-pr: ""
+pr: "https://github.com/connordmcneely96/harbor-edge/pull/104"
 spec: "[[specs/spec-2026-11-05-integrate-nvidia-nemo-tools-into-nexus-prime-for-model-routi]]"
 tags: [harbor/source, harbor/web, session/S8]
 ---
