@@ -6,7 +6,7 @@ url: "https://grokbot.dev/api/v1/status.json"
 source: web
 author: "grokbot.dev"
 captured: 2026-11-04
-status: building
+status: built
 priority: P0
 wsjf: 10.8
 session: "[[S6]]"
@@ -17,7 +17,7 @@ access: team
 data_class: team-note
 repo: "connordmcneely96/harbor-edge"
 issue: "https://github.com/connordmcneely96/harbor-edge/issues/64"
-pr: ""
+pr: "https://github.com/connordmcneely96/harbor-edge/pull/66"
 spec: "[[specs/spec-2026-11-04-create-a-script-to-fetch-and-process-grok-bot-api-status]]"
 tags: [harbor/source, harbor/web, session/S6]
 ---
