@@ -13,7 +13,10 @@
 #         RUN_LEDGER        default <repo>/run_ledger.json
 #         NEWMAN            default "npx --yes newman@6"
 #         DELAY_MS          pause between requests (X rate limits), default 1000
-# Exit:   0 all passed · 1 a request or test failed · 2 could not run (logged to the ledger too)
+# Exit:   0 all passed · 1 a request, an HTTP error (4xx/5xx) or a test failed · 2 could not run (logged too)
+# Check:  before the run, one request (GET /2/users/by/username/XDevelopers) shows why X accepts or refuses
+#         the token (401 = credentials, 402 = no credits, 403 = access), plus the token's shape (never its value)
+#         and which {{variables}} the collection's auth uses. All of it goes in the ledger as `preflight`.
 # The ledger keeps names, methods, paths, status codes, timings and assertion results only:
 # no tokens, headers, query strings or response bodies.
 set -euo pipefail
@@ -43,7 +46,7 @@ source_ref=""
 
 # ledger <status-if-no-report> <reason> [newman-json-report]
 ledger() {
-  L_PATH="$LEDGER" L_RUN_ID="$run_id" L_STARTED="$started" L_SOURCE="$source_ref" \
+  L_PREFLIGHT="${preflight:-}" L_PATH="$LEDGER" L_RUN_ID="$run_id" L_STARTED="$started" L_SOURCE="$source_ref" \
   L_STATUS="$1" L_REASON="$2" L_REPORT="${3:-}" node --input-type=module - <<'JS'
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 const e = process.env;
@@ -53,6 +56,7 @@ const entry = {
   source: e.L_SOURCE, status: e.L_STATUS,
 };
 if (e.L_REASON) entry.reason = e.L_REASON;
+if (e.L_PREFLIGHT) { try { entry.preflight = JSON.parse(e.L_PREFLIGHT); } catch { /* not JSON: leave it out */ } }
 if (e.L_REPORT && existsSync(e.L_REPORT)) {
   const { run = {}, collection = {} } = JSON.parse(readFileSync(e.L_REPORT, "utf8"));
   const s = run.stats ?? {};
@@ -75,7 +79,10 @@ if (e.L_REPORT && existsSync(e.L_REPORT)) {
       })),
     };
   });
-  const failed = entry.totals.requests_failed || entry.totals.assertions_failed || (run.failures ?? []).length;
+  // 9 Nov: a run where every request answered 401 and the collection had no tests was logged as "passed".
+  // An HTTP error answer is a failed request, tests or not.
+  entry.totals.http_failed = entry.items.filter((i) => Number(i.code) >= 400).length;
+  const failed = entry.totals.requests_failed || entry.totals.assertions_failed || entry.totals.http_failed || (run.failures ?? []).length;
   entry.status = failed ? "failed" : "passed";
   delete entry.reason;
 }
@@ -132,6 +139,40 @@ elif [ ! -f "$environment" ]; then
   fail "environment file not found: $environment"
 fi
 
+# 2b. Preflight: why would X accept or refuse these credentials? Names, shapes and status codes only.
+preflight="$(PF_COLLECTION="$collection" PF_ENV="$environment" PF_API="${X_API_BASE:-https://api.x.com}" node --input-type=module - <<'JS' 2>/dev/null || echo '{}'
+import { readFileSync } from "node:fs";
+const e = process.env;
+const out = {};
+const tok = e.X_BEARER_TOKEN ?? "";
+out.token = tok ? {
+  length: tok.length,
+  x_bearer_shape: /^A{10,}/.test(tok),        // X app bearer tokens start with a long run of "A"
+  whitespace: /\s/.test(tok), quotes: /["']/.test(tok), percent_encoded: /%[0-9A-F]{2}/i.test(tok),
+} : null;
+try {
+  const c = JSON.parse(readFileSync(e.PF_COLLECTION, "utf8"));
+  const names = new Set(), types = {};
+  const visit = (auth) => { if (!auth) return; types[auth.type] = (types[auth.type] ?? 0) + 1;
+    for (const kv of auth[auth.type] ?? []) for (const m of String(kv.value ?? "").matchAll(/{{\s*([\w.-]+)\s*}}/g)) names.add(m[1]); };
+  visit(c.auth);
+  const walk = (items) => { for (const it of items ?? []) { if (it.item) { visit(it.auth); walk(it.item); } else visit(it.request?.auth); } };
+  walk(c.item);
+  const given = new Set((JSON.parse(readFileSync(e.PF_ENV, "utf8")).values ?? []).map((v) => v.key));
+  out.auth = { types, variables: [...names].sort().map((n) => ({ name: n, provided: given.has(n) })) };
+} catch { out.auth = null; }
+if (tok) {
+  try {
+    const r = await fetch(`${e.PF_API}/2/users/by/username/XDevelopers`, { headers: { Authorization: `Bearer ${tok.trim()}` }, signal: AbortSignal.timeout(15000) });
+    const body = await r.json().catch(() => ({}));
+    out.probe = { code: r.status, title: String(body.title ?? body.errors?.[0]?.message ?? (r.ok ? "OK" : "")).slice(0, 80), type: String(body.type ?? "").split("/").pop().slice(0, 60) };
+  } catch (err) { out.probe = { code: null, title: String(err?.name ?? "error") }; }
+}
+console.log(JSON.stringify(out));
+JS
+)"
+echo "preflight: $preflight" >&2
+
 # 3. Execute every request and test script in the collection.
 set +e
 # shellcheck disable=SC2086 # NEWMAN is a command line on purpose
@@ -143,6 +184,9 @@ set -e
 # 4. Log the result to the run ledger.
 if [ -f "$tmp/report.json" ]; then
   ledger error "" "$tmp/report.json"
+  # Newman exits 0 when no test fails, even if every request got 401. The ledger's verdict wins.
+  status="$(node -e 'const l=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(l.runs.at(-1)?.status??"")' "$LEDGER" 2>/dev/null || true)"
+  if [ "$code" = 0 ] && [ "$status" != "passed" ]; then exit 1; fi
   exit "$code"
 fi
 ledger error "newman exited $code without a report"
