@@ -2569,6 +2569,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       }
       let draft: Draft;
       let note = "";
+      let fromWriter = true;
       try {
         const r = route("spec.write", this.env);
         await this.spendCheck(r.agent);
@@ -2583,10 +2584,11 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
         draft = normalizeDraft(extractJson<Record<string, unknown>>(out.text), spec.title ?? String(row.title));
       } catch (err) {
         // Writer unavailable (budget, model error): gate the card's own draft so the decision can still be made.
+        fromWriter = false; // the card's own draft has no value line; don't stall the decision on it
         note = `\n\n_Spec writer unavailable (${String((err as Error).message ?? err).slice(0, 120)}); this is the card's own draft._`;
         draft = normalizeDraft({ title: spec.title, description: spec.description, acceptance: spec.acceptance, evidence: spec.evidence, contracts: spec.contracts ?? "", effort: spec.effort }, String(row.title));
       }
-      const gate = gateSpec(draft, String(row.url), { facts: card.facts ?? null, repoPackages: await this.repoPackages(repo) });
+      const gate = gateSpec(draft, String(row.url), { facts: card.facts ?? null, repoPackages: await this.repoPackages(repo), requireValue: fromWriter });
       this.ctx.storage.sql.exec("UPDATE items SET draft = ? WHERE id = ?", JSON.stringify({ draft, gate, repo, at: Date.now() } satisfies SpecDraft), itemId);
       const answers: SpecPoll["answers"] = gate.verdict === "fail" ? ["revise", "drop"] : ["approve", "revise", "drop"];
       const labels = answers.map((a) => (a === "approve" ? (gate.verdict === "pass" ? `Approve spec → build in ${repo.split("/")[1]}` : "Approve (accept the notes)") : a === "revise" ? "Revise (re-draft)" : "Drop it").slice(0, 55));

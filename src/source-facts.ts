@@ -149,6 +149,26 @@ export function pageFacts(title: string, text: string): SourceFacts {
 }
 
 /** The block both models read. Short, factual, and the only names they may use. */
+/**
+ * How we adopt a source, decided by code from its facts (639D). The model writes the spec inside this mode.
+ * 9 Nov audit of 18 shipped links: 4 were skill packs (Scrapling, api-anything, EveryApp…) that became wrappers or
+ * one-line registry entries; pages became invented code. The cheapest real value comes first.
+ */
+export type AdoptMode = "vendor-skills" | "connect-mcp" | "use-package" | "connect-instance" | "learn-from" | "pick-project" | "none";
+export function adoptMode(f: SourceFacts | null | undefined): { mode: AdoptMode; how: string } {
+  if (!f) return { mode: "learn-from", how: "No facts were read. Build only what the card proposes, in a named place in this repo, or keep it as a reference note." };
+  const files = f.files.map((x) => x.toLowerCase());
+  const selfHosted = files.some((x) => /^(dockerfile|docker-compose\.ya?ml|compose\.ya?ml)$/.test(x)) || f.install.some((l) => /\bdocker (run|compose|pull)\b/.test(l))
+    || (files.some((x) => /^(pyproject\.toml|setup\.py|requirements\.txt)$/.test(x)) && !files.includes("package.json"));
+  if (f.kind === "sign-in-wall" || f.kind === "code-dump" || f.kind === "upload") return { mode: "none", how: "Nothing was readable. Don't spec code; ask for a note or skip." };
+  if (f.kind === "github-org") return { mode: "pick-project", how: "Pick ONE project from the organization that serves the card, and adopt that project by its own mode." };
+  if (f.skills.length) return { mode: "vendor-skills", how: `Vendor its SKILL.md folder(s) (${f.skills.slice(0, 6).join(", ")}) byte-identical at a pinned commit into .claude/skills/, keep the license, record the pin. Builders use skills directly. No wrapper, route, registry node or package.` };
+  if (f.kind === "mcp-server") return { mode: "connect-mcp", how: "Connect it as an MCP tool where it can run (a config entry naming its endpoint or command, and one test that lists its tools). Never reimplement it." };
+  if (selfHosted) return { mode: "connect-instance", how: "It's a self-hosted app (Docker or Python), and a Cloudflare Worker can't run it. Either connect to a running instance (a URL setting plus one read-only call, with a test) or keep it as a reference note. Running it needs Connor." };
+  if (f.kind === "package" && f.packages.length) return { mode: "use-package", how: `Use the published package (${f.packages.join(", ")}) as a dependency, called from one named place in this repo, with a test that calls it.` };
+  return { mode: "learn-from", how: "It's reading material or code to learn from. Build only the concrete thing the card proposes, in a named place in this repo, with a test, or keep it as a reference note (takeaways in the garden, no code)." };
+}
+
 export function factsBlock(f: SourceFacts | undefined | null): string {
   if (!f) return "";
   const what: Record<SourceKind, string> = {
@@ -172,6 +192,7 @@ export function factsBlock(f: SourceFacts | undefined | null): string {
     f.install.length ? `- Install/run commands in its README:\n${f.install.map((l) => `    ${l}`).join("\n")}` : "",
     f.runs === "local" && "- Runs locally (stdio MCP server or CLI): it cannot run inside a Cloudflare Worker.",
     f.files.length ? `- Top-level: ${f.files.join(", ")}` : "",
+    `- ADOPTION MODE (decided by code; write the spec inside it): ${adoptMode(f).mode}. ${adoptMode(f).how}`,
   ].filter(Boolean).join("\n");
 }
 

@@ -11,6 +11,7 @@ import { repoNamedIn } from "../src/intake.ts";
 const draft = (over: Partial<Draft>): Draft => ({
   title: "t", description: "", acceptance: ["`npm test` exits 0 with the new test passing", "GET /_intake/x returns 200 with JSON"],
   evidence: ["Output of `npm test` showing the new test passing"], contracts: "", out_of_scope: [], effort: "S",
+  value: "Harbor's intake agent gets this capability when it reads links from the team's spaces.",
   touches_deploy_config: false, split_suggestion: "", ...over,
 });
 const facts = (over: Partial<SourceFacts>): SourceFacts => ({ kind: "repo", packages: [], install: [], skills: [], files: [], excerpt: "", ...over });
@@ -22,7 +23,7 @@ describe("spec gate v3 (639C): the 8 Nov specs", () => {
     const g = gateSpec(d, "https://github.com/mem0ai/mem0", { facts: facts({ kind: "package", repo: "mem0ai/mem0", files: ["mem0", "pyproject.toml"], install: ["pip install mem0ai"] }) });
     assert.equal(g.verdict, "fail");
     assert.match(hard(g), /SKILL\.md folders, but the source has none/);
-    assert.equal(g.version, "spec-gate-v3");
+    assert.equal(g.version, "spec-gate-v4");
   });
 
   test("Open WebUI: a Docker app specced as a Worker route fails", () => {
@@ -84,5 +85,50 @@ describe("repo routing (639C): a card that names its repo builds there", () => {
   test("'in NEXUS Prime' and unrelated text name no repo (the default applies)", () => {
     assert.equal(repoNamedIn("Implement Run Ledger for NEXUS Prime", repos), null);
     assert.equal(repoNamedIn("harbor-edge-like tooling for teams", repos), null);
+  });
+});
+
+import { adoptMode } from "../src/source-facts.ts";
+import { renderSpec } from "../src/spec.ts";
+
+describe("value first (639D): adoption mode by code, a value line, and the 9 Nov audit's sources", () => {
+  test("skill packs are vendored, even when the repo is also an app (Scrapling, api-anything)", () => {
+    assert.equal(adoptMode(facts({ kind: "agent-skill", skills: ["Scrapling-Skill"], files: ["Dockerfile", "pyproject.toml", "agent-skill"] })).mode, "vendor-skills");
+    assert.equal(adoptMode(facts({ kind: "agent-skill", skills: ["api-anything"], files: ["package.json", "skills"] })).mode, "vendor-skills");
+  });
+  test("an MCP server is connected; a Docker/Python app is connected to a running instance; an npm package is used; a page is learned from", () => {
+    assert.equal(adoptMode(facts({ kind: "mcp-server" })).mode, "connect-mcp");
+    assert.equal(adoptMode(facts({ kind: "repo", files: ["Dockerfile", "apps", "Cargo.toml"] })).mode, "connect-instance");
+    assert.equal(adoptMode(facts({ kind: "package", files: ["pyproject.toml"], install: ["pip install khoj"] })).mode, "connect-instance");
+    assert.equal(adoptMode(facts({ kind: "package", packages: ["zod"], files: ["package.json"] })).mode, "use-package");
+    assert.equal(adoptMode(facts({ kind: "page" })).mode, "learn-from");
+    assert.equal(adoptMode(facts({ kind: "sign-in-wall" })).mode, "none");
+    assert.equal(adoptMode(facts({ kind: "github-org" })).mode, "pick-project");
+  });
+  test("the writer sees the mode in SOURCE FACTS and is told to put value first", () => {
+    const p = writerPrompt({ repo: "o/harbor-edge", repoRules: "", session: "S6", source: { url: "https://x", title: "x" }, facts: facts({ kind: "agent-skill", skills: ["api-anything"] }),
+      card: { title: "x", summary: "", insights: [], proposal: "", acceptance: [], evidence: [], effort: "S", lane: "engine" } });
+    assert.match(p, /ADOPTION MODE \(decided by code; write the spec inside it\): vendor-skills/);
+    assert.match(p, /VALUE FIRST/);
+    assert.match(p, /"value": string/);
+  });
+  test("a writer draft with no value line fails; the card's own fallback draft is not held to it", () => {
+    const d = draft({ value: "" });
+    const f = facts({ kind: "page" });
+    assert.match(hard(gateSpec(d, "https://example.com/a", { facts: f })), /no value line/);
+    assert.doesNotMatch(hard(gateSpec(d, "https://example.com/a", { facts: f, requireValue: false })), /no value line/);
+  });
+  test("api-anything as a one-line registry entry fails; vendoring its skill passes (the audit's fix)", () => {
+    const f = facts({ kind: "agent-skill", repo: "goodnight000/api-anything", skills: ["api-anything"], license: "MIT" });
+    const registry = draft({ title: "Register api-anything as a Fabric adapter node", acceptance: ["`npm run check` exits 0 with NP-FABRIC-API-ANYTHING in nodes.yaml", "reuse-map.md has an api-anything row"] });
+    assert.match(hard(gateSpec(registry, "https://github.com/goodnight000/api-anything", { facts: f })), /vendor-skills|SKILL\.md folders/);
+    const vendor = draft({ title: "Vendor the api-anything skill", value: "Builders in harbor-edge and Nexus can turn a website into a typed API client when a card needs one.",
+      acceptance: ["`.claude/skills/api-anything/SKILL.md` is byte-identical to upstream at the pinned commit (cmp exits 0)", "`.claude/skills/api-anything/LICENSE` is the upstream MIT license"],
+      evidence: ["`cmp` exit 0 for each vendored file and the pinned commit SHA"] });
+    assert.equal(gateSpec(vendor, "https://github.com/goodnight000/api-anything", { facts: f }).verdict, "pass", hard(gateSpec(vendor, "https://github.com/goodnight000/api-anything", { facts: f })));
+  });
+  test("the thread shows the value line first", () => {
+    const out = renderSpec(draft({ title: "T", value: "We gain X in Harbor's intake agent." }), { verdict: "pass", findings: [], version: "spec-gate-v4" }, "o/harbor-edge", { url: "https://x", title: "x" }, (s) => s);
+    assert.match(out, /\*\*Value:\*\* We gain X in Harbor's intake agent\./);
   });
 });

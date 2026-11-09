@@ -4245,6 +4245,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       }
       let draft: Draft;
       let note = "";
+      let fromWriter = true;
       try {
         const r = route("spec.write", this.env);
         await this.spendCheck(r.agent);
@@ -4259,10 +4260,11 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
         draft = normalizeDraft(extractJson<Record<string, unknown>>(out.text), spec.title ?? String(row.title));
       } catch (err) {
         // Writer unavailable (budget, model error): gate the card's own draft so the decision can still be made.
+        fromWriter = false; // the card's own draft has no value line; don't stall the decision on it
         note = `\n\n_Spec writer unavailable (${String((err as Error).message ?? err).slice(0, 120)}); this is the card's own draft._`;
         draft = normalizeDraft({ title: spec.title, description: spec.description, acceptance: spec.acceptance, evidence: spec.evidence, contracts: spec.contracts ?? "", effort: spec.effort }, String(row.title));
       }
-      const gate = gateSpec(draft, String(row.url), { facts: card.facts ?? null, repoPackages: await this.repoPackages(repo) });
+      const gate = gateSpec(draft, String(row.url), { facts: card.facts ?? null, repoPackages: await this.repoPackages(repo), requireValue: fromWriter });
       this.ctx.storage.sql.exec("UPDATE items SET draft = ? WHERE id = ?", JSON.stringify({ draft, gate, repo, at: Date.now() } satisfies SpecDraft), itemId);
       const answers: SpecPoll["answers"] = gate.verdict === "fail" ? ["revise", "drop"] : ["approve", "revise", "drop"];
       const labels = answers.map((a) => (a === "approve" ? (gate.verdict === "pass" ? `Approve spec → build in ${repo.split("/")[1]}` : "Approve (accept the notes)") : a === "revise" ? "Revise (re-draft)" : "Drop it").slice(0, 55));
@@ -5285,7 +5287,7 @@ export function weeklyCaps(spec?: string): Record<Agent, number> {
 HARBOR_EOF
 
 cat > src/spec.ts <<'HARBOR_EOF'
-import { factsBlock, packagesNamed, type SourceFacts } from "./source-facts";
+import { adoptMode, factsBlock, packagesNamed, type SourceFacts } from "./source-facts";
 
 /**
  * Research pipeline to spec (635A): the Spec writer and the spec gate.
@@ -5305,12 +5307,14 @@ import { factsBlock, packagesNamed, type SourceFacts } from "./source-facts";
  *           Revise (re-draft with the findings) or Drop.
  */
 
-export const SPEC_GATE_VERSION = "spec-gate-v3";
+export const SPEC_GATE_VERSION = "spec-gate-v4";
 
 export type Effort = "S" | "M" | "L";
 export type Draft = {
   title: string;
   description: string;
+  /** 639D: the one capability we gain and where it's used (a Harbor agent or surface, or a Nexus node). */
+  value: string;
   acceptance: string[];
   evidence: string[];
   contracts: string;
@@ -5341,7 +5345,7 @@ const DEPLOY_HINT = /\b(wrangler\.toml|\.github\/|workflow|binding|durable objec
  * v2 (638Y): with the source's facts and the target repo's dependencies, a spec may not add a package that neither
  * shows, and a spec for an agent skill must adopt the skill files, not build around them.
  */
-export function gateSpec(d: Draft, sourceUrl: string, ctx: { facts?: SourceFacts | null; repoPackages?: string[] } = {}): GateResult {
+export function gateSpec(d: Draft, sourceUrl: string, ctx: { facts?: SourceFacts | null; repoPackages?: string[]; requireValue?: boolean } = {}): GateResult {
   const f: Finding[] = [];
   const all = [d.title, d.description, d.contracts, ...d.acceptance, ...d.evidence].join("\n");
   if (ctx.facts) {
@@ -5367,6 +5371,15 @@ export function gateSpec(d: Draft, sourceUrl: string, ctx: { facts?: SourceFacts
     const npmKnown = new Set([...ctx.facts.packages, ...ctx.facts.install.filter((l) => /^(npm|pnpm|yarn|bun|npx)\b/.test(l)).flatMap((l) => packagesNamed(l)), ...(ctx.repoPackages ?? [])].map((x) => x.toLowerCase()));
     const wrongEco = npmNames.filter((n) => !npmKnown.has(n));
     if (wrongEco.length) f.push({ level: "hard", text: `installs ${wrongEco.map((n) => `\`${n}\``).join(", ")} from npm, but the source doesn't publish it there` });
+  }
+  // v4 (639D): value first. With facts, the spec must say what we gain and where it's used, and stay in the adoption
+  // mode code chose (9 Nov audit: 7 of 18 shipped links were hollow or wrong, 4 skill packs became wrappers).
+  if (ctx.facts) {
+    const { mode } = adoptMode(ctx.facts);
+    if (ctx.requireValue !== false && (d.value ?? "").split(/\s+/).filter(Boolean).length < 8) f.push({ level: "hard", text: "no value line: say in one sentence what we gain from this source and where it's used (a Harbor agent or surface, or a Nexus node)" });
+    if (mode === "vendor-skills" && !/SKILL\.md|\.claude\/skills|skills\//i.test(all)) f.push({ level: "hard", text: "adoption mode is vendor-skills: vendor its SKILL.md folders, don't build around them" });
+    if (mode === "none") f.push({ level: "hard", text: "the source couldn't be read: nothing to build from" });
+    if (mode === "connect-mcp" && WORKER_CODE.test(all) && !/\bmcp\b/i.test(all)) f.push({ level: "soft", text: "adoption mode is connect-mcp: connect its MCP server as a tool instead of rebuilding it" });
   }
   // A criterion that requires the builder to edit workflows or deploy config, which builders may not touch (Orbit spec: deploy.yml).
   const forbidden = d.acceptance.filter((a) => FORBIDDEN_EDIT.test(a));
@@ -5398,6 +5411,7 @@ export function normalizeDraft(j: Record<string, unknown>, fallbackTitle: string
   return {
     title: String(j.title ?? fallbackTitle).trim().slice(0, 140) || fallbackTitle,
     description: String(j.description ?? "").trim().slice(0, 1500),
+    value: String(j.value ?? "").trim().slice(0, 400),
     acceptance: arr(j.acceptance).slice(0, 10),
     evidence: arr(j.evidence).slice(0, 8),
     contracts: String(j.contracts ?? "").trim().slice(0, 3000),
@@ -5435,6 +5449,7 @@ export function writerPrompt(input: {
     "- Install a package only from the ecosystem the source publishes to (npm, pip, cargo, go, docker), and only if the source shows it.",
     "- Never require edits to .github/workflows, deploy.yml or secrets: builders may not make them. Put them in out of scope as 'needs Connor'.",
     "- Evidence must prove it works, not just show files: a named test passing, a command's output, or a route's response. git diff or cat alone is not evidence.",
+    "- VALUE FIRST: before anything else, decide the one capability this source gives us and where it is used (which Harbor agent or surface, or which Nexus node). Put it in \"value\". Follow the ADOPTION MODE in SOURCE FACTS: vendor skills, connect an MCP server, use a package, connect a running instance, or learn from it. Do not register empty nodes or write wrappers that nothing calls; at least one criterion must exercise the new thing from where it is used.",
     "- If the source isn't useful for this repo, say so in the description and keep the spec to a short reference note.",
     "",
     `Target repo rules (excerpt of its AGENTS.md / CLAUDE.md):\n${input.repoRules.slice(0, 6000) || "(none found)"}`,
@@ -5453,7 +5468,7 @@ export function writerPrompt(input: {
     input.related?.length ? `\nRelated notes already in the team's library (build on them; don't redo finished work):\n${input.related.join("\n")}` : "",
     input.feedback ? `\nREVISE the previous draft. Feedback to apply:\n${input.feedback}` : "",
     "",
-    'Reply with ONE JSON object: {"title": string, "description": string (<=120 words), "acceptance": string[], "evidence": string[], "contracts": string, "out_of_scope": string[], "effort": "S"|"M"|"L", "touches_deploy_config": boolean, "split_suggestion": string}',
+    'Reply with ONE JSON object: {"title": string, "value": string (one sentence: what we gain and where it is used), "description": string (<=120 words), "acceptance": string[], "evidence": string[], "contracts": string, "out_of_scope": string[], "effort": "S"|"M"|"L", "touches_deploy_config": boolean, "split_suggestion": string}',
   ].filter(Boolean).join("\n");
 }
 
@@ -5463,6 +5478,7 @@ export function renderSpec(d: Draft, gate: GateResult, repo: string, source: { u
   return [
     `📝 **Spec draft — ${cell(d.title)}** · builds in **${repo.split("/")[1]}** · effort ${d.effort}`,
     "",
+    ...(d.value ? [`**Value:** ${d.value}`, ""] : []),
     d.description,
     "",
     "**Acceptance criteria**",
@@ -6308,6 +6324,26 @@ export function pageFacts(title: string, text: string): SourceFacts {
 }
 
 /** The block both models read. Short, factual, and the only names they may use. */
+/**
+ * How we adopt a source, decided by code from its facts (639D). The model writes the spec inside this mode.
+ * 9 Nov audit of 18 shipped links: 4 were skill packs (Scrapling, api-anything, EveryApp…) that became wrappers or
+ * one-line registry entries; pages became invented code. The cheapest real value comes first.
+ */
+export type AdoptMode = "vendor-skills" | "connect-mcp" | "use-package" | "connect-instance" | "learn-from" | "pick-project" | "none";
+export function adoptMode(f: SourceFacts | null | undefined): { mode: AdoptMode; how: string } {
+  if (!f) return { mode: "learn-from", how: "No facts were read. Build only what the card proposes, in a named place in this repo, or keep it as a reference note." };
+  const files = f.files.map((x) => x.toLowerCase());
+  const selfHosted = files.some((x) => /^(dockerfile|docker-compose\.ya?ml|compose\.ya?ml)$/.test(x)) || f.install.some((l) => /\bdocker (run|compose|pull)\b/.test(l))
+    || (files.some((x) => /^(pyproject\.toml|setup\.py|requirements\.txt)$/.test(x)) && !files.includes("package.json"));
+  if (f.kind === "sign-in-wall" || f.kind === "code-dump" || f.kind === "upload") return { mode: "none", how: "Nothing was readable. Don't spec code; ask for a note or skip." };
+  if (f.kind === "github-org") return { mode: "pick-project", how: "Pick ONE project from the organization that serves the card, and adopt that project by its own mode." };
+  if (f.skills.length) return { mode: "vendor-skills", how: `Vendor its SKILL.md folder(s) (${f.skills.slice(0, 6).join(", ")}) byte-identical at a pinned commit into .claude/skills/, keep the license, record the pin. Builders use skills directly. No wrapper, route, registry node or package.` };
+  if (f.kind === "mcp-server") return { mode: "connect-mcp", how: "Connect it as an MCP tool where it can run (a config entry naming its endpoint or command, and one test that lists its tools). Never reimplement it." };
+  if (selfHosted) return { mode: "connect-instance", how: "It's a self-hosted app (Docker or Python), and a Cloudflare Worker can't run it. Either connect to a running instance (a URL setting plus one read-only call, with a test) or keep it as a reference note. Running it needs Connor." };
+  if (f.kind === "package" && f.packages.length) return { mode: "use-package", how: `Use the published package (${f.packages.join(", ")}) as a dependency, called from one named place in this repo, with a test that calls it.` };
+  return { mode: "learn-from", how: "It's reading material or code to learn from. Build only the concrete thing the card proposes, in a named place in this repo, with a test, or keep it as a reference note (takeaways in the garden, no code)." };
+}
+
 export function factsBlock(f: SourceFacts | undefined | null): string {
   if (!f) return "";
   const what: Record<SourceKind, string> = {
@@ -6331,6 +6367,7 @@ export function factsBlock(f: SourceFacts | undefined | null): string {
     f.install.length ? `- Install/run commands in its README:\n${f.install.map((l) => `    ${l}`).join("\n")}` : "",
     f.runs === "local" && "- Runs locally (stdio MCP server or CLI): it cannot run inside a Cloudflare Worker.",
     f.files.length ? `- Top-level: ${f.files.join(", ")}` : "",
+    `- ADOPTION MODE (decided by code; write the spec inside it): ${adoptMode(f).mode}. ${adoptMode(f).how}`,
   ].filter(Boolean).join("\n");
 }
 
