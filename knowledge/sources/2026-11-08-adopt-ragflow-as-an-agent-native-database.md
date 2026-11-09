@@ -6,7 +6,7 @@ url: "https://github.com/infiniflow/ragflow"
 source: web
 author: "github.com"
 captured: 2026-11-08
-status: carded
+status: spec
 priority: P0
 wsjf: 10.8
 session: "[[S6]]"
