@@ -5,7 +5,7 @@ created: 2026-11-08
 source: "[[sources/2026-11-08-integrate-open-webui-as-a-ui-component-for-nexus-prime]]"
 session: "[[S6]]"
 nodes: ["[[NP-SHELL-CONVO]]", "[[NP-SHELL-RAIL]]", "[[NP-SHELL-AGENTS]]"]
-repo: "connordmcneely96/Nexus-Prime-AI-OS"
+repo: "connordmcneely96/harbor-edge"
 gate: "spec-gate-v2: warn"
 issue: ""
 status: approved
@@ -14,28 +14,26 @@ data_class: team-note
 tags: [harbor/spec]
 ---
 
-📝 **Spec draft — Integrate Open WebUI as a UI Component for NEXUS Prime** · builds in **Nexus-Prime-AI-OS** · effort M
+📝 **Spec draft — Integrate Open WebUI as a UI Component for NEXUS Prime** · builds in **harbor-edge** · effort M
 
-Add Open WebUI as a UI component to NEXUS Prime, supporting Ollama and OpenAI API. Ensure it is accessible through the shell and configured with environment variables.
+Add Open WebUI as a UI component to NEXUS Prime for managing AI models and agent interactions via Ollama and OpenAI API.
 
 **Acceptance criteria**
-- [ ] A Dockerfile is added to the repo for Open WebUI with correct ports and volume mounts
-- [ ] Environment variables for OLLAMA_BASE_URL and OPENAI_API_KEY are defined in the Docker run command
-- [ ] Open WebUI is accessible at http://localhost:3000 after running the container
-- [ ] The Docker image tag 'main' is used as specified in the source
-- [ ] The 'docker run' command includes --add-host=host.docker.internal:host-gateway and -v open-webui:/app/backend/data
-- [ ] A README.md entry is added documenting the integration steps
+- [ ] A new file `src/open-webui.ts` is added with a basic integration script.
+- [ ] The Docker image `ghcr.io/open-webui/open-webui:main` is referenced in `setup.sh`.
+- [ ] Environment variables for OLLAMA_BASE_URL and OPENAI_API_KEY are documented in `harbor.config.env`.
+- [ ] A new route `/open-webui` is added to `src/worker.ts` to serve Open WebUI.
+- [ ] The `setup.sh` script includes the new `src/open-webui.ts` file in the container.
 
 **Evidence the PR must attach**
-- Output of 'docker ps' showing the running Open WebUI container
-- Content of the Dockerfile used for Open WebUI
-- Screenshot or URL response from http://localhost:3000
-- Content of the README.md entry for Open WebUI integration
+- Output of `git diff setup.sh` showing the new file inclusion.
+- Output of `git diff src/worker.ts` showing the new route addition.
+- Output of `git diff harbor.config.env` showing new environment variables.
 
 **Out of scope**
-- Customizing Open WebUI's UI or features
-- Adding additional models or integrations beyond Ollama and OpenAI API
-- Setting up a production-grade deployment
+- Customizing Open WebUI's UI or features beyond basic integration.
+- Adding new dependencies not already in the repo.
+- Implementing advanced model management features.
 
 **Source:** [GitHub - open-webui/open-webui: User-friendly AI Interface (Supports Ollama, OpenAI API, .](https://github.com/open-webui/open-webui)
 
