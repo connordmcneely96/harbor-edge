@@ -158,6 +158,15 @@ export function builderVerdict(comments: BuilderComment[]): BuilderVerdict {
   };
 }
 
+/** A build repo named as "in <repo>" / "to <repo>" in text (short name, case-insensitive), or null. */
+export function repoNamedIn(text: string, repos: string[]): string | null {
+  for (const r of repos) {
+    const short = r.split("/")[1]!.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (new RegExp(`\\b(in|into|to|for)\\s+(the\\s+)?\`?${short}\`?(\\s+repo)?\\b`, "i").test(text)) return r;
+  }
+  return null;
+}
+
 /** Keys that say two items are the same work: base card ID (siblings share it), source URL, normalized title. */
 export function decideKeys(r: Record<string, unknown>): string[] {
   let proposal = "";
@@ -1667,7 +1676,7 @@ export class IntakeBrain extends DurableObject<Env> {
       }
       const builder = (spec.lane === "ui" ? this.env.UI_BUILDER : this.env.ENGINE_BUILDER) || "claude";
       // 635E: the card's chosen repo (allowlisted), else the default build repo; it must be onboarded.
-      const repo = this.buildRepos().includes(String(row.target_repo ?? "")) ? String(row.target_repo) : this.repo();
+      const repo = this.pickRepo(row, spec.title);
       if (builder === "claude" && !(await this.onboarded(repo))) {
         // Each intake run retries approved cards; say why it's held only once per repo.
         if (await this.ctx.storage.get(`held:${itemId}:${repo}`)) return void log.push(`held ${itemId}: ${repo} not onboarded`);
@@ -1834,6 +1843,19 @@ export class IntakeBrain extends DurableObject<Env> {
       try {
         let pr = (await pullsFor(repo)).get(Number(r.issue));
         if (!pr?.merged_at) { const m = await findMerge(repo, r); if (m) pr = fromMerge(m); }
+        // 9 Nov: a card filed in the wrong repo and rebuilt in another (H-512WNB: Nexus #73 → harbor-edge #125)
+        // ships when a PR carrying its tracker ID merges in any build repo.
+        if (!pr) {
+          const t = trackerId(String(r.id));
+          let elsewhere: { repo: string; m: MainMerge } | null = null;
+          for (const other of this.buildRepos()) {
+            if (other === repo) continue;
+            if (!mergeState.has(other)) await mergesPage(other).catch(() => false);
+            const m = (mergeState.get(other)?.list ?? []).find((x) => x.title.startsWith(`${t} `) || x.title.startsWith(`${t}:`));
+            if (m) { elsewhere = { repo: other, m }; break; }
+          }
+          if (elsewhere) { await recordPull(r, elsewhere.repo, fromMerge(elsewhere.m), "merged"); freed = true; continue; }
+        }
         if (pr) {
           const state = pr.merged_at ? "merged" : pr.state === "open" ? "open" : "closed";
           const have = sql("SELECT state FROM pulls WHERE repo = ? AND pr = ?", repo, pr.number)[0];
@@ -2538,7 +2560,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       if (!row) return;
       const spec = JSON.parse(String(row.spec ?? "{}")) as Spec;
       const card = JSON.parse(String(row.card ?? "{}")) as Partial<Card>;
-      const repo = this.buildRepos().includes(String(row.target_repo ?? "")) ? String(row.target_repo) : this.repo();
+      const repo = this.pickRepo(row, spec.title);
       this.ctx.storage.sql.exec("UPDATE items SET status = 'spec' WHERE id = ?", itemId);
       // 638Y: cards made before source facts existed get them now, so a revise is grounded too.
       if (card.facts === undefined) {
@@ -2983,6 +3005,18 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   // ── repo gateway (635E) ────────────────────────────────────────────────────
 
   /** BUILD_REPOS allowlist, default build repo first; INTAKE_GH_REPO is always included. */
+  /**
+   * The repo a card builds in: the person's choice (allowlisted), else a build repo the card's own title names
+   * ("Add /_edge/version route in harbor-edge"), else the default. 9 Nov: H-512WNB said "in harbor-edge" and was
+   * filed in Nexus, where the builder could only stop as blocked.
+   */
+  private pickRepo(row: Record<string, unknown>, specTitle?: string): string {
+    if (this.buildRepos().includes(String(row.target_repo ?? ""))) return String(row.target_repo);
+    let proposal = "";
+    try { proposal = String((JSON.parse(String(row.card ?? "{}")) as { proposal_title?: string }).proposal_title ?? ""); } catch { /* not JSON */ }
+    return repoNamedIn([String(row.title ?? ""), proposal, specTitle ?? ""].join("\n"), this.buildRepos()) ?? this.repo();
+  }
+
   buildRepos(): string[] {
     const listed = list(this.env.BUILD_REPOS).filter((r) => /^[\w.-]+\/[\w.-]+$/.test(r));
     return [...new Set([this.repo(), ...listed])];
