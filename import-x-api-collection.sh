@@ -13,6 +13,8 @@
 #         RUN_LEDGER        default <repo>/run_ledger.json
 #         NEWMAN            default "npx --yes newman@6"
 #         DELAY_MS          pause between requests (X rate limits), default 1000
+#         X_ALLOW_WRITES    "true" to also run POST/PUT/PATCH/DELETE requests. Default: read-only. The collection
+#                           includes follow, block, mute, list create/delete and post actions on the real account.
 # Exit:   0 all passed · 1 a request, an HTTP error (4xx/5xx) or a test failed · 2 could not run (logged too)
 # Check:  before the run, one request (GET /2/users/by/username/XDevelopers) shows why X accepts or refuses
 #         the token (401 = credentials, 402 = no credits, 403 = access), plus the token's shape (never its value)
@@ -177,11 +179,25 @@ if (!c.auth || c.auth.type === "noauth") { c.auth = BEARER(); injected = true; }
 // An OAuth 2.0 (user sign-in) block with no access token sends nothing. The app bearer token is the only
 // credential we have, so in the prepared copy every oauth2 block, the collection's own included, becomes bearer.
 // Endpoints that truly need a signed-in user then answer 403 (a clear reason) instead of a blank 401.
-let oauth2Swapped = 0;
-const swap = (holder) => { if (holder?.auth?.type === "oauth2") { holder.auth = BEARER(); oauth2Swapped++; } };
+let oauth2Swapped = 0, oauth1Swapped = 0;
+// 9 Nov run 42554268328: the remaining 401s all sent nothing under OAuth 1.0a (user) blocks with no keys.
+// Without the four OAuth 1.0a keys those blocks are swapped too; with all four set they are left alone.
+const userKeys = ["X_CONSUMER_KEY", "X_CONSUMER_SECRET", "X_ACCESS_TOKEN", "X_TOKEN_SECRET"].every((k) => e[k]);
+const swap = (holder) => {
+  if (holder?.auth?.type === "oauth2") { holder.auth = BEARER(); oauth2Swapped++; }
+  else if (holder?.auth?.type === "oauth1" && !userKeys) { holder.auth = BEARER(); oauth1Swapped++; }
+};
 swap(c);
-const walk2 = (items) => { for (const it of items ?? []) { if (it.item) { swap(it); walk2(it.item); } else swap(it.request); } };
-walk2(c.item);
+// Read-only by default (9 Nov): requests that change the account are removed from the prepared copy.
+const writes = e.X_ALLOW_WRITES === "true";
+let skippedWrites = 0;
+const walk2 = (items) => (items ?? []).filter((it) => {
+  if (it.item) { swap(it); it.item = walk2(it.item); return true; }
+  const m = String(it.request?.method ?? "GET").toUpperCase();
+  if (!writes && !["GET", "HEAD", "OPTIONS"].includes(m)) { skippedWrites++; return false; }
+  swap(it.request); return true;
+});
+c.item = walk2(c.item);
 // Scripts can also set or strip auth. Record where they are and whether they touch auth (no script text).
 const ev = (o) => (o?.event ?? []).filter((x) => (Array.isArray(x.script?.exec) ? x.script.exec.join("\n") : String(x.script?.exec ?? "")).trim());
 const touches = (o) => ev(o).some((x) => /auth|bearer|token|authorization/i.test(Array.isArray(x.script.exec) ? x.script.exec.join("\n") : String(x.script.exec)));
@@ -192,6 +208,7 @@ bearerVars.add("bearer_token");
 writeFileSync(e.PREP_OUT, JSON.stringify(c));
 const used = new Set([...JSON.stringify(c).matchAll(VAR)].map((m) => m[1]));
 writeFileSync(e.PREP_INFO, JSON.stringify({ requests, collection_auth: rootType, types, injected_collection_auth: injected, oauth2_swapped: oauth2Swapped,
+  oauth1_swapped: oauth1Swapped, read_only: !writes, skipped_writes: skippedWrites,
   scripts: { collection: ev(c).map((x) => x.listen), folders: folderScripts, requests: requestScripts, touch_auth: scriptsTouchAuth }, literal_bearer: literalBearer,
   bearer_vars: [...bearerVars].sort(), oauth1_vars: [...oauth1Vars].sort(), variables_used: [...used].sort().slice(0, 40) }));
 JS
