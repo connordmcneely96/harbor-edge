@@ -100,7 +100,7 @@ jobs:
             const errNote = fe ? ` · first error ${fe.code} ${fe.title}${fe.detail && fe.detail !== fe.title ? ": " + fe.detail : ""}` : "";
             const missing = (p.auth?.variables ?? []).filter((v) => !v.provided).map((v) => v.name);
             const au = p.auth;
-            const authNote = !au ? "auth not read" : `auth ${Object.entries(au.types ?? {}).map(([k, n]) => k + "×" + n).join(" ") || "none"}${au.injected_collection_auth ? " (+bearer added)" : ""} · token vars ${(au.bearer_vars ?? []).join(" ") || "none"}`;
+            const authNote = !au ? "auth not read" : `auth ${Object.entries(au.types ?? {}).map(([k, n]) => k + "×" + n).join(" ") || "none"}${au.injected_collection_auth ? " (+bearer added)" : ""}${au.oauth2_swapped ? ` · oauth2→bearer ×${au.oauth2_swapped}` : ""} · collection auth ${au.collection_auth ?? "?"}${au.scripts ? ` · scripts ${(au.scripts.collection ?? []).join("+") || "none"} at top, ${au.scripts.folders} folders, ${au.scripts.requests} requests${au.scripts.touch_auth ? ", touch auth" : ""}` : ""} · token vars ${(au.bearer_vars ?? []).join(" ") || "none"}`;
             const line = `${r.status === "passed" ? "🟢" : "🔴"} ${r.status ?? "unknown"} · ${t.requests ?? 0} requests (${t.http_failed ?? 0} HTTP errors) · ${t.assertions ?? 0} assertions (${t.assertions_failed ?? 0} failed) · codes ${byCode} · ${probeNote} · ${sentNote}${errNote} · ${tokenNote} · ${authNote}${missing.length ? " · auth vars not set: " + missing.join(" ") : ""}${r.reason ? " · " + r.reason : ""}`;
             console.log(`::${r.status === "passed" ? "notice" : "warning"} title=X API collection::${line.replace(/[\r\n%]/g, " ")}`);
           '

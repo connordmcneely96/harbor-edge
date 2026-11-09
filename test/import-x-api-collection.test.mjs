@@ -195,6 +195,21 @@ describe("import-x-api-collection.sh (GOAL #73)", () => {
     assert.deepEqual(last.first_error, { item: "Lookup", code: 401, title: "Unauthorized", detail: "Unauthorized" });
   });
 
+  test("OAuth 2.0 blocks with no user token become bearer in the prepared copy (9 Nov: 63 requests sent no auth)", () => {
+    const dir = setup();
+    writeFileSync(join(dir, "collection.json"), JSON.stringify({ info: { name: "X API v2" },
+      auth: { type: "oauth2", oauth2: [{ key: "accessToken", value: "" }] },
+      event: [{ listen: "prerequest", script: { exec: ["// nothing"] } }],
+      item: [{ name: "f", auth: { type: "oauth2", oauth2: [] }, item: [{ name: "r", request: {} }] }] }));
+    const r = run(dir, ["--collection", join(dir, "collection.json")], { STUB_CHECK_AUTH: "1" });
+    assert.equal(r.status, 0, r.stderr);
+    const last = JSON.parse(readFileSync(join(dir, "run_ledger.json"), "utf8")).runs.at(-1);
+    assert.equal(last.items[0].code, 200, "the collection-level bearer now carries the token");
+    assert.equal(last.preflight.auth.collection_auth, "oauth2");
+    assert.equal(last.preflight.auth.oauth2_swapped, 2);
+    assert.deepEqual(last.preflight.auth.scripts, { collection: ["prerequest"], folders: 0, requests: 0, touch_auth: false });
+  });
+
   test("logs an error run when it cannot import the collection", () => {
     const dir = setup();
     const r = run(dir, []); // no --collection and no POSTMAN_API_KEY
