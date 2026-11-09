@@ -1,11 +1,11 @@
 ---
 type: spec
-title: "Add Orbit MCP Server as a Tool in NEXUS Prime"
+title: "Integrate Orbit MCP Server as a Tool in NEXUS Prime"
 created: 2026-11-08
 source: "[[sources/2026-11-08-integrate-orbit-mcp-server-as-a-tool-in-nexus-prime]]"
 session: "[[S6]]"
 nodes: ["[[NP-FABRIC-MCP-IN]]", "[[NP-FABRIC-REGISTRY]]", "[[NP-FABRIC-ADAPTER]]", "[[NP-FABRIC-CONFORM]]"]
-repo: "connordmcneely96/Nexus-Prime-AI-OS"
+repo: "connordmcneely96/harbor-edge"
 gate: "spec-gate-v2: warn"
 issue: ""
 status: approved
@@ -14,27 +14,30 @@ data_class: team-note
 tags: [harbor/spec]
 ---
 
-📝 **Spec draft — Add Orbit MCP Server as a Tool in NEXUS Prime** · builds in **Nexus-Prime-AI-OS** · effort M
+📝 **Spec draft — Integrate Orbit MCP Server as a Tool in NEXUS Prime** · builds in **harbor-edge** · effort M
 
-Integrate Orbit's MCP server as a tool within NEXUS Prime to enable AI integration without exposing data externally.
+Add Orbit's MCP server as a tool in NEXUS Prime, ensuring it runs securely within the system without exposing data externally.
 
 **Acceptance criteria**
-- [ ] A new node NP-FABRIC-MCP-IN is added to architecture/nodes.yaml
-- [ ] The Orbit MCP server is configured in the system map under the correct namespace
-- [ ] The file docs/02-architecture/system-map.md is regenerated and includes the new node
-- [ ] The command 'npm run check' exits with 0 status
-- [ ] The file .github/workflows/shell.yml includes a deploy step for Orbit
+- [ ] A new file `src/orbit-mcp.ts` is created with the MCP server configuration
+- [ ] The file `harbor.config.env` includes a `ORBIT_MCP_URL` environment variable
+- [ ] A new route `/_intake/orbit` is added to `src/intake.ts` for MCP server integration
+- [ ] The file `setup.sh` includes the new `src/orbit-mcp.ts` in the embedded files list
+- [ ] The `deploy.yml` workflow includes a new step to build and deploy Orbit's MCP server
+- [ ] The `package.json` includes a new script `start-orbit` for running the MCP server
 
 **Evidence the PR must attach**
-- Output of 'npm run check' showing no errors
-- Diff of architecture/nodes.yaml showing the new NP-FABRIC-MCP-IN node
-- Generated docs/02-architecture/system-map.md with the new node included
-- Output of 'npm run map' confirming the system map update
+- Output of `git diff src/orbit-mcp.ts` showing the new file
+- Output of `git diff harbor.config.env` showing the new `ORBIT_MCP_URL`
+- Output of `git diff src/intake.ts` showing the new route `/_intake/orbit`
+- Output of `git diff setup.sh` showing the new embedded file
+- Output of `git diff .github/workflows/deploy.yml` showing the new deployment step
+- Output of `git diff package.json` showing the new `start-orbit` script
 
 **Out of scope**
-- Building or modifying the Orbit MCP server itself
-- Configuring S3 backups or database integrations
-- Setting up mobile app support for Orbit
+- Rebuilding or modifying the Orbit MCP server codebase
+- Implementing full integration with GitHub, Notion, Asana, Linear, or Trello
+- Setting up S3 backups or database configurations
 
 **Source:** [GitHub - coollabsio/orbit: The only workspace you need. · GitHub](https://github.com/coollabsio/orbit)
 
