@@ -1,11 +1,11 @@
 ---
 type: spec
-title: "Integrate Khoj AI as semantic search tool in NEXUS Prime"
+title: "Integrate Khoj AI for semantic search and document processing"
 created: 2026-11-08
 source: "[[sources/2026-11-08-implement-khoj-ai-integration-for-semantic-search-and-docume]]"
 session: "[[S6]]"
 nodes: ["[[NP-FABRIC-REGISTRY]]", "[[NP-GRAPH-REGISTRY]]", "[[NP-GRAPH-EVIDENCE]]"]
-repo: "connordmcneely96/Nexus-Prime-AI-OS"
+repo: "connordmcneely96/harbor-edge"
 gate: "spec-gate-v2: warn"
 issue: ""
 status: approved
@@ -14,27 +14,25 @@ data_class: team-note
 tags: [harbor/spec]
 ---
 
-📝 **Spec draft — Integrate Khoj AI as semantic search tool in NEXUS Prime** · builds in **Nexus-Prime-AI-OS** · effort M
+📝 **Spec draft — Integrate Khoj AI for semantic search and document processing** · builds in **harbor-edge** · effort M
 
-Add Khoj AI as a semantic search and document processing component to NEXUS Prime, enabling users to query information from the web or their documents.
+Add Khoj AI as a semantic search and document processing tool to enhance NEXUS Prime's research capabilities. Integrate it as a dependency and expose its API endpoints.
 
 **Acceptance criteria**
-- [ ] A new node 'NP-KHOJ-SEARCH' is added to architecture/nodes.yaml
-- [ ] A command 'npm run khoj:setup' is added to shell/ and runs without error
-- [ ] The Khoj CLI is installed as a dependency in package.json
-- [ ] A file 'shell/khoj.config.js' is created with basic Khoj configuration
-- [ ] The shell/ directory passes 'npm test' and 'npm run build'
+- [ ] File 'khoj-integration.ts' is added to 'src/' with Khoj API initialization code.
+- [ ] Route '/_intake/khoj' is added to 'src/intake.ts' with correct internal key validation.
+- [ ] Command 'npm install khoj' is added to 'setup.sh' to install Khoj as a dependency.
+- [ ] File 'khoj.config.env' is created with Khoj API endpoint and auth configuration.
+- [ ] Endpoint '/_intake/khoj' returns a 200 status code and JSON response with 'status': 'ok'.
 
 **Evidence the PR must attach**
-- Output of 'npm run khoj:setup' showing Khoj CLI installation
-- Contents of 'architecture/nodes.yaml' with NP-KHOJ-SEARCH entry
-- Output of 'npm test' in shell/ showing all tests pass
-- Output of 'npm run build' in shell/ showing no errors
+- Output of 'npm install khoj' in the PR's CI logs.
+- URL 'https://<APEX_DOMAIN>/_intake/khoj' with expected response: {"status": "ok"}.
+- File 'src/khoj-integration.ts' with Khoj API setup code.
 
 **Out of scope**
-- Implementing full Khoj agent capabilities
-- Connecting to external LLMs like GPT or Llama
-- Creating document processing pipelines
+- Implementing custom agents or advanced LLM integrations with Khoj.
+- Building UI components for Khoj within the web app.
 
 **Source:** [GitHub - khoj-ai/khoj: Your AI second brain. Self-hostable. Get answers from the web or yo](https://github.com/khoj-ai/khoj)
 
