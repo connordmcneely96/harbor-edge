@@ -36,6 +36,14 @@ if (process.env.STUB_CHECK_AUTH) {
   const sent = name ? env.values.find((v) => v.key === name)?.value : ref;
   executions = [{ ...ex("Lookup", "GET", ["2", "users", "by"], sent ? 200 : 401, true), assertions: [] }];
 }
+// STUB_CHECK_HOST: like X tonight, 401 while the collection still calls api.twitter.com, 200 on api.x.com.
+if (process.env.STUB_CHECK_HOST) {
+  const legacy = JSON.stringify(col).includes("twitter");
+  executions = [{ ...ex("Lookup", "GET", ["2", "users", "by"], legacy ? 401 : 200, true), assertions: [],
+    request: { method: "GET", url: { host: legacy ? ["api", "twitter", "com"] : ["api", "x", "com"], path: ["2", "users", "by"] },
+               header: [{ key: "Authorization", value: "Bearer " + (env.values.find((v) => v.key === "bearer_token")?.value ?? "") }] },
+    response: { code: legacy ? 401 : 200, responseTime: 42, stream: { type: "Buffer", data: [...Buffer.from(JSON.stringify(legacy ? { title: "Unauthorized", detail: "Unauthorized", status: 401 } : { data: {} }))] } } }];
+}
 // 9 Nov live run: every request answered 401 and the collection had no tests, so Newman exited 0.
 if (process.env.STUB_ALL401) executions = [1, 2, 3].map((i) => ({ ...ex("Req " + i, "GET", ["2", "users", "me"], 401, true), assertions: [] }));
 writeFileSync(at("--reporter-json-export"), JSON.stringify({
@@ -59,7 +67,7 @@ function setup() {
 function run(dir, args, extraEnv = {}) {
   const env = { PATH: process.env.PATH, HOME: process.env.HOME, RUN_LEDGER: join(dir, "run_ledger.json"),
     NEWMAN: `node ${join(dir, "newman-stub.mjs")}`, DELAY_MS: "0", X_BEARER_TOKEN: SECRET,
-    X_API_BASE: "http://127.0.0.1:9", ...extraEnv }; // preflight probe: offline in tests
+    X_API_BASE: "http://127.0.0.1:9", X_API_LEGACY_BASE: "http://127.0.0.1:9", ...extraEnv }; // preflight probes: offline in tests
   return spawnSync("bash", [SCRIPT, ...args], { env, encoding: "utf8" });
 }
 
@@ -89,7 +97,7 @@ describe("import-x-api-collection.sh (GOAL #73)", () => {
     assert.equal(first.collection, "X API v2");
     assert.deepEqual(first.totals, { requests: 1, requests_failed: 0, assertions: 1, assertions_failed: 0, http_failed: 0 });
     assert.deepEqual(first.items[0], {
-      name: "Single Post lookup", method: "GET", path: "/2/tweets/20", code: 200, ms: 42,
+      name: "Single Post lookup", method: "GET", host: null, path: "/2/tweets/20", auth_sent: "none", code: 200, ms: 42,
       assertions: [{ name: "Status code is 200", passed: true }],
     });
     assert.match(first.run_id, /^xapi-\d{8}T\d{6}Z-\d+$/);
@@ -141,6 +149,50 @@ describe("import-x-api-collection.sh (GOAL #73)", () => {
     assert.equal(last.items[0].code, 200);
     assert.equal(last.preflight.auth.injected_collection_auth, true);
     assert.equal(JSON.parse(readFileSync(join(dir, "collection.json"), "utf8")).auth, undefined, "the original file is not changed");
+  });
+
+  test("switches api.twitter.com to api.x.com only when the probes show the token works there and not on the legacy host (9 Nov)", async () => {
+    const { spawn } = await import("node:child_process");
+    // Two stand-in X hosts in a separate process: the first answers 402 (token fine, no credits), the second 401.
+    const srv = spawn(process.execPath, ["-e", `
+      const http = require("node:http");
+      const mk = (code, title) => http.createServer((q, r) => { r.writeHead(code, { "content-type": "application/json" }); r.end(JSON.stringify({ title })); }).listen(0, "127.0.0.1");
+      const a = mk(402, "Payment Required"), b = mk(401, "Unauthorized");
+      let n = 0; const ready = () => { if (++n === 2) console.log(a.address().port + " " + b.address().port); };
+      a.on("listening", ready); b.on("listening", ready);`], { stdio: ["ignore", "pipe", "inherit"] });
+    try {
+      const [px, pt] = await new Promise((res) => srv.stdout.once("data", (d) => res(String(d).trim().split(" "))));
+      const dir = setup();
+      writeFileSync(join(dir, "collection.json"), JSON.stringify({ info: { name: "X API v2" },
+        auth: { type: "bearer", bearer: [{ key: "token", value: "{{bearer_token}}" }] },
+        item: [{ name: "r", request: { url: { raw: "https://api.twitter.com/2/users/by", host: ["api", "twitter", "com"], path: ["2", "users", "by"] } } }] }));
+      const r = await new Promise((res) => { const c = spawn("bash", [SCRIPT, "--collection", join(dir, "collection.json")], {
+        env: { PATH: process.env.PATH, HOME: process.env.HOME, RUN_LEDGER: join(dir, "run_ledger.json"), NEWMAN: `node ${join(dir, "newman-stub.mjs")}`,
+               DELAY_MS: "0", X_BEARER_TOKEN: SECRET, X_API_BASE: `http://127.0.0.1:${px}`, X_API_LEGACY_BASE: `http://127.0.0.1:${pt}`, STUB_CHECK_HOST: "1" } });
+        c.on("close", (status) => res({ status })); });
+      assert.equal(r.status, 0);
+      const raw = readFileSync(join(dir, "run_ledger.json"), "utf8");
+      const last = JSON.parse(raw).runs.at(-1);
+      assert.equal(last.preflight.probe.code, 402);
+      assert.equal(last.preflight.probe_legacy.code, 401);
+      assert.equal(last.preflight.host_rewritten, "api.twitter.com → api.x.com");
+      assert.deepEqual(last.preflight.hosts, { "api.twitter.com": 1 });
+      assert.equal(last.items[0].host, "api.x.com");
+      assert.equal(last.items[0].auth_sent, "Bearer");
+      assert.ok(!raw.includes(SECRET), "token must never reach the ledger");
+    } finally { srv.kill(); }
+  });
+
+  test("records the first error X sent back, and leaves the host alone without evidence", () => {
+    const dir = setup();
+    writeFileSync(join(dir, "collection.json"), JSON.stringify({ info: { name: "X API v2" },
+      auth: { type: "bearer", bearer: [{ key: "token", value: "{{bearer_token}}" }] },
+      item: [{ name: "r", request: { url: { host: ["api", "twitter", "com"] } } }] }));
+    const r = run(dir, ["--collection", join(dir, "collection.json")], { STUB_CHECK_HOST: "1" });
+    assert.equal(r.status, 1);
+    const last = JSON.parse(readFileSync(join(dir, "run_ledger.json"), "utf8")).runs.at(-1);
+    assert.equal(last.preflight.host_rewritten, undefined, "probes offline: no switch");
+    assert.deepEqual(last.first_error, { item: "Lookup", code: 401, title: "Unauthorized", detail: "Unauthorized" });
   });
 
   test("logs an error run when it cannot import the collection", () => {

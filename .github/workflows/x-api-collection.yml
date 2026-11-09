@@ -92,11 +92,16 @@ jobs:
             const p = r.preflight ?? {}, tk = p.token, pr = p.probe;
             const tokenNote = !tk ? "token not set" : [`token ${tk.length} chars`, tk.x_bearer_shape ? "X bearer shape" : "NOT X bearer shape",
               tk.whitespace && "has spaces", tk.quotes && "has quotes", tk.percent_encoded && "percent-encoded"].filter(Boolean).join(", ");
-            const probeNote = pr ? `probe ${pr.code ?? "no answer"}${pr.title ? " " + pr.title : ""}` : "no probe";
+            const pl = p.probe_legacy;
+            const probeNote = pr ? `probe x.com ${pr.code ?? "no answer"}${pr.title ? " " + pr.title : ""}${pl ? ` / twitter.com ${pl.code ?? "no answer"}` : ""}` : "no probe";
+            const tally = (k) => Object.entries((r.items ?? []).reduce((m, i) => (m[i[k] ?? "?"] = (m[i[k] ?? "?"] ?? 0) + 1, m), {})).map(([v, n]) => `${v}×${n}`).join(" ");
+            const sentNote = `hosts ${tally("host")} · sent ${tally("auth_sent")}${p.host_rewritten ? " · switched " + p.host_rewritten : ""}`;
+            const fe = r.first_error;
+            const errNote = fe ? ` · first error ${fe.code} ${fe.title}${fe.detail && fe.detail !== fe.title ? ": " + fe.detail : ""}` : "";
             const missing = (p.auth?.variables ?? []).filter((v) => !v.provided).map((v) => v.name);
             const au = p.auth;
             const authNote = !au ? "auth not read" : `auth ${Object.entries(au.types ?? {}).map(([k, n]) => k + "×" + n).join(" ") || "none"}${au.injected_collection_auth ? " (+bearer added)" : ""} · token vars ${(au.bearer_vars ?? []).join(" ") || "none"}`;
-            const line = `${r.status === "passed" ? "🟢" : "🔴"} ${r.status ?? "unknown"} · ${t.requests ?? 0} requests (${t.http_failed ?? 0} HTTP errors) · ${t.assertions ?? 0} assertions (${t.assertions_failed ?? 0} failed) · codes ${byCode} · ${probeNote} · ${tokenNote} · ${authNote}${missing.length ? " · auth vars not set: " + missing.join(" ") : ""}${r.reason ? " · " + r.reason : ""}`;
+            const line = `${r.status === "passed" ? "🟢" : "🔴"} ${r.status ?? "unknown"} · ${t.requests ?? 0} requests (${t.http_failed ?? 0} HTTP errors) · ${t.assertions ?? 0} assertions (${t.assertions_failed ?? 0} failed) · codes ${byCode} · ${probeNote} · ${sentNote}${errNote} · ${tokenNote} · ${authNote}${missing.length ? " · auth vars not set: " + missing.join(" ") : ""}${r.reason ? " · " + r.reason : ""}`;
             console.log(`::${r.status === "passed" ? "notice" : "warning"} title=X API collection::${line.replace(/[\r\n%]/g, " ")}`);
           '
 

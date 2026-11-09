@@ -65,13 +65,29 @@ if (e.L_REPORT && existsSync(e.L_REPORT)) {
     requests: s.requests?.total ?? 0, requests_failed: s.requests?.failed ?? 0,
     assertions: s.assertions?.total ?? 0, assertions_failed: s.assertions?.failed ?? 0,
   };
+  // 9 Nov: which host each request went to and which auth scheme it actually sent (the scheme word only:
+  // "Bearer", "OAuth", or none). For the first HTTP error, X's own error title and detail.
+  let firstError = null;
   entry.items = (run.executions ?? []).map((x) => {
     const path = x.request?.url?.path;
+    const host = x.request?.url?.host;
+    const hdr = (Array.isArray(x.request?.header) ? x.request.header : []).find((h) => /^authorization$/i.test(h?.key ?? ""));
+    const code = x.response?.code ?? null;
+    if (!firstError && Number(code) >= 400) {
+      try {
+        const data = x.response?.stream?.data ?? x.response?.stream;
+        const text = Array.isArray(data) ? Buffer.from(data.slice(0, 600)).toString("utf8") : String(data ?? "").slice(0, 600);
+        const b = JSON.parse(text);
+        firstError = { item: x.item?.name ?? null, code, title: String(b.title ?? b.errors?.[0]?.message ?? "").slice(0, 80), detail: String(b.detail ?? b.errors?.[0]?.code ?? "").slice(0, 160) };
+      } catch { firstError = { item: x.item?.name ?? null, code, title: "", detail: "" }; }
+    }
     return {
       name: x.item?.name ?? null,
       method: x.request?.method ?? null,
+      host: Array.isArray(host) ? host.join(".") : host ?? null,
       path: Array.isArray(path) ? "/" + path.map(String).join("/") : null,
-      code: x.response?.code ?? null,
+      auth_sent: hdr ? String(hdr.value ?? "").trim().split(/\s+/)[0] || "empty" : "none",
+      code,
       ms: x.response?.responseTime ?? null,
       ...(x.requestError ? { error: String(x.requestError.message ?? x.requestError) } : {}),
       assertions: (x.assertions ?? []).map((a) => ({
@@ -79,6 +95,7 @@ if (e.L_REPORT && existsSync(e.L_REPORT)) {
       })),
     };
   });
+  if (firstError) entry.first_error = firstError;
   // 9 Nov: a run where every request answered 401 and the collection had no tests was logged as "passed".
   // An HTTP error answer is a failed request, tests or not.
   entry.totals.http_failed = entry.items.filter((i) => Number(i.code) >= 400).length;
@@ -178,8 +195,8 @@ elif [ ! -f "$environment" ]; then
 fi
 
 # 2b. Preflight: why would X accept or refuse these credentials? Names, shapes and status codes only.
-preflight="$(PF_INFO="$tmp/authinfo.json" PF_ENV="$environment" PF_API="${X_API_BASE:-https://api.x.com}" node --input-type=module - <<'JS' 2>/dev/null || echo '{}'
-import { readFileSync } from "node:fs";
+preflight="$(PF_INFO="$tmp/authinfo.json" PF_ENV="$environment" PF_COLLECTION="$collection" PF_API="${X_API_BASE:-https://api.x.com}" PF_API_LEGACY="${X_API_LEGACY_BASE:-https://api.twitter.com}" node --input-type=module - <<'JS' 2>/dev/null || echo '{}'
+import { readFileSync, writeFileSync } from "node:fs";
 const e = process.env;
 const out = {};
 const tok = e.X_BEARER_TOKEN ?? "";
@@ -193,13 +210,31 @@ try {
   const given = new Set((JSON.parse(readFileSync(e.PF_ENV, "utf8")).values ?? []).map((v) => v.key));
   out.auth = { ...info, variables: [...new Set([...info.bearer_vars, ...info.oauth1_vars])].sort().map((n) => ({ name: n, provided: given.has(n) })) };
 } catch { out.auth = null; }
-if (tok) {
+const probe = async (base) => {
   try {
-    const r = await fetch(`${e.PF_API}/2/users/by/username/XDevelopers`, { headers: { Authorization: `Bearer ${tok.trim()}` }, signal: AbortSignal.timeout(15000) });
+    const r = await fetch(`${base}/2/users/by/username/XDevelopers`, { headers: { Authorization: `Bearer ${tok.trim()}` }, signal: AbortSignal.timeout(15000) });
     const body = await r.json().catch(() => ({}));
-    out.probe = { code: r.status, title: String(body.title ?? body.errors?.[0]?.message ?? (r.ok ? "OK" : "")).slice(0, 80), type: String(body.type ?? "").split("/").pop().slice(0, 60) };
-  } catch (err) { out.probe = { code: null, title: String(err?.name ?? "error") }; }
+    return { code: r.status, title: String(body.title ?? body.errors?.[0]?.message ?? (r.ok ? "OK" : "")).slice(0, 80), type: String(body.type ?? "").split("/").pop().slice(0, 60) };
+  } catch (err) { return { code: null, title: String(err?.name ?? "error") }; }
+};
+if (tok) {
+  out.probe = await probe(e.PF_API);
+  // 9 Nov: the token got 402 on api.x.com while every collection request got 401. Ask the legacy host too.
+  out.probe_legacy = await probe(e.PF_API_LEGACY);
 }
+// Which hosts the collection calls, and a host switch only on evidence: the token works on api.x.com
+// (anything but 401) and is refused as 401 on api.twitter.com, which the collection uses.
+try {
+  const text = readFileSync(e.PF_COLLECTION, "utf8");
+  const hosts = {};
+  for (const m of text.matchAll(/"host"\s*:\s*\[([^\]]*)\]/g)) { const h = [...m[1].matchAll(/"([^"]*)"/g)].map((x) => x[1]).join("."); hosts[h] = (hosts[h] ?? 0) + 1; }
+  out.hosts = hosts;
+  const legacyUsed = /api\.twitter\.com|"api"\s*,\s*"twitter"\s*,\s*"com"/.test(text);
+  if (legacyUsed && out.probe?.code && out.probe.code !== 401 && out.probe_legacy?.code === 401) {
+    writeFileSync(e.PF_COLLECTION, text.replace(/api\.twitter\.com/g, "api.x.com").replace(/"api"(\s*),(\s*)"twitter"(\s*),(\s*)"com"/g, '"api"$1,$2"x"$3,$4"com"'));
+    out.host_rewritten = "api.twitter.com → api.x.com";
+  }
+} catch { /* leave hosts out */ }
 console.log(JSON.stringify(out));
 JS
 )"
