@@ -170,11 +170,29 @@ visit(c.auth);
 const walk = (items) => { for (const it of items ?? []) { if (it.item) { visit(it.auth); walk(it.item); } else { requests++; visit(it.request?.auth); headerVisit(it.request?.header); } } };
 walk(c.item);
 let injected = false;
-if (!c.auth || c.auth.type === "noauth") { c.auth = { type: "bearer", bearer: [{ key: "token", value: "{{bearer_token}}", type: "string" }] }; injected = true; }
+const rootType = c.auth?.type ?? "none";
+const BEARER = () => ({ type: "bearer", bearer: [{ key: "token", value: "{{bearer_token}}", type: "string" }] });
+if (!c.auth || c.auth.type === "noauth") { c.auth = BEARER(); injected = true; }
+// 9 Nov run 42553425759: 63 of 81 requests went out with no Authorization at all, none with Bearer.
+// An OAuth 2.0 (user sign-in) block with no access token sends nothing. The app bearer token is the only
+// credential we have, so in the prepared copy every oauth2 block, the collection's own included, becomes bearer.
+// Endpoints that truly need a signed-in user then answer 403 (a clear reason) instead of a blank 401.
+let oauth2Swapped = 0;
+const swap = (holder) => { if (holder?.auth?.type === "oauth2") { holder.auth = BEARER(); oauth2Swapped++; } };
+swap(c);
+const walk2 = (items) => { for (const it of items ?? []) { if (it.item) { swap(it); walk2(it.item); } else swap(it.request); } };
+walk2(c.item);
+// Scripts can also set or strip auth. Record where they are and whether they touch auth (no script text).
+const ev = (o) => (o?.event ?? []).filter((x) => (Array.isArray(x.script?.exec) ? x.script.exec.join("\n") : String(x.script?.exec ?? "")).trim());
+const touches = (o) => ev(o).some((x) => /auth|bearer|token|authorization/i.test(Array.isArray(x.script.exec) ? x.script.exec.join("\n") : String(x.script.exec)));
+let folderScripts = 0, requestScripts = 0, scriptsTouchAuth = touches(c);
+const walk3 = (items) => { for (const it of items ?? []) { if (ev(it).length) { it.item ? folderScripts++ : requestScripts++; if (touches(it)) scriptsTouchAuth = true; } if (it.item) walk3(it.item); } };
+walk3(c.item);
 bearerVars.add("bearer_token");
 writeFileSync(e.PREP_OUT, JSON.stringify(c));
 const used = new Set([...JSON.stringify(c).matchAll(VAR)].map((m) => m[1]));
-writeFileSync(e.PREP_INFO, JSON.stringify({ requests, types, injected_collection_auth: injected, literal_bearer: literalBearer,
+writeFileSync(e.PREP_INFO, JSON.stringify({ requests, collection_auth: rootType, types, injected_collection_auth: injected, oauth2_swapped: oauth2Swapped,
+  scripts: { collection: ev(c).map((x) => x.listen), folders: folderScripts, requests: requestScripts, touch_auth: scriptsTouchAuth }, literal_bearer: literalBearer,
   bearer_vars: [...bearerVars].sort(), oauth1_vars: [...oauth1Vars].sort(), variables_used: [...used].sort().slice(0, 40) }));
 JS
 collection="$tmp/prepared.json"
