@@ -103,6 +103,10 @@ export interface Env {
   PRIVATE_SPACES?: string;
   // 630U: knowledge-mcp (Nexus Sprints) base URL; empty = Sprints sync off
   KNOWLEDGE_MCP_URL?: string;
+  /** 639E: allowlisted MCP servers for the agents, "name=https://…,name2=https://…" (src/mcp.ts). */
+  MCP_SERVERS?: string;
+  /** H-NV1HH6: Orbit's MCP endpoint (src/orbit-mcp.ts). */
+  ORBIT_MCP_URL?: string;
   // 634D: the Spaces web app host; the Harbor app at /harbor/ there may read /api/v1/bridge
   WEB_DOMAIN?: string;
   LANE_OWNERS?: string;

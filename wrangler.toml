@@ -82,6 +82,11 @@ NOTEBOOK_BRIDGE = "off"
 NOTEBOOK_TITLE = "Harbor"
 PRIVATE_SPACES = ""
 KNOWLEDGE_MCP_URL = ""
+# 639E: MCP servers the agents may use (read-only tools), "name=https://…" comma-separated (src/mcp.ts).
+MCP_SERVERS = ""
+# H-NV1HH6 / H-JX71M7: Orbit's MCP endpoint and Open WebUI's address (src/orbit-mcp.ts, src/open-webui.ts).
+ORBIT_MCP_URL = ""
+OPEN_WEBUI_URL = ""
 WEB_DOMAIN = ""
 CF_ACCOUNT_ID = "__CF_ACCOUNT_ID__"
 
