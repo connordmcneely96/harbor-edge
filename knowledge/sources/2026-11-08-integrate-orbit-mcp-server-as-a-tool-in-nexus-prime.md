@@ -16,8 +16,8 @@ effort: M
 access: team
 read: page
 data_class: team-note
-repo: "connordmcneely96/Nexus-Prime-AI-OS"
-issue: "https://github.com/connordmcneely96/Nexus-Prime-AI-OS/issues/62"
+repo: "connordmcneely96/harbor-edge"
+issue: "https://github.com/connordmcneely96/harbor-edge/issues/116"
 pr: ""
 spec: "[[specs/spec-2026-11-08-integrate-orbit-mcp-server-as-a-tool-in-nexus-prime]]"
 tags: [harbor/source, harbor/web, session/S6]
