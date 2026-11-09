@@ -17,7 +17,7 @@ access: team
 data_class: team-note
 repo: "connordmcneely96/harbor-edge"
 issue: "https://github.com/connordmcneely96/harbor-edge/issues/73"
-pr: "https://github.com/connordmcneely96/harbor-edge/pull/100"
+pr: "https://github.com/connordmcneely96/harbor-edge/pull/112"
 spec: "[[specs/spec-2026-11-04-create-a-script-to-import-and-execute-the-postman-x-api-coll]]"
 tags: [harbor/source, harbor/web, session/S6]
 ---
