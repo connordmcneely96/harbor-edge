@@ -6,7 +6,7 @@ url: "https://scrolllaunch.com/prompts"
 source: web
 author: "scrolllaunch.com"
 captured: 2026-11-08
-status: carded
+status: spec
 priority: P0
 wsjf: 10.8
 session: "[[S6]]"
