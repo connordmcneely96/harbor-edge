@@ -33,7 +33,9 @@ if (process.env.STUB_CHECK_AUTH) {
   const b = col.auth?.bearer;
   const ref = (Array.isArray(b) ? b.find((x) => x.key === "token")?.value : b?.token) ?? "";
   const name = /{{\s*([\w.-]+)\s*}}/.exec(ref)?.[1];
-  const sent = name ? env.values.find((v) => v.key === name)?.value : ref;
+  // A collection pre-request script that fetches its own token blanks ours once it fails (9 Nov).
+  const blanked = (col.event ?? []).some((x) => x.listen === "prerequest" && JSON.stringify(x).includes("oauth2/token"));
+  const sent = blanked ? "" : name ? env.values.find((v) => v.key === name)?.value : ref;
   executions = [{ ...ex("Lookup", "GET", ["2", "users", "by"], sent ? 200 : 401, true), assertions: [] }];
 }
 // STUB_CHECK_HOST: like X tonight, 401 while the collection still calls api.twitter.com, 200 on api.x.com.
@@ -207,7 +209,8 @@ describe("import-x-api-collection.sh (GOAL #73)", () => {
     assert.equal(last.items[0].code, 200, "the collection-level bearer now carries the token");
     assert.equal(last.preflight.auth.collection_auth, "oauth2");
     assert.equal(last.preflight.auth.oauth2_swapped, 2);
-    assert.deepEqual(last.preflight.auth.scripts, { collection: ["prerequest"], folders: 0, requests: 0, touch_auth: false });
+    assert.deepEqual(last.preflight.auth.scripts, { collection: [], folders: 0, requests: 0, touch_auth: false });
+    assert.equal(last.preflight.auth.collection_script_disabled, true, "own bearer token and no user keys: the pre-request script is off");
   });
 
   test("read-only by default: write requests are skipped; empty OAuth 1.0a blocks carry the bearer token (9 Nov)", () => {
@@ -229,6 +232,21 @@ describe("import-x-api-collection.sh (GOAL #73)", () => {
     const lw = JSON.parse(readFileSync(join(dir, "run_ledger.json"), "utf8")).runs.at(-1);
     assert.equal(lw.preflight.auth.read_only, false);
     assert.equal(lw.preflight.auth.skipped_writes, 0);
+  });
+
+  test("the collection's token-fetch script is off when we bring our own bearer token (9 Nov)", () => {
+    const dir = setup();
+    writeFileSync(join(dir, "collection.json"), JSON.stringify({ info: { name: "X API v2" },
+      auth: { type: "bearer", bearer: [{ key: "token", value: "{{bearer_token}}" }] },
+      event: [{ listen: "prerequest", script: { exec: ["pm.sendRequest({ url: 'https://api.twitter.com/oauth2/token' })"] } },
+              { listen: "test", script: { exec: ["pm.test('ok', () => {})"] } }],
+      item: [{ name: "r", request: { method: "GET" } }] }));
+    const r = run(dir, ["--collection", join(dir, "collection.json")], { STUB_CHECK_AUTH: "1" });
+    assert.equal(r.status, 0, r.stderr);
+    const last = JSON.parse(readFileSync(join(dir, "run_ledger.json"), "utf8")).runs.at(-1);
+    assert.equal(last.items[0].code, 200);
+    assert.equal(last.preflight.auth.collection_script_disabled, true);
+    assert.deepEqual(last.preflight.auth.scripts.collection, ["test"], "test scripts stay");
   });
 
   test("logs an error run when it cannot import the collection", () => {

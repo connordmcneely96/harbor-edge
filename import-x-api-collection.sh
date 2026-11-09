@@ -198,6 +198,13 @@ const walk2 = (items) => (items ?? []).filter((it) => {
   swap(it.request); return true;
 });
 c.item = walk2(c.item);
+// 9 Nov run 42555196696: 21 reads sent Bearer, then 26 sent nothing, with only the collection-level
+// pre-request script left that touches auth. That script fetches a bearer token from consumer_key/secret
+// and signs OAuth 1.0a. With our own bearer token and no user keys it can only blank the token, so the
+// prepared copy drops its pre-request scripts at the collection level (test scripts stay).
+const scriptsBefore = (c.event ?? []).filter((x) => x.listen === "prerequest").length;
+let collectionScriptDisabled = false;
+if (e.X_BEARER_TOKEN && !userKeys && scriptsBefore) { c.event = (c.event ?? []).filter((x) => x.listen !== "prerequest"); collectionScriptDisabled = true; }
 // Scripts can also set or strip auth. Record where they are and whether they touch auth (no script text).
 const ev = (o) => (o?.event ?? []).filter((x) => (Array.isArray(x.script?.exec) ? x.script.exec.join("\n") : String(x.script?.exec ?? "")).trim());
 const touches = (o) => ev(o).some((x) => /auth|bearer|token|authorization/i.test(Array.isArray(x.script.exec) ? x.script.exec.join("\n") : String(x.script.exec)));
@@ -208,7 +215,7 @@ bearerVars.add("bearer_token");
 writeFileSync(e.PREP_OUT, JSON.stringify(c));
 const used = new Set([...JSON.stringify(c).matchAll(VAR)].map((m) => m[1]));
 writeFileSync(e.PREP_INFO, JSON.stringify({ requests, collection_auth: rootType, types, injected_collection_auth: injected, oauth2_swapped: oauth2Swapped,
-  oauth1_swapped: oauth1Swapped, read_only: !writes, skipped_writes: skippedWrites,
+  oauth1_swapped: oauth1Swapped, read_only: !writes, skipped_writes: skippedWrites, collection_script_disabled: collectionScriptDisabled,
   scripts: { collection: ev(c).map((x) => x.listen), folders: folderScripts, requests: requestScripts, touch_auth: scriptsTouchAuth }, literal_bearer: literalBearer,
   bearer_vars: [...bearerVars].sort(), oauth1_vars: [...oauth1Vars].sort(), variables_used: [...used].sort().slice(0, 40) }));
 JS
