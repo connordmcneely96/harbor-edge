@@ -6,7 +6,7 @@ url: "https://github.com/mem0ai/mem0"
 source: web
 author: "github.com"
 captured: 2026-11-08
-status: spec
+status: approved
 priority: P0
 wsjf: 10.8
 session: "[[S6]]"
@@ -16,10 +16,10 @@ effort: M
 access: team
 read: page
 data_class: public-source
-repo: ""
+repo: "connordmcneely96/Nexus-Prime-AI-OS"
 issue: ""
 pr: ""
-spec: ""
+spec: "[[specs/spec-2026-11-08-adopt-mem0-as-the-memory-layer-for-ai-agents]]"
 tags: [harbor/source, harbor/web, session/S6]
 ---
 
