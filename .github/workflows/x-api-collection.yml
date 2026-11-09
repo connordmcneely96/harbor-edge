@@ -75,6 +75,23 @@ jobs:
             console.log(lines.join("\n"));
           ' >> "$GITHUB_STEP_SUMMARY"
 
+      # One-line result as a run annotation. Annotations are served by api.github.com with the run itself, so
+      # Harbor and a Claude session can read the result without opening the summary or the artifact (8 Nov).
+      - name: Result note
+        if: always()
+        run: |
+          [ -f run_ledger.json ] || { echo "::error title=X API collection::no run_ledger.json written"; exit 0; }
+          node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            const r = JSON.parse(readFileSync("run_ledger.json", "utf8")).runs.at(-1) ?? {};
+            const t = r.totals ?? {};
+            const codes = {};
+            for (const i of r.items ?? []) codes[i.code ?? "none"] = (codes[i.code ?? "none"] ?? 0) + 1;
+            const byCode = Object.entries(codes).map(([c, n]) => `${c}×${n}`).join(" ") || "none";
+            const line = `${r.status === "passed" ? "🟢" : "🔴"} ${r.status ?? "unknown"} · ${t.requests ?? 0} requests (${t.requests_failed ?? 0} failed) · ${t.assertions ?? 0} assertions (${t.assertions_failed ?? 0} failed) · codes ${byCode}${r.reason ? " · " + r.reason : ""}`;
+            console.log(`::${r.status === "passed" ? "notice" : "warning"} title=X API collection::${line.replace(/[\r\n%]/g, " ")}`);
+          '
+
       - name: Keep the run ledger
         if: always()
         uses: actions/upload-artifact@v4
