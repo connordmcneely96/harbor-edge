@@ -249,6 +249,20 @@ describe("import-x-api-collection.sh (GOAL #73)", () => {
     assert.deepEqual(last.preflight.auth.scripts.collection, ["test"], "test scripts stay");
   });
 
+  test("a bearer block with an empty token gets {{bearer_token}}; requests that still send nothing are named (9 Nov)", () => {
+    const dir = setup();
+    writeFileSync(join(dir, "collection.json"), JSON.stringify({ info: { name: "X API v2" },
+      auth: { type: "bearer", bearer: [{ key: "token", value: "" }] }, item: [{ name: "r", request: { method: "GET" } }] }));
+    const r = run(dir, ["--collection", join(dir, "collection.json")], { STUB_CHECK_AUTH: "1" });
+    assert.equal(r.status, 0, r.stderr);
+    const last = JSON.parse(readFileSync(join(dir, "run_ledger.json"), "utf8")).runs.at(-1);
+    assert.equal(last.items[0].code, 200);
+    assert.equal(last.preflight.auth.bearer_fixed, 1);
+    const n = run(dir, ["--collection", join(dir, "collection.json")], { STUB_ALL401: "1" });
+    const ln = JSON.parse(readFileSync(join(dir, "run_ledger.json"), "utf8")).runs.at(-1);
+    assert.deepEqual(ln.no_auth_requests, ["Req 1", "Req 2", "Req 3"]);
+  });
+
   test("logs an error run when it cannot import the collection", () => {
     const dir = setup();
     const r = run(dir, []); // no --collection and no POSTMAN_API_KEY
