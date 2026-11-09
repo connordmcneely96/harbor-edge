@@ -1,0 +1,19 @@
+# 639I · Installs the pinned Craft Anything CLI (github.com/storytold/craft-anything, MIT OR Apache-2.0)
+# from its GitHub release, checks the SHA-256 pinned in package.json, and puts craft-anything-cli on PATH.
+name: Install Craft Anything
+description: Pinned craft-anything-cli for Linux x86_64, checksum verified
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        v=$(node -p 'require("./package.json").config.craftAnythingCli')
+        sum=$(node -p 'require("./package.json").config.craftAnythingSha256')
+        [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$sum" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::pin craftAnythingCli and craftAnythingSha256 in package.json"; exit 1; }
+        d="$RUNNER_TEMP/craft-anything"; mkdir -p "$d"
+        f="craft-anything-$v-linux-x86_64.tar.gz"
+        curl -fsSL -o "$d/$f" "https://github.com/storytold/craft-anything/releases/download/v$v/$f"
+        echo "$sum  $d/$f" | sha256sum -c -
+        tar -xzf "$d/$f" -C "$d"
+        echo "$d/craft-anything-$v-linux-x86_64/bin" >> "$GITHUB_PATH"
+        "$d/craft-anything-$v-linux-x86_64/bin/craft-anything-cli" --version
