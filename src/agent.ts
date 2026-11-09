@@ -244,7 +244,7 @@ export function notebookIntent(body: string, selfName = ""): { kind: "ask"; ques
  * deployed or executed; it reports the CLI version pinned in package.json (`config.everyappCli`, kept
  * equal by test/agent.test.mjs). Locally / in Actions: `npm run everyapp -- --version`.
  */
-export const EVERYAPP_CLI_VERSION = "unpinned";
+export const EVERYAPP_CLI_VERSION: string = "0.3.0";
 export function everyappCommand(body: string, selfName = ""): string | null {
   const m = withoutSelf(body, selfName).trim().replace(/`/g, "").match(/^everyapp(?:\s+(\S+))?\s*$/i);
   if (!m) return null;
