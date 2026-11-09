@@ -55,6 +55,7 @@ import { grokTemplatesRoute } from "./grok-bot-templates";
 import { grokbotFeedRoute } from "./fetch-grokbot-templates";
 import { nemotronRoutingRoute } from "./nemo-nemotron-routing";
 import { orbitRoute } from "./orbit-mcp";
+import { appSend, orbitMcpUrl, type AppsEnv } from "./apps";
 import { factsBlock, githubFacts, githubTarget, pageFacts, type SourceFacts } from "./source-facts";
 import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId, randomToken, refreshTokens, sprintItem, sprintsBase, trackerId, type SprintStatus, type SprintsTokens } from "./sprints";
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
@@ -666,7 +667,15 @@ export class IntakeBrain extends DurableObject<Env> {
     if (url.pathname === "/_intake/grok-templates") return grokTemplatesRoute(url);
     if (url.pathname === "/_intake/grokbot" && request.method === "GET") return grokbotFeedRoute(url);
     if (url.pathname === "/_intake/model-routing/nemotron") return nemotronRoutingRoute(request, { NEMOTRON_API_KEY: (this.env as unknown as Record<string, string | undefined>).NEMOTRON_API_KEY });
-    if (url.pathname === "/_intake/orbit") return orbitRoute(request, { ORBIT_MCP_URL: (this.env as unknown as Record<string, string | undefined>).ORBIT_MCP_URL });
+    if (url.pathname === "/_intake/orbit") {
+      // 639F: falls back to the Orbit container Harbor runs (ORBIT_HOST), reached directly, not over the public route.
+      const ae = this.env as unknown as AppsEnv;
+      const mcpUrl = (this.env as unknown as Record<string, string | undefined>).ORBIT_MCP_URL || orbitMcpUrl(ae);
+      const base = (mcpUrl ? appSend(ae, mcpUrl) : undefined) ?? ((r: Request) => fetch(r));
+      const tok = (this.env as unknown as Record<string, string | undefined>).MCP_TOKEN_ORBIT; // read-only Orbit API token
+      const send = (r: Request) => { if (tok) r.headers.set("authorization", `Bearer ${tok}`); return base(r); };
+      return orbitRoute(request, { ORBIT_MCP_URL: mcpUrl }, send);
+    }
     return new Response("Not found", { status: 404 });
   }
 
