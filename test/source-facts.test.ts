@@ -49,7 +49,8 @@ describe("reading a source", () => {
 
 const draft = (over: Partial<Draft>): Draft => ({
   title: "Adopt the skills", description: "", acceptance: ["`ls .claude/skills/tdd/SKILL.md` exits 0", "AGENTS.md contains a \"Skills\" section"], evidence: ["command output"],
-  contracts: "", out_of_scope: [], effort: "S", touches_deploy_config: false, split_suggestion: "", ...over,
+  contracts: "", out_of_scope: [], effort: "S", touches_deploy_config: false, split_suggestion: "",
+  value: "Builders in this repo get the tdd skill when they write tests for Harbor's intake agent.", ...over,
 });
 const skillFacts: SourceFacts = { kind: "agent-skill", repo: "mattpocock/skills", packages: [], install: ["npx skills@latest add mattpocock/skills"], skills: ["tdd"], files: [], excerpt: "" };
 
