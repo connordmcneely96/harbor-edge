@@ -6,7 +6,7 @@ url: "https://github.com/open-webui/open-webui"
 source: web
 author: "github.com"
 captured: 2026-11-08
-status: building
+status: built
 priority: P0
 wsjf: 10.8
 session: "[[S6]]"
@@ -18,7 +18,7 @@ read: page
 data_class: public-source
 repo: "connordmcneely96/harbor-edge"
 issue: "https://github.com/connordmcneely96/harbor-edge/issues/117"
-pr: ""
+pr: "https://github.com/connordmcneely96/harbor-edge/pull/119"
 spec: "[[specs/spec-2026-11-08-integrate-open-webui-as-a-ui-component-for-nexus-prime]]"
 tags: [harbor/source, harbor/web, session/S6]
 ---
