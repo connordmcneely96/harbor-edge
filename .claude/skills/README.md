@@ -72,3 +72,27 @@ SOFTWARE.
 **Do not edit this folder.** To update it, copy again from a newer commit and change the pin above in the same PR.
 
 Use: turning a one-line motion / design brief into a full prompt with references and beats. It is a writing method, not a Harbor capability; registry, adapter and agent wiring are out of scope (issue #103).
+
+---
+
+# Vendored skills: goodnight000/api-anything and D4Vinci/Scrapling (9 Nov audit)
+
+The 9 Nov audit of shipped links found both sources are skill packs. In Nexus, #32 (api-anything) added only a registry line and #34 (Scrapling) an adapter contract nothing calls; harbor-edge had neither. This adopts what they ship. The earlier node and adapter stay.
+
+| | api-anything | scrapling |
+|---|---|---|
+| Source | https://github.com/goodnight000/api-anything (`skills/api-anything/`) | https://github.com/D4Vinci/Scrapling (`agent-skill/Scrapling-Skill/`) |
+| Pinned commit | `985ae8f65f4c4918f24080bd7dbaf51fe92e6bf6` (7 Nov 2026) | `30cadb56a407fd631391441709ab792ebca52b08` (8 Nov 2026) |
+| License | MIT, © 2026 Tianjun Zheng (repo-root `LICENSE`, copied into the folder) | BSD 3-Clause, © 2024 Karim shoair (`LICENSE.txt` in the folder, unchanged) |
+| Copied | 9 Nov 2026, byte-identical (`cmp`) | 9 Nov 2026, byte-identical (`cmp`) |
+| Install | Committed folder only; nothing in setup.sh, the Worker or workflows installs or runs it | same |
+| Reuse choice | Tier 3: pinned MIT skill. Nothing is rebuilt. | Tier 3: pinned BSD-3 skill. Nothing is rebuilt. |
+
+**Do not edit these folders.** To update them, copy again from a newer commit and change the pin above in the same PR.
+
+| Skill | What it does | Where it fits |
+|---|---|---|
+| `api-anything` | Gets data from a website through its own data requests (a shared catalog of learned operations, or learn one) instead of a browser | Research and intake tasks that need structured data from a site with no public API |
+| `scrapling` | Scrapes pages with HTTP, stealth browsers, JS rendering and spiders; adaptive parsing | Fetching pages the plain fetch can't read; RAG source collection |
+
+Both skills run tools outside this repo (`npx -y api-anything`; Python `scrapling`). They are instructions only: the builder's allowed commands still decide what may run here, and api-anything's shared catalog is a third-party service.
