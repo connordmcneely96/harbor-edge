@@ -12,6 +12,11 @@ on:
         description: "Pause between requests, in ms (X rate limits)"
         required: false
         default: "1000"
+      allow_writes:
+        description: "Also run requests that change the X account (follow, block, mute, lists, posts). Leave off."
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -54,6 +59,7 @@ jobs:
           X_ACCESS_TOKEN: ${{ secrets.X_ACCESS_TOKEN }}
           X_TOKEN_SECRET: ${{ secrets.X_TOKEN_SECRET }}
           DELAY_MS: ${{ inputs.delay_ms }}
+          X_ALLOW_WRITES: ${{ inputs.allow_writes && 'true' || 'false' }}
         run: ./import-x-api-collection.sh
 
       - name: Summary
@@ -100,7 +106,7 @@ jobs:
             const errNote = fe ? ` · first error ${fe.code} ${fe.title}${fe.detail && fe.detail !== fe.title ? ": " + fe.detail : ""}` : "";
             const missing = (p.auth?.variables ?? []).filter((v) => !v.provided).map((v) => v.name);
             const au = p.auth;
-            const authNote = !au ? "auth not read" : `auth ${Object.entries(au.types ?? {}).map(([k, n]) => k + "×" + n).join(" ") || "none"}${au.injected_collection_auth ? " (+bearer added)" : ""}${au.oauth2_swapped ? ` · oauth2→bearer ×${au.oauth2_swapped}` : ""} · collection auth ${au.collection_auth ?? "?"}${au.scripts ? ` · scripts ${(au.scripts.collection ?? []).join("+") || "none"} at top, ${au.scripts.folders} folders, ${au.scripts.requests} requests${au.scripts.touch_auth ? ", touch auth" : ""}` : ""} · token vars ${(au.bearer_vars ?? []).join(" ") || "none"}`;
+            const authNote = !au ? "auth not read" : `auth ${Object.entries(au.types ?? {}).map(([k, n]) => k + "×" + n).join(" ") || "none"}${au.injected_collection_auth ? " (+bearer added)" : ""}${au.read_only ? ` · read-only (${au.skipped_writes} write requests skipped)` : " · WRITES ON"}${au.oauth2_swapped ? ` · oauth2→bearer ×${au.oauth2_swapped}` : ""}${au.oauth1_swapped ? ` · oauth1→bearer ×${au.oauth1_swapped}` : ""} · collection auth ${au.collection_auth ?? "?"}${au.scripts ? ` · scripts ${(au.scripts.collection ?? []).join("+") || "none"} at top, ${au.scripts.folders} folders, ${au.scripts.requests} requests${au.scripts.touch_auth ? ", touch auth" : ""}` : ""} · token vars ${(au.bearer_vars ?? []).join(" ") || "none"}`;
             const line = `${r.status === "passed" ? "🟢" : "🔴"} ${r.status ?? "unknown"} · ${t.requests ?? 0} requests (${t.http_failed ?? 0} HTTP errors) · ${t.assertions ?? 0} assertions (${t.assertions_failed ?? 0} failed) · codes ${byCode} · ${probeNote} · ${sentNote}${errNote} · ${tokenNote} · ${authNote}${missing.length ? " · auth vars not set: " + missing.join(" ") : ""}${r.reason ? " · " + r.reason : ""}`;
             console.log(`::${r.status === "passed" ? "notice" : "warning"} title=X API collection::${line.replace(/[\r\n%]/g, " ")}`);
           '

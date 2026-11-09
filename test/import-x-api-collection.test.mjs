@@ -210,6 +210,27 @@ describe("import-x-api-collection.sh (GOAL #73)", () => {
     assert.deepEqual(last.preflight.auth.scripts, { collection: ["prerequest"], folders: 0, requests: 0, touch_auth: false });
   });
 
+  test("read-only by default: write requests are skipped; empty OAuth 1.0a blocks carry the bearer token (9 Nov)", () => {
+    const dir = setup();
+    const col = { info: { name: "X API v2" }, auth: { type: "oauth1", oauth1: [{ key: "consumerKey", value: "{{consumer_key}}" }] },
+      item: [{ name: "Lists", item: [
+        { name: "Get list", request: { method: "GET" } },
+        { name: "Create a list", request: { method: "POST" } },
+        { name: "Delete a list", request: { method: "DELETE" } }] }] };
+    writeFileSync(join(dir, "collection.json"), JSON.stringify(col));
+    const r = run(dir, ["--collection", join(dir, "collection.json")], { STUB_CHECK_AUTH: "1" });
+    assert.equal(r.status, 0, r.stderr);
+    const last = JSON.parse(readFileSync(join(dir, "run_ledger.json"), "utf8")).runs.at(-1);
+    assert.equal(last.items[0].code, 200, "the read carries the bearer token");
+    assert.equal(last.preflight.auth.read_only, true);
+    assert.equal(last.preflight.auth.skipped_writes, 2);
+    assert.equal(last.preflight.auth.oauth1_swapped, 1);
+    const w = run(dir, ["--collection", join(dir, "collection.json")], { STUB_CHECK_AUTH: "1", X_ALLOW_WRITES: "true" });
+    const lw = JSON.parse(readFileSync(join(dir, "run_ledger.json"), "utf8")).runs.at(-1);
+    assert.equal(lw.preflight.auth.read_only, false);
+    assert.equal(lw.preflight.auth.skipped_writes, 0);
+  });
+
   test("logs an error run when it cannot import the collection", () => {
     const dir = setup();
     const r = run(dir, []); // no --collection and no POSTMAN_API_KEY
