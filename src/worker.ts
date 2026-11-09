@@ -4,7 +4,7 @@
  *   /v1/live   WebSocket upgrade → container (101 + socket passed through untouched)
  *   /mcp       MCP streamable HTTP (POST + SSE) → container, streamed, never buffered
  *   /*         everything else (REST /v1/*, apex org admin, OAuth consent) → container
- *   /_edge/*   answered by the Worker itself (health, Hyperdrive probe)
+ *   /_edge/*   answered by the Worker itself (health, version, Hyperdrive probe)
  *   /_github/hook  GitHub webhook (HMAC-verified) → intake posts PR/check status to the card's thread
  *   /audio-decisions  audio + questions (multipart, Bearer HARBOR_INTERNAL_KEY) → Hume Audio Decisions (src/agent.ts)
  *   /_templates    GET, apex only: AI template library metadata (static JSON, answered by the Worker)
@@ -26,6 +26,7 @@ import { validateMethod } from "./http-method-validation";
 import { GROK_BOT_TEMPLATES } from "./grok-bot-templates";
 import { grokOnboardingRoute } from "./grok-onboarding";
 import { openWebUIRoute } from "./open-webui";
+import { versionRoute } from "./_edge/version";
 
 export { AgentBrain, IntakeBrain };
 
@@ -186,6 +187,7 @@ export default {
     if (url.pathname === "/_edge/health") {
       return Response.json({ ok: true, edge: true, at: new Date().toISOString() });
     }
+    if (url.pathname === "/_edge/version") return versionRoute(request, env);
 
     const denied = await enforceAccess(request, env, url);
     if (denied) return denied;
