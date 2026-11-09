@@ -98,6 +98,9 @@ if (e.L_REPORT && existsSync(e.L_REPORT)) {
     };
   });
   if (firstError) entry.first_error = firstError;
+  // The requests that went out with no Authorization at all, by name (first 8), so the note can name them.
+  const bare = entry.items.filter((i) => i.auth_sent === "none").map((i) => i.name);
+  if (bare.length) entry.no_auth_requests = bare.slice(0, 8);
   // 9 Nov: a run where every request answered 401 and the collection had no tests was logged as "passed".
   // An HTTP error answer is a failed request, tests or not.
   entry.totals.http_failed = entry.items.filter((i) => Number(i.code) >= 400).length;
@@ -179,12 +182,17 @@ if (!c.auth || c.auth.type === "noauth") { c.auth = BEARER(); injected = true; }
 // An OAuth 2.0 (user sign-in) block with no access token sends nothing. The app bearer token is the only
 // credential we have, so in the prepared copy every oauth2 block, the collection's own included, becomes bearer.
 // Endpoints that truly need a signed-in user then answer 403 (a clear reason) instead of a blank 401.
-let oauth2Swapped = 0, oauth1Swapped = 0;
+let oauth2Swapped = 0, oauth1Swapped = 0, bearerFixed = 0;
 // 9 Nov run 42554268328: the remaining 401s all sent nothing under OAuth 1.0a (user) blocks with no keys.
 // Without the four OAuth 1.0a keys those blocks are swapped too; with all four set they are left alone.
 const userKeys = ["X_CONSUMER_KEY", "X_CONSUMER_SECRET", "X_ACCESS_TOKEN", "X_TOKEN_SECRET"].every((k) => e[k]);
+// 9 Nov run 42556052665: with the token script off, the same 26 reads still sent nothing. A bearer block
+// whose token is empty or a fixed string sends nothing (or the wrong thing), so every bearer block that
+// doesn't point at a {{variable}} gets {{bearer_token}}.
+const bearerOk = (a) => kv(a).some(({ key, value }) => key === "token" && /{{\s*[\w.-]+\s*}}/.test(String(value ?? "")));
 const swap = (holder) => {
-  if (holder?.auth?.type === "oauth2") { holder.auth = BEARER(); oauth2Swapped++; }
+  if (holder?.auth?.type === "bearer" && !bearerOk(holder.auth)) { holder.auth = BEARER(); bearerFixed++; }
+  else if (holder?.auth?.type === "oauth2") { holder.auth = BEARER(); oauth2Swapped++; }
   else if (holder?.auth?.type === "oauth1" && !userKeys) { holder.auth = BEARER(); oauth1Swapped++; }
 };
 swap(c);
@@ -215,7 +223,7 @@ bearerVars.add("bearer_token");
 writeFileSync(e.PREP_OUT, JSON.stringify(c));
 const used = new Set([...JSON.stringify(c).matchAll(VAR)].map((m) => m[1]));
 writeFileSync(e.PREP_INFO, JSON.stringify({ requests, collection_auth: rootType, types, injected_collection_auth: injected, oauth2_swapped: oauth2Swapped,
-  oauth1_swapped: oauth1Swapped, read_only: !writes, skipped_writes: skippedWrites, collection_script_disabled: collectionScriptDisabled,
+  oauth1_swapped: oauth1Swapped, bearer_fixed: bearerFixed, read_only: !writes, skipped_writes: skippedWrites, collection_script_disabled: collectionScriptDisabled,
   scripts: { collection: ev(c).map((x) => x.listen), folders: folderScripts, requests: requestScripts, touch_auth: scriptsTouchAuth }, literal_bearer: literalBearer,
   bearer_vars: [...bearerVars].sort(), oauth1_vars: [...oauth1Vars].sort(), variables_used: [...used].sort().slice(0, 40) }));
 JS
