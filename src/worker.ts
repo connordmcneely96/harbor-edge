@@ -11,6 +11,7 @@
  *   /api/bots[/:id]  apex only: wrong HTTP method → 405 + Allow (src/http-method-validation.ts); else → container
  *   /api/grokbot/templates  GET, apex only, Bearer HARBOR_INTERNAL_KEY: Grok Bot template registry (answered by the Worker)
  *   /onboarding/grok  GET, apex only: Grok Bot Class onboarding page (static HTML, src/grok-onboarding.ts)
+ *   /open-webui    GET, apex only: redirect to Open WebUI at OPEN_WEBUI_URL, else 503 setup info (src/open-webui.ts)
  *
  * Harbor picks the org from the hostname (<slug>.<APEX_DOMAIN>). The container
  * sees the request arrive on localhost, so the Worker stamps X-Forwarded-Host
@@ -24,6 +25,7 @@ import { IntakeBrain } from "./intake";
 import { validateMethod } from "./http-method-validation";
 import { GROK_BOT_TEMPLATES } from "./grok-bot-templates";
 import { grokOnboardingRoute } from "./grok-onboarding";
+import { openWebUIRoute } from "./open-webui";
 
 export { AgentBrain, IntakeBrain };
 
@@ -118,6 +120,8 @@ export interface Env {
   NTFY_SERVER?: string;
   PUSHOVER_TOKEN?: string;
   PUSHOVER_USER?: string;
+  // Open WebUI (src/open-webui.ts): https address of a running instance; /open-webui answers 503 until set
+  OPEN_WEBUI_URL?: string;
 }
 
 /** Harbor holds its live hub in memory, so every request goes to one instance. */
@@ -208,6 +212,7 @@ export default {
     if (url.pathname === "/_templates" && url.hostname === env.APEX_DOMAIN) return templatesRoute(request);
     if (url.pathname === "/api/grokbot/templates" && url.hostname === env.APEX_DOMAIN) return grokbotTemplatesRoute(request, env);
     if (url.pathname === "/onboarding/grok" && url.hostname === env.APEX_DOMAIN) return grokOnboardingRoute(request);
+    if (url.pathname === "/open-webui" && url.hostname === env.APEX_DOMAIN) return openWebUIRoute(request, env);
 
     if (url.pathname.startsWith("/_intake/") && url.hostname === env.APEX_DOMAIN) {
       return env.INTAKE.get(env.INTAKE.idFromName("intake")).fetch(request);
