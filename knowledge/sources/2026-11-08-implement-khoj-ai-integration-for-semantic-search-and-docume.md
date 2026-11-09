@@ -16,7 +16,7 @@ effort: M
 access: team
 read: page
 data_class: public-source
-repo: "connordmcneely96/Nexus-Prime-AI-OS"
+repo: "connordmcneely96/harbor-edge"
 issue: ""
 pr: ""
 spec: "[[specs/spec-2026-11-08-implement-khoj-ai-integration-for-semantic-search-and-docume]]"
