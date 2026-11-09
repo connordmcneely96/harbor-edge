@@ -94,7 +94,9 @@ jobs:
               tk.whitespace && "has spaces", tk.quotes && "has quotes", tk.percent_encoded && "percent-encoded"].filter(Boolean).join(", ");
             const probeNote = pr ? `probe ${pr.code ?? "no answer"}${pr.title ? " " + pr.title : ""}` : "no probe";
             const missing = (p.auth?.variables ?? []).filter((v) => !v.provided).map((v) => v.name);
-            const line = `${r.status === "passed" ? "🟢" : "🔴"} ${r.status ?? "unknown"} · ${t.requests ?? 0} requests (${t.http_failed ?? 0} HTTP errors) · ${t.assertions ?? 0} assertions (${t.assertions_failed ?? 0} failed) · codes ${byCode} · ${probeNote} · ${tokenNote}${missing.length ? " · auth vars not set: " + missing.join(" ") : ""}${r.reason ? " · " + r.reason : ""}`;
+            const au = p.auth;
+            const authNote = !au ? "auth not read" : `auth ${Object.entries(au.types ?? {}).map(([k, n]) => k + "×" + n).join(" ") || "none"}${au.injected_collection_auth ? " (+bearer added)" : ""} · token vars ${(au.bearer_vars ?? []).join(" ") || "none"}`;
+            const line = `${r.status === "passed" ? "🟢" : "🔴"} ${r.status ?? "unknown"} · ${t.requests ?? 0} requests (${t.http_failed ?? 0} HTTP errors) · ${t.assertions ?? 0} assertions (${t.assertions_failed ?? 0} failed) · codes ${byCode} · ${probeNote} · ${tokenNote} · ${authNote}${missing.length ? " · auth vars not set: " + missing.join(" ") : ""}${r.reason ? " · " + r.reason : ""}`;
             console.log(`::${r.status === "passed" ? "notice" : "warning"} title=X API collection::${line.replace(/[\r\n%]/g, " ")}`);
           '
 

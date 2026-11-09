@@ -27,6 +27,15 @@ const ex = (name, method, path, code, ok) => ({
 });
 let executions = [ex("Single Post lookup", "GET", ["2", "tweets", "20"], 200, true)];
 if (fail) executions.push(ex("User lookup me", "GET", ["2", "users", "me"], 401, false));
+// STUB_CHECK_AUTH: answer 200 only if the collection-level bearer token resolves to a value in the
+// environment, as X would; otherwise 401 (9 Nov: the token worked, but the collection didn't send it).
+if (process.env.STUB_CHECK_AUTH) {
+  const b = col.auth?.bearer;
+  const ref = (Array.isArray(b) ? b.find((x) => x.key === "token")?.value : b?.token) ?? "";
+  const name = /{{\s*([\w.-]+)\s*}}/.exec(ref)?.[1];
+  const sent = name ? env.values.find((v) => v.key === name)?.value : ref;
+  executions = [{ ...ex("Lookup", "GET", ["2", "users", "by"], sent ? 200 : 401, true), assertions: [] }];
+}
 // 9 Nov live run: every request answered 401 and the collection had no tests, so Newman exited 0.
 if (process.env.STUB_ALL401) executions = [1, 2, 3].map((i) => ({ ...ex("Req " + i, "GET", ["2", "users", "me"], 401, true), assertions: [] }));
 writeFileSync(at("--reporter-json-export"), JSON.stringify({
@@ -107,6 +116,31 @@ describe("import-x-api-collection.sh (GOAL #73)", () => {
     assert.equal(typeof last.preflight.token.length, "number");
     assert.equal(last.preflight.probe.code, null, "probe is offline in tests");
     assert.ok(!raw.includes(SECRET), "token must never reach the ledger");
+  });
+
+  test("the token reaches the collection under whatever name its bearer auth uses (9 Nov)", () => {
+    const dir = setup();
+    writeFileSync(join(dir, "collection.json"), JSON.stringify({ info: { name: "X API v2" },
+      auth: { type: "bearer", bearer: { token: "{{BearerToken}}" } }, item: [{ name: "r", request: {} }] }));
+    const r = run(dir, ["--collection", join(dir, "collection.json")], { STUB_CHECK_AUTH: "1" });
+    assert.equal(r.status, 0, r.stderr);
+    const raw = readFileSync(join(dir, "run_ledger.json"), "utf8");
+    const last = JSON.parse(raw).runs.at(-1);
+    assert.equal(last.items[0].code, 200);
+    assert.ok(last.preflight.auth.variables.some((v) => v.name === "BearerToken" && v.provided));
+    assert.equal(last.preflight.auth.injected_collection_auth, false);
+    assert.ok(!raw.includes(SECRET));
+  });
+
+  test("a collection with no auth of its own gets bearer auth for requests that inherit (9 Nov)", () => {
+    const dir = setup();
+    writeFileSync(join(dir, "collection.json"), JSON.stringify({ info: { name: "X API v2" }, item: [{ name: "r", request: {} }] }));
+    const r = run(dir, ["--collection", join(dir, "collection.json")], { STUB_CHECK_AUTH: "1" });
+    assert.equal(r.status, 0, r.stderr);
+    const last = JSON.parse(readFileSync(join(dir, "run_ledger.json"), "utf8")).runs.at(-1);
+    assert.equal(last.items[0].code, 200);
+    assert.equal(last.preflight.auth.injected_collection_auth, true);
+    assert.equal(JSON.parse(readFileSync(join(dir, "collection.json"), "utf8")).auth, undefined, "the original file is not changed");
   });
 
   test("logs an error run when it cannot import the collection", () => {
