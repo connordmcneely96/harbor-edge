@@ -6,7 +6,7 @@ url: "https://github.com/open-webui/open-webui"
 source: web
 author: "github.com"
 captured: 2026-11-08
-status: approved
+status: building
 priority: P0
 wsjf: 10.8
 session: "[[S6]]"
@@ -17,7 +17,7 @@ access: team
 read: page
 data_class: public-source
 repo: "connordmcneely96/Nexus-Prime-AI-OS"
-issue: ""
+issue: "https://github.com/connordmcneely96/Nexus-Prime-AI-OS/issues/64"
 pr: ""
 spec: "[[specs/spec-2026-11-08-integrate-open-webui-as-a-ui-component-for-nexus-prime]]"
 tags: [harbor/source, harbor/web, session/S6]
