@@ -126,11 +126,49 @@ else
 fi
 
 # 2. Credentials go in a private temp environment file, not on the command line.
+# 2a. How does this collection authenticate? (9 Nov: the token worked on its own, probe 402, but all 81
+#     collection requests got 401, so the collection read the token under another name, or had no auth.)
+#     Writes a prepared copy: the X bearer token goes into every {{variable}} the collection's bearer auth or
+#     "Authorization: Bearer {{…}}" headers use, and a collection with no auth of its own gets bearer auth for
+#     requests that inherit. Names and counts go to authinfo.json; values never do.
+PREP_IN="$collection" PREP_OUT="$tmp/prepared.json" PREP_INFO="$tmp/authinfo.json" node --input-type=module - <<'JS' || fail "could not read the collection's auth"
+import { readFileSync, writeFileSync } from "node:fs";
+const e = process.env;
+const c = JSON.parse(readFileSync(e.PREP_IN, "utf8"));
+const VAR = /{{\s*([\w.-]+)\s*}}/g;
+const types = {}, bearerVars = new Set(), oauth1Vars = new Set();
+let literalBearer = 0, requests = 0;
+const kv = (auth) => { const v = auth?.[auth.type]; return Array.isArray(v) ? v : v && typeof v === "object" ? Object.entries(v).map(([key, value]) => ({ key, value })) : []; };
+const visit = (auth) => {
+  if (!auth?.type) return;
+  types[auth.type] = (types[auth.type] ?? 0) + 1;
+  for (const { key, value } of kv(auth)) {
+    const names = [...String(value ?? "").matchAll(VAR)].map((m) => m[1]);
+    if (auth.type === "bearer" && key === "token") { names.forEach((n) => bearerVars.add(n)); if (!names.length && value) literalBearer++; }
+    if (auth.type === "oauth1") names.forEach((n) => oauth1Vars.add(n));
+  }
+};
+const headerVisit = (headers) => { for (const h of Array.isArray(headers) ? headers : []) if (/^authorization$/i.test(h.key ?? "") && /^bearer\s/i.test(String(h.value ?? ""))) for (const m of String(h.value).matchAll(VAR)) { bearerVars.add(m[1]); types["header:bearer"] = (types["header:bearer"] ?? 0) + 1; } };
+visit(c.auth);
+const walk = (items) => { for (const it of items ?? []) { if (it.item) { visit(it.auth); walk(it.item); } else { requests++; visit(it.request?.auth); headerVisit(it.request?.header); } } };
+walk(c.item);
+let injected = false;
+if (!c.auth || c.auth.type === "noauth") { c.auth = { type: "bearer", bearer: [{ key: "token", value: "{{bearer_token}}", type: "string" }] }; injected = true; }
+bearerVars.add("bearer_token");
+writeFileSync(e.PREP_OUT, JSON.stringify(c));
+const used = new Set([...JSON.stringify(c).matchAll(VAR)].map((m) => m[1]));
+writeFileSync(e.PREP_INFO, JSON.stringify({ requests, types, injected_collection_auth: injected, literal_bearer: literalBearer,
+  bearer_vars: [...bearerVars].sort(), oauth1_vars: [...oauth1Vars].sort(), variables_used: [...used].sort().slice(0, 40) }));
+JS
+collection="$tmp/prepared.json"
+
 if [ -z "$environment" ]; then
   environment="$tmp/env.json"
-  node -e '
+  ENV_INFO="$tmp/authinfo.json" node -e '
     const map = { bearer_token: "X_BEARER_TOKEN", consumer_key: "X_CONSUMER_KEY", consumer_secret: "X_CONSUMER_SECRET",
                   access_token: "X_ACCESS_TOKEN", token_secret: "X_TOKEN_SECRET" };
+    // Whatever names the collection gives its bearer token all get X_BEARER_TOKEN (9 Nov).
+    for (const n of JSON.parse(require("fs").readFileSync(process.env.ENV_INFO, "utf8")).bearer_vars ?? []) map[n] ??= "X_BEARER_TOKEN";
     const values = Object.entries(map).filter(([, v]) => process.env[v])
       .map(([key, v]) => ({ key, value: process.env[v], type: "secret", enabled: true }));
     require("fs").writeFileSync(process.argv[1], JSON.stringify({ name: "x-api (env)", values }), { mode: 0o600 });
@@ -140,7 +178,7 @@ elif [ ! -f "$environment" ]; then
 fi
 
 # 2b. Preflight: why would X accept or refuse these credentials? Names, shapes and status codes only.
-preflight="$(PF_COLLECTION="$collection" PF_ENV="$environment" PF_API="${X_API_BASE:-https://api.x.com}" node --input-type=module - <<'JS' 2>/dev/null || echo '{}'
+preflight="$(PF_INFO="$tmp/authinfo.json" PF_ENV="$environment" PF_API="${X_API_BASE:-https://api.x.com}" node --input-type=module - <<'JS' 2>/dev/null || echo '{}'
 import { readFileSync } from "node:fs";
 const e = process.env;
 const out = {};
@@ -151,15 +189,9 @@ out.token = tok ? {
   whitespace: /\s/.test(tok), quotes: /["']/.test(tok), percent_encoded: /%[0-9A-F]{2}/i.test(tok),
 } : null;
 try {
-  const c = JSON.parse(readFileSync(e.PF_COLLECTION, "utf8"));
-  const names = new Set(), types = {};
-  const visit = (auth) => { if (!auth) return; types[auth.type] = (types[auth.type] ?? 0) + 1;
-    for (const kv of auth[auth.type] ?? []) for (const m of String(kv.value ?? "").matchAll(/{{\s*([\w.-]+)\s*}}/g)) names.add(m[1]); };
-  visit(c.auth);
-  const walk = (items) => { for (const it of items ?? []) { if (it.item) { visit(it.auth); walk(it.item); } else visit(it.request?.auth); } };
-  walk(c.item);
+  const info = JSON.parse(readFileSync(e.PF_INFO, "utf8"));
   const given = new Set((JSON.parse(readFileSync(e.PF_ENV, "utf8")).values ?? []).map((v) => v.key));
-  out.auth = { types, variables: [...names].sort().map((n) => ({ name: n, provided: given.has(n) })) };
+  out.auth = { ...info, variables: [...new Set([...info.bearer_vars, ...info.oauth1_vars])].sort().map((n) => ({ name: n, provided: given.has(n) })) };
 } catch { out.auth = null; }
 if (tok) {
   try {
