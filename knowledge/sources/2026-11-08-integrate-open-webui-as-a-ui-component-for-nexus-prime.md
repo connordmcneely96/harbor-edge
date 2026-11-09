@@ -6,7 +6,7 @@ url: "https://github.com/open-webui/open-webui"
 source: web
 author: "github.com"
 captured: 2026-11-08
-status: carded
+status: spec
 priority: P0
 wsjf: 10.8
 session: "[[S6]]"
