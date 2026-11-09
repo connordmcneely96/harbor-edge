@@ -8,7 +8,8 @@
     "check-embeds": "node scripts/check-embeds.mjs",
     "test": "node --import ./test/hooks.mjs --test test/*.test.mjs test/*.test.ts test/intake/*.test.ts",
     "tail": "wrangler tail",
-    "everyapp": "node scripts/everyapp.mjs"
+    "everyapp": "node scripts/everyapp.mjs",
+    "start-orbit": "node src/orbit-mcp.ts"
   },
   "config": {
     "everyappCli": "unpinned"

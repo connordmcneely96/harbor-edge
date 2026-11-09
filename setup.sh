@@ -29,6 +29,7 @@
 #   NOTEBOOK_BRIDGE NOTEBOOK_TITLE                635A: the shared Gemini / NotebookLM notebook (docs/notebook-bridge.md)
 #   PRIVATE_SPACES                                635B: each person's own space; captures there stay there
 #   KNOWLEDGE_MCP_URL                             630U: knowledge-mcp base URL; approved cards are logged in Nexus Sprints
+#   ORBIT_MCP_URL                                 H-NV1HH6: Orbit's MCP endpoint; /_intake/orbit lists its tools (read-only)
 #   TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID NTFY_TOPIC NTFY_TOKEN PUSHOVER_TOKEN PUSHOVER_USER  630T: phone alerts (src/notify.ts); ntfy is free, Pushover optional
 #   WORK_DIR               default: ./harbor-edge
 #   ROWBOAT_REF            rowboat commit SHA (pinned in harbor.config.env) or ref; default: main
@@ -1696,6 +1697,7 @@ cat > src/intake.ts <<'HARBOR_EOF'
  *   /_intake/sprints/connect?n=…  /_intake/sprints/callback   one-use sign-in to Nexus Sprints (knowledge-mcp, OAuth + PKCE; src/sprints.ts)
  *   /_intake/grokbot   live grokbot.dev feed.json, parsed: count + first ?limit= templates (src/fetch-grokbot-templates.ts)
  *   /_intake/model-routing/nemotron   Nemotron 3.5 Lightning routing candidate + its note vs router-v3 (src/nemo-nemotron-routing.ts)
+ *   /_intake/orbit   Orbit MCP server (ORBIT_MCP_URL): configured or not, and its tool list only; read-only, never calls a tool (src/orbit-mcp.ts)
  *
  * H1 loop (630T/630U/630V/630W): one Harbor ID rides on the card, the issue and every
  * status line; GitHub webhooks (/_github/hook, verified in worker.ts) post PR opened,
@@ -1723,6 +1725,7 @@ import { craftRoute, scrapeRoute } from "./craft-anything";
 import { grokTemplatesRoute } from "./grok-bot-templates";
 import { grokbotFeedRoute } from "./fetch-grokbot-templates";
 import { nemotronRoutingRoute } from "./nemo-nemotron-routing";
+import { orbitRoute } from "./orbit-mcp";
 import { factsBlock, githubFacts, githubTarget, pageFacts, type SourceFacts } from "./source-facts";
 import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId, randomToken, refreshTokens, sprintItem, sprintsBase, trackerId, type SprintStatus, type SprintsTokens } from "./sprints";
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
@@ -2325,6 +2328,7 @@ export class IntakeBrain extends DurableObject<Env> {
     if (url.pathname === "/_intake/grok-templates") return grokTemplatesRoute(url);
     if (url.pathname === "/_intake/grokbot" && request.method === "GET") return grokbotFeedRoute(url);
     if (url.pathname === "/_intake/model-routing/nemotron") return nemotronRoutingRoute(request, { NEMOTRON_API_KEY: (this.env as unknown as Record<string, string | undefined>).NEMOTRON_API_KEY });
+    if (url.pathname === "/_intake/orbit") return orbitRoute(request, { ORBIT_MCP_URL: (this.env as unknown as Record<string, string | undefined>).ORBIT_MCP_URL });
     return new Response("Not found", { status: 404 });
   }
 
@@ -7251,6 +7255,124 @@ if (entry && import.meta.url === new URL(`file://${entry}`).href) {
 }
 HARBOR_EOF
 
+cat > src/orbit-mcp.ts <<'HARBOR_EOF'
+// Orbit MCP server as a tool in NEXUS Prime (H-NV1HH6, session S6; nodes NP-FABRIC-MCP-IN / REGISTRY / ADAPTER / CONFORM).
+//
+// Orbit (github.com/coollabsio/orbit) is a self-hosted team workspace (tasks, docs, chat, mail) with its own MCP server.
+// Harbor does not run or change Orbit: it is deployed separately (Docker image ghcr.io/coollabsio/orbit:latest) and
+// Harbor connects to it at ORBIT_MCP_URL. Data rule: Orbit holds team data, so this connector is read-only and
+// metadata-only in v1. It lists the server's tools (tools/list) and never calls a tool, so no Orbit content
+// leaves the server, and none of it reaches a model. HTTPS only, no credentials in the URL.
+//
+// Runs in the Worker (GET /_intake/orbit, HARBOR_INTERNAL_KEY) and from a shell: `npm run start-orbit`
+// (ORBIT_MCP_URL in the environment). No imports, so Node can run the file directly.
+
+export const ORBIT_MCP_VERSION = "orbit-mcp-v1";
+export const ORBIT_IMAGE = "ghcr.io/coollabsio/orbit:latest";
+/** Orbit is a team workspace: its content is team data (see AGENTS.md data rules). */
+export const ORBIT_DATA_CLASS = "team" as const;
+
+export type OrbitEnv = { ORBIT_MCP_URL?: string };
+export type OrbitTool = { name: string; description: string };
+type Fetch = (req: Request) => Promise<Response>;
+type Rpc = { id?: number; result?: { tools?: Array<{ name?: unknown; description?: unknown }> }; error?: { message?: string } };
+
+/** The MCP endpoint from ORBIT_MCP_URL, or null when unset or unsafe (not https, or user:pass in the URL). */
+export function orbitEndpoint(env: OrbitEnv): string | null {
+  const raw = (env.ORBIT_MCP_URL ?? "").trim();
+  if (!raw) return null;
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== "https:" || u.username || u.password || u.search || u.hash) return null;
+    return u.href.replace(/\/+$/, "");
+  } catch {
+    return null;
+  }
+}
+
+function readRpc(contentType: string, text: string, id: number): Rpc | null {
+  const out: Rpc[] = [];
+  if (contentType.includes("text/event-stream")) {
+    for (const line of text.split(/\r?\n/)) {
+      if (!line.startsWith("data:")) continue;
+      try {
+        out.push(JSON.parse(line.slice(5).trim()) as Rpc);
+      } catch {
+        /* keep-alive or partial line */
+      }
+    }
+  } else if (text.trim()) {
+    const parsed = JSON.parse(text) as Rpc | Rpc[];
+    out.push(...(Array.isArray(parsed) ? parsed : [parsed]));
+  }
+  return out.find((m) => m.id === id) ?? null;
+}
+
+/** initialize → initialized → tools/list. Returns only tool names and descriptions (no tool is ever called). */
+export async function listOrbitTools(endpoint: string, send: Fetch = (r) => fetch(r)): Promise<OrbitTool[]> {
+  const headers: Record<string, string> = { "content-type": "application/json", accept: "application/json, text/event-stream" };
+  const post = (body: unknown) => send(new Request(endpoint, { method: "POST", headers, body: JSON.stringify(body), redirect: "manual" }));
+  const init = await post({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "harbor-edge", version: "1" } } });
+  if (!init.ok) throw new Error(`Orbit initialize ${init.status}`);
+  const session = init.headers.get("mcp-session-id");
+  if (session) headers["mcp-session-id"] = session;
+  await init.text().catch(() => "");
+  await (await post({ jsonrpc: "2.0", method: "notifications/initialized" })).text().catch(() => "");
+  const res = await post({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+  if (!res.ok) throw new Error(`Orbit tools/list ${res.status}`);
+  const reply = readRpc(res.headers.get("content-type") ?? "", await res.text(), 2);
+  if (!reply) throw new Error("Orbit tools/list: no reply");
+  if (reply.error) throw new Error(`Orbit tools/list: ${reply.error.message ?? "error"}`);
+  return (reply.result?.tools ?? [])
+    .filter((t) => typeof t.name === "string" && t.name)
+    .map((t) => ({ name: String(t.name).slice(0, 100), description: typeof t.description === "string" ? t.description.slice(0, 300) : "" }));
+}
+
+/** GET/HEAD /_intake/orbit: whether Orbit is configured and, if so, its tool list. The caller checks the key. */
+export async function orbitRoute(request: Request, env: OrbitEnv, send?: Fetch): Promise<Response> {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response("Method not allowed", { status: 405, headers: { allow: "GET, HEAD" } });
+  }
+  const json = (body: Record<string, unknown>, status = 200) =>
+    new Response(request.method === "HEAD" ? null : JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
+  const base = { version: ORBIT_MCP_VERSION, image: ORBIT_IMAGE, dataClass: ORBIT_DATA_CLASS, readOnly: true };
+  const endpoint = orbitEndpoint(env);
+  if (!endpoint) {
+    const set = !!(env.ORBIT_MCP_URL ?? "").trim();
+    return json({ ok: true, ...base, configured: false, note: set ? "ORBIT_MCP_URL must be an https URL without credentials, query or fragment." : "Orbit is off: set ORBIT_MCP_URL in harbor.config.env." });
+  }
+  const host = new URL(endpoint).host;
+  try {
+    const tools = await listOrbitTools(endpoint, send);
+    return json({ ok: true, ...base, configured: true, host, tools });
+  } catch (e) {
+    return json({ ok: false, ...base, configured: true, host, error: String((e as Error).message ?? e).slice(0, 200) }, 502);
+  }
+}
+
+async function main(): Promise<number> {
+  const endpoint = orbitEndpoint({ ORBIT_MCP_URL: process.env.ORBIT_MCP_URL });
+  if (!endpoint) {
+    console.error("Set ORBIT_MCP_URL to Orbit's https MCP endpoint (no credentials in the URL).");
+    return 1;
+  }
+  try {
+    const tools = await listOrbitTools(endpoint);
+    console.log(`${ORBIT_MCP_VERSION}: ${tools.length} tool(s) at ${new URL(endpoint).host}`);
+    for (const t of tools) console.log(`- ${t.name}${t.description ? `: ${t.description}` : ""}`);
+    return 0;
+  } catch (e) {
+    console.error(String((e as Error).message ?? e));
+    return 1;
+  }
+}
+
+const entry = typeof process !== "undefined" ? process.argv?.[1] : undefined;
+if (entry && import.meta.url === new URL(`file://${entry}`).href) {
+  main().then((code) => { process.exitCode = code; });
+}
+HARBOR_EOF
+
 cat > src/routing-notes.ts <<'HARBOR_EOF'
 // Routing notes (H-68NQ2B, session S8): pinned, human-readable notes on model routing candidates.
 // A note explains a candidate; it never changes which model a job uses. That is src/models.ts route(),
@@ -7601,7 +7723,8 @@ cat > package.json <<'HARBOR_EOF'
     "check-embeds": "node scripts/check-embeds.mjs",
     "test": "node --import ./test/hooks.mjs --test test/*.test.mjs test/*.test.ts test/intake/*.test.ts",
     "tail": "wrangler tail",
-    "everyapp": "node scripts/everyapp.mjs"
+    "everyapp": "node scripts/everyapp.mjs",
+    "start-orbit": "node src/orbit-mcp.ts"
   },
   "config": {
     "everyappCli": "unpinned"
