@@ -123,3 +123,11 @@ saver's note says what it is.
 - Read-only by pinned rule (`isReadOnly`): a tool marked `readOnlyHint: false` or `destructiveHint: true`, or named like a write (create, update, delete, send, post, …), is never called. Tool output is untrusted data; the answer prompt says so. The reply names the tool and the arguments sent.
 - First server: Grok Bot (`grokbot=https://mcp.grokbot.dev/mcp`).
 
+## Orbit and Open WebUI containers (639F/G)
+- `src/apps.ts` runs Orbit (tasks) and Open WebUI (chat) as Cloudflare Containers. Each app owns a whole host under the apex (`ORBIT_HOST`, `OPEN_WEBUI_HOST`; a bare label like `orbit`). The existing `*.<apex>` route and DNS cover them; blank host = off.
+- Images are pinned in `apps/orbit/Dockerfile` and `apps/open-webui/Dockerfile` and must equal `ORBIT_IMAGE_REF` / `OPEN_WEBUI_IMAGE_REF` (a test checks). Never `latest` or `main`.
+- Each app has its own Neon database (`ORBIT_DATABASE_URL`, `OPEN_WEBUI_DATABASE_URL`), never Harbor's, and its own sign-in. Open WebUI files go to R2 via the `BLOBS_S3_*` keys; Orbit's storage bucket is set in its Admin → Storage.
+- Open WebUI's model is Workers AI through AI Gateway (`gatewayBase`), models pinned in `OPEN_WEBUI_MODELS`. No Ollama, no paid API.
+- Until an app's secrets exist its host answers 503 naming them (never their values) and no container starts. Secrets come only from GitHub Secrets through deploy.yml → setup.sh's secrets file.
+- Orbit's MCP joins the agents' tools as `orbit` (`withAppServers`), reached straight through its container (`appSend`), with the read-only Orbit API token `MCP_TOKEN_ORBIT`.
+
