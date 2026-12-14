@@ -1,6 +1,6 @@
 # Claude Code builds approved intake items: an issue (or comment) that mentions
-# @claude gets a PR. Needs the ANTHROPIC_API_KEY repository secret (from
-# console.anthropic.com → API keys); without it this skips quietly.
+# @claude gets a PR. Runs on the Claude subscription: the CLAUDE_CODE_OAUTH_TOKEN repository secret (from
+# `claude setup-token`), never an API key (rule R6). Without it this leaves a notice; at the plan's limit it stops.
 # This repo is public, so only people with write access can start a run.
 # It opens PRs; it never deploys (deploy.yml stays manual).
 name: Claude Code
@@ -37,17 +37,17 @@ jobs:
       id-token: write
       actions: read
     env:
-      HAS_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+      HAS_KEY: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
     steps:
-      # No key: fail loudly (red run, a note on the issue) instead of a silent green run nobody notices.
-      - name: No API key, so the builder can't start
+      # No token: fail loudly (red run, a note on the issue) instead of a silent green run nobody notices.
+      - name: No subscription token, so the builder can't start
         if: env.HAS_KEY != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           NUM: ${{ github.event.issue.number || github.event.pull_request.number }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          msg="🔴 The builder didn't start: this repo has no ANTHROPIC_API_KEY secret. Add it in Settings → Secrets and variables → Actions, then open this run and tap Re-run jobs: $RUN_URL"
+          msg="🔴 The builder didn't start: this repo has no CLAUDE_CODE_OAUTH_TOKEN secret (make one with claude setup-token). Add it in Settings → Secrets and variables → Actions, then open this run and tap Re-run jobs: $RUN_URL"
           if [ -n "$NUM" ]; then gh issue comment "$NUM" --repo "$GITHUB_REPOSITORY" --body "$msg" || true; fi
           echo "::error::$msg"
           exit 1
@@ -85,7 +85,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         uses: anthropics/claude-code-action@v1
         with:
-          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           claude_args: |
             --max-turns 60
             --mcp-config ${{ runner.temp }}/mcp.json
