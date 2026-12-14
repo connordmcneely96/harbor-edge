@@ -16,8 +16,8 @@ effort: M
 access: team
 read: page
 data_class: public-source
-repo: "connordmcneely96/Nexus-Prime-AI-OS"
-issue: "https://github.com/connordmcneely96/Nexus-Prime-AI-OS/issues/94"
+repo: "connordmcneely96/harbor-edge"
+issue: "https://github.com/connordmcneely96/harbor-edge/issues/141"
 pr: ""
 spec: "[[specs/spec-2026-11-08-adopt-ragflow-as-an-agent-native-database]]"
 tags: [harbor/source, harbor/web, session/S6]
