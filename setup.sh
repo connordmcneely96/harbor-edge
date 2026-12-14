@@ -8414,7 +8414,9 @@ cat > package.json <<'HARBOR_EOF'
     "start-orbit": "node src/orbit-mcp.ts"
   },
   "config": {
-    "everyappCli": "0.3.0"
+    "everyappCli": "0.3.0",
+    "craftAnythingCli": "0.6.0",
+    "craftAnythingSha256": "cbc65972a8eb4c89ed74b99bcf14aa5ea0f7aa9da709def38da79ccacc5e07a0"
   },
   "dependencies": {
     "@cloudflare/containers": "^0.3.7",

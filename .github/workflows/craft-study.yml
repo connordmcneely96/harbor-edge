@@ -1,0 +1,74 @@
+# 639I · Craft Anything "Study" for a card's link: what any visitor sees (clean room), with evidence.
+# Runs by itself when Harbor files a build issue (its "**Source:** [title](url)" link), and comments the
+# summary on the issue so the builder and the reviewer see it. Manual: Actions → Craft study → Run workflow.
+# Output: the summary (title, links, forms, evidence ids) and an artifact "craft-study-<id>" with screenshots
+# at desktop and phone width, design tokens, layout, links and form outlines (never values) and study.md.
+# Specs and builders cite it; it decides nothing. No secrets are used.
+name: Craft study
+
+on:
+  issues:
+    types: [opened]
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "The public page to study (http or https)"
+        required: true
+      item:
+        description: "Tracker ID of the card (H-XXXXXX), optional"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  study:
+    # Build issues come from Harbor's token (write access) or a collaborator, and carry a Source link.
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      (contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association) && contains(github.event.issue.body, '**Source:**'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: ./.github/actions/craft-anything
+      - name: Study the page
+        env:
+          URL: ${{ inputs.url }}
+          ITEM: ${{ inputs.item }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          ISSUE: ${{ github.event.issue.number }}
+        run: |
+          [[ -z "$ITEM" || "$ITEM" =~ ^H-[A-Z0-9]{6}$ ]] || { echo "::error::item must look like H-XXXXXX"; exit 1; }
+          id="run-$GITHUB_RUN_ID"; [[ -n "$ISSUE" ]] && id="issue-$ISSUE"; [[ -n "$ITEM" ]] && id="$ITEM"
+          echo "OUT_ID=$id" >> "$GITHUB_ENV"
+          if [[ -n "$ISSUE" ]]; then
+            node scripts/craft-study.mjs --url-from-issue --out "$RUNNER_TEMP/study"
+          else
+            node scripts/craft-study.mjs --url "$URL" --out "$RUNNER_TEMP/study"
+          fi
+      - uses: actions/upload-artifact@v4
+        id: artifact
+        if: always()
+        with:
+          name: craft-study-${{ env.OUT_ID }}
+          path: ${{ runner.temp }}/study
+          if-no-files-found: ignore
+          retention-days: 30
+      - name: Comment the summary on the issue
+        if: github.event_name == 'issues'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ github.event.issue.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          [[ -s "$RUNNER_TEMP/study/summary.md" ]] || { echo "No study to report."; exit 0; }
+          { cat "$RUNNER_TEMP/study/summary.md"; echo; echo "Screenshots, design tokens and layout: artifact on $RUN_URL. Evidence only; it decides nothing."; } > "$RUNNER_TEMP/comment.md"
+          gh issue comment "$ISSUE" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/comment.md"
