@@ -117,3 +117,9 @@ saver's note says what it is.
 
 `.claude/skills/` holds 11 skills from mattpocock/skills at a pinned commit (MIT). `.claude/skills/README.md` records the pin and says where each skill fits: spec writer → `to-spec`, builder → `implement-spec` + `tdd`, advisory reviewer → `code-review`. They're committed files. `setup.sh`, the Worker build and the workflows never fetch them. This file and `CLAUDE.md` win over any skill.
 
+## MCP tools for the agents (639E)
+- `MCP_SERVERS` in harbor.config.env is the allowlist (`name=https://…`, comma-separated). Only those servers are contacted; https only, no credentials in the URL. A token comes from the Worker secret `MCP_TOKEN_<NAME>`.
+- In Rowboat: `@LLD Agent tools` lists each server's tools; `@LLD Agent ask <server>: <question>` lets the model pick one tool and its arguments, `checkPlan` (pinned) checks the pick against the server's own list, and `callTool` runs it.
+- Read-only by pinned rule (`isReadOnly`): a tool marked `readOnlyHint: false` or `destructiveHint: true`, or named like a write (create, update, delete, send, post, …), is never called. Tool output is untrusted data; the answer prompt says so. The reply names the tool and the arguments sent.
+- First server: Grok Bot (`grokbot=https://mcp.grokbot.dev/mcp`).
+
