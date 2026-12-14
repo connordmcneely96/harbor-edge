@@ -335,7 +335,7 @@ cat > src/worker.ts <<'HARBOR_EOF'
  *   /v1/live   WebSocket upgrade → container (101 + socket passed through untouched)
  *   /mcp       MCP streamable HTTP (POST + SSE) → container, streamed, never buffered
  *   /*         everything else (REST /v1/*, apex org admin, OAuth consent) → container
- *   /_edge/*   answered by the Worker itself (health, Hyperdrive probe)
+ *   /_edge/*   answered by the Worker itself (health, version, Hyperdrive probe)
  *   /_github/hook  GitHub webhook (HMAC-verified) → intake posts PR/check status to the card's thread
  *   /audio-decisions  audio + questions (multipart, Bearer HARBOR_INTERNAL_KEY) → Hume Audio Decisions (src/agent.ts)
  *   /_templates    GET, apex only: AI template library metadata (static JSON, answered by the Worker)
@@ -359,6 +359,7 @@ import { GROK_BOT_TEMPLATES } from "./grok-bot-templates";
 import { grokOnboardingRoute } from "./grok-onboarding";
 import { openWebUIRoute } from "./open-webui";
 import { appFor, appRoute, openWebUIAppUrl, OpenWebUIContainer, OrbitContainer } from "./apps";
+import { versionRoute } from "./_edge/version";
 
 export { AgentBrain, IntakeBrain, OrbitContainer, OpenWebUIContainer };
 
@@ -533,6 +534,7 @@ export default {
     if (url.pathname === "/_edge/health") {
       return Response.json({ ok: true, edge: true, at: new Date().toISOString() });
     }
+    if (url.pathname === "/_edge/version") return versionRoute(request, env);
 
     const denied = await enforceAccess(request, env, url);
     if (denied) return denied;
@@ -968,6 +970,43 @@ async function verifyAccessJwt(token: string, env: Env): Promise<void> {
   if (!aud.includes(env.ACCESS_AUD)) throw new Error("audience mismatch");
   if (!claims.exp || claims.exp < now) throw new Error("token expired");
   if (claims.nbf && claims.nbf > now + 60) throw new Error("token not yet valid");
+}
+HARBOR_EOF
+
+mkdir -p src/_edge
+cat > src/_edge/version.ts <<'HARBOR_EOF'
+// GET /_edge/version (H-512WNB): which build is live, checkable from a phone browser.
+// Answered by the Worker itself, like /_edge/health, so it never wakes the container.
+//   version      this deploy's Cloudflare version id (wrangler.toml [version_metadata]), else "unknown"
+//   commit_hash  GIT_COMMIT var when the deploy sets it, else the version tag (wrangler deploy --tag), else null
+// Nothing secret is read or returned.
+
+export interface VersionEnv {
+  CF_VERSION_METADATA?: { id?: string; tag?: string; timestamp?: string };
+  GIT_COMMIT?: string;
+}
+
+export interface EdgeVersion {
+  version: string;
+  commit_hash: string | null;
+  deployed_at: string | null;
+}
+
+export function edgeVersion(env: VersionEnv): EdgeVersion {
+  const meta = env.CF_VERSION_METADATA;
+  const commit = env.GIT_COMMIT?.trim() || meta?.tag?.trim() || null;
+  return {
+    version: meta?.id || "unknown",
+    commit_hash: commit,
+    deployed_at: meta?.timestamp || null,
+  };
+}
+
+export function versionRoute(request: Request, env: VersionEnv): Response {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return Response.json({ ok: false, error: "GET only" }, { status: 405, headers: { allow: "GET, HEAD" } });
+  }
+  return Response.json(edgeVersion(env), { headers: { "cache-control": "no-store" } });
 }
 HARBOR_EOF
 
