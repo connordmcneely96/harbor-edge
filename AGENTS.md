@@ -131,3 +131,10 @@ saver's note says what it is.
 - Until an app's secrets exist its host answers 503 naming them (never their values) and no container starts. Secrets come only from GitHub Secrets through deploy.yml → setup.sh's secrets file.
 - Orbit's MCP joins the agents' tools as `orbit` (`withAppServers`), reached straight through its container (`appSend`), with the read-only Orbit API token `MCP_TOKEN_ORBIT`.
 
+## EveryApp Gateway (639H)
+- The Gateway lives at `apps.leadershiplegacydigital.com` in Connor's Cloudflare account. It is set up only by **Actions → Set up EveryApp** (`.github/workflows/everyapp-setup.yml`), which runs `scripts/everyapp-setup.mjs`.
+- The one-time owner link is masked, replaced in every log line, and sent only to Telegram (or ntfy). With neither set, the run refuses to start.
+- The CLI is pinned in `package.json` `config.everyappCli`. The skills `everyapp` and `build-every-app` are vendored unchanged in `.claude/skills/` (MIT, see VENDORED.md).
+- Builders use those skills to build EveryApp apps in PRs. They never run `everyapp setup`, `deploy`, `access` or takeover flags themselves.
+- The Gateway's `/mcp` is on `MCP_SERVERS` as `everyapp`, with the read-only personal token `MCP_TOKEN_EVERYAPP` (Manage workspace → Tokens, read only).
+

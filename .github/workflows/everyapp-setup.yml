@@ -1,0 +1,77 @@
+# 639H · Sets up the EveryApp Gateway in Connor's Cloudflare account (github.com/every-app/every-app, MIT).
+# Manual only: Actions → Set up EveryApp → Run workflow. Safe to run again: setup resumes and does nothing
+# once everything is there.
+#
+# Secrets (repo secrets; values never in code or logs):
+#   CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID  the deploy token. It needs Workers Scripts Edit, D1 Edit,
+#     Workers KV Storage Edit, Zone Read and DNS Read for the domain (Access Edit too if "access" is on).
+#   TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID, or NTFY_TOPIC (+ NTFY_TOKEN)  where the one-time owner link goes.
+# The owner link is masked and never printed (scripts/everyapp-setup.mjs).
+name: Set up EveryApp
+
+on:
+  workflow_dispatch:
+    inputs:
+      domain:
+        description: "Gateway address (apps live at <app>.<this>)"
+        required: true
+        default: "apps.leadershiplegacydigital.com"
+      access:
+        description: "Also put Cloudflare Access in front (needs Access permissions on the token)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: everyapp-setup
+  cancel-in-progress: false
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install the pinned EveryApp CLI
+        run: |
+          v=$(node -p 'require("./package.json").config.everyappCli')
+          [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::config.everyappCli must be a pinned version, got $v"; exit 1; }
+          npm install -g "everyapp@$v"
+          everyapp --version
+
+      - name: Set up the Gateway
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
+          DOMAIN: ${{ inputs.domain }}
+          ACCESS: ${{ inputs.access }}
+        run: |
+          [[ "$DOMAIN" =~ ^[a-z0-9.-]+\.[a-z]{2,}$ ]] || { echo "::error::domain has unexpected characters"; exit 1; }
+          node scripts/everyapp-setup.mjs --domain "$DOMAIN" $([[ "$ACCESS" == "true" ]] && echo --access)
+
+      - name: Status
+        if: always()
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          everyapp status --json > status.ndjson || true
+          node -e '
+            const ev = require("fs").readFileSync("status.ndjson","utf8").trim().split("\n").map((l)=>{try{return JSON.parse(l)}catch{return null}}).filter(Boolean).pop() ?? {};
+            const d = ev.data ?? {};
+            const fixes = (d.fixes ?? []).map((f) => `${f.severity}: ${f.code}`).join(", ") || "none";
+            const s = `## EveryApp status\n- Installed: ${d.installed ?? "?"} · Owner: ${d.claimed ? "set" : "not yet"} · TLS: ${d.tls ?? "?"} · Access: ${d.access?.on ?? "off"}\n- Gateway: ${d.gatewayUrl ?? "?"}\n- Apps: ${(d.apps ?? []).map((a) => a.id ?? a.name).join(", ") || "none yet"}\n- Fixes: ${fixes}\n`;
+            console.log(s); require("fs").appendFileSync(process.env.GITHUB_STEP_SUMMARY, s);
+          '

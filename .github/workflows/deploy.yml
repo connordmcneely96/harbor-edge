@@ -98,6 +98,7 @@ jobs:
           # 639E: MCP server tokens (read-only).
           MCP_TOKEN_ORBIT: ${{ secrets.MCP_TOKEN_ORBIT }}
           MCP_TOKEN_GROKBOT: ${{ secrets.MCP_TOKEN_GROKBOT }}
+          MCP_TOKEN_EVERYAPP: ${{ secrets.MCP_TOKEN_EVERYAPP }}
           WORK_DIR: ${{ github.workspace }}/build
         run: bash setup.sh
 
