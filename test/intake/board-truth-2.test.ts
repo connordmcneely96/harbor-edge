@@ -49,7 +49,7 @@ describe("reading GitHub (8 Nov)", () => {
   });
 });
 
-function brain(routes: Record<string, unknown>) {
+function brain(routes: Record<string, unknown>, envOver: Record<string, string> = {}) {
   const db = new DatabaseSync(":memory:");
   const kv = new Map<string, unknown>();
   const ctx = {
@@ -65,7 +65,7 @@ function brain(routes: Record<string, unknown>) {
     if (v && typeof v === "object" && "__status" in v) return new Response('{"message":"Resource not accessible by personal access token"}', { status: v.__status });
     return url.pathname in routes ? Response.json(v) : Response.json([]);
   }) as typeof fetch;
-  const b = new IntakeBrain(ctx as never, { AGENT_ORG: "lld-team", APEX_DOMAIN: "spaces.example.com", INTAKE_GH_TOKEN: "t", INTAKE_GH_REPO: "o/harbor-edge", BUILD_REPOS: "o/harbor-edge" } as never);
+  const b = new IntakeBrain(ctx as never, { AGENT_ORG: "lld-team", APEX_DOMAIN: "spaces.example.com", INTAKE_GH_TOKEN: "t", INTAKE_GH_REPO: "o/harbor-edge", BUILD_REPOS: "o/harbor-edge", ...envOver } as never);
   const add = (id: string, issue: number, build: unknown = null, at = Date.now()) =>
     db.prepare("INSERT INTO items (id, title, status, priority, card, issue, issue_repo, build, created_at) VALUES (?,?,?,?,?,?,?,?,?)").run(id, `T ${id}`, "promoted", "P1", JSON.stringify({ lane: "engine" }), issue, "o/harbor-edge", build ? JSON.stringify(build) : null, at);
   return { b, db, add };
@@ -189,5 +189,22 @@ describe("a person's PR ships a waiting card by its tracker ID (8 Nov: keep the 
     const s = d.builds.shipped.find((x: any) => x.id === "H-44PKCG");
     assert.equal(s?.pull?.pr, 111);
     assert.equal(db.prepare("SELECT url FROM items WHERE id = ?").get(id)?.url, postman, "the link stays on the card");
+  });
+});
+
+describe("a card rebuilt in another repo ships from there (9 Nov: H-512WNB, Nexus #73 → harbor-edge #125)", () => {
+  test("the PR titled with its tracker ID merged in harbor-edge moves the Nexus card to Shipped", async () => {
+    const id = "url:https://developers.cloudflare.com/workers/observability/logs/workers-logs/";
+    const t = trackerId(id);
+    const { b, db } = brain({
+      "/repos/o/nexus/issues/73": { state: "open", html_url: "https://github.com/o/nexus/issues/73" },
+      "/repos/o/harbor-edge/commits": [merge(126, "claude/issue-125-20261109-0400", `${t} · /_edge/version route`, now())],
+    }, { INTAKE_GH_REPO: "o/nexus", BUILD_REPOS: "o/harbor-edge" });
+    db.prepare("INSERT INTO items (id, title, status, priority, card, issue, issue_repo, created_at) VALUES (?,?,?,?,?,?,?,?)").run(id, "Add /_edge/version route in harbor-edge", "promoted", "P0", "{}", 73, "o/nexus", Date.now());
+    await b.syncBuilds([], true);
+    const d = (await b.bridge()) as Record<string, any>;
+    const s = d.builds.shipped.find((x: any) => x.id === t);
+    assert.equal(s?.pull?.pr, 126);
+    assert.match(String(s?.pull?.url), /harbor-edge\/pull\/126$/);
   });
 });

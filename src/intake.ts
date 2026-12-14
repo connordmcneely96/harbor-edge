@@ -55,6 +55,7 @@ import { grokTemplatesRoute } from "./grok-bot-templates";
 import { grokbotFeedRoute } from "./fetch-grokbot-templates";
 import { nemotronRoutingRoute } from "./nemo-nemotron-routing";
 import { orbitRoute } from "./orbit-mcp";
+import { appSend, orbitMcpUrl, type AppsEnv } from "./apps";
 import { factsBlock, githubFacts, githubTarget, pageFacts, type SourceFacts } from "./source-facts";
 import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId, randomToken, refreshTokens, sprintItem, sprintsBase, trackerId, type SprintStatus, type SprintsTokens } from "./sprints";
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
@@ -156,6 +157,15 @@ export function builderVerdict(comments: BuilderComment[]): BuilderVerdict {
     after: failed ? body.match(/encountered an error after ([0-9hms ]+?)\*\*/)?.[1]?.trim() ?? null : null,
     ...(stop ? { reason: stop } : {}),
   };
+}
+
+/** A build repo named as "in <repo>" / "to <repo>" in text (short name, case-insensitive), or null. */
+export function repoNamedIn(text: string, repos: string[]): string | null {
+  for (const r of repos) {
+    const short = r.split("/")[1]!.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (new RegExp(`\\b(in|into|to|for)\\s+(the\\s+)?\`?${short}\`?(\\s+repo)?\\b`, "i").test(text)) return r;
+  }
+  return null;
 }
 
 /** Keys that say two items are the same work: base card ID (siblings share it), source URL, normalized title. */
@@ -657,7 +667,15 @@ export class IntakeBrain extends DurableObject<Env> {
     if (url.pathname === "/_intake/grok-templates") return grokTemplatesRoute(url);
     if (url.pathname === "/_intake/grokbot" && request.method === "GET") return grokbotFeedRoute(url);
     if (url.pathname === "/_intake/model-routing/nemotron") return nemotronRoutingRoute(request, { NEMOTRON_API_KEY: (this.env as unknown as Record<string, string | undefined>).NEMOTRON_API_KEY });
-    if (url.pathname === "/_intake/orbit") return orbitRoute(request, { ORBIT_MCP_URL: (this.env as unknown as Record<string, string | undefined>).ORBIT_MCP_URL });
+    if (url.pathname === "/_intake/orbit") {
+      // 639F: falls back to the Orbit container Harbor runs (ORBIT_HOST), reached directly, not over the public route.
+      const ae = this.env as unknown as AppsEnv;
+      const mcpUrl = (this.env as unknown as Record<string, string | undefined>).ORBIT_MCP_URL || orbitMcpUrl(ae);
+      const base = (mcpUrl ? appSend(ae, mcpUrl) : undefined) ?? ((r: Request) => fetch(r));
+      const tok = (this.env as unknown as Record<string, string | undefined>).MCP_TOKEN_ORBIT; // read-only Orbit API token
+      const send = (r: Request) => { if (tok) r.headers.set("authorization", `Bearer ${tok}`); return base(r); };
+      return orbitRoute(request, { ORBIT_MCP_URL: mcpUrl }, send);
+    }
     return new Response("Not found", { status: 404 });
   }
 
@@ -1667,7 +1685,7 @@ export class IntakeBrain extends DurableObject<Env> {
       }
       const builder = (spec.lane === "ui" ? this.env.UI_BUILDER : this.env.ENGINE_BUILDER) || "claude";
       // 635E: the card's chosen repo (allowlisted), else the default build repo; it must be onboarded.
-      const repo = this.buildRepos().includes(String(row.target_repo ?? "")) ? String(row.target_repo) : this.repo();
+      const repo = this.pickRepo(row, spec.title);
       if (builder === "claude" && !(await this.onboarded(repo))) {
         // Each intake run retries approved cards; say why it's held only once per repo.
         if (await this.ctx.storage.get(`held:${itemId}:${repo}`)) return void log.push(`held ${itemId}: ${repo} not onboarded`);
@@ -1834,6 +1852,19 @@ export class IntakeBrain extends DurableObject<Env> {
       try {
         let pr = (await pullsFor(repo)).get(Number(r.issue));
         if (!pr?.merged_at) { const m = await findMerge(repo, r); if (m) pr = fromMerge(m); }
+        // 9 Nov: a card filed in the wrong repo and rebuilt in another (H-512WNB: Nexus #73 → harbor-edge #125)
+        // ships when a PR carrying its tracker ID merges in any build repo.
+        if (!pr) {
+          const t = trackerId(String(r.id));
+          let elsewhere: { repo: string; m: MainMerge } | null = null;
+          for (const other of this.buildRepos()) {
+            if (other === repo) continue;
+            if (!mergeState.has(other)) await mergesPage(other).catch(() => false);
+            const m = (mergeState.get(other)?.list ?? []).find((x) => x.title.startsWith(`${t} `) || x.title.startsWith(`${t}:`));
+            if (m) { elsewhere = { repo: other, m }; break; }
+          }
+          if (elsewhere) { await recordPull(r, elsewhere.repo, fromMerge(elsewhere.m), "merged"); freed = true; continue; }
+        }
         if (pr) {
           const state = pr.merged_at ? "merged" : pr.state === "open" ? "open" : "closed";
           const have = sql("SELECT state FROM pulls WHERE repo = ? AND pr = ?", repo, pr.number)[0];
@@ -2538,7 +2569,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       if (!row) return;
       const spec = JSON.parse(String(row.spec ?? "{}")) as Spec;
       const card = JSON.parse(String(row.card ?? "{}")) as Partial<Card>;
-      const repo = this.buildRepos().includes(String(row.target_repo ?? "")) ? String(row.target_repo) : this.repo();
+      const repo = this.pickRepo(row, spec.title);
       this.ctx.storage.sql.exec("UPDATE items SET status = 'spec' WHERE id = ?", itemId);
       // 638Y: cards made before source facts existed get them now, so a revise is grounded too.
       if (card.facts === undefined) {
@@ -2547,6 +2578,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       }
       let draft: Draft;
       let note = "";
+      let fromWriter = true;
       try {
         const r = route("spec.write", this.env);
         await this.spendCheck(r.agent);
@@ -2561,10 +2593,11 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
         draft = normalizeDraft(extractJson<Record<string, unknown>>(out.text), spec.title ?? String(row.title));
       } catch (err) {
         // Writer unavailable (budget, model error): gate the card's own draft so the decision can still be made.
+        fromWriter = false; // the card's own draft has no value line; don't stall the decision on it
         note = `\n\n_Spec writer unavailable (${String((err as Error).message ?? err).slice(0, 120)}); this is the card's own draft._`;
         draft = normalizeDraft({ title: spec.title, description: spec.description, acceptance: spec.acceptance, evidence: spec.evidence, contracts: spec.contracts ?? "", effort: spec.effort }, String(row.title));
       }
-      const gate = gateSpec(draft, String(row.url), { facts: card.facts ?? null, repoPackages: await this.repoPackages(repo) });
+      const gate = gateSpec(draft, String(row.url), { facts: card.facts ?? null, repoPackages: await this.repoPackages(repo), requireValue: fromWriter });
       this.ctx.storage.sql.exec("UPDATE items SET draft = ? WHERE id = ?", JSON.stringify({ draft, gate, repo, at: Date.now() } satisfies SpecDraft), itemId);
       const answers: SpecPoll["answers"] = gate.verdict === "fail" ? ["revise", "drop"] : ["approve", "revise", "drop"];
       const labels = answers.map((a) => (a === "approve" ? (gate.verdict === "pass" ? `Approve spec → build in ${repo.split("/")[1]}` : "Approve (accept the notes)") : a === "revise" ? "Revise (re-draft)" : "Drop it").slice(0, 55));
@@ -2983,6 +3016,18 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   // ── repo gateway (635E) ────────────────────────────────────────────────────
 
   /** BUILD_REPOS allowlist, default build repo first; INTAKE_GH_REPO is always included. */
+  /**
+   * The repo a card builds in: the person's choice (allowlisted), else a build repo the card's own title names
+   * ("Add /_edge/version route in harbor-edge"), else the default. 9 Nov: H-512WNB said "in harbor-edge" and was
+   * filed in Nexus, where the builder could only stop as blocked.
+   */
+  private pickRepo(row: Record<string, unknown>, specTitle?: string): string {
+    if (this.buildRepos().includes(String(row.target_repo ?? ""))) return String(row.target_repo);
+    let proposal = "";
+    try { proposal = String((JSON.parse(String(row.card ?? "{}")) as { proposal_title?: string }).proposal_title ?? ""); } catch { /* not JSON */ }
+    return repoNamedIn([String(row.title ?? ""), proposal, specTitle ?? ""].join("\n"), this.buildRepos()) ?? this.repo();
+  }
+
   buildRepos(): string[] {
     const listed = list(this.env.BUILD_REPOS).filter((r) => /^[\w.-]+\/[\w.-]+$/.test(r));
     return [...new Set([this.repo(), ...listed])];

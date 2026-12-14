@@ -89,6 +89,16 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           PUSHOVER_TOKEN: ${{ secrets.PUSHOVER_TOKEN }}
           PUSHOVER_USER: ${{ secrets.PUSHOVER_USER }}
+          # 639F/G: Orbit and Open WebUI containers (each app is off until its host and these are set).
+          ORBIT_APP_KEY: ${{ secrets.ORBIT_APP_KEY }}
+          ORBIT_DATABASE_URL: ${{ secrets.ORBIT_DATABASE_URL }}
+          OPEN_WEBUI_SECRET_KEY: ${{ secrets.OPEN_WEBUI_SECRET_KEY }}
+          OPEN_WEBUI_DATABASE_URL: ${{ secrets.OPEN_WEBUI_DATABASE_URL }}
+          OPEN_WEBUI_AI_KEY: ${{ secrets.OPEN_WEBUI_AI_KEY }}
+          # 639E: MCP server tokens (read-only).
+          MCP_TOKEN_ORBIT: ${{ secrets.MCP_TOKEN_ORBIT }}
+          MCP_TOKEN_GROKBOT: ${{ secrets.MCP_TOKEN_GROKBOT }}
+          MCP_TOKEN_EVERYAPP: ${{ secrets.MCP_TOKEN_EVERYAPP }}
           WORK_DIR: ${{ github.workspace }}/build
         run: bash setup.sh
 

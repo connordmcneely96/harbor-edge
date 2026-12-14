@@ -82,6 +82,14 @@ NOTEBOOK_BRIDGE = "off"
 NOTEBOOK_TITLE = "Harbor"
 PRIVATE_SPACES = ""
 KNOWLEDGE_MCP_URL = ""
+# 639E: MCP servers the agents may use (read-only tools), "name=https://…" comma-separated (src/mcp.ts).
+MCP_SERVERS = ""
+# H-NV1HH6 / H-JX71M7: Orbit's MCP endpoint and Open WebUI's address (src/orbit-mcp.ts, src/open-webui.ts).
+ORBIT_MCP_URL = ""
+OPEN_WEBUI_URL = ""
+# 639F/G: hostnames for the Orbit and Open WebUI containers ("orbit" → orbit.<apex>); empty = off (src/apps.ts).
+ORBIT_HOST = ""
+OPEN_WEBUI_HOST = ""
 WEB_DOMAIN = ""
 CF_ACCOUNT_ID = "__CF_ACCOUNT_ID__"
 
@@ -98,6 +106,10 @@ CF_ACCOUNT_ID = "__CF_ACCOUNT_ID__"
 #   INTAKE_GH_TOKEN         fine-grained GitHub token (contents + issues on the repo) for intake
 #   X_CLIENT_SECRET         X app's OAuth 2.0 client secret (only for a confidential X app)
 #   GOOGLE_SA_JSON          Google service account key JSON, to append to the NotebookLM Doc
+#   ORBIT_APP_KEY / ORBIT_DATABASE_URL       639F: Orbit's key (base64 of 32 random bytes) and its own Neon database
+#   OPEN_WEBUI_SECRET_KEY / OPEN_WEBUI_DATABASE_URL / OPEN_WEBUI_AI_KEY   639G: Open WebUI session key, its own
+#                           Neon database (pgvector), and a Cloudflare API token with Workers AI permission
+#   MCP_TOKEN_<NAME>        639E: token for an MCP server in MCP_SERVERS (MCP_TOKEN_ORBIT: a read-only Orbit API token)
 #   NTFY_TOPIC              phone alerts: your ntfy topic name (long and unguessable); PUSHOVER_TOKEN / PUSHOVER_USER optional
 
 # Edge connection pooling for queries made *from the Worker*. The container
@@ -120,9 +132,31 @@ max_instances = 1
 # (1/4 vCPU, 1 GiB).
 instance_type = { vcpu = 1, memory_mib = 3072, disk_mb = 4000 }
 
+# 639F: Orbit (tasks). Rust binary, small: basic = 1/4 vCPU, 1 GiB, 4 GB disk. Sleeps after 30 min idle.
+[[containers]]
+class_name = "OrbitContainer"
+image = "./apps/orbit/Dockerfile"
+max_instances = 1
+instance_type = "basic"
+
+# 639G: Open WebUI (chat, slim image; models on Workers AI). standard-1 = 1/2 vCPU, 4 GiB, 8 GB disk.
+[[containers]]
+class_name = "OpenWebUIContainer"
+image = "./apps/open-webui/Dockerfile"
+max_instances = 1
+instance_type = "standard-1"
+
 [[durable_objects.bindings]]
 name = "HARBOR"
 class_name = "HarborContainer"
+
+[[durable_objects.bindings]]
+name = "ORBIT"
+class_name = "OrbitContainer"
+
+[[durable_objects.bindings]]
+name = "OPEN_WEBUI"
+class_name = "OpenWebUIContainer"
 
 # The group agent's single brain: answers each @mention exactly once.
 [[durable_objects.bindings]]
@@ -144,6 +178,14 @@ crons = ["0 13 * * *", "0 1 * * 1"]
 binding = "AI"
 
 [exports.HarborContainer]
+type = "durable-object"
+storage = "sqlite"
+
+[exports.OrbitContainer]
+type = "durable-object"
+storage = "sqlite"
+
+[exports.OpenWebUIContainer]
 type = "durable-object"
 storage = "sqlite"
 

@@ -1,0 +1,223 @@
+// 639F / 639G: Orbit (tasks) and Open WebUI (chat) run as Cloudflare Containers next to Harbor.
+//
+// Each app has its own hostname under the apex: ORBIT_HOST (e.g. "orbit") and OPEN_WEBUI_HOST (e.g. "chat").
+// The wildcard route and DNS Harbor already has (*.<apex>) send those hostnames here; the Worker hands
+// them to the app's container. Empty host = the app is off and nothing wakes.
+//
+// Data: each app gets its OWN Neon database (ORBIT_DATABASE_URL, OPEN_WEBUI_DATABASE_URL), never Harbor's.
+// Files go to R2 (Open WebUI through the BLOBS_S3_* keys; Orbit through Admin → Storage, saved in its DB).
+// Model: Open WebUI talks to Workers AI through AI Gateway's OpenAI-compatible endpoint. No Ollama.
+// Each app keeps its own sign-in. Harbor never reads their data except Orbit's read-only MCP tools (mcp.ts).
+//
+// Images are pinned in apps/*/Dockerfile (Cloudflare can't pull ghcr.io directly, so each is a one-line FROM).
+
+import { Container, getContainer } from "@cloudflare/containers";
+
+export const APPS_VERSION = "apps-v1";
+export const ORBIT_IMAGE_REF = "ghcr.io/coollabsio/orbit:0.2.1";
+export const OPEN_WEBUI_IMAGE_REF = "ghcr.io/open-webui/open-webui:v0.13.3-slim";
+
+/** Workers AI models Open WebUI lists. Same open models Harbor's router uses (src/models.ts); no training on data. */
+export const OPEN_WEBUI_MODELS = [
+  "@cf/openai/gpt-oss-120b",
+  "@cf/qwen/qwen3-30b-a3b-fp8",
+  "@cf/google/gemma-4-26b-a4b-it",
+  "@cf/zai-org/glm-5.3-flash",
+] as const;
+export const OPEN_WEBUI_EMBED_MODEL = "@cf/baai/bge-m3";
+
+export type AppName = "orbit" | "chat";
+
+export interface AppsEnv {
+  APEX_DOMAIN: string;
+  CF_ACCOUNT_ID?: string;
+  AI_GATEWAY?: string;
+  CF_AIG_TOKEN?: string;
+  ORBIT_HOST?: string;
+  OPEN_WEBUI_HOST?: string;
+  ORBIT_APP_KEY?: string;
+  ORBIT_DATABASE_URL?: string;
+  OPEN_WEBUI_SECRET_KEY?: string;
+  OPEN_WEBUI_DATABASE_URL?: string;
+  OPEN_WEBUI_AI_KEY?: string;
+  BLOBS_S3_BUCKET?: string;
+  BLOBS_S3_ENDPOINT?: string;
+  BLOBS_S3_ACCESS_KEY_ID?: string;
+  BLOBS_S3_SECRET_ACCESS_KEY?: string;
+  ORBIT?: DurableObjectNamespace<OrbitContainer>;
+  OPEN_WEBUI?: DurableObjectNamespace<OpenWebUIContainer>;
+}
+
+type Fetch = (req: Request) => Promise<Response>;
+
+function compact(vars: Record<string, string | undefined>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(vars)) if (v !== undefined && v !== "") out[k] = v;
+  return out;
+}
+
+/**
+ * The full hostname for an app, or null when it is off. A bare label ("orbit") becomes "orbit.<apex>".
+ * A full name must sit one level under the apex, so the existing *.<apex> route, DNS and free certificate cover it.
+ */
+export function appHost(env: AppsEnv, app: AppName): string | null {
+  const raw = ((app === "orbit" ? env.ORBIT_HOST : env.OPEN_WEBUI_HOST) ?? "").trim().toLowerCase();
+  const apex = (env.APEX_DOMAIN ?? "").trim().toLowerCase();
+  if (!raw || !apex) return null;
+  const label = raw.endsWith(`.${apex}`) ? raw.slice(0, -(apex.length + 1)) : raw;
+  return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label) ? `${label}.${apex}` : null;
+}
+
+/** Which app (if any) serves this hostname. */
+export function appFor(env: AppsEnv, hostname: string): AppName | null {
+  const h = hostname.toLowerCase();
+  if (h === appHost(env, "orbit")) return "orbit";
+  if (h === appHost(env, "chat")) return "chat";
+  return null;
+}
+
+/** Names (never values) of the settings an app still needs before it can start. */
+export function missingFor(env: AppsEnv, app: AppName): string[] {
+  const need = app === "orbit"
+    ? { ORBIT_APP_KEY: env.ORBIT_APP_KEY, ORBIT_DATABASE_URL: env.ORBIT_DATABASE_URL }
+    : { OPEN_WEBUI_SECRET_KEY: env.OPEN_WEBUI_SECRET_KEY, OPEN_WEBUI_DATABASE_URL: env.OPEN_WEBUI_DATABASE_URL, OPEN_WEBUI_AI_KEY: env.OPEN_WEBUI_AI_KEY, CF_ACCOUNT_ID: env.CF_ACCOUNT_ID };
+  const missing = Object.entries(need).filter(([, v]) => !(v ?? "").trim() || v!.startsWith("__")).map(([k]) => k);
+  if (!(app === "orbit" ? env.ORBIT : env.OPEN_WEBUI)) missing.push(app === "orbit" ? "ORBIT binding" : "OPEN_WEBUI binding");
+  return missing;
+}
+
+/** Orbit reads only ORBIT_* variables and refuses unknown ones, so this list holds documented names only. */
+export function orbitEnv(env: AppsEnv): Record<string, string> {
+  const host = appHost(env, "orbit");
+  return compact({
+    ORBIT_ENV: "production",
+    ORBIT_BIND: "0.0.0.0",
+    ORBIT_PORT: "8080",
+    ORBIT_PUBLIC_ORIGIN: host ? `https://${host}` : undefined,
+    // The container has no public address: only this Worker reaches it, through Cloudflare's container proxy,
+    // whose address is not fixed. So every source is trusted to set X-Forwarded-*; the Worker sets them itself.
+    ORBIT_TRUSTED_PROXIES: "0.0.0.0/0,::/0",
+    ORBIT_APP_KEY: env.ORBIT_APP_KEY,
+    ORBIT_DATABASE_URL: env.ORBIT_DATABASE_URL,
+  });
+}
+
+/** AI Gateway's OpenAI-compatible Workers AI endpoint for this account. */
+export function gatewayBase(env: AppsEnv): string | null {
+  const acct = (env.CF_ACCOUNT_ID ?? "").trim();
+  if (!acct || acct.startsWith("__")) return null;
+  return `https://gateway.ai.cloudflare.com/v1/${acct}/${(env.AI_GATEWAY || "default").trim()}/workers-ai/v1`;
+}
+
+export function openWebUIEnv(env: AppsEnv): Record<string, string> {
+  const host = appHost(env, "chat");
+  const base = gatewayBase(env);
+  const aig = (env.CF_AIG_TOKEN ?? "").trim();
+  // Workers AI has no /models list, so the connection names its models. The gateway token rides as a header
+  // when the gateway is authenticated.
+  const configs = { "0": { enable: true, model_ids: [...OPEN_WEBUI_MODELS], ...(aig ? { headers: { "cf-aig-authorization": `Bearer ${aig}` } } : {}) } };
+  const s3 = !!(env.BLOBS_S3_BUCKET && env.BLOBS_S3_ENDPOINT && env.BLOBS_S3_ACCESS_KEY_ID && env.BLOBS_S3_SECRET_ACCESS_KEY);
+  return compact({
+    PORT: "8080",
+    WEBUI_URL: host ? `https://${host}` : undefined,
+    WEBUI_SECRET_KEY: env.OPEN_WEBUI_SECRET_KEY,
+    DATABASE_URL: env.OPEN_WEBUI_DATABASE_URL,
+    VECTOR_DB: "pgvector",
+    ENABLE_OLLAMA_API: "false",
+    OPENAI_API_BASE_URL: base ?? undefined,
+    OPENAI_API_KEY: env.OPEN_WEBUI_AI_KEY,
+    OPENAI_API_CONFIGS: JSON.stringify(configs),
+    RAG_EMBEDDING_ENGINE: "openai",
+    RAG_EMBEDDING_MODEL: OPEN_WEBUI_EMBED_MODEL,
+    STORAGE_PROVIDER: s3 ? "s3" : undefined,
+    S3_BUCKET_NAME: s3 ? env.BLOBS_S3_BUCKET : undefined,
+    S3_ENDPOINT_URL: s3 ? env.BLOBS_S3_ENDPOINT : undefined,
+    S3_ACCESS_KEY_ID: s3 ? env.BLOBS_S3_ACCESS_KEY_ID : undefined,
+    S3_SECRET_ACCESS_KEY: s3 ? env.BLOBS_S3_SECRET_ACCESS_KEY : undefined,
+    S3_REGION_NAME: s3 ? "auto" : undefined,
+    S3_ADDRESSING_STYLE: s3 ? "path" : undefined,
+    S3_KEY_PREFIX: s3 ? "open-webui" : undefined,
+    ANONYMIZED_TELEMETRY: "false",
+  });
+}
+
+export class OrbitContainer extends Container<AppsEnv> {
+  defaultPort = 8080;
+  sleepAfter = "30m";
+  enableInternet = true; // Neon, R2, sign-in providers
+  constructor(ctx: DurableObjectState<{}>, env: AppsEnv) {
+    super(ctx, env);
+    this.envVars = orbitEnv(env);
+  }
+}
+
+export class OpenWebUIContainer extends Container<AppsEnv> {
+  defaultPort = 8080;
+  sleepAfter = "30m";
+  enableInternet = true; // Neon, R2, AI Gateway
+  constructor(ctx: DurableObjectState<{}>, env: AppsEnv) {
+    super(ctx, env);
+    this.envVars = openWebUIEnv(env);
+  }
+}
+
+/** The request as the app should see it: its own https host, the caller's address in X-Forwarded-For. */
+export function forwarded(request: Request, host: string): Request {
+  const url = new URL(request.url);
+  url.protocol = "https:";
+  url.host = host;
+  const headers = new Headers(request.headers);
+  headers.set("x-forwarded-proto", "https");
+  headers.set("x-forwarded-host", host);
+  const ip = request.headers.get("cf-connecting-ip");
+  if (ip) {
+    headers.set("x-forwarded-for", ip);
+    headers.set("x-real-ip", ip);
+  }
+  return new Request(url.toString(), new Request(request, { headers }));
+}
+
+function setupPage(app: AppName, missing: string[]): Response {
+  const name = app === "orbit" ? "Orbit" : "Open WebUI";
+  return new Response(
+    `⚪ ${name} isn't set up yet.\n\nStill needed (GitHub → Settings → Secrets and variables → Actions):\n${missing.map((m) => `- ${m}`).join("\n")}\n\nThen run "Deploy Harbor".\n`,
+    { status: 503, headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } },
+  );
+}
+
+/** Hand the request to the app's container (one instance per app). */
+export async function appRoute(request: Request, env: AppsEnv, app: AppName): Promise<Response> {
+  const host = appHost(env, app)!;
+  const missing = missingFor(env, app);
+  if (missing.length) return setupPage(app, missing);
+  const ns = (app === "orbit" ? env.ORBIT : env.OPEN_WEBUI)!;
+  try {
+    return await getContainer(ns as DurableObjectNamespace<Container<AppsEnv>>, app).fetch(forwarded(request, host));
+  } catch (err) {
+    console.error(JSON.stringify({ msg: "app container error", app, error: String(err) }));
+    return new Response(`🔴 ${app === "orbit" ? "Orbit" : "Open WebUI"} is starting or failed to start. Try again in a minute.`, { status: 502, headers: { "content-type": "text/plain; charset=utf-8" } });
+  }
+}
+
+/**
+ * MCP calls to an app's own host go straight to its container: a Worker can't fetch a hostname its own
+ * route serves. Returns undefined for any other URL (normal fetch).
+ */
+export function appSend(env: AppsEnv, url: string): Fetch | undefined {
+  let host: string;
+  try { host = new URL(url).hostname; } catch { return undefined; }
+  const app = appFor(env, host);
+  return app ? (req) => appRoute(req, env, app) : undefined;
+}
+
+/** Orbit's MCP endpoint when Orbit runs here, for when ORBIT_MCP_URL is not set. */
+export function orbitMcpUrl(env: AppsEnv): string | undefined {
+  const host = appHost(env, "orbit");
+  return host ? `https://${host}/mcp` : undefined;
+}
+
+/** Open WebUI's address when it runs here, for when OPEN_WEBUI_URL is not set. */
+export function openWebUIAppUrl(env: AppsEnv): string | undefined {
+  const host = appHost(env, "chat");
+  return host ? `https://${host}/` : undefined;
+}

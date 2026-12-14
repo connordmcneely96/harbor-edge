@@ -12,6 +12,7 @@
  *   /api/grokbot/templates  GET, apex only, Bearer HARBOR_INTERNAL_KEY: Grok Bot template registry (answered by the Worker)
  *   /onboarding/grok  GET, apex only: Grok Bot Class onboarding page (static HTML, src/grok-onboarding.ts)
  *   /open-webui    GET, apex only: redirect to Open WebUI at OPEN_WEBUI_URL, else 503 setup info (src/open-webui.ts)
+ *   ORBIT_HOST / OPEN_WEBUI_HOST  whole host → the Orbit / Open WebUI container (src/apps.ts, 639F/G)
  *
  * Harbor picks the org from the hostname (<slug>.<APEX_DOMAIN>). The container
  * sees the request arrive on localhost, so the Worker stamps X-Forwarded-Host
@@ -26,9 +27,10 @@ import { validateMethod } from "./http-method-validation";
 import { GROK_BOT_TEMPLATES } from "./grok-bot-templates";
 import { grokOnboardingRoute } from "./grok-onboarding";
 import { openWebUIRoute } from "./open-webui";
+import { appFor, appRoute, openWebUIAppUrl, OpenWebUIContainer, OrbitContainer } from "./apps";
 import { versionRoute } from "./_edge/version";
 
-export { AgentBrain, IntakeBrain };
+export { AgentBrain, IntakeBrain, OrbitContainer, OpenWebUIContainer };
 
 /** Must match the weekly entry in wrangler.toml [triggers]. */
 const WEEKLY_CRON = "0 1 * * 1";
@@ -104,6 +106,10 @@ export interface Env {
   PRIVATE_SPACES?: string;
   // 630U: knowledge-mcp (Nexus Sprints) base URL; empty = Sprints sync off
   KNOWLEDGE_MCP_URL?: string;
+  /** 639E: allowlisted MCP servers for the agents, "name=https://…,name2=https://…" (src/mcp.ts). */
+  MCP_SERVERS?: string;
+  /** H-NV1HH6: Orbit's MCP endpoint (src/orbit-mcp.ts). */
+  ORBIT_MCP_URL?: string;
   // 634D: the Spaces web app host; the Harbor app at /harbor/ there may read /api/v1/bridge
   WEB_DOMAIN?: string;
   LANE_OWNERS?: string;
@@ -123,6 +129,16 @@ export interface Env {
   PUSHOVER_USER?: string;
   // Open WebUI (src/open-webui.ts): https address of a running instance; /open-webui answers 503 until set
   OPEN_WEBUI_URL?: string;
+  // 639F/G: Orbit and Open WebUI containers (src/apps.ts). Host empty = app off.
+  ORBIT_HOST?: string;
+  OPEN_WEBUI_HOST?: string;
+  ORBIT_APP_KEY?: string;
+  ORBIT_DATABASE_URL?: string;
+  OPEN_WEBUI_SECRET_KEY?: string;
+  OPEN_WEBUI_DATABASE_URL?: string;
+  OPEN_WEBUI_AI_KEY?: string;
+  ORBIT?: DurableObjectNamespace<OrbitContainer>;
+  OPEN_WEBUI?: DurableObjectNamespace<OpenWebUIContainer>;
 }
 
 /** Harbor holds its live hub in memory, so every request goes to one instance. */
@@ -194,6 +210,10 @@ export default {
 
     if (url.pathname === "/_edge/db") return dbProbe(request, env);
 
+    // 639F/G: orbit.<apex> and chat.<apex> (when set) are their own apps in their own containers.
+    const app = appFor(env, url.hostname);
+    if (app) return appRoute(request, env, app);
+
     // 634D / 638D: the Harbor app's home screen reads its numbers here (read-only, signed-in members only).
     if (url.pathname === "/api/v1/bridge" && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return bridgeRoute(request, env, url);
@@ -214,7 +234,7 @@ export default {
     if (url.pathname === "/_templates" && url.hostname === env.APEX_DOMAIN) return templatesRoute(request);
     if (url.pathname === "/api/grokbot/templates" && url.hostname === env.APEX_DOMAIN) return grokbotTemplatesRoute(request, env);
     if (url.pathname === "/onboarding/grok" && url.hostname === env.APEX_DOMAIN) return grokOnboardingRoute(request);
-    if (url.pathname === "/open-webui" && url.hostname === env.APEX_DOMAIN) return openWebUIRoute(request, env);
+    if (url.pathname === "/open-webui" && url.hostname === env.APEX_DOMAIN) return openWebUIRoute(request, { OPEN_WEBUI_URL: env.OPEN_WEBUI_URL || openWebUIAppUrl(env) });
 
     if (url.pathname.startsWith("/_intake/") && url.hostname === env.APEX_DOMAIN) {
       return env.INTAKE.get(env.INTAKE.idFromName("intake")).fetch(request);
