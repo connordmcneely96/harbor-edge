@@ -18,7 +18,7 @@ read: page
 data_class: public-source
 repo: "connordmcneely96/harbor-edge"
 issue: "https://github.com/connordmcneely96/harbor-edge/issues/117"
-pr: "https://github.com/connordmcneely96/harbor-edge/pull/119"
+pr: "https://github.com/connordmcneely96/Nexus-Prime-AI-OS/pull/76"
 spec: "[[specs/spec-2026-11-08-integrate-open-webui-as-a-ui-component-for-nexus-prime]]"
 tags: [harbor/source, harbor/web, session/S6]
 ---
