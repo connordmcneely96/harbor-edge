@@ -16,8 +16,8 @@ effort: M
 access: team
 read: page
 data_class: public-source
-repo: "connordmcneely96/Nexus-Prime-AI-OS"
-issue: "https://github.com/connordmcneely96/Nexus-Prime-AI-OS/issues/96"
+repo: "connordmcneely96/harbor-edge"
+issue: "https://github.com/connordmcneely96/harbor-edge/issues/142"
 pr: ""
 spec: "[[specs/spec-2026-11-08-integrate-copy-paste-prompts-into-nexus-prime-ai-gateway]]"
 tags: [harbor/source, harbor/web, session/S6]
