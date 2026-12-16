@@ -59,6 +59,7 @@ import { appSend, orbitMcpUrl, type AppsEnv } from "./apps";
 import { factsBlock, githubFacts, githubTarget, pageFacts, type SourceFacts } from "./source-facts";
 import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId, randomToken, refreshTokens, sprintItem, sprintsBase, trackerId, type SprintStatus, type SprintsTokens } from "./sprints";
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
+import { HUB_LABEL, HUB_RECHECK_MS, apiBillingOn, decideBilling, heartbeatDue, hubCapabilities, hubIssue, hubProgress, hubRepos, isAdmin, pickRepo, type HubInvocation } from "./hub";
 
 const INSTANCE = "harbor-primary";
 const DEFAULT_GEMINI_MODEL = "gemini-3.8-flash";
@@ -507,6 +508,8 @@ export class IntakeBrain extends DurableObject<Env> {
       this.ctx.storage.sql.exec(`INSERT OR IGNORE INTO pulls SELECT ?, pr, item_id, url, state, checks, head, updated_at FROM prs`, this.repo());
       this.ctx.storage.sql.exec(`UPDATE items SET issue_repo = ? WHERE issue IS NOT NULL AND issue_repo IS NULL`, this.repo());
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS spend (week TEXT, agent TEXT, usd REAL, calls INTEGER, PRIMARY KEY (week, agent))`);
+      // 640B: Claude's hub invocations and the build issue each became (src/hub.ts).
+      this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS hub (id TEXT PRIMARY KEY, repo TEXT, issue INTEGER, issue_url TEXT, space_id TEXT, root_id TEXT, state TEXT, reported_at INTEGER)`);
     });
   }
 
@@ -531,8 +534,12 @@ export class IntakeBrain extends DurableObject<Env> {
   }
 
   async alarm(): Promise<void> {
-    const jobs = (await this.ctx.storage.get<string[]>("jobs")) ?? ["daily"];
+    const queued = (await this.ctx.storage.get<string[]>("jobs")) ?? ["daily"];
     await this.ctx.storage.put("jobs", []);
+    // 640B: a hub recheck runs on its own and never starts an intake run.
+    if (queued.includes("hub")) await this.hubSweep().catch((err) => console.error(JSON.stringify({ msg: "hub sweep failed", error: String(err).slice(0, 200) })));
+    const jobs = queued.filter((j) => j !== "hub");
+    if (!jobs.length) return;
     const paused = await this.paused();
     if (paused) {
       for (const job of jobs) await this.ctx.storage.put(job === "weekly" ? "lastSprint" : "lastRun", { at: new Date().toISOString(), ms: 0, log: [`skipped: paused by ${paused.by} at ${paused.at}`] });
@@ -1738,6 +1745,106 @@ export class IntakeBrain extends DurableObject<Env> {
   }
 
   // ── H1 loop: pause, caps, status back (630W, 630V, 630T, 630U) ─────────────
+
+  // ── 640B · Claude's seat in the engine hub (src/hub.ts) ───────────────────────────────────────
+
+  /** The gateway saw a post that may have mentioned Claude. Off unless HUB_AGENT_KEY_CLAUDE is set. */
+  async hubKick(): Promise<void> {
+    if (!this.env.HUB_AGENT_KEY_CLAUDE || !this.env.AGENT_ORG || !this.env.INTAKE_GH_TOKEN) return;
+    await this.hubSweep();
+  }
+
+  private hubRunning: Promise<void> | null = null;
+
+  /** One pass at a time: list Claude's invocations, file new builds, and report the ones in flight. */
+  async hubSweep(): Promise<void> {
+    if (!this.env.HUB_AGENT_KEY_CLAUDE || !this.env.AGENT_ORG || !this.env.INTAKE_GH_TOKEN) return;
+    if (this.hubRunning) return this.hubRunning;
+    this.hubRunning = this.hubSweepOnce().finally(() => {
+      this.hubRunning = null;
+    });
+    return this.hubRunning;
+  }
+
+  private async hubSweepOnce(): Promise<void> {
+    const key = this.env.HUB_AGENT_KEY_CLAUDE!;
+    const call = (method: string, path: string, body?: unknown) => this.harbor(method, path, body, key);
+    const repos = hubRepos(this.buildRepos(), this.env.HUB_CLAUDE_REPO);
+    const caps = hubCapabilities(repos);
+    const sig = JSON.stringify(caps);
+    if ((await this.ctx.storage.get("hubCaps")) !== sig) {
+      await call("POST", "/v1/agent/capabilities", caps);
+      await this.ctx.storage.put("hubCaps", sig);
+    }
+    let waiting = false;
+    const paused = await this.paused();
+    const { invocations } = (await call("GET", "/v1/agent/invocations")) as { invocations: HubInvocation[] };
+    for (const inv of invocations.filter((i) => i.state === "pending")) {
+      // Paused: leave it pending (Rowboat never times out a pending one); it is picked up after resume.
+      if (paused) { waiting = true; continue; }
+      const known = this.ctx.storage.sql.exec("SELECT id FROM hub WHERE id = ?", inv.id).toArray()[0];
+      if (known) continue;
+      const repo = pickRepo(inv.options?.repo, repos);
+      if (!repo) continue;
+      // Same lane limit as intake builds; over it, the mention waits pending and is tried again.
+      const open = (await this.gh("GET", `/repos/${repo}/issues?state=open&labels=${HUB_LABEL}&per_page=50`).catch(() => [])) as { pull_request?: unknown }[];
+      if (open.filter((i) => !i.pull_request).length >= this.maxOpenPerLane()) { waiting = true; continue; }
+      await call("POST", `/v1/agent/invocations/${inv.id}/ack`);
+      const { spaceId, threadRootId } = inv.conversation;
+      const say = (body: string) => call("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body, actingMode: "direct" });
+      try {
+        const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; displayName: string }[] };
+        const who = members.find((m) => m.id === inv.trigger.authorId)?.displayName ?? "someone";
+        const bill = decideBilling(inv.options?.billing, isAdmin(this.env.HARBOR_ADMINS, inv.trigger.authorId, who), apiBillingOn(this.env.HUB_CLAUDE_API_BILLING, repo));
+        const issue = (await this.gh("POST", `/repos/${repo}/issues`, hubIssue(inv, { repo, billing: bill.billing, threadUrl: this.threadLink(spaceId, threadRootId), who }))) as { number: number; html_url: string };
+        this.ctx.storage.sql.exec("INSERT OR REPLACE INTO hub (id, repo, issue, issue_url, space_id, root_id, state, reported_at) VALUES (?, ?, ?, ?, ?, ?, 'working', ?)", inv.id, repo, issue.number, issue.html_url, spaceId, threadRootId, Date.now());
+        const pays = bill.billing === "api_key" ? "the API key" : "the subscription";
+        await say(`On it. Build filed in ${repo.split("/")[1]}: ${issue.html_url}. Runs on ${pays}.${bill.note ? ` ${bill.note}` : ""} I'll post the pull request here.`);
+        await call("POST", `/v1/agent/invocations/${inv.id}/update`, { state: "working", activity: "Building", link: issue.html_url });
+      } catch (err) {
+        const why = String(err).slice(0, 160);
+        await say(`I couldn't file the build: ${why}`).catch(() => {});
+        await call("POST", `/v1/agent/invocations/${inv.id}/update`, { state: "failed", error: why }).catch(() => {});
+      }
+    }
+    // Builds in flight: finish on the builder's PR, fail on a closed issue, heartbeat otherwise.
+    const rows = this.ctx.storage.sql.exec("SELECT id, repo, issue, space_id, root_id, reported_at FROM hub WHERE state = 'working'").toArray();
+    const pullsByRepo = new Map<string, { number: number; html_url: string; head: { ref: string } }[]>();
+    for (const r of rows) {
+      const repo = String(r.repo);
+      if (!pullsByRepo.has(repo)) pullsByRepo.set(repo, ((await this.gh("GET", `/repos/${repo}/pulls?state=all&sort=created&direction=desc&per_page=50`).catch(() => [])) as { number: number; html_url: string; head: { ref: string } }[]));
+      const issue = (await this.gh("GET", `/repos/${repo}/issues/${Number(r.issue)}`).catch(() => null)) as { state?: string; state_reason?: string | null } | null;
+      const p = hubProgress(Number(r.issue), issue, pullsByRepo.get(repo)!);
+      const id = String(r.id);
+      try {
+        if (p.state === "working") {
+          if (heartbeatDue(Number(r.reported_at), Date.now())) {
+            await call("POST", `/v1/agent/invocations/${id}/update`, { state: "working", activity: "Building" });
+            this.ctx.storage.sql.exec("UPDATE hub SET reported_at = ? WHERE id = ?", Date.now(), id);
+          }
+          continue;
+        }
+        await call("POST", `/v1/spaces/${String(r.space_id)}/messages`, { threadRoot: String(r.root_id), body: p.text, actingMode: "direct" });
+        await call("POST", `/v1/agent/invocations/${id}/update`, p.state === "done" ? { state: "done" } : { state: "failed", error: p.text });
+      } catch (err) {
+        // Refused once the invocation is finished elsewhere (cancelled in the app): stop tracking it.
+        if (!/→ 4\d\d/.test(String(err))) continue;
+      }
+      this.ctx.storage.sql.exec("UPDATE hub SET state = ? WHERE id = ?", p.state === "working" ? "closed" : p.state, id);
+    }
+    const stillWorking = this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM hub WHERE state = 'working'").one().n as number;
+    if (waiting || stillWorking) await this.hubRecheck();
+  }
+
+  /** Come back in HUB_RECHECK_MS without moving an earlier alarm (a queued intake job keeps its time). */
+  private async hubRecheck(): Promise<void> {
+    const jobs = new Set((await this.ctx.storage.get<string[]>("jobs")) ?? []);
+    jobs.add("hub");
+    await this.ctx.storage.put("jobs", [...jobs]);
+    const at = await this.ctx.storage.getAlarm();
+    const want = Date.now() + HUB_RECHECK_MS;
+    if (at === null || at > want) await this.ctx.storage.setAlarm(want);
+  }
 
   async paused(): Promise<Paused | null> {
     return (await this.ctx.storage.get<Paused>("paused")) ?? null;
@@ -3358,12 +3465,12 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     return pick.id;
   }
 
-  private async harbor(method: string, path: string, body?: unknown): Promise<unknown> {
+  private async harbor(method: string, path: string, body?: unknown, key = this.env.AGENT_KEY): Promise<unknown> {
     const host = `${this.env.AGENT_ORG}.${this.env.APEX_DOMAIN}`;
     const res = await getContainer(this.env.HARBOR, INSTANCE).fetch(
       new Request(`https://${host}${path}`, {
         method,
-        headers: { authorization: `Bearer ${this.env.AGENT_KEY}`, "content-type": "application/json", "x-forwarded-host": host, "x-forwarded-proto": "https" },
+        headers: { authorization: `Bearer ${key}`, "content-type": "application/json", "x-forwarded-host": host, "x-forwarded-proto": "https" },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       }),
     );
