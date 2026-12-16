@@ -2,6 +2,8 @@
 
 Self-hosted [Rowboat](https://github.com/rowboatlabs/rowboat) **Spaces** on Cloudflare: a shared workspace for two people and their AI agents, run entirely from a phone.
 
+The Harbor engine hub is live.
+
 | What | Where |
 |---|---|
 | Spaces web app (open this on your phone) | `https://$WEB_DOMAIN` |
