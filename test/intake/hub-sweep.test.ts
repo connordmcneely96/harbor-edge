@@ -101,3 +101,38 @@ describe("billing in the sweep (640U)", () => {
     assert.equal(t.harbor.length + t.gh.length, 0);
   });
 });
+
+describe("hub health (640B follow-up)", () => {
+  test("a refused options declaration doesn't stop the mention being served, and status says so", async () => {
+    const t = setup({ invocations: [inv()] });
+    const base = t.b.harbor;
+    t.b.harbor = async (method: string, path: string, body?: unknown, key?: string) => {
+      if (path === "/v1/agent/capabilities") throw new Error("Harbor POST /v1/agent/capabilities → 400 bad");
+      return base(method, path, body, key);
+    };
+    await t.b.hubSweep();
+    assert.ok(t.gh.some((c) => c.method === "POST"), "the build was still filed");
+    const line = await t.b.hubLine();
+    assert.match(line, /ok: 1 waiting, 1 filed \(options not declared: .*400/);
+    assert.match(line, /Builds in flight: 1/);
+  });
+  test("a failed pass is recorded for status and retried in a few minutes", async () => {
+    const t = setup({ invocations: [] });
+    t.b.harbor = async () => {
+      throw new Error("Harbor GET /v1/agent/invocations → 401 unauthorized");
+    };
+    await t.b.hubSweep();
+    assert.match(await t.b.hubLine(), /failed: .*401 unauthorized/);
+    assert.ok(t.alarm(), "a retry is scheduled");
+    assert.deepEqual(t.kv.get("jobs"), ["hub"]);
+  });
+  test("the key is trimmed before it goes in a header; status is honest before the first pass and when off", async () => {
+    const t = setup({ invocations: [] });
+    assert.equal(await t.b.hubLine(), "Claude hub: on, no check yet since the last deploy.");
+    t.b.env.HUB_AGENT_KEY_CLAUDE = "rbk_claude\n";
+    await t.b.hubSweep();
+    assert.ok(t.harbor.every((c) => c.key === "rbk_claude"));
+    t.b.env.HUB_AGENT_KEY_CLAUDE = undefined;
+    assert.equal(await t.b.hubLine(), "Claude hub: off (no HUB_AGENT_KEY_CLAUDE secret).");
+  });
+});

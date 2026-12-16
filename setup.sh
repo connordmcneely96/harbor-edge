@@ -3607,23 +3607,53 @@ export class IntakeBrain extends DurableObject<Env> {
   async hubSweep(): Promise<void> {
     if (!this.env.HUB_AGENT_KEY_CLAUDE || !this.env.AGENT_ORG || !this.env.INTAKE_GH_TOKEN) return;
     if (this.hubRunning) return this.hubRunning;
-    this.hubRunning = this.hubSweepOnce().finally(() => {
-      this.hubRunning = null;
-    });
+    this.hubRunning = this.hubSweepOnce()
+      .then((outcome) => this.hubNote(outcome))
+      .catch(async (err) => {
+        // A failed pass is never silent: it shows in "@LLD Agent status" and tries again in a few minutes.
+        console.error(JSON.stringify({ msg: "hub sweep failed", error: String(err).slice(0, 200) }));
+        await this.hubNote(`failed: ${String(err).slice(0, 160)}`);
+        await this.hubRecheck();
+      })
+      .finally(() => {
+        this.hubRunning = null;
+      });
     return this.hubRunning;
   }
 
-  private async hubSweepOnce(): Promise<void> {
-    const key = this.env.HUB_AGENT_KEY_CLAUDE!;
+  /** The last hub pass, for "status" (same idea as the activity line). */
+  private async hubNote(outcome: string): Promise<void> {
+    await this.ctx.storage.put("hub:last", { at: new Date().toISOString(), outcome });
+  }
+
+  /** "Claude hub: …" in "@LLD Agent status". */
+  private async hubLine(): Promise<string> {
+    if (!this.env.HUB_AGENT_KEY_CLAUDE) return "Claude hub: off (no HUB_AGENT_KEY_CLAUDE secret).";
+    const last = await this.ctx.storage.get<{ at: string; outcome: string }>("hub:last");
+    const working = Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM hub WHERE state = 'working'").toArray()[0]?.n ?? 0);
+    if (!last) return "Claude hub: on, no check yet since the last deploy.";
+    return `Claude hub: last check ${last.at.slice(11, 16)}Z → ${last.outcome}. Builds in flight: ${working}.`;
+  }
+
+  private async hubSweepOnce(): Promise<string> {
+    // Trimmed: a key pasted from a phone can carry a newline, which no request header accepts.
+    const key = this.env.HUB_AGENT_KEY_CLAUDE!.trim();
     const call = (method: string, path: string, body?: unknown) => this.harbor(method, path, body, key);
     const repos = hubRepos(this.buildRepos(), this.env.HUB_CLAUDE_REPO);
     const caps = hubCapabilities(repos);
     const sig = JSON.stringify(caps);
+    let capsNote = "";
     if ((await this.ctx.storage.get("hubCaps")) !== sig) {
-      await call("POST", "/v1/agent/capabilities", caps);
-      await this.ctx.storage.put("hubCaps", sig);
+      // The composer's options are nice to have; a refusal here must not stop mentions being served.
+      try {
+        await call("POST", "/v1/agent/capabilities", caps);
+        await this.ctx.storage.put("hubCaps", sig);
+      } catch (err) {
+        capsNote = ` (options not declared: ${String(err).slice(0, 80)})`;
+      }
     }
     let waiting = false;
+    let filed = 0;
     const paused = await this.paused();
     const { invocations } = (await call("GET", "/v1/agent/invocations")) as { invocations: HubInvocation[] };
     for (const inv of invocations.filter((i) => i.state === "pending")) {
@@ -3648,6 +3678,7 @@ export class IntakeBrain extends DurableObject<Env> {
         const pays = bill.billing === "api_key" ? "the API key" : "the subscription";
         await say(`On it. Build filed in ${repo.split("/")[1]}: ${issue.html_url}. Runs on ${pays}.${bill.note ? ` ${bill.note}` : ""} I'll post the pull request here.`);
         await call("POST", `/v1/agent/invocations/${inv.id}/update`, { state: "working", activity: "Building", link: issue.html_url });
+        filed++;
       } catch (err) {
         const why = String(err).slice(0, 160);
         await say(`I couldn't file the build: ${why}`).catch(() => {});
@@ -3681,6 +3712,8 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     const stillWorking = this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM hub WHERE state = 'working'").one().n as number;
     if (waiting || stillWorking) await this.hubRecheck();
+    const pending = invocations.filter((i) => i.state === "pending").length;
+    return `ok: ${pending} waiting, ${filed} filed${paused ? ", paused" : ""}${capsNote}`;
   }
 
   /** Come back in HUB_RECHECK_MS without moving an earlier alarm (a queued intake job keeps its time). */
@@ -4071,6 +4104,7 @@ export class IntakeBrain extends DurableObject<Env> {
       alertsLine(this.env),
       dataRulesLine(this.env),
       await this.lastActivityLine(),
+      await this.hubLine(),
       await this.sprintsLine(),
     ].filter(Boolean).join("\n");
   }
