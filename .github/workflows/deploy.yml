@@ -75,6 +75,8 @@ jobs:
           BLOBS_S3_ACCESS_KEY_ID: ${{ secrets.BLOBS_S3_ACCESS_KEY_ID }}
           BLOBS_S3_SECRET_ACCESS_KEY: ${{ secrets.BLOBS_S3_SECRET_ACCESS_KEY }}
           AGENT_KEY: ${{ secrets.AGENT_KEY }}
+          # 640B: the Claude agent member's key (Agents → Claude); the hub's Claude seat is off without it.
+          HUB_AGENT_KEY_CLAUDE: ${{ secrets.HUB_AGENT_KEY_CLAUDE }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           INTAKE_GH_TOKEN: ${{ secrets.INTAKE_GH_TOKEN }}
           X_CLIENT_SECRET: ${{ secrets.X_CLIENT_SECRET }}

@@ -1,6 +1,10 @@
 # Claude Code builds approved intake items: an issue (or comment) that mentions
 # @claude gets a PR. Runs on the Claude subscription: the CLAUDE_CODE_OAUTH_TOKEN repository secret (from
-# `claude setup-token`), never an API key (rule R6). Without it this leaves a notice; at the plan's limit it stops.
+# `claude setup-token`). Without it this leaves a notice; at the plan's limit it stops.
+# 640U: an issue labelled billing:api-key runs on the ANTHROPIC_API_KEY secret instead, through the
+# ANTHROPIC_GATEWAY_URL variable (Cloudflare AI Gateway, so every call is logged). The engine hub adds that
+# label only when an admin picks "Pay with: API key". Missing key or gateway: a loud failure, never a switch.
+# The subscription never falls back to the API key, and the API key never falls back to the subscription.
 # This repo is public, so only people with write access can start a run.
 # It opens PRs; it never deploys (deploy.yml stays manual).
 name: Claude Code
@@ -37,11 +41,13 @@ jobs:
       id-token: write
       actions: read
     env:
-      HAS_KEY: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+      # 640U: which account pays for this run. Only an issue labelled billing:api-key uses the API key.
+      BILLING: ${{ contains(github.event.issue.labels.*.name, 'billing:api-key') && 'api_key' || 'subscription' }}
+      HAS_KEY: ${{ (contains(github.event.issue.labels.*.name, 'billing:api-key') && secrets.ANTHROPIC_API_KEY != '' && vars.ANTHROPIC_GATEWAY_URL != '') || (!contains(github.event.issue.labels.*.name, 'billing:api-key') && secrets.CLAUDE_CODE_OAUTH_TOKEN != '') }}
     steps:
       # No token: fail loudly (red run, a note on the issue) instead of a silent green run nobody notices.
       - name: No subscription token, so the builder can't start
-        if: env.HAS_KEY != 'true'
+        if: env.HAS_KEY != 'true' && env.BILLING == 'subscription'
         env:
           GH_TOKEN: ${{ github.token }}
           NUM: ${{ github.event.issue.number || github.event.pull_request.number }}
@@ -51,6 +57,29 @@ jobs:
           if [ -n "$NUM" ]; then gh issue comment "$NUM" --repo "$GITHUB_REPOSITORY" --body "$msg" || true; fi
           echo "::error::$msg"
           exit 1
+
+      # 640U: API key picked but not set up. It does not switch to the subscription.
+      - name: API key picked but not set up, so the builder can't start
+        if: env.HAS_KEY != 'true' && env.BILLING == 'api_key'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUM: ${{ github.event.issue.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          msg="🔴 The builder didn't start: this issue is set to pay with the API key, but the repo needs both the ANTHROPIC_API_KEY secret and the ANTHROPIC_GATEWAY_URL variable (Settings → Secrets and variables → Actions). It does not switch to the subscription. To use the subscription instead, remove the billing:api-key label and tap Re-run jobs: $RUN_URL"
+          if [ -n "$NUM" ]; then gh issue comment "$NUM" --repo "$GITHUB_REPOSITORY" --body "$msg" || true; fi
+          echo "::error::$msg"
+          exit 1
+
+      # 640U: API-key runs go through AI Gateway, so every call is logged against the cap.
+      - name: Route API-key runs through AI Gateway
+        if: env.HAS_KEY == 'true' && env.BILLING == 'api_key'
+        env:
+          GATEWAY: ${{ vars.ANTHROPIC_GATEWAY_URL }}
+        run: |
+          case "$GATEWAY" in https://gateway.ai.cloudflare.com/*) ;; *) echo "::error::ANTHROPIC_GATEWAY_URL must be a Cloudflare AI Gateway address (https://gateway.ai.cloudflare.com/v1/<account>/<gateway>/anthropic)"; exit 1;; esac
+          echo "ANTHROPIC_BASE_URL=$GATEWAY" >> "$GITHUB_ENV"
+          echo "Pays with: API key, through AI Gateway"
 
       - uses: actions/checkout@v4
         if: env.HAS_KEY == 'true'
@@ -85,7 +114,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         uses: anthropics/claude-code-action@v1
         with:
-          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # 640U: exactly one of these is set for a run; the other is empty.
+          claude_code_oauth_token: ${{ env.BILLING == 'subscription' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
+          anthropic_api_key: ${{ env.BILLING == 'api_key' && secrets.ANTHROPIC_API_KEY || '' }}
           claude_args: |
             --max-turns 60
             --mcp-config ${{ runner.temp }}/mcp.json

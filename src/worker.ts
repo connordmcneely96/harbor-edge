@@ -69,6 +69,12 @@ export interface Env {
   // the group's agent (src/agent.ts); off unless AGENT_KEY and AGENT_ORG are set
   AGENT_KEY?: string;
   AGENT_ORG?: string;
+  // 640B: Claude's seat in the engine hub (src/hub.ts); off unless HUB_AGENT_KEY_CLAUDE is set (also needs INTAKE_GH_TOKEN)
+  HUB_AGENT_KEY_CLAUDE?: string;
+  /** 640B: the repo a hub build goes to by default (must be in BUILD_REPOS or be INTAKE_GH_REPO). */
+  HUB_CLAUDE_REPO?: string;
+  /** 640U: repos whose builder reads the billing label, so an admin may pick API key there (comma-separated). */
+  HUB_CLAUDE_API_BILLING?: string;
   AGENT_MODEL?: string;
   GEMINI_API_KEY?: string;
   GEMINI_MODEL?: string;
@@ -278,6 +284,8 @@ export default {
       const posted = url.pathname !== "/mcp" ? ((await request.clone().json().catch(() => null)) as { threadRoot?: string } | null) : null;
       const response = await proxyToHarbor(request, env, url);
       if (response.ok) ctx.waitUntil(env.AGENT_BRAIN.get(env.AGENT_BRAIN.idFromName("brain")).kick().catch(() => {}));
+      // 640B: the same post may have mentioned Claude, whose connector lives in IntakeBrain.
+      if (response.ok && env.HUB_AGENT_KEY_CLAUDE) ctx.waitUntil(env.INTAKE.get(env.INTAKE.idFromName("intake")).hubKick().catch(() => {}));
       if (response.ok && posted) {
         const spaceId = url.pathname.split("/")[3]!;
         const authorId = ((await response.clone().json().catch(() => null)) as { message?: { author?: { memberId?: string } } } | null)?.message?.author?.memberId;

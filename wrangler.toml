@@ -69,6 +69,10 @@ MAX_OPEN_PER_LANE = "2"
 BUILD_REPOS = ""
 INTAKE_DAILY_CAP = "15"
 HARBOR_ADMINS = ""
+# 640B/640U: the engine hub's Claude seat. Default repo for its builds (blank = INTAKE_GH_REPO), and the repos
+# where an admin may pick "API key" (their builder reads the billing:api-key label). Its key is a secret.
+HUB_CLAUDE_REPO = ""
+HUB_CLAUDE_API_BILLING = ""
 # Model routing (src/models.ts): the AI Gateway every Workers AI call goes through ("off" to bypass),
 # optional model overrides, and weekly USD caps per agent. CF_ACCOUNT_ID lets Gemini go through
 # the gateway too once the CF_AIG_TOKEN secret is set.
@@ -100,6 +104,7 @@ CF_ACCOUNT_ID = "__CF_ACCOUNT_ID__"
 #   BLOBS_S3_BUCKET / BLOBS_S3_ENDPOINT / BLOBS_S3_ACCESS_KEY_ID / BLOBS_S3_SECRET_ACCESS_KEY
 #                           R2 via its S3 API, for uploads (optional; uploads are refused without it)
 #   AGENT_KEY               the group agent's rbk_ key (optional; agent off without it)
+#   HUB_AGENT_KEY_CLAUDE    640B: the Claude agent member's rbk_ key (optional; the hub's Claude seat is off without it)
 #   GEMINI_API_KEY          use Gemini instead of Workers AI for the agent; required for intake
 #   GITHUB_WEBHOOK_SECRET   shared secret for the build repo's webhook to /_github/hook (status back to Rowboat)
 #   CF_AIG_TOKEN            AI Gateway token, so Gemini (public text only) also goes through the gateway (optional)
