@@ -3,6 +3,7 @@
  *
  *   /v1/live   WebSocket upgrade → container (101 + socket passed through untouched)
  *   /mcp       MCP streamable HTTP (POST + SSE) → container, streamed, never buffered
+ *   /mcp/k/<agent key>  640C: the same, for MCP clients with no header field (src/door.ts)
  *   /*         everything else (REST /v1/*, apex org admin, OAuth consent) → container
  *   /_edge/*   answered by the Worker itself (health, version, Hyperdrive probe)
  *   /_github/hook  GitHub webhook (HMAC-verified) → intake posts PR/check status to the card's thread
@@ -29,6 +30,7 @@ import { grokOnboardingRoute } from "./grok-onboarding";
 import { openWebUIRoute } from "./open-webui";
 import { appFor, appRoute, openWebUIAppUrl, OpenWebUIContainer, OrbitContainer } from "./apps";
 import { versionRoute } from "./_edge/version";
+import { DOOR_PREFIX, doorKey, doorRequest, doorResponse, isDoorDiscovery } from "./door";
 
 export { AgentBrain, IntakeBrain, OrbitContainer, OpenWebUIContainer };
 
@@ -202,7 +204,7 @@ export class HarborContainer extends Container<Env> {
   }
 }
 
-export default {
+const worker = {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
 
@@ -215,6 +217,15 @@ export default {
     if (denied) return denied;
 
     if (url.pathname === "/_edge/db") return dbProbe(request, env);
+
+    // 640C: the agent-key door, for MCP clients with no header field (src/door.ts). Org host only.
+    if (isDoorDiscovery(url.pathname)) return new Response("Not found", { status: 404 });
+    if (url.pathname.startsWith(DOOR_PREFIX)) {
+      const key = doorKey(url.pathname);
+      if (!key || !env.AGENT_ORG || url.hostname !== `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) return new Response("Not found", { status: 404 });
+      // Re-enter as a plain /mcp call, so the mention kicks after a post work the same way.
+      return doorResponse(await worker.fetch(doorRequest(request, key), env, ctx));
+    }
 
     // 639F/G: orbit.<apex> and chat.<apex> (when set) are their own apps in their own containers.
     const app = appFor(env, url.hostname);
@@ -302,6 +313,8 @@ export default {
     await env.INTAKE.get(env.INTAKE.idFromName("intake")).schedule(event.cron === WEEKLY_CRON ? "weekly" : "daily");
   },
 } satisfies ExportedHandler<Env>;
+
+export default worker;
 
 // ── Activity alerts (638H) ──────────────────────────────────────────────────
 // People's messages, replies, reactions and button taps pass through this Worker on their way to Rowboat.
