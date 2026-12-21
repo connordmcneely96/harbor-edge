@@ -34,6 +34,7 @@ import type { Env } from "./worker";
 import { BudgetError, extractJson, route, workersAI } from "./models";
 import type { IntakeBrain } from "./intake";
 import { callTool, checkPlan, listTools, mcpIntent, mcpServers, tokenVar, type McpServer } from "./mcp";
+import { renderSkill, renderSkills, skillsIntent } from "./skills";
 import { appSend, orbitMcpUrl, type AppsEnv } from "./apps";
 
 const INSTANCE = "harbor-primary";
@@ -357,6 +358,10 @@ export class AgentBrain extends DurableObject<Env> {
       }
       // MCP tools (639E): "tools" lists the allowlisted servers; "ask grokbot: …" runs one read-only tool.
       const servers = withAppServers(mcpServers(this.env.MCP_SERVERS), this.env as unknown as AppsEnv);
+      // Skills registry (632E): "skills" lists every skill in the repo with its source; "skill <name>" shows one.
+      // Read from the generated list only: nothing is fetched, installed or run.
+      const si = action === "chat" ? skillsIntent(withoutSelf(inv.trigger.body, selfName)) : null;
+      if (si) return void (await say(si.kind === "list" ? renderSkills(servers.map((x) => x.name)) : renderSkill(si.name, this.env.KNOWLEDGE_GH_REPO)));
       const mi = action === "chat" && servers.length ? mcpIntent(withoutSelf(inv.trigger.body, selfName), servers.map((x) => x.name)) : null;
       if (mi) {
         await this.report(inv.id, { state: "working", activity: mi.kind === "list" ? "Reading tool lists" : `Asking ${mi.server}` });
