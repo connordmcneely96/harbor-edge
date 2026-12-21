@@ -30,7 +30,7 @@ import { grokOnboardingRoute } from "./grok-onboarding";
 import { openWebUIRoute } from "./open-webui";
 import { appFor, appRoute, openWebUIAppUrl, OpenWebUIContainer, OrbitContainer } from "./apps";
 import { versionRoute } from "./_edge/version";
-import { DOOR_PREFIX, doorKey, doorRequest, doorResponse, isDoorDiscovery } from "./door";
+import { DOOR_PREFIX, doorKey, doorProbeResponse, doorRequest, doorResponse, isDoorDiscovery } from "./door";
 
 export { AgentBrain, IntakeBrain, OrbitContainer, OpenWebUIContainer };
 
@@ -223,6 +223,7 @@ const worker = {
     if (url.pathname.startsWith(DOOR_PREFIX)) {
       const key = doorKey(url.pathname);
       if (!key || !env.AGENT_ORG || url.hostname !== `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) return new Response("Not found", { status: 404 });
+      if (request.method === "GET") return doorProbeResponse();
       // Re-enter as a plain /mcp call, so the mention kicks after a post work the same way.
       return doorResponse(await worker.fetch(doorRequest(request, key), env, ctx));
     }
