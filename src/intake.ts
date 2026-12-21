@@ -27,6 +27,7 @@
  *   /_intake/grokbot   live grokbot.dev feed.json, parsed: count + first ?limit= templates (src/fetch-grokbot-templates.ts)
  *   /_intake/model-routing/nemotron   Nemotron 3.5 Lightning routing candidate + its note vs router-v3 (src/nemo-nemotron-routing.ts)
  *   /_intake/orbit   Orbit MCP server (ORBIT_MCP_URL): configured or not, and its tool list only; read-only, never calls a tool (src/orbit-mcp.ts)
+ *   /_intake/autopilot   640T sprint autopilot: free build slot → next ready sprint → planning round (items 60–62); stop at PR (src/sprint-autopilot.ts)
  *
  * H1 loop (630T/630U/630V/630W): one Harbor ID rides on the card, the issue and every
  * status line; GitHub webhooks (/_github/hook, verified in worker.ts) post PR opened,
@@ -60,6 +61,10 @@ import { factsBlock, githubFacts, githubTarget, pageFacts, type SourceFacts } fr
 import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId, randomToken, refreshTokens, sprintItem, sprintsBase, trackerId, type SprintStatus, type SprintsTokens } from "./sprints";
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 import { HUB_LABEL, HUB_RECHECK_MS, apiBillingOn, decideBilling, heartbeatDue, hubCapabilities, hubIssue, hubProgress, hubRepos, isAdmin, pickRepo, type HubInvocation } from "./hub";
+import {
+  AUTOPILOT_VERSION, LOOP_CAP, autopilotStatusLine, autopilotTick, readySprintsFromItems, recordPullRequest,
+  type Lane as AutopilotLane, type PlanningRound,
+} from "./sprint-autopilot";
 
 const INSTANCE = "harbor-primary";
 const DEFAULT_GEMINI_MODEL = "gemini-3.8-flash";
@@ -538,7 +543,11 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.ctx.storage.put("jobs", []);
     // 640B: a hub recheck runs on its own and never starts an intake run.
     if (queued.includes("hub")) await this.hubSweep().catch((err) => console.error(JSON.stringify({ msg: "hub sweep failed", error: String(err).slice(0, 200) })));
-    const jobs = queued.filter((j) => j !== "hub");
+    // 640T: sprint autopilot may run alone (dispatcher check) or after daily/weekly.
+    if (queued.includes("autopilot") && !queued.some((j) => j === "daily" || j === "weekly")) {
+      await this.autopilotSweep().catch((err) => console.error(JSON.stringify({ msg: "autopilot sweep failed", error: String(err).slice(0, 200) })));
+    }
+    const jobs = queued.filter((j) => j !== "hub" && j !== "autopilot");
     if (!jobs.length) return;
     const paused = await this.paused();
     if (paused) {
@@ -557,6 +566,8 @@ export class IntakeBrain extends DurableObject<Env> {
           await this.run(log);
           await this.reportCaptures(started).catch((err) => log.push(`save reports failed: ${String(err).slice(0, 120)}`));
         }
+        // 640T: after intake or the weekly proposal, hand a free slot to the next ready sprint.
+        await this.autopilotSweep(log).catch((err) => log.push(`autopilot failed: ${String(err).slice(0, 120)}`));
       } catch (err) {
         log.push(`${job} failed: ${String(err)}`);
         console.error(JSON.stringify({ msg: `intake ${job} failed`, error: String(err) }));
@@ -633,7 +644,16 @@ export class IntakeBrain extends DurableObject<Env> {
         },
         plan,
         paused: (await this.paused()) ?? false,
-        limits: { maxOpenPerLane: this.maxOpenPerLane(), dailyCap: this.dailyCap() },
+        limits: { maxOpenPerLane: this.maxOpenPerLane(), dailyCap: this.dailyCap(), loopCap: LOOP_CAP },
+        autopilot: {
+          version: AUTOPILOT_VERSION,
+          stop: "pull_request",
+          mayMergeOrDeploy: false,
+          status: autopilotStatusLine(
+            (await this.ctx.storage.get<PlanningRound>("autopilot:round")) ?? null,
+            (await this.ctx.storage.get<{ at: string; outcome: string }>("autopilot:last")) ?? null,
+          ),
+        },
         githubWebhook: !!this.env.GITHUB_WEBHOOK_SECRET,
         models: {
           router: ROUTER_VERSION, gateway: this.env.AI_GATEWAY || "default",
@@ -662,6 +682,30 @@ export class IntakeBrain extends DurableObject<Env> {
     if (url.pathname === "/_intake/sprint") {
       await this.schedule("weekly");
       return page("Sprint proposal started", "<p>The proposal for the current MVP session shows up in Rowboat in a few minutes.</p>");
+    }
+    if (url.pathname === "/_intake/autopilot") {
+      // 640T: a dispatcher check (or ?run=1 to queue one on the alarm). Never merges or deploys.
+      if (url.searchParams.get("run") === "1") {
+        const jobs = new Set((await this.ctx.storage.get<string[]>("jobs")) ?? []);
+        jobs.add("autopilot");
+        await this.ctx.storage.put("jobs", [...jobs]);
+        await this.ctx.storage.setAlarm(Date.now() + 1_000);
+        return page("Sprint autopilot queued", `<p>${AUTOPILOT_VERSION}: a free-slot check runs in about a second. It stops at the pull request.</p>`);
+      }
+      const outcome = await this.autopilotSweep();
+      const round = (await this.ctx.storage.get<PlanningRound>("autopilot:round")) ?? null;
+      const last = (await this.ctx.storage.get<{ at: string; outcome: string }>("autopilot:last")) ?? null;
+      return Response.json({
+        ok: true,
+        version: AUTOPILOT_VERSION,
+        loopCap: LOOP_CAP,
+        stop: "pull_request",
+        mayMergeOrDeploy: false,
+        outcome,
+        status: autopilotStatusLine(round, last),
+        round,
+        last,
+      });
     }
     if (url.pathname === "/_intake/pause" || url.pathname === "/_intake/resume") {
       const on = url.pathname.endsWith("pause");
@@ -1788,6 +1832,80 @@ export class IntakeBrain extends DurableObject<Env> {
     return `Claude hub: last check ${last.at.slice(11, 16)}Z → ${last.outcome}. Builds in flight: ${working}.`;
   }
 
+  /**
+   * 640T · Sprint autopilot: when a build slot is free, hand the next ready sprint to the
+   * planning round (items 60–62). Engines claim under LOOP_CAP; the round stops at the PR.
+   * Never merges, never deploys. Safe to call from the daily/weekly alarm or /_intake/autopilot.
+   */
+  async autopilotSweep(log: string[] = []): Promise<string> {
+    const paused = !!(await this.paused());
+    const openByLane: Record<AutopilotLane, number> = {
+      engine: await this.openInLane("engine"),
+      ui: await this.openInLane("ui"),
+    };
+    const rows = this.ctx.storage.sql.exec(
+      "SELECT id, title, status, priority, spec FROM items WHERE id LIKE 'sprint:%' AND status IN ('posted','approved','queued') ORDER BY created_at",
+    ).toArray().map((r) => {
+      let lane = "engine";
+      try {
+        const spec = JSON.parse(String(r.spec || "{}")) as { lane?: string };
+        if (spec.lane === "ui") lane = "ui";
+      } catch { /* keep engine */ }
+      return { id: String(r.id), title: String(r.title ?? ""), status: String(r.status), lane, priority: String(r.priority ?? "") };
+    });
+    const readySprints = readySprintsFromItems(rows);
+    let round = (await this.ctx.storage.get<PlanningRound>("autopilot:round")) ?? null;
+    // A finished or capped round clears so the next ready sprint can start on a later free slot.
+    if (round && (round.phase === "done" || round.phase === "capped")) {
+      await this.ctx.storage.delete("autopilot:round");
+      round = null;
+    }
+    const action = autopilotTick({
+      paused,
+      openByLane,
+      maxOpenPerLane: this.maxOpenPerLane(),
+      readySprints,
+      round,
+      now: Date.now(),
+      loopCap: LOOP_CAP,
+    });
+    let outcome: string;
+    if (action.kind === "start_round") {
+      await this.ctx.storage.put("autopilot:round", action.round);
+      outcome = `started planning round for ${action.sprint.id} (${action.round.tasks.length} tasks, loop cap ${LOOP_CAP})`;
+      log.push(`autopilot: ${outcome}`);
+    } else if (action.kind === "claim") {
+      await this.ctx.storage.put("autopilot:round", action.round);
+      outcome = `claimed ${action.claims.map((c) => `${c.engine}@${c.taskId}`).join(", ")} (${action.round.openLoops}/${LOOP_CAP} loops)`;
+      log.push(`autopilot: ${outcome}`);
+    } else if (action.kind === "await_pr") {
+      await this.ctx.storage.put("autopilot:round", action.round);
+      outcome = `awaiting PR for ${action.round.sprintId} (${action.round.openLoops}/${LOOP_CAP} loops; stop at PR)`;
+      log.push(`autopilot: ${outcome}`);
+    } else if (action.kind === "stop") {
+      await this.ctx.storage.put("autopilot:round", action.round);
+      outcome = `stopped: ${action.reason}`;
+      log.push(`autopilot: ${outcome}`);
+    } else {
+      outcome = action.reason;
+    }
+    await this.ctx.storage.put("autopilot:last", { at: new Date().toISOString(), outcome });
+    return outcome;
+  }
+
+  /** When a PR opens for an autopilot sprint story, record it and stop at PR (never merge). */
+  private async autopilotOnPull(itemId: string, prUrl: string): Promise<void> {
+    if (!itemId.startsWith("sprint:")) return;
+    const round = (await this.ctx.storage.get<PlanningRound>("autopilot:round")) ?? null;
+    if (!round) return;
+    const next = recordPullRequest(round, prUrl, Date.now());
+    await this.ctx.storage.put("autopilot:round", next);
+    await this.ctx.storage.put("autopilot:last", {
+      at: new Date().toISOString(),
+      outcome: next.phase === "done" ? `done: PRs opened for ${next.sprintId}; waiting for a person to merge` : `PR recorded for ${next.sprintId}`,
+    });
+  }
+
   private async hubSweepOnce(): Promise<string> {
     // Trimmed: a key pasted from a phone can carry a newline, which no request header accepts.
     const key = this.env.HUB_AGENT_KEY_CLAUDE!.trim();
@@ -2258,6 +2376,10 @@ export class IntakeBrain extends DurableObject<Env> {
       dataRulesLine(this.env),
       await this.lastActivityLine(),
       await this.hubLine(),
+      autopilotStatusLine(
+        (await this.ctx.storage.get<PlanningRound>("autopilot:round")) ?? null,
+        (await this.ctx.storage.get<{ at: string; outcome: string }>("autopilot:last")) ?? null,
+      ),
       await this.sprintsLine(),
     ].filter(Boolean).join("\n");
   }
@@ -2405,6 +2527,8 @@ export class IntakeBrain extends DurableObject<Env> {
     if (await this.paused()) return;
     const rows = this.ctx.storage.sql.exec("SELECT id FROM items WHERE status = 'queued' ORDER BY created_at").toArray();
     for (const r of rows) await this.promote(String(r.id), log);
+    // 640T: a freed lane slot may hand the next ready sprint to the planning round.
+    await this.autopilotSweep(log).catch((err) => log.push(`autopilot failed: ${String(err).slice(0, 120)}`));
   }
 
   /** The morning standup line: builds open, PRs waiting for review, merged in the last day. */
@@ -2452,6 +2576,8 @@ export class IntakeBrain extends DurableObject<Env> {
         await tell(item, `🛠 ${link} opened: **${cell(pr.title)}** — waiting for checks and a review.`);
         await this.sprintsNote(item, "in_progress", `PR #${pr.number} opened: ${pr.html_url}`);
         await this.alert({ level: "normal", title: `PR #${pr.number} opened in ${repo.split("/")[1]}`, body: `${pr.title}. Waiting for checks.`, url: pr.html_url });
+        // 640T: autopilot stops at the pull request (never merges).
+        await this.autopilotOnPull(String(item.id), pr.html_url).catch(() => {});
       } else if (payload.action === "closed") {
         const state = pr.merged ? "merged" : "closed";
         this.ctx.storage.sql.exec("INSERT OR REPLACE INTO pulls (repo, pr, item_id, url, state, checks, head, updated_at) VALUES (?,?,?,?,?,COALESCE((SELECT checks FROM pulls WHERE repo = ? AND pr = ?), ''),?,?)", repo, pr.number, item.id, pr.html_url, state, repo, pr.number, pr.head?.sha ?? "", Date.now());

@@ -1893,6 +1893,7 @@ cat > src/intake.ts <<'HARBOR_EOF'
  *   /_intake/grokbot   live grokbot.dev feed.json, parsed: count + first ?limit= templates (src/fetch-grokbot-templates.ts)
  *   /_intake/model-routing/nemotron   Nemotron 3.5 Lightning routing candidate + its note vs router-v3 (src/nemo-nemotron-routing.ts)
  *   /_intake/orbit   Orbit MCP server (ORBIT_MCP_URL): configured or not, and its tool list only; read-only, never calls a tool (src/orbit-mcp.ts)
+ *   /_intake/autopilot   640T sprint autopilot: free build slot → next ready sprint → planning round (items 60–62); stop at PR (src/sprint-autopilot.ts)
  *
  * H1 loop (630T/630U/630V/630W): one Harbor ID rides on the card, the issue and every
  * status line; GitHub webhooks (/_github/hook, verified in worker.ts) post PR opened,
@@ -1926,6 +1927,10 @@ import { factsBlock, githubFacts, githubTarget, pageFacts, type SourceFacts } fr
 import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId, randomToken, refreshTokens, sprintItem, sprintsBase, trackerId, type SprintStatus, type SprintsTokens } from "./sprints";
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 import { HUB_LABEL, HUB_RECHECK_MS, apiBillingOn, decideBilling, heartbeatDue, hubCapabilities, hubIssue, hubProgress, hubRepos, isAdmin, pickRepo, type HubInvocation } from "./hub";
+import {
+  AUTOPILOT_VERSION, LOOP_CAP, autopilotStatusLine, autopilotTick, readySprintsFromItems, recordPullRequest,
+  type Lane as AutopilotLane, type PlanningRound,
+} from "./sprint-autopilot";
 
 const INSTANCE = "harbor-primary";
 const DEFAULT_GEMINI_MODEL = "gemini-3.8-flash";
@@ -2404,7 +2409,11 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.ctx.storage.put("jobs", []);
     // 640B: a hub recheck runs on its own and never starts an intake run.
     if (queued.includes("hub")) await this.hubSweep().catch((err) => console.error(JSON.stringify({ msg: "hub sweep failed", error: String(err).slice(0, 200) })));
-    const jobs = queued.filter((j) => j !== "hub");
+    // 640T: sprint autopilot may run alone (dispatcher check) or after daily/weekly.
+    if (queued.includes("autopilot") && !queued.some((j) => j === "daily" || j === "weekly")) {
+      await this.autopilotSweep().catch((err) => console.error(JSON.stringify({ msg: "autopilot sweep failed", error: String(err).slice(0, 200) })));
+    }
+    const jobs = queued.filter((j) => j !== "hub" && j !== "autopilot");
     if (!jobs.length) return;
     const paused = await this.paused();
     if (paused) {
@@ -2423,6 +2432,8 @@ export class IntakeBrain extends DurableObject<Env> {
           await this.run(log);
           await this.reportCaptures(started).catch((err) => log.push(`save reports failed: ${String(err).slice(0, 120)}`));
         }
+        // 640T: after intake or the weekly proposal, hand a free slot to the next ready sprint.
+        await this.autopilotSweep(log).catch((err) => log.push(`autopilot failed: ${String(err).slice(0, 120)}`));
       } catch (err) {
         log.push(`${job} failed: ${String(err)}`);
         console.error(JSON.stringify({ msg: `intake ${job} failed`, error: String(err) }));
@@ -2499,7 +2510,16 @@ export class IntakeBrain extends DurableObject<Env> {
         },
         plan,
         paused: (await this.paused()) ?? false,
-        limits: { maxOpenPerLane: this.maxOpenPerLane(), dailyCap: this.dailyCap() },
+        limits: { maxOpenPerLane: this.maxOpenPerLane(), dailyCap: this.dailyCap(), loopCap: LOOP_CAP },
+        autopilot: {
+          version: AUTOPILOT_VERSION,
+          stop: "pull_request",
+          mayMergeOrDeploy: false,
+          status: autopilotStatusLine(
+            (await this.ctx.storage.get<PlanningRound>("autopilot:round")) ?? null,
+            (await this.ctx.storage.get<{ at: string; outcome: string }>("autopilot:last")) ?? null,
+          ),
+        },
         githubWebhook: !!this.env.GITHUB_WEBHOOK_SECRET,
         models: {
           router: ROUTER_VERSION, gateway: this.env.AI_GATEWAY || "default",
@@ -2528,6 +2548,30 @@ export class IntakeBrain extends DurableObject<Env> {
     if (url.pathname === "/_intake/sprint") {
       await this.schedule("weekly");
       return page("Sprint proposal started", "<p>The proposal for the current MVP session shows up in Rowboat in a few minutes.</p>");
+    }
+    if (url.pathname === "/_intake/autopilot") {
+      // 640T: a dispatcher check (or ?run=1 to queue one on the alarm). Never merges or deploys.
+      if (url.searchParams.get("run") === "1") {
+        const jobs = new Set((await this.ctx.storage.get<string[]>("jobs")) ?? []);
+        jobs.add("autopilot");
+        await this.ctx.storage.put("jobs", [...jobs]);
+        await this.ctx.storage.setAlarm(Date.now() + 1_000);
+        return page("Sprint autopilot queued", `<p>${AUTOPILOT_VERSION}: a free-slot check runs in about a second. It stops at the pull request.</p>`);
+      }
+      const outcome = await this.autopilotSweep();
+      const round = (await this.ctx.storage.get<PlanningRound>("autopilot:round")) ?? null;
+      const last = (await this.ctx.storage.get<{ at: string; outcome: string }>("autopilot:last")) ?? null;
+      return Response.json({
+        ok: true,
+        version: AUTOPILOT_VERSION,
+        loopCap: LOOP_CAP,
+        stop: "pull_request",
+        mayMergeOrDeploy: false,
+        outcome,
+        status: autopilotStatusLine(round, last),
+        round,
+        last,
+      });
     }
     if (url.pathname === "/_intake/pause" || url.pathname === "/_intake/resume") {
       const on = url.pathname.endsWith("pause");
@@ -3654,6 +3698,80 @@ export class IntakeBrain extends DurableObject<Env> {
     return `Claude hub: last check ${last.at.slice(11, 16)}Z → ${last.outcome}. Builds in flight: ${working}.`;
   }
 
+  /**
+   * 640T · Sprint autopilot: when a build slot is free, hand the next ready sprint to the
+   * planning round (items 60–62). Engines claim under LOOP_CAP; the round stops at the PR.
+   * Never merges, never deploys. Safe to call from the daily/weekly alarm or /_intake/autopilot.
+   */
+  async autopilotSweep(log: string[] = []): Promise<string> {
+    const paused = !!(await this.paused());
+    const openByLane: Record<AutopilotLane, number> = {
+      engine: await this.openInLane("engine"),
+      ui: await this.openInLane("ui"),
+    };
+    const rows = this.ctx.storage.sql.exec(
+      "SELECT id, title, status, priority, spec FROM items WHERE id LIKE 'sprint:%' AND status IN ('posted','approved','queued') ORDER BY created_at",
+    ).toArray().map((r) => {
+      let lane = "engine";
+      try {
+        const spec = JSON.parse(String(r.spec || "{}")) as { lane?: string };
+        if (spec.lane === "ui") lane = "ui";
+      } catch { /* keep engine */ }
+      return { id: String(r.id), title: String(r.title ?? ""), status: String(r.status), lane, priority: String(r.priority ?? "") };
+    });
+    const readySprints = readySprintsFromItems(rows);
+    let round = (await this.ctx.storage.get<PlanningRound>("autopilot:round")) ?? null;
+    // A finished or capped round clears so the next ready sprint can start on a later free slot.
+    if (round && (round.phase === "done" || round.phase === "capped")) {
+      await this.ctx.storage.delete("autopilot:round");
+      round = null;
+    }
+    const action = autopilotTick({
+      paused,
+      openByLane,
+      maxOpenPerLane: this.maxOpenPerLane(),
+      readySprints,
+      round,
+      now: Date.now(),
+      loopCap: LOOP_CAP,
+    });
+    let outcome: string;
+    if (action.kind === "start_round") {
+      await this.ctx.storage.put("autopilot:round", action.round);
+      outcome = `started planning round for ${action.sprint.id} (${action.round.tasks.length} tasks, loop cap ${LOOP_CAP})`;
+      log.push(`autopilot: ${outcome}`);
+    } else if (action.kind === "claim") {
+      await this.ctx.storage.put("autopilot:round", action.round);
+      outcome = `claimed ${action.claims.map((c) => `${c.engine}@${c.taskId}`).join(", ")} (${action.round.openLoops}/${LOOP_CAP} loops)`;
+      log.push(`autopilot: ${outcome}`);
+    } else if (action.kind === "await_pr") {
+      await this.ctx.storage.put("autopilot:round", action.round);
+      outcome = `awaiting PR for ${action.round.sprintId} (${action.round.openLoops}/${LOOP_CAP} loops; stop at PR)`;
+      log.push(`autopilot: ${outcome}`);
+    } else if (action.kind === "stop") {
+      await this.ctx.storage.put("autopilot:round", action.round);
+      outcome = `stopped: ${action.reason}`;
+      log.push(`autopilot: ${outcome}`);
+    } else {
+      outcome = action.reason;
+    }
+    await this.ctx.storage.put("autopilot:last", { at: new Date().toISOString(), outcome });
+    return outcome;
+  }
+
+  /** When a PR opens for an autopilot sprint story, record it and stop at PR (never merge). */
+  private async autopilotOnPull(itemId: string, prUrl: string): Promise<void> {
+    if (!itemId.startsWith("sprint:")) return;
+    const round = (await this.ctx.storage.get<PlanningRound>("autopilot:round")) ?? null;
+    if (!round) return;
+    const next = recordPullRequest(round, prUrl, Date.now());
+    await this.ctx.storage.put("autopilot:round", next);
+    await this.ctx.storage.put("autopilot:last", {
+      at: new Date().toISOString(),
+      outcome: next.phase === "done" ? `done: PRs opened for ${next.sprintId}; waiting for a person to merge` : `PR recorded for ${next.sprintId}`,
+    });
+  }
+
   private async hubSweepOnce(): Promise<string> {
     // Trimmed: a key pasted from a phone can carry a newline, which no request header accepts.
     const key = this.env.HUB_AGENT_KEY_CLAUDE!.trim();
@@ -4124,6 +4242,10 @@ export class IntakeBrain extends DurableObject<Env> {
       dataRulesLine(this.env),
       await this.lastActivityLine(),
       await this.hubLine(),
+      autopilotStatusLine(
+        (await this.ctx.storage.get<PlanningRound>("autopilot:round")) ?? null,
+        (await this.ctx.storage.get<{ at: string; outcome: string }>("autopilot:last")) ?? null,
+      ),
       await this.sprintsLine(),
     ].filter(Boolean).join("\n");
   }
@@ -4271,6 +4393,8 @@ export class IntakeBrain extends DurableObject<Env> {
     if (await this.paused()) return;
     const rows = this.ctx.storage.sql.exec("SELECT id FROM items WHERE status = 'queued' ORDER BY created_at").toArray();
     for (const r of rows) await this.promote(String(r.id), log);
+    // 640T: a freed lane slot may hand the next ready sprint to the planning round.
+    await this.autopilotSweep(log).catch((err) => log.push(`autopilot failed: ${String(err).slice(0, 120)}`));
   }
 
   /** The morning standup line: builds open, PRs waiting for review, merged in the last day. */
@@ -4318,6 +4442,8 @@ export class IntakeBrain extends DurableObject<Env> {
         await tell(item, `🛠 ${link} opened: **${cell(pr.title)}** — waiting for checks and a review.`);
         await this.sprintsNote(item, "in_progress", `PR #${pr.number} opened: ${pr.html_url}`);
         await this.alert({ level: "normal", title: `PR #${pr.number} opened in ${repo.split("/")[1]}`, body: `${pr.title}. Waiting for checks.`, url: pr.html_url });
+        // 640T: autopilot stops at the pull request (never merges).
+        await this.autopilotOnPull(String(item.id), pr.html_url).catch(() => {});
       } else if (payload.action === "closed") {
         const state = pr.merged ? "merged" : "closed";
         this.ctx.storage.sql.exec("INSERT OR REPLACE INTO pulls (repo, pr, item_id, url, state, checks, head, updated_at) VALUES (?,?,?,?,?,COALESCE((SELECT checks FROM pulls WHERE repo = ? AND pr = ?), ''),?,?)", repo, pr.number, item.id, pr.html_url, state, repo, pr.number, pr.head?.sha ?? "", Date.now());
@@ -5678,6 +5804,314 @@ export function hubProgress(issueNumber: number, issue: { state?: string; state_
 /** Whether a `working` invocation is due a heartbeat. */
 export function heartbeatDue(lastReportAt: number, now: number): boolean {
   return now - lastReportAt >= HUB_HEARTBEAT_MS;
+}
+HARBOR_EOF
+
+cat > src/sprint-autopilot.ts <<'HARBOR_EOF'
+/**
+ * 640T · Sprint autopilot (runway item 69).
+ *
+ * When a build slot is free, the dispatcher hands the next ready sprint to the hub's
+ * planning round (item 60). The seated engines (Gemini, Claude, Grok) plan, split and
+ * tag by lane (item 61), claim within lanes under a time lease (item 62), research and
+ * build inside the loop cap / lanes / budget Connor set, and stop at the pull request.
+ * A person merges. Never deploys.
+ *
+ * Pure decisions live here; IntakeBrain (src/intake.ts) makes the calls. Atlas patterns
+ * folded into this slice: queue across bots, claim-by-lane with time limits, stop at PR,
+ * loop cap of 4 (15 Dec ruling).
+ */
+
+export const AUTOPILOT_VERSION = "sprint-autopilot-v1";
+
+/** 15 Dec ruling: at most this many concurrent claim/build loops per planning round. */
+export const LOOP_CAP = 4;
+
+/** Claim lease (claim-within-lanes / grokbot-queue pattern): silent engines lose the claim. */
+export const CLAIM_TTL_MS = 30 * 60_000;
+
+export type EngineId = "gemini" | "claude" | "grok";
+export type Lane = "engine" | "ui";
+export type TaskKind = "plan" | "research" | "build";
+export type Moscow = "Must" | "Should" | "Could";
+
+export interface EngineSeat {
+  id: EngineId;
+  lanes: Lane[];
+  specialty: TaskKind;
+}
+
+/** Seated engines for the hub planning round (item 60). */
+export const SEATED_ENGINES: EngineSeat[] = [
+  { id: "gemini", lanes: ["engine", "ui"], specialty: "research" },
+  { id: "claude", lanes: ["engine", "ui"], specialty: "build" },
+  { id: "grok", lanes: ["engine"], specialty: "plan" },
+];
+
+export interface SprintStory {
+  id: string;
+  title: string;
+  lane: Lane;
+  moscow: Moscow;
+}
+
+/** A sprint the dispatcher may hand off with no person prompt. */
+export interface ReadySprint {
+  id: string;
+  title: string;
+  stories: SprintStory[];
+  /** Person (or weekly proposal) already marked it ready for autopilot. */
+  ready: boolean;
+}
+
+export interface TaggedTask {
+  id: string;
+  sprintId: string;
+  storyId: string;
+  title: string;
+  lane: Lane;
+  kind: TaskKind;
+}
+
+export interface Claim {
+  taskId: string;
+  engine: EngineId;
+  lane: Lane;
+  claimedAt: number;
+  expiresAt: number;
+}
+
+export type RoundPhase = "idle" | "planning" | "claiming" | "building" | "awaiting_pr" | "done" | "capped";
+
+export interface PlanningRound {
+  sprintId: string;
+  phase: RoundPhase;
+  tasks: TaggedTask[];
+  claims: Claim[];
+  /** Active claim/build loops counting toward LOOP_CAP. */
+  openLoops: number;
+  /** Pull requests opened for this round (stop here — never merge/deploy). */
+  prUrls: string[];
+  startedAt: number;
+  stopReason?: string;
+}
+
+export type AutopilotAction =
+  | { kind: "noop"; reason: string }
+  | { kind: "start_round"; sprint: ReadySprint; round: PlanningRound }
+  | { kind: "claim"; claims: Claim[]; round: PlanningRound }
+  | { kind: "await_pr"; round: PlanningRound }
+  | { kind: "stop"; round: PlanningRound; reason: string };
+
+/** At least one lane has room under MAX_OPEN_PER_LANE. */
+export function hasFreeBuildSlot(openByLane: Record<Lane, number>, maxOpenPerLane: number): boolean {
+  return (["engine", "ui"] as Lane[]).some((lane) => (openByLane[lane] ?? 0) < maxOpenPerLane);
+}
+
+/** Next ready sprint, or null when a round is already active or none are ready. */
+export function nextReadySprint(sprints: ReadySprint[], activeSprintId: string | null): ReadySprint | null {
+  if (activeSprintId) return null;
+  return sprints.find((s) => s.ready && s.stories.length > 0) ?? null;
+}
+
+/**
+ * Item 61 · Split and tag: each story becomes plan → research → build tasks,
+ * tagged with the story's lane so claim-within-lanes can match engines.
+ */
+export function splitAndTag(sprint: ReadySprint): TaggedTask[] {
+  const order: Record<Moscow, number> = { Must: 0, Should: 1, Could: 2 };
+  const stories = [...sprint.stories].sort((a, b) => order[a.moscow] - order[b.moscow] || a.id.localeCompare(b.id));
+  const kinds: TaskKind[] = ["plan", "research", "build"];
+  const out: TaggedTask[] = [];
+  for (const story of stories) {
+    for (const kind of kinds) {
+      out.push({
+        id: `${story.id}:${kind}`,
+        sprintId: sprint.id,
+        storyId: story.id,
+        title: `${kind}: ${story.title}`,
+        lane: story.lane,
+        kind,
+      });
+    }
+  }
+  return out;
+}
+
+/** Item 60 · Planning round: split/tag the ready sprint and enter claiming. */
+export function startPlanningRound(sprint: ReadySprint, now: number): PlanningRound {
+  return {
+    sprintId: sprint.id,
+    phase: "claiming",
+    tasks: splitAndTag(sprint),
+    claims: [],
+    openLoops: 0,
+    prUrls: [],
+    startedAt: now,
+  };
+}
+
+function activeClaims(claims: Claim[], now: number): Claim[] {
+  return claims.filter((c) => c.expiresAt > now);
+}
+
+/**
+ * Item 62 · Claim within lanes: each seated engine claims the next unclaimed task
+ * that matches its specialty and lane, under LOOP_CAP, with a time lease.
+ * Expired claims free the slot (queue-across-bots / grokbot-queue pattern).
+ */
+export function claimWithinLanes(
+  round: PlanningRound,
+  engines: EngineSeat[] = SEATED_ENGINES,
+  now: number,
+  loopCap: number = LOOP_CAP,
+): { claims: Claim[]; round: PlanningRound } {
+  const live = activeClaims(round.claims, now);
+  const claimedIds = new Set(live.map((c) => c.taskId));
+  const room = Math.max(0, loopCap - live.length);
+  const fresh: Claim[] = [];
+  if (room === 0) {
+    const next: PlanningRound = { ...round, claims: live, openLoops: live.length, phase: live.length ? "building" : "capped", stopReason: live.length ? round.stopReason : `loop cap ${loopCap}` };
+    return { claims: [], round: next };
+  }
+
+  for (const engine of engines) {
+    if (fresh.length >= room) break;
+    if (live.some((c) => c.engine === engine.id) || fresh.some((c) => c.engine === engine.id)) continue;
+    const task = round.tasks.find((t) => !claimedIds.has(t.id) && t.kind === engine.specialty && engine.lanes.includes(t.lane));
+    if (!task) continue;
+    const claim: Claim = { taskId: task.id, engine: engine.id, lane: task.lane, claimedAt: now, expiresAt: now + CLAIM_TTL_MS };
+    fresh.push(claim);
+    claimedIds.add(task.id);
+  }
+
+  const claims = [...live, ...fresh];
+  const allClaimedOrDone = round.tasks.every((t) => claimedIds.has(t.id));
+  const phase: RoundPhase = claims.length ? (allClaimedOrDone ? "building" : "claiming") : round.phase;
+  return {
+    claims: fresh,
+    round: { ...round, claims, openLoops: claims.length, phase, stopReason: undefined },
+  };
+}
+
+/**
+ * A pull request opened for a claimed build task. Autopilot stops at the PR —
+ * never merges, never deploys (pinned).
+ */
+export function recordPullRequest(round: PlanningRound, prUrl: string, now: number): PlanningRound {
+  const urls = round.prUrls.includes(prUrl) ? round.prUrls : [...round.prUrls, prUrl];
+  const buildTasks = round.tasks.filter((t) => t.kind === "build");
+  const done = buildTasks.length > 0 && urls.length >= buildTasks.length;
+  return {
+    ...round,
+    prUrls: urls,
+    claims: activeClaims(round.claims, now),
+    openLoops: activeClaims(round.claims, now).length,
+    phase: done ? "done" : "awaiting_pr",
+    stopReason: done ? "pull requests opened; waiting for a person to merge" : round.stopReason,
+  };
+}
+
+/** Pinned: autopilot never merges and never deploys. */
+export function mayMergeOrDeploy(): false {
+  return false;
+}
+
+/** Whether this progress state means "stop at PR" (success for item 69). */
+export function stoppedAtPullRequest(round: PlanningRound): boolean {
+  return round.phase === "done" && round.prUrls.length > 0 && mayMergeOrDeploy() === false;
+}
+
+export interface AutopilotTickInput {
+  paused: boolean;
+  openByLane: Record<Lane, number>;
+  maxOpenPerLane: number;
+  readySprints: ReadySprint[];
+  round: PlanningRound | null;
+  now: number;
+  loopCap?: number;
+}
+
+/**
+ * Item 69 · one dispatcher tick: free slot → next ready sprint → planning round →
+ * claim within lanes → await PRs → stop. Never merge/deploy.
+ */
+export function autopilotTick(input: AutopilotTickInput): AutopilotAction {
+  const loopCap = input.loopCap ?? LOOP_CAP;
+  if (input.paused) return { kind: "noop", reason: "paused" };
+
+  let round = input.round;
+
+  if (round && (round.phase === "done" || round.phase === "capped")) {
+    return { kind: "stop", round, reason: round.stopReason ?? round.phase };
+  }
+
+  if (round && (round.phase === "awaiting_pr" || (round.phase === "building" && round.prUrls.length > 0))) {
+    return { kind: "await_pr", round };
+  }
+
+  if (!hasFreeBuildSlot(input.openByLane, input.maxOpenPerLane) && !round) {
+    return { kind: "noop", reason: "no free build slot" };
+  }
+
+  if (!round) {
+    const sprint = nextReadySprint(input.readySprints, null);
+    if (!sprint) return { kind: "noop", reason: "no ready sprint" };
+    round = startPlanningRound(sprint, input.now);
+    return { kind: "start_round", sprint, round };
+  }
+
+  // At the loop cap with live claims: hold — do not start a 5th loop; wait for PR or lease expiry.
+  const live = activeClaims(round.claims, input.now);
+  if (live.length >= loopCap) {
+    return { kind: "await_pr", round: { ...round, claims: live, openLoops: live.length, phase: "awaiting_pr" } };
+  }
+
+  const { claims, round: next } = claimWithinLanes(round, SEATED_ENGINES, input.now, loopCap);
+  if (claims.length) return { kind: "claim", claims, round: next };
+  if (next.phase === "capped") return { kind: "stop", round: next, reason: next.stopReason ?? `loop cap ${loopCap}` };
+  if (next.claims.length) return { kind: "await_pr", round: { ...next, phase: next.phase === "building" ? "awaiting_pr" : next.phase } };
+  return { kind: "noop", reason: "nothing to claim" };
+}
+
+/** One-line status for "@LLD Agent status" and /_intake/status. */
+export function autopilotStatusLine(round: PlanningRound | null, last?: { at: string; outcome: string } | null): string {
+  const base = `Sprint autopilot (${AUTOPILOT_VERSION}): loop cap ${LOOP_CAP}, stop at PR.`;
+  if (!round && !last) return `${base} Idle.`;
+  if (!round) return `${base} Last: ${last!.outcome} (${last!.at.slice(11, 16)}Z).`;
+  const prs = round.prUrls.length ? `; ${round.prUrls.length} PR(s)` : "";
+  return `${base} Round ${round.sprintId} · ${round.phase} · ${round.openLoops}/${LOOP_CAP} loops${prs}${round.stopReason ? ` · ${round.stopReason}` : ""}.`;
+}
+
+/**
+ * Group sprint:* items into ReadySprint rows. A group is ready when every story
+ * is posted/approved/queued (waiting for a free slot / autopilot) and none are
+ * promoted yet — the weekly proposal already landed them as ✅-able stories.
+ */
+export function readySprintsFromItems(
+  rows: { id: string; title: string; status: string; lane?: string; priority?: string }[],
+): ReadySprint[] {
+  const groups = new Map<string, SprintStory[]>();
+  const titles = new Map<string, string>();
+  for (const r of rows) {
+    if (!r.id.startsWith("sprint:")) continue;
+    if (!["posted", "approved", "queued"].includes(r.status)) continue;
+    const parts = r.id.split(":");
+    // sprint:WEEK:SESSION:N
+    if (parts.length < 4) continue;
+    const groupId = `${parts[1]}:${parts[2]}`;
+    const lane: Lane = r.lane === "ui" ? "ui" : "engine";
+    const moscow: Moscow = r.priority === "P0" ? "Must" : r.priority === "P1" ? "Should" : "Could";
+    if (!groups.has(groupId)) groups.set(groupId, []);
+    groups.get(groupId)!.push({ id: r.id, title: r.title || r.id, lane, moscow });
+    titles.set(groupId, `${parts[2]} · ${parts[1]}`);
+  }
+  return [...groups.entries()].map(([id, stories]) => ({
+    id,
+    title: titles.get(id) ?? id,
+    stories,
+    ready: stories.length > 0,
+  }));
 }
 HARBOR_EOF
 
