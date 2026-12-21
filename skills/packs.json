@@ -1,0 +1,35 @@
+{
+  "note": "Where each vendored skill under .claude/skills/ came from. Hand-kept: change it in the same PR that copies a pack in or moves its pin. scripts/build-registry.mjs joins it into skills/registry.json.",
+  "packs": [
+    {
+      "source": "https://github.com/mattpocock/skills",
+      "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
+      "license": "MIT",
+      "skills": ["code-review", "diagnosing-bugs", "domain-modeling", "grill-with-docs", "implement-spec", "pr", "tdd", "to-spec", "to-tickets", "triage", "writing-for-agents"]
+    },
+    {
+      "source": "https://github.com/StewdioAI/blank-page",
+      "pin": "cd42b37fa7cd0a5550e51f45cc8f82f63377b98c",
+      "license": "MIT",
+      "skills": ["blank-page"]
+    },
+    {
+      "source": "https://github.com/goodnight000/api-anything",
+      "pin": "985ae8f65f4c4918f24080bd7dbaf51fe92e6bf6",
+      "license": "MIT",
+      "skills": ["api-anything"]
+    },
+    {
+      "source": "https://github.com/D4Vinci/Scrapling",
+      "pin": "30cadb56a407fd631391441709ab792ebca52b08",
+      "license": "BSD-3-Clause",
+      "skills": ["scrapling"]
+    },
+    {
+      "source": "https://github.com/every-app/every-app",
+      "pin": "5f19f30b20dd138c46f15fdf492834f8145e8025",
+      "license": "MIT",
+      "skills": ["everyapp", "build-every-app"]
+    }
+  ]
+}

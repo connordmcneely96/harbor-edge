@@ -28,9 +28,18 @@ Pinned upstream skills under `.claude/skills/` (see that folder's README for pin
 
 Agents only see MCP servers listed in `MCP_SERVERS` (`harbor.config.env`). Code: `src/mcp.ts`. Tokens are Worker secrets `MCP_TOKEN_<NAME>`, never committed. In Rowboat: `@LLD Agent tools` and `@LLD Agent ask <server>: …` (read-only tools only).
 
+## Registry
+
+`registry.json` in this folder is the machine-readable list of every skill here and under `.claude/skills/`: id, description, file, and for vendored skills the source repo, commit pin and license. Read it instead of walking the folders.
+
+- It is generated. Run `npm run registry` after adding, removing or re-pinning a skill; `npm test` fails if it is stale.
+- `packs.json` is the hand-kept record of where each vendored pack came from. A vendored skill missing from it fails the build.
+- In Rowboat: `@LLD Agent skills` shows the registry and the MCP allowlist; `@LLD Agent skill <name>` shows one.
+
 ## Rules for adding a skill here
 
 1. One folder per skill with a `SKILL.md` (YAML frontmatter: `name`, `description`).
 2. Ground steps in this repo's real workflow (phone-only owner, Actions deploy, no secrets in git).
 3. Link out to `AGENTS.md` for long policy; keep the skill short and checkable.
 4. No secrets, tokens, or private URLs in skill text.
+5. Run `npm run registry`, then copy `src/skills-data.ts` into its block in `setup.sh` (`npm run check-embeds` tells you if you missed it).

@@ -1,0 +1,94 @@
+// 632E · the skills registry (runway 22): generated from the committed folders, listed by the agent.
+import { test, describe } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+// @ts-expect-error plain .mjs script, no types
+import { buildRegistry, frontmatter, registryJson, registryTs } from "../scripts/build-registry.mjs";
+import { SKILLS, SKILLS_VERSION, findSkill, renderSkill, renderSkills, skillsIntent } from "../src/skills.ts";
+
+const ROOT = new URL("..", import.meta.url).pathname;
+const read = (f: string) => readFileSync(join(ROOT, f), "utf8");
+
+describe("skills registry is generated, not hand-written", () => {
+  const reg = buildRegistry();
+
+  test("skills/registry.json and src/skills-data.ts match a fresh scan of the folders", () => {
+    assert.equal(read("skills/registry.json"), registryJson(reg), "run `npm run registry`");
+    assert.equal(read("src/skills-data.ts"), registryTs(reg), "run `npm run registry`, then update setup.sh");
+    assert.deepEqual(SKILLS, reg.skills);
+    assert.equal(SKILLS_VERSION, reg.version);
+  });
+
+  test("every skill has a file, a description and a unique id", () => {
+    assert.ok(reg.skills.length >= 3);
+    assert.equal(new Set(reg.skills.map((s: { id: string }) => s.id)).size, reg.skills.length);
+    for (const s of reg.skills) {
+      assert.ok(existsSync(join(ROOT, s.path)), s.path);
+      assert.ok(s.description.length > 10, `${s.id} needs a description`);
+    }
+  });
+
+  test("every vendored skill names its source, a full commit pin and a license", () => {
+    const vendored = reg.skills.filter((s: { kind: string }) => s.kind === "vendored");
+    assert.ok(vendored.length >= 1);
+    for (const s of vendored) {
+      assert.match(s.source, /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+$/, s.id);
+      assert.match(s.pin, /^[0-9a-f]{40}$/, s.id);
+      assert.ok(s.license, s.id);
+      assert.ok(s.path.startsWith(".claude/skills/"));
+    }
+    for (const s of reg.skills.filter((x: { kind: string }) => x.kind === "harbor")) {
+      assert.ok(s.path.startsWith("skills/"));
+      assert.equal(s.source, undefined);
+    }
+  });
+
+  test("the registry holds no secret-looking text and no instructions-to-fetch", () => {
+    const text = read("skills/registry.json");
+    assert.doesNotMatch(text, /rbk_[A-Za-z0-9]{8,}|sk-[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|Bearer\s+[A-Za-z0-9._-]{20,}/);
+  });
+
+  test("frontmatter reads quoted, plain and folded values", () => {
+    assert.deepEqual(frontmatter('---\nname: a\ndescription: "Use: when x."\n---\n'), { name: "a", description: "Use: when x." });
+    assert.equal(frontmatter("---\nname: b\ndescription: >\n  one\n  two\nmetadata:\n  credits:\n    skill: z\n---\n").description, "one two");
+    assert.equal(frontmatter("no frontmatter"), null);
+  });
+});
+
+describe("skills in Rowboat (@LLD Agent skills)", () => {
+  test("the message must be just the command", () => {
+    assert.deepEqual(skillsIntent("skills"), { kind: "list" });
+    assert.deepEqual(skillsIntent("list skills."), { kind: "list" });
+    assert.deepEqual(skillsIntent("skills registry"), { kind: "list" });
+    assert.deepEqual(skillsIntent("registry"), { kind: "list" });
+    assert.deepEqual(skillsIntent("skill tdd"), { kind: "show", name: "tdd" });
+    assert.deepEqual(skillsIntent("show skill `harbor-ship`"), { kind: "show", name: "harbor-ship" });
+    assert.equal(skillsIntent("what skills should I learn this year?"), null);
+    assert.equal(skillsIntent("build this skill in harbor-edge"), null);
+    assert.equal(skillsIntent("tools"), null);
+    assert.equal(skillsIntent("skill ../../etc/passwd"), null);
+  });
+
+  test("the list names every skill, each pack's source and the MCP allowlist", () => {
+    const out = renderSkills(["grokbot", "everyapp"]);
+    for (const s of SKILLS) assert.ok(out.includes(`\`${s.id}\``), s.id);
+    assert.match(out, /mattpocock\/skills · MIT · `4ae2317`/);
+    assert.match(out, /`grokbot`, `everyapp`/);
+    assert.match(out, /2 MCP servers/);
+    assert.equal((out.match(/🧰/g) ?? []).length, 1, "one status glyph per message");
+    assert.ok(out.length < 3500, "fits a phone message");
+    assert.match(renderSkills([]), /MCP allowlist:\*\* empty/);
+  });
+
+  test("one skill shows its file, source and pin; an unknown name is refused", () => {
+    const out = renderSkill("scrapling", "connordmcneely96/harbor-edge");
+    assert.match(out, /upstream name `scrapling-official`/);
+    assert.match(out, /https:\/\/github\.com\/connordmcneely96\/harbor-edge\/blob\/main\/\.claude\/skills\/scrapling\/SKILL\.md/);
+    assert.match(out, /BSD-3-Clause/);
+    assert.equal(findSkill("scrapling-official")?.id, "scrapling");
+    assert.match(renderSkill("to-spec"), /only when a person asks/);
+    assert.match(renderSkill("harbor-ship", "not a repo"), /File: `skills\/harbor-ship\/SKILL\.md`/);
+    assert.match(renderSkill("nope"), /^🔴 No skill named `nope`/);
+  });
+});
