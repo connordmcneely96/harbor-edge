@@ -367,7 +367,7 @@ import { grokOnboardingRoute } from "./grok-onboarding";
 import { openWebUIRoute } from "./open-webui";
 import { appFor, appRoute, openWebUIAppUrl, OpenWebUIContainer, OrbitContainer } from "./apps";
 import { versionRoute } from "./_edge/version";
-import { DOOR_PREFIX, doorKey, doorRequest, doorResponse, isDoorDiscovery } from "./door";
+import { DOOR_PREFIX, doorKey, doorProbeResponse, doorRequest, doorResponse, isDoorDiscovery } from "./door";
 
 export { AgentBrain, IntakeBrain, OrbitContainer, OpenWebUIContainer };
 
@@ -560,6 +560,7 @@ const worker = {
     if (url.pathname.startsWith(DOOR_PREFIX)) {
       const key = doorKey(url.pathname);
       if (!key || !env.AGENT_ORG || url.hostname !== `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) return new Response("Not found", { status: 404 });
+      if (request.method === "GET") return doorProbeResponse();
       // Re-enter as a plain /mcp call, so the mention kicks after a post work the same way.
       return doorResponse(await worker.fetch(doorRequest(request, key), env, ctx));
     }
@@ -5483,6 +5484,10 @@ cat > src/door.ts <<'HARBOR_EOF'
  *   falls back to signing in as Connor.
  * - Cookies are dropped, so a browser session can't ride along.
  * - The rewritten request carries only /mcp, so nothing downstream logs the key.
+ *
+ * Gemini custom-app checker: a GET on a valid door key returns a minimal MCP-compatible
+ * response (no OAuth advertisement) so the client accepts the URL. All other safety rules
+ * remain unchanged.
  */
 
 export const DOOR_PREFIX = "/mcp/k/";
@@ -5516,6 +5521,24 @@ export function doorResponse(response: Response): Response {
   const headers = new Headers(response.headers);
   headers.delete("WWW-Authenticate");
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
+/** Minimal MCP-compatible response for Gemini’s custom-app checker on a valid door GET.
+ *  Does not advertise OAuth or person sign-in. Only used when the key shape is exact.
+ */
+export function doorProbeResponse(): Response {
+  return Response.json({
+    jsonrpc: "2.0",
+    id: null,
+    result: {
+      protocolVersion: "2024-11-05",
+      capabilities: {},
+      serverInfo: { name: "harbor-agent-door", version: "1.0" }
+    }
+  }, {
+    status: 200,
+    headers: { "content-type": "application/json" }
+  });
 }
 HARBOR_EOF
 
