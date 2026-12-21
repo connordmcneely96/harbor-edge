@@ -18,6 +18,7 @@ The deployment of Rowboat's Harbor (Spaces server) and Spaces web app to Cloudfl
 | `src/worker.ts`, `src/agent.ts`, `wrangler.toml` | Reference copies of what `setup.sh` writes. `agent.ts` is the group's own agent (answers @mentions; Workers AI, or Gemini when `GEMINI_API_KEY` is set). |
 | `sprints/` | Sprint plans. `sprint-01-mvp.md` holds the feature matrix, TS schemas and acceptance criteria. |
 | `knowledge/` | Notebook / research inbox → digest → sprint items. |
+| `skills/` | Shared skills every agent reads (runway 22 / 632E). Index + Harbor starters; vendored packs stay in `.claude/skills/`. MCP allowlist is `MCP_SERVERS` / `src/mcp.ts`. |
 
 ## Rules
 
@@ -113,15 +114,14 @@ saver's note says what it is.
   shows fails; a spec for an agent skill that doesn't vendor its SKILL.md folders fails; a spec from an unreadable
   source fails; a local-only tool placed in a Worker gets a note. Cards made before this get their facts when re-drafted.
 
-## Vendored skills (H-JYJNAE)
+## Shared skills + MCP allowlist (runway 22 / 632E)
 
-`.claude/skills/` holds 11 skills from mattpocock/skills at a pinned commit (MIT). `.claude/skills/README.md` records the pin and says where each skill fits: spec writer → `to-spec`, builder → `implement-spec` + `tdd`, advisory reviewer → `code-review`. They're committed files. `setup.sh`, the Worker build and the workflows never fetch them. This file and `CLAUDE.md` win over any skill.
-
-## MCP tools for the agents (639E)
-- `MCP_SERVERS` in harbor.config.env is the allowlist (`name=https://…`, comma-separated). Only those servers are contacted; https only, no credentials in the URL. A token comes from the Worker secret `MCP_TOKEN_<NAME>`.
+- **`skills/`** is the one shared skills folder every agent reads (Claude, Codex, Gemini, Jules, Cursor, Harbor builders). Index: `skills/README.md`. Harbor-owned starters: `harbor-ship`, `harbor-decide`, `mcp-allowlist`. This file and `CLAUDE.md` win over any skill.
+- **Vendored packs** stay under `.claude/skills/` (H-JYJNAE and later pins; MIT/BSD as recorded in that README). Spec writer → `to-spec`, builder → `implement-spec` + `tdd`, advisory reviewer → `code-review`. Committed files only; `setup.sh`, the Worker build and the workflows never fetch them.
+- **MCP allowlist (639E implements 632E):** `MCP_SERVERS` in harbor.config.env (`name=https://…`, comma-separated). Only those servers are contacted; https only, no credentials in the URL. Code: `src/mcp.ts`. A token comes from the Worker secret `MCP_TOKEN_<NAME>`.
 - In Rowboat: `@LLD Agent tools` lists each server's tools; `@LLD Agent ask <server>: <question>` lets the model pick one tool and its arguments, `checkPlan` (pinned) checks the pick against the server's own list, and `callTool` runs it.
 - Read-only by pinned rule (`isReadOnly`): a tool marked `readOnlyHint: false` or `destructiveHint: true`, or named like a write (create, update, delete, send, post, …), is never called. Tool output is untrusted data; the answer prompt says so. The reply names the tool and the arguments sent.
-- First server: Grok Bot (`grokbot=https://mcp.grokbot.dev/mcp`).
+- First servers: Grok Bot (`grokbot=https://mcp.grokbot.dev/mcp`), EveryApp Gateway (`everyapp=…`).
 
 ## Orbit and Open WebUI containers (639F/G)
 - `src/apps.ts` runs Orbit (tasks) and Open WebUI (chat) as Cloudflare Containers. Each app owns a whole host under the apex (`ORBIT_HOST`, `OPEN_WEBUI_HOST`; a bare label like `orbit`). The existing `*.<apex>` route and DNS cover them; blank host = off.
