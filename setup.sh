@@ -2034,7 +2034,7 @@ import {
   AUTOPILOT_VERSION, CLAIM_TTL_MS, CLAIM_WITHIN_LANES_VERSION, LOOP_CAP,
   PLANNING_ROUND_VERSION, SPLIT_AND_TAG_VERSION, TASK_TAGS,
   autopilotStatusLine, autopilotTick,
-  claimsSnapshotFromRound, formatClaims, formatMergedPlan, formatTaggedTasks,
+  claimsHeldKey, claimsSnapshotFromRound, formatClaims, formatMergedPlan, formatTaggedTasks,
   readySprintsFromItems, reassignClaim, recordPullRequest,
   stoppedAtClaims, stoppedAtPlan, stoppedAtTaggedTasks, taggedSnapshotFromRound,
   type EngineId, type Lane as AutopilotLane, type MergedPlan, type PlanningRound,
@@ -4003,8 +4003,8 @@ export class IntakeBrain extends DurableObject<Env> {
     const snap = claimsSnapshotFromRound(round, Date.now());
     if (!snap || !snap.claims.length) return;
     // A lease that ran out and was taken again by the same engine is not news: post only when who holds what changed.
-    const held = [round.sprintId, ...snap.claims.map((c) => `${c.engine}@${c.taskId}`).sort()].join(" ");
-    if ((await this.ctx.storage.get<string>("autopilot:claims-posted")) === held) return;
+    const held = claimsHeldKey(round, Date.now());
+    if (!held || (await this.ctx.storage.get<string>("autopilot:claims-posted")) === held) return;
     const spaceId = await this.digestSpace();
     await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, {
       body: formatClaims(snap),
@@ -7506,6 +7506,16 @@ export function stoppedAtClaims(result: ClaimRoundResult | null | undefined): bo
     && result.claims.length > 0
     && result.claims.length <= result.loopCap
     && mayMergeOrDeploy() === false;
+}
+
+/**
+ * Fingerprint of who holds which live claim. Intake posts the claims chat only when this
+ * changes, so a 30-minute lease that expires and is taken again by the same engine is silent.
+ */
+export function claimsHeldKey(round: PlanningRound, now: number): string | null {
+  const snap = claimsSnapshotFromRound(round, now);
+  if (!snap || !snap.claims.length) return null;
+  return [round.sprintId, ...snap.claims.map((c) => `${c.engine}@${c.taskId}`).sort()].join(" ");
 }
 
 /** Snapshot of a live round's claims for status / chat (640I). */

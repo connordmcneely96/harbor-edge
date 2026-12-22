@@ -16,6 +16,7 @@ import {
   autopilotStatusLine,
   autopilotTick,
   claimRoundForIdea,
+  claimsHeldKey,
   claimWithinLanes,
   collectEnginePlans,
   engineMayClaim,
@@ -422,6 +423,27 @@ describe("claim within lanes (item 62 / 640I)", () => {
     assert.match(formatClaims(result), /Claim within lanes/);
     assert.match(chat, /never merges or deploys/i);
     assert.ok(stoppedAtClaims(result));
+    for (const c of result.claims) assert.match(chat, new RegExp(`ID \`${c.taskId}\``));
+  });
+
+  test("claimsHeldKey is unchanged when the same engines retake the same tasks after a lease", () => {
+    const round = startPlanningRound(sprint(), 0);
+    const first = claimWithinLanes(round, SEATED_ENGINES, 0, LOOP_CAP).round;
+    const key = claimsHeldKey(first, 0);
+    assert.ok(key);
+    const after = claimWithinLanes(first, SEATED_ENGINES, CLAIM_TTL_MS + 1, LOOP_CAP).round;
+    assert.equal(claimsHeldKey(after, CLAIM_TTL_MS + 1), key);
+    const researchSeats = [
+      { id: "gemini" as const, lanes: ["engine", "ui"] as ("engine" | "ui")[], specialty: "research" as const },
+      { id: "claude" as const, lanes: ["engine", "ui"] as ("engine" | "ui")[], specialty: "research" as const },
+      { id: "grok" as const, lanes: ["engine"] as ("engine" | "ui")[], specialty: "plan" as const },
+    ];
+    const dual = claimWithinLanes(startPlanningRound(sprint(), 0, { engines: researchSeats }), researchSeats, 0, LOOP_CAP).round;
+    const geminiClaim = dual.claims.find((c) => c.engine === "gemini");
+    assert.ok(geminiClaim);
+    const moved = reassignClaim(dual, geminiClaim!.taskId, "claude", 10_000, researchSeats);
+    assert.equal(moved.ok, true);
+    if (moved.ok) assert.notEqual(claimsHeldKey(moved.round, 10_000), claimsHeldKey(dual, 0));
   });
 });
 

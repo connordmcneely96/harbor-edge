@@ -73,7 +73,7 @@ import {
   AUTOPILOT_VERSION, CLAIM_TTL_MS, CLAIM_WITHIN_LANES_VERSION, LOOP_CAP,
   PLANNING_ROUND_VERSION, SPLIT_AND_TAG_VERSION, TASK_TAGS,
   autopilotStatusLine, autopilotTick,
-  claimsSnapshotFromRound, formatClaims, formatMergedPlan, formatTaggedTasks,
+  claimsHeldKey, claimsSnapshotFromRound, formatClaims, formatMergedPlan, formatTaggedTasks,
   readySprintsFromItems, reassignClaim, recordPullRequest,
   stoppedAtClaims, stoppedAtPlan, stoppedAtTaggedTasks, taggedSnapshotFromRound,
   type EngineId, type Lane as AutopilotLane, type MergedPlan, type PlanningRound,
@@ -2042,8 +2042,8 @@ export class IntakeBrain extends DurableObject<Env> {
     const snap = claimsSnapshotFromRound(round, Date.now());
     if (!snap || !snap.claims.length) return;
     // A lease that ran out and was taken again by the same engine is not news: post only when who holds what changed.
-    const held = [round.sprintId, ...snap.claims.map((c) => `${c.engine}@${c.taskId}`).sort()].join(" ");
-    if ((await this.ctx.storage.get<string>("autopilot:claims-posted")) === held) return;
+    const held = claimsHeldKey(round, Date.now());
+    if (!held || (await this.ctx.storage.get<string>("autopilot:claims-posted")) === held) return;
     const spaceId = await this.digestSpace();
     await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, {
       body: formatClaims(snap),

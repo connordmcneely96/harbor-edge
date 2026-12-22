@@ -689,6 +689,16 @@ export function stoppedAtClaims(result: ClaimRoundResult | null | undefined): bo
     && mayMergeOrDeploy() === false;
 }
 
+/**
+ * Fingerprint of who holds which live claim. Intake posts the claims chat only when this
+ * changes, so a 30-minute lease that expires and is taken again by the same engine is silent.
+ */
+export function claimsHeldKey(round: PlanningRound, now: number): string | null {
+  const snap = claimsSnapshotFromRound(round, now);
+  if (!snap || !snap.claims.length) return null;
+  return [round.sprintId, ...snap.claims.map((c) => `${c.engine}@${c.taskId}`).sort()].join(" ");
+}
+
 /** Snapshot of a live round's claims for status / chat (640I). */
 export function claimsSnapshotFromRound(round: PlanningRound, now: number, idea?: string): ClaimRoundResult | null {
   const claims = activeClaims(round.claims, now);
