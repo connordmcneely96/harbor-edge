@@ -27,7 +27,7 @@
  *   /_intake/grokbot   live grokbot.dev feed.json, parsed: count + first ?limit= templates (src/fetch-grokbot-templates.ts)
  *   /_intake/model-routing/nemotron   Nemotron 3.5 Lightning routing candidate + its note vs router-v3 (src/nemo-nemotron-routing.ts)
  *   /_intake/orbit   Orbit MCP server (ORBIT_MCP_URL): configured or not, and its tool list only; read-only, never calls a tool (src/orbit-mcp.ts)
- *   /_intake/autopilot   640T sprint autopilot: free build slot → next ready sprint → planning round (items 60–62); stop at PR (src/sprint-autopilot.ts)
+ *   /_intake/autopilot   640T sprint autopilot: free build slot → next ready sprint → planning round (640P / items 60–62); stop at PR (src/sprint-autopilot.ts)
  *
  * H1 loop (630T/630U/630V/630W): one Harbor ID rides on the card, the issue and every
  * status line; GitHub webhooks (/_github/hook, verified in worker.ts) post PR opened,
@@ -62,8 +62,9 @@ import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId,
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 import { HUB_LABEL, HUB_RECHECK_MS, apiBillingOn, decideBilling, heartbeatDue, hubCapabilities, hubIssue, hubProgress, hubRepos, isAdmin, pickRepo, type HubInvocation } from "./hub";
 import {
-  AUTOPILOT_VERSION, LOOP_CAP, autopilotStatusLine, autopilotTick, readySprintsFromItems, recordPullRequest,
-  type Lane as AutopilotLane, type PlanningRound,
+  AUTOPILOT_VERSION, LOOP_CAP, PLANNING_ROUND_VERSION, autopilotStatusLine, autopilotTick,
+  formatMergedPlan, readySprintsFromItems, recordPullRequest, stoppedAtPlan,
+  type Lane as AutopilotLane, type MergedPlan, type PlanningRound,
 } from "./sprint-autopilot";
 
 const INSTANCE = "harbor-primary";
@@ -645,15 +646,26 @@ export class IntakeBrain extends DurableObject<Env> {
         plan,
         paused: (await this.paused()) ?? false,
         limits: { maxOpenPerLane: this.maxOpenPerLane(), dailyCap: this.dailyCap(), loopCap: LOOP_CAP },
-        autopilot: {
-          version: AUTOPILOT_VERSION,
-          stop: "pull_request",
-          mayMergeOrDeploy: false,
-          status: autopilotStatusLine(
-            (await this.ctx.storage.get<PlanningRound>("autopilot:round")) ?? null,
-            (await this.ctx.storage.get<{ at: string; outcome: string }>("autopilot:last")) ?? null,
-          ),
-        },
+        autopilot: await (async () => {
+          const round = (await this.ctx.storage.get<PlanningRound>("autopilot:round")) ?? null;
+          const last = (await this.ctx.storage.get<{ at: string; outcome: string }>("autopilot:last")) ?? null;
+          return {
+            version: AUTOPILOT_VERSION,
+            planningRound: PLANNING_ROUND_VERSION,
+            stop: "pull_request",
+            planStop: "plan",
+            mayMergeOrDeploy: false,
+            stoppedAtPlan: stoppedAtPlan(round?.mergedPlan),
+            status: autopilotStatusLine(round, last),
+            mergedPlan: round?.mergedPlan
+              ? {
+                  tasks: round.mergedPlan.tasks.length,
+                  tiesForConnor: round.mergedPlan.tiesForConnor.length,
+                  engines: round.mergedPlan.enginePlans.map((p) => p.engine),
+                }
+              : null,
+          };
+        })(),
         githubWebhook: !!this.env.GITHUB_WEBHOOK_SECRET,
         models: {
           router: ROUTER_VERSION, gateway: this.env.AI_GATEWAY || "default",
@@ -698,11 +710,15 @@ export class IntakeBrain extends DurableObject<Env> {
       return Response.json({
         ok: true,
         version: AUTOPILOT_VERSION,
+        planningRound: PLANNING_ROUND_VERSION,
         loopCap: LOOP_CAP,
         stop: "pull_request",
+        planStop: "plan",
         mayMergeOrDeploy: false,
+        stoppedAtPlan: stoppedAtPlan(round?.mergedPlan),
         outcome,
         status: autopilotStatusLine(round, last),
+        chat: round?.mergedPlan ? formatMergedPlan(round.mergedPlan) : null,
         round,
         last,
       });
@@ -1834,7 +1850,8 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /**
    * 640T · Sprint autopilot: when a build slot is free, hand the next ready sprint to the
-   * planning round (items 60–62). Engines claim under LOOP_CAP; the round stops at the PR.
+   * planning round (640P / items 60–62). One prompt → every seated engine → merged plan in
+   * the project chat; engines claim under LOOP_CAP; the round stops at the PR.
    * Never merges, never deploys. Safe to call from the daily/weekly alarm or /_intake/autopilot.
    */
   async autopilotSweep(log: string[] = []): Promise<string> {
@@ -1872,8 +1889,16 @@ export class IntakeBrain extends DurableObject<Env> {
     let outcome: string;
     if (action.kind === "start_round") {
       await this.ctx.storage.put("autopilot:round", action.round);
-      outcome = `started planning round for ${action.sprint.id} (${action.round.tasks.length} tasks, loop cap ${LOOP_CAP})`;
+      const owned = action.round.mergedPlan?.tasks.length ?? action.round.tasks.length;
+      const ties = action.round.mergedPlan?.tiesForConnor.length ?? 0;
+      outcome = `started planning round for ${action.sprint.id} (${owned} tasks owned, ${ties} for Connor, loop cap ${LOOP_CAP})`;
       log.push(`autopilot: ${outcome}`);
+      // 640P proof: post the merged plan (every task owned) in the project chat.
+      if (action.round.mergedPlan) {
+        await this.postMergedPlan(action.round.mergedPlan).catch((err) => {
+          log.push(`autopilot: plan chat failed: ${String(err).slice(0, 120)}`);
+        });
+      }
     } else if (action.kind === "claim") {
       await this.ctx.storage.put("autopilot:round", action.round);
       outcome = `claimed ${action.claims.map((c) => `${c.engine}@${c.taskId}`).join(", ")} (${action.round.openLoops}/${LOOP_CAP} loops)`;
@@ -1891,6 +1916,15 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     await this.ctx.storage.put("autopilot:last", { at: new Date().toISOString(), outcome });
     return outcome;
+  }
+
+  /** 640P: one merged plan with every task owned, visible in the project (#digest) chat. */
+  private async postMergedPlan(plan: MergedPlan): Promise<void> {
+    const spaceId = await this.digestSpace();
+    await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, {
+      body: formatMergedPlan(plan),
+      actingMode: "direct",
+    });
   }
 
   /** When a PR opens for an autopilot sprint story, record it and stop at PR (never merge). */

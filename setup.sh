@@ -1893,7 +1893,7 @@ cat > src/intake.ts <<'HARBOR_EOF'
  *   /_intake/grokbot   live grokbot.dev feed.json, parsed: count + first ?limit= templates (src/fetch-grokbot-templates.ts)
  *   /_intake/model-routing/nemotron   Nemotron 3.5 Lightning routing candidate + its note vs router-v3 (src/nemo-nemotron-routing.ts)
  *   /_intake/orbit   Orbit MCP server (ORBIT_MCP_URL): configured or not, and its tool list only; read-only, never calls a tool (src/orbit-mcp.ts)
- *   /_intake/autopilot   640T sprint autopilot: free build slot → next ready sprint → planning round (items 60–62); stop at PR (src/sprint-autopilot.ts)
+ *   /_intake/autopilot   640T sprint autopilot: free build slot → next ready sprint → planning round (640P / items 60–62); stop at PR (src/sprint-autopilot.ts)
  *
  * H1 loop (630T/630U/630V/630W): one Harbor ID rides on the card, the issue and every
  * status line; GitHub webhooks (/_github/hook, verified in worker.ts) post PR opened,
@@ -1928,8 +1928,9 @@ import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId,
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 import { HUB_LABEL, HUB_RECHECK_MS, apiBillingOn, decideBilling, heartbeatDue, hubCapabilities, hubIssue, hubProgress, hubRepos, isAdmin, pickRepo, type HubInvocation } from "./hub";
 import {
-  AUTOPILOT_VERSION, LOOP_CAP, autopilotStatusLine, autopilotTick, readySprintsFromItems, recordPullRequest,
-  type Lane as AutopilotLane, type PlanningRound,
+  AUTOPILOT_VERSION, LOOP_CAP, PLANNING_ROUND_VERSION, autopilotStatusLine, autopilotTick,
+  formatMergedPlan, readySprintsFromItems, recordPullRequest, stoppedAtPlan,
+  type Lane as AutopilotLane, type MergedPlan, type PlanningRound,
 } from "./sprint-autopilot";
 
 const INSTANCE = "harbor-primary";
@@ -2511,15 +2512,26 @@ export class IntakeBrain extends DurableObject<Env> {
         plan,
         paused: (await this.paused()) ?? false,
         limits: { maxOpenPerLane: this.maxOpenPerLane(), dailyCap: this.dailyCap(), loopCap: LOOP_CAP },
-        autopilot: {
-          version: AUTOPILOT_VERSION,
-          stop: "pull_request",
-          mayMergeOrDeploy: false,
-          status: autopilotStatusLine(
-            (await this.ctx.storage.get<PlanningRound>("autopilot:round")) ?? null,
-            (await this.ctx.storage.get<{ at: string; outcome: string }>("autopilot:last")) ?? null,
-          ),
-        },
+        autopilot: await (async () => {
+          const round = (await this.ctx.storage.get<PlanningRound>("autopilot:round")) ?? null;
+          const last = (await this.ctx.storage.get<{ at: string; outcome: string }>("autopilot:last")) ?? null;
+          return {
+            version: AUTOPILOT_VERSION,
+            planningRound: PLANNING_ROUND_VERSION,
+            stop: "pull_request",
+            planStop: "plan",
+            mayMergeOrDeploy: false,
+            stoppedAtPlan: stoppedAtPlan(round?.mergedPlan),
+            status: autopilotStatusLine(round, last),
+            mergedPlan: round?.mergedPlan
+              ? {
+                  tasks: round.mergedPlan.tasks.length,
+                  tiesForConnor: round.mergedPlan.tiesForConnor.length,
+                  engines: round.mergedPlan.enginePlans.map((p) => p.engine),
+                }
+              : null,
+          };
+        })(),
         githubWebhook: !!this.env.GITHUB_WEBHOOK_SECRET,
         models: {
           router: ROUTER_VERSION, gateway: this.env.AI_GATEWAY || "default",
@@ -2564,11 +2576,15 @@ export class IntakeBrain extends DurableObject<Env> {
       return Response.json({
         ok: true,
         version: AUTOPILOT_VERSION,
+        planningRound: PLANNING_ROUND_VERSION,
         loopCap: LOOP_CAP,
         stop: "pull_request",
+        planStop: "plan",
         mayMergeOrDeploy: false,
+        stoppedAtPlan: stoppedAtPlan(round?.mergedPlan),
         outcome,
         status: autopilotStatusLine(round, last),
+        chat: round?.mergedPlan ? formatMergedPlan(round.mergedPlan) : null,
         round,
         last,
       });
@@ -3700,7 +3716,8 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /**
    * 640T · Sprint autopilot: when a build slot is free, hand the next ready sprint to the
-   * planning round (items 60–62). Engines claim under LOOP_CAP; the round stops at the PR.
+   * planning round (640P / items 60–62). One prompt → every seated engine → merged plan in
+   * the project chat; engines claim under LOOP_CAP; the round stops at the PR.
    * Never merges, never deploys. Safe to call from the daily/weekly alarm or /_intake/autopilot.
    */
   async autopilotSweep(log: string[] = []): Promise<string> {
@@ -3738,8 +3755,16 @@ export class IntakeBrain extends DurableObject<Env> {
     let outcome: string;
     if (action.kind === "start_round") {
       await this.ctx.storage.put("autopilot:round", action.round);
-      outcome = `started planning round for ${action.sprint.id} (${action.round.tasks.length} tasks, loop cap ${LOOP_CAP})`;
+      const owned = action.round.mergedPlan?.tasks.length ?? action.round.tasks.length;
+      const ties = action.round.mergedPlan?.tiesForConnor.length ?? 0;
+      outcome = `started planning round for ${action.sprint.id} (${owned} tasks owned, ${ties} for Connor, loop cap ${LOOP_CAP})`;
       log.push(`autopilot: ${outcome}`);
+      // 640P proof: post the merged plan (every task owned) in the project chat.
+      if (action.round.mergedPlan) {
+        await this.postMergedPlan(action.round.mergedPlan).catch((err) => {
+          log.push(`autopilot: plan chat failed: ${String(err).slice(0, 120)}`);
+        });
+      }
     } else if (action.kind === "claim") {
       await this.ctx.storage.put("autopilot:round", action.round);
       outcome = `claimed ${action.claims.map((c) => `${c.engine}@${c.taskId}`).join(", ")} (${action.round.openLoops}/${LOOP_CAP} loops)`;
@@ -3757,6 +3782,15 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     await this.ctx.storage.put("autopilot:last", { at: new Date().toISOString(), outcome });
     return outcome;
+  }
+
+  /** 640P: one merged plan with every task owned, visible in the project (#digest) chat. */
+  private async postMergedPlan(plan: MergedPlan): Promise<void> {
+    const spaceId = await this.digestSpace();
+    await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, {
+      body: formatMergedPlan(plan),
+      actingMode: "direct",
+    });
   }
 
   /** When a PR opens for an autopilot sprint story, record it and stop at PR (never merge). */
@@ -5809,20 +5843,24 @@ HARBOR_EOF
 
 cat > src/sprint-autopilot.ts <<'HARBOR_EOF'
 /**
- * 640T · Sprint autopilot (runway item 69).
+ * 640T · Sprint autopilot (runway item 69) + 640P · Planning round (runway item 60).
  *
  * When a build slot is free, the dispatcher hands the next ready sprint to the hub's
- * planning round (item 60). The seated engines (Gemini, Claude, Grok) plan, split and
- * tag by lane (item 61), claim within lanes under a time lease (item 62), research and
- * build inside the loop cap / lanes / budget Connor set, and stop at the pull request.
- * A person merges. Never deploys.
+ * planning round (item 60). One prompt goes to every seated engine (Gemini, Claude, Grok);
+ * each returns a short plan and the tasks it wants. Code merges the plans; ties go to the
+ * routing table or to Connor. Split and tag by lane (item 61), claim within lanes under a
+ * time lease (item 62), research and build inside the loop cap / lanes / budget Connor set,
+ * and stop at the pull request. A person merges. Never deploys.
  *
  * Pure decisions live here; IntakeBrain (src/intake.ts) makes the calls. Atlas patterns
  * folded into this slice: queue across bots, claim-by-lane with time limits, stop at PR,
- * loop cap of 4 (15 Dec ruling).
+ * loop cap of 4 (15 Dec ruling), `/fork` when approaches disagree (routing table / Connor).
  */
 
 export const AUTOPILOT_VERSION = "sprint-autopilot-v1";
+
+/** 640P / item 60: one prompt → every seated engine → one merged plan with every task owned. */
+export const PLANNING_ROUND_VERSION = "planning-round-v1";
 
 /** 15 Dec ruling: at most this many concurrent claim/build loops per planning round. */
 export const LOOP_CAP = 4;
@@ -5831,9 +5869,12 @@ export const LOOP_CAP = 4;
 export const CLAIM_TTL_MS = 30 * 60_000;
 
 export type EngineId = "gemini" | "claude" | "grok";
+/** Connor decides ties the routing table cannot break (640P). */
+export type OwnerId = EngineId | "connor";
 export type Lane = "engine" | "ui";
 export type TaskKind = "plan" | "research" | "build";
 export type Moscow = "Must" | "Should" | "Could";
+export type OwnershipSource = "sole" | "majority" | "routing" | "connor" | "fork";
 
 export interface EngineSeat {
   id: EngineId;
@@ -5847,6 +5888,16 @@ export const SEATED_ENGINES: EngineSeat[] = [
   { id: "claude", lanes: ["engine", "ui"], specialty: "build" },
   { id: "grok", lanes: ["engine"], specialty: "plan" },
 ];
+
+/**
+ * Routing table for ownership ties (640P). Prefer the engine whose specialty matches the
+ * task kind — Atlas `/fork`: try the approach the table names when engines disagree.
+ */
+export const ROUTING_TABLE: Record<TaskKind, EngineId> = {
+  plan: "grok",
+  research: "gemini",
+  build: "claude",
+};
 
 export interface SprintStory {
   id: string;
@@ -5871,6 +5922,8 @@ export interface TaggedTask {
   title: string;
   lane: Lane;
   kind: TaskKind;
+  /** Owner from the merged planning round (item 60), when known. */
+  owner?: OwnerId;
 }
 
 export interface Claim {
@@ -5883,6 +5936,41 @@ export interface Claim {
 
 export type RoundPhase = "idle" | "planning" | "claiming" | "building" | "awaiting_pr" | "done" | "capped";
 
+/** One seated engine's reply to the shared planning prompt (640P). */
+export interface EnginePlan {
+  engine: EngineId;
+  /** Short plan / approach for the idea. */
+  summary: string;
+  /** Task ids this engine wants (from the split/tag backlog). */
+  wants: string[];
+}
+
+/** A backlog task with a single owner after merge (640P proof). */
+export interface OwnedTask {
+  id: string;
+  title: string;
+  lane: Lane;
+  kind: TaskKind;
+  storyId: string;
+  owner: OwnerId;
+  source: OwnershipSource;
+  /** Engines that wanted this task before merge. */
+  claimants: EngineId[];
+}
+
+/** One idea → one merged plan; every task owned; stop at the plan (no merge/deploy). */
+export interface MergedPlan {
+  version: typeof PLANNING_ROUND_VERSION;
+  prompt: string;
+  enginePlans: EnginePlan[];
+  tasks: OwnedTask[];
+  /** Task ids left for Connor after the routing table. */
+  tiesForConnor: string[];
+  loopCap: number;
+  /** Item 60 stops here. Autopilot (69) may continue to claim/PR after. */
+  stop: "plan";
+}
+
 export interface PlanningRound {
   sprintId: string;
   phase: RoundPhase;
@@ -5894,6 +5982,10 @@ export interface PlanningRound {
   prUrls: string[];
   startedAt: number;
   stopReason?: string;
+  /** Shared prompt sent to every seated engine (640P). */
+  prompt?: string;
+  /** Merged plan with every task owned (640P). */
+  mergedPlan?: MergedPlan;
 }
 
 export type AutopilotAction =
@@ -5938,17 +6030,225 @@ export function splitAndTag(sprint: ReadySprint): TaggedTask[] {
   return out;
 }
 
-/** Item 60 · Planning round: split/tag the ready sprint and enter claiming. */
-export function startPlanningRound(sprint: ReadySprint, now: number): PlanningRound {
+/** One shared planning prompt for every seated engine (640P). */
+export function planningPrompt(idea: string, sprint?: ReadySprint | null): string {
+  const lines = [
+    `Planning round (${PLANNING_ROUND_VERSION}). One idea for every seated engine.`,
+    `Idea: ${idea.trim() || "(untitled)"}`,
+    "Reply with a short plan and the tasks you want. Code merges; ties go to the routing table or Connor.",
+    `Loop cap ${LOOP_CAP}. Stop at the plan — never merge, never deploy.`,
+  ];
+  if (sprint?.stories.length) {
+    lines.push("", `Sprint ${sprint.id} — ${sprint.title}:`);
+    for (const s of sprint.stories) {
+      lines.push(`- [${s.moscow}] ${s.id} · ${s.lane}: ${s.title}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+/**
+ * Deterministic seat reply when no live model reply is injected (same specialty bias
+ * as SEATED_ENGINES). Live Gemini/Claude/Grok calls stay a follow-on.
+ */
+export function seatEnginePlan(engine: EngineSeat, prompt: string, backlog: TaggedTask[]): EnginePlan {
+  const wants = backlog
+    .filter((t) => t.kind === engine.specialty && engine.lanes.includes(t.lane))
+    .map((t) => t.id);
+  const focus = wants.length ? wants.map((id) => backlog.find((t) => t.id === id)!.title).slice(0, 3).join("; ") : "no matching tasks in my lanes";
+  return {
+    engine: engine.id,
+    summary: `${engine.id} (${engine.specialty}): ${focus}. Prompt hash ${prompt.length}.`,
+    wants,
+  };
+}
+
+/** One prompt → every seated engine; optional injected replies override the seat planner. */
+export function collectEnginePlans(
+  prompt: string,
+  backlog: TaggedTask[],
+  engines: EngineSeat[] = SEATED_ENGINES,
+  injected?: Partial<Record<EngineId, EnginePlan>>,
+): EnginePlan[] {
+  return engines.map((seat) => injected?.[seat.id] ?? seatEnginePlan(seat, prompt, backlog));
+}
+
+function isEngineId(x: string): x is EngineId {
+  return x === "gemini" || x === "claude" || x === "grok";
+}
+
+/**
+ * Item 60 · Merge engine plans into one owned backlog.
+ * - One claimant → that engine (sole).
+ * - Several agree on one owner among claimants → majority (or routing when tied).
+ * - Tie → ROUTING_TABLE if that engine claimed (or to cover an orphan); else Connor.
+ * - Conflicting approaches on the same kind (`/fork`) → routing table; if the preferred
+ *   engine did not claim, Connor.
+ * Every backlog task ends owned. Loop cap is recorded; claiming enforces it later.
+ */
+export function mergeEnginePlans(
+  prompt: string,
+  backlog: TaggedTask[],
+  enginePlans: EnginePlan[],
+  loopCap: number = LOOP_CAP,
+): MergedPlan {
+  const claimantsByTask = new Map<string, EngineId[]>();
+  for (const t of backlog) claimantsByTask.set(t.id, []);
+  for (const plan of enginePlans) {
+    for (const id of plan.wants) {
+      const list = claimantsByTask.get(id);
+      if (list && !list.includes(plan.engine)) list.push(plan.engine);
+    }
+  }
+
+  // `/fork`: when two+ engines summarize different specialties for the same story, prefer routing.
+  const approachByStory = new Map<string, Set<TaskKind>>();
+  for (const plan of enginePlans) {
+    for (const id of plan.wants) {
+      const task = backlog.find((t) => t.id === id);
+      if (!task) continue;
+      if (!approachByStory.has(task.storyId)) approachByStory.set(task.storyId, new Set());
+      approachByStory.get(task.storyId)!.add(task.kind);
+    }
+  }
+
+  const tiesForConnor: string[] = [];
+  const tasks: OwnedTask[] = backlog.map((t) => {
+    const claimants = [...(claimantsByTask.get(t.id) ?? [])];
+    const preferred = ROUTING_TABLE[t.kind];
+    const forked = (approachByStory.get(t.storyId)?.size ?? 0) > 1;
+
+    let owner: OwnerId;
+    let source: OwnershipSource;
+
+    if (claimants.length === 1) {
+      owner = claimants[0]!;
+      source = "sole";
+    } else if (claimants.length === 0) {
+      // Orphan: routing table covers so every task is owned.
+      owner = preferred;
+      source = "routing";
+    } else if (claimants.includes(preferred)) {
+      owner = preferred;
+      source = forked ? "fork" : claimants.length === enginePlans.length ? "majority" : "routing";
+    } else {
+      // Claimants disagree and the routing engine did not claim → Connor.
+      owner = "connor";
+      source = "connor";
+      tiesForConnor.push(t.id);
+    }
+
+    return {
+      id: t.id,
+      title: t.title,
+      lane: t.lane,
+      kind: t.kind,
+      storyId: t.storyId,
+      owner,
+      source,
+      claimants,
+    };
+  });
+
+  return {
+    version: PLANNING_ROUND_VERSION,
+    prompt,
+    enginePlans,
+    tasks,
+    tiesForConnor,
+    loopCap,
+    stop: "plan",
+  };
+}
+
+/** Project-chat / status body: one merged plan with every task owned (640P proof). */
+export function formatMergedPlan(plan: MergedPlan): string {
+  const owned = plan.tasks.map((t) => `- **${t.owner}** ← ${t.title} (${t.source}${t.claimants.length ? `; wanted by ${t.claimants.join(",")}` : ""})`);
+  const engines = plan.enginePlans.map((p) => `- **${p.engine}:** ${p.summary} · wants ${p.wants.length}`);
+  const ties = plan.tiesForConnor.length
+    ? `\nTies for Connor: ${plan.tiesForConnor.join(", ")}`
+    : "\nNo open ties.";
+  return [
+    `📋 **Planning round** (${plan.version}) — stop at plan · loop cap ${plan.loopCap}`,
+    "",
+    plan.prompt.split("\n")[1] ?? plan.prompt.slice(0, 120),
+    "",
+    "### Engine plans",
+    ...engines,
+    "",
+    "### Merged plan (every task owned)",
+    ...owned,
+    ties,
+    "",
+    "_Harbor never merges or deploys from this round._",
+  ].join("\n");
+}
+
+function ownedToTagged(sprintId: string, owned: OwnedTask[]): TaggedTask[] {
+  return owned.map((t) => ({
+    id: t.id,
+    sprintId,
+    storyId: t.storyId,
+    title: t.title,
+    lane: t.lane,
+    kind: t.kind,
+    owner: t.owner,
+  }));
+}
+
+export interface StartPlanningOpts {
+  /** Override the shared idea text (defaults to sprint title). */
+  idea?: string;
+  /** Inject live engine replies instead of the deterministic seat planner. */
+  enginePlans?: EnginePlan[];
+  engines?: EngineSeat[];
+  loopCap?: number;
+}
+
+/**
+ * Item 60 · Planning round: one prompt to every seated engine → merge → every task owned,
+ * then enter claiming (item 62). Stops at the plan for merge/deploy (never does either).
+ */
+export function startPlanningRound(sprint: ReadySprint, now: number, opts: StartPlanningOpts = {}): PlanningRound {
+  const backlog = splitAndTag(sprint);
+  const idea = opts.idea ?? `${sprint.title}: ${sprint.stories.map((s) => s.title).join("; ")}`;
+  const prompt = planningPrompt(idea, sprint);
+  const enginePlans = opts.enginePlans
+    ?? collectEnginePlans(prompt, backlog, opts.engines ?? SEATED_ENGINES);
+  const mergedPlan = mergeEnginePlans(prompt, backlog, enginePlans, opts.loopCap ?? LOOP_CAP);
   return {
     sprintId: sprint.id,
     phase: "claiming",
-    tasks: splitAndTag(sprint),
+    prompt,
+    mergedPlan,
+    tasks: ownedToTagged(sprint.id, mergedPlan.tasks),
     claims: [],
     openLoops: 0,
     prUrls: [],
     startedAt: now,
   };
+}
+
+/**
+ * Proof helper: one free-form idea → one merged plan with every task owned.
+ * Uses a synthetic single-story sprint when no sprint is supplied.
+ */
+export function planningRoundForIdea(
+  idea: string,
+  now: number,
+  opts: StartPlanningOpts & { stories?: SprintStory[] } = {},
+): { plan: MergedPlan; chat: string; round: PlanningRound } {
+  const sprint: ReadySprint = {
+    id: "idea",
+    title: idea.slice(0, 80) || "idea",
+    ready: true,
+    stories: opts.stories?.length
+      ? opts.stories
+      : [{ id: "idea:1", title: idea.slice(0, 120) || "idea", lane: "engine", moscow: "Must" }],
+  };
+  const round = startPlanningRound(sprint, now, { ...opts, idea });
+  const plan = round.mergedPlan!;
+  return { plan, chat: formatMergedPlan(plan), round };
 }
 
 function activeClaims(claims: Claim[], now: number): Claim[] {
@@ -5957,7 +6257,8 @@ function activeClaims(claims: Claim[], now: number): Claim[] {
 
 /**
  * Item 62 · Claim within lanes: each seated engine claims the next unclaimed task
- * that matches its specialty and lane, under LOOP_CAP, with a time lease.
+ * that matches its specialty and lane (preferring tasks it owns from the merged plan),
+ * under LOOP_CAP, with a time lease.
  * Expired claims free the slot (queue-across-bots / grokbot-queue pattern).
  */
 export function claimWithinLanes(
@@ -5978,7 +6279,11 @@ export function claimWithinLanes(
   for (const engine of engines) {
     if (fresh.length >= room) break;
     if (live.some((c) => c.engine === engine.id) || fresh.some((c) => c.engine === engine.id)) continue;
-    const task = round.tasks.find((t) => !claimedIds.has(t.id) && t.kind === engine.specialty && engine.lanes.includes(t.lane));
+    const owned = round.tasks.find(
+      (t) => !claimedIds.has(t.id) && t.owner === engine.id && t.kind === engine.specialty && engine.lanes.includes(t.lane),
+    );
+    const task = owned
+      ?? round.tasks.find((t) => !claimedIds.has(t.id) && t.kind === engine.specialty && engine.lanes.includes(t.lane) && (!t.owner || t.owner === engine.id || !isEngineId(t.owner)));
     if (!task) continue;
     const claim: Claim = { taskId: task.id, engine: engine.id, lane: task.lane, claimedAt: now, expiresAt: now + CLAIM_TTL_MS };
     fresh.push(claim);
@@ -6022,6 +6327,11 @@ export function stoppedAtPullRequest(round: PlanningRound): boolean {
   return round.phase === "done" && round.prUrls.length > 0 && mayMergeOrDeploy() === false;
 }
 
+/** Whether the planning round produced a complete owned plan and stops short of merge/deploy (640P). */
+export function stoppedAtPlan(plan: MergedPlan | null | undefined): boolean {
+  return !!plan && plan.stop === "plan" && plan.tasks.length > 0 && plan.tasks.every((t) => !!t.owner) && mayMergeOrDeploy() === false;
+}
+
 export interface AutopilotTickInput {
   paused: boolean;
   openByLane: Record<Lane, number>;
@@ -6057,7 +6367,7 @@ export function autopilotTick(input: AutopilotTickInput): AutopilotAction {
   if (!round) {
     const sprint = nextReadySprint(input.readySprints, null);
     if (!sprint) return { kind: "noop", reason: "no ready sprint" };
-    round = startPlanningRound(sprint, input.now);
+    round = startPlanningRound(sprint, input.now, { loopCap });
     return { kind: "start_round", sprint, round };
   }
 
@@ -6077,10 +6387,15 @@ export function autopilotTick(input: AutopilotTickInput): AutopilotAction {
 /** One-line status for "@LLD Agent status" and /_intake/status. */
 export function autopilotStatusLine(round: PlanningRound | null, last?: { at: string; outcome: string } | null): string {
   const base = `Sprint autopilot (${AUTOPILOT_VERSION}): loop cap ${LOOP_CAP}, stop at PR.`;
+  const planBit = round?.mergedPlan
+    ? ` Planning round (${PLANNING_ROUND_VERSION}): ${round.mergedPlan.tasks.length} tasks owned` +
+      (round.mergedPlan.tiesForConnor.length ? `, ${round.mergedPlan.tiesForConnor.length} for Connor` : ", no ties") +
+      "."
+    : "";
   if (!round && !last) return `${base} Idle.`;
   if (!round) return `${base} Last: ${last!.outcome} (${last!.at.slice(11, 16)}Z).`;
   const prs = round.prUrls.length ? `; ${round.prUrls.length} PR(s)` : "";
-  return `${base} Round ${round.sprintId} · ${round.phase} · ${round.openLoops}/${LOOP_CAP} loops${prs}${round.stopReason ? ` · ${round.stopReason}` : ""}.`;
+  return `${base}${planBit} Round ${round.sprintId} · ${round.phase} · ${round.openLoops}/${LOOP_CAP} loops${prs}${round.stopReason ? ` · ${round.stopReason}` : ""}.`;
 }
 
 /**
