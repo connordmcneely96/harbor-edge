@@ -124,3 +124,25 @@ describe("wiring", () => {
     assert.match(wf, /It does not switch to the subscription/);
   });
 });
+
+import { alertOnce, answerComment, hubBridgeLine, needsYouKey } from "../src/hub.ts";
+describe("engine messages on the Bridge (T07)", () => {
+  test("one glyph, the engine and what it waits for", () => {
+    assert.deepEqual(hubBridgeLine("claude", "waiting", "Which repo?"), { glyph: "⏸", text: "Claude waits for you: Which repo?" });
+    assert.equal(hubBridgeLine("grok", "working").glyph, "🛠");
+    assert.equal(hubBridgeLine("gemini", "done").glyph, "✅");
+  });
+  test("one alert per needs-you, not per message", () => {
+    const seen: string[] = [];
+    const k = needsYouKey("inv1", "Which repo?");
+    assert.equal(alertOnce(seen, k), true);
+    seen.push(k);
+    assert.equal(alertOnce(seen, needsYouKey("inv1", " which   repo? ")), false);
+    assert.equal(alertOnce(seen, needsYouKey("inv1", "Deploy?")), true);
+  });
+  test("the answer is quoted for the engine as data", () => {
+    const c = answerComment("harbor-edge\nplease", "Connor");
+    assert.match(c, /Answer from Connor/);
+    assert.match(c, /> harbor-edge\n> please/);
+  });
+});
