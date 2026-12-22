@@ -41,6 +41,14 @@ The deployment of Rowboat's Harbor (Spaces server) and Spaces web app to Cloudfl
 - **Status back:** the build repo sends webhooks to `https://<APEX_DOMAIN>/_github/hook` (repo secret `HARBOR_WEBHOOK_SECRET`, passed to the Worker as `GITHUB_WEBHOOK_SECRET`, since GitHub refuses secret names starting with `GITHUB_`; events: Issues, Issue comments, Pull requests, Check suites, Workflow runs). Harbor verifies the HMAC signature, ignores duplicates and other repos, and posts PR opened, checks passed/failed (once per commit), merged/closed into the card's thread. A failed Claude builder run posts an alert in the digest channel. PRs are matched to cards by `Closes #<issue>` in the PR body or a `issue-<n>` branch name.
 - **One ID:** each card's Harbor ID is shown on the card, in the GOAL issue header and marker, and on every status line.
 
+## Sprint train: the dispatcher (640T, Program C)
+
+- `.github/workflows/dispatch.yml` runs `scripts/dispatch.mjs` (plain code, no model) on a merged PR, a new `ready` label, a closed issue and twice an hour. If a slot is free it starts the lowest-numbered issue labelled `ready` whose `Depends on: #…` issues are all closed as completed, and labels it `building`.
+- **Engine label, exactly one:** `engine:claude` (or none) gets the `@claude` comment that starts `claude.yml`. `engine:grok` and `engine:gemini` get a hand-off note: that engine returns one patch through Harbor, and the PR that carries it includes `Closes #<issue>`. Grok and Gemini never push, merge or deploy.
+- **Slots:** repository variable `DISPATCH_CAP` (default 4) in total; `DISPATCH_ENGINE_CAPS` (default `grok=2,gemini=2`) per engine. A merge closes the issue and frees the slot. Two failed Claude builds → `needs-human`, out of the queue.
+- **Only a person adds `ready`.** Kill switch: repository variable `DISPATCH=off`. It needs the `DISPATCH_TOKEN` secret (fine-grained, this repo only, Issues read and write); without it the run leaves a warning and does nothing.
+- It never merges, deploys or edits code. This is separate from the in-Worker sprint autopilot (`src/sprint-autopilot.ts`), which records planning rounds and claims but does not start a builder.
+
 ## Repo gateway: builds in the repo you choose (635E)
 
 - `BUILD_REPOS` (harbor.config.env) is the allowlist of repos Harbor may file build issues in. `INTAKE_GH_REPO` is always included and is the default. Harbor never pushes code; the target repo's own `claude.yml` workflow opens the PR.

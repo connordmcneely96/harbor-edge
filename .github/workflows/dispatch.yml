@@ -1,0 +1,55 @@
+# Sprint train dispatcher (runway 69 / 640T). Plain code, no model: scripts/dispatch.mjs.
+# A merge, a new `ready` label or the timer wakes it. If a slot is free and the kill switch is off, it starts the
+# next approved issue: the Claude builder (claude.yml) for engine:claude, a hand-off note for engine:grok and
+# engine:gemini. It never merges or deploys; a person does.
+#   Kill switch: repository variable DISPATCH=off.   Cap: repository variable DISPATCH_CAP (default 4).
+#   Per-engine caps: repository variable DISPATCH_ENGINE_CAPS (default "grok=2,gemini=2").
+#   Needs the DISPATCH_TOKEN secret: a fine-grained token of a person with write access, Issues read and write on
+#   this repo only. The default Actions token cannot be used, because its comments do not start other workflows.
+name: dispatch
+
+on:
+  pull_request:
+    types: [closed]
+  issues:
+    types: [labeled, closed]
+  schedule:
+    - cron: '23,53 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dispatch
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    # A closed PR only counts when it merged; a label only when it is `ready`.
+    if: |
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.merged == true) ||
+      (github.event_name == 'issues' && (github.event.action == 'closed' || github.event.label.name == 'ready'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      HAS_TOKEN: ${{ secrets.DISPATCH_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: No dispatch token yet
+        if: env.HAS_TOKEN != 'true'
+        run: echo "::warning title=Dispatcher idle::No DISPATCH_TOKEN secret, so nothing was dispatched. See the header of .github/workflows/dispatch.yml."
+      - name: Dispatch the next approved sprint
+        if: env.HAS_TOKEN == 'true'
+        env:
+          DISPATCH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}
+          DISPATCH: ${{ vars.DISPATCH }}
+          DISPATCH_CAP: ${{ vars.DISPATCH_CAP }}
+          DISPATCH_ENGINE_CAPS: ${{ vars.DISPATCH_ENGINE_CAPS }}
+        run: node scripts/dispatch.mjs
