@@ -1952,6 +1952,7 @@ cat > src/intake.ts <<'HARBOR_EOF'
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
 import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
+import { needsHumanAlert, needsHumanCard, needsHumanKey, stallAlert, stallKey, stalledBuilds } from "./stall";
 import { engineMember, handoffBlock, trainEngine, trainKey, trainPost, type TrainMember } from "./train";
 import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
@@ -2460,6 +2461,7 @@ export class IntakeBrain extends DurableObject<Env> {
     if (queued.includes("autopilot") && !queued.some((j) => j === "daily" || j === "weekly")) {
       await this.autopilotSweep().catch((err) => console.error(JSON.stringify({ msg: "autopilot sweep failed", error: String(err).slice(0, 200) })));
     }
+    if (this.env.INTAKE_GH_TOKEN) await this.stallSweep().catch((err) => console.error(JSON.stringify({ msg: "stall sweep failed", error: String(err).slice(0, 200) })));
     const jobs = queued.filter((j) => j !== "hub" && j !== "autopilot" && j !== "inbox");
     if (!jobs.length) return;
     const paused = await this.paused();
@@ -4671,7 +4673,15 @@ export class IntakeBrain extends DurableObject<Env> {
       return "ok";
     }
 
-    if (event === "issues" && payload.action === "labeled") return this.trainNote(repo, payload);
+    if (event === "issues" && payload.action === "labeled") {
+      const card = needsHumanCard(payload); // T13 (src/stall.ts): the dispatcher's needs-human label, read not counted
+      if (card && !(await this.ctx.storage.get(needsHumanKey(repo, card.number)))) {
+        await this.ctx.storage.put(needsHumanKey(repo, card.number), Date.now());
+        await this.alert(needsHumanAlert(card)).catch(() => []);
+        return "needs-human";
+      }
+      return this.trainNote(repo, payload);
+    }
 
     if (event === "issues" && payload.action === "closed") {
       const issue = payload.issue as { number: number; html_url: string; state_reason?: string | null };
@@ -4683,6 +4693,18 @@ export class IntakeBrain extends DurableObject<Env> {
       return "ok";
     }
     return "ignored";
+  }
+
+  /** T13 (src/stall.ts): a `building` issue with no news raises one alert per stall. */
+  private async stallSweep(): Promise<void> {
+    const repo = this.env.INTAKE_GH_REPO || "connordmcneely96/Nexus-Prime-AI-OS";
+    const issues = (await this.gh("GET", `/repos/${repo}/issues?state=open&labels=building&per_page=50`)) as Array<Record<string, any>>;
+    for (const i of stalledBuilds(issues, Date.now())) {
+      const key = stallKey(repo, i);
+      if (await this.ctx.storage.get(key)) continue;
+      await this.ctx.storage.put(key, Date.now());
+      await this.alert(stallAlert(i, Date.now())).catch(() => []);
+    }
   }
 
   /** T01 (src/train.ts): a train issue turned `building` with a grok/gemini engine label → one mention in the team Space. */
@@ -6316,6 +6338,62 @@ export async function drain(sql: InboxSql, kind: InboxKind, worker: string, run:
     }
   }
   return done;
+}
+HARBOR_EOF
+cat > src/stall.ts <<'HARBOR_EOF'
+/**
+ * T13 · Stall alerts and a rerun limit (runway 35).
+ *
+ * A build with no news raises one alert; a build that keeps failing is a needs-human card.
+ * The dispatcher (scripts/dispatch.mjs) already labels an issue `needs-human` after two failed builds.
+ * This file only READS that label; it keeps no second failure counter. Pure decisions only:
+ * IntakeBrain (src/intake.ts) fetches the issues, sends the alerts and keeps the once-per-stall record.
+ */
+
+export const STALL_MS = 3 * 60 * 60 * 1000; // a `building` issue quiet this long is stalled
+
+export interface StallIssue { number: number; title: string; url: string; updatedAt: string }
+
+const labelNames = (labels: unknown): string[] =>
+  (Array.isArray(labels) ? labels : []).map((l) => String((typeof l === "string" ? l : (l as { name?: unknown })?.name) ?? "").toLowerCase());
+
+const toIssue = (i: Record<string, any>): StallIssue => ({
+  number: i.number, title: String(i.title ?? ""), url: String(i.html_url ?? ""), updatedAt: String(i.updated_at ?? ""),
+});
+
+/** Open issues (not PRs) labelled `building`, not `needs-human`, with no news for `quietMs`. */
+export function stalledBuilds(issues: Array<Record<string, any>>, now: number, quietMs = STALL_MS): StallIssue[] {
+  return (Array.isArray(issues) ? issues : []).filter((i) => {
+    if (!i || typeof i.number !== "number" || i.pull_request || (i.state && i.state !== "open")) return false;
+    const names = labelNames(i.labels);
+    if (!names.includes("building") || names.includes("needs-human")) return false; // needs-human is its own card
+    const at = Date.parse(String(i.updated_at ?? ""));
+    return Number.isFinite(at) && now - at >= quietMs;
+  }).map(toIssue);
+}
+
+/** The issue behind an `issues` `labeled` webhook that just added `needs-human`, or null. */
+export function needsHumanCard(payload: Record<string, any>): StallIssue | null {
+  if (payload?.action !== "labeled" || String(payload.label?.name ?? "").toLowerCase() !== "needs-human") return null;
+  const i = payload.issue as Record<string, any> | undefined;
+  if (!i || typeof i.number !== "number" || i.pull_request || i.state === "closed") return null;
+  return toIssue(i);
+}
+
+/** One alert per stall: the key holds the issue's last-update time, so fresh news starts a new stall. */
+export const stallKey = (repo: string, i: StallIssue) => `stall:${repo.toLowerCase()}#${i.number}@${i.updatedAt}`;
+/** One card per issue: needs-human is read from the label, not counted. */
+export const needsHumanKey = (repo: string, n: number) => `needs-human:${repo.toLowerCase()}#${n}`;
+
+const oneLine = (s: string) => s.replace(/\s+/g, " ").trim();
+
+export function stallAlert(i: StallIssue, now: number) {
+  const hours = Math.max(1, Math.floor((now - Date.parse(i.updatedAt)) / 3_600_000));
+  return { level: "high" as const, title: `Build quiet for ${hours}h: #${i.number}`, body: `${oneLine(i.title)} is building but has had no news. Open the issue.`, url: i.url };
+}
+
+export function needsHumanAlert(i: StallIssue) {
+  return { level: "high" as const, title: `Needs a person: #${i.number}`, body: `${oneLine(i.title)} failed twice and left the queue. Remove needs-human and add ready to try again.`, url: i.url };
 }
 HARBOR_EOF
 cat > src/train.ts <<'HARBOR_EOF'

@@ -48,6 +48,7 @@
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
 import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
+import { needsHumanAlert, needsHumanCard, needsHumanKey, stallAlert, stallKey, stalledBuilds } from "./stall";
 import { engineMember, handoffBlock, trainEngine, trainKey, trainPost, type TrainMember } from "./train";
 import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
@@ -556,6 +557,7 @@ export class IntakeBrain extends DurableObject<Env> {
     if (queued.includes("autopilot") && !queued.some((j) => j === "daily" || j === "weekly")) {
       await this.autopilotSweep().catch((err) => console.error(JSON.stringify({ msg: "autopilot sweep failed", error: String(err).slice(0, 200) })));
     }
+    if (this.env.INTAKE_GH_TOKEN) await this.stallSweep().catch((err) => console.error(JSON.stringify({ msg: "stall sweep failed", error: String(err).slice(0, 200) })));
     const jobs = queued.filter((j) => j !== "hub" && j !== "autopilot" && j !== "inbox");
     if (!jobs.length) return;
     const paused = await this.paused();
@@ -2767,7 +2769,15 @@ export class IntakeBrain extends DurableObject<Env> {
       return "ok";
     }
 
-    if (event === "issues" && payload.action === "labeled") return this.trainNote(repo, payload);
+    if (event === "issues" && payload.action === "labeled") {
+      const card = needsHumanCard(payload); // T13 (src/stall.ts): the dispatcher's needs-human label, read not counted
+      if (card && !(await this.ctx.storage.get(needsHumanKey(repo, card.number)))) {
+        await this.ctx.storage.put(needsHumanKey(repo, card.number), Date.now());
+        await this.alert(needsHumanAlert(card)).catch(() => []);
+        return "needs-human";
+      }
+      return this.trainNote(repo, payload);
+    }
 
     if (event === "issues" && payload.action === "closed") {
       const issue = payload.issue as { number: number; html_url: string; state_reason?: string | null };
@@ -2779,6 +2789,18 @@ export class IntakeBrain extends DurableObject<Env> {
       return "ok";
     }
     return "ignored";
+  }
+
+  /** T13 (src/stall.ts): a `building` issue with no news raises one alert per stall. */
+  private async stallSweep(): Promise<void> {
+    const repo = this.env.INTAKE_GH_REPO || "connordmcneely96/Nexus-Prime-AI-OS";
+    const issues = (await this.gh("GET", `/repos/${repo}/issues?state=open&labels=building&per_page=50`)) as Array<Record<string, any>>;
+    for (const i of stalledBuilds(issues, Date.now())) {
+      const key = stallKey(repo, i);
+      if (await this.ctx.storage.get(key)) continue;
+      await this.ctx.storage.put(key, Date.now());
+      await this.alert(stallAlert(i, Date.now())).catch(() => []);
+    }
   }
 
   /** T01 (src/train.ts): a train issue turned `building` with a grok/gemini engine label → one mention in the team Space. */
