@@ -763,3 +763,35 @@ export function withAppServers(servers: McpServer[], env: AppsEnv): McpServer[] 
   const url = orbitMcpUrl(env);
   return url && !servers.some((x) => x.name === "orbit") ? [...servers, { name: "orbit", url }] : servers;
 }
+
+// ── T12 · Connector health (runway 78) ───────────────────────────────────────
+// Harbor cannot see inside Grok or Gemini. It judges only what it holds: the last post the seat made here,
+// and the last mention left unanswered. It never claims a sign-in failed; it says "no answer since <time>".
+
+/** A mention with no answer after this long makes a seat "not connected". */
+export const SEAT_QUIET_MS = 6 * 3_600_000;
+export type SeatId = "grok" | "gemini";
+export const SEATS: SeatId[] = ["grok", "gemini"];
+export interface SeatRecord { mention: { at: number; issue?: number } | null; post: { at: number } | null }
+export interface SeatHealth { id: SeatId; ok: boolean; since: string | null; line: string }
+
+const seatName = (id: SeatId) => id[0]!.toUpperCase() + id.slice(1);
+const stamp = (ms: number) => new Date(ms).toISOString().slice(0, 16).replace("T", " ") + "Z";
+
+/** One seat's state. Quiet = a mention nobody answered (no post since) for longer than SEAT_QUIET_MS. */
+export function seatHealth(id: SeatId, rec: SeatRecord, now: number, quietMs = SEAT_QUIET_MS): SeatHealth {
+  const m = rec.mention;
+  const answered = !!m && !!rec.post && rec.post.at >= m.at;
+  if (m && !answered && now - m.at >= quietMs) {
+    const t = stamp(m.at);
+    return { id, ok: false, since: new Date(m.at).toISOString(), line: `${seatName(id)}: not connected — no answer since ${t}${m.issue ? ` (asked about #${m.issue})` : ""}.` };
+  }
+  if (m && !answered) return { id, ok: true, since: null, line: `${seatName(id)}: asked at ${stamp(m.at)}, waiting for an answer.` };
+  return { id, ok: true, since: null, line: rec.post ? `${seatName(id)}: last post ${stamp(rec.post.at)}.` : `${seatName(id)}: nothing asked yet.` };
+}
+
+/** The Bridge's one line naming every quiet seat, or null when none is. */
+export function seatsLine(seats: SeatHealth[]): string | null {
+  const bad = seats.filter((s) => !s.ok);
+  return bad.length ? bad.map((s) => s.line).join(" ") : null;
+}
