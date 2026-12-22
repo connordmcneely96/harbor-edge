@@ -6448,7 +6448,7 @@ export function trainEngine(payload: Record<string, any>): { engine: TrainEngine
   const added = String(payload.label?.name ?? "").toLowerCase();
   if (added !== "building" && !added.startsWith("engine:")) return null;
   const names = labelNames(issue.labels);
-  if (!names.includes("building")) return null;
+  if (!names.includes("building") || names.includes("started:github")) return null; // already started on GitHub (scripts/dispatch.mjs)
   const engines = ENGINES.filter((e) => names.includes(`engine:${e}`));
   if (engines.length !== 1) return null;
   return { engine: engines[0]!, issue: { number: issue.number, title: String(issue.title ?? ""), url: String(issue.html_url ?? "") } };

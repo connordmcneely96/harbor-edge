@@ -2,7 +2,7 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { MARK, DEFAULT_CAP, dependsOn, dispatchBody, engineCaps, engineOf, plan } from "../scripts/dispatch.mjs";
+import { MARK, DEFAULT_CAP, dependsOn, dispatchBody, engineCaps, engineOf, grokTrigger, plan } from "../scripts/dispatch.mjs";
 
 const issue = (number, labels, body = "", comments = []) => ({ number, labels, body, comments });
 const sent = { user: "connordmcneely96", body: `${MARK}\n@claude run this GOAL` };
@@ -77,6 +77,23 @@ describe("dispatcher: one engine per issue", () => {
     }
     // A Grok or Gemini slot is never "retried" by mentioning the Claude builder.
     assert.deepEqual(plan({ issues: [issue(1, ["ready", "building", "engine:grok"], "", [sent, failed])] }), []);
+  });
+});
+
+describe("dispatcher: Grok started on GitHub", () => {
+  test("off unless the variable holds a plain @name, and never @claude", () => {
+    assert.equal(grokTrigger("@cursor"), "@cursor");
+    assert.equal(grokTrigger(" @build "), "@build");
+    for (const bad of [undefined, "", "cursor", "@cursor do it", "@claude", "@Claude", "@a\n@claude"]) assert.equal(grokTrigger(bad), "", String(bad));
+  });
+  test("with a trigger Grok opens its own pull request; without one nothing changes; Gemini never gets it", () => {
+    const b = dispatchBody({ number: 157 }, 1, "grok", "@cursor");
+    assert.match(b, /^<!-- harbor-dispatch -->\n@cursor build this issue/);
+    assert.match(b, /Closes #157/);
+    assert.match(b, /Never merge or deploy/);
+    assert.doesNotMatch(b, /@claude/i);
+    assert.match(dispatchBody({ number: 157 }, 1, "grok"), /one patch through Harbor/);
+    assert.match(dispatchBody({ number: 158 }, 1, "gemini", "@cursor"), /one patch through Harbor/);
   });
 });
 
