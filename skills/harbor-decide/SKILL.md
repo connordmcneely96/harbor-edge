@@ -38,7 +38,7 @@ save / intake → card in digest
 
 - `BUILD_REPOS` is the only place issues may be filed; `INTAKE_GH_REPO` is always included.
 - Lane caps (`MAX_OPEN_PER_LANE`): extra approved cards wait as `queued`.
-- Sprint autopilot (640T) + planning round (640P): a free build slot may start the next ready sprint's planning round (one prompt → every seated engine → merged owned plan in the project chat); engines claim under loop cap 4 and **stop at the PR** — a person still merges.
+- Sprint autopilot (640T) + split and tag (640H) + planning round (640P): a free build slot may split an approved idea into tasks tagged scout/digest/research/spec/code/check (shown in the hub), then run the planning round (one prompt → every seated engine → merged owned plan in the project chat); engines claim under loop cap 4 and **stop at the PR** — a person still merges.
 - Unreadable sources never become cards (unless YouTube, or the saver left a real note).
 - Private-space saves stay in that space; team data never goes to Gemini (`NO_TRAINING` / `assertDataRule`).
 - Spec gate failures (hard) mean no Approve — only Revise or Drop.

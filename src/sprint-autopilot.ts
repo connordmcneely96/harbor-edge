@@ -1,12 +1,14 @@
 /**
- * 640T · Sprint autopilot (runway item 69) + 640P · Planning round (runway item 60).
+ * 640T · Sprint autopilot (runway item 69) + 640P · Planning round (runway item 60)
+ * + 640H · Split and tag (runway item 61).
  *
  * When a build slot is free, the dispatcher hands the next ready sprint to the hub's
  * planning round (item 60). One prompt goes to every seated engine (Gemini, Claude, Grok);
  * each returns a short plan and the tasks it wants. Code merges the plans; ties go to the
- * routing table or to Connor. Split and tag by lane (item 61), claim within lanes under a
- * time lease (item 62), research and build inside the loop cap / lanes / budget Connor set,
- * and stop at the pull request. A person merges. Never deploys.
+ * routing table or to Connor. An approved idea is split and tagged scout/digest/research/
+ * spec/code/check (item 61), then claim within lanes under a time lease (item 62), research
+ * and build inside the loop cap / lanes / budget Connor set, and stop at the pull request.
+ * A person merges. Never deploys.
  *
  * Pure decisions live here; IntakeBrain (src/intake.ts) makes the calls. Atlas patterns
  * folded into this slice: queue across bots, claim-by-lane with time limits, stop at PR,
@@ -18,6 +20,9 @@ export const AUTOPILOT_VERSION = "sprint-autopilot-v1";
 /** 640P / item 60: one prompt → every seated engine → one merged plan with every task owned. */
 export const PLANNING_ROUND_VERSION = "planning-round-v1";
 
+/** 640H / item 61: an approved idea becomes tasks tagged scout…check in the hub. */
+export const SPLIT_AND_TAG_VERSION = "split-and-tag-v1";
+
 /** 15 Dec ruling: at most this many concurrent claim/build loops per planning round. */
 export const LOOP_CAP = 4;
 
@@ -28,14 +33,36 @@ export type EngineId = "gemini" | "claude" | "grok";
 /** Connor decides ties the routing table cannot break (640P). */
 export type OwnerId = EngineId | "connor";
 export type Lane = "engine" | "ui";
-export type TaskKind = "plan" | "research" | "build";
+/**
+ * 640H runway tags on every split task (item 61).
+ * Engines still claim by ClaimRole (plan/research/build); see TAG_TO_ROLE.
+ */
+export type TaskKind = "scout" | "digest" | "research" | "spec" | "code" | "check";
+/** Engine claim specialty (items 60/62): maps onto groups of TaskKind tags. */
+export type ClaimRole = "plan" | "research" | "build";
 export type Moscow = "Must" | "Should" | "Could";
 export type OwnershipSource = "sole" | "majority" | "routing" | "connor" | "fork";
+
+/** Ordered pipeline for one approved idea / story (640H). */
+export const TASK_TAGS: readonly TaskKind[] = ["scout", "digest", "research", "spec", "code", "check"];
+
+/**
+ * Map runway tags → claim roles so seated engines (plan/research/build specialties) keep
+ * working after the item-61 tag rename.
+ */
+export const TAG_TO_ROLE: Record<TaskKind, ClaimRole> = {
+  scout: "plan",
+  digest: "plan",
+  spec: "plan",
+  research: "research",
+  code: "build",
+  check: "build",
+};
 
 export interface EngineSeat {
   id: EngineId;
   lanes: Lane[];
-  specialty: TaskKind;
+  specialty: ClaimRole;
 }
 
 /** Seated engines for the hub planning round (item 60). */
@@ -47,13 +74,18 @@ export const SEATED_ENGINES: EngineSeat[] = [
 
 /**
  * Routing table for ownership ties (640P). Prefer the engine whose specialty matches the
- * task kind — Atlas `/fork`: try the approach the table names when engines disagree.
+ * task's claim role — Atlas `/fork`: try the approach the table names when engines disagree.
  */
-export const ROUTING_TABLE: Record<TaskKind, EngineId> = {
+export const ROUTING_TABLE: Record<ClaimRole, EngineId> = {
   plan: "grok",
   research: "gemini",
   build: "claude",
 };
+
+/** Preferred owner for a tagged task (role → routing table). */
+export function preferredOwner(kind: TaskKind): EngineId {
+  return ROUTING_TABLE[TAG_TO_ROLE[kind]];
+}
 
 export interface SprintStory {
   id: string;
@@ -163,16 +195,16 @@ export function nextReadySprint(sprints: ReadySprint[], activeSprintId: string |
 }
 
 /**
- * Item 61 · Split and tag: each story becomes plan → research → build tasks,
- * tagged with the story's lane so claim-within-lanes can match engines.
+ * Item 61 · Split and tag (640H): each story becomes scout → digest → research →
+ * spec → code → check, tagged with the story's lane so claim-within-lanes can match
+ * engines via TAG_TO_ROLE. Proof: one approved idea shows as tagged tasks in the hub.
  */
 export function splitAndTag(sprint: ReadySprint): TaggedTask[] {
   const order: Record<Moscow, number> = { Must: 0, Should: 1, Could: 2 };
   const stories = [...sprint.stories].sort((a, b) => order[a.moscow] - order[b.moscow] || a.id.localeCompare(b.id));
-  const kinds: TaskKind[] = ["plan", "research", "build"];
   const out: TaggedTask[] = [];
   for (const story of stories) {
-    for (const kind of kinds) {
+    for (const kind of TASK_TAGS) {
       out.push({
         id: `${story.id}:${kind}`,
         sprintId: sprint.id,
@@ -184,6 +216,88 @@ export function splitAndTag(sprint: ReadySprint): TaggedTask[] {
     }
   }
   return out;
+}
+
+/** One approved idea / merged-plan backlog → tagged tasks; stops at tags (no claim/merge/deploy). */
+export interface SplitAndTagResult {
+  version: typeof SPLIT_AND_TAG_VERSION;
+  idea: string;
+  sprintId: string;
+  tasks: TaggedTask[];
+  tags: readonly TaskKind[];
+  loopCap: number;
+  /** Item 61 stops here. Planning (60) / claim (62) / autopilot (69) may continue after. */
+  stop: "tagged_tasks";
+}
+
+/**
+ * Proof helper (640H): one approved idea → tagged tasks in hub shape.
+ * Uses a synthetic single-story sprint when no sprint is supplied.
+ */
+export function splitAndTagIdea(
+  idea: string,
+  opts: { sprint?: ReadySprint | null; stories?: SprintStory[]; loopCap?: number } = {},
+): SplitAndTagResult {
+  const sprint: ReadySprint = opts.sprint ?? {
+    id: "idea",
+    title: idea.slice(0, 80) || "idea",
+    ready: true,
+    stories: opts.stories?.length
+      ? opts.stories
+      : [{ id: "idea:1", title: idea.slice(0, 120) || "idea", lane: "engine", moscow: "Must" }],
+  };
+  const tasks = splitAndTag(sprint);
+  return {
+    version: SPLIT_AND_TAG_VERSION,
+    idea: idea.trim() || sprint.title,
+    sprintId: sprint.id,
+    tasks,
+    tags: TASK_TAGS,
+    loopCap: opts.loopCap ?? LOOP_CAP,
+    stop: "tagged_tasks",
+  };
+}
+
+/** Whether split/tag produced a complete tagged backlog and stops short of merge/deploy (640H). */
+export function stoppedAtTaggedTasks(result: SplitAndTagResult | null | undefined): boolean {
+  return !!result
+    && result.stop === "tagged_tasks"
+    && result.tasks.length > 0
+    && result.tasks.every((t) => (TASK_TAGS as readonly string[]).includes(t.kind))
+    && mayMergeOrDeploy() === false;
+}
+
+/** Snapshot of a live round's tagged backlog for status / chat (640H). */
+export function taggedSnapshotFromRound(round: PlanningRound, idea?: string): SplitAndTagResult | null {
+  if (!round.tasks.length) return null;
+  return {
+    version: SPLIT_AND_TAG_VERSION,
+    idea: idea ?? round.sprintId,
+    sprintId: round.sprintId,
+    tasks: round.tasks,
+    tags: TASK_TAGS,
+    loopCap: LOOP_CAP,
+    stop: "tagged_tasks",
+  };
+}
+
+/** Project-chat / status body: tagged tasks for one approved idea (640H proof). */
+export function formatTaggedTasks(result: SplitAndTagResult): string {
+  const byTag = TASK_TAGS.map((tag) => {
+    const rows = result.tasks.filter((t) => t.kind === tag);
+    if (!rows.length) return `- **${tag}:** _(none)_`;
+    return `- **${tag}:** ${rows.map((t) => `${t.title} · ${t.lane}`).join("; ")}`;
+  });
+  return [
+    `🏷️ **Split and tag** (${result.version}) — stop at tagged tasks · loop cap ${result.loopCap}`,
+    "",
+    `Idea: ${result.idea}`,
+    "",
+    "### Tagged tasks",
+    ...byTag,
+    "",
+    `_Tags: ${TASK_TAGS.join(", ")}. Harbor never merges or deploys from this step._`,
+  ].join("\n");
 }
 
 /** One shared planning prompt for every seated engine (640P). */
@@ -209,7 +323,7 @@ export function planningPrompt(idea: string, sprint?: ReadySprint | null): strin
  */
 export function seatEnginePlan(engine: EngineSeat, prompt: string, backlog: TaggedTask[]): EnginePlan {
   const wants = backlog
-    .filter((t) => t.kind === engine.specialty && engine.lanes.includes(t.lane))
+    .filter((t) => TAG_TO_ROLE[t.kind] === engine.specialty && engine.lanes.includes(t.lane))
     .map((t) => t.id);
   const focus = wants.length ? wants.map((id) => backlog.find((t) => t.id === id)!.title).slice(0, 3).join("; ") : "no matching tasks in my lanes";
   return {
@@ -257,21 +371,21 @@ export function mergeEnginePlans(
     }
   }
 
-  // `/fork`: when two+ engines summarize different specialties for the same story, prefer routing.
-  const approachByStory = new Map<string, Set<TaskKind>>();
+  // `/fork`: when two+ engines summarize different claim roles for the same story, prefer routing.
+  const approachByStory = new Map<string, Set<ClaimRole>>();
   for (const plan of enginePlans) {
     for (const id of plan.wants) {
       const task = backlog.find((t) => t.id === id);
       if (!task) continue;
       if (!approachByStory.has(task.storyId)) approachByStory.set(task.storyId, new Set());
-      approachByStory.get(task.storyId)!.add(task.kind);
+      approachByStory.get(task.storyId)!.add(TAG_TO_ROLE[task.kind]);
     }
   }
 
   const tiesForConnor: string[] = [];
   const tasks: OwnedTask[] = backlog.map((t) => {
     const claimants = [...(claimantsByTask.get(t.id) ?? [])];
-    const preferred = ROUTING_TABLE[t.kind];
+    const preferred = preferredOwner(t.kind);
     const forked = (approachByStory.get(t.storyId)?.size ?? 0) > 1;
 
     let owner: OwnerId;
@@ -319,13 +433,15 @@ export function mergeEnginePlans(
 
 /** Project-chat / status body: one merged plan with every task owned (640P proof). */
 export function formatMergedPlan(plan: MergedPlan): string {
-  const owned = plan.tasks.map((t) => `- **${t.owner}** ← ${t.title} (${t.source}${t.claimants.length ? `; wanted by ${t.claimants.join(",")}` : ""})`);
+  const owned = plan.tasks.map((t) => `- **${t.owner}** ← \`${t.kind}\` ${t.title} (${t.source}${t.claimants.length ? `; wanted by ${t.claimants.join(",")}` : ""})`);
   const engines = plan.enginePlans.map((p) => `- **${p.engine}:** ${p.summary} · wants ${p.wants.length}`);
+  const tagCounts = TASK_TAGS.map((tag) => `${tag} ${plan.tasks.filter((t) => t.kind === tag).length}`).join(", ");
   const ties = plan.tiesForConnor.length
     ? `\nTies for Connor: ${plan.tiesForConnor.join(", ")}`
     : "\nNo open ties.";
   return [
     `📋 **Planning round** (${plan.version}) — stop at plan · loop cap ${plan.loopCap}`,
+    `🏷️ **Split and tag** (${SPLIT_AND_TAG_VERSION}): ${tagCounts}`,
     "",
     plan.prompt.split("\n")[1] ?? plan.prompt.slice(0, 120),
     "",
@@ -436,10 +552,10 @@ export function claimWithinLanes(
     if (fresh.length >= room) break;
     if (live.some((c) => c.engine === engine.id) || fresh.some((c) => c.engine === engine.id)) continue;
     const owned = round.tasks.find(
-      (t) => !claimedIds.has(t.id) && t.owner === engine.id && t.kind === engine.specialty && engine.lanes.includes(t.lane),
+      (t) => !claimedIds.has(t.id) && t.owner === engine.id && TAG_TO_ROLE[t.kind] === engine.specialty && engine.lanes.includes(t.lane),
     );
     const task = owned
-      ?? round.tasks.find((t) => !claimedIds.has(t.id) && t.kind === engine.specialty && engine.lanes.includes(t.lane) && (!t.owner || t.owner === engine.id || !isEngineId(t.owner)));
+      ?? round.tasks.find((t) => !claimedIds.has(t.id) && TAG_TO_ROLE[t.kind] === engine.specialty && engine.lanes.includes(t.lane) && (!t.owner || t.owner === engine.id || !isEngineId(t.owner)));
     if (!task) continue;
     const claim: Claim = { taskId: task.id, engine: engine.id, lane: task.lane, claimedAt: now, expiresAt: now + CLAIM_TTL_MS };
     fresh.push(claim);
@@ -461,7 +577,8 @@ export function claimWithinLanes(
  */
 export function recordPullRequest(round: PlanningRound, prUrl: string, now: number): PlanningRound {
   const urls = round.prUrls.includes(prUrl) ? round.prUrls : [...round.prUrls, prUrl];
-  const buildTasks = round.tasks.filter((t) => t.kind === "build");
+  // Item 61: `code` is the build-equivalent tag; one PR per code task ends the round.
+  const buildTasks = round.tasks.filter((t) => t.kind === "code");
   const done = buildTasks.length > 0 && urls.length >= buildTasks.length;
   return {
     ...round,
@@ -543,6 +660,9 @@ export function autopilotTick(input: AutopilotTickInput): AutopilotAction {
 /** One-line status for "@LLD Agent status" and /_intake/status. */
 export function autopilotStatusLine(round: PlanningRound | null, last?: { at: string; outcome: string } | null): string {
   const base = `Sprint autopilot (${AUTOPILOT_VERSION}): loop cap ${LOOP_CAP}, stop at PR.`;
+  const tagBit = round?.tasks.length
+    ? ` Split and tag (${SPLIT_AND_TAG_VERSION}): ${round.tasks.length} tagged (${TASK_TAGS.join("/")}).`
+    : "";
   const planBit = round?.mergedPlan
     ? ` Planning round (${PLANNING_ROUND_VERSION}): ${round.mergedPlan.tasks.length} tasks owned` +
       (round.mergedPlan.tiesForConnor.length ? `, ${round.mergedPlan.tiesForConnor.length} for Connor` : ", no ties") +
@@ -551,7 +671,7 @@ export function autopilotStatusLine(round: PlanningRound | null, last?: { at: st
   if (!round && !last) return `${base} Idle.`;
   if (!round) return `${base} Last: ${last!.outcome} (${last!.at.slice(11, 16)}Z).`;
   const prs = round.prUrls.length ? `; ${round.prUrls.length} PR(s)` : "";
-  return `${base}${planBit} Round ${round.sprintId} · ${round.phase} · ${round.openLoops}/${LOOP_CAP} loops${prs}${round.stopReason ? ` · ${round.stopReason}` : ""}.`;
+  return `${base}${tagBit}${planBit} Round ${round.sprintId} · ${round.phase} · ${round.openLoops}/${LOOP_CAP} loops${prs}${round.stopReason ? ` · ${round.stopReason}` : ""}.`;
 }
 
 /**
