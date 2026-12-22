@@ -768,12 +768,18 @@ export function withAppServers(servers: McpServer[], env: AppsEnv): McpServer[] 
 // Harbor cannot see inside Grok or Gemini. It judges only what it holds: the last post the seat made here,
 // and the last mention left unanswered. It never claims a sign-in failed; it says "no answer since <time>".
 
-/** A mention with no answer after this long makes a seat "not connected". */
-export const SEAT_QUIET_MS = 6 * 3_600_000;
+/** A mention with no answer after this long makes a seat "not connected". Longer than a night: Grok checks 08:00 to 22:00 Central. */
+export const SEAT_QUIET_MS = 12 * 3_600_000;
 export type SeatId = "grok" | "gemini";
 export const SEATS: SeatId[] = ["grok", "gemini"];
-export interface SeatRecord { mention: { at: number; issue?: number } | null; post: { at: number } | null }
+export interface SeatRecord { mention: { at: number; issue?: number; member?: string; space?: string; root?: string } | null; post: { at: number } | null }
 export interface SeatHealth { id: SeatId; ok: boolean; since: string | null; line: string }
+
+/** What to remember when Harbor asks again: an older ask nobody answered keeps its time, so new asks can't hide a silent seat. */
+export function nextMention(prev: SeatRecord, asked: NonNullable<SeatRecord["mention"]>): NonNullable<SeatRecord["mention"]> {
+  const open = prev.mention && !(prev.post && prev.post.at >= prev.mention.at);
+  return open ? prev.mention! : asked;
+}
 
 const seatName = (id: SeatId) => id[0]!.toUpperCase() + id.slice(1);
 const stamp = (ms: number) => new Date(ms).toISOString().slice(0, 16).replace("T", " ") + "Z";

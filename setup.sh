@@ -1866,12 +1866,18 @@ export function withAppServers(servers: McpServer[], env: AppsEnv): McpServer[] 
 // Harbor cannot see inside Grok or Gemini. It judges only what it holds: the last post the seat made here,
 // and the last mention left unanswered. It never claims a sign-in failed; it says "no answer since <time>".
 
-/** A mention with no answer after this long makes a seat "not connected". */
-export const SEAT_QUIET_MS = 6 * 3_600_000;
+/** A mention with no answer after this long makes a seat "not connected". Longer than a night: Grok checks 08:00 to 22:00 Central. */
+export const SEAT_QUIET_MS = 12 * 3_600_000;
 export type SeatId = "grok" | "gemini";
 export const SEATS: SeatId[] = ["grok", "gemini"];
-export interface SeatRecord { mention: { at: number; issue?: number } | null; post: { at: number } | null }
+export interface SeatRecord { mention: { at: number; issue?: number; member?: string; space?: string; root?: string } | null; post: { at: number } | null }
 export interface SeatHealth { id: SeatId; ok: boolean; since: string | null; line: string }
+
+/** What to remember when Harbor asks again: an older ask nobody answered keeps its time, so new asks can't hide a silent seat. */
+export function nextMention(prev: SeatRecord, asked: NonNullable<SeatRecord["mention"]>): NonNullable<SeatRecord["mention"]> {
+  const open = prev.mention && !(prev.post && prev.post.at >= prev.mention.at);
+  return open ? prev.mention! : asked;
+}
 
 const seatName = (id: SeatId) => id[0]!.toUpperCase() + id.slice(1);
 const stamp = (ms: number) => new Date(ms).toISOString().slice(0, 16).replace("T", " ") + "Z";
@@ -1944,7 +1950,7 @@ cat > src/intake.ts <<'HARBOR_EOF'
  * that trains on prompts. Each agent has a weekly spend cap (AGENT_WEEKLY_USD).
  */
 import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
-import { SEATS, seatHealth, seatsLine, type SeatRecord } from "./agent";
+import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
 import { engineMember, trainEngine, trainKey, trainPost, type TrainMember } from "./train";
 import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
@@ -3900,7 +3906,7 @@ export class IntakeBrain extends DurableObject<Env> {
         const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; displayName: string }[] };
         const who = members.find((m) => m.id === inv.trigger.authorId)?.displayName ?? "someone";
         const found = extractPatch(inv.trigger.body);
-        const seat = found ? engineOf(who, inv.trigger.body) : null;
+        const seat = engineOf(who, ""); // the author only: a person writing "Grok" is not Grok
         if (seat) await this.ctx.storage.put(`seat:${seat}:post`, { at: Date.now() }); // T12: the seat answered
         if (found) {
           // T02: a patch is public text in a public repo, so never from a private Space or DM; and never one that touches protected files.
@@ -3976,12 +3982,22 @@ export class IntakeBrain extends DurableObject<Env> {
     return now && hubProgress(issue, null, now).state === "working" ? need : null;
   }
 
+  /** T12: what Harbor holds on a seat. Before a seat is called silent, its hand-off thread is read: Grok and Gemini post over MCP, which passes no other hook. */
+  private async seatRecord(id: SeatId, look = false): Promise<SeatRecord> {
+    const mention = (await this.ctx.storage.get<SeatRecord["mention"]>(`seat:${id}:mention`)) ?? null;
+    const post = (await this.ctx.storage.get<SeatRecord["post"]>(`seat:${id}:post`)) ?? null;
+    const silent = mention && !(post && post.at >= mention.at) && Date.now() - mention.at >= SEAT_QUIET_MS;
+    if (!look || !silent || !mention.root || !mention.member) return { mention, post };
+    const page = (await this.harbor("GET", `/v1/spaces/${mention.space}/threads/${mention.root}?limit=200`).catch(() => null)) as { messages?: Msg[] } | null;
+    if (!page?.messages?.some((m) => m.author.memberId === mention.member)) return { mention, post };
+    const seen = { at: Date.now() };
+    await this.ctx.storage.put(`seat:${id}:post`, seen);
+    return { mention, post: seen };
+  }
+
   /** T12: Grok and Gemini judged only by what Harbor holds (last post, last unanswered mention). */
   private async seatReport(): Promise<{ line: string | null; seats: ReturnType<typeof seatHealth>[]; source: string }> {
-    const seats = await Promise.all(SEATS.map(async (id) => seatHealth(id, {
-      mention: (await this.ctx.storage.get<SeatRecord["mention"]>(`seat:${id}:mention`)) ?? null,
-      post: (await this.ctx.storage.get<SeatRecord["post"]>(`seat:${id}:post`)) ?? null,
-    }, Date.now())));
+    const seats = await Promise.all(SEATS.map(async (id) => seatHealth(id, await this.seatRecord(id, true), Date.now())));
     return { line: seatsLine(seats), seats, source: "Harbor's own record of hand-offs and patches" };
   }
 
@@ -4686,8 +4702,10 @@ export class IntakeBrain extends DurableObject<Env> {
       const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: TrainMember[] };
       const member = engineMember(members, hit.engine);
       if (!member) throw new Error(`no agent member for ${hit.engine}`);
-      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: trainPost(member, hit.issue), actingMode: "direct" });
-      await this.ctx.storage.put(`seat:${hit.engine}:mention`, { at: Date.now(), issue: hit.issue.number }); // T12: what Harbor asked, and when
+      const space = await this.digestSpace();
+      const sent = (await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: trainPost(member, hit.issue), actingMode: "direct" })) as { message?: { id: string } };
+      const asked = { at: Date.now(), issue: hit.issue.number, member: member.id, space, root: sent.message?.id };
+      await this.ctx.storage.put(`seat:${hit.engine}:mention`, nextMention(await this.seatRecord(hit.engine), asked)); // T12: what Harbor asked, and when
     }, () => Date.now(), async (row, why) => {
       const { engine, issue } = JSON.parse(row.payload) as NonNullable<ReturnType<typeof trainEngine>>;
       await this.alert({ level: "high", title: `Hand-off not posted: #${issue.number}`, body: `Harbor could not hand ${issue.title} to ${engine}: ${why}. To try again, take the engine label off the issue and put it back.`, url: issue.url });
