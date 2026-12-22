@@ -673,7 +673,7 @@ export class IntakeBrain extends DurableObject<Env> {
             mayMergeOrDeploy: false,
             stoppedAtPlan: stoppedAtPlan(round?.mergedPlan),
             stoppedAtTaggedTasks: stoppedAtTaggedTasks(taggedSnapshot),
-            status: autopilotStatusLine(round, last),
+            status: autopilotStatusLine(round, last, this.maxOpenPerLane()),
             taggedTasks: taggedSnapshot
               ? {
                   count: taggedSnapshot.tasks.length,
@@ -746,7 +746,7 @@ export class IntakeBrain extends DurableObject<Env> {
         stoppedAtPlan: stoppedAtPlan(round?.mergedPlan),
         stoppedAtTaggedTasks: stoppedAtTaggedTasks(taggedSnapshot),
         outcome,
-        status: autopilotStatusLine(round, last),
+        status: autopilotStatusLine(round, last, this.maxOpenPerLane()),
         chat: round?.mergedPlan ? formatMergedPlan(round.mergedPlan) : null,
         taggedChat: taggedSnapshot ? formatTaggedTasks(taggedSnapshot) : null,
         taggedTasks: taggedSnapshot
@@ -1908,7 +1908,7 @@ export class IntakeBrain extends DurableObject<Env> {
       ui: await this.openInLane("ui"),
     };
     const rows = this.ctx.storage.sql.exec(
-      "SELECT id, title, status, priority, spec FROM items WHERE id LIKE 'sprint:%' AND status IN ('posted','approved','queued') ORDER BY created_at",
+      "SELECT id, title, status, priority, spec FROM items WHERE id LIKE 'sprint:%' AND status IN ('approved','queued') ORDER BY created_at",
     ).toArray().map((r) => {
       let lane = "engine";
       try {
@@ -2553,6 +2553,7 @@ export class IntakeBrain extends DurableObject<Env> {
       autopilotStatusLine(
         (await this.ctx.storage.get<PlanningRound>("autopilot:round")) ?? null,
         (await this.ctx.storage.get<{ at: string; outcome: string }>("autopilot:last")) ?? null,
+        this.maxOpenPerLane(),
       ),
       await this.sprintsLine(),
     ].filter(Boolean).join("\n");

@@ -2618,7 +2618,7 @@ export class IntakeBrain extends DurableObject<Env> {
             mayMergeOrDeploy: false,
             stoppedAtPlan: stoppedAtPlan(round?.mergedPlan),
             stoppedAtTaggedTasks: stoppedAtTaggedTasks(taggedSnapshot),
-            status: autopilotStatusLine(round, last),
+            status: autopilotStatusLine(round, last, this.maxOpenPerLane()),
             taggedTasks: taggedSnapshot
               ? {
                   count: taggedSnapshot.tasks.length,
@@ -2691,7 +2691,7 @@ export class IntakeBrain extends DurableObject<Env> {
         stoppedAtPlan: stoppedAtPlan(round?.mergedPlan),
         stoppedAtTaggedTasks: stoppedAtTaggedTasks(taggedSnapshot),
         outcome,
-        status: autopilotStatusLine(round, last),
+        status: autopilotStatusLine(round, last, this.maxOpenPerLane()),
         chat: round?.mergedPlan ? formatMergedPlan(round.mergedPlan) : null,
         taggedChat: taggedSnapshot ? formatTaggedTasks(taggedSnapshot) : null,
         taggedTasks: taggedSnapshot
@@ -3853,7 +3853,7 @@ export class IntakeBrain extends DurableObject<Env> {
       ui: await this.openInLane("ui"),
     };
     const rows = this.ctx.storage.sql.exec(
-      "SELECT id, title, status, priority, spec FROM items WHERE id LIKE 'sprint:%' AND status IN ('posted','approved','queued') ORDER BY created_at",
+      "SELECT id, title, status, priority, spec FROM items WHERE id LIKE 'sprint:%' AND status IN ('approved','queued') ORDER BY created_at",
     ).toArray().map((r) => {
       let lane = "engine";
       try {
@@ -4498,6 +4498,7 @@ export class IntakeBrain extends DurableObject<Env> {
       autopilotStatusLine(
         (await this.ctx.storage.get<PlanningRound>("autopilot:round")) ?? null,
         (await this.ctx.storage.get<{ at: string; outcome: string }>("autopilot:last")) ?? null,
+        this.maxOpenPerLane(),
       ),
       await this.sprintsLine(),
     ].filter(Boolean).join("\n");
@@ -7259,8 +7260,13 @@ export function autopilotTick(input: AutopilotTickInput): AutopilotAction {
 }
 
 /** One-line status for "@LLD Agent status" and /_intake/status. */
-export function autopilotStatusLine(round: PlanningRound | null, last?: { at: string; outcome: string } | null): string {
-  const base = `Sprint autopilot (${AUTOPILOT_VERSION}): loop cap ${LOOP_CAP}, stop at PR.`;
+export function autopilotStatusLine(
+  round: PlanningRound | null,
+  last?: { at: string; outcome: string } | null,
+  dispatcherSlots?: number,
+): string {
+  const slots = dispatcherSlots ? ` Dispatcher slots ${dispatcherSlots} per lane.` : "";
+  const base = `Sprint autopilot (${AUTOPILOT_VERSION}): loop cap ${LOOP_CAP}, stop at PR.${slots}`;
   const tagBit = round?.tasks.length
     ? ` Split and tag (${SPLIT_AND_TAG_VERSION}): ${round.tasks.length} tagged (${TASK_TAGS.join("/")}).`
     : "";
@@ -7277,8 +7283,8 @@ export function autopilotStatusLine(round: PlanningRound | null, last?: { at: st
 
 /**
  * Group sprint:* items into ReadySprint rows. A group is ready when every story
- * is posted/approved/queued (waiting for a free slot / autopilot) and none are
- * promoted yet — the weekly proposal already landed them as ✅-able stories.
+ * is approved/queued by a person (waiting for a free slot / autopilot) and none
+ * are promoted yet. A `posted` story has no approval, so it starts nothing.
  */
 export function readySprintsFromItems(
   rows: { id: string; title: string; status: string; lane?: string; priority?: string }[],
@@ -7287,7 +7293,7 @@ export function readySprintsFromItems(
   const titles = new Map<string, string>();
   for (const r of rows) {
     if (!r.id.startsWith("sprint:")) continue;
-    if (!["posted", "approved", "queued"].includes(r.status)) continue;
+    if (!["approved", "queued"].includes(r.status)) continue;
     const parts = r.id.split(":");
     // sprint:WEEK:SESSION:N
     if (parts.length < 4) continue;
