@@ -41,7 +41,7 @@ const INSTANCE = "harbor-primary";
 const THREAD_WINDOW = 40;
 const STALE_WORKING_MS = 10 * 60_000;
 
-type Member = { id: string; displayName: string; kind?: string };
+type Member = { id: string; displayName: string; kind?: string; ownerId?: string; agentKind?: string };
 type Message = { id: string; author: { memberId: string }; body: string; deletedAt?: string };
 type Invocation = {
   id: string;
@@ -115,6 +115,19 @@ export function repoCommand(body: string, selfName = ""): { kind: "target"; id: 
   // Repo names may be spoken with spaces ("harbor edge") — join them with dashes, as cardIntent does.
   const m = text.match(/^(?:target|build) (\S+) (?:in |to |on )?(?:the )?([\w./ -]+?)(?: repo)?[.!?]?$/i);
   return m ? { kind: "target", id: m[1]!, repo: m[2]!.trim().replace(/\s+/g, "-") } : null;
+}
+
+/** Commands that decide something. Agents may ask, read and draft; only a person approves, skips, picks a repo or starts work. */
+export function decides(action: string, body: string, selfName = ""): boolean {
+  if (["build", "skip", "run", "resume"].includes(action)) return true; // pausing is the safe direction: anyone may
+  if (action !== "chat") return false;
+  if (["run", "resume"].includes(command(body, selfName) ?? "")) return true;
+  const rc = repoCommand(body, selfName);
+  if (rc) return ["approve", "skip", "target", "connect"].includes(rc.kind);
+  const ins = instructionIntent(body, selfName);
+  if (ins) return ins.kind !== "revise";
+  const card = cardIntent(body, selfName);
+  return !!card && card.kind !== "revise";
 }
 
 /** T17: one list of everything waiting for a person. Pure; the approve words are the ones that already work. */
@@ -289,6 +302,7 @@ export class AgentBrain extends DurableObject<Env> {
   private again = false;
   private me: Member | null = null;
   private names = new Map<string, string>();
+  private agents = new Set<string>();
 
   /** Called by the gateway after traffic that may have mentioned the agent. */
   async kick(): Promise<void> {
@@ -385,6 +399,11 @@ export class AgentBrain extends DurableObject<Env> {
         await this.report(inv.id, { state: "working", activity: mi.kind === "list" ? "Reading tool lists" : `Asking ${mi.server}` });
         return void (await say(await this.mcpAnswer(mi, servers)));
       }
+      // People decide. An agent can mention this agent too (Grok and Gemini, 22 Dec), so its words never approve or start anything.
+      if (decides(action, inv.trigger.body, selfName)) {
+        await this.loadNames();
+        if (this.agents.has(inv.trigger.authorId)) return void (await say("⏸ Only a person can decide that. It's still waiting."));
+      }
       // 2) Typed instructions in a card's thread (638F): "build this in both", "give me specs for both",
       //    "build them now", "approve both". Pinned parsing; the reply lists what actually happened.
       // A command that names tracker IDs ("revise H-23CXAT and H-7D6VKE: …", "skip H-…") is never a thread instruction:
@@ -429,7 +448,7 @@ export class AgentBrain extends DurableObject<Env> {
         const who = this.names.get(inv.trigger.authorId) ?? "someone";
         const reply =
           rc.kind === "repos" ? await intake.reposLine()
-          : rc.kind === "decisions" ? renderDecisions(await intake.decisions())
+          : rc.kind === "decisions" ? renderDecisions(await intake.decisions(spaceId))
           : rc.kind === "trace" ? await intake.trace(rc.id)
           : rc.kind === "connect" ? (this.mayResume(inv.trigger.authorId, who) ? await intake.sprintsConnectLink(who) : `Only ${this.env.HARBOR_ADMINS} can connect Nexus Sprints.`)
           : rc.kind === "approve" ? await intake.approveById(rc.id, who, inv.trigger.authorId)
@@ -643,7 +662,10 @@ export class AgentBrain extends DurableObject<Env> {
 
   private async loadNames(): Promise<void> {
     const { members } = (await this.harbor("GET", "/v1/members")) as { members: Member[] };
-    for (const m of members) this.names.set(m.id, m.displayName);
+    for (const m of members) {
+      this.names.set(m.id, m.displayName);
+      if (m.ownerId || m.agentKind) this.agents.add(m.id);
+    }
   }
 
   private report(id: string, update: Record<string, unknown>) {

@@ -1668,9 +1668,16 @@ export class IntakeBrain extends DurableObject<Env> {
     }
   }
 
+  /** Every agent member, Harbor's own included. An agent's ✅ or tap is never an approval: people decide. */
+  private async agentIds(): Promise<Set<string>> {
+    const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; ownerId?: string; agentKind?: string }[] };
+    return new Set([await this.me(), ...members.filter((m) => m.ownerId || m.agentKind).map((m) => m.id)]);
+  }
+
   private async approvedByPerson(m: Msg): Promise<boolean> {
-    const me = await this.me();
-    return (m.reactions ?? []).some((r) => APPROVE.has(r.emoji) && r.memberIds.some((id) => id !== me));
+    if (!(m.reactions ?? []).some((r) => APPROVE.has(r.emoji))) return false;
+    const agents = await this.agentIds();
+    return (m.reactions ?? []).some((r) => APPROVE.has(r.emoji) && r.memberIds.some((id) => !agents.has(id)));
   }
 
   /** Issue body in the shape of the Nexus GOAL.md template (docs/templates/GOAL.md). */
@@ -3113,8 +3120,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   }
 
   private async personVoter(m: Msg, answerId: number): Promise<string | undefined> {
-    const meId = await this.me();
-    return (m.poll?.votes ?? []).find((v) => v.answerId === answerId)?.memberIds.find((id) => id !== meId);
+    const agents = await this.agentIds();
+    return (m.poll?.votes ?? []).find((v) => v.answerId === answerId)?.memberIds.find((id) => !agents.has(id));
   }
 
   private async actOnSpecVote(sp: SpecPoll, answerId: number, voter: string, log: string[]): Promise<void> {
@@ -3417,8 +3424,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   }
 
   private async votedByPerson(m: Msg, answerId: number): Promise<boolean> {
-    const me = await this.me();
-    return (m.poll?.votes ?? []).some((v) => v.answerId === answerId && v.memberIds.some((id) => id !== me));
+    return (await this.personVoter(m, answerId)) !== undefined;
   }
 
   private async actOnVote(poll: CardPoll, answerId: number, log: string[]): Promise<void> {
@@ -3450,15 +3456,15 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   private async checkVotes(m: Msg, log: string[]): Promise<void> {
     const sp = await this.ctx.storage.get<SpecPoll>(`specpoll:${m.id}`);
     if (sp) {
-      const meId = await this.me();
-      const v = (m.poll?.votes ?? []).find((x) => x.memberIds.some((id) => id !== meId));
-      if (v) await this.actOnSpecVote(sp, v.answerId, v.memberIds.find((id) => id !== meId)!, log);
+      const agents = await this.agentIds();
+      const v = (m.poll?.votes ?? []).find((x) => x.memberIds.some((id) => !agents.has(id)));
+      if (v) await this.actOnSpecVote(sp, v.answerId, v.memberIds.find((id) => !agents.has(id))!, log);
       return;
     }
     const poll = await this.ctx.storage.get<CardPoll>(`poll:${m.id}`);
     if (!poll || !m.poll?.votes?.length) return;
-    const me = await this.me();
-    const picked = m.poll.votes.find((v) => v.memberIds.some((id) => id !== me));
+    const agents = await this.agentIds();
+    const picked = m.poll.votes.find((v) => v.memberIds.some((id) => !agents.has(id)));
     if (picked) await this.actOnVote(poll, picked.answerId, log);
   }
 
@@ -3717,15 +3723,21 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     return `Not dispatched yet: ${log.join("; ") || "see the card's thread"}.`;
   }
 
-  /** Everything waiting for a person, for the one decision list (T17, src/agent.ts renders it). Read-only. */
-  decisions(): { kind: "spec" | "card" | "review"; id: string; title: string; since: number | null; repo: string; lane: string | null; pr?: string }[] {
-    const q = (sql: string) => this.ctx.storage.sql.exec(sql).toArray();
+  /**
+   * Everything waiting for a person, for the one decision list (T17, src/agent.ts renders it). Read-only. A card from a
+   * private Space or a DM shows only when asked for in that same Space, so a private save's title never reaches the team.
+   */
+  async decisions(askedIn: string): Promise<{ kind: "spec" | "card" | "review"; id: string; title: string; since: number | null; repo: string; lane: string | null; pr?: string }[]> {
+    const { spaces } = (await this.cached("spaces", () => this.harbor("GET", "/v1/spaces"))) as { spaces: { id: string; name: string; kind: string }[] };
+    // Shown: a card with no Space, one from this Space, or one from a Space known to be shared. An unknown Space stays hidden.
+    const shared = new Set(spaces.filter((x) => x.kind !== "direct" && !this.privateSpaceNames().includes(squash(x.name))).map((x) => x.id));
+    const q = (sql: string) => this.ctx.storage.sql.exec(sql).toArray().filter((r) => !r.space_id || r.space_id === askedIn || shared.has(String(r.space_id)));
     const lane = (r: Record<string, unknown>) => { try { return (JSON.parse(String(r.card ?? "{}")) as { lane?: string }).lane ?? null; } catch { return null; } };
     const row = (kind: "spec" | "card", r: Record<string, unknown>) => ({ kind, id: trackerId(String(r.id)), title: String(r.title ?? ""), since: Number(r.created_at) || null, repo: String(r.target_repo ?? this.repo()).split("/")[1]!, lane: lane(r) });
     return [
       ...q("SELECT * FROM items WHERE status = 'spec' ORDER BY created_at").map((r) => row("spec", r)),
       ...q("SELECT * FROM items WHERE status = 'posted' ORDER BY wsjf DESC, created_at").map((r) => row("card", r)),
-      ...q("SELECT i.id, i.title, i.card, i.target_repo, p.pr, p.url, p.repo AS pr_repo, p.updated_at AS created_at FROM pulls p JOIN items i ON i.id = p.item_id WHERE p.state = 'open' ORDER BY p.updated_at").map((r) => ({ ...row("card", r), kind: "review" as const, repo: String(r.pr_repo).split("/")[1]!, pr: String(r.url) })),
+      ...q("SELECT i.id, i.title, i.card, i.target_repo, i.space_id, p.pr, p.url, p.repo AS pr_repo, p.updated_at AS created_at FROM pulls p JOIN items i ON i.id = p.item_id WHERE p.state = 'open' ORDER BY p.updated_at").map((r) => ({ ...row("card", r), kind: "review" as const, repo: String(r.pr_repo).split("/")[1]!, pr: String(r.url) })),
     ];
   }
 
