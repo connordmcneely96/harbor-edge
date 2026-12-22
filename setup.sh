@@ -1139,7 +1139,7 @@ const INSTANCE = "harbor-primary";
 const THREAD_WINDOW = 40;
 const STALE_WORKING_MS = 10 * 60_000;
 
-type Member = { id: string; displayName: string; kind?: string };
+type Member = { id: string; displayName: string; kind?: string; ownerId?: string; agentKind?: string };
 type Message = { id: string; author: { memberId: string }; body: string; deletedAt?: string };
 type Invocation = {
   id: string;
@@ -1190,11 +1190,12 @@ async function eachId(ids: string[], run: (id: string) => Promise<string>): Prom
   return out.join("\n");
 }
 
-export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | null {
+export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "decisions" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | null {
   let text = withoutSelf(body, selfName);
   // Drop "harbor"/"please" only as whole words, so a repo named "harbor-edge" survives.
   text = text.replace(/`/g, " ").trim().replace(/^(?:(?:harbor|please)\s+)+/i, "").replace(/\s+please$/i, "").trim().replace(/\s+/g, " ");
   if (/^(list )?repos[.!?]?$/i.test(text)) return { kind: "repos" };
+  if (/^(?:decisions|decision queue|queue|what(?:'s| is) waiting)[.!?]?$/i.test(text)) return { kind: "decisions" };
   // 630U: "trace H-7K2Q9F" walks card → Sprints → issue → PR; "connect sprints" signs Harbor in to Nexus Sprints.
   const t = text.match(/^(?:trace|where is) (\S+?)[.!?]?$/i);
   if (t) return { kind: "trace", id: t[1]! };
@@ -1212,6 +1213,36 @@ export function repoCommand(body: string, selfName = ""): { kind: "target"; id: 
   // Repo names may be spoken with spaces ("harbor edge") — join them with dashes, as cardIntent does.
   const m = text.match(/^(?:target|build) (\S+) (?:in |to |on )?(?:the )?([\w./ -]+?)(?: repo)?[.!?]?$/i);
   return m ? { kind: "target", id: m[1]!, repo: m[2]!.trim().replace(/\s+/g, "-") } : null;
+}
+
+/** Commands that decide something. Agents may ask, read and draft; only a person approves, skips, picks a repo or starts work. */
+export function decides(action: string, body: string, selfName = ""): boolean {
+  if (["build", "skip", "run", "resume"].includes(action)) return true; // pausing is the safe direction: anyone may
+  if (action !== "chat") return false;
+  if (["run", "resume"].includes(command(body, selfName) ?? "")) return true;
+  const rc = repoCommand(body, selfName);
+  if (rc) return ["approve", "skip", "target", "connect"].includes(rc.kind);
+  const ins = instructionIntent(body, selfName);
+  if (ins) return ins.kind !== "revise";
+  const card = cardIntent(body, selfName);
+  return !!card && card.kind !== "revise";
+}
+
+/** T17: one list of everything waiting for a person. Pure; the approve words are the ones that already work. */
+export function renderDecisions(rows: { kind: "spec" | "card" | "review"; id: string; title: string; since: number | null; repo: string; lane: string | null; pr?: string }[], now = Date.now()): string {
+  if (!rows.length) return "✅ Nothing is waiting for you.";
+  const age = (t: number | null) => { if (!t) return ""; const h = Math.max(0, Math.floor((now - t) / 3_600_000)); return h < 48 ? ` · ${h}h` : ` · ${Math.floor(h / 24)}d`; };
+  const group = (kind: string, head: string, how: (r: (typeof rows)[number]) => string) => {
+    const g = rows.filter((r) => r.kind === kind);
+    return g.length ? [`**${head} (${g.length})**`, ...g.map((r) => `- \`${r.id}\` ${r.title.replace(/\s+/g, " ").slice(0, 100)} · ${r.repo}${r.lane ? ` · ${r.lane}` : ""}${age(r.since)} → ${how(r)}`)] : [];
+  };
+  return [
+    `📋 ${rows.length} waiting for you`,
+    ...group("spec", "Specs to approve", (r) => `\`approve ${r.id}\` · \`revise ${r.id}: …\` · \`skip ${r.id}\``),
+    ...group("card", "Cards to build", (r) => `\`approve ${r.id}\` · \`skip ${r.id}\``),
+    ...group("review", "Pull requests to review", (r) => r.pr ?? "open the PR"),
+    "Merging and deploying stay with a person.",
+  ].join("\n");
 }
 
 /** Composer picks (declared in declareCapabilities): the Action list. */
@@ -1369,6 +1400,7 @@ export class AgentBrain extends DurableObject<Env> {
   private again = false;
   private me: Member | null = null;
   private names = new Map<string, string>();
+  private agents = new Set<string>();
 
   /** Called by the gateway after traffic that may have mentioned the agent. */
   async kick(): Promise<void> {
@@ -1465,6 +1497,11 @@ export class AgentBrain extends DurableObject<Env> {
         await this.report(inv.id, { state: "working", activity: mi.kind === "list" ? "Reading tool lists" : `Asking ${mi.server}` });
         return void (await say(await this.mcpAnswer(mi, servers)));
       }
+      // People decide. An agent can mention this agent too (Grok and Gemini, 22 Dec), so its words never approve or start anything.
+      if (decides(action, inv.trigger.body, selfName)) {
+        await this.loadNames();
+        if (this.agents.has(inv.trigger.authorId)) return void (await say("⏸ Only a person can decide that. It's still waiting."));
+      }
       // 2) Typed instructions in a card's thread (638F): "build this in both", "give me specs for both",
       //    "build them now", "approve both". Pinned parsing; the reply lists what actually happened.
       // A command that names tracker IDs ("revise H-23CXAT and H-7D6VKE: …", "skip H-…") is never a thread instruction:
@@ -1509,9 +1546,10 @@ export class AgentBrain extends DurableObject<Env> {
         const who = this.names.get(inv.trigger.authorId) ?? "someone";
         const reply =
           rc.kind === "repos" ? await intake.reposLine()
+          : rc.kind === "decisions" ? renderDecisions(await intake.decisions(spaceId))
           : rc.kind === "trace" ? await intake.trace(rc.id)
           : rc.kind === "connect" ? (this.mayResume(inv.trigger.authorId, who) ? await intake.sprintsConnectLink(who) : `Only ${this.env.HARBOR_ADMINS} can connect Nexus Sprints.`)
-          : rc.kind === "approve" ? await intake.approveById(rc.id, who)
+          : rc.kind === "approve" ? await intake.approveById(rc.id, who, inv.trigger.authorId)
           : rc.kind === "skip" || rc.kind === "revise" ? await eachId(rc.ids, (id) => (rc.kind === "skip" ? intake.skipById(id, who) : intake.reviseById(id, rc.notes, who)))
           : await intake.setTarget(rc.id, rc.repo);
         await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body: reply, actingMode: "direct" });
@@ -1722,7 +1760,10 @@ export class AgentBrain extends DurableObject<Env> {
 
   private async loadNames(): Promise<void> {
     const { members } = (await this.harbor("GET", "/v1/members")) as { members: Member[] };
-    for (const m of members) this.names.set(m.id, m.displayName);
+    for (const m of members) {
+      this.names.set(m.id, m.displayName);
+      if (m.ownerId || m.agentKind) this.agents.add(m.id);
+    }
   }
 
   private report(id: string, update: Record<string, unknown>) {
@@ -3599,9 +3640,16 @@ export class IntakeBrain extends DurableObject<Env> {
     }
   }
 
+  /** Every agent member, Harbor's own included. An agent's ✅ or tap is never an approval: people decide. */
+  private async agentIds(): Promise<Set<string>> {
+    const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; ownerId?: string; agentKind?: string }[] };
+    return new Set([await this.me(), ...members.filter((m) => m.ownerId || m.agentKind).map((m) => m.id)]);
+  }
+
   private async approvedByPerson(m: Msg): Promise<boolean> {
-    const me = await this.me();
-    return (m.reactions ?? []).some((r) => APPROVE.has(r.emoji) && r.memberIds.some((id) => id !== me));
+    if (!(m.reactions ?? []).some((r) => APPROVE.has(r.emoji))) return false;
+    const agents = await this.agentIds();
+    return (m.reactions ?? []).some((r) => APPROVE.has(r.emoji) && r.memberIds.some((id) => !agents.has(id)));
   }
 
   /** Issue body in the shape of the Nexus GOAL.md template (docs/templates/GOAL.md). */
@@ -5066,8 +5114,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   }
 
   private async personVoter(m: Msg, answerId: number): Promise<string | undefined> {
-    const meId = await this.me();
-    return (m.poll?.votes ?? []).find((v) => v.answerId === answerId)?.memberIds.find((id) => id !== meId);
+    const agents = await this.agentIds();
+    return (m.poll?.votes ?? []).find((v) => v.answerId === answerId)?.memberIds.find((id) => !agents.has(id));
   }
 
   private async actOnSpecVote(sp: SpecPoll, answerId: number, voter: string, log: string[]): Promise<void> {
@@ -5370,8 +5418,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   }
 
   private async votedByPerson(m: Msg, answerId: number): Promise<boolean> {
-    const me = await this.me();
-    return (m.poll?.votes ?? []).some((v) => v.answerId === answerId && v.memberIds.some((id) => id !== me));
+    return (await this.personVoter(m, answerId)) !== undefined;
   }
 
   private async actOnVote(poll: CardPoll, answerId: number, log: string[]): Promise<void> {
@@ -5403,15 +5450,15 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   private async checkVotes(m: Msg, log: string[]): Promise<void> {
     const sp = await this.ctx.storage.get<SpecPoll>(`specpoll:${m.id}`);
     if (sp) {
-      const meId = await this.me();
-      const v = (m.poll?.votes ?? []).find((x) => x.memberIds.some((id) => id !== meId));
-      if (v) await this.actOnSpecVote(sp, v.answerId, v.memberIds.find((id) => id !== meId)!, log);
+      const agents = await this.agentIds();
+      const v = (m.poll?.votes ?? []).find((x) => x.memberIds.some((id) => !agents.has(id)));
+      if (v) await this.actOnSpecVote(sp, v.answerId, v.memberIds.find((id) => !agents.has(id))!, log);
       return;
     }
     const poll = await this.ctx.storage.get<CardPoll>(`poll:${m.id}`);
     if (!poll || !m.poll?.votes?.length) return;
-    const me = await this.me();
-    const picked = m.poll.votes.find((v) => v.memberIds.some((id) => id !== me));
+    const agents = await this.agentIds();
+    const picked = m.poll.votes.find((v) => v.memberIds.some((id) => !agents.has(id)));
     if (picked) await this.actOnVote(poll, picked.answerId, log);
   }
 
@@ -5647,11 +5694,19 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     return this.reviseCard(String(item.id), notes, who);
   }
 
-  async approveById(id: string, who: string): Promise<string> {
+  async approveById(id: string, who: string, memberId?: string): Promise<string> {
     const item = this.findItem(id.trim());
     if (!item) return `I can't find a card with ID \`${id}\`. Copy the ID from the card's last line.`;
     if (item.status === "promoted") return `Already dispatched: issue #${item.issue} in ${String(item.issue_repo ?? this.repo()).split("/")[1]}.`;
-    if (item.status === "spec") return "Its spec is waiting for approval in the card's thread: tap ✅ Approve there.";
+    if (item.status === "spec") {
+      // T17: a waiting spec approves from the one decision list too: same gate, same lane-owner check as the ✅.
+      const log: string[] = [];
+      const r = await this.approveSpec(String(item.id), memberId ?? who, log, who);
+      if (r === "gate-fail") return "🔴 The spec gate refused this spec, so it wasn't filed. Say `revise <ID>: <what to change>` or `skip <ID>`.";
+      if (r === "not-owner") return "⏸ Only the lane owner can approve this spec (LANE_OWNERS). It's still waiting.";
+      this.bridgeCache = null;
+      return `✅ Approved by ${who}: **${cell(String(item.title))}**. ${this.stateLine(String(item.id), log)}`;
+    }
     if (item.status !== "posted" && item.status !== "queued") return `That card is ${String(item.status)}, so it can't be dispatched.`;
     const log: string[] = [];
     this.ctx.storage.sql.exec("UPDATE items SET approved_by = ? WHERE id = ?", who, item.id);
@@ -5660,6 +5715,24 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     if (now.status === "spec") return `📝 ${who} asked to build **${cell(String(item.title))}**. The Spec writer drafted its spec in the card's thread; approve it there to file the issue.`;
     if (now.status === "promoted") return `✅ Approved by ${who}: **${cell(String(item.title))}** → issue #${now.issue} in ${String(now.issue_repo).split("/")[1]}. Status updates go to the card's thread.`;
     return `Not dispatched yet: ${log.join("; ") || "see the card's thread"}.`;
+  }
+
+  /**
+   * Everything waiting for a person, for the one decision list (T17, src/agent.ts renders it). Read-only. A card from a
+   * private Space or a DM shows only when asked for in that same Space, so a private save's title never reaches the team.
+   */
+  async decisions(askedIn: string): Promise<{ kind: "spec" | "card" | "review"; id: string; title: string; since: number | null; repo: string; lane: string | null; pr?: string }[]> {
+    const { spaces } = (await this.cached("spaces", () => this.harbor("GET", "/v1/spaces"))) as { spaces: { id: string; name: string; kind: string }[] };
+    // Shown: a card with no Space, one from this Space, or one from a Space known to be shared. An unknown Space stays hidden.
+    const shared = new Set(spaces.filter((x) => x.kind !== "direct" && !this.privateSpaceNames().includes(squash(x.name))).map((x) => x.id));
+    const q = (sql: string) => this.ctx.storage.sql.exec(sql).toArray().filter((r) => !r.space_id || r.space_id === askedIn || shared.has(String(r.space_id)));
+    const lane = (r: Record<string, unknown>) => { try { return (JSON.parse(String(r.card ?? "{}")) as { lane?: string }).lane ?? null; } catch { return null; } };
+    const row = (kind: "spec" | "card", r: Record<string, unknown>) => ({ kind, id: trackerId(String(r.id)), title: String(r.title ?? ""), since: Number(r.created_at) || null, repo: String(r.target_repo ?? this.repo()).split("/")[1]!, lane: lane(r) });
+    return [
+      ...q("SELECT * FROM items WHERE status = 'spec' ORDER BY created_at").map((r) => row("spec", r)),
+      ...q("SELECT * FROM items WHERE status = 'posted' ORDER BY wsjf DESC, created_at").map((r) => row("card", r)),
+      ...q("SELECT i.id, i.title, i.card, i.target_repo, i.space_id, p.pr, p.url, p.repo AS pr_repo, p.updated_at AS created_at FROM pulls p JOIN items i ON i.id = p.item_id WHERE p.state = 'open' ORDER BY p.updated_at").map((r) => ({ ...row("card", r), kind: "review" as const, repo: String(r.pr_repo).split("/")[1]!, pr: String(r.url) })),
+    ];
   }
 
   /** "@agent target <ID> <repo>": choose where a card builds, before its ✅. */
