@@ -1953,7 +1953,7 @@ import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } fro
 import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
-import { engineMember, trainEngine, trainKey, trainPost, type TrainMember } from "./train";
+import { engineMember, handoffBlock, trainEngine, trainKey, trainPost, type TrainMember } from "./train";
 import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
 import type { Env } from "./worker";
@@ -4738,9 +4738,15 @@ export class IntakeBrain extends DurableObject<Env> {
     prune(sql);
     await drain(sql, "train", crypto.randomUUID(), async (row: InboxRow) => {
       const hit = JSON.parse(row.payload) as NonNullable<ReturnType<typeof trainEngine>>;
-      const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: TrainMember[] };
+      const { members } = (await this.harbor("GET", "/v1/members")) as { members: TrainMember[] }; // not cached: a switched setting counts on the next try
       const member = engineMember(members, hit.engine);
       if (!member) throw new Error(`no agent member for ${hit.engine}`);
+      // Refused posts look sent. Say what to change on the first try, then keep trying: switching it is enough.
+      const block = handoffBlock(member);
+      if (block) {
+        if (row.attempts === 1) await this.alert({ level: "high", title: `${member.displayName} can't take #${hit.issue.number} yet`, body: `${block}. Harbor keeps trying for about 15 minutes.`, url: this.webUrl() });
+        throw new Error(block);
+      }
       const space = await this.digestSpace();
       const sent = (await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: trainPost(member, hit.issue), actingMode: "direct" })) as { message?: { id: string } };
       const asked = { at: Date.now(), issue: hit.issue.number, member: member.id, space, root: sent.message?.id };
@@ -6427,7 +6433,7 @@ cat > src/train.ts <<'HARBOR_EOF'
 export type TrainEngine = "grok" | "gemini";
 
 export interface TrainIssue { number: number; title: string; url: string }
-export interface TrainMember { id: string; displayName: string; kind?: string }
+export interface TrainMember { id: string; displayName: string; kind?: string; personal?: boolean }
 
 const ENGINES: TrainEngine[] = ["grok", "gemini"];
 
@@ -6451,6 +6457,14 @@ export function trainEngine(payload: Record<string, any>): { engine: TrainEngine
 /** The agent member for an engine: a member whose name contains it (never a person). */
 export function engineMember(members: TrainMember[], engine: TrainEngine): TrainMember | null {
   return members.find((m) => m.kind !== "person" && m.kind !== "human" && m.displayName.toLowerCase().includes(engine)) ?? null;
+}
+
+/**
+ * Why Rowboat would refuse Harbor's mention of this member, or null. A personal agent answers only its owner, and Harbor's
+ * agent is not the owner, so the post would sit there refused (22 Dec, #157 to #159). Its owner switches it on its page.
+ */
+export function handoffBlock(m: TrainMember): string | null {
+  return m.personal === true ? `${m.displayName} is set to Personal, so only its owner can ask it. Its owner opens Agents, taps ${m.displayName}, and under "Who can use it" picks Channel` : null;
 }
 
 /** Rowboat's mention token is a link: [@Name](#member:<id>) (SPEC.md §7 Mentions). */

@@ -1,7 +1,7 @@
 // T01 · hand-off notes post themselves into Harbor (src/train.ts).
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { engineMember, mentionToken, trainEngine, trainKey, trainPost } from "../src/train.ts";
+import { engineMember, handoffBlock, mentionToken, trainEngine, trainKey, trainPost } from "../src/train.ts";
 import { requestText } from "../src/hub.ts";
 
 const hook = (labels: string[], added = "building", extra: Record<string, unknown> = {}) => ({
@@ -47,5 +47,13 @@ describe("the post", () => {
   test("the once-only key is per repo and issue", () => {
     assert.equal(trainKey("O/R", 155), trainKey("o/r", 155));
     assert.notEqual(trainKey("o/r", 155), trainKey("o/r", 156));
+  });
+});
+
+describe("a personal agent (T01, 22 Dec)", () => {
+  test("is caught before the post, with the setting to change; a channel agent is not", () => {
+    assert.match(handoffBlock({ id: "a", displayName: "Gemini Agent", personal: true })!, /Personal[\s\S]*Who can use it[\s\S]*Channel/);
+    assert.equal(handoffBlock({ id: "a", displayName: "Gemini Agent", personal: false }), null);
+    assert.equal(handoffBlock({ id: "a", displayName: "Gemini Agent" }), null);
   });
 });

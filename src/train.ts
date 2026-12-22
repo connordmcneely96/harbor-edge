@@ -12,7 +12,7 @@
 export type TrainEngine = "grok" | "gemini";
 
 export interface TrainIssue { number: number; title: string; url: string }
-export interface TrainMember { id: string; displayName: string; kind?: string }
+export interface TrainMember { id: string; displayName: string; kind?: string; personal?: boolean }
 
 const ENGINES: TrainEngine[] = ["grok", "gemini"];
 
@@ -36,6 +36,14 @@ export function trainEngine(payload: Record<string, any>): { engine: TrainEngine
 /** The agent member for an engine: a member whose name contains it (never a person). */
 export function engineMember(members: TrainMember[], engine: TrainEngine): TrainMember | null {
   return members.find((m) => m.kind !== "person" && m.kind !== "human" && m.displayName.toLowerCase().includes(engine)) ?? null;
+}
+
+/**
+ * Why Rowboat would refuse Harbor's mention of this member, or null. A personal agent answers only its owner, and Harbor's
+ * agent is not the owner, so the post would sit there refused (22 Dec, #157 to #159). Its owner switches it on its page.
+ */
+export function handoffBlock(m: TrainMember): string | null {
+  return m.personal === true ? `${m.displayName} is set to Personal, so only its owner can ask it. Its owner opens Agents, taps ${m.displayName}, and under "Who can use it" picks Channel` : null;
 }
 
 /** Rowboat's mention token is a link: [@Name](#member:<id>) (SPEC.md §7 Mentions). */

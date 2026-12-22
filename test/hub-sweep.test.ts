@@ -33,8 +33,31 @@ function brain() {
   };
   b.alert = async (a: any) => { seen.alerts.push(a); return []; };
   sql.exec("INSERT INTO hub (id, repo, issue, issue_url, space_id, root_id, state, reported_at) VALUES ('inv1','o/r',41,'https://gh/41','s','root','working',?)", Date.now());
-  return { b, seen, world, state: () => sql.exec("SELECT state FROM hub WHERE id = 'inv1'").toArray()[0]!.state };
+  return { b, seen, world, kv, state: () => sql.exec("SELECT state FROM hub WHERE id = 'inv1'").toArray()[0]!.state };
 }
+test("a hand-off to a personal agent posts nothing, alerts once, and goes out after the switch", async () => {
+  const { b, seen, kv } = brain();
+  let personal = true;
+  const was = b.harbor;
+  b.harbor = async (m: string, p: string, body?: any) => (p === "/v1/members" ? { members: [{ id: "g", displayName: "Gemini Agent", kind: "agent", personal }] } : was(m, p, body));
+  b.digestSpace = async () => "s";
+  const now = Date.now;
+  let t = now();
+  Date.now = () => t;
+  try {
+    await b.trainNote("o/r", { action: "labeled", label: { name: "building" }, issue: { number: 158, title: "T04", html_url: "https://gh/158", state: "open", labels: [{ name: "building" }, { name: "engine:gemini" }] } });
+    for (let i = 0; i < 3; i++) { await b.drainInbox(); t += 5 * 60_000; }
+    assert.equal(seen.harbor.length, 0);
+    assert.equal(seen.alerts.length, 1);
+    assert.match(seen.alerts[0].body, /Channel/);
+    personal = false;
+    await b.drainInbox();
+    assert.equal(seen.harbor.length, 1);
+    assert.match(seen.harbor[0]![1].body, /#member:g[\s\S]*#158/);
+  } finally { Date.now = now; }
+  assert.ok(kv);
+});
+
 const stopped = (at: number) => ({ user: { login: "claude[bot]" }, created_at: new Date(at).toISOString(), body: "**Claude finished @x's task in 1m**\nStop condition: `blocked`" });
 
 test("a stopped build asks once, the reply restarts the same issue, and its pull request finishes it", async () => {
