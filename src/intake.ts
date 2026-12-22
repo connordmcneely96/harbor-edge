@@ -45,6 +45,7 @@
  * proposal use Workers AI through AI Gateway, so our plan never reaches a free tier
  * that trains on prompts. Each agent has a weekly spend cap (AGENT_WEEKLY_USD).
  */
+import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
 import { engineMember, trainEngine, trainKey, trainPost, type TrainMember } from "./train";
 import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
@@ -517,6 +518,7 @@ export class IntakeBrain extends DurableObject<Env> {
       this.ctx.storage.sql.exec(`UPDATE items SET issue_repo = ? WHERE issue IS NOT NULL AND issue_repo IS NULL`, this.repo());
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS spend (week TEXT, agent TEXT, usd REAL, calls INTEGER, PRIMARY KEY (week, agent))`);
       // 640B: Claude's hub invocations and the build issue each became (src/hub.ts).
+      ensureInbox(this.ctx.storage.sql); // T08: one inbox (src/inbox.ts)
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS hub (id TEXT PRIMARY KEY, repo TEXT, issue INTEGER, issue_url TEXT, space_id TEXT, root_id TEXT, state TEXT, reported_at INTEGER)`);
     });
   }
@@ -542,6 +544,7 @@ export class IntakeBrain extends DurableObject<Env> {
   }
 
   async alarm(): Promise<void> {
+    await this.drainInbox().catch((err) => console.error(JSON.stringify({ msg: "inbox drain failed", error: String(err).slice(0, 200) })));
     const queued = (await this.ctx.storage.get<string[]>("jobs")) ?? ["daily"];
     await this.ctx.storage.put("jobs", []);
     // 640B: a hub recheck runs on its own and never starts an intake run.
@@ -550,7 +553,7 @@ export class IntakeBrain extends DurableObject<Env> {
     if (queued.includes("autopilot") && !queued.some((j) => j === "daily" || j === "weekly")) {
       await this.autopilotSweep().catch((err) => console.error(JSON.stringify({ msg: "autopilot sweep failed", error: String(err).slice(0, 200) })));
     }
-    const jobs = queued.filter((j) => j !== "hub" && j !== "autopilot");
+    const jobs = queued.filter((j) => j !== "hub" && j !== "autopilot" && j !== "inbox");
     if (!jobs.length) return;
     const paused = await this.paused();
     if (paused) {
@@ -2751,20 +2754,36 @@ export class IntakeBrain extends DurableObject<Env> {
   private async trainNote(repo: string, payload: Record<string, any>): Promise<string> {
     const hit = trainEngine(payload);
     if (!hit) return "not a train hand-off";
-    if (await this.paused()) return "paused";
-    const key = trainKey(repo, hit.issue.number);
-    if (await this.ctx.storage.get(key)) return "already posted";
-    await this.ctx.storage.put(key, Date.now()); // claim first: a repeat can't post twice
-    try {
+    if (await this.ctx.storage.get(trainKey(repo, hit.issue.number))) return "already posted"; // posted before the inbox existed
+    // T08: the event goes in the inbox (a repeat adds nothing); the alarm claims it, posts, and finishes it.
+    if (!enqueue(this.ctx.storage.sql, "train", trainKey(repo, hit.issue.number), hit)) return "already queued";
+    const jobs = new Set((await this.ctx.storage.get<string[]>("jobs")) ?? []);
+    jobs.add("inbox"); // not an intake run: alarm() skips it below
+    await this.ctx.storage.put("jobs", [...jobs]);
+    const at = Date.now() + 1_000, cur = await this.ctx.storage.getAlarm();
+    if (cur === null || cur > at) await this.ctx.storage.setAlarm(at);
+    return "queued";
+  }
+
+  /** Claim train rows and post each once. A crash mid-task leaves the claim to run out; the next alarm finishes it. */
+  private async drainInbox(): Promise<void> {
+    if (await this.paused()) return; // rows wait untouched; resume sets the alarm
+    const sql = this.ctx.storage.sql;
+    prune(sql);
+    await drain(sql, "train", crypto.randomUUID(), async (row: InboxRow) => {
+      const hit = JSON.parse(row.payload) as NonNullable<ReturnType<typeof trainEngine>>;
       const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: TrainMember[] };
       const member = engineMember(members, hit.engine);
       if (!member) throw new Error(`no agent member for ${hit.engine}`);
       await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: trainPost(member, hit.issue), actingMode: "direct" });
-      return "posted";
-    } catch (err) {
-      await this.ctx.storage.delete(key);
-      console.error(JSON.stringify({ msg: "train post failed", error: String(err).slice(0, 200) }));
-      return "failed";
+    }, () => Date.now(), async (row, why) => {
+      const { engine, issue } = JSON.parse(row.payload) as NonNullable<ReturnType<typeof trainEngine>>;
+      await this.alert({ level: "high", title: `Hand-off not posted: #${issue.number}`, body: `Harbor could not hand ${issue.title} to ${engine}: ${why}. To try again, take the engine label off the issue and put it back.`, url: issue.url });
+    });
+    const { open, nextAt } = openCount(sql, "train");
+    if (open && nextAt !== null) {
+      const at = Math.max(nextAt, Date.now() + 1_000), cur = await this.ctx.storage.getAlarm();
+      if (cur === null || cur > at) await this.ctx.storage.setAlarm(at);
     }
   }
 
