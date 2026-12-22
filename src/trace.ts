@@ -38,23 +38,28 @@ export function readTrace(sql: TraceSql, tid: string): TraceEvent[] {
     .map((r) => ({ tid: String(r.tid), stage: String(r.stage) as TraceStage, ref: String(r.ref), at: Number(r.at) }));
 }
 
-const ICON: Record<TraceStage, string> = { card: "🃏", model: "🤖", issue: "📌", pr: "🛠", merged: "✅", closed: "✗", deploy: "🚀" };
-
-/** "- 🛠 pr · 14:02Z 22 Dec · repo#12" lines, oldest first. */
+/** "- pr · 2026-12-22 14:02Z · repo#12" lines, oldest first. No glyphs: the message already carries its one. */
 export function renderTimeline(events: TraceEvent[]): string {
   if (!events.length) return "- Timeline: nothing recorded yet.";
   const when = (t: number) => { const d = new Date(t).toISOString(); return `${d.slice(0, 10)} ${d.slice(11, 16)}Z`; };
-  return ["- Timeline:", ...events.map((e) => `  - ${ICON[e.stage] ?? "•"} ${e.stage} · ${when(e.at)}${e.ref ? ` · ${e.ref}` : ""}`)].join("\n");
+  return ["- Timeline:", ...events.map((e) => `  - ${e.stage} · ${when(e.at)}${e.ref ? ` · ${e.ref}` : ""}`)].join("\n");
 }
 
-/** A deploy of `repo` went live: every ID whose PR merged there and has no deploy event yet gets one. Returns the IDs. */
-export function recordDeploy(sql: TraceSql, repo: string, runUrl: string, now = Date.now()): string[] {
-  const rows = sql.exec(
-    `SELECT DISTINCT tid FROM trace_events m WHERE stage = 'merged' AND ref LIKE ? AND at <= ?
-       AND NOT EXISTS (SELECT 1 FROM trace_events d WHERE d.tid = m.tid AND d.stage = 'deploy' AND d.at >= m.at)`,
-    `${repo}#%`, now,
-  ).toArray();
-  const ids = rows.map((r) => String(r.tid));
-  for (const tid of ids) recordTrace(sql, tid, "deploy", runUrl, now);
-  return ids;
+/**
+ * A deploy of `repo` went live: every ID whose PR merged there before the run started, and has no deploy event since, gets
+ * one. A PR merged while the run was going is not in it, so `startedAt` is the run's start, not its end. Returns the IDs.
+ */
+export function recordDeploy(sql: TraceSql, repo: string, runUrl: string, startedAt: number, now = Date.now()): string[] {
+  try {
+    const rows = sql.exec(
+      `SELECT DISTINCT tid FROM trace_events m WHERE stage = 'merged' AND substr(ref, 1, ?) = ? AND at <= ?
+         AND NOT EXISTS (SELECT 1 FROM trace_events d WHERE d.tid = m.tid AND d.stage = 'deploy' AND d.at >= m.at)`,
+      repo.length + 1, `${repo}#`, startedAt,
+    ).toArray();
+    const ids = rows.map((r) => String(r.tid));
+    for (const tid of ids) recordTrace(sql, tid, "deploy", runUrl, now);
+    return ids;
+  } catch {
+    return []; // tracing must never block the deploy alert
+  }
 }

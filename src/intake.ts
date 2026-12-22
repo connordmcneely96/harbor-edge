@@ -2712,10 +2712,11 @@ export class IntakeBrain extends DurableObject<Env> {
     }
 
     if (event === "workflow_run" && payload.action === "completed") {
-      const run = payload.workflow_run as { name?: string; conclusion?: string; html_url?: string; event?: string };
+      const run = payload.workflow_run as { name?: string; conclusion?: string; html_url?: string; event?: string; run_started_at?: string; created_at?: string };
       if (/deploy/i.test(run.name ?? "") && run.conclusion && run.conclusion !== "skipped") {
         const ok = run.conclusion === "success";
-        if (ok) recordDeploy(this.ctx.storage.sql, repo, run.html_url ?? ""); // T11
+        const started = Date.parse(run.run_started_at ?? run.created_at ?? "");
+        if (ok && started) recordDeploy(this.ctx.storage.sql, repo, run.html_url ?? "", started); // T11
         await this.alert({ level: ok ? "normal" : "high", title: ok ? `${run.name} finished: live` : `${run.name} ${run.conclusion}`, body: ok ? `${repo.split("/")[1]} is deployed.` : `${repo.split("/")[1]}: nothing new went live. Open the run.`, url: run.html_url });
         return "ok";
       }

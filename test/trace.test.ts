@@ -39,13 +39,21 @@ test("a deploy marks merged builds of that repo once", () => {
   const sql = db();
   recordTrace(sql, "H-AAAAAA", "merged", "harbor-edge#1", 100);
   recordTrace(sql, "H-BBBBBB", "merged", "other#2", 100);
-  assert.deepEqual(recordDeploy(sql, "harbor-edge", "https://run/1", 200), ["H-AAAAAA"]);
-  assert.deepEqual(recordDeploy(sql, "harbor-edge", "https://run/2", 300), []);
+  assert.deepEqual(recordDeploy(sql, "harbor-edge", "https://run/1", 200, 250), ["H-AAAAAA"]);
+  assert.deepEqual(recordDeploy(sql, "harbor-edge", "https://run/2", 300, 350), []);
   assert.equal(readTrace(sql, "H-AAAAAA").at(-1)!.stage, "deploy");
+});
+
+test("a build merged while the deploy was running is not marked live until the next one", () => {
+  const sql = db();
+  recordTrace(sql, "H-AAAAAA", "merged", "o/r#1", 500);
+  assert.deepEqual(recordDeploy(sql, "o/r", "https://run/1", 400, 600), []);
+  assert.deepEqual(recordDeploy(sql, "o/r", "https://run/2", 700, 800), ["H-AAAAAA"]);
 });
 
 test("empty and failing ledgers do not throw", () => {
   assert.match(renderTimeline([]), /nothing recorded/);
   const broken: TraceSql = { exec: () => { throw new Error("down"); } };
   assert.doesNotThrow(() => recordTrace(broken, "H-AAAAAA", "card"));
+  assert.deepEqual(recordDeploy(broken, "o/r", "u", 1), []);
 });
