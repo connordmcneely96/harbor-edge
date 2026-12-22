@@ -1911,6 +1911,7 @@ cat > src/intake.ts <<'HARBOR_EOF'
  * proposal use Workers AI through AI Gateway, so our plan never reaches a free tier
  * that trains on prompts. Each agent has a weekly spend cap (AGENT_WEEKLY_USD).
  */
+import { engineMember, trainEngine, trainKey, trainPost, type TrainMember } from "./train";
 import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
 import type { Env } from "./worker";
@@ -4541,6 +4542,8 @@ export class IntakeBrain extends DurableObject<Env> {
       return "ok";
     }
 
+    if (event === "issues" && payload.action === "labeled") return this.trainNote(repo, payload);
+
     if (event === "issues" && payload.action === "closed") {
       const issue = payload.issue as { number: number; html_url: string; state_reason?: string | null };
       const item = byIssue(issue.number);
@@ -4551,6 +4554,27 @@ export class IntakeBrain extends DurableObject<Env> {
       return "ok";
     }
     return "ignored";
+  }
+
+  /** T01 (src/train.ts): a train issue turned `building` with a grok/gemini engine label → one mention in the team Space. */
+  private async trainNote(repo: string, payload: Record<string, any>): Promise<string> {
+    const hit = trainEngine(payload);
+    if (!hit) return "not a train hand-off";
+    if (await this.paused()) return "paused";
+    const key = trainKey(repo, hit.issue.number);
+    if (await this.ctx.storage.get(key)) return "already posted";
+    await this.ctx.storage.put(key, Date.now()); // claim first: a repeat can't post twice
+    try {
+      const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: TrainMember[] };
+      const member = engineMember(members, hit.engine);
+      if (!member) throw new Error(`no agent member for ${hit.engine}`);
+      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: trainPost(member, hit.issue), actingMode: "direct" });
+      return "posted";
+    } catch (err) {
+      await this.ctx.storage.delete(key);
+      console.error(JSON.stringify({ msg: "train post failed", error: String(err).slice(0, 200) }));
+      return "failed";
+    }
   }
 
   // ── notebook bridge: Gemini / NotebookLM (635A anchor) ─────────────────────
@@ -5839,6 +5863,61 @@ export function hubProgress(issueNumber: number, issue: { state?: string; state_
 export function heartbeatDue(lastReportAt: number, now: number): boolean {
   return now - lastReportAt >= HUB_HEARTBEAT_MS;
 }
+HARBOR_EOF
+cat > src/train.ts <<'HARBOR_EOF'
+/**
+ * T01 · Hand-off notes post themselves into Harbor (runway 67, 88).
+ *
+ * When a train issue gets the `building` label and carries `engine:grok` or `engine:gemini`, Harbor posts
+ * it once in the team Space as a mention of that agent member (Rowboat's link token, see requestText in
+ * src/hub.ts). Rowboat turns a mention by an agent member into an invocation for the mentioned agent
+ * (apps/harbor/packages/server/src/core/invocations.ts, refused only for a personal agent that is not
+ * the author's, no shared space, or past AGENT_HOP_LIMIT). This file holds the pure decisions;
+ * IntakeBrain (src/intake.ts) makes the calls and keeps the once-per-issue record.
+ */
+
+export type TrainEngine = "grok" | "gemini";
+
+export interface TrainIssue { number: number; title: string; url: string }
+export interface TrainMember { id: string; displayName: string; kind?: string }
+
+const ENGINES: TrainEngine[] = ["grok", "gemini"];
+
+const labelNames = (labels: unknown): string[] =>
+  (Array.isArray(labels) ? labels : []).map((l) => String((l as { name?: unknown })?.name ?? "").toLowerCase());
+
+/** The engine to notify for an `issues` `labeled` webhook, or null. Needs `building` plus exactly one grok/gemini engine label. */
+export function trainEngine(payload: Record<string, any>): { engine: TrainEngine; issue: TrainIssue } | null {
+  if (payload.action !== "labeled") return null;
+  const issue = payload.issue as { number?: number; title?: string; html_url?: string; state?: string; pull_request?: unknown; labels?: unknown } | undefined;
+  if (!issue || typeof issue.number !== "number" || issue.pull_request || issue.state === "closed") return null;
+  const added = String(payload.label?.name ?? "").toLowerCase();
+  if (added !== "building" && !added.startsWith("engine:")) return null;
+  const names = labelNames(issue.labels);
+  if (!names.includes("building")) return null;
+  const engines = ENGINES.filter((e) => names.includes(`engine:${e}`));
+  if (engines.length !== 1) return null;
+  return { engine: engines[0]!, issue: { number: issue.number, title: String(issue.title ?? ""), url: String(issue.html_url ?? "") } };
+}
+
+/** The agent member for an engine: a member whose name contains it (never a person). */
+export function engineMember(members: TrainMember[], engine: TrainEngine): TrainMember | null {
+  return members.find((m) => m.kind !== "person" && m.kind !== "human" && m.displayName.toLowerCase().includes(engine)) ?? null;
+}
+
+/** Rowboat's mention token is a link: [@Name](#member:<id>) (SPEC.md §7 Mentions). */
+export function mentionToken(m: TrainMember): string {
+  return `[@${m.displayName.replace(/[\[\]]/g, "")}](#member:${m.id})`;
+}
+
+/** The post: mention, issue number, title, link and where the patch goes. */
+export function trainPost(member: TrainMember, issue: TrainIssue): string {
+  const title = issue.title.replace(/\s+/g, " ").trim();
+  return `${mentionToken(member)} train issue #${issue.number} is building: **${title}**\n${issue.url}\nReturn one patch back in this thread. Harbor's builder opens the pull request with \`Closes #${issue.number}\`; you never push, merge or deploy.`;
+}
+
+/** The record that keeps a repeated webhook from posting twice. */
+export const trainKey = (repo: string, n: number) => `train:${repo.toLowerCase()}#${n}`;
 HARBOR_EOF
 
 cat > src/sprint-autopilot.ts <<'HARBOR_EOF'
