@@ -48,7 +48,7 @@
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
 import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
-import { needsHumanAlert, needsHumanCard, needsHumanKey, stallAlert, stallKey, stalledBuilds } from "./stall";
+import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
 import { engineMember, trainEngine, trainKey, trainPost, type TrainMember } from "./train";
 import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
@@ -2683,6 +2683,9 @@ export class IntakeBrain extends DurableObject<Env> {
     const repo = String(payload.repository?.full_name ?? "");
     if (!this.buildRepos().includes(repo)) return "other repo";
 
+    // T13: Harbor's alarm can sleep for a day, but the dispatcher's run ends here twice an hour, so the stall check rides on that.
+    if (event === "workflow_run") await this.stallSweep().catch((err) => console.error(JSON.stringify({ msg: "stall sweep failed", error: String(err).slice(0, 200) })));
+
     const byIssue = (n: number) => this.ctx.storage.sql.exec("SELECT * FROM items WHERE issue = ? AND issue_repo = ?", n, repo).toArray()[0];
     const tell = async (item: Record<string, unknown> | undefined, text: string) => {
       if (item?.space_id && item.root_id) await this.say(String(item.space_id), String(item.root_id), `${text} · ID \`${shortId(String(item.id))}\``);
@@ -2771,8 +2774,7 @@ export class IntakeBrain extends DurableObject<Env> {
 
     if (event === "issues" && payload.action === "labeled") {
       const card = needsHumanCard(payload); // T13 (src/stall.ts): the dispatcher's needs-human label, read not counted
-      if (card && !(await this.ctx.storage.get(needsHumanKey(repo, card.number)))) {
-        await this.ctx.storage.put(needsHumanKey(repo, card.number), Date.now());
+      if (card) { // a redelivered webhook was dropped above, so each time it lands here is news
         await this.alert(needsHumanAlert(card)).catch(() => []);
         return "needs-human";
       }
@@ -2791,15 +2793,22 @@ export class IntakeBrain extends DurableObject<Env> {
     return "ignored";
   }
 
-  /** T13 (src/stall.ts): a `building` issue with no news raises one alert per stall. */
+  /** T13 (src/stall.ts): a `building` issue with no news and no open pull request raises one alert per stall, in every build repo. */
   private async stallSweep(): Promise<void> {
-    const repo = this.env.INTAKE_GH_REPO || "connordmcneely96/Nexus-Prime-AI-OS";
-    const issues = (await this.gh("GET", `/repos/${repo}/issues?state=open&labels=building&per_page=50`)) as Array<Record<string, any>>;
-    for (const i of stalledBuilds(issues, Date.now())) {
-      const key = stallKey(repo, i);
-      if (await this.ctx.storage.get(key)) continue;
-      await this.ctx.storage.put(key, Date.now());
-      await this.alert(stallAlert(i, Date.now())).catch(() => []);
+    if ((await this.paused()) || Date.now() - ((await this.ctx.storage.get<number>("stall:last")) ?? 0) < SWEEP_EVERY_MS) return;
+    await this.ctx.storage.put("stall:last", Date.now());
+    for (const repo of this.buildRepos()) {
+      // A list that can't be read is not an empty list: skip the repo rather than alert on a guess.
+      const issues = (await this.gh("GET", `/repos/${repo}/issues?state=open&labels=building&per_page=50`).catch(() => null)) as Array<Record<string, any>> | null;
+      if (!issues?.length) continue;
+      const pulls = (await this.gh("GET", `/repos/${repo}/pulls?state=open&per_page=100`).catch(() => null)) as Array<Record<string, any>> | null;
+      if (!pulls) continue;
+      for (const i of stalledBuilds(issues, Date.now(), issuesWithPull(pulls))) {
+        const key = stallKey(repo, i);
+        if (await this.ctx.storage.get(key)) continue;
+        await this.ctx.storage.put(key, Date.now());
+        await this.alert(stallAlert(i, Date.now())).catch(() => []);
+      }
     }
   }
 

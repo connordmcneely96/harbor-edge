@@ -1,7 +1,7 @@
 // T13 · stall alerts and the needs-human card (src/stall.ts).
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { needsHumanAlert, needsHumanCard, needsHumanKey, stallAlert, stallKey, stalledBuilds } from "../src/stall.ts";
+import { issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "../src/stall.ts";
 
 const NOW = Date.parse("2026-12-22T12:00:00Z");
 const issue = (n: number, labels: string[], updated: string, extra: Record<string, unknown> = {}) =>
@@ -19,6 +19,16 @@ describe("stalledBuilds", () => {
     ], NOW);
     assert.deepEqual(got.map((i) => i.number), [1]);
   });
+  test("a build whose pull request waits for a merge is not stalled", () => {
+    const quiet = [issue(1, ["building"], "2026-12-22T05:00:00Z"), issue(2, ["building"], "2026-12-22T05:00:00Z"), issue(3, ["building"], "2026-12-22T05:00:00Z")];
+    const inReview = issuesWithPull([{ body: "Closes #40, Closes #1", head: { ref: "x" } }, { body: null, head: { ref: "claude/issue-2-20261222" } }]);
+    assert.deepEqual(stalledBuilds(quiet, NOW, inReview).map((i) => i.number), [3]);
+  });
+  test("Grok and Gemini get 12 hours, Claude 3", () => {
+    const at = "2026-12-22T05:00:00Z"; // 7 hours before
+    assert.deepEqual(stalledBuilds([issue(1, ["building", "engine:claude"], at), issue(2, ["building", "engine:grok"], at)], NOW).map((i) => i.number), [1]);
+    assert.deepEqual(stalledBuilds([issue(2, ["building", "engine:gemini"], "2026-12-21T23:00:00Z")], NOW).map((i) => i.number), [2]);
+  });
   test("junk input gives nothing", () => assert.deepEqual(stalledBuilds(null as never, NOW), []));
   test("one alert per stall: same key until news, new key after", () => {
     const a = stalledBuilds([issue(1, ["building"], "2026-12-22T05:00:00Z")], NOW)[0]!;
@@ -34,7 +44,6 @@ describe("needs-human card", () => {
     const c = needsHumanCard(hook("needs-human"))!;
     assert.equal(c.number, 9);
     assert.match(needsHumanAlert(c).title, /#9/);
-    assert.equal(needsHumanKey("O/R", 9), "needs-human:o/r#9");
   });
   test("other labels, PRs, closed issues, other actions: nothing", () => {
     assert.equal(needsHumanCard(hook("ready")), null);
