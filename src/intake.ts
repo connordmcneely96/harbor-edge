@@ -61,6 +61,7 @@ import { appSend, orbitMcpUrl, type AppsEnv } from "./apps";
 import { factsBlock, githubFacts, githubTarget, pageFacts, type SourceFacts } from "./source-facts";
 import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId, randomToken, refreshTokens, sprintItem, sprintsBase, trackerId, type SprintStatus, type SprintsTokens } from "./sprints";
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
+import { extractPatch, refusePatch } from "./patch";
 import { HUB_LABEL, HUB_RECHECK_MS, apiBillingOn, decideBilling, heartbeatDue, hubCapabilities, hubIssue, hubProgress, hubRepos, isAdmin, pickRepo, type HubInvocation } from "./hub";
 import {
   AUTOPILOT_VERSION, LOOP_CAP, PLANNING_ROUND_VERSION, autopilotStatusLine, autopilotTick,
@@ -1978,6 +1979,17 @@ export class IntakeBrain extends DurableObject<Env> {
       try {
         const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; displayName: string }[] };
         const who = members.find((m) => m.id === inv.trigger.authorId)?.displayName ?? "someone";
+        const found = extractPatch(inv.trigger.body);
+        if (found) {
+          // T02: a patch is public text in a public repo, so never from a private Space or DM; and never one that touches protected files.
+          const priv = inv.where?.spaceKind === "direct" || (await this.isPrivateSpace(spaceId).catch(() => true));
+          const refusal = priv ? "This repo is public, so I won't turn a patch posted in a private Space or a DM into a build. Post it in a shared Space." : refusePatch(found.paths, found.extra);
+          if (refusal) {
+            await say(refusal);
+            await call("POST", `/v1/agent/invocations/${inv.id}/update`, { state: "failed", error: refusal });
+            continue;
+          }
+        }
         const bill = decideBilling(inv.options?.billing, isAdmin(this.env.HARBOR_ADMINS, inv.trigger.authorId, who), apiBillingOn(this.env.HUB_CLAUDE_API_BILLING, repo));
         const issue = (await this.gh("POST", `/repos/${repo}/issues`, hubIssue(inv, { repo, billing: bill.billing, threadUrl: this.threadLink(spaceId, threadRootId), who }))) as { number: number; html_url: string };
         this.ctx.storage.sql.exec("INSERT OR REPLACE INTO hub (id, repo, issue, issue_url, space_id, root_id, state, reported_at) VALUES (?, ?, ?, ?, ?, ?, 'working', ?)", inv.id, repo, issue.number, issue.html_url, spaceId, threadRootId, Date.now());
