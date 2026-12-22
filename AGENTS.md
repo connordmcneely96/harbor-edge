@@ -49,6 +49,12 @@ The deployment of Rowboat's Harbor (Spaces server) and Spaces web app to Cloudfl
 - **Only a person adds `ready`.** Kill switch: repository variable `DISPATCH=off`. It needs the `DISPATCH_TOKEN` secret (fine-grained, this repo only, Issues read and write); without it the run leaves a warning and does nothing.
 - It never merges, deploys or edits code. This is separate from the in-Worker sprint autopilot (`src/sprint-autopilot.ts`), which records planning rounds and claims but does not start a builder.
 
+## Wake on mention (src/wake.ts)
+
+- A mention Rowboat accepts for an agent whose name contains "Grok" starts Grok Bot's webhook routine at once: a POST with the thread's IDs and link, never the words. The agent then reads the thread through its own Harbor seat.
+- Covers posts from the app, posts over MCP and Harbor's own hand-offs. One mention is one wake. A failed wake waits and tries again for about 15 minutes, then alerts. `@LLD Agent status` has a "Grok wake:" line.
+- Off until the repo secrets `GROK_WAKE_URL` and `GROK_WAKE_KEY` are set. They never go in `harbor.config.env`, chat or a log.
+
 ## Repo gateway: builds in the repo you choose (635E)
 
 - `BUILD_REPOS` (harbor.config.env) is the allowlist of repos Harbor may file build issues in. `INTAKE_GH_REPO` is always included and is the default. Harbor never pushes code; the target repo's own `claude.yml` workflow opens the PR.

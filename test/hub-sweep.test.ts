@@ -90,3 +90,34 @@ test("a stopped build asks once, the reply restarts the same issue, and its pull
   assert.equal(state(), "done");
   assert.equal(seen.alerts.length, 1);
 });
+
+test("a mention of Grok wakes its routine once, and a routine that is off ends in one alert", async () => {
+  const { b, seen, kv } = brain();
+  Object.assign(b.env, { GROK_WAKE_URL: "https://wake.test/r1", GROK_WAKE_KEY: "k1" });
+  b.harbor = async () => ({ members: [{ id: "g", displayName: "Chief of Staff - Grok", ownerId: "u" }] });
+  const real = globalThis.fetch, now = Date.now;
+  let t = now(), status = 200;
+  const sent: string[] = [];
+  globalThis.fetch = (async (r: Request) => { sent.push(await r.text()); return new Response("{}", { status }); }) as typeof fetch;
+  Date.now = () => t;
+  const mention = (id: string) => [{ id, agentId: "g", state: "pending", conversation: { spaceId: "s", threadRootId: "root" } }];
+  try {
+    assert.equal(await b.wakeFor(mention("i1")), 1);
+    assert.equal(await b.wakeFor(mention("i1")), 0, "one mention, one wake");
+    await b.drainInbox();
+    await b.drainInbox();
+    assert.equal(sent.length, 1);
+    assert.match(sent[0]!, /"invocationId":"i1"/);
+    assert.match(await b.wakeLine(), /woke Grok/);
+    status = 400;
+    await b.wakeFor(mention("i2"));
+    for (let i = 0; i < 12; i++) { await b.drainInbox(); t += 10 * 60_000; }
+    assert.equal(seen.alerts.length, 1);
+    assert.match(seen.alerts[0].body, /switched off in Grok Bot/);
+    kv.set("paused", { by: "x", at: "" });
+    await b.wakeFor(mention("i3"));
+    const before = sent.length;
+    await b.drainInbox();
+    assert.equal(sent.length, before, "nothing is woken while Harbor is paused");
+  } finally { globalThis.fetch = real; Date.now = now; }
+});
