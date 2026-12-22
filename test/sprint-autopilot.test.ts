@@ -1,23 +1,34 @@
-// 640T · Sprint autopilot (runway item 69): free slot → planning round → claim → stop at PR.
+// 640T · Sprint autopilot (item 69) + 640P · Planning round (item 60).
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import {
   AUTOPILOT_VERSION,
   CLAIM_TTL_MS,
   LOOP_CAP,
+  PLANNING_ROUND_VERSION,
+  ROUTING_TABLE,
   SEATED_ENGINES,
   autopilotStatusLine,
   autopilotTick,
   claimWithinLanes,
+  collectEnginePlans,
+  formatMergedPlan,
   hasFreeBuildSlot,
   mayMergeOrDeploy,
+  mergeEnginePlans,
   nextReadySprint,
+  planningPrompt,
+  planningRoundForIdea,
   readySprintsFromItems,
   recordPullRequest,
+  seatEnginePlan,
   splitAndTag,
   startPlanningRound,
+  stoppedAtPlan,
   stoppedAtPullRequest,
+  type EnginePlan,
   type ReadySprint,
+  type TaggedTask,
 } from "../src/sprint-autopilot.ts";
 
 const sprint = (over: Partial<ReadySprint> = {}): ReadySprint => ({
@@ -33,11 +44,13 @@ const sprint = (over: Partial<ReadySprint> = {}): ReadySprint => ({
 });
 
 describe("constants (15 Dec ruling)", () => {
-  test("loop cap stays 4; version is pinned; merge/deploy are forbidden", () => {
+  test("loop cap stays 4; versions pinned; merge/deploy are forbidden", () => {
     assert.equal(LOOP_CAP, 4);
     assert.equal(AUTOPILOT_VERSION, "sprint-autopilot-v1");
+    assert.equal(PLANNING_ROUND_VERSION, "planning-round-v1");
     assert.equal(mayMergeOrDeploy(), false);
     assert.equal(SEATED_ENGINES.map((e) => e.id).join(","), "gemini,claude,grok");
+    assert.deepEqual(ROUTING_TABLE, { plan: "grok", research: "gemini", build: "claude" });
   });
 });
 
@@ -58,17 +71,123 @@ describe("next ready sprint", () => {
   });
 });
 
-describe("split and tag (item 61) + planning round (item 60)", () => {
+describe("split and tag (item 61)", () => {
   test("each story becomes plan → research → build, tagged by lane", () => {
     const tasks = splitAndTag(sprint());
     assert.equal(tasks.length, 9);
     assert.deepEqual(tasks.filter((t) => t.storyId.endsWith(":1")).map((t) => t.kind), ["plan", "research", "build"]);
     assert.ok(tasks.every((t) => t.lane === "engine" || t.lane === "ui"));
-    const round = startPlanningRound(sprint(), 1_000);
+  });
+});
+
+describe("planning round (item 60 / 640P)", () => {
+  test("one prompt goes to every seated engine; each returns a short plan and wanted tasks", () => {
+    const backlog = splitAndTag(sprint());
+    const prompt = planningPrompt("Ship the run ledger", sprint());
+    assert.match(prompt, /Planning round \(planning-round-v1\)/);
+    assert.match(prompt, /Ship the run ledger/);
+    const plans = collectEnginePlans(prompt, backlog);
+    assert.equal(plans.length, 3);
+    assert.deepEqual(plans.map((p) => p.engine).sort(), ["claude", "gemini", "grok"]);
+    for (const p of plans) {
+      assert.ok(p.summary.length > 10);
+      assert.ok(p.wants.length >= 1);
+      assert.ok(p.wants.every((id) => backlog.some((t) => t.id === id)));
+    }
+    // Specialty bias: grok wants plan, gemini research, claude build.
+    assert.ok(plans.find((p) => p.engine === "grok")!.wants.every((id) => id.endsWith(":plan")));
+    assert.ok(plans.find((p) => p.engine === "gemini")!.wants.every((id) => id.endsWith(":research")));
+    assert.ok(plans.find((p) => p.engine === "claude")!.wants.every((id) => id.endsWith(":build")));
+  });
+
+  test("code merges plans; every task is owned; stop is plan (no merge/deploy)", () => {
+    const { plan, chat, round } = planningRoundForIdea("Add a run ledger for session S6", 1_000, {
+      stories: sprint().stories,
+    });
+    assert.equal(plan.version, PLANNING_ROUND_VERSION);
+    assert.equal(plan.stop, "plan");
+    assert.equal(plan.loopCap, LOOP_CAP);
+    assert.equal(plan.enginePlans.length, 3);
+    assert.ok(plan.tasks.length >= 9);
+    assert.ok(plan.tasks.every((t) => t.owner === "gemini" || t.owner === "claude" || t.owner === "grok" || t.owner === "connor"));
+    assert.ok(stoppedAtPlan(plan));
+    assert.equal(mayMergeOrDeploy(), false);
+    assert.match(chat, /Merged plan \(every task owned\)/);
+    assert.match(chat, /never merges or deploys/i);
     assert.equal(round.phase, "claiming");
-    assert.equal(round.sprintId, "2026-W51:S6");
-    assert.equal(round.tasks.length, 9);
-    assert.equal(round.openLoops, 0);
+    assert.ok(round.mergedPlan);
+    assert.ok(round.tasks.every((t) => t.owner));
+  });
+
+  test("ties go to the routing table when the preferred engine claimed", () => {
+    const backlog = splitAndTag(sprint());
+    const buildTask = backlog.find((t) => t.kind === "build" && t.lane === "engine")!;
+    const plans: EnginePlan[] = [
+      { engine: "gemini", summary: "I want to build it", wants: [buildTask.id] },
+      { engine: "claude", summary: "I should build it", wants: [buildTask.id] },
+      { engine: "grok", summary: "I also want the build", wants: [buildTask.id] },
+    ];
+    const merged = mergeEnginePlans("tie on build", backlog, plans);
+    const owned = merged.tasks.find((t) => t.id === buildTask.id)!;
+    assert.equal(owned.owner, ROUTING_TABLE.build); // claude
+    assert.ok(owned.source === "routing" || owned.source === "majority" || owned.source === "fork");
+    assert.ok(!merged.tiesForConnor.includes(buildTask.id));
+  });
+
+  test("ties go to Connor when claimants disagree and the routing engine did not claim", () => {
+    const backlog: TaggedTask[] = [
+      { id: "x:research", sprintId: "x", storyId: "x:1", title: "research: X", lane: "engine", kind: "research" },
+    ];
+    // Preferred for research is gemini, but only claude + grok claim → Connor.
+    const plans: EnginePlan[] = [
+      { engine: "claude", summary: "mine", wants: ["x:research"] },
+      { engine: "grok", summary: "mine too", wants: ["x:research"] },
+      { engine: "gemini", summary: "sitting out", wants: [] },
+    ];
+    const merged = mergeEnginePlans("connor tie", backlog, plans);
+    assert.equal(merged.tasks[0]!.owner, "connor");
+    assert.equal(merged.tasks[0]!.source, "connor");
+    assert.deepEqual(merged.tiesForConnor, ["x:research"]);
+  });
+
+  test("orphans (no claimants) are covered by the routing table so every task is owned", () => {
+    const backlog = splitAndTag(sprint());
+    const plans: EnginePlan[] = SEATED_ENGINES.map((e) => ({ engine: e.id, summary: "empty", wants: [] }));
+    const merged = mergeEnginePlans("orphans", backlog, plans);
+    assert.ok(merged.tasks.every((t) => t.owner === ROUTING_TABLE[t.kind]));
+    assert.ok(merged.tasks.every((t) => t.source === "routing"));
+    assert.equal(merged.tiesForConnor.length, 0);
+    assert.ok(stoppedAtPlan(merged));
+  });
+
+  test("injected engine replies override the seat planner (multi-engine path)", () => {
+    const backlog = splitAndTag(sprint());
+    const prompt = planningPrompt("custom", sprint());
+    const injected = {
+      grok: { engine: "grok" as const, summary: "Grok fork: plan only the Must", wants: ["sprint:2026-W51:S6:1:plan"] },
+      gemini: seatEnginePlan(SEATED_ENGINES[0]!, prompt, backlog),
+      claude: seatEnginePlan(SEATED_ENGINES[1]!, prompt, backlog),
+    };
+    const plans = collectEnginePlans(prompt, backlog, SEATED_ENGINES, injected);
+    assert.equal(plans.find((p) => p.engine === "grok")!.wants.length, 1);
+    const round = startPlanningRound(sprint(), 0, { enginePlans: plans });
+    assert.ok(round.mergedPlan!.enginePlans.some((p) => p.summary.includes("Grok fork")));
+  });
+
+  test("startPlanningRound attaches the merged plan and respects loop cap 4 at claim time", () => {
+    const round = startPlanningRound(sprint(), 1_000);
+    assert.equal(round.mergedPlan!.loopCap, 4);
+    assert.ok(round.tasks.length > LOOP_CAP); // backlog can exceed the cap
+    const { claims, round: next } = claimWithinLanes(round, SEATED_ENGINES, 0, LOOP_CAP);
+    assert.ok(claims.length <= LOOP_CAP);
+    assert.ok(next.openLoops <= LOOP_CAP);
+  });
+
+  test("formatMergedPlan is project-chat shaped", () => {
+    const { chat } = planningRoundForIdea("Ship ledger", 0, { stories: sprint().stories });
+    assert.match(chat, /Planning round/);
+    assert.match(chat, /Engine plans/);
+    assert.match(chat, /\*\*(gemini|claude|grok|connor)\*\*/);
   });
 });
 
@@ -115,6 +234,15 @@ describe("claim within lanes (item 62)", () => {
     assert.ok(after.claims.length >= 1);
     assert.ok(after.round.openLoops <= LOOP_CAP);
   });
+
+  test("engines prefer tasks they own from the merged plan", () => {
+    const round = startPlanningRound(sprint(), 0);
+    const { claims } = claimWithinLanes(round, SEATED_ENGINES, 0, LOOP_CAP);
+    for (const c of claims) {
+      const task = round.tasks.find((t) => t.id === c.taskId)!;
+      assert.equal(task.owner, c.engine);
+    }
+  });
 });
 
 describe("stop at pull request (item 69)", () => {
@@ -147,6 +275,8 @@ describe("autopilot tick (free-slot handoff)", () => {
     assert.equal(action.sprint.id, "2026-W51:S6");
     assert.equal(action.round.phase, "claiming");
     assert.ok(action.round.tasks.length > 0);
+    assert.ok(action.round.mergedPlan);
+    assert.ok(stoppedAtPlan(action.round.mergedPlan));
   });
 
   test("no free slot and no active round → noop", () => {
@@ -240,10 +370,14 @@ describe("readySprintsFromItems + status line", () => {
     assert.equal(ready[0]!.ready, true);
   });
 
-  test("status line names the version, loop cap, and stop-at-PR rule", () => {
-    const line = autopilotStatusLine(null, null);
-    assert.match(line, /sprint-autopilot-v1/);
-    assert.match(line, /loop cap 4/);
-    assert.match(line, /stop at PR/);
+  test("status line names the versions, loop cap, planning round, and stop-at-PR rule", () => {
+    const idle = autopilotStatusLine(null, null);
+    assert.match(idle, /sprint-autopilot-v1/);
+    assert.match(idle, /loop cap 4/);
+    assert.match(idle, /stop at PR/);
+    const round = startPlanningRound(sprint(), 0);
+    const line = autopilotStatusLine(round, null);
+    assert.match(line, /planning-round-v1/);
+    assert.match(line, /tasks owned/);
   });
 });
