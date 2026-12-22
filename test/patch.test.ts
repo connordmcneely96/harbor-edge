@@ -39,6 +39,23 @@ describe("patch", () => {
     assert.equal(trainIssue("Closes #150"), 150);
     assert.equal(trainIssue("nothing"), null);
   });
+  test("a context line that is itself a fence does not cut the patch short", () => {
+    const md = "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1,3 +1,4 @@\n ```\n+kept\n code\n ```\n";
+    assert.equal(extractPatch(`Closes #157\n\`\`\`diff\n${md}\`\`\`\nthanks`)!.patch, md);
+  });
+  test("a second patch in the same message is refused, not passed along unchecked", () => {
+    const bad = PATCH.replaceAll("src/x.ts", ".github/workflows/x.yml");
+    const f = extractPatch(`${msg(PATCH)}\n\`\`\`\`diff\n${bad}\`\`\`\`\n`)!;
+    assert.equal(f.extra, true);
+    assert.match(refusePatch(f.paths, f.extra)!, /more than one patch/);
+    assert.equal(extractPatch(msg(PATCH))!.extra, false);
+  });
+  test("finds the train issue in the ways an engine writes it, and never guesses between two", () => {
+    assert.equal(trainIssue("T03 (#157) done"), 157);
+    assert.equal(trainIssue("157-grok.patch attached"), 157);
+    assert.equal(trainIssue("builds on #150, Closes #157"), 157);
+    assert.equal(trainIssue("#150 and #157"), null);
+  });
   test("fence outgrows backticks inside", () => {
     assert.ok(fenced("a ````` b\n").startsWith("``````diff\n"));
   });

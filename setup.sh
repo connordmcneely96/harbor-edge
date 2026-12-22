@@ -3848,7 +3848,7 @@ export class IntakeBrain extends DurableObject<Env> {
         if (found) {
           // T02: a patch is public text in a public repo, so never from a private Space or DM; and never one that touches protected files.
           const priv = inv.where?.spaceKind === "direct" || (await this.isPrivateSpace(spaceId).catch(() => true));
-          const refusal = priv ? "This repo is public, so I won't turn a patch posted in a private Space or a DM into a build. Post it in a shared Space." : refusePatch(found.paths);
+          const refusal = priv ? "This repo is public, so I won't turn a patch posted in a private Space or a DM into a build. Post it in a shared Space." : refusePatch(found.paths, found.extra);
           if (refusal) {
             await say(refusal);
             await call("POST", `/v1/agent/invocations/${inv.id}/update`, { state: "failed", error: refusal });
@@ -5735,6 +5735,8 @@ export interface ParsedPatch {
   rest: string;
   /** Repo paths the patch touches, as written (a/ b/ prefixes removed). */
   paths: string[];
+  /** A second patch sits outside the one found. It was not checked, so the message is refused. */
+  extra: boolean;
 }
 
 /** Files and folders no patch may touch. */
@@ -5742,20 +5744,40 @@ const FORBIDDEN = [".github/", "setup.sh", "wrangler.toml", "harbor.config.env",
 
 const isPatchText = (s: string) => /^diff --git /m.test(s) || (/^--- \S/m.test(s) && /^\+\+\+ \S/m.test(s));
 
+/**
+ * Fenced blocks, read line by line. A fence closes only at its own indent: a patch's context line that is itself
+ * a fence starts with a space (" ```"), so it stays inside the patch instead of cutting it short.
+ */
+function fences(text: string): { start: number; end: number; inner: string }[] {
+  const out: { start: number; end: number; inner: string }[] = [];
+  let open: { start: number; from: number; indent: string; mark: string } | null = null;
+  let at = 0;
+  for (const line of text.split("\n")) {
+    const next = at + line.length + 1;
+    if (!open) {
+      const m = line.match(/^([ \t]*)(`{3,}|~{3,})/);
+      if (m) open = { start: at, from: next, indent: m[1]!, mark: m[2]! };
+    } else {
+      const m = line.match(/^([ \t]*)(`{3,}|~{3,})[ \t]*$/);
+      if (m && m[1] === open.indent && m[2]![0] === open.mark[0] && m[2]!.length >= open.mark.length) {
+        out.push({ start: open.start, end: at + line.length, inner: text.slice(open.from, at) });
+        open = null;
+      }
+    }
+    at = next;
+  }
+  return out;
+}
+
 /** Find a patch: a fenced block that holds one, else a raw `diff --git` run to the end of the message. */
 export function extractPatch(body: string): ParsedPatch | null {
   const text = body.replace(/\r\n/g, "\n");
-  const fence = /^([ \t]*)(`{3,}|~{3,})[^\n]*\n([\s\S]*?)\n[ \t]*\2[`~]*[ \t]*$/gm;
-  for (const m of text.matchAll(fence)) {
-    if (!isPatchText(m[3]!)) continue;
-    const patch = m[3]! + "\n";
-    const rest = text.slice(0, m.index) + "\n[patch]\n" + text.slice(m.index! + m[0].length);
-    return { patch, rest, paths: patchPaths(patch) };
-  }
+  const done = (patch: string, rest: string): ParsedPatch => ({ patch, rest, paths: patchPaths(patch), extra: isPatchText(rest) });
+  const hit = fences(text).find((f) => isPatchText(f.inner));
+  if (hit) return done(hit.inner, `${text.slice(0, hit.start)}\n[patch]\n${text.slice(hit.end)}`);
   const at = text.search(/^diff --git /m);
   if (at < 0) return null;
-  const patch = text.slice(at).replace(/\s*$/, "\n");
-  return { patch, rest: `${text.slice(0, at)}\n[patch]\n`, paths: patchPaths(patch) };
+  return done(text.slice(at).replace(/\s*$/, "\n"), `${text.slice(0, at)}\n[patch]\n`);
 }
 
 const clean = (p: string) => p.trim().replace(/^"(.*)"$/, "$1").replace(/\t.*$/, "").replace(/\\/g, "/");
@@ -5792,7 +5814,8 @@ export function badPath(path: string): string | null {
 }
 
 /** Refusal text for the thread, or null when the patch is fine. */
-export function refusePatch(paths: string[]): string | null {
+export function refusePatch(paths: string[], extra = false): string | null {
+  if (extra) return "This message holds more than one patch, and I only check one. Post a single patch that covers every file.";
   if (!paths.length) return "I can't tell which files this patch changes, so I won't file it.";
   const why = paths.map(badPath).filter((x): x is string => !!x);
   return why.length ? `I won't build this patch: ${[...new Set(why)].join("; ")}. Patches may not touch .github/, setup.sh, wrangler.toml, harbor.config.env or scripts/dispatch.mjs, or any path outside the repo.` : null;
@@ -5807,10 +5830,15 @@ export function engineOf(authorName: string, text: string): Engine | null {
   return null;
 }
 
-/** The train issue the patch closes: "Closes #N", "Fixes #N" or "train issue #N" in the words around the patch. */
+/**
+ * The train issue the patch closes, from the words around it: "Closes #N" or "train issue #N", then a file name
+ * like "157-grok.patch", then the only #N in the message. Two different numbers and no "Closes" is null, not a guess.
+ */
 export function trainIssue(text: string): number | null {
-  const m = text.match(/\b(?:closes|fixes|resolves|train issue|issue)\s*:?\s*#(\d+)/i);
-  return m ? Number(m[1]) : null;
+  const m = text.match(/\b(?:closes|fixes|resolves|train issue|issue)\s*:?\s*#(\d+)/i) ?? text.match(/\b(\d+)-(?:grok|gemini)\.patch\b/i);
+  if (m) return Number(m[1]);
+  const all = new Set([...text.matchAll(/#(\d+)\b/g)].map((x) => Number(x[1])));
+  return all.size === 1 ? [...all][0]! : null;
 }
 
 /** A fence longer than any backtick run inside the patch, so the patch stays byte for byte. */

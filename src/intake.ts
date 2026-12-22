@@ -1982,7 +1982,7 @@ export class IntakeBrain extends DurableObject<Env> {
         if (found) {
           // T02: a patch is public text in a public repo, so never from a private Space or DM; and never one that touches protected files.
           const priv = inv.where?.spaceKind === "direct" || (await this.isPrivateSpace(spaceId).catch(() => true));
-          const refusal = priv ? "This repo is public, so I won't turn a patch posted in a private Space or a DM into a build. Post it in a shared Space." : refusePatch(found.paths);
+          const refusal = priv ? "This repo is public, so I won't turn a patch posted in a private Space or a DM into a build. Post it in a shared Space." : refusePatch(found.paths, found.extra);
           if (refusal) {
             await say(refusal);
             await call("POST", `/v1/agent/invocations/${inv.id}/update`, { state: "failed", error: refusal });
