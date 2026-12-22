@@ -48,7 +48,7 @@
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
 import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
-import { engineMember, trainEngine, trainKey, trainPost, type TrainMember } from "./train";
+import { engineMember, handoffBlock, trainEngine, trainKey, trainPost, type TrainMember } from "./train";
 import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
 import type { Env } from "./worker";
@@ -2803,9 +2803,15 @@ export class IntakeBrain extends DurableObject<Env> {
     prune(sql);
     await drain(sql, "train", crypto.randomUUID(), async (row: InboxRow) => {
       const hit = JSON.parse(row.payload) as NonNullable<ReturnType<typeof trainEngine>>;
-      const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: TrainMember[] };
+      const { members } = (await this.harbor("GET", "/v1/members")) as { members: TrainMember[] }; // not cached: a switched setting counts on the next try
       const member = engineMember(members, hit.engine);
       if (!member) throw new Error(`no agent member for ${hit.engine}`);
+      // Refused posts look sent. Say what to change on the first try, then keep trying: switching it is enough.
+      const block = handoffBlock(member);
+      if (block) {
+        if (row.attempts === 1) await this.alert({ level: "high", title: `${member.displayName} can't take #${hit.issue.number} yet`, body: `${block}. Harbor keeps trying for about 15 minutes.`, url: this.webUrl() });
+        throw new Error(block);
+      }
       const space = await this.digestSpace();
       const sent = (await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: trainPost(member, hit.issue), actingMode: "direct" })) as { message?: { id: string } };
       const asked = { at: Date.now(), issue: hit.issue.number, member: member.id, space, root: sent.message?.id };
