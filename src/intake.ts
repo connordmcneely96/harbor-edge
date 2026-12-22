@@ -45,6 +45,7 @@
  * proposal use Workers AI through AI Gateway, so our plan never reaches a free tier
  * that trains on prompts. Each agent has a weekly spend cap (AGENT_WEEKLY_USD).
  */
+import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
 import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
 import { engineMember, trainEngine, trainKey, trainPost, type TrainMember } from "./train";
@@ -520,6 +521,7 @@ export class IntakeBrain extends DurableObject<Env> {
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS spend (week TEXT, agent TEXT, usd REAL, calls INTEGER, PRIMARY KEY (week, agent))`);
       // 640B: Claude's hub invocations and the build issue each became (src/hub.ts).
       ensureInbox(this.ctx.storage.sql); // T08: one inbox (src/inbox.ts)
+      ensureTrace(this.ctx.storage.sql); // T11: one trace ID, end to end (src/trace.ts)
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS hub (id TEXT PRIMARY KEY, repo TEXT, issue INTEGER, issue_url TEXT, space_id TEXT, root_id TEXT, state TEXT, reported_at INTEGER)`);
     });
   }
@@ -878,6 +880,7 @@ export class IntakeBrain extends DurableObject<Env> {
         c.id, c.source, c.url, c.title, c.author, Date.now(), "analyzed", sc.priority, JSON.stringify({ ...card, score: sc }),
         JSON.stringify(this.specFromCard(c, card, sc)), sc.wsjf, card.milestone,
       );
+      this.traceEvent(c.id, "card", `${c.source}/${card.proposal_kind}`);
       await sleep(3_000); // stay well inside Gemini's free-tier rate limit
     }
     if (candidates.length > batch.length) log.push(`${candidates.length - batch.length} more wait for the next run`);
@@ -1790,6 +1793,7 @@ export class IntakeBrain extends DurableObject<Env> {
         return this.gh("POST", `/repos/${repo}/issues`, { title: payload.title, body: payload.body }); // labels refused: file it bare
       })) as { number: number; html_url: string });
       this.ctx.storage.sql.exec("UPDATE items SET status = 'promoted', issue = ?, issue_repo = ? WHERE id = ?", issue.number, repo, itemId);
+      this.traceEvent(itemId, "issue", `${repo}#${issue.number}`);
       this.justFiled.set(`${repo}#${issue.number}`, { lane: spec.lane, at: Date.now() });
       // 630U: the same ID in Nexus Sprints. Best-effort: a Sprints outage never blocks the build.
       const sprint = row.sprints_id ? "recorded" : await this.sprintsRecord(itemId, spec, issue.html_url, row).catch((err) => (log.push(`sprints ${itemId}: ${String(err).slice(0, 160)}`), "failed"));
@@ -2691,6 +2695,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const link = `[PR #${pr.number}](${pr.html_url})`;
       if (payload.action === "opened" || payload.action === "reopened" || payload.action === "ready_for_review") {
         this.ctx.storage.sql.exec("INSERT OR REPLACE INTO pulls (repo, pr, item_id, url, state, checks, head, updated_at) VALUES (?,?,?,?,?,?,?,?)", repo, pr.number, item.id, pr.html_url, "open", "", pr.head?.sha ?? "", Date.now());
+        this.traceEvent(String(item.id), "pr", `${repo}#${pr.number}`);
         await tell(item, `🛠 ${link} opened: **${cell(pr.title)}** — waiting for checks and a review.`);
         await this.sprintsNote(item, "in_progress", `PR #${pr.number} opened: ${pr.html_url}`);
         await this.alert({ level: "normal", title: `PR #${pr.number} opened in ${repo.split("/")[1]}`, body: `${pr.title}. Waiting for checks.`, url: pr.html_url });
@@ -2699,6 +2704,7 @@ export class IntakeBrain extends DurableObject<Env> {
       } else if (payload.action === "closed") {
         const state = pr.merged ? "merged" : "closed";
         this.ctx.storage.sql.exec("INSERT OR REPLACE INTO pulls (repo, pr, item_id, url, state, checks, head, updated_at) VALUES (?,?,?,?,?,COALESCE((SELECT checks FROM pulls WHERE repo = ? AND pr = ?), ''),?,?)", repo, pr.number, item.id, pr.html_url, state, repo, pr.number, pr.head?.sha ?? "", Date.now());
+        this.traceEvent(String(item.id), pr.merged ? "merged" : "closed", `${repo}#${pr.number}`);
         await tell(item, pr.merged ? `✅ ${link} merged.` : `✗ ${link} closed without merging.`);
         // A person merged it, and this webhook is the read-back: that is the evidence for "done".
         await this.sprintsNote(item, pr.merged ? "done" : "todo", pr.merged ? `PR #${pr.number} merged by ${(payload.pull_request as { merged_by?: { login?: string } }).merged_by?.login ?? "a person"}: ${pr.html_url}` : `PR #${pr.number} closed without merging: ${pr.html_url}`);
@@ -2729,9 +2735,11 @@ export class IntakeBrain extends DurableObject<Env> {
     }
 
     if (event === "workflow_run" && payload.action === "completed") {
-      const run = payload.workflow_run as { name?: string; conclusion?: string; html_url?: string; event?: string };
+      const run = payload.workflow_run as { name?: string; conclusion?: string; html_url?: string; event?: string; run_started_at?: string; created_at?: string };
       if (/deploy/i.test(run.name ?? "") && run.conclusion && run.conclusion !== "skipped") {
         const ok = run.conclusion === "success";
+        const started = Date.parse(run.run_started_at ?? run.created_at ?? "");
+        if (ok && started) recordDeploy(this.ctx.storage.sql, repo, run.html_url ?? "", started); // T11
         await this.alert({ level: ok ? "normal" : "high", title: ok ? `${run.name} finished: live` : `${run.name} ${run.conclusion}`, body: ok ? `${repo.split("/")[1]} is deployed.` : `${repo.split("/")[1]}: nothing new went live. Open the run.`, url: run.html_url });
         return "ok";
       }
@@ -3017,6 +3025,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
         });
         const out = await workersAI(this.env, r, [{ role: "system", content: "You write bounded build specs and return strict JSON. /no_think" }, { role: "user", content: prompt }], 1400);
         this.spendRecord(r.agent, out.usd);
+        this.traceEvent(itemId, "model", `spec.write/${r.agent}`);
         draft = normalizeDraft(extractJson<Record<string, unknown>>(out.text), spec.title ?? String(row.title));
       } catch (err) {
         // Writer unavailable (budget, model error): gate the card's own draft so the decision can still be made.
@@ -3596,6 +3605,11 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     return `🧭 Nexus Sprints: connected${last ? `; last ${last.ok ? "" : "failure "}${last.at.slice(11, 16)}Z → ${last.what}` : ""}.`;
   }
 
+  /** T11: one event on a tracker ID (IDs, stages and times only). */
+  private traceEvent(itemId: string, stage: Parameters<typeof recordTrace>[2], ref = ""): void {
+    recordTrace(this.ctx.storage.sql, trackerId(itemId), stage, ref);
+  }
+
   /** "@LLD Agent trace H-7K2Q9F": card → Sprints item → issue → PRs, from one ID. */
   async trace(id: string): Promise<string> {
     const item = this.findItem(id.trim());
@@ -3610,6 +3624,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       `- Issue: ${item.issue ? `[#${item.issue}](https://github.com/${repo}/issues/${item.issue}) in ${repo.split("/")[1]}` : "not filed yet"}`,
       `- PR: ${pulls.length ? pulls.map((p) => `[#${p.pr}](${p.url}) ${p.state}`).join(" · ") : "none yet"}`,
       `- Harbor ID: \`${String(item.id)}\``,
+      renderTimeline(readTrace(this.ctx.storage.sql, trackerId(String(item.id)))),
     ].join("\n");
   }
 
