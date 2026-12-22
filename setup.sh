@@ -7263,9 +7263,10 @@ export function autopilotTick(input: AutopilotTickInput): AutopilotAction {
 export function autopilotStatusLine(
   round: PlanningRound | null,
   last?: { at: string; outcome: string } | null,
-  dispatcherSlots?: number,
+  laneLimit?: number,
 ): string {
-  const slots = dispatcherSlots ? ` Dispatcher slots ${dispatcherSlots} per lane.` : "";
+  // Harbor can only read its own lane limit. The sprint train's slots are the GitHub variable DISPATCH_CAP.
+  const slots = laneLimit ? ` Harbor lane limit ${laneLimit}. Sprint train slots: DISPATCH_CAP on GitHub (default 4).` : "";
   const base = `Sprint autopilot (${AUTOPILOT_VERSION}): loop cap ${LOOP_CAP}, stop at PR.${slots}`;
   const tagBit = round?.tasks.length
     ? ` Split and tag (${SPLIT_AND_TAG_VERSION}): ${round.tasks.length} tagged (${TASK_TAGS.join("/")}).`

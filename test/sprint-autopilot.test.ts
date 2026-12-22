@@ -437,8 +437,8 @@ describe("readySprintsFromItems + status line", () => {
     assert.equal(readySprintsFromItems([{ ...row, status: "queued" }]).length, 1);
   });
 
-  test("status line names the dispatcher slots beside the loop cap", () => {
-    assert.match(autopilotStatusLine(null, null, 2), /loop cap 4.*Dispatcher slots 2 per lane/);
+  test("status line keeps Harbor's lane limit apart from the train's slots", () => {
+    assert.match(autopilotStatusLine(null, null, 2), /loop cap 4.*Harbor lane limit 2\..*DISPATCH_CAP on GitHub/);
   });
 
   test("status line names the versions, loop cap, split-and-tag, planning round, and stop-at-PR rule", () => {
