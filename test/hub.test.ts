@@ -124,3 +124,39 @@ describe("wiring", () => {
     assert.match(wf, /It does not switch to the subscription/);
   });
 });
+
+import { answerComment, hubBridgeLine, needsYou } from "../src/hub.ts";
+import { builderVerdict } from "../src/intake.ts";
+describe("a build that waits on a person (T07)", () => {
+  const said = (body: string, at: string) => builderVerdict([{ user: { login: "claude[bot]" }, body, created_at: at }]);
+  const T = "2026-12-22T14:00:00Z", before = Date.parse(T) - 1000, after = Date.parse(T) + 1000;
+  test("one glyph, the engine and its state", () => {
+    assert.deepEqual(hubBridgeLine("claude", "waiting", "Which repo?"), { glyph: "⏸", text: "Claude waits for you: Which repo?" });
+    assert.equal(hubBridgeLine("claude", "working").glyph, "🛠");
+  });
+  test("asks only when the builder has stopped, from its own comment", () => {
+    assert.equal(needsYou(said("**Claude is working…**", T), 0), null);
+    assert.equal(needsYou(null, 0), null);
+    assert.match(needsYou(said("**Claude finished @x's task in 1m**\nStop condition: `blocked`", T), 0)!, /question/);
+    assert.match(needsYou(said("**Claude finished @x's task in 1m**\nDone", T), 0)!, /without a pull request/);
+    assert.match(needsYou(said("**Claude encountered an error after 2m**", T), 0)!, /failed/);
+  });
+  test("an answered stop is not asked again; a later stop is", () => {
+    const stop = said("**Claude finished @x's task in 1m**\nStop condition: `blocked`", T);
+    assert.equal(needsYou(stop, after), null);
+    assert.ok(needsYou(stop, before));
+  });
+  test("the answer carries the person's words, not an id, and starts the builder on the same issue", () => {
+    const c = answerComment("[@Claude](#member:c1) use harbor-edge\nplease", "Connor", 161);
+    assert.match(c, /^@claude continue/);
+    assert.match(c, /from Connor/);
+    assert.match(c, /> use harbor-edge\n> please/);
+    assert.doesNotMatch(c, /#member:/);
+    assert.match(c, /Closes #161/);
+  });
+  test("a reply is matched on the waiting build's id before a new build could be filed", () => {
+    const src = readFileSync("src/intake.ts", "utf8");
+    const reply = src.indexOf("WHERE id = ? AND state = 'waiting'\", inv.answers");
+    assert.ok(reply > 0 && reply < src.indexOf("hubIssue(inv, {"));
+  });
+});

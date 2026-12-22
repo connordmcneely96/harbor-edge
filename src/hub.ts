@@ -25,6 +25,7 @@ export interface HubInvocation {
   conversation: { spaceId: string; threadRootId: string };
   trigger: { messageId: string; authorId: string; body: string };
   where?: { spaceKind?: string; spaceName?: string };
+  /** The id of the waiting invocation this one answers (Rowboat's InvocationId). The answer's words are in trigger.body. */
   answers?: string;
   options?: Record<string, string | boolean>;
   updatedAt: string;
@@ -144,4 +145,39 @@ export function hubProgress(issueNumber: number, issue: { state?: string; state_
 /** Whether a `working` invocation is due a heartbeat. */
 export function heartbeatDue(lastReportAt: number, now: number): boolean {
   return now - lastReportAt >= HUB_HEARTBEAT_MS;
+}
+
+// ── T07 · engine messages as one thread, one Bridge line, one alert per "needs you" ──────────────
+
+export type HubGlyph = "🛠" | "⏸" | "✅" | "⚠";
+
+/** The Bridge line for one engine's work: one glyph, the engine's name, what it waits for. */
+export function hubBridgeLine(engine: string, state: string, waitsFor?: string | null): { glyph: HubGlyph; text: string } {
+  const name = (engine || "engine").replace(/^./, (c) => c.toUpperCase());
+  const ask = (waitsFor ?? "").replace(/\s+/g, " ").trim();
+  if (state === "waiting") return { glyph: "⏸", text: `${name} waits for you${ask ? `: ${ask.length > 80 ? `${ask.slice(0, 79)}…` : ask}` : ""}` };
+  if (state === "failed") return { glyph: "⚠", text: `${name} stopped${ask ? `: ${ask.slice(0, 80)}` : ""}` };
+  if (state === "done") return { glyph: "✅", text: `${name} opened a pull request` };
+  return { glyph: "🛠", text: `${name} is building` };
+}
+
+/** The builder's last word on an issue (builderVerdict in src/intake.ts), reduced to what this decision needs. */
+export interface BuilderStop { state: "failed" | "blocked" | "ok"; at: string; reason?: string }
+
+/**
+ * What the builder needs from a person, or null while it is still working. Call it only when no pull request is open.
+ * `answeredAt` is when a person last answered: a stop from before that was already dealt with, so it never asks twice.
+ */
+export function needsYou(stop: BuilderStop | null, answeredAt: number): string | null {
+  if (!stop || !(Date.parse(stop.at) > answeredAt)) return null;
+  if (stop.state === "failed") return "the build failed. Reply here to try again, with anything it should know";
+  if (stop.reason === "budget_exhausted") return "it used up its budget. Reply here to continue";
+  if (stop.state === "blocked") return "it stopped with a question. Read it on the issue and reply here";
+  return "it finished without a pull request. Read its note on the issue and reply here";
+}
+
+/** A person's answer as a comment on the build issue. @claude starts the builder again; the answer itself is quoted. */
+export function answerComment(body: string, who: string, issueNumber: number): string {
+  const q = (body.replace(/\[@[^\]]*\]\(#[a-z]+(?::[^)]*)?\)/g, "").trim() || "(no text)").split(/\r?\n/).map((l) => `> ${l}`).join("\n");
+  return `@claude continue this build with the answer below, from ${who} in the Harbor thread. Use it for this issue only.\n\n${q}\n\nFollow AGENTS.md. Open the pull request yourself, with \`Closes #${issueNumber}\` in its description. Never deploy. A person merges.`;
 }

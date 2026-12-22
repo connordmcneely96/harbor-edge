@@ -1928,7 +1928,7 @@ import { factsBlock, githubFacts, githubTarget, pageFacts, type SourceFacts } fr
 import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId, randomToken, refreshTokens, sprintItem, sprintsBase, trackerId, type SprintStatus, type SprintsTokens } from "./sprints";
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 import { extractPatch, refusePatch } from "./patch";
-import { HUB_LABEL, HUB_RECHECK_MS, apiBillingOn, decideBilling, heartbeatDue, hubCapabilities, hubIssue, hubProgress, hubRepos, isAdmin, pickRepo, type HubInvocation } from "./hub";
+import { HUB_LABEL, HUB_RECHECK_MS, apiBillingOn, decideBilling, heartbeatDue, answerComment, hubBridgeLine, hubCapabilities, hubIssue, hubProgress, needsYou, hubRepos, isAdmin, pickRepo, type HubInvocation } from "./hub";
 import {
   AUTOPILOT_VERSION, LOOP_CAP, PLANNING_ROUND_VERSION, autopilotStatusLine, autopilotTick,
   formatMergedPlan, readySprintsFromItems, recordPullRequest, stoppedAtPlan,
@@ -3834,6 +3834,24 @@ export class IntakeBrain extends DurableObject<Env> {
       if (paused) { waiting = true; continue; }
       const known = this.ctx.storage.sql.exec("SELECT id FROM hub WHERE id = ?", inv.id).toArray()[0];
       if (known) continue;
+      // T07: a reply to a build that waits on a person continues that build. It never files a second one.
+      const asked = inv.answers && !extractPatch(inv.trigger.body) ? this.ctx.storage.sql.exec("SELECT repo, issue FROM hub WHERE id = ? AND state = 'waiting'", inv.answers).toArray()[0] : undefined;
+      if (asked) {
+        await call("POST", `/v1/agent/invocations/${inv.id}/ack`);
+        try {
+          const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; displayName: string }[] };
+          const who = members.find((m) => m.id === inv.trigger.authorId)?.displayName ?? "someone";
+          const at = Date.now();
+          await this.gh("POST", `/repos/${String(asked.repo)}/issues/${Number(asked.issue)}/comments`, { body: answerComment(inv.trigger.body, who, Number(asked.issue)) });
+          await this.ctx.storage.put(`hub:answered:${inv.answers}`, at);
+          this.ctx.storage.sql.exec("UPDATE hub SET state = 'working', reported_at = ? WHERE id = ?", at, inv.answers);
+          await call("POST", `/v1/agent/invocations/${inv.answers}/update`, { state: "working", activity: "Building again with your answer" });
+          await call("POST", `/v1/agent/invocations/${inv.id}/update`, { state: "done" });
+        } catch (err) {
+          await call("POST", `/v1/agent/invocations/${inv.id}/update`, { state: "failed", error: `I couldn't pass your answer on: ${String(err).slice(0, 160)}` }).catch(() => {});
+        }
+        continue;
+      }
       const repo = pickRepo(inv.options?.repo, repos);
       if (!repo) continue;
       // Same lane limit as intake builds; over it, the mention waits pending and is tried again.
@@ -3870,7 +3888,7 @@ export class IntakeBrain extends DurableObject<Env> {
       }
     }
     // Builds in flight: finish on the builder's PR, fail on a closed issue, heartbeat otherwise.
-    const rows = this.ctx.storage.sql.exec("SELECT id, repo, issue, space_id, root_id, reported_at FROM hub WHERE state = 'working'").toArray();
+    const rows = this.ctx.storage.sql.exec("SELECT id, repo, issue, issue_url, space_id, root_id, reported_at, state FROM hub WHERE state IN ('working','waiting')").toArray();
     const pullsByRepo = new Map<string, { number: number; html_url: string; head: { ref: string } }[]>();
     for (const r of rows) {
       const repo = String(r.repo);
@@ -3880,6 +3898,16 @@ export class IntakeBrain extends DurableObject<Env> {
       const id = String(r.id);
       try {
         if (p.state === "working") {
+          if (r.state === "waiting") continue; // asked already; a waiting invocation never times out
+          const need = await this.hubNeeds(repo, Number(r.issue), id);
+          if (need) {
+            await call("POST", `/v1/agent/invocations/${id}/update`, { state: "waiting", activity: `Claude needs you: ${need}`.slice(0, 200) });
+            this.ctx.storage.sql.exec("UPDATE hub SET state = 'waiting', reported_at = ? WHERE id = ?", Date.now(), id);
+            const thread = this.threadLink(String(r.space_id), String(r.root_id));
+            await call("POST", `/v1/spaces/${String(r.space_id)}/messages`, { threadRoot: String(r.root_id), body: `⏸ I need you: ${need}, mentioning me. ${String(r.issue_url)}`, actingMode: "direct" }).catch(() => {});
+            await this.alert({ level: "normal", title: "Claude needs you", body: need, url: thread });
+            continue;
+          }
           if (heartbeatDue(Number(r.reported_at), Date.now())) {
             await call("POST", `/v1/agent/invocations/${id}/update`, { state: "working", activity: "Building" });
             this.ctx.storage.sql.exec("UPDATE hub SET reported_at = ? WHERE id = ?", Date.now(), id);
@@ -3898,6 +3926,22 @@ export class IntakeBrain extends DurableObject<Env> {
     if (waiting || stillWorking) await this.hubRecheck();
     const pending = invocations.filter((i) => i.state === "pending").length;
     return `ok: ${pending} waiting, ${filed} filed${paused ? ", paused" : ""}${capsNote}`;
+  }
+
+  /** T07: what the builder on this issue needs from a person, or null. Any read that fails means "not known", so it never asks on a guess. */
+  private async hubNeeds(repo: string, issue: number, id: string): Promise<string | null> {
+    const comments = (await this.gh("GET", `/repos/${repo}/issues/${issue}/comments?per_page=100`).catch(() => null)) as BuilderComment[] | null;
+    const need = comments && needsYou(builderVerdict(comments), (await this.ctx.storage.get<number>(`hub:answered:${id}`)) ?? 0);
+    if (!need) return null;
+    // The pull request may have opened since the list above was read.
+    const now = (await this.gh("GET", `/repos/${repo}/pulls?state=all&sort=created&direction=desc&per_page=50`).catch(() => null)) as Parameters<typeof hubProgress>[2] | null;
+    return now && hubProgress(issue, null, now).state === "working" ? need : null;
+  }
+
+  /** T07: the Bridge's engine lines, from the builds this hub is tracking. */
+  private hubLines(): { id: string; glyph: string; text: string; link: string }[] {
+    return this.ctx.storage.sql.exec("SELECT id, issue_url, state FROM hub WHERE state IN ('working','waiting') ORDER BY reported_at DESC LIMIT 10").toArray()
+      .map((r) => ({ id: String(r.id), ...hubBridgeLine("claude", String(r.state)), link: String(r.issue_url) }));
   }
 
   /** Come back in HUB_RECHECK_MS without moving an earlier alarm (a queued intake job keeps its time). */
@@ -4221,6 +4265,7 @@ export class IntakeBrain extends DurableObject<Env> {
       sprints: { line: await this.sprintsLine(), source: "Nexus Sprints (knowledge-mcp)" },
       github,
       decide, building, pulls, builds,
+      engines: this.hubLines(),
     };
     this.bridgeCache = { at: Date.now(), data };
     return data;
@@ -5900,6 +5945,7 @@ export interface HubInvocation {
   conversation: { spaceId: string; threadRootId: string };
   trigger: { messageId: string; authorId: string; body: string };
   where?: { spaceKind?: string; spaceName?: string };
+  /** The id of the waiting invocation this one answers (Rowboat's InvocationId). The answer's words are in trigger.body. */
   answers?: string;
   options?: Record<string, string | boolean>;
   updatedAt: string;
@@ -6019,6 +6065,41 @@ export function hubProgress(issueNumber: number, issue: { state?: string; state_
 /** Whether a `working` invocation is due a heartbeat. */
 export function heartbeatDue(lastReportAt: number, now: number): boolean {
   return now - lastReportAt >= HUB_HEARTBEAT_MS;
+}
+
+// ── T07 · engine messages as one thread, one Bridge line, one alert per "needs you" ──────────────
+
+export type HubGlyph = "🛠" | "⏸" | "✅" | "⚠";
+
+/** The Bridge line for one engine's work: one glyph, the engine's name, what it waits for. */
+export function hubBridgeLine(engine: string, state: string, waitsFor?: string | null): { glyph: HubGlyph; text: string } {
+  const name = (engine || "engine").replace(/^./, (c) => c.toUpperCase());
+  const ask = (waitsFor ?? "").replace(/\s+/g, " ").trim();
+  if (state === "waiting") return { glyph: "⏸", text: `${name} waits for you${ask ? `: ${ask.length > 80 ? `${ask.slice(0, 79)}…` : ask}` : ""}` };
+  if (state === "failed") return { glyph: "⚠", text: `${name} stopped${ask ? `: ${ask.slice(0, 80)}` : ""}` };
+  if (state === "done") return { glyph: "✅", text: `${name} opened a pull request` };
+  return { glyph: "🛠", text: `${name} is building` };
+}
+
+/** The builder's last word on an issue (builderVerdict in src/intake.ts), reduced to what this decision needs. */
+export interface BuilderStop { state: "failed" | "blocked" | "ok"; at: string; reason?: string }
+
+/**
+ * What the builder needs from a person, or null while it is still working. Call it only when no pull request is open.
+ * `answeredAt` is when a person last answered: a stop from before that was already dealt with, so it never asks twice.
+ */
+export function needsYou(stop: BuilderStop | null, answeredAt: number): string | null {
+  if (!stop || !(Date.parse(stop.at) > answeredAt)) return null;
+  if (stop.state === "failed") return "the build failed. Reply here to try again, with anything it should know";
+  if (stop.reason === "budget_exhausted") return "it used up its budget. Reply here to continue";
+  if (stop.state === "blocked") return "it stopped with a question. Read it on the issue and reply here";
+  return "it finished without a pull request. Read its note on the issue and reply here";
+}
+
+/** A person's answer as a comment on the build issue. @claude starts the builder again; the answer itself is quoted. */
+export function answerComment(body: string, who: string, issueNumber: number): string {
+  const q = (body.replace(/\[@[^\]]*\]\(#[a-z]+(?::[^)]*)?\)/g, "").trim() || "(no text)").split(/\r?\n/).map((l) => `> ${l}`).join("\n");
+  return `@claude continue this build with the answer below, from ${who} in the Harbor thread. Use it for this issue only.\n\n${q}\n\nFollow AGENTS.md. Open the pull request yourself, with \`Closes #${issueNumber}\` in its description. Never deploy. A person merges.`;
 }
 HARBOR_EOF
 cat > src/train.ts <<'HARBOR_EOF'
