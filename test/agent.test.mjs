@@ -75,6 +75,24 @@ describe("repoCommand", () => {
     assert.deepEqual(repoCommand(`${MENTION} go \`abc123\``, SELF), { kind: "approve", id: "abc123" });
   });
 
+  test("reassign <taskId> <engine> (640I / claim within lanes)", () => {
+    assert.deepEqual(repoCommand("reassign sprint:2026-W51:S6:1:research claude"), {
+      kind: "reassign",
+      taskId: "sprint:2026-W51:S6:1:research",
+      engine: "claude",
+    });
+    assert.deepEqual(repoCommand("give idea:1:scout to grok"), {
+      kind: "reassign",
+      taskId: "idea:1:scout",
+      engine: "grok",
+    });
+    assert.deepEqual(repoCommand(`${MENTION} Agent reassign \`x:code\` gemini`, SELF), {
+      kind: "reassign",
+      taskId: "x:code",
+      engine: "gemini",
+    });
+  });
+
   test("target and build … in …", () => {
     assert.deepEqual(repoCommand("target abc123 harbor-edge"), { kind: "target", id: "abc123", repo: "harbor-edge" });
     assert.deepEqual(repoCommand("build abc123 in owner/repo.js"), { kind: "target", id: "abc123", repo: "owner/repo.js" });

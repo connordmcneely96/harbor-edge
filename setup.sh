@@ -1190,7 +1190,7 @@ async function eachId(ids: string[], run: (id: string) => Promise<string>): Prom
   return out.join("\n");
 }
 
-export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | null {
+export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | { kind: "reassign"; taskId: string; engine: "gemini" | "claude" | "grok" } | null {
   let text = withoutSelf(body, selfName);
   // Drop "harbor"/"please" only as whole words, so a repo named "harbor-edge" survives.
   text = text.replace(/`/g, " ").trim().replace(/^(?:(?:harbor|please)\s+)+/i, "").replace(/\s+please$/i, "").trim().replace(/\s+/g, " ");
@@ -1199,6 +1199,9 @@ export function repoCommand(body: string, selfName = ""): { kind: "target"; id: 
   const t = text.match(/^(?:trace|where is) (\S+?)[.!?]?$/i);
   if (t) return { kind: "trace", id: t[1]! };
   if (/^connect (?:nexus )?sprints[.!?]?$/i.test(text)) return { kind: "connect" };
+  // 640I: "reassign <taskId> <gemini|claude|grok>" — Connor moves a claim (admins).
+  const ra = text.match(/^(?:reassign|give|hand(?:\s+off)?) (\S+) (?:to |→ )?((?:gemini|claude|grok))[.!?]?$/i);
+  if (ra) return { kind: "reassign", taskId: ra[1]!, engine: ra[2]!.toLowerCase() as "gemini" | "claude" | "grok" };
   const a = text.match(/^(?:approve|dispatch|go) (\S+?)[.!?]?$/i);
   if (a) return { kind: "approve", id: a[1]! };
   // 638W: by tracker ID, so it works in a digest thread that holds several cards.
@@ -1511,6 +1514,7 @@ export class AgentBrain extends DurableObject<Env> {
           rc.kind === "repos" ? await intake.reposLine()
           : rc.kind === "trace" ? await intake.trace(rc.id)
           : rc.kind === "connect" ? (this.mayResume(inv.trigger.authorId, who) ? await intake.sprintsConnectLink(who) : `Only ${this.env.HARBOR_ADMINS} can connect Nexus Sprints.`)
+          : rc.kind === "reassign" ? (this.mayResume(inv.trigger.authorId, who) ? await intake.reassignAutopilotClaim(rc.taskId, rc.engine, who) : `Only ${this.env.HARBOR_ADMINS} can reassign claims.`)
           : rc.kind === "approve" ? await intake.approveById(rc.id, who)
           : rc.kind === "skip" || rc.kind === "revise" ? await eachId(rc.ids, (id) => (rc.kind === "skip" ? intake.skipById(id, who) : intake.reviseById(id, rc.notes, who)))
           : await intake.setTarget(rc.id, rc.repo);
@@ -1931,7 +1935,8 @@ cat > src/intake.ts <<'HARBOR_EOF'
  *   /_intake/grokbot   live grokbot.dev feed.json, parsed: count + first ?limit= templates (src/fetch-grokbot-templates.ts)
  *   /_intake/model-routing/nemotron   Nemotron 3.5 Lightning routing candidate + its note vs router-v3 (src/nemo-nemotron-routing.ts)
  *   /_intake/orbit   Orbit MCP server (ORBIT_MCP_URL): configured or not, and its tool list only; read-only, never calls a tool (src/orbit-mcp.ts)
- *   /_intake/autopilot   640T sprint autopilot: free build slot → next ready sprint → split/tag (640H / item 61) → planning round (640P / items 60–62); stop at PR (src/sprint-autopilot.ts)
+ *   /_intake/autopilot   640T sprint autopilot: free build slot → next ready sprint → split/tag (640H / item 61) → planning round (640P / item 60) → claim within lanes (640I / item 62); stop at PR (src/sprint-autopilot.ts)
+ *   /_intake/reassign    640I: Connor reassigns a claim (`?task=&to=gemini|claude|grok`)
  *
  * H1 loop (630T/630U/630V/630W): one Harbor ID rides on the card, the issue and every
  * status line; GitHub webhooks (/_github/hook, verified in worker.ts) post PR opened,
@@ -1972,11 +1977,13 @@ import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yaml
 import { engineOf, extractPatch, refusePatch } from "./patch";
 import { HUB_LABEL, HUB_RECHECK_MS, apiBillingOn, decideBilling, heartbeatDue, answerComment, hubBridgeLine, hubCapabilities, hubIssue, hubProgress, needsYou, hubRepos, isAdmin, pickRepo, type HubInvocation } from "./hub";
 import {
-  AUTOPILOT_VERSION, LOOP_CAP, PLANNING_ROUND_VERSION, SPLIT_AND_TAG_VERSION, TASK_TAGS,
+  AUTOPILOT_VERSION, CLAIM_TTL_MS, CLAIM_WITHIN_LANES_VERSION, LOOP_CAP,
+  PLANNING_ROUND_VERSION, SPLIT_AND_TAG_VERSION, TASK_TAGS,
   autopilotStatusLine, autopilotTick,
-  formatMergedPlan, formatTaggedTasks, readySprintsFromItems, recordPullRequest,
-  stoppedAtPlan, stoppedAtTaggedTasks, taggedSnapshotFromRound,
-  type Lane as AutopilotLane, type MergedPlan, type PlanningRound,
+  claimsSnapshotFromRound, formatClaims, formatMergedPlan, formatTaggedTasks,
+  readySprintsFromItems, reassignClaim, recordPullRequest,
+  stoppedAtClaims, stoppedAtPlan, stoppedAtTaggedTasks, taggedSnapshotFromRound,
+  type EngineId, type Lane as AutopilotLane, type MergedPlan, type PlanningRound,
 } from "./sprint-autopilot";
 
 const INSTANCE = "harbor-primary";
@@ -2566,23 +2573,37 @@ export class IntakeBrain extends DurableObject<Env> {
           const round = (await this.ctx.storage.get<PlanningRound>("autopilot:round")) ?? null;
           const last = (await this.ctx.storage.get<{ at: string; outcome: string }>("autopilot:last")) ?? null;
           const taggedSnapshot = round ? taggedSnapshotFromRound(round) : null;
+          const claimsSnapshot = round ? claimsSnapshotFromRound(round, Date.now()) : null;
           return {
             version: AUTOPILOT_VERSION,
             planningRound: PLANNING_ROUND_VERSION,
             splitAndTag: SPLIT_AND_TAG_VERSION,
+            claimWithinLanes: CLAIM_WITHIN_LANES_VERSION,
             tags: [...TASK_TAGS],
+            claimTtlMs: CLAIM_TTL_MS,
             stop: "pull_request",
             planStop: "plan",
             tagStop: "tagged_tasks",
+            claimStop: "claims",
             mayMergeOrDeploy: false,
             stoppedAtPlan: stoppedAtPlan(round?.mergedPlan),
             stoppedAtTaggedTasks: stoppedAtTaggedTasks(taggedSnapshot),
+            stoppedAtClaims: stoppedAtClaims(claimsSnapshot),
             status: autopilotStatusLine(round, last),
             taggedTasks: taggedSnapshot
               ? {
                   count: taggedSnapshot.tasks.length,
                   tags: [...TASK_TAGS],
                   byTag: Object.fromEntries(TASK_TAGS.map((tag) => [tag, taggedSnapshot.tasks.filter((t) => t.kind === tag).map((t) => t.id)])),
+                }
+              : null,
+            claims: claimsSnapshot
+              ? {
+                  count: claimsSnapshot.claims.length,
+                  openLoops: round?.openLoops ?? 0,
+                  loopCap: LOOP_CAP,
+                  engines: claimsSnapshot.claims.map((c) => c.engine),
+                  tasks: claimsSnapshot.claims.map((c) => c.taskId),
                 }
               : null,
             mergedPlan: round?.mergedPlan
@@ -2636,23 +2657,29 @@ export class IntakeBrain extends DurableObject<Env> {
       const round = (await this.ctx.storage.get<PlanningRound>("autopilot:round")) ?? null;
       const last = (await this.ctx.storage.get<{ at: string; outcome: string }>("autopilot:last")) ?? null;
       const taggedSnapshot = round ? taggedSnapshotFromRound(round) : null;
+      const claimsSnapshot = round ? claimsSnapshotFromRound(round, Date.now()) : null;
       return Response.json({
         ok: true,
         version: AUTOPILOT_VERSION,
         planningRound: PLANNING_ROUND_VERSION,
         splitAndTag: SPLIT_AND_TAG_VERSION,
+        claimWithinLanes: CLAIM_WITHIN_LANES_VERSION,
         tags: [...TASK_TAGS],
         loopCap: LOOP_CAP,
+        claimTtlMs: CLAIM_TTL_MS,
         stop: "pull_request",
         planStop: "plan",
         tagStop: "tagged_tasks",
+        claimStop: "claims",
         mayMergeOrDeploy: false,
         stoppedAtPlan: stoppedAtPlan(round?.mergedPlan),
         stoppedAtTaggedTasks: stoppedAtTaggedTasks(taggedSnapshot),
+        stoppedAtClaims: stoppedAtClaims(claimsSnapshot),
         outcome,
         status: autopilotStatusLine(round, last),
         chat: round?.mergedPlan ? formatMergedPlan(round.mergedPlan) : null,
         taggedChat: taggedSnapshot ? formatTaggedTasks(taggedSnapshot) : null,
+        claimsChat: claimsSnapshot ? formatClaims(claimsSnapshot) : null,
         taggedTasks: taggedSnapshot
           ? {
               count: taggedSnapshot.tasks.length,
@@ -2660,9 +2687,28 @@ export class IntakeBrain extends DurableObject<Env> {
               byTag: Object.fromEntries(TASK_TAGS.map((tag) => [tag, taggedSnapshot.tasks.filter((t) => t.kind === tag).map((t) => t.id)])),
             }
           : null,
+        claims: claimsSnapshot
+          ? {
+              count: claimsSnapshot.claims.length,
+              openLoops: round?.openLoops ?? 0,
+              loopCap: LOOP_CAP,
+              engines: claimsSnapshot.claims.map((c) => c.engine),
+              tasks: claimsSnapshot.claims.map((c) => c.taskId),
+            }
+          : null,
         round,
         last,
       });
+    }
+    if (url.pathname === "/_intake/reassign") {
+      // 640I: Connor reassigns a claim (phone backup for `@LLD Agent reassign …`).
+      const taskId = (url.searchParams.get("task") ?? "").trim();
+      const to = (url.searchParams.get("to") ?? "").trim().toLowerCase();
+      if (!taskId || !["gemini", "claude", "grok"].includes(to)) {
+        return new Response("use ?task=<taskId>&to=gemini|claude|grok", { status: 400 });
+      }
+      const text = await this.reassignAutopilotClaim(taskId, to as EngineId, "the reassign link");
+      return page("Claim reassigned", `<p>${text.replace(/</g, "&lt;")}</p>`);
     }
     if (url.pathname === "/_intake/pause" || url.pathname === "/_intake/resume") {
       const on = url.pathname.endsWith("pause");
@@ -3793,10 +3839,11 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /**
    * 640T · Sprint autopilot: when a build slot is free, hand the next ready sprint to
-   * split/tag (640H / item 61) then the planning round (640P / items 60–62). Tagged tasks
-   * (scout…check) and one merged plan land in the project chat; engines claim under LOOP_CAP;
-   * the round stops at the PR. Never merges, never deploys. Safe to call from the daily/weekly
-   * alarm or /_intake/autopilot.
+   * split/tag (640H / item 61), the planning round (640P / item 60), then claim within
+   * lanes (640I / item 62). Tagged tasks (scout…check) and one merged plan land in the
+   * project chat; engines claim only their lane/role under LOOP_CAP with a time lease;
+   * the round stops at the PR. Never merges, never deploys. Safe to call from the
+   * daily/weekly alarm or /_intake/autopilot.
    */
   async autopilotSweep(log: string[] = []): Promise<string> {
     const paused = !!(await this.paused());
@@ -3851,6 +3898,10 @@ export class IntakeBrain extends DurableObject<Env> {
       await this.ctx.storage.put("autopilot:round", action.round);
       outcome = `claimed ${action.claims.map((c) => `${c.engine}@${c.taskId}`).join(", ")} (${action.round.openLoops}/${LOOP_CAP} loops)`;
       log.push(`autopilot: ${outcome}`);
+      // 640I proof: post lane claims (TTL + reassign hint) in the project chat.
+      await this.postClaims(action.round).catch((err) => {
+        log.push(`autopilot: claims chat failed: ${String(err).slice(0, 120)}`);
+      });
     } else if (action.kind === "await_pr") {
       await this.ctx.storage.put("autopilot:round", action.round);
       outcome = `awaiting PR for ${action.round.sprintId} (${action.round.openLoops}/${LOOP_CAP} loops; stop at PR)`;
@@ -3884,6 +3935,43 @@ export class IntakeBrain extends DurableObject<Env> {
       body: formatMergedPlan(plan),
       actingMode: "direct",
     });
+  }
+
+  /** 640I: live lane claims (TTL + Connor reassign hint) in the project (#digest) chat. */
+  private async postClaims(round: PlanningRound): Promise<void> {
+    const snap = claimsSnapshotFromRound(round, Date.now());
+    if (!snap || !snap.claims.length) return;
+    const spaceId = await this.digestSpace();
+    await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, {
+      body: formatClaims(snap),
+      actingMode: "direct",
+    });
+  }
+
+  /**
+   * 640I · Connor reassigns a claim to another engine (admins / reassign link).
+   * Target must be allowed to claim that lane + tag role. Never merges or deploys.
+   */
+  async reassignAutopilotClaim(taskId: string, to: EngineId, who: string): Promise<string> {
+    const round = (await this.ctx.storage.get<PlanningRound>("autopilot:round")) ?? null;
+    if (!round) return "No active planning round to reassign in.";
+    const result = reassignClaim(round, taskId, to, Date.now());
+    if (!result.ok) {
+      const why =
+        result.reason === "out_of_lane" ? "that engine's seated lanes don't include this task's lane"
+        : result.reason === "wrong_role" ? "that engine's specialty doesn't match this task's tag"
+        : result.reason === "loop_cap" ? `loop cap ${LOOP_CAP} is full`
+        : result.reason === "unknown_task" ? "no such task in the round"
+        : result.reason === "unknown_engine" ? "unknown engine"
+        : result.reason;
+      return `Could not reassign \`${taskId}\` to **${to}**: ${why}.`;
+    }
+    await this.ctx.storage.put("autopilot:round", result.round);
+    const from = result.previous ? ` (was **${result.previous}**)` : "";
+    const outcome = `reassigned \`${taskId}\` → **${to}**${from} by ${who}`;
+    await this.ctx.storage.put("autopilot:last", { at: new Date().toISOString(), outcome });
+    await this.postClaims(result.round).catch(() => {});
+    return `🔐 Reassigned \`${taskId}\` to **${to}**${from}. Fresh ${Math.round(CLAIM_TTL_MS / 60_000)}m lease. Loop ${result.round.openLoops}/${LOOP_CAP}. Harbor still never merges or deploys.`;
   }
 
   /** When a PR opens for an autopilot sprint story, record it and stop at PR (never merge). */
@@ -6528,19 +6616,21 @@ HARBOR_EOF
 cat > src/sprint-autopilot.ts <<'HARBOR_EOF'
 /**
  * 640T · Sprint autopilot (runway item 69) + 640P · Planning round (runway item 60)
- * + 640H · Split and tag (runway item 61).
+ * + 640H · Split and tag (runway item 61) + 640I · Claim within lanes (runway item 62).
  *
  * When a build slot is free, the dispatcher hands the next ready sprint to the hub's
  * planning round (item 60). One prompt goes to every seated engine (Gemini, Claude, Grok);
  * each returns a short plan and the tasks it wants. Code merges the plans; ties go to the
  * routing table or to Connor. An approved idea is split and tagged scout/digest/research/
- * spec/code/check (item 61), then claim within lanes under a time lease (item 62), research
- * and build inside the loop cap / lanes / budget Connor set, and stop at the pull request.
- * A person merges. Never deploys.
+ * spec/code/check (item 61). Engines then claim only tasks in their lane/role under a time
+ * lease (item 62 / 640I); stale claims free themselves; Connor reassigns with one command.
+ * Research and build stay inside the loop cap / lanes / budget Connor set, and stop at the
+ * pull request. A person merges. Never deploys.
  *
  * Pure decisions live here; IntakeBrain (src/intake.ts) makes the calls. Atlas patterns
- * folded into this slice: queue across bots, claim-by-lane with time limits, stop at PR,
- * loop cap of 4 (15 Dec ruling), `/fork` when approaches disagree (routing table / Connor).
+ * folded into this slice: queue across bots (grokbot-queue), claim-by-lane with time limits
+ * (Orca / Paradev / claude-bulkhead), stop at PR, loop cap of 4 (15 Dec ruling), `/fork`
+ * when approaches disagree (routing table / Connor).
  */
 
 export const AUTOPILOT_VERSION = "sprint-autopilot-v1";
@@ -6551,11 +6641,24 @@ export const PLANNING_ROUND_VERSION = "planning-round-v1";
 /** 640H / item 61: an approved idea becomes tasks tagged scout…check in the hub. */
 export const SPLIT_AND_TAG_VERSION = "split-and-tag-v1";
 
+/** 640I / item 62: engines claim only their lane/role; time lease; Connor reassigns. */
+export const CLAIM_WITHIN_LANES_VERSION = "claim-within-lanes-v1";
+
 /** 15 Dec ruling: at most this many concurrent claim/build loops per planning round. */
 export const LOOP_CAP = 4;
 
 /** Claim lease (claim-within-lanes / grokbot-queue pattern): silent engines lose the claim. */
 export const CLAIM_TTL_MS = 30 * 60_000;
+
+/** Why a claim or reassign is refused (pinned; never a model). */
+export type ClaimRejectReason =
+  | "unknown_task"
+  | "unknown_engine"
+  | "out_of_lane"
+  | "wrong_role"
+  | "already_claimed"
+  | "loop_cap"
+  | "engine_busy";
 
 export type EngineId = "gemini" | "claude" | "grok";
 /** Connor decides ties the routing table cannot break (640P). */
@@ -7055,10 +7158,220 @@ function activeClaims(claims: Claim[], now: number): Claim[] {
   return claims.filter((c) => c.expiresAt > now);
 }
 
+function seatById(engines: EngineSeat[], id: EngineId): EngineSeat | undefined {
+  return engines.find((e) => e.id === id);
+}
+
+/**
+ * Item 62 · Lane gate: an engine may claim a task only when (1) the story lane is in
+ * its seated lanes and (2) the item-61 tag maps to its claim role via TAG_TO_ROLE.
+ */
+export function engineMayClaim(engine: EngineSeat, task: TaggedTask): true | ClaimRejectReason {
+  if (!engine.lanes.includes(task.lane)) return "out_of_lane";
+  if (TAG_TO_ROLE[task.kind] !== engine.specialty) return "wrong_role";
+  return true;
+}
+
+function phaseAfterClaims(round: PlanningRound, claims: Claim[]): RoundPhase {
+  const claimedIds = new Set(claims.map((c) => c.taskId));
+  if (!claims.length) return round.phase === "capped" ? "capped" : "claiming";
+  return round.tasks.every((t) => claimedIds.has(t.id)) ? "building" : "claiming";
+}
+
+/**
+ * Item 62 · One engine tries one task. Rejects out-of-lane / wrong-role / occupied /
+ * loop-cap / busy-engine. Stops at the claim (no merge/deploy).
+ */
+export function tryClaim(
+  round: PlanningRound,
+  engineId: EngineId,
+  taskId: string,
+  now: number,
+  engines: EngineSeat[] = SEATED_ENGINES,
+  loopCap: number = LOOP_CAP,
+): { ok: true; claim: Claim; round: PlanningRound } | { ok: false; reason: ClaimRejectReason } {
+  const engine = seatById(engines, engineId);
+  if (!engine) return { ok: false, reason: "unknown_engine" };
+  const task = round.tasks.find((t) => t.id === taskId);
+  if (!task) return { ok: false, reason: "unknown_task" };
+  const may = engineMayClaim(engine, task);
+  if (may !== true) return { ok: false, reason: may };
+
+  const live = activeClaims(round.claims, now);
+  if (live.some((c) => c.taskId === taskId)) return { ok: false, reason: "already_claimed" };
+  if (live.some((c) => c.engine === engineId)) return { ok: false, reason: "engine_busy" };
+  if (live.length >= loopCap) return { ok: false, reason: "loop_cap" };
+
+  const claim: Claim = {
+    taskId,
+    engine: engineId,
+    lane: task.lane,
+    claimedAt: now,
+    expiresAt: now + CLAIM_TTL_MS,
+  };
+  const claims = [...live, claim];
+  return {
+    ok: true,
+    claim,
+    round: {
+      ...round,
+      claims,
+      openLoops: claims.length,
+      phase: phaseAfterClaims(round, claims),
+      stopReason: undefined,
+    },
+  };
+}
+
+/**
+ * Item 62 · Connor reassigns with one command: free any live claim on the task and
+ * hand it to another engine that may claim that lane + tag role. Fresh TTL; loop cap
+ * respected. Never merges or deploys.
+ */
+export function reassignClaim(
+  round: PlanningRound,
+  taskId: string,
+  toEngineId: EngineId,
+  now: number,
+  engines: EngineSeat[] = SEATED_ENGINES,
+  loopCap: number = LOOP_CAP,
+): { ok: true; claim: Claim; round: PlanningRound; previous: EngineId | null } | { ok: false; reason: ClaimRejectReason } {
+  const engine = seatById(engines, toEngineId);
+  if (!engine) return { ok: false, reason: "unknown_engine" };
+  const task = round.tasks.find((t) => t.id === taskId);
+  if (!task) return { ok: false, reason: "unknown_task" };
+  const may = engineMayClaim(engine, task);
+  if (may !== true) return { ok: false, reason: may };
+
+  const live = activeClaims(round.claims, now);
+  const previous = live.find((c) => c.taskId === taskId)?.engine ?? null;
+  // Drop the task's claim and any claim the target engine already holds (one claim each).
+  const kept = live.filter((c) => c.taskId !== taskId && c.engine !== toEngineId);
+  if (kept.length >= loopCap) return { ok: false, reason: "loop_cap" };
+
+  const claim: Claim = {
+    taskId,
+    engine: toEngineId,
+    lane: task.lane,
+    claimedAt: now,
+    expiresAt: now + CLAIM_TTL_MS,
+  };
+  const claims = [...kept, claim];
+  // Ownership follows the reassignment so later claimWithinLanes prefers the new engine.
+  const tasks = round.tasks.map((t) => (t.id === taskId ? { ...t, owner: toEngineId as OwnerId } : t));
+  const mergedPlan = round.mergedPlan
+    ? {
+        ...round.mergedPlan,
+        tasks: round.mergedPlan.tasks.map((t) =>
+          t.id === taskId ? { ...t, owner: toEngineId as OwnerId, source: "connor" as OwnershipSource } : t,
+        ),
+      }
+    : round.mergedPlan;
+  return {
+    ok: true,
+    claim,
+    previous,
+    round: {
+      ...round,
+      tasks,
+      mergedPlan,
+      claims,
+      openLoops: claims.length,
+      phase: phaseAfterClaims({ ...round, tasks }, claims),
+      stopReason: undefined,
+    },
+  };
+}
+
+/** One idea → lane-scoped claims under the loop cap; item 62 stops here (no merge/deploy). */
+export interface ClaimRoundResult {
+  version: typeof CLAIM_WITHIN_LANES_VERSION;
+  idea: string;
+  sprintId: string;
+  claims: Claim[];
+  tasks: TaggedTask[];
+  loopCap: number;
+  claimTtlMs: number;
+  /** Item 62 stops here. Autopilot (69) may continue to PR after. */
+  stop: "claims";
+}
+
+/** Whether claim-within-lanes produced live claims and stops short of merge/deploy (640I). */
+export function stoppedAtClaims(result: ClaimRoundResult | null | undefined): boolean {
+  return !!result
+    && result.stop === "claims"
+    && result.claims.length > 0
+    && result.claims.length <= result.loopCap
+    && mayMergeOrDeploy() === false;
+}
+
+/** Snapshot of a live round's claims for status / chat (640I). */
+export function claimsSnapshotFromRound(round: PlanningRound, now: number, idea?: string): ClaimRoundResult | null {
+  const claims = activeClaims(round.claims, now);
+  if (!claims.length && !round.tasks.length) return null;
+  return {
+    version: CLAIM_WITHIN_LANES_VERSION,
+    idea: idea ?? round.sprintId,
+    sprintId: round.sprintId,
+    claims,
+    tasks: round.tasks,
+    loopCap: LOOP_CAP,
+    claimTtlMs: CLAIM_TTL_MS,
+    stop: "claims",
+  };
+}
+
+/** Project-chat / status body: lane claims for one idea (640I proof). */
+export function formatClaims(result: ClaimRoundResult): string {
+  const rows = result.claims.length
+    ? result.claims.map((c) => {
+        const task = result.tasks.find((t) => t.id === c.taskId);
+        const tag = task?.kind ?? "?";
+        const role = task ? TAG_TO_ROLE[task.kind] : "?";
+        return `- **${c.engine}** ← \`${tag}\` (${role}) ${task?.title ?? c.taskId} · lane ${c.lane} · until +${Math.round((c.expiresAt - c.claimedAt) / 60_000)}m`;
+      })
+    : ["- _(no live claims)_"];
+  return [
+    `🔐 **Claim within lanes** (${result.version}) — stop at claims · loop cap ${result.loopCap} · TTL ${Math.round(result.claimTtlMs / 60_000)}m`,
+    "",
+    `Idea: ${result.idea}`,
+    "",
+    "### Claims",
+    ...rows,
+    "",
+    "Connor: `@LLD Agent reassign <taskId> <gemini|claude|grok>` (one command).",
+    "",
+    "_Stale claims free themselves. Harbor never merges or deploys from this step._",
+  ].join("\n");
+}
+
+/**
+ * Proof helper (640I): one idea → planning round → claim within lanes → stop at claims.
+ */
+export function claimRoundForIdea(
+  idea: string,
+  now: number,
+  opts: StartPlanningOpts & { stories?: SprintStory[] } = {},
+): { result: ClaimRoundResult; chat: string; round: PlanningRound } {
+  const { round: planned } = planningRoundForIdea(idea, now, opts);
+  const { round } = claimWithinLanes(planned, opts.engines ?? SEATED_ENGINES, now, opts.loopCap ?? LOOP_CAP);
+  const result: ClaimRoundResult = {
+    version: CLAIM_WITHIN_LANES_VERSION,
+    idea: idea.trim() || planned.sprintId,
+    sprintId: round.sprintId,
+    claims: activeClaims(round.claims, now),
+    tasks: round.tasks,
+    loopCap: opts.loopCap ?? LOOP_CAP,
+    claimTtlMs: CLAIM_TTL_MS,
+    stop: "claims",
+  };
+  return { result, chat: formatClaims(result), round };
+}
+
 /**
  * Item 62 · Claim within lanes: each seated engine claims the next unclaimed task
  * that matches its specialty and lane (preferring tasks it owns from the merged plan),
- * under LOOP_CAP, with a time lease.
+ * under LOOP_CAP, with a time lease. Out-of-lane / wrong-role tasks are never claimed.
  * Expired claims free the slot (queue-across-bots / grokbot-queue pattern).
  */
 export function claimWithinLanes(
@@ -7072,30 +7385,45 @@ export function claimWithinLanes(
   const room = Math.max(0, loopCap - live.length);
   const fresh: Claim[] = [];
   if (room === 0) {
-    const next: PlanningRound = { ...round, claims: live, openLoops: live.length, phase: live.length ? "building" : "capped", stopReason: live.length ? round.stopReason : `loop cap ${loopCap}` };
+    const next: PlanningRound = {
+      ...round,
+      claims: live,
+      openLoops: live.length,
+      phase: live.length ? "building" : "capped",
+      stopReason: live.length ? round.stopReason : `loop cap ${loopCap}`,
+    };
     return { claims: [], round: next };
   }
 
   for (const engine of engines) {
     if (fresh.length >= room) break;
     if (live.some((c) => c.engine === engine.id) || fresh.some((c) => c.engine === engine.id)) continue;
-    const owned = round.tasks.find(
-      (t) => !claimedIds.has(t.id) && t.owner === engine.id && TAG_TO_ROLE[t.kind] === engine.specialty && engine.lanes.includes(t.lane),
-    );
+    const fit = (t: TaggedTask) => !claimedIds.has(t.id) && engineMayClaim(engine, t) === true;
+    const owned = round.tasks.find((t) => fit(t) && t.owner === engine.id);
     const task = owned
-      ?? round.tasks.find((t) => !claimedIds.has(t.id) && TAG_TO_ROLE[t.kind] === engine.specialty && engine.lanes.includes(t.lane) && (!t.owner || t.owner === engine.id || !isEngineId(t.owner)));
+      ?? round.tasks.find((t) => fit(t) && (!t.owner || t.owner === engine.id || !isEngineId(t.owner)));
     if (!task) continue;
-    const claim: Claim = { taskId: task.id, engine: engine.id, lane: task.lane, claimedAt: now, expiresAt: now + CLAIM_TTL_MS };
+    const claim: Claim = {
+      taskId: task.id,
+      engine: engine.id,
+      lane: task.lane,
+      claimedAt: now,
+      expiresAt: now + CLAIM_TTL_MS,
+    };
     fresh.push(claim);
     claimedIds.add(task.id);
   }
 
   const claims = [...live, ...fresh];
-  const allClaimedOrDone = round.tasks.every((t) => claimedIds.has(t.id));
-  const phase: RoundPhase = claims.length ? (allClaimedOrDone ? "building" : "claiming") : round.phase;
   return {
     claims: fresh,
-    round: { ...round, claims, openLoops: claims.length, phase, stopReason: undefined },
+    round: {
+      ...round,
+      claims,
+      openLoops: claims.length,
+      phase: phaseAfterClaims(round, claims),
+      stopReason: undefined,
+    },
   };
 }
 
@@ -7196,10 +7524,13 @@ export function autopilotStatusLine(round: PlanningRound | null, last?: { at: st
       (round.mergedPlan.tiesForConnor.length ? `, ${round.mergedPlan.tiesForConnor.length} for Connor` : ", no ties") +
       "."
     : "";
+  const claimBit = round
+    ? ` Claim within lanes (${CLAIM_WITHIN_LANES_VERSION}): ${round.openLoops} live · TTL ${Math.round(CLAIM_TTL_MS / 60_000)}m.`
+    : "";
   if (!round && !last) return `${base} Idle.`;
   if (!round) return `${base} Last: ${last!.outcome} (${last!.at.slice(11, 16)}Z).`;
   const prs = round.prUrls.length ? `; ${round.prUrls.length} PR(s)` : "";
-  return `${base}${tagBit}${planBit} Round ${round.sprintId} · ${round.phase} · ${round.openLoops}/${LOOP_CAP} loops${prs}${round.stopReason ? ` · ${round.stopReason}` : ""}.`;
+  return `${base}${tagBit}${planBit}${claimBit} Round ${round.sprintId} · ${round.phase} · ${round.openLoops}/${LOOP_CAP} loops${prs}${round.stopReason ? ` · ${round.stopReason}` : ""}.`;
 }
 
 /**

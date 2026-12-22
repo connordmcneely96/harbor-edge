@@ -92,7 +92,7 @@ async function eachId(ids: string[], run: (id: string) => Promise<string>): Prom
   return out.join("\n");
 }
 
-export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | null {
+export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | { kind: "reassign"; taskId: string; engine: "gemini" | "claude" | "grok" } | null {
   let text = withoutSelf(body, selfName);
   // Drop "harbor"/"please" only as whole words, so a repo named "harbor-edge" survives.
   text = text.replace(/`/g, " ").trim().replace(/^(?:(?:harbor|please)\s+)+/i, "").replace(/\s+please$/i, "").trim().replace(/\s+/g, " ");
@@ -101,6 +101,9 @@ export function repoCommand(body: string, selfName = ""): { kind: "target"; id: 
   const t = text.match(/^(?:trace|where is) (\S+?)[.!?]?$/i);
   if (t) return { kind: "trace", id: t[1]! };
   if (/^connect (?:nexus )?sprints[.!?]?$/i.test(text)) return { kind: "connect" };
+  // 640I: "reassign <taskId> <gemini|claude|grok>" — Connor moves a claim (admins).
+  const ra = text.match(/^(?:reassign|give|hand(?:\s+off)?) (\S+) (?:to |→ )?((?:gemini|claude|grok))[.!?]?$/i);
+  if (ra) return { kind: "reassign", taskId: ra[1]!, engine: ra[2]!.toLowerCase() as "gemini" | "claude" | "grok" };
   const a = text.match(/^(?:approve|dispatch|go) (\S+?)[.!?]?$/i);
   if (a) return { kind: "approve", id: a[1]! };
   // 638W: by tracker ID, so it works in a digest thread that holds several cards.
@@ -413,6 +416,7 @@ export class AgentBrain extends DurableObject<Env> {
           rc.kind === "repos" ? await intake.reposLine()
           : rc.kind === "trace" ? await intake.trace(rc.id)
           : rc.kind === "connect" ? (this.mayResume(inv.trigger.authorId, who) ? await intake.sprintsConnectLink(who) : `Only ${this.env.HARBOR_ADMINS} can connect Nexus Sprints.`)
+          : rc.kind === "reassign" ? (this.mayResume(inv.trigger.authorId, who) ? await intake.reassignAutopilotClaim(rc.taskId, rc.engine, who) : `Only ${this.env.HARBOR_ADMINS} can reassign claims.`)
           : rc.kind === "approve" ? await intake.approveById(rc.id, who)
           : rc.kind === "skip" || rc.kind === "revise" ? await eachId(rc.ids, (id) => (rc.kind === "skip" ? intake.skipById(id, who) : intake.reviseById(id, rc.notes, who)))
           : await intake.setTarget(rc.id, rc.repo);
