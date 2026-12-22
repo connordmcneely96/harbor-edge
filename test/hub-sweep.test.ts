@@ -1,0 +1,69 @@
+// T07 · the hub sweep itself, on real SQLite, with Rowboat and GitHub stubbed: ask once, take the answer, finish.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { IntakeBrain } from "../src/intake.ts";
+
+function brain() {
+  const db = new DatabaseSync(":memory:");
+  const kv = new Map<string, unknown>();
+  let alarm: number | null = null;
+  const sql = { exec: (q: string, ...b: unknown[]) => { const rows = db.prepare(q).all(...(b as never[])) as Record<string, unknown>[]; return { toArray: () => rows, one: () => rows[0]! }; } };
+  const storage = {
+    sql, get: async (k: string) => kv.get(k), put: async (k: string, v: unknown) => void kv.set(k, v), delete: async (k: string) => kv.delete(k),
+    getAlarm: async () => alarm, setAlarm: async (t: number) => void (alarm = t),
+  };
+  const ctx = { storage, blockConcurrencyWhile: (f: () => Promise<unknown>) => f() };
+  const env = { HUB_AGENT_KEY_CLAUDE: "k", AGENT_ORG: "o", AGENT_KEY: "a", INTAKE_GH_TOKEN: "t", INTAKE_GH_REPO: "o/r", APEX_DOMAIN: "x.test" };
+  const b = new (IntakeBrain as unknown as new (c: unknown, e: unknown) => Record<string, any>)(ctx, env);
+  const seen = { harbor: [] as [string, any][], gh: [] as [string, any][], alerts: [] as any[] };
+  const world = { invocations: [] as any[], comments: [] as any[], pulls: [] as any[] };
+  b.harbor = async (m: string, p: string, body?: any) => {
+    if (m === "GET" && p.endsWith("/invocations")) return { invocations: world.invocations };
+    if (p === "/v1/members") return { members: [{ id: "u1", displayName: "Connor" }] };
+    if (m === "POST") seen.harbor.push([p, body]);
+    return {};
+  };
+  b.gh = async (m: string, p: string, body?: any) => {
+    if (m === "POST") { seen.gh.push([p, body]); return { number: 99, html_url: "https://gh/99" }; }
+    if (p.includes("/comments")) return world.comments;
+    if (p.includes("/pulls")) return world.pulls;
+    if (/\/issues\/\d+$/.test(p)) return { state: "open" };
+    return [];
+  };
+  b.alert = async (a: any) => { seen.alerts.push(a); return []; };
+  sql.exec("INSERT INTO hub (id, repo, issue, issue_url, space_id, root_id, state, reported_at) VALUES ('inv1','o/r',41,'https://gh/41','s','root','working',?)", Date.now());
+  return { b, seen, world, state: () => sql.exec("SELECT state FROM hub WHERE id = 'inv1'").toArray()[0]!.state };
+}
+const stopped = (at: number) => ({ user: { login: "claude[bot]" }, created_at: new Date(at).toISOString(), body: "**Claude finished @x's task in 1m**\nStop condition: `blocked`" });
+
+test("a stopped build asks once, the reply restarts the same issue, and its pull request finishes it", async () => {
+  const { b, seen, world, state } = brain();
+  await b.hubSweepOnce();
+  assert.equal(state(), "working");
+  assert.equal(seen.alerts.length, 0);
+
+  world.comments = [stopped(Date.now() - 1000)];
+  await b.hubSweepOnce();
+  await b.hubSweepOnce();
+  assert.equal(state(), "waiting");
+  assert.equal(seen.alerts.length, 1, "one alert per needs-you");
+  assert.equal(seen.harbor.filter(([p, x]) => p.endsWith("/inv1/update") && x.state === "waiting").length, 1);
+  assert.match(b.hubLines()[0].text, /waits for you/);
+
+  world.invocations = [{ id: "inv2", state: "pending", answers: "inv1", conversation: { spaceId: "s", threadRootId: "root" }, trigger: { messageId: "m", authorId: "u1", body: "[@Claude](#member:c) yes, go ahead" }, updatedAt: "" }];
+  await b.hubSweepOnce();
+  world.invocations = [];
+  assert.equal(state(), "working");
+  assert.equal(seen.gh.length, 1, "a comment, and no second build issue");
+  assert.equal(seen.gh[0]![0], "/repos/o/r/issues/41/comments");
+  assert.match(seen.gh[0]![1].body, /^@claude continue[\s\S]*> yes, go ahead/);
+  assert.ok(seen.harbor.some(([p, x]) => p.endsWith("/inv2/update") && x.state === "done"));
+
+  await b.hubSweepOnce();
+  assert.equal(state(), "working", "the old stop is not asked again");
+  world.pulls = [{ number: 5, html_url: "https://gh/pr/5", head: { ref: "claude/issue-41-x" } }];
+  await b.hubSweepOnce();
+  assert.equal(state(), "done");
+  assert.equal(seen.alerts.length, 1);
+});
