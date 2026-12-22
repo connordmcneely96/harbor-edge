@@ -92,11 +92,12 @@ async function eachId(ids: string[], run: (id: string) => Promise<string>): Prom
   return out.join("\n");
 }
 
-export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | null {
+export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "decisions" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | null {
   let text = withoutSelf(body, selfName);
   // Drop "harbor"/"please" only as whole words, so a repo named "harbor-edge" survives.
   text = text.replace(/`/g, " ").trim().replace(/^(?:(?:harbor|please)\s+)+/i, "").replace(/\s+please$/i, "").trim().replace(/\s+/g, " ");
   if (/^(list )?repos[.!?]?$/i.test(text)) return { kind: "repos" };
+  if (/^(?:decisions|decision queue|queue|what(?:'s| is) waiting)[.!?]?$/i.test(text)) return { kind: "decisions" };
   // 630U: "trace H-7K2Q9F" walks card → Sprints → issue → PR; "connect sprints" signs Harbor in to Nexus Sprints.
   const t = text.match(/^(?:trace|where is) (\S+?)[.!?]?$/i);
   if (t) return { kind: "trace", id: t[1]! };
@@ -114,6 +115,23 @@ export function repoCommand(body: string, selfName = ""): { kind: "target"; id: 
   // Repo names may be spoken with spaces ("harbor edge") — join them with dashes, as cardIntent does.
   const m = text.match(/^(?:target|build) (\S+) (?:in |to |on )?(?:the )?([\w./ -]+?)(?: repo)?[.!?]?$/i);
   return m ? { kind: "target", id: m[1]!, repo: m[2]!.trim().replace(/\s+/g, "-") } : null;
+}
+
+/** T17: one list of everything waiting for a person. Pure; the approve words are the ones that already work. */
+export function renderDecisions(rows: { kind: "spec" | "card" | "review"; id: string; title: string; since: number | null; repo: string; lane: string | null; pr?: string }[], now = Date.now()): string {
+  if (!rows.length) return "✅ Nothing is waiting for you.";
+  const age = (t: number | null) => { if (!t) return ""; const h = Math.max(0, Math.floor((now - t) / 3_600_000)); return h < 48 ? ` · ${h}h` : ` · ${Math.floor(h / 24)}d`; };
+  const group = (kind: string, head: string, how: (r: (typeof rows)[number]) => string) => {
+    const g = rows.filter((r) => r.kind === kind);
+    return g.length ? [`**${head} (${g.length})**`, ...g.map((r) => `- \`${r.id}\` ${r.title.replace(/\s+/g, " ").slice(0, 100)} · ${r.repo}${r.lane ? ` · ${r.lane}` : ""}${age(r.since)} → ${how(r)}`)] : [];
+  };
+  return [
+    `📋 ${rows.length} waiting for you`,
+    ...group("spec", "Specs to approve", (r) => `\`approve ${r.id}\` · \`revise ${r.id}: …\` · \`skip ${r.id}\``),
+    ...group("card", "Cards to build", (r) => `\`approve ${r.id}\` · \`skip ${r.id}\``),
+    ...group("review", "Pull requests to review", (r) => r.pr ?? "open the PR"),
+    "Merging and deploying stay with a person.",
+  ].join("\n");
 }
 
 /** Composer picks (declared in declareCapabilities): the Action list. */
@@ -411,9 +429,10 @@ export class AgentBrain extends DurableObject<Env> {
         const who = this.names.get(inv.trigger.authorId) ?? "someone";
         const reply =
           rc.kind === "repos" ? await intake.reposLine()
+          : rc.kind === "decisions" ? renderDecisions(await intake.decisions())
           : rc.kind === "trace" ? await intake.trace(rc.id)
           : rc.kind === "connect" ? (this.mayResume(inv.trigger.authorId, who) ? await intake.sprintsConnectLink(who) : `Only ${this.env.HARBOR_ADMINS} can connect Nexus Sprints.`)
-          : rc.kind === "approve" ? await intake.approveById(rc.id, who)
+          : rc.kind === "approve" ? await intake.approveById(rc.id, who, inv.trigger.authorId)
           : rc.kind === "skip" || rc.kind === "revise" ? await eachId(rc.ids, (id) => (rc.kind === "skip" ? intake.skipById(id, who) : intake.reviseById(id, rc.notes, who)))
           : await intake.setTarget(rc.id, rc.repo);
         await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body: reply, actingMode: "direct" });

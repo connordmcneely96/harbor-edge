@@ -3694,11 +3694,19 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     return this.reviseCard(String(item.id), notes, who);
   }
 
-  async approveById(id: string, who: string): Promise<string> {
+  async approveById(id: string, who: string, memberId?: string): Promise<string> {
     const item = this.findItem(id.trim());
     if (!item) return `I can't find a card with ID \`${id}\`. Copy the ID from the card's last line.`;
     if (item.status === "promoted") return `Already dispatched: issue #${item.issue} in ${String(item.issue_repo ?? this.repo()).split("/")[1]}.`;
-    if (item.status === "spec") return "Its spec is waiting for approval in the card's thread: tap ✅ Approve there.";
+    if (item.status === "spec") {
+      // T17: a waiting spec approves from the one decision list too: same gate, same lane-owner check as the ✅.
+      const log: string[] = [];
+      const r = await this.approveSpec(String(item.id), memberId ?? who, log, who);
+      if (r === "gate-fail") return "🔴 The spec gate refused this spec, so it wasn't filed. Say `revise <ID>: <what to change>` or `skip <ID>`.";
+      if (r === "not-owner") return "⏸ Only the lane owner can approve this spec (LANE_OWNERS). It's still waiting.";
+      this.bridgeCache = null;
+      return `✅ Approved by ${who}: **${cell(String(item.title))}**. ${this.stateLine(String(item.id), log)}`;
+    }
     if (item.status !== "posted" && item.status !== "queued") return `That card is ${String(item.status)}, so it can't be dispatched.`;
     const log: string[] = [];
     this.ctx.storage.sql.exec("UPDATE items SET approved_by = ? WHERE id = ?", who, item.id);
@@ -3707,6 +3715,18 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     if (now.status === "spec") return `📝 ${who} asked to build **${cell(String(item.title))}**. The Spec writer drafted its spec in the card's thread; approve it there to file the issue.`;
     if (now.status === "promoted") return `✅ Approved by ${who}: **${cell(String(item.title))}** → issue #${now.issue} in ${String(now.issue_repo).split("/")[1]}. Status updates go to the card's thread.`;
     return `Not dispatched yet: ${log.join("; ") || "see the card's thread"}.`;
+  }
+
+  /** Everything waiting for a person, for the one decision list (T17, src/agent.ts renders it). Read-only. */
+  decisions(): { kind: "spec" | "card" | "review"; id: string; title: string; since: number | null; repo: string; lane: string | null; pr?: string }[] {
+    const q = (sql: string) => this.ctx.storage.sql.exec(sql).toArray();
+    const lane = (r: Record<string, unknown>) => { try { return (JSON.parse(String(r.card ?? "{}")) as { lane?: string }).lane ?? null; } catch { return null; } };
+    const row = (kind: "spec" | "card", r: Record<string, unknown>) => ({ kind, id: trackerId(String(r.id)), title: String(r.title ?? ""), since: Number(r.created_at) || null, repo: String(r.target_repo ?? this.repo()).split("/")[1]!, lane: lane(r) });
+    return [
+      ...q("SELECT * FROM items WHERE status = 'spec' ORDER BY created_at").map((r) => row("spec", r)),
+      ...q("SELECT * FROM items WHERE status = 'posted' ORDER BY wsjf DESC, created_at").map((r) => row("card", r)),
+      ...q("SELECT i.id, i.title, i.card, i.target_repo, p.pr, p.url, p.repo AS pr_repo, p.updated_at AS created_at FROM pulls p JOIN items i ON i.id = p.item_id WHERE p.state = 'open' ORDER BY p.updated_at").map((r) => ({ ...row("card", r), kind: "review" as const, repo: String(r.pr_repo).split("/")[1]!, pr: String(r.url) })),
+    ];
   }
 
   /** "@agent target <ID> <repo>": choose where a card builds, before its ✅. */
