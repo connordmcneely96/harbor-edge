@@ -90,3 +90,54 @@ test("a stopped build asks once, the reply restarts the same issue, and its pull
   assert.equal(state(), "done");
   assert.equal(seen.alerts.length, 1);
 });
+
+test("a mention of Grok wakes its routine once, and a routine that is off ends in one alert", async () => {
+  const { b, seen, kv } = brain();
+  Object.assign(b.env, { GROK_WAKE_URL: "https://wake.test/r1", GROK_WAKE_KEY: "k1" });
+  b.harbor = async () => ({ members: [{ id: "g", displayName: "Chief of Staff - Grok", ownerId: "u" }] });
+  const real = globalThis.fetch, now = Date.now;
+  let t = now(), status = 200;
+  const sent: string[] = [];
+  globalThis.fetch = (async (r: Request) => { sent.push(await r.text()); return new Response("{}", { status }); }) as typeof fetch;
+  Date.now = () => t;
+  const mention = (id: string) => [{ id, agentId: "g", state: "pending", conversation: { spaceId: "s", threadRootId: "root" } }];
+  try {
+    assert.equal(await b.wakeFor(mention("i1")), 1);
+    assert.equal(await b.wakeFor(mention("i1")), 0, "one mention, one wake");
+    await b.drainInbox();
+    await b.drainInbox();
+    assert.equal(sent.length, 1);
+    assert.match(sent[0]!, /"invocationId":"i1"/);
+    assert.match(await b.wakeLine(), /woke Grok/);
+    status = 400;
+    await b.wakeFor(mention("i2"));
+    for (let i = 0; i < 12; i++) { await b.drainInbox(); t += 10 * 60_000; }
+    assert.equal(seen.alerts.length, 1);
+    assert.match(seen.alerts[0].body, /switched off in Grok Bot/);
+    kv.set("paused", { by: "x", at: "" });
+    await b.wakeFor(mention("i3"));
+    const before = sent.length;
+    await b.drainInbox();
+    assert.equal(sent.length, before, "nothing is woken while Harbor is paused");
+  } finally { globalThis.fetch = real; Date.now = now; }
+});
+
+test("an agent's ✅ or tap is not an approval; a person's is", async () => {
+  const { b } = brain();
+  b.me = async () => "lld";
+  b.harbor = async () => ({ members: [{ id: "u1", displayName: "Connor" }, { id: "g", displayName: "Chief of Staff - Grok", ownerId: "u1" }, { id: "lld", displayName: "LLD Agent", ownerId: "u1" }] });
+  const msg = (ids: string[]) => ({ id: "m", body: "", offset: 1, author: { memberId: "lld" }, reactions: [{ emoji: "✅", memberIds: ids }], poll: { votes: [{ answerId: 1, memberIds: ids }] } });
+  assert.equal(await b.approvedByPerson(msg(["g", "lld"])), false);
+  assert.equal(await b.votedByPerson(msg(["g"]), 1), false);
+  assert.equal(await b.personVoter(msg(["g", "u1"]), 1), "u1");
+  assert.equal(await b.approvedByPerson(msg(["g", "u1"])), true);
+});
+
+test("the decision list keeps a private Space's cards in that Space, and hides one it can't place", async () => {
+  const { b } = brain();
+  b.env.PRIVATE_SPACES = "connors-space";
+  b.harbor = async () => ({ spaces: [{ id: "team", name: "team", kind: "shared" }, { id: "mine", name: "Connor's Space", kind: "shared" }, { id: "dm", name: "", kind: "direct" }] });
+  for (const [id, space] of [["a", "team"], ["b", "mine"], ["c", "dm"], ["d", "gone"]]) b.ctx.storage.sql.exec("INSERT INTO items (id, title, status, created_at, space_id) VALUES (?,?,'posted',1,?)", id, `card ${id}`, space);
+  assert.deepEqual((await b.decisions("team")).map((d: { title: string }) => d.title), ["card a"]);
+  assert.deepEqual((await b.decisions("mine")).map((d: { title: string }) => d.title).sort(), ["card a", "card b"]);
+});

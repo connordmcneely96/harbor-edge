@@ -93,6 +93,11 @@ describe("repoCommand", () => {
     });
   });
 
+  test("reassign needs a real task ID: ordinary talk is not a command", () => {
+    assert.equal(repoCommand("give this to grok"), null);
+    assert.equal(repoCommand("hand it claude"), null);
+  });
+
   test("target and build … in …", () => {
     assert.deepEqual(repoCommand("target abc123 harbor-edge"), { kind: "target", id: "abc123", repo: "harbor-edge" });
     assert.deepEqual(repoCommand("build abc123 in owner/repo.js"), { kind: "target", id: "abc123", repo: "owner/repo.js" });

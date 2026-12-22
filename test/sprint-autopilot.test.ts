@@ -537,7 +537,7 @@ describe("autopilot tick (free-slot handoff)", () => {
 });
 
 describe("readySprintsFromItems + status line", () => {
-  test("groups sprint:* rows that are waiting (posted/approved/queued)", () => {
+  test("groups only person-approved sprint:* rows (approved/queued); posted starts nothing", () => {
     const ready = readySprintsFromItems([
       { id: "sprint:2026-W51:S6:1", title: "A", status: "posted", lane: "engine", priority: "P0" },
       { id: "sprint:2026-W51:S6:2", title: "B", status: "approved", lane: "ui", priority: "P1" },
@@ -546,8 +546,19 @@ describe("readySprintsFromItems + status line", () => {
     ]);
     assert.equal(ready.length, 1);
     assert.equal(ready[0]!.id, "2026-W51:S6");
-    assert.equal(ready[0]!.stories.length, 2);
+    assert.equal(ready[0]!.stories.length, 1);
     assert.equal(ready[0]!.ready, true);
+  });
+
+  test("a posted story starts nothing; the same story is ready once approved", () => {
+    const row = { id: "sprint:2026-W51:S7:1", title: "A", lane: "engine", priority: "P0" };
+    assert.equal(readySprintsFromItems([{ ...row, status: "posted" }]).length, 0);
+    assert.equal(readySprintsFromItems([{ ...row, status: "approved" }]).length, 1);
+    assert.equal(readySprintsFromItems([{ ...row, status: "queued" }]).length, 1);
+  });
+
+  test("status line keeps Harbor's lane limit apart from the train's slots", () => {
+    assert.match(autopilotStatusLine(null, null, 2), /loop cap 4.*Harbor lane limit 2\..*DISPATCH_CAP on GitHub/);
   });
 
   test("status line names the versions, loop cap, split-and-tag, planning round, claims, and stop-at-PR rule", () => {

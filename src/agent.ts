@@ -41,7 +41,7 @@ const INSTANCE = "harbor-primary";
 const THREAD_WINDOW = 40;
 const STALE_WORKING_MS = 10 * 60_000;
 
-type Member = { id: string; displayName: string; kind?: string };
+type Member = { id: string; displayName: string; kind?: string; ownerId?: string; agentKind?: string };
 type Message = { id: string; author: { memberId: string }; body: string; deletedAt?: string };
 type Invocation = {
   id: string;
@@ -92,17 +92,18 @@ async function eachId(ids: string[], run: (id: string) => Promise<string>): Prom
   return out.join("\n");
 }
 
-export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | { kind: "reassign"; taskId: string; engine: "gemini" | "claude" | "grok" } | null {
+export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "decisions" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | { kind: "reassign"; taskId: string; engine: "gemini" | "claude" | "grok" } | null {
   let text = withoutSelf(body, selfName);
   // Drop "harbor"/"please" only as whole words, so a repo named "harbor-edge" survives.
   text = text.replace(/`/g, " ").trim().replace(/^(?:(?:harbor|please)\s+)+/i, "").replace(/\s+please$/i, "").trim().replace(/\s+/g, " ");
   if (/^(list )?repos[.!?]?$/i.test(text)) return { kind: "repos" };
+  if (/^(?:decisions|decision queue|queue|what(?:'s| is) waiting)[.!?]?$/i.test(text)) return { kind: "decisions" };
   // 630U: "trace H-7K2Q9F" walks card → Sprints → issue → PR; "connect sprints" signs Harbor in to Nexus Sprints.
   const t = text.match(/^(?:trace|where is) (\S+?)[.!?]?$/i);
   if (t) return { kind: "trace", id: t[1]! };
   if (/^connect (?:nexus )?sprints[.!?]?$/i.test(text)) return { kind: "connect" };
-  // 640I: "reassign <taskId> <gemini|claude|grok>" — Connor moves a claim (admins).
-  const ra = text.match(/^(?:reassign|give|hand(?:\s+off)?) (\S+) (?:to |→ )?((?:gemini|claude|grok))[.!?]?$/i);
+  // 640I: "reassign <taskId> <gemini|claude|grok>" — Connor moves a claim (admins). Task IDs hold a colon, so "give this to Grok" stays ordinary talk.
+  const ra = text.match(/^(?:reassign|give|hand(?:\s+off)?) (\S+:\S+) (?:to |→ )?(gemini|claude|grok)[.!?]?$/i);
   if (ra) return { kind: "reassign", taskId: ra[1]!, engine: ra[2]!.toLowerCase() as "gemini" | "claude" | "grok" };
   const a = text.match(/^(?:approve|dispatch|go) (\S+?)[.!?]?$/i);
   if (a) return { kind: "approve", id: a[1]! };
@@ -117,6 +118,36 @@ export function repoCommand(body: string, selfName = ""): { kind: "target"; id: 
   // Repo names may be spoken with spaces ("harbor edge") — join them with dashes, as cardIntent does.
   const m = text.match(/^(?:target|build) (\S+) (?:in |to |on )?(?:the )?([\w./ -]+?)(?: repo)?[.!?]?$/i);
   return m ? { kind: "target", id: m[1]!, repo: m[2]!.trim().replace(/\s+/g, "-") } : null;
+}
+
+/** Commands that decide something. Agents may ask, read and draft; only a person approves, skips, picks a repo or starts work. */
+export function decides(action: string, body: string, selfName = ""): boolean {
+  if (["build", "skip", "run", "resume"].includes(action)) return true; // pausing is the safe direction: anyone may
+  if (action !== "chat") return false;
+  if (["run", "resume"].includes(command(body, selfName) ?? "")) return true;
+  const rc = repoCommand(body, selfName);
+  if (rc) return ["approve", "skip", "target", "connect", "reassign"].includes(rc.kind);
+  const ins = instructionIntent(body, selfName);
+  if (ins) return ins.kind !== "revise";
+  const card = cardIntent(body, selfName);
+  return !!card && card.kind !== "revise";
+}
+
+/** T17: one list of everything waiting for a person. Pure; the approve words are the ones that already work. */
+export function renderDecisions(rows: { kind: "spec" | "card" | "review"; id: string; title: string; since: number | null; repo: string; lane: string | null; pr?: string }[], now = Date.now()): string {
+  if (!rows.length) return "✅ Nothing is waiting for you.";
+  const age = (t: number | null) => { if (!t) return ""; const h = Math.max(0, Math.floor((now - t) / 3_600_000)); return h < 48 ? ` · ${h}h` : ` · ${Math.floor(h / 24)}d`; };
+  const group = (kind: string, head: string, how: (r: (typeof rows)[number]) => string) => {
+    const g = rows.filter((r) => r.kind === kind);
+    return g.length ? [`**${head} (${g.length})**`, ...g.map((r) => `- \`${r.id}\` ${r.title.replace(/\s+/g, " ").slice(0, 100)} · ${r.repo}${r.lane ? ` · ${r.lane}` : ""}${age(r.since)} → ${how(r)}`)] : [];
+  };
+  return [
+    `📋 ${rows.length} waiting for you`,
+    ...group("spec", "Specs to approve", (r) => `\`approve ${r.id}\` · \`revise ${r.id}: …\` · \`skip ${r.id}\``),
+    ...group("card", "Cards to build", (r) => `\`approve ${r.id}\` · \`skip ${r.id}\``),
+    ...group("review", "Pull requests to review", (r) => r.pr ?? "open the PR"),
+    "Merging and deploying stay with a person.",
+  ].join("\n");
 }
 
 /** Composer picks (declared in declareCapabilities): the Action list. */
@@ -274,6 +305,7 @@ export class AgentBrain extends DurableObject<Env> {
   private again = false;
   private me: Member | null = null;
   private names = new Map<string, string>();
+  private agents = new Set<string>();
 
   /** Called by the gateway after traffic that may have mentioned the agent. */
   async kick(): Promise<void> {
@@ -370,6 +402,11 @@ export class AgentBrain extends DurableObject<Env> {
         await this.report(inv.id, { state: "working", activity: mi.kind === "list" ? "Reading tool lists" : `Asking ${mi.server}` });
         return void (await say(await this.mcpAnswer(mi, servers)));
       }
+      // People decide. An agent can mention this agent too (Grok and Gemini, 22 Dec), so its words never approve or start anything.
+      if (decides(action, inv.trigger.body, selfName)) {
+        await this.loadNames();
+        if (this.agents.has(inv.trigger.authorId)) return void (await say("⏸ Only a person can decide that. It's still waiting."));
+      }
       // 2) Typed instructions in a card's thread (638F): "build this in both", "give me specs for both",
       //    "build them now", "approve both". Pinned parsing; the reply lists what actually happened.
       // A command that names tracker IDs ("revise H-23CXAT and H-7D6VKE: …", "skip H-…") is never a thread instruction:
@@ -414,10 +451,11 @@ export class AgentBrain extends DurableObject<Env> {
         const who = this.names.get(inv.trigger.authorId) ?? "someone";
         const reply =
           rc.kind === "repos" ? await intake.reposLine()
+          : rc.kind === "decisions" ? renderDecisions(await intake.decisions(spaceId))
           : rc.kind === "trace" ? await intake.trace(rc.id)
           : rc.kind === "connect" ? (this.mayResume(inv.trigger.authorId, who) ? await intake.sprintsConnectLink(who) : `Only ${this.env.HARBOR_ADMINS} can connect Nexus Sprints.`)
           : rc.kind === "reassign" ? (this.mayResume(inv.trigger.authorId, who) ? await intake.reassignAutopilotClaim(rc.taskId, rc.engine, who) : `Only ${this.env.HARBOR_ADMINS} can reassign claims.`)
-          : rc.kind === "approve" ? await intake.approveById(rc.id, who)
+          : rc.kind === "approve" ? await intake.approveById(rc.id, who, inv.trigger.authorId)
           : rc.kind === "skip" || rc.kind === "revise" ? await eachId(rc.ids, (id) => (rc.kind === "skip" ? intake.skipById(id, who) : intake.reviseById(id, rc.notes, who)))
           : await intake.setTarget(rc.id, rc.repo);
         await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body: reply, actingMode: "direct" });
@@ -628,7 +666,10 @@ export class AgentBrain extends DurableObject<Env> {
 
   private async loadNames(): Promise<void> {
     const { members } = (await this.harbor("GET", "/v1/members")) as { members: Member[] };
-    for (const m of members) this.names.set(m.id, m.displayName);
+    for (const m of members) {
+      this.names.set(m.id, m.displayName);
+      if (m.ownerId || m.agentKind) this.agents.add(m.id);
+    }
   }
 
   private report(id: string, update: Record<string, unknown>) {

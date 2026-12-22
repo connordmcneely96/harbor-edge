@@ -8,7 +8,7 @@ import { registerHooks } from "node:module";
 
 const STUBS = {
   "cloudflare:workers": "export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }",
-  "@cloudflare/containers": "export class Container {} export function getContainer() { throw new Error('stub'); }",
+  "@cloudflare/containers": "export class Container {} export function getContainer(ns) { if (ns?.testFetch) return { fetch: ns.testFetch }; throw new Error('stub'); }",
 };
 
 registerHooks({

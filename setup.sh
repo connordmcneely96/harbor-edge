@@ -60,7 +60,7 @@ if [[ -n "${TERMUX_VERSION:-}" || "${PREFIX:-}" == *com.termux* ]] && [[ -z "${H
   for v in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID APEX_DOMAIN ZONE_NAME AUTH_ISSUER AUTH_PUBLISHABLE_KEY \
            NEON_POOLED_URL NEON_DIRECT_URL HYPERDRIVE_ID HARBOR_IMAGE HARBOR_INTERNAL_KEY HARBOR_INTEGRATION_KEY \
            HARBOR_WEB_ORIGINS HARBOR_WEB_APP_URL BLOBS_S3_BUCKET BLOBS_S3_ENDPOINT BLOBS_S3_ACCESS_KEY_ID \
-           BLOBS_S3_SECRET_ACCESS_KEY ACCESS_TEAM_DOMAIN ACCESS_AUD AGENT_ORG AGENT_KEY GEMINI_API_KEY YT_PLAYLISTS YT_CHANNELS INBOX_SPACE DIGEST_SPACE INTAKE_GH_REPO KNOWLEDGE_GH_REPO ENGINE_BUILDER UI_BUILDER INTAKE_GH_TOKEN X_CLIENT_ID X_CLIENT_SECRET NOTEBOOK_DOC_ID GOOGLE_SA_JSON GITHUB_WEBHOOK_SECRET MAX_OPEN_PER_LANE BUILD_REPOS INTAKE_DAILY_CAP HARBOR_ADMINS HUB_AGENT_KEY_CLAUDE HUB_CLAUDE_REPO HUB_CLAUDE_API_BILLING AI_GATEWAY SCORE_MODEL SPRINT_MODEL AGENT_WEEKLY_USD SPEC_GATE LANE_OWNERS NOTEBOOK_BRIDGE NOTEBOOK_TITLE PRIVATE_SPACES KNOWLEDGE_MCP_URL MCP_SERVERS ORBIT_MCP_URL OPEN_WEBUI_URL ORBIT_HOST OPEN_WEBUI_HOST ORBIT_APP_KEY ORBIT_DATABASE_URL OPEN_WEBUI_SECRET_KEY OPEN_WEBUI_DATABASE_URL OPEN_WEBUI_AI_KEY MCP_TOKEN_ORBIT MCP_TOKEN_GROKBOT MCP_TOKEN_EVERYAPP WEB_DOMAIN CF_AIG_TOKEN NTFY_TOPIC NTFY_TOKEN TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID PUSHOVER_TOKEN PUSHOVER_USER WORK_DIR ROWBOAT_REF SKIP_DNS; do
+           BLOBS_S3_SECRET_ACCESS_KEY ACCESS_TEAM_DOMAIN ACCESS_AUD AGENT_ORG AGENT_KEY GEMINI_API_KEY YT_PLAYLISTS YT_CHANNELS INBOX_SPACE DIGEST_SPACE INTAKE_GH_REPO KNOWLEDGE_GH_REPO ENGINE_BUILDER UI_BUILDER INTAKE_GH_TOKEN X_CLIENT_ID X_CLIENT_SECRET NOTEBOOK_DOC_ID GOOGLE_SA_JSON GITHUB_WEBHOOK_SECRET MAX_OPEN_PER_LANE BUILD_REPOS INTAKE_DAILY_CAP HARBOR_ADMINS HUB_AGENT_KEY_CLAUDE GROK_WAKE_URL GROK_WAKE_KEY HUB_CLAUDE_REPO HUB_CLAUDE_API_BILLING AI_GATEWAY SCORE_MODEL SPRINT_MODEL AGENT_WEEKLY_USD SPEC_GATE LANE_OWNERS NOTEBOOK_BRIDGE NOTEBOOK_TITLE PRIVATE_SPACES KNOWLEDGE_MCP_URL MCP_SERVERS ORBIT_MCP_URL OPEN_WEBUI_URL ORBIT_HOST OPEN_WEBUI_HOST ORBIT_APP_KEY ORBIT_DATABASE_URL OPEN_WEBUI_SECRET_KEY OPEN_WEBUI_DATABASE_URL OPEN_WEBUI_AI_KEY MCP_TOKEN_ORBIT MCP_TOKEN_GROKBOT MCP_TOKEN_EVERYAPP WEB_DOMAIN CF_AIG_TOKEN NTFY_TOPIC NTFY_TOKEN TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID PUSHOVER_TOKEN PUSHOVER_USER WORK_DIR ROWBOAT_REF SKIP_DNS; do
     [[ -n "${!v:-}" ]] && printf 'export %s=%q\n' "$v" "${!v}" >> "$ENV_FILE"
   done
   trap 'rm -f "$ENV_FILE"' EXIT
@@ -236,6 +236,7 @@ CF_ACCOUNT_ID = "__CF_ACCOUNT_ID__"
 #                           R2 via its S3 API, for uploads (optional; uploads are refused without it)
 #   AGENT_KEY               the group agent's rbk_ key (optional; agent off without it)
 #   HUB_AGENT_KEY_CLAUDE    640B: the Claude agent member's rbk_ key (optional; the hub's Claude seat is off without it)
+#   GROK_WAKE_URL / _KEY    the address and key of Grok Bot's webhook routine (optional; Harbor wakes Grok on a mention)
 #   GEMINI_API_KEY          use Gemini instead of Workers AI for the agent; required for intake
 #   GITHUB_WEBHOOK_SECRET   shared secret for the build repo's webhook to /_github/hook (status back to Rowboat)
 #   CF_AIG_TOKEN            AI Gateway token, so Gemini (public text only) also goes through the gateway (optional)
@@ -367,6 +368,7 @@ import { grokOnboardingRoute } from "./grok-onboarding";
 import { openWebUIRoute } from "./open-webui";
 import { appFor, appRoute, openWebUIAppUrl, OpenWebUIContainer, OrbitContainer } from "./apps";
 import { versionRoute } from "./_edge/version";
+import { mcpPostSpace, wakeTarget, type WakeInvocation } from "./wake";
 import { DOOR_PREFIX, doorKey, doorProbeResponse, doorRequest, doorResponse, isDoorDiscovery } from "./door";
 
 export { AgentBrain, IntakeBrain, OrbitContainer, OpenWebUIContainer };
@@ -410,6 +412,9 @@ export interface Env {
   AGENT_ORG?: string;
   // 640B: Claude's seat in the engine hub (src/hub.ts); off unless HUB_AGENT_KEY_CLAUDE is set (also needs INTAKE_GH_TOKEN)
   HUB_AGENT_KEY_CLAUDE?: string;
+  // Wake on mention (src/wake.ts): Grok Bot's webhook routine. Off unless both are set.
+  GROK_WAKE_URL?: string;
+  GROK_WAKE_KEY?: string;
   /** 640B: the repo a hub build goes to by default (must be in BUILD_REPOS or be INTAKE_GH_REPO). */
   HUB_CLAUDE_REPO?: string;
   /** 640U: repos whose builder reads the billing label, so an admin may pick API key there (comma-separated). */
@@ -631,13 +636,20 @@ const worker = {
       request.method === "POST" && (url.pathname === "/mcp" || /^\/v1\/spaces\/[^/]+\/messages$/.test(url.pathname));
     if (mayMention && env.AGENT_KEY && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       const posted = url.pathname !== "/mcp" ? ((await request.clone().json().catch(() => null)) as { threadRoot?: string } | null) : null;
+      const wakes = !!wakeTarget(env, "grok");
+      const mcpSpace = wakes && !posted ? mcpPostSpace(await request.clone().text().catch(() => "")) : null;
       const response = await proxyToHarbor(request, env, url);
       if (response.ok) ctx.waitUntil(env.AGENT_BRAIN.get(env.AGENT_BRAIN.idFromName("brain")).kick().catch(() => {}));
       // 640B: the same post may have mentioned Claude, whose connector lives in IntakeBrain.
       if (response.ok && env.HUB_AGENT_KEY_CLAUDE) ctx.waitUntil(env.INTAKE.get(env.INTAKE.idFromName("intake")).hubKick().catch(() => {}));
+      // An agent mentioned here is woken in its own app (src/wake.ts). A post's answer lists who it reached; an MCP
+      // answer is a stream, so intake asks Rowboat about that Space instead.
+      if (response.ok && mcpSpace) ctx.waitUntil(env.INTAKE.get(env.INTAKE.idFromName("intake")).wakeSpace(mcpSpace).catch(() => {}));
       if (response.ok && posted) {
         const spaceId = url.pathname.split("/")[3]!;
-        const authorId = ((await response.clone().json().catch(() => null)) as { message?: { author?: { memberId?: string } } } | null)?.message?.author?.memberId;
+        const answer = (await response.clone().json().catch(() => null)) as { message?: { author?: { memberId?: string } }; invocations?: WakeInvocation[] } | null;
+        const authorId = answer?.message?.author?.memberId;
+        if (wakes && answer?.invocations?.length) ctx.waitUntil(env.INTAKE.get(env.INTAKE.idFromName("intake")).wakeFor(answer.invocations).catch(() => {}));
         ctx.waitUntil(activity(request, env, url, { kind: "message", spaceId, reply: !!posted.threadRoot, ...(authorId ? { authorId } : {}) }));
       }
       return response;
@@ -1139,7 +1151,7 @@ const INSTANCE = "harbor-primary";
 const THREAD_WINDOW = 40;
 const STALE_WORKING_MS = 10 * 60_000;
 
-type Member = { id: string; displayName: string; kind?: string };
+type Member = { id: string; displayName: string; kind?: string; ownerId?: string; agentKind?: string };
 type Message = { id: string; author: { memberId: string }; body: string; deletedAt?: string };
 type Invocation = {
   id: string;
@@ -1190,17 +1202,18 @@ async function eachId(ids: string[], run: (id: string) => Promise<string>): Prom
   return out.join("\n");
 }
 
-export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | { kind: "reassign"; taskId: string; engine: "gemini" | "claude" | "grok" } | null {
+export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "decisions" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | { kind: "reassign"; taskId: string; engine: "gemini" | "claude" | "grok" } | null {
   let text = withoutSelf(body, selfName);
   // Drop "harbor"/"please" only as whole words, so a repo named "harbor-edge" survives.
   text = text.replace(/`/g, " ").trim().replace(/^(?:(?:harbor|please)\s+)+/i, "").replace(/\s+please$/i, "").trim().replace(/\s+/g, " ");
   if (/^(list )?repos[.!?]?$/i.test(text)) return { kind: "repos" };
+  if (/^(?:decisions|decision queue|queue|what(?:'s| is) waiting)[.!?]?$/i.test(text)) return { kind: "decisions" };
   // 630U: "trace H-7K2Q9F" walks card → Sprints → issue → PR; "connect sprints" signs Harbor in to Nexus Sprints.
   const t = text.match(/^(?:trace|where is) (\S+?)[.!?]?$/i);
   if (t) return { kind: "trace", id: t[1]! };
   if (/^connect (?:nexus )?sprints[.!?]?$/i.test(text)) return { kind: "connect" };
-  // 640I: "reassign <taskId> <gemini|claude|grok>" — Connor moves a claim (admins).
-  const ra = text.match(/^(?:reassign|give|hand(?:\s+off)?) (\S+) (?:to |→ )?((?:gemini|claude|grok))[.!?]?$/i);
+  // 640I: "reassign <taskId> <gemini|claude|grok>" — Connor moves a claim (admins). Task IDs hold a colon, so "give this to Grok" stays ordinary talk.
+  const ra = text.match(/^(?:reassign|give|hand(?:\s+off)?) (\S+:\S+) (?:to |→ )?(gemini|claude|grok)[.!?]?$/i);
   if (ra) return { kind: "reassign", taskId: ra[1]!, engine: ra[2]!.toLowerCase() as "gemini" | "claude" | "grok" };
   const a = text.match(/^(?:approve|dispatch|go) (\S+?)[.!?]?$/i);
   if (a) return { kind: "approve", id: a[1]! };
@@ -1215,6 +1228,36 @@ export function repoCommand(body: string, selfName = ""): { kind: "target"; id: 
   // Repo names may be spoken with spaces ("harbor edge") — join them with dashes, as cardIntent does.
   const m = text.match(/^(?:target|build) (\S+) (?:in |to |on )?(?:the )?([\w./ -]+?)(?: repo)?[.!?]?$/i);
   return m ? { kind: "target", id: m[1]!, repo: m[2]!.trim().replace(/\s+/g, "-") } : null;
+}
+
+/** Commands that decide something. Agents may ask, read and draft; only a person approves, skips, picks a repo or starts work. */
+export function decides(action: string, body: string, selfName = ""): boolean {
+  if (["build", "skip", "run", "resume"].includes(action)) return true; // pausing is the safe direction: anyone may
+  if (action !== "chat") return false;
+  if (["run", "resume"].includes(command(body, selfName) ?? "")) return true;
+  const rc = repoCommand(body, selfName);
+  if (rc) return ["approve", "skip", "target", "connect", "reassign"].includes(rc.kind);
+  const ins = instructionIntent(body, selfName);
+  if (ins) return ins.kind !== "revise";
+  const card = cardIntent(body, selfName);
+  return !!card && card.kind !== "revise";
+}
+
+/** T17: one list of everything waiting for a person. Pure; the approve words are the ones that already work. */
+export function renderDecisions(rows: { kind: "spec" | "card" | "review"; id: string; title: string; since: number | null; repo: string; lane: string | null; pr?: string }[], now = Date.now()): string {
+  if (!rows.length) return "✅ Nothing is waiting for you.";
+  const age = (t: number | null) => { if (!t) return ""; const h = Math.max(0, Math.floor((now - t) / 3_600_000)); return h < 48 ? ` · ${h}h` : ` · ${Math.floor(h / 24)}d`; };
+  const group = (kind: string, head: string, how: (r: (typeof rows)[number]) => string) => {
+    const g = rows.filter((r) => r.kind === kind);
+    return g.length ? [`**${head} (${g.length})**`, ...g.map((r) => `- \`${r.id}\` ${r.title.replace(/\s+/g, " ").slice(0, 100)} · ${r.repo}${r.lane ? ` · ${r.lane}` : ""}${age(r.since)} → ${how(r)}`)] : [];
+  };
+  return [
+    `📋 ${rows.length} waiting for you`,
+    ...group("spec", "Specs to approve", (r) => `\`approve ${r.id}\` · \`revise ${r.id}: …\` · \`skip ${r.id}\``),
+    ...group("card", "Cards to build", (r) => `\`approve ${r.id}\` · \`skip ${r.id}\``),
+    ...group("review", "Pull requests to review", (r) => r.pr ?? "open the PR"),
+    "Merging and deploying stay with a person.",
+  ].join("\n");
 }
 
 /** Composer picks (declared in declareCapabilities): the Action list. */
@@ -1372,6 +1415,7 @@ export class AgentBrain extends DurableObject<Env> {
   private again = false;
   private me: Member | null = null;
   private names = new Map<string, string>();
+  private agents = new Set<string>();
 
   /** Called by the gateway after traffic that may have mentioned the agent. */
   async kick(): Promise<void> {
@@ -1468,6 +1512,11 @@ export class AgentBrain extends DurableObject<Env> {
         await this.report(inv.id, { state: "working", activity: mi.kind === "list" ? "Reading tool lists" : `Asking ${mi.server}` });
         return void (await say(await this.mcpAnswer(mi, servers)));
       }
+      // People decide. An agent can mention this agent too (Grok and Gemini, 22 Dec), so its words never approve or start anything.
+      if (decides(action, inv.trigger.body, selfName)) {
+        await this.loadNames();
+        if (this.agents.has(inv.trigger.authorId)) return void (await say("⏸ Only a person can decide that. It's still waiting."));
+      }
       // 2) Typed instructions in a card's thread (638F): "build this in both", "give me specs for both",
       //    "build them now", "approve both". Pinned parsing; the reply lists what actually happened.
       // A command that names tracker IDs ("revise H-23CXAT and H-7D6VKE: …", "skip H-…") is never a thread instruction:
@@ -1512,10 +1561,11 @@ export class AgentBrain extends DurableObject<Env> {
         const who = this.names.get(inv.trigger.authorId) ?? "someone";
         const reply =
           rc.kind === "repos" ? await intake.reposLine()
+          : rc.kind === "decisions" ? renderDecisions(await intake.decisions(spaceId))
           : rc.kind === "trace" ? await intake.trace(rc.id)
           : rc.kind === "connect" ? (this.mayResume(inv.trigger.authorId, who) ? await intake.sprintsConnectLink(who) : `Only ${this.env.HARBOR_ADMINS} can connect Nexus Sprints.`)
           : rc.kind === "reassign" ? (this.mayResume(inv.trigger.authorId, who) ? await intake.reassignAutopilotClaim(rc.taskId, rc.engine, who) : `Only ${this.env.HARBOR_ADMINS} can reassign claims.`)
-          : rc.kind === "approve" ? await intake.approveById(rc.id, who)
+          : rc.kind === "approve" ? await intake.approveById(rc.id, who, inv.trigger.authorId)
           : rc.kind === "skip" || rc.kind === "revise" ? await eachId(rc.ids, (id) => (rc.kind === "skip" ? intake.skipById(id, who) : intake.reviseById(id, rc.notes, who)))
           : await intake.setTarget(rc.id, rc.repo);
         await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body: reply, actingMode: "direct" });
@@ -1726,7 +1776,10 @@ export class AgentBrain extends DurableObject<Env> {
 
   private async loadNames(): Promise<void> {
     const { members } = (await this.harbor("GET", "/v1/members")) as { members: Member[] };
-    for (const m of members) this.names.set(m.id, m.displayName);
+    for (const m of members) {
+      this.names.set(m.id, m.displayName);
+      if (m.ownerId || m.agentKind) this.agents.add(m.id);
+    }
   }
 
   private report(id: string, update: Record<string, unknown>) {
@@ -1958,6 +2011,7 @@ import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } fro
 import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
+import { sendWake, wakeTarget, wakesFor, type Wake, type WakeInvocation, type WakeMember } from "./wake";
 import { engineMember, handoffBlock, trainEngine, trainKey, trainPost, type TrainMember } from "./train";
 import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
@@ -2589,7 +2643,7 @@ export class IntakeBrain extends DurableObject<Env> {
             stoppedAtPlan: stoppedAtPlan(round?.mergedPlan),
             stoppedAtTaggedTasks: stoppedAtTaggedTasks(taggedSnapshot),
             stoppedAtClaims: stoppedAtClaims(claimsSnapshot),
-            status: autopilotStatusLine(round, last),
+            status: autopilotStatusLine(round, last, this.maxOpenPerLane()),
             taggedTasks: taggedSnapshot
               ? {
                   count: taggedSnapshot.tasks.length,
@@ -2676,7 +2730,7 @@ export class IntakeBrain extends DurableObject<Env> {
         stoppedAtTaggedTasks: stoppedAtTaggedTasks(taggedSnapshot),
         stoppedAtClaims: stoppedAtClaims(claimsSnapshot),
         outcome,
-        status: autopilotStatusLine(round, last),
+        status: autopilotStatusLine(round, last, this.maxOpenPerLane()),
         chat: round?.mergedPlan ? formatMergedPlan(round.mergedPlan) : null,
         taggedChat: taggedSnapshot ? formatTaggedTasks(taggedSnapshot) : null,
         claimsChat: claimsSnapshot ? formatClaims(claimsSnapshot) : null,
@@ -3645,9 +3699,16 @@ export class IntakeBrain extends DurableObject<Env> {
     }
   }
 
+  /** Every agent member, Harbor's own included. An agent's ✅ or tap is never an approval: people decide. */
+  private async agentIds(): Promise<Set<string>> {
+    const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; ownerId?: string; agentKind?: string }[] };
+    return new Set([await this.me(), ...members.filter((m) => m.ownerId || m.agentKind).map((m) => m.id)]);
+  }
+
   private async approvedByPerson(m: Msg): Promise<boolean> {
-    const me = await this.me();
-    return (m.reactions ?? []).some((r) => APPROVE.has(r.emoji) && r.memberIds.some((id) => id !== me));
+    if (!(m.reactions ?? []).some((r) => APPROVE.has(r.emoji))) return false;
+    const agents = await this.agentIds();
+    return (m.reactions ?? []).some((r) => APPROVE.has(r.emoji) && r.memberIds.some((id) => !agents.has(id)));
   }
 
   /** Issue body in the shape of the Nexus GOAL.md template (docs/templates/GOAL.md). */
@@ -3852,7 +3913,7 @@ export class IntakeBrain extends DurableObject<Env> {
       ui: await this.openInLane("ui"),
     };
     const rows = this.ctx.storage.sql.exec(
-      "SELECT id, title, status, priority, spec FROM items WHERE id LIKE 'sprint:%' AND status IN ('posted','approved','queued') ORDER BY created_at",
+      "SELECT id, title, status, priority, spec FROM items WHERE id LIKE 'sprint:%' AND status IN ('approved','queued') ORDER BY created_at",
     ).toArray().map((r) => {
       let lane = "engine";
       try {
@@ -3941,11 +4002,15 @@ export class IntakeBrain extends DurableObject<Env> {
   private async postClaims(round: PlanningRound): Promise<void> {
     const snap = claimsSnapshotFromRound(round, Date.now());
     if (!snap || !snap.claims.length) return;
+    // A lease that ran out and was taken again by the same engine is not news: post only when who holds what changed.
+    const held = [round.sprintId, ...snap.claims.map((c) => `${c.engine}@${c.taskId}`).sort()].join(" ");
+    if ((await this.ctx.storage.get<string>("autopilot:claims-posted")) === held) return;
     const spaceId = await this.digestSpace();
     await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, {
       body: formatClaims(snap),
       actingMode: "direct",
     });
+    await this.ctx.storage.put("autopilot:claims-posted", held);
   }
 
   /**
@@ -4535,9 +4600,11 @@ export class IntakeBrain extends DurableObject<Env> {
       dataRulesLine(this.env),
       await this.lastActivityLine(),
       await this.hubLine(),
+      await this.wakeLine(),
       autopilotStatusLine(
         (await this.ctx.storage.get<PlanningRound>("autopilot:round")) ?? null,
         (await this.ctx.storage.get<{ at: string; outcome: string }>("autopilot:last")) ?? null,
+        this.maxOpenPerLane(),
       ),
       await this.sprintsLine(),
     ].filter(Boolean).join("\n");
@@ -4879,18 +4946,60 @@ export class IntakeBrain extends DurableObject<Env> {
         throw new Error(block);
       }
       const space = await this.digestSpace();
-      const sent = (await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: trainPost(member, hit.issue), actingMode: "direct" })) as { message?: { id: string } };
+      const sent = (await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: trainPost(member, hit.issue), actingMode: "direct" })) as { message?: { id: string }; invocations?: WakeInvocation[] };
+      await this.wakeFor(sent.invocations ?? []).catch(() => {}); // Harbor's own posts don't pass the gateway
       const asked = { at: Date.now(), issue: hit.issue.number, member: member.id, space, root: sent.message?.id };
       await this.ctx.storage.put(`seat:${hit.engine}:mention`, nextMention(await this.seatRecord(hit.engine), asked)); // T12: what Harbor asked, and when
     }, () => Date.now(), async (row, why) => {
       const { engine, issue } = JSON.parse(row.payload) as NonNullable<ReturnType<typeof trainEngine>>;
       await this.alert({ level: "high", title: `Hand-off not posted: #${issue.number}`, body: `Harbor could not hand ${issue.title} to ${engine}: ${why}. To try again, take the engine label off the issue and put it back.`, url: issue.url });
     });
-    const { open, nextAt } = openCount(sql, "train");
-    if (open && nextAt !== null) {
+    await drain(sql, "mention", crypto.randomUUID(), async (row: InboxRow) => {
+      const wake = JSON.parse(row.payload) as Wake;
+      const target = wakeTarget(this.env, wake.engine);
+      if (!target) throw new Error("GROK_WAKE_URL or GROK_WAKE_KEY is missing");
+      await sendWake(target, wake, this.threadLink(wake.spaceId, wake.threadRootId));
+      await this.ctx.storage.put("wake:last", { at: new Date().toISOString(), outcome: "woke Grok" });
+    }, () => Date.now(), async (row, why) => {
+      const wake = JSON.parse(row.payload) as Wake;
+      await this.ctx.storage.put("wake:last", { at: new Date().toISOString(), outcome: `failed: ${why}`.slice(0, 160) });
+      await this.alert({ level: "high", title: "Harbor couldn't wake Grok", body: `A mention is waiting for Grok: ${why}. Tell Grok to check Harbor, then fix the routine.`, url: this.threadLink(wake.spaceId, wake.threadRootId) });
+    });
+    for (const kind of ["train", "mention"] as const) {
+      const { open, nextAt } = openCount(sql, kind);
+      if (!open || nextAt === null) continue;
       const at = Math.max(nextAt, Date.now() + 1_000), cur = await this.ctx.storage.getAlarm();
       if (cur === null || cur > at) await this.ctx.storage.setAlarm(at);
     }
+  }
+
+  /** Queue a wake for each mention Rowboat accepted. The mention's own id is the key, so one mention is one wake. */
+  async wakeFor(invocations: WakeInvocation[]): Promise<number> {
+    if (!wakeTarget(this.env, "grok")) return 0;
+    const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: WakeMember[] };
+    let n = 0;
+    for (const w of wakesFor(invocations, members)) if (enqueue(this.ctx.storage.sql, "mention", w.id, w)) n++;
+    if (!n) return 0;
+    const jobs = new Set((await this.ctx.storage.get<string[]>("jobs")) ?? []);
+    jobs.add("inbox");
+    await this.ctx.storage.put("jobs", [...jobs]);
+    const at = Date.now() + 500, cur = await this.ctx.storage.getAlarm();
+    if (cur === null || cur > at) await this.ctx.storage.setAlarm(at);
+    return n;
+  }
+
+  /** An agent posted over MCP: ask Rowboat who is waiting in that Space. */
+  async wakeSpace(spaceId: string): Promise<number> {
+    if (!wakeTarget(this.env, "grok")) return 0;
+    const { invocations } = (await this.harbor("GET", `/v1/spaces/${encodeURIComponent(spaceId)}/invocations`)) as { invocations: WakeInvocation[] };
+    return this.wakeFor(invocations);
+  }
+
+  /** "Grok wake: …" in "@LLD Agent status". */
+  private async wakeLine(): Promise<string> {
+    if (!wakeTarget(this.env, "grok")) return "Grok wake: off (GROK_WAKE_URL and GROK_WAKE_KEY not set).";
+    const last = await this.ctx.storage.get<{ at: string; outcome: string }>("wake:last");
+    return `Grok wake: on${last ? `, last ${last.at.slice(11, 16)}Z → ${last.outcome}` : ", nothing to wake yet"}.`;
   }
 
   // ── notebook bridge: Gemini / NotebookLM (635A anchor) ─────────────────────
@@ -5154,8 +5263,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   }
 
   private async personVoter(m: Msg, answerId: number): Promise<string | undefined> {
-    const meId = await this.me();
-    return (m.poll?.votes ?? []).find((v) => v.answerId === answerId)?.memberIds.find((id) => id !== meId);
+    const agents = await this.agentIds();
+    return (m.poll?.votes ?? []).find((v) => v.answerId === answerId)?.memberIds.find((id) => !agents.has(id));
   }
 
   private async actOnSpecVote(sp: SpecPoll, answerId: number, voter: string, log: string[]): Promise<void> {
@@ -5458,8 +5567,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   }
 
   private async votedByPerson(m: Msg, answerId: number): Promise<boolean> {
-    const me = await this.me();
-    return (m.poll?.votes ?? []).some((v) => v.answerId === answerId && v.memberIds.some((id) => id !== me));
+    return (await this.personVoter(m, answerId)) !== undefined;
   }
 
   private async actOnVote(poll: CardPoll, answerId: number, log: string[]): Promise<void> {
@@ -5491,15 +5599,15 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   private async checkVotes(m: Msg, log: string[]): Promise<void> {
     const sp = await this.ctx.storage.get<SpecPoll>(`specpoll:${m.id}`);
     if (sp) {
-      const meId = await this.me();
-      const v = (m.poll?.votes ?? []).find((x) => x.memberIds.some((id) => id !== meId));
-      if (v) await this.actOnSpecVote(sp, v.answerId, v.memberIds.find((id) => id !== meId)!, log);
+      const agents = await this.agentIds();
+      const v = (m.poll?.votes ?? []).find((x) => x.memberIds.some((id) => !agents.has(id)));
+      if (v) await this.actOnSpecVote(sp, v.answerId, v.memberIds.find((id) => !agents.has(id))!, log);
       return;
     }
     const poll = await this.ctx.storage.get<CardPoll>(`poll:${m.id}`);
     if (!poll || !m.poll?.votes?.length) return;
-    const me = await this.me();
-    const picked = m.poll.votes.find((v) => v.memberIds.some((id) => id !== me));
+    const agents = await this.agentIds();
+    const picked = m.poll.votes.find((v) => v.memberIds.some((id) => !agents.has(id)));
     if (picked) await this.actOnVote(poll, picked.answerId, log);
   }
 
@@ -5735,11 +5843,19 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     return this.reviseCard(String(item.id), notes, who);
   }
 
-  async approveById(id: string, who: string): Promise<string> {
+  async approveById(id: string, who: string, memberId?: string): Promise<string> {
     const item = this.findItem(id.trim());
     if (!item) return `I can't find a card with ID \`${id}\`. Copy the ID from the card's last line.`;
     if (item.status === "promoted") return `Already dispatched: issue #${item.issue} in ${String(item.issue_repo ?? this.repo()).split("/")[1]}.`;
-    if (item.status === "spec") return "Its spec is waiting for approval in the card's thread: tap ✅ Approve there.";
+    if (item.status === "spec") {
+      // T17: a waiting spec approves from the one decision list too: same gate, same lane-owner check as the ✅.
+      const log: string[] = [];
+      const r = await this.approveSpec(String(item.id), memberId ?? who, log, who);
+      if (r === "gate-fail") return "🔴 The spec gate refused this spec, so it wasn't filed. Say `revise <ID>: <what to change>` or `skip <ID>`.";
+      if (r === "not-owner") return "⏸ Only the lane owner can approve this spec (LANE_OWNERS). It's still waiting.";
+      this.bridgeCache = null;
+      return `✅ Approved by ${who}: **${cell(String(item.title))}**. ${this.stateLine(String(item.id), log)}`;
+    }
     if (item.status !== "posted" && item.status !== "queued") return `That card is ${String(item.status)}, so it can't be dispatched.`;
     const log: string[] = [];
     this.ctx.storage.sql.exec("UPDATE items SET approved_by = ? WHERE id = ?", who, item.id);
@@ -5748,6 +5864,24 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     if (now.status === "spec") return `📝 ${who} asked to build **${cell(String(item.title))}**. The Spec writer drafted its spec in the card's thread; approve it there to file the issue.`;
     if (now.status === "promoted") return `✅ Approved by ${who}: **${cell(String(item.title))}** → issue #${now.issue} in ${String(now.issue_repo).split("/")[1]}. Status updates go to the card's thread.`;
     return `Not dispatched yet: ${log.join("; ") || "see the card's thread"}.`;
+  }
+
+  /**
+   * Everything waiting for a person, for the one decision list (T17, src/agent.ts renders it). Read-only. A card from a
+   * private Space or a DM shows only when asked for in that same Space, so a private save's title never reaches the team.
+   */
+  async decisions(askedIn: string): Promise<{ kind: "spec" | "card" | "review"; id: string; title: string; since: number | null; repo: string; lane: string | null; pr?: string }[]> {
+    const { spaces } = (await this.cached("spaces", () => this.harbor("GET", "/v1/spaces"))) as { spaces: { id: string; name: string; kind: string }[] };
+    // Shown: a card with no Space, one from this Space, or one from a Space known to be shared. An unknown Space stays hidden.
+    const shared = new Set(spaces.filter((x) => x.kind !== "direct" && !this.privateSpaceNames().includes(squash(x.name))).map((x) => x.id));
+    const q = (sql: string) => this.ctx.storage.sql.exec(sql).toArray().filter((r) => !r.space_id || r.space_id === askedIn || shared.has(String(r.space_id)));
+    const lane = (r: Record<string, unknown>) => { try { return (JSON.parse(String(r.card ?? "{}")) as { lane?: string }).lane ?? null; } catch { return null; } };
+    const row = (kind: "spec" | "card", r: Record<string, unknown>) => ({ kind, id: trackerId(String(r.id)), title: String(r.title ?? ""), since: Number(r.created_at) || null, repo: String(r.target_repo ?? this.repo()).split("/")[1]!, lane: lane(r) });
+    return [
+      ...q("SELECT * FROM items WHERE status = 'spec' ORDER BY created_at").map((r) => row("spec", r)),
+      ...q("SELECT * FROM items WHERE status = 'posted' ORDER BY wsjf DESC, created_at").map((r) => row("card", r)),
+      ...q("SELECT i.id, i.title, i.card, i.target_repo, i.space_id, p.pr, p.url, p.repo AS pr_repo, p.updated_at AS created_at FROM pulls p JOIN items i ON i.id = p.item_id WHERE p.state = 'open' ORDER BY p.updated_at").map((r) => ({ ...row("card", r), kind: "review" as const, repo: String(r.pr_repo).split("/")[1]!, pr: String(r.url) })),
+    ];
   }
 
   /** "@agent target <ID> <repo>": choose where a card builds, before its ✅. */
@@ -6613,6 +6747,75 @@ export function trainPost(member: TrainMember, issue: TrainIssue): string {
 export const trainKey = (repo: string, n: number) => `train:${repo.toLowerCase()}#${n}`;
 HARBOR_EOF
 
+cat > src/wake.ts <<'HARBOR_EOF'
+/**
+ * Wake on mention (runway 67, 88): an agent that waits in its own app is started the moment Harbor mentions it.
+ *
+ * Rowboat holds a mention as `pending` until the agent asks for it. Grok Bot can be started from outside: a routine with
+ * a Webhook trigger has an address and a key, and a POST with that key runs it. Harbor sends that POST for each mention
+ * Rowboat accepted, once per mention. The note names the thread and never what was said: the agent reads the thread
+ * through its own seat, so what it may see is still decided by Rowboat.
+ *
+ * Off until both Worker secrets are set (GROK_WAKE_URL, GROK_WAKE_KEY). Pure decisions and one fetch; IntakeBrain keeps the
+ * queue (src/inbox.ts, kind "mention"), so a failed wake waits, tries again, and ends in an alert.
+ */
+
+export type WakeEngine = "grok";
+export interface WakeEnv { GROK_WAKE_URL?: string; GROK_WAKE_KEY?: string }
+export interface WakeInvocation { id: string; agentId: string; state: string; conversation: { spaceId: string; threadRootId: string } }
+export interface WakeMember { id: string; displayName: string; ownerId?: string; agentKind?: string }
+export interface Wake { engine: WakeEngine; id: string; spaceId: string; threadRootId: string }
+
+/** The routine's address and key, or null when either is missing or the address is not a plain https one. */
+export function wakeTarget(env: WakeEnv, engine: WakeEngine): { url: string; key: string } | null {
+  if (engine !== "grok") return null;
+  const key = (env.GROK_WAKE_KEY ?? "").trim().replace(/^Bearer\s+/i, ""); // the app also copies the whole header
+  try {
+    const u = new URL((env.GROK_WAKE_URL ?? "").trim());
+    return u.protocol === "https:" && !u.username && !u.password && /^\S+$/.test(key) ? { url: u.href, key } : null;
+  } catch {
+    return null;
+  }
+}
+
+const isAgent = (m: WakeMember) => !!(m.ownerId || m.agentKind);
+
+/** Which mentions need a wake: accepted by Rowboat, not picked up yet, and for an agent that can be woken. */
+export function wakesFor(invocations: WakeInvocation[], members: WakeMember[]): Wake[] {
+  const grok = new Set(members.filter((m) => isAgent(m) && /\bgrok\b/i.test(m.displayName)).map((m) => m.id));
+  return (Array.isArray(invocations) ? invocations : [])
+    .filter((i) => i?.state === "pending" && grok.has(i.agentId) && !!i.conversation?.spaceId)
+    .map((i) => ({ engine: "grok" as const, id: i.id, spaceId: i.conversation.spaceId, threadRootId: i.conversation.threadRootId }));
+}
+
+/** The Space an MCP call posted in, or null when it isn't a post. The answer is a stream, so the call is what gets read. */
+export function mcpPostSpace(body: string): string | null {
+  try {
+    const parsed = JSON.parse(body) as unknown;
+    for (const m of Array.isArray(parsed) ? parsed : [parsed]) {
+      const c = m as { method?: string; params?: { name?: string; arguments?: { spaceId?: unknown } } };
+      if (c?.method === "tools/call" && c.params?.name === "post_message" && typeof c.params.arguments?.spaceId === "string") return c.params.arguments.spaceId;
+    }
+  } catch { /* not JSON: not a post */ }
+  return null;
+}
+
+/** Start the routine. Anything but 200 means no run started, and the reason is what a person can act on. */
+export async function sendWake(target: { url: string; key: string }, wake: Wake, link: string, send: (r: Request) => Promise<Response> = (r) => fetch(r)): Promise<void> {
+  const res = await send(new Request(target.url, {
+    method: "POST",
+    headers: { authorization: `Bearer ${target.key}`, "content-type": "application/json" },
+    body: JSON.stringify({ source: "harbor", event: "mention", invocationId: wake.id, spaceId: wake.spaceId, threadRootId: wake.threadRootId, link }),
+    redirect: "manual",
+    signal: AbortSignal.timeout(15_000),
+  }));
+  await res.body?.cancel().catch(() => {});
+  if (res.status === 200) return;
+  const why = res.status === 401 || res.status === 403 ? "the key is wrong (GROK_WAKE_KEY)" : res.status === 400 ? "the routine is switched off in Grok Bot" : res.status === 404 ? "the routine's address is wrong (GROK_WAKE_URL)" : "Grok Bot did not take it";
+  throw new Error(`${why}, HTTP ${res.status}`);
+}
+HARBOR_EOF
+
 cat > src/sprint-autopilot.ts <<'HARBOR_EOF'
 /**
  * 640T · Sprint autopilot (runway item 69) + 640P · Planning round (runway item 60)
@@ -7328,7 +7531,7 @@ export function formatClaims(result: ClaimRoundResult): string {
         const task = result.tasks.find((t) => t.id === c.taskId);
         const tag = task?.kind ?? "?";
         const role = task ? TAG_TO_ROLE[task.kind] : "?";
-        return `- **${c.engine}** ← \`${tag}\` (${role}) ${task?.title ?? c.taskId} · lane ${c.lane} · until +${Math.round((c.expiresAt - c.claimedAt) / 60_000)}m`;
+        return `- **${c.engine}** ← \`${tag}\` (${role}) ${task?.title ?? c.taskId} · lane ${c.lane} · ID \`${c.taskId}\` · until +${Math.round((c.expiresAt - c.claimedAt) / 60_000)}m`;
       })
     : ["- _(no live claims)_"];
   return [
@@ -7514,8 +7717,14 @@ export function autopilotTick(input: AutopilotTickInput): AutopilotAction {
 }
 
 /** One-line status for "@LLD Agent status" and /_intake/status. */
-export function autopilotStatusLine(round: PlanningRound | null, last?: { at: string; outcome: string } | null): string {
-  const base = `Sprint autopilot (${AUTOPILOT_VERSION}): loop cap ${LOOP_CAP}, stop at PR.`;
+export function autopilotStatusLine(
+  round: PlanningRound | null,
+  last?: { at: string; outcome: string } | null,
+  laneLimit?: number,
+): string {
+  // Harbor can only read its own lane limit. The sprint train's slots are the GitHub variable DISPATCH_CAP.
+  const slots = laneLimit ? ` Harbor lane limit ${laneLimit}. Sprint train slots: DISPATCH_CAP on GitHub (default 4).` : "";
+  const base = `Sprint autopilot (${AUTOPILOT_VERSION}): loop cap ${LOOP_CAP}, stop at PR.${slots}`;
   const tagBit = round?.tasks.length
     ? ` Split and tag (${SPLIT_AND_TAG_VERSION}): ${round.tasks.length} tagged (${TASK_TAGS.join("/")}).`
     : "";
@@ -7535,8 +7744,8 @@ export function autopilotStatusLine(round: PlanningRound | null, last?: { at: st
 
 /**
  * Group sprint:* items into ReadySprint rows. A group is ready when every story
- * is posted/approved/queued (waiting for a free slot / autopilot) and none are
- * promoted yet — the weekly proposal already landed them as ✅-able stories.
+ * is approved/queued by a person (waiting for a free slot / autopilot) and none
+ * are promoted yet. A `posted` story has no approval, so it starts nothing.
  */
 export function readySprintsFromItems(
   rows: { id: string; title: string; status: string; lane?: string; priority?: string }[],
@@ -7545,7 +7754,7 @@ export function readySprintsFromItems(
   const titles = new Map<string, string>();
   for (const r of rows) {
     if (!r.id.startsWith("sprint:")) continue;
-    if (!["posted", "approved", "queued"].includes(r.status)) continue;
+    if (!["approved", "queued"].includes(r.status)) continue;
     const parts = r.id.split(":");
     // sprint:WEEK:SESSION:N
     if (parts.length < 4) continue;
@@ -11215,7 +11424,7 @@ fi
 # ── 10. Deploy (secrets ship with the version, so the container never boots without DATABASE_URL) ──
 SECRETS_FILE="$(mktemp)"; chmod 600 "$SECRETS_FILE"; trap 'rm -f "$SECRETS_FILE"' EXIT
 node -e '
-  const keys = ["HARBOR_INTERNAL_KEY","HARBOR_INTEGRATION_KEY","BLOBS_S3_BUCKET","BLOBS_S3_ENDPOINT","BLOBS_S3_ACCESS_KEY_ID","BLOBS_S3_SECRET_ACCESS_KEY","AGENT_KEY","HUB_AGENT_KEY_CLAUDE","GEMINI_API_KEY","INTAKE_GH_TOKEN","X_CLIENT_SECRET","GOOGLE_SA_JSON","GITHUB_WEBHOOK_SECRET","CF_AIG_TOKEN","NTFY_TOPIC","NTFY_TOKEN","TELEGRAM_BOT_TOKEN","TELEGRAM_CHAT_ID","PUSHOVER_TOKEN","PUSHOVER_USER","ORBIT_APP_KEY","ORBIT_DATABASE_URL","OPEN_WEBUI_SECRET_KEY","OPEN_WEBUI_DATABASE_URL","OPEN_WEBUI_AI_KEY"];
+  const keys = ["HARBOR_INTERNAL_KEY","HARBOR_INTEGRATION_KEY","BLOBS_S3_BUCKET","BLOBS_S3_ENDPOINT","BLOBS_S3_ACCESS_KEY_ID","BLOBS_S3_SECRET_ACCESS_KEY","AGENT_KEY","HUB_AGENT_KEY_CLAUDE","GROK_WAKE_URL","GROK_WAKE_KEY","GEMINI_API_KEY","INTAKE_GH_TOKEN","X_CLIENT_SECRET","GOOGLE_SA_JSON","GITHUB_WEBHOOK_SECRET","CF_AIG_TOKEN","NTFY_TOPIC","NTFY_TOKEN","TELEGRAM_BOT_TOKEN","TELEGRAM_CHAT_ID","PUSHOVER_TOKEN","PUSHOVER_USER","ORBIT_APP_KEY","ORBIT_DATABASE_URL","OPEN_WEBUI_SECRET_KEY","OPEN_WEBUI_DATABASE_URL","OPEN_WEBUI_AI_KEY"];
   const out = { DATABASE_URL: process.env.NEON_POOLED_URL };
   for (const k of keys) if (process.env[k]) out[k] = process.env[k];
   // 639E: any MCP server token (MCP_TOKEN_ORBIT, MCP_TOKEN_GROKBOT, …) ships as a Worker secret.

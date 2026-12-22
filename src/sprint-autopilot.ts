@@ -712,7 +712,7 @@ export function formatClaims(result: ClaimRoundResult): string {
         const task = result.tasks.find((t) => t.id === c.taskId);
         const tag = task?.kind ?? "?";
         const role = task ? TAG_TO_ROLE[task.kind] : "?";
-        return `- **${c.engine}** ← \`${tag}\` (${role}) ${task?.title ?? c.taskId} · lane ${c.lane} · until +${Math.round((c.expiresAt - c.claimedAt) / 60_000)}m`;
+        return `- **${c.engine}** ← \`${tag}\` (${role}) ${task?.title ?? c.taskId} · lane ${c.lane} · ID \`${c.taskId}\` · until +${Math.round((c.expiresAt - c.claimedAt) / 60_000)}m`;
       })
     : ["- _(no live claims)_"];
   return [
@@ -898,8 +898,14 @@ export function autopilotTick(input: AutopilotTickInput): AutopilotAction {
 }
 
 /** One-line status for "@LLD Agent status" and /_intake/status. */
-export function autopilotStatusLine(round: PlanningRound | null, last?: { at: string; outcome: string } | null): string {
-  const base = `Sprint autopilot (${AUTOPILOT_VERSION}): loop cap ${LOOP_CAP}, stop at PR.`;
+export function autopilotStatusLine(
+  round: PlanningRound | null,
+  last?: { at: string; outcome: string } | null,
+  laneLimit?: number,
+): string {
+  // Harbor can only read its own lane limit. The sprint train's slots are the GitHub variable DISPATCH_CAP.
+  const slots = laneLimit ? ` Harbor lane limit ${laneLimit}. Sprint train slots: DISPATCH_CAP on GitHub (default 4).` : "";
+  const base = `Sprint autopilot (${AUTOPILOT_VERSION}): loop cap ${LOOP_CAP}, stop at PR.${slots}`;
   const tagBit = round?.tasks.length
     ? ` Split and tag (${SPLIT_AND_TAG_VERSION}): ${round.tasks.length} tagged (${TASK_TAGS.join("/")}).`
     : "";
@@ -919,8 +925,8 @@ export function autopilotStatusLine(round: PlanningRound | null, last?: { at: st
 
 /**
  * Group sprint:* items into ReadySprint rows. A group is ready when every story
- * is posted/approved/queued (waiting for a free slot / autopilot) and none are
- * promoted yet — the weekly proposal already landed them as ✅-able stories.
+ * is approved/queued by a person (waiting for a free slot / autopilot) and none
+ * are promoted yet. A `posted` story has no approval, so it starts nothing.
  */
 export function readySprintsFromItems(
   rows: { id: string; title: string; status: string; lane?: string; priority?: string }[],
@@ -929,7 +935,7 @@ export function readySprintsFromItems(
   const titles = new Map<string, string>();
   for (const r of rows) {
     if (!r.id.startsWith("sprint:")) continue;
-    if (!["posted", "approved", "queued"].includes(r.status)) continue;
+    if (!["approved", "queued"].includes(r.status)) continue;
     const parts = r.id.split(":");
     // sprint:WEEK:SESSION:N
     if (parts.length < 4) continue;
