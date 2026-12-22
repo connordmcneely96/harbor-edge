@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { claim, complete, drain, enqueue, ensureInbox, openCount, LEASE_MS, MAX_ATTEMPTS, type InboxSql } from "../src/inbox.ts";
+import { claim, complete, drain, enqueue, ensureInbox, openCount, LEASE_MS, MAX_ATTEMPTS, RETRY_MS, type InboxSql } from "../src/inbox.ts";
 
 const mk = (): InboxSql => {
   const db = new DatabaseSync(":memory:");
@@ -55,10 +55,38 @@ test("stop the worker mid-task: the next one finishes it once", async () => {
   assert.deepEqual(effects, ["w1 started k", "w2 finished k"]);
 });
 
-test("a failing task is freed, and gives up after MAX_ATTEMPTS", async () => {
+test("a failing task waits longer each time, then gives up once, out loud, and can be sent again", async () => {
   const sql = fresh();
   enqueue(sql, "train", "k", {}, 0);
-  for (let i = 0; i < MAX_ATTEMPTS + 2; i++) await drain(sql, "train", "w", async () => { throw new Error("boom"); }, () => i);
-  assert.equal(claim(sql, "train", "w", 1e9), null);
+  let t = 0, runs = 0;
+  const gone: string[] = [];
+  const go = () => drain(sql, "train", "w", async () => { runs++; throw new Error("boom"); }, () => t, async (r, why) => { gone.push(`${r.key}: ${why}`); });
+  await go();
+  assert.equal(runs, 1, "one try per pass, not all of them at once");
+  t = RETRY_MS - 1; await go();
+  assert.equal(runs, 1, "not before the wait is over");
+  for (let i = 0; i < 20; i++) { t = openCount(sql, "train", t).nextAt ?? t; await go(); }
+  assert.equal(runs, MAX_ATTEMPTS);
+  assert.ok(t >= 15 * 60_000, "rides out a deploy");
+  assert.deepEqual(gone, ["k: Error: boom"]);
   assert.equal(openCount(sql, "train").open, 0);
+  assert.equal(enqueue(sql, "train", "k", {}, t), true, "a given-up event can be sent again");
+  assert.equal(await drain(sql, "train", "w", async () => {}, () => t), 1);
+});
+
+test("a worker that crashes on every try is given up on, out loud", async () => {
+  const sql = fresh();
+  enqueue(sql, "train", "k", {}, 0);
+  let t = 0;
+  for (let i = 0; i < MAX_ATTEMPTS; i++) { assert.ok(claim(sql, "train", "w", t)); t += LEASE_MS; }
+  const gone: string[] = [];
+  await drain(sql, "train", "w", async () => {}, () => t, async (r) => { gone.push(r.key); });
+  assert.deepEqual(gone, ["k"]);
+});
+
+test("one failing task does not hold up the next", async () => {
+  const sql = fresh();
+  enqueue(sql, "train", "bad", {}, 0);
+  enqueue(sql, "train", "good", {}, 0);
+  assert.equal(await drain(sql, "train", "w", async (r) => { if (r.key === "bad") throw new Error("x"); }, () => 1), 1);
 });

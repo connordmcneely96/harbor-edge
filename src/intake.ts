@@ -2709,7 +2709,6 @@ export class IntakeBrain extends DurableObject<Env> {
   private async trainNote(repo: string, payload: Record<string, any>): Promise<string> {
     const hit = trainEngine(payload);
     if (!hit) return "not a train hand-off";
-    if (await this.paused()) return "paused";
     if (await this.ctx.storage.get(trainKey(repo, hit.issue.number))) return "already posted"; // posted before the inbox existed
     // T08: the event goes in the inbox (a repeat adds nothing); the alarm claims it, posts, and finishes it.
     if (!enqueue(this.ctx.storage.sql, "train", trainKey(repo, hit.issue.number), hit)) return "already queued";
@@ -2723,19 +2722,22 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /** Claim train rows and post each once. A crash mid-task leaves the claim to run out; the next alarm finishes it. */
   private async drainInbox(): Promise<void> {
+    if (await this.paused()) return; // rows wait untouched; resume sets the alarm
     const sql = this.ctx.storage.sql;
     prune(sql);
     await drain(sql, "train", crypto.randomUUID(), async (row: InboxRow) => {
-      if (await this.paused()) throw new Error("paused");
       const hit = JSON.parse(row.payload) as NonNullable<ReturnType<typeof trainEngine>>;
       const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: TrainMember[] };
       const member = engineMember(members, hit.engine);
       if (!member) throw new Error(`no agent member for ${hit.engine}`);
       await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: trainPost(member, hit.issue), actingMode: "direct" });
+    }, () => Date.now(), async (row, why) => {
+      const { engine, issue } = JSON.parse(row.payload) as NonNullable<ReturnType<typeof trainEngine>>;
+      await this.alert({ level: "high", title: `Hand-off not posted: #${issue.number}`, body: `Harbor could not hand ${issue.title} to ${engine}: ${why}. To try again, take the engine label off the issue and put it back.`, url: issue.url });
     });
     const { open, nextAt } = openCount(sql, "train");
     if (open && nextAt !== null) {
-      const at = Math.max(nextAt, Date.now() + 30_000), cur = await this.ctx.storage.getAlarm();
+      const at = Math.max(nextAt, Date.now() + 1_000), cur = await this.ctx.storage.getAlarm();
       if (cur === null || cur > at) await this.ctx.storage.setAlarm(at);
     }
   }
