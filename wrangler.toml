@@ -105,6 +105,7 @@ CF_ACCOUNT_ID = "__CF_ACCOUNT_ID__"
 #                           R2 via its S3 API, for uploads (optional; uploads are refused without it)
 #   AGENT_KEY               the group agent's rbk_ key (optional; agent off without it)
 #   HUB_AGENT_KEY_CLAUDE    640B: the Claude agent member's rbk_ key (optional; the hub's Claude seat is off without it)
+#   GROK_WAKE_URL / _KEY    the address and key of Grok Bot's webhook routine (optional; Harbor wakes Grok on a mention)
 #   GEMINI_API_KEY          use Gemini instead of Workers AI for the agent; required for intake
 #   GITHUB_WEBHOOK_SECRET   shared secret for the build repo's webhook to /_github/hook (status back to Rowboat)
 #   CF_AIG_TOKEN            AI Gateway token, so Gemini (public text only) also goes through the gateway (optional)

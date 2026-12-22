@@ -30,6 +30,7 @@ import { grokOnboardingRoute } from "./grok-onboarding";
 import { openWebUIRoute } from "./open-webui";
 import { appFor, appRoute, openWebUIAppUrl, OpenWebUIContainer, OrbitContainer } from "./apps";
 import { versionRoute } from "./_edge/version";
+import { mcpPostSpace, wakeTarget, type WakeInvocation } from "./wake";
 import { DOOR_PREFIX, doorKey, doorProbeResponse, doorRequest, doorResponse, isDoorDiscovery } from "./door";
 
 export { AgentBrain, IntakeBrain, OrbitContainer, OpenWebUIContainer };
@@ -73,6 +74,9 @@ export interface Env {
   AGENT_ORG?: string;
   // 640B: Claude's seat in the engine hub (src/hub.ts); off unless HUB_AGENT_KEY_CLAUDE is set (also needs INTAKE_GH_TOKEN)
   HUB_AGENT_KEY_CLAUDE?: string;
+  // Wake on mention (src/wake.ts): Grok Bot's webhook routine. Off unless both are set.
+  GROK_WAKE_URL?: string;
+  GROK_WAKE_KEY?: string;
   /** 640B: the repo a hub build goes to by default (must be in BUILD_REPOS or be INTAKE_GH_REPO). */
   HUB_CLAUDE_REPO?: string;
   /** 640U: repos whose builder reads the billing label, so an admin may pick API key there (comma-separated). */
@@ -294,13 +298,20 @@ const worker = {
       request.method === "POST" && (url.pathname === "/mcp" || /^\/v1\/spaces\/[^/]+\/messages$/.test(url.pathname));
     if (mayMention && env.AGENT_KEY && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       const posted = url.pathname !== "/mcp" ? ((await request.clone().json().catch(() => null)) as { threadRoot?: string } | null) : null;
+      const wakes = !!wakeTarget(env, "grok");
+      const mcpSpace = wakes && !posted ? mcpPostSpace(await request.clone().text().catch(() => "")) : null;
       const response = await proxyToHarbor(request, env, url);
       if (response.ok) ctx.waitUntil(env.AGENT_BRAIN.get(env.AGENT_BRAIN.idFromName("brain")).kick().catch(() => {}));
       // 640B: the same post may have mentioned Claude, whose connector lives in IntakeBrain.
       if (response.ok && env.HUB_AGENT_KEY_CLAUDE) ctx.waitUntil(env.INTAKE.get(env.INTAKE.idFromName("intake")).hubKick().catch(() => {}));
+      // An agent mentioned here is woken in its own app (src/wake.ts). A post's answer lists who it reached; an MCP
+      // answer is a stream, so intake asks Rowboat about that Space instead.
+      if (response.ok && mcpSpace) ctx.waitUntil(env.INTAKE.get(env.INTAKE.idFromName("intake")).wakeSpace(mcpSpace).catch(() => {}));
       if (response.ok && posted) {
         const spaceId = url.pathname.split("/")[3]!;
-        const authorId = ((await response.clone().json().catch(() => null)) as { message?: { author?: { memberId?: string } } } | null)?.message?.author?.memberId;
+        const answer = (await response.clone().json().catch(() => null)) as { message?: { author?: { memberId?: string } }; invocations?: WakeInvocation[] } | null;
+        const authorId = answer?.message?.author?.memberId;
+        if (wakes && answer?.invocations?.length) ctx.waitUntil(env.INTAKE.get(env.INTAKE.idFromName("intake")).wakeFor(answer.invocations).catch(() => {}));
         ctx.waitUntil(activity(request, env, url, { kind: "message", spaceId, reply: !!posted.threadRoot, ...(authorId ? { authorId } : {}) }));
       }
       return response;
