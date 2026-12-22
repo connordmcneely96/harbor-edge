@@ -106,7 +106,7 @@ const FALSE_WORDS = new Set(["", "no", "n", "false", "0", "-", "—", "–"]);
 /** yes/no flag, or null when the cell cannot be read as one. */
 function flag(v: unknown): boolean | null {
   if (typeof v === "boolean") return v;
-  if (v === undefined || v === null) return false;
+  if (v === undefined || v === null) return null; // not said is not "no": the row is reported instead
   if (typeof v === "number") return v === 1 ? true : v === 0 ? false : null;
   if (typeof v !== "string") return null;
   const s = v.trim().toLowerCase();
@@ -166,6 +166,12 @@ function toTable(input: AtlasInput): { header: unknown[] | null; data: unknown[]
   return { header: null, data: [...input], problems: ["the first row is not a header or a row"] };
 }
 
+const HELD = /^held\b/i;
+const CARE = /^care[\s_-]?list\b/i;
+
+/** One spelling per link, to spot the same link in two rows. */
+const linkKey = (link: string): string => link.trim().toLowerCase().replace(/^https?:\/\/(www\.)?/, "").replace(/#.*$/, "").replace(/\/+$/, "");
+
 function readRow(raw: unknown, columns: Map<AtlasField, unknown>, n: number, width: number | null): AtlasRow | UnreadableRow {
   const reasons: string[] = [];
   const get = (f: AtlasField): unknown => {
@@ -208,9 +214,9 @@ function readRow(raw: unknown, columns: Map<AtlasField, unknown>, n: number, wid
   if (reasons.length) return { row: n, reasons };
   return {
     id, title, link, section, phase, licence,
-    // A licence word of "Held" marks the row Held too, so it can never come back for a phase.
-    held: held! || /^held$/i.test(licence),
-    careList: care!,
+    // The Atlas also marks a row by its section or licence word, so either one counts, whatever the flag says.
+    held: held! || HELD.test(licence) || HELD.test(section),
+    careList: care! || CARE.test(licence) || CARE.test(section),
     row: n,
   };
 }
@@ -266,14 +272,15 @@ export function atlasForPhase(input: AtlasInput | AtlasTable, phase: string): At
   if (!want) problems.push("no phase was named");
 
   const inPhase = want ? table.rows.filter((r) => samePhase(r.phase, want)) : [];
-  const rows = inPhase.filter((r) => !r.held && !r.careList);
-  const excluded = inPhase
-    .filter((r) => r.held || r.careList)
-    .map((r) => ({
-      row: r.row,
-      id: r.id,
-      why: [...(r.held ? ["held" as const] : []), ...(r.careList ? ["care list" as const] : [])],
-    }));
+  // A link that is Held or on the care list in any row, in any phase, stays out everywhere.
+  const heldLinks = new Set(table.rows.filter((r) => r.held).map((r) => linkKey(r.link)));
+  const careLinks = new Set(table.rows.filter((r) => r.careList).map((r) => linkKey(r.link)));
+  const why = (r: AtlasRow): ("held" | "care list")[] => [
+    ...(heldLinks.has(linkKey(r.link)) ? ["held" as const] : []),
+    ...(careLinks.has(linkKey(r.link)) ? ["care list" as const] : []),
+  ];
+  const rows = inPhase.filter((r) => !why(r).length);
+  const excluded = inPhase.filter((r) => why(r).length).map((r) => ({ row: r.row, id: r.id, why: why(r) }));
   const otherPhases = want ? table.rows.length - inPhase.length : table.rows.length;
 
   return {

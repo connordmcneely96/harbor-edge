@@ -157,3 +157,21 @@ describe("atlas table", () => {
     assert.equal(TABLE, copy);
   });
 });
+
+describe("a Held or care-list link never slips through", () => {
+  const head = "| id | title | link | section | phase | licence | held | care list |\n|--|--|--|--|--|--|--|--|\n";
+  test("the section marks a row, even with blank flags", () => {
+    const r = atlasForPhase(`${head}| 1 | a | https://x.test/a | Held | P1 | MIT | | |\n| 2 | b | https://x.test/b | Care list | P1 | MIT | | |`, "P1");
+    assert.deepEqual(r.links, []);
+    assert.deepEqual(r.excluded.map((e) => e.why), [["held"], ["care list"]]);
+  });
+  test("the same link Held in another row or phase stays out", () => {
+    const r = atlasForPhase(`${head}| 1 | a | https://x.test/a | s | P1 | MIT | no | no |\n| 2 | a | https://www.x.test/a/ | s | P2 | MIT | yes | no |`, "P1");
+    assert.deepEqual(r.links, []);
+  });
+  test("a row that does not say whether it is Held is reported, not returned", () => {
+    const r = atlasForPhase([{ id: "1", title: "a", link: "https://x.test/a", phase: "P1" }, { id: "2", title: "b", link: "https://x.test/b", phase: "P1", held: "no", careList: "no" }], "P1");
+    assert.deepEqual(r.links, ["https://x.test/b"]);
+    assert.equal(r.counts.unreadable, 1);
+  });
+});
