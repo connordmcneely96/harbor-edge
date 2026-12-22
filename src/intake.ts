@@ -45,6 +45,7 @@
  * proposal use Workers AI through AI Gateway, so our plan never reaches a free tier
  * that trains on prompts. Each agent has a weekly spend cap (AGENT_WEEKLY_USD).
  */
+import { engineMember, trainEngine, trainKey, trainPost, type TrainMember } from "./train";
 import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
 import type { Env } from "./worker";
@@ -2675,6 +2676,8 @@ export class IntakeBrain extends DurableObject<Env> {
       return "ok";
     }
 
+    if (event === "issues" && payload.action === "labeled") return this.trainNote(repo, payload);
+
     if (event === "issues" && payload.action === "closed") {
       const issue = payload.issue as { number: number; html_url: string; state_reason?: string | null };
       const item = byIssue(issue.number);
@@ -2685,6 +2688,27 @@ export class IntakeBrain extends DurableObject<Env> {
       return "ok";
     }
     return "ignored";
+  }
+
+  /** T01 (src/train.ts): a train issue turned `building` with a grok/gemini engine label → one mention in the team Space. */
+  private async trainNote(repo: string, payload: Record<string, any>): Promise<string> {
+    const hit = trainEngine(payload);
+    if (!hit) return "not a train hand-off";
+    if (await this.paused()) return "paused";
+    const key = trainKey(repo, hit.issue.number);
+    if (await this.ctx.storage.get(key)) return "already posted";
+    await this.ctx.storage.put(key, Date.now()); // claim first: a repeat can't post twice
+    try {
+      const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: TrainMember[] };
+      const member = engineMember(members, hit.engine);
+      if (!member) throw new Error(`no agent member for ${hit.engine}`);
+      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: trainPost(member, hit.issue), actingMode: "direct" });
+      return "posted";
+    } catch (err) {
+      await this.ctx.storage.delete(key);
+      console.error(JSON.stringify({ msg: "train post failed", error: String(err).slice(0, 200) }));
+      return "failed";
+    }
   }
 
   // ── notebook bridge: Gemini / NotebookLM (635A anchor) ─────────────────────
