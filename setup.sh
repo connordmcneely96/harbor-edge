@@ -1952,7 +1952,7 @@ cat > src/intake.ts <<'HARBOR_EOF'
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
 import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
-import { needsHumanAlert, needsHumanCard, needsHumanKey, stallAlert, stallKey, stalledBuilds } from "./stall";
+import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
 import { engineMember, handoffBlock, trainEngine, trainKey, trainPost, type TrainMember } from "./train";
 import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
@@ -4587,6 +4587,9 @@ export class IntakeBrain extends DurableObject<Env> {
     const repo = String(payload.repository?.full_name ?? "");
     if (!this.buildRepos().includes(repo)) return "other repo";
 
+    // T13: Harbor's alarm can sleep for a day, but the dispatcher's run ends here twice an hour, so the stall check rides on that.
+    if (event === "workflow_run") await this.stallSweep().catch((err) => console.error(JSON.stringify({ msg: "stall sweep failed", error: String(err).slice(0, 200) })));
+
     const byIssue = (n: number) => this.ctx.storage.sql.exec("SELECT * FROM items WHERE issue = ? AND issue_repo = ?", n, repo).toArray()[0];
     const tell = async (item: Record<string, unknown> | undefined, text: string) => {
       if (item?.space_id && item.root_id) await this.say(String(item.space_id), String(item.root_id), `${text} · ID \`${shortId(String(item.id))}\``);
@@ -4675,8 +4678,7 @@ export class IntakeBrain extends DurableObject<Env> {
 
     if (event === "issues" && payload.action === "labeled") {
       const card = needsHumanCard(payload); // T13 (src/stall.ts): the dispatcher's needs-human label, read not counted
-      if (card && !(await this.ctx.storage.get(needsHumanKey(repo, card.number)))) {
-        await this.ctx.storage.put(needsHumanKey(repo, card.number), Date.now());
+      if (card) { // a redelivered webhook was dropped above, so each time it lands here is news
         await this.alert(needsHumanAlert(card)).catch(() => []);
         return "needs-human";
       }
@@ -4695,15 +4697,22 @@ export class IntakeBrain extends DurableObject<Env> {
     return "ignored";
   }
 
-  /** T13 (src/stall.ts): a `building` issue with no news raises one alert per stall. */
+  /** T13 (src/stall.ts): a `building` issue with no news and no open pull request raises one alert per stall, in every build repo. */
   private async stallSweep(): Promise<void> {
-    const repo = this.env.INTAKE_GH_REPO || "connordmcneely96/Nexus-Prime-AI-OS";
-    const issues = (await this.gh("GET", `/repos/${repo}/issues?state=open&labels=building&per_page=50`)) as Array<Record<string, any>>;
-    for (const i of stalledBuilds(issues, Date.now())) {
-      const key = stallKey(repo, i);
-      if (await this.ctx.storage.get(key)) continue;
-      await this.ctx.storage.put(key, Date.now());
-      await this.alert(stallAlert(i, Date.now())).catch(() => []);
+    if ((await this.paused()) || Date.now() - ((await this.ctx.storage.get<number>("stall:last")) ?? 0) < SWEEP_EVERY_MS) return;
+    await this.ctx.storage.put("stall:last", Date.now());
+    for (const repo of this.buildRepos()) {
+      // A list that can't be read is not an empty list: skip the repo rather than alert on a guess.
+      const issues = (await this.gh("GET", `/repos/${repo}/issues?state=open&labels=building&per_page=50`).catch(() => null)) as Array<Record<string, any>> | null;
+      if (!issues?.length) continue;
+      const pulls = (await this.gh("GET", `/repos/${repo}/pulls?state=open&per_page=100`).catch(() => null)) as Array<Record<string, any>> | null;
+      if (!pulls) continue;
+      for (const i of stalledBuilds(issues, Date.now(), issuesWithPull(pulls))) {
+        const key = stallKey(repo, i);
+        if (await this.ctx.storage.get(key)) continue;
+        await this.ctx.storage.put(key, Date.now());
+        await this.alert(stallAlert(i, Date.now())).catch(() => []);
+      }
     }
   }
 
@@ -6351,6 +6360,10 @@ cat > src/stall.ts <<'HARBOR_EOF'
  */
 
 export const STALL_MS = 3 * 60 * 60 * 1000; // a `building` issue quiet this long is stalled
+/** Grok and Gemini work on their own clock, and Grok does not check at night, so they get longer. */
+export const STALL_SLOW_MS = 12 * 60 * 60 * 1000;
+/** How often the sweep may run: it rides on webhooks, which can come many times a minute. */
+export const SWEEP_EVERY_MS = 20 * 60 * 1000;
 
 export interface StallIssue { number: number; title: string; url: string; updatedAt: string }
 
@@ -6361,14 +6374,25 @@ const toIssue = (i: Record<string, any>): StallIssue => ({
   number: i.number, title: String(i.title ?? ""), url: String(i.html_url ?? ""), updatedAt: String(i.updated_at ?? ""),
 });
 
-/** Open issues (not PRs) labelled `building`, not `needs-human`, with no news for `quietMs`. */
-export function stalledBuilds(issues: Array<Record<string, any>>, now: number, quietMs = STALL_MS): StallIssue[] {
+/** Issue numbers that already have an open pull request. Those wait for a person's merge, so they are not stalled. */
+export function issuesWithPull(pulls: Array<Record<string, any>>): Set<number> {
+  const out = new Set<number>();
+  for (const p of Array.isArray(pulls) ? pulls : []) {
+    for (const m of String(p?.body ?? "").matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)/gi)) out.add(Number(m[1]));
+    const branch = String(p?.head?.ref ?? "").match(/issue-(\d+)/);
+    if (branch) out.add(Number(branch[1]));
+  }
+  return out;
+}
+
+/** Open issues (not PRs) labelled `building`, not `needs-human` and with no open pull request, quiet for too long. */
+export function stalledBuilds(issues: Array<Record<string, any>>, now: number, inReview: Set<number> = new Set()): StallIssue[] {
   return (Array.isArray(issues) ? issues : []).filter((i) => {
-    if (!i || typeof i.number !== "number" || i.pull_request || (i.state && i.state !== "open")) return false;
+    if (!i || typeof i.number !== "number" || i.pull_request || (i.state && i.state !== "open") || inReview.has(i.number)) return false;
     const names = labelNames(i.labels);
     if (!names.includes("building") || names.includes("needs-human")) return false; // needs-human is its own card
     const at = Date.parse(String(i.updated_at ?? ""));
-    return Number.isFinite(at) && now - at >= quietMs;
+    return Number.isFinite(at) && now - at >= (names.includes("engine:grok") || names.includes("engine:gemini") ? STALL_SLOW_MS : STALL_MS);
   }).map(toIssue);
 }
 
@@ -6382,8 +6406,6 @@ export function needsHumanCard(payload: Record<string, any>): StallIssue | null 
 
 /** One alert per stall: the key holds the issue's last-update time, so fresh news starts a new stall. */
 export const stallKey = (repo: string, i: StallIssue) => `stall:${repo.toLowerCase()}#${i.number}@${i.updatedAt}`;
-/** One card per issue: needs-human is read from the label, not counted. */
-export const needsHumanKey = (repo: string, n: number) => `needs-human:${repo.toLowerCase()}#${n}`;
 
 const oneLine = (s: string) => s.replace(/\s+/g, " ").trim();
 
@@ -6393,7 +6415,7 @@ export function stallAlert(i: StallIssue, now: number) {
 }
 
 export function needsHumanAlert(i: StallIssue) {
-  return { level: "high" as const, title: `Needs a person: #${i.number}`, body: `${oneLine(i.title)} failed twice and left the queue. Remove needs-human and add ready to try again.`, url: i.url };
+  return { level: "high" as const, title: `Needs a person: #${i.number}`, body: `${oneLine(i.title)} left the queue. The reason is on the issue. Remove needs-human and add ready to try again.`, url: i.url };
 }
 HARBOR_EOF
 cat > src/train.ts <<'HARBOR_EOF'
