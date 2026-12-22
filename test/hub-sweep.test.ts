@@ -121,3 +121,23 @@ test("a mention of Grok wakes its routine once, and a routine that is off ends i
     assert.equal(sent.length, before, "nothing is woken while Harbor is paused");
   } finally { globalThis.fetch = real; Date.now = now; }
 });
+
+test("an agent's ✅ or tap is not an approval; a person's is", async () => {
+  const { b } = brain();
+  b.me = async () => "lld";
+  b.harbor = async () => ({ members: [{ id: "u1", displayName: "Connor" }, { id: "g", displayName: "Chief of Staff - Grok", ownerId: "u1" }, { id: "lld", displayName: "LLD Agent", ownerId: "u1" }] });
+  const msg = (ids: string[]) => ({ id: "m", body: "", offset: 1, author: { memberId: "lld" }, reactions: [{ emoji: "✅", memberIds: ids }], poll: { votes: [{ answerId: 1, memberIds: ids }] } });
+  assert.equal(await b.approvedByPerson(msg(["g", "lld"])), false);
+  assert.equal(await b.votedByPerson(msg(["g"]), 1), false);
+  assert.equal(await b.personVoter(msg(["g", "u1"]), 1), "u1");
+  assert.equal(await b.approvedByPerson(msg(["g", "u1"])), true);
+});
+
+test("the decision list keeps a private Space's cards in that Space, and hides one it can't place", async () => {
+  const { b } = brain();
+  b.env.PRIVATE_SPACES = "connors-space";
+  b.harbor = async () => ({ spaces: [{ id: "team", name: "team", kind: "shared" }, { id: "mine", name: "Connor's Space", kind: "shared" }, { id: "dm", name: "", kind: "direct" }] });
+  for (const [id, space] of [["a", "team"], ["b", "mine"], ["c", "dm"], ["d", "gone"]]) b.ctx.storage.sql.exec("INSERT INTO items (id, title, status, created_at, space_id) VALUES (?,?,'posted',1,?)", id, `card ${id}`, space);
+  assert.deepEqual((await b.decisions("team")).map((d: { title: string }) => d.title), ["card a"]);
+  assert.deepEqual((await b.decisions("mine")).map((d: { title: string }) => d.title).sort(), ["card a", "card b"]);
+});
