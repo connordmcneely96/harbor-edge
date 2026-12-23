@@ -26,7 +26,7 @@ test("the words that open the list; approve by ID is unchanged", () => {
 });
 
 test("what only a person may say: approving, skipping, choosing a repo, starting work", () => {
-  for (const w of ["approve H-AAAAAA", "skip H-AAAAAA", "target H-AAAAAA harbor-edge", "connect sprints", "build this in harbor-edge", "approve both", "skip this", "resume", "run intake"]) assert.equal(decides("chat", w), true, w);
+  for (const w of ["approve H-AAAAAA", "skip H-AAAAAA", "target H-AAAAAA harbor-edge", "connect sprints", "build this in harbor-edge", "approve both", "skip this", "resume", "run intake", "reassign idea:1:code grok"]) assert.equal(decides("chat", w), true, w);
   for (const w of ["decisions", "status", "pause", "repos", "trace H-AAAAAA", "revise: shorter", "what does the hub do?"]) assert.equal(decides("chat", w), false, w);
   for (const a of ["build", "skip", "run", "resume"]) assert.equal(decides(a, ""), true, a);
   for (const a of ["status", "pause", "repos"]) assert.equal(decides(a, ""), false, a);
