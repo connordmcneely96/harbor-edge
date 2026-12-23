@@ -33,9 +33,13 @@ export function trainEngine(payload: Record<string, any>): { engine: TrainEngine
   return { engine: engines[0]!, issue: { number: issue.number, title: String(issue.title ?? ""), url: String(issue.html_url ?? "") } };
 }
 
-/** The agent member for an engine: a member whose name contains it (never a person). */
+/**
+ * The agent member that builds for an engine: a member whose name contains it (never a person). Gemini has two seats. The
+ * Gemini app researches and answers but can't open a repo (23 Dec, #158), so builds go to the Antigravity member when there is one.
+ */
 export function engineMember(members: TrainMember[], engine: TrainEngine): TrainMember | null {
-  return members.find((m) => m.kind !== "person" && m.kind !== "human" && m.displayName.toLowerCase().includes(engine)) ?? null;
+  const named = (name: string) => members.find((m) => m.kind !== "person" && m.kind !== "human" && m.displayName.toLowerCase().includes(name)) ?? null;
+  return (engine === "gemini" ? named("antigravity") : null) ?? named(engine);
 }
 
 /**
