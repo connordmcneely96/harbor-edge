@@ -6,18 +6,27 @@
  * Rowboat accepted, once per mention. The note names the thread and never what was said: the agent reads the thread
  * through its own seat, so what it may see is still decided by Rowboat.
  *
- * Off until both Worker secrets are set (GROK_WAKE_URL, GROK_WAKE_KEY). Pure decisions and one fetch; IntakeBrain keeps the
+ * Gemini has no address to call. Its tasks can start when an email arrives that matches a Gmail filter, so for Gemini the
+ * wake is a short email from Harbor's own domain to the inbox Gemini watches: the same IDs and link, never the words.
+ *
+ * Each is off until its Worker secrets are set (GROK_WAKE_URL and GROK_WAKE_KEY; GEMINI_WAKE_EMAIL). Pure decisions and one fetch; IntakeBrain keeps the
  * queue (src/inbox.ts, kind "mention"), so a failed wake waits, tries again, and ends in an alert.
  */
 
-export type WakeEngine = "grok";
-export interface WakeEnv { GROK_WAKE_URL?: string; GROK_WAKE_KEY?: string }
+export type WakeEngine = "grok" | "gemini";
+/** Cloudflare's send_email binding (setup.sh adds it only when GEMINI_WAKE_EMAIL is set). */
+export interface MailBinding { send(m: { from: { email: string; name: string }; to: string; subject: string; text: string }): Promise<unknown> }
+export interface WakeEnv { GROK_WAKE_URL?: string; GROK_WAKE_KEY?: string; GEMINI_WAKE_EMAIL?: string; WAKE_FROM?: string; WAKE_MAIL?: MailBinding }
+export const WAKE_ENGINES: WakeEngine[] = ["grok", "gemini"];
+export const WAKE_NAME: Record<WakeEngine, string> = { grok: "Grok", gemini: "Gemini" };
+export const WAKE_SUBJECT = "Harbor wake: Gemini has a mention waiting";
+const ADDRESS = /^[^\s@<>,;"]+@[^\s@<>,;"]+\.[^\s@<>,;"]+$/;
 export interface WakeInvocation { id: string; agentId: string; state: string; conversation: { spaceId: string; threadRootId: string } }
 export interface WakeMember { id: string; displayName: string; ownerId?: string; agentKind?: string }
 export interface Wake { engine: WakeEngine; id: string; spaceId: string; threadRootId: string }
 
 /** The routine's address and key, or null when either is missing or the address is not a plain https one. */
-export function wakeTarget(env: WakeEnv, engine: WakeEngine): { url: string; key: string } | null {
+export function wakeTarget(env: WakeEnv, engine: "grok"): { url: string; key: string } | null {
   if (engine !== "grok") return null;
   const key = (env.GROK_WAKE_KEY ?? "").trim().replace(/^Bearer\s+/i, ""); // the app also copies the whole header
   try {
@@ -28,14 +37,27 @@ export function wakeTarget(env: WakeEnv, engine: WakeEngine): { url: string; key
   }
 }
 
+/** Where Gemini's wake email goes, or null when a piece is missing. */
+export function mailTarget(env: WakeEnv): { mail: MailBinding; from: string; to: string } | null {
+  const to = (env.GEMINI_WAKE_EMAIL ?? "").trim(), from = (env.WAKE_FROM ?? "").trim();
+  return env.WAKE_MAIL && ADDRESS.test(to) && ADDRESS.test(from) ? { mail: env.WAKE_MAIL, from, to } : null;
+}
+
+export const canWake = (env: WakeEnv, engine: WakeEngine): boolean => !!(engine === "grok" ? wakeTarget(env, "grok") : mailTarget(env));
+export const anyWake = (env: WakeEnv): boolean => WAKE_ENGINES.some((e) => canWake(env, e));
+
 const isAgent = (m: WakeMember) => !!(m.ownerId || m.agentKind);
 
 /** Which mentions need a wake: accepted by Rowboat, not picked up yet, and for an agent that can be woken. */
 export function wakesFor(invocations: WakeInvocation[], members: WakeMember[]): Wake[] {
-  const grok = new Set(members.filter((m) => isAgent(m) && /\bgrok\b/i.test(m.displayName)).map((m) => m.id));
+  const engineOf = new Map<string, WakeEngine>();
+  for (const m of members) {
+    const engine = isAgent(m) ? WAKE_ENGINES.find((e) => new RegExp(`\\b${e}\\b`, "i").test(m.displayName)) : undefined;
+    if (engine) engineOf.set(m.id, engine);
+  }
   return (Array.isArray(invocations) ? invocations : [])
-    .filter((i) => i?.state === "pending" && grok.has(i.agentId) && !!i.conversation?.spaceId)
-    .map((i) => ({ engine: "grok" as const, id: i.id, spaceId: i.conversation.spaceId, threadRootId: i.conversation.threadRootId }));
+    .filter((i) => i?.state === "pending" && engineOf.has(i.agentId) && !!i.conversation?.spaceId)
+    .map((i) => ({ engine: engineOf.get(i.agentId)!, id: i.id, spaceId: i.conversation.spaceId, threadRootId: i.conversation.threadRootId }));
 }
 
 /** The Space an MCP call posted in, or null when it isn't a post. The answer is a stream, so the call is what gets read. */
@@ -63,4 +85,18 @@ export async function sendWake(target: { url: string; key: string }, wake: Wake,
   if (res.status === 200) return;
   const why = res.status === 401 || res.status === 403 ? "the key is wrong (GROK_WAKE_KEY)" : res.status === 400 ? "the routine is switched off in Grok Bot" : res.status === 404 ? "the routine's address is wrong (GROK_WAKE_URL)" : "Grok Bot did not take it";
   throw new Error(`${why}, HTTP ${res.status}`);
+}
+
+/** Email Gemini's inbox. The task that watches for it holds the instructions; the email only says where to look. */
+export async function sendWakeMail(target: { mail: MailBinding; from: string; to: string }, wake: Wake, link: string): Promise<void> {
+  const text = ["A mention is waiting for the Gemini Agent in Harbor.", "", `spaceId: ${wake.spaceId}`, `threadRootId: ${wake.threadRootId}`, `invocationId: ${wake.id}`, `link: ${link}`].join("\n");
+  try {
+    await target.mail.send({ from: { email: target.from, name: "Harbor" }, to: target.to, subject: WAKE_SUBJECT, text });
+  } catch (err) {
+    const code = String((err as { code?: unknown })?.code ?? "");
+    const why = /^E_SENDER_DOMAIN|^E_EMAIL_SENDING_NOT_READY|^E_SENDER_NOT/.test(code) ? "Harbor's domain is not set up for sending yet (Cloudflare, Email Sending, Onboard Domain)"
+      : /^E_RECIPIENT_(PLAN|NOT)/.test(code) ? "Gemini's inbox is not verified (Cloudflare, Email Routing, Destination addresses)"
+      : "the wake email was not sent";
+    throw new Error(`${why}${code ? `, ${code}` : ""}`); // never the address
+  }
 }

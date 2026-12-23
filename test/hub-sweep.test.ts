@@ -122,6 +122,20 @@ test("a mention of Grok wakes its routine once, and a routine that is off ends i
   } finally { globalThis.fetch = real; Date.now = now; }
 });
 
+test("a mention of Gemini sends one email, and status shows both engines", async () => {
+  const { b, seen } = brain();
+  const mails: any[] = [];
+  Object.assign(b.env, { GEMINI_WAKE_EMAIL: "me@x.test", WAKE_FROM: "harbor@x.test", WAKE_MAIL: { send: async (m: unknown) => void mails.push(m) } });
+  b.harbor = async () => ({ members: [{ id: "gem", displayName: "Gemini Agent", ownerId: "u" }, { id: "g", displayName: "Chief of Staff - Grok", ownerId: "u" }] });
+  const mention = (id: string, agentId: string) => ({ id, agentId, state: "pending", conversation: { spaceId: "s", threadRootId: "root" } });
+  assert.equal(await b.wakeFor([mention("i1", "gem"), mention("i2", "g")]), 1, "Grok has no secrets here, so nothing is queued for it");
+  await b.drainInbox();
+  await b.drainInbox();
+  assert.equal(mails.length, 1);
+  assert.equal(seen.alerts.length, 0);
+  assert.match(await b.wakeLine(), /Grok wake: off[\s\S]*Gemini wake: on, last .* emailed Gemini/);
+});
+
 test("an agent's ✅ or tap is not an approval; a person's is", async () => {
   const { b } = brain();
   b.me = async () => "lld";

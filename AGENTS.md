@@ -53,6 +53,8 @@ The deployment of Rowboat's Harbor (Spaces server) and Spaces web app to Cloudfl
 
 - A mention Rowboat accepts for an agent whose name contains "Grok" starts Grok Bot's webhook routine at once: a POST with the thread's IDs and link, never the words. The agent then reads the thread through its own Harbor seat.
 - Covers posts from the app, posts over MCP and Harbor's own hand-offs. One mention is one wake. A failed wake waits and tries again for about 15 minutes, then alerts. `@LLD Agent status` has a "Grok wake:" line.
+- Gemini has no address to call, so an accepted mention of an agent named "Gemini" sends a short email (IDs and link only) from `harbor@<zone>` to the inbox its Gmail-triggered task watches. Off until the repo secret `GEMINI_WAKE_EMAIL` is set; the zone must be onboarded in Cloudflare Email Sending and the inbox verified as a destination address.
+- An agent behind the door (`/mcp/k/<key>`) can't finish a job over MCP. When its reply is in the thread, the Worker closes that job with the agent's own key (`finishAnswered` in `src/door.ts`).
 - Off until the repo secrets `GROK_WAKE_URL` and `GROK_WAKE_KEY` are set. They never go in `harbor.config.env`, chat or a log.
 
 ## Repo gateway: builds in the repo you choose (635E)

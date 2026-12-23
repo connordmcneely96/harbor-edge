@@ -2,7 +2,7 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { mcpPostSpace, sendWake, wakeTarget, wakesFor } from "../src/wake.ts";
+import { WAKE_SUBJECT, canWake, mailTarget, mcpPostSpace, sendWake, sendWakeMail, wakeTarget, wakesFor } from "../src/wake.ts";
 import worker from "../src/worker.ts";
 
 const URL_ = "https://api2.cursor.sh/automations/webhook/r1";
@@ -62,7 +62,7 @@ describe("the gateway", () => {
   };
   test("secrets reach the Worker from the deploy, never from the config file", () => {
     const deploy = readFileSync(".github/workflows/deploy.yml", "utf8"), setup = readFileSync("setup.sh", "utf8");
-    for (const k of ["GROK_WAKE_URL", "GROK_WAKE_KEY"]) {
+    for (const k of ["GROK_WAKE_URL", "GROK_WAKE_KEY", "GEMINI_WAKE_EMAIL"]) {
       assert.ok(deploy.includes(`${k}: \${{ secrets.${k} }}`));
       assert.match(setup, new RegExp(`const keys = \\[[^\\]]*"${k}"`));
       assert.doesNotMatch(readFileSync("harbor.config.env", "utf8"), new RegExp(`^${k}=`, "m"));
@@ -84,5 +84,33 @@ describe("the gateway", () => {
     const body = { message: {}, invocations: [inv("1", "g")] };
     assert.equal((await run("/v1/spaces/s1/messages", {}, Response.json(body, { status: 403 }))).calls.some(([k]) => /^wake/.test(k)), false);
     assert.equal((await run("/v1/spaces/s1/messages", {}, Response.json(body), { GROK_WAKE_KEY: "" })).calls.some(([k]) => /^wake/.test(k)), false);
+  });
+});
+
+describe("Gemini's wake: an email to the inbox its task watches", () => {
+  const wake = { engine: "gemini" as const, id: "9", spaceId: "s1", threadRootId: "m1" };
+  const mails: any[] = [];
+  const genv = { GEMINI_WAKE_EMAIL: " me@example.com\n", WAKE_FROM: "harbor@example.org", WAKE_MAIL: { send: async (m: unknown) => void mails.push(m) } };
+  test("a mention of the Gemini agent is a Gemini wake; the LLD Agent and a person are not", () => {
+    const got = wakesFor([inv("1", "gem"), inv("2", "g"), inv("3", "lld"), inv("4", "fan"), inv("5", "gem", "refused")], [...members, { id: "gem", displayName: "Gemini Agent", ownerId: "u" }, { id: "lld", displayName: "LLD Agent", ownerId: "u" }, { id: "fan", displayName: "Gemini Fan" }]);
+    assert.deepEqual(got.map((w) => [w.id, w.engine]), [["1", "gemini"], ["2", "grok"]]);
+  });
+  test("off without the inbox, the sender or the binding, and for anything that isn't one address", () => {
+    assert.equal(canWake(genv, "gemini"), true);
+    assert.equal(canWake(genv, "grok"), false);
+    for (const bad of [{ GEMINI_WAKE_EMAIL: "" }, { GEMINI_WAKE_EMAIL: "a@b.c, d@e.f" }, { GEMINI_WAKE_EMAIL: "me" }, { WAKE_FROM: "" }, { WAKE_MAIL: undefined }]) assert.equal(mailTarget({ ...genv, ...bad }), null);
+  });
+  test("carries the thread, never the words", async () => {
+    await sendWakeMail(mailTarget(genv)!, wake, "https://h/s/s1/m/m1");
+    assert.equal(mails[0].to, "me@example.com");
+    assert.deepEqual(mails[0].from, { email: "harbor@example.org", name: "Harbor" });
+    assert.equal(mails[0].subject, WAKE_SUBJECT);
+    for (const w of ["spaceId: s1", "threadRootId: m1", "invocationId: 9", "https://h/s/s1/m/m1"]) assert.ok(mails[0].text.includes(w));
+  });
+  test("a refusal says what to fix, and never the address", async () => {
+    for (const [code, why] of [["E_SENDER_DOMAIN_NOT_CONFIGURED", /Onboard Domain/], ["E_RECIPIENT_PLAN_RESTRICTED", /not verified/], ["E_DELIVERY_FAILED", /was not sent, E_DELIVERY/]] as const) {
+      const mail = { send: async () => { throw Object.assign(new Error("no me@example.com"), { code }); } };
+      await assert.rejects(sendWakeMail(mailTarget({ ...genv, WAKE_MAIL: mail })!, wake, "l"), (e: Error) => why.test(e.message) && !e.message.includes("me@example.com"));
+    }
   });
 });

@@ -72,6 +72,8 @@ HARBOR_ADMINS = ""
 # 640B/640U: the engine hub's Claude seat. Default repo for its builds (blank = INTAKE_GH_REPO), and the repos
 # where an admin may pick "API key" (their builder reads the billing:api-key label). Its key is a secret.
 HUB_CLAUDE_REPO = ""
+# Who the wake email comes from (src/wake.ts). The send_email binding is added by setup.sh when GEMINI_WAKE_EMAIL is set.
+WAKE_FROM = "harbor@__ZONE_NAME__"
 HUB_CLAUDE_API_BILLING = ""
 # Model routing (src/models.ts): the AI Gateway every Workers AI call goes through ("off" to bypass),
 # optional model overrides, and weekly USD caps per agent. CF_ACCOUNT_ID lets Gemini go through
