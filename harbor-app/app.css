@@ -139,3 +139,20 @@ h1.brandline{margin:0}
 .row .tag.blocked{background:var(--lamp);color:var(--ground)}
 .row:has(.tag.blocked){border-left-color:var(--lamp)!important}
 .failbar.warn{border-color:var(--lamp);color:var(--lamp)}
+
+/* Chat pane (29d): Rowboat's own thread. Every tap target is at least 44px. */
+#chat.screen{display:flex;flex-direction:column;min-height:100dvh}
+.chat-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px}
+.chat-head h1{font:700 15px var(--display);margin:0}
+.btn-ghost{display:inline-grid;place-items:center;min-height:44px;padding:0 12px;border:1px solid var(--line,#2a3b4a);border-radius:10px;color:var(--ink);text-decoration:none;font:600 13px var(--sans)}
+.msgs{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px;flex:1;overflow-y:auto;max-height:55dvh}
+.msg{display:grid;gap:2px;padding:8px 12px;border-radius:12px;background:rgba(255,255,255,.05);max-width:88%;align-self:flex-start}
+.msg.mine{align-self:flex-end;background:rgba(0,180,216,.14)}
+.msg .who{font:500 11px var(--mono);color:var(--muted)}
+.msg .txt{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:15px}
+.msg .rx{font-size:13px}
+.chips{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+.chip{min-height:44px;padding:0 14px;border:1px solid var(--line,#2a3b4a);border-radius:22px;background:none;color:var(--ink);font:600 13px var(--sans)}
+.chat-form{display:flex;gap:8px;align-items:flex-end;margin-bottom:72px}
+.chat-form textarea{flex:1;min-height:44px;resize:none;border-radius:10px;border:1px solid var(--line,#2a3b4a);background:transparent;color:var(--ink);padding:10px;font:15px var(--sans)}
+.row-chat{display:inline-grid;place-items:center;min-height:44px;padding:0 14px;margin:2px 0 6px;font:600 13px var(--sans);color:var(--ink)}

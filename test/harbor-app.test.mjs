@@ -229,3 +229,47 @@ test("Decide rows say how long they have waited (8 Nov)", () => {
   assert.equal(waitedLine(now - 5 * 3_600_000, now), "waiting 5h");
   assert.equal(waitedLine(now - 3 * 86_400_000, now), "waiting 3d");
 });
+
+import { parseThreadLink, chatHref, parseChatHash, agentsOf, composeBody, withMention, visible } from "../harbor-app/chat.js";
+import { rowboatFetch } from "../harbor-app/session.js";
+
+describe("Harbor chat pane (29d)", () => {
+  test("a Bridge thread link opens the pane; anything else doesn't", () => {
+    assert.deepEqual(parseThreadLink("/lld-team/s/sp1/t/m9"), { space: "sp1", root: "m9" });
+    assert.equal(chatHref("/lld-team/s/sp1/t/m9"), "#/chat/sp1/m9");
+    assert.equal(chatHref("/lld-team/activity"), null);
+    assert.equal(chatHref(null), null);
+    assert.equal(chatHref("/o/s/a%2F../t/b"), null);
+    assert.deepEqual(parseChatHash("#/chat/sp1/m9"), { space: "sp1", root: "m9" });
+    assert.equal(parseChatHash("#/chat/sp1/m9/x"), null);
+  });
+  test("compose, mention and read helpers", () => {
+    assert.equal(composeBody("  \n "), null);
+    assert.equal(composeBody(" hi "), "hi");
+    assert.equal(withMention("", "LLD Agent"), "@LLD Agent ");
+    assert.equal(withMention("hey", "LLD Agent"), "hey @LLD Agent ");
+    assert.equal(withMention("@LLD Agent x", "LLD Agent"), "@LLD Agent x");
+    assert.deepEqual(agentsOf([{ id: "1", displayName: "Kurt" }, { id: "2", displayName: "G", agentKind: "gemini" }]).map((m) => m.id), ["2"]);
+    assert.deepEqual(visible({ root: { id: "r", body: "a" }, messages: [{ id: "x", body: "b", deletedAt: "t" }, { id: "y", body: "c" }] }).map((m) => m.id), ["r", "y"]);
+  });
+  test("rowboatFetch sends the cookie, and on 401 mints the session once and retries", async () => {
+    const calls = [];
+    const f = async (u, o) => { calls.push([u, o?.method, o?.credentials]); return new Response(null, { status: calls.length === 1 ? 401 : 200 }); };
+    const storage = memStore({ issuer: "https://s.example.com", clientId: "c", tokens: { access: "a", refresh: "r", expiresAt: Date.now() + 3600e3 } });
+    const res = await rowboatFetch("https://s.example.com", "/v1/members", {}, { f, storage });
+    assert.equal(res.status, 200);
+    assert.deepEqual(calls.map((c) => c[0]), ["https://s.example.com/v1/members", "https://s.example.com/v1/session", "https://s.example.com/v1/members"]);
+    assert.equal(calls[0][2], "include");
+  });
+  test("no innerHTML or inline script, no approve button, 44px targets, no new tab", () => {
+    const read = (p) => readFileSync(new URL(p, import.meta.url), "utf8");
+    assert.doesNotMatch(read("../harbor-app/chat.js"), /innerHTML|insertAdjacentHTML|document\.write/);
+    const html = read("../harbor-app/index.html");
+    assert.doesNotMatch(html, /<script>(?!<\/script>)/);
+    const chat = html.slice(html.indexOf('id="chat"'), html.indexOf('id="gate"'));
+    assert.doesNotMatch(chat, /<button[^>]*>\s*(approve|✅)/i);
+    assert.equal((html.match(/data-tab="/g) || []).length, 5);
+    const css = read("../harbor-app/app.css");
+    for (const sel of [".btn-ghost", ".chip", ".row-chat", ".chat-form textarea"]) assert.match(css, new RegExp(`${sel.replace(".", "\\.")}\\{[^}]*min-height:44px`), sel);
+  });
+});

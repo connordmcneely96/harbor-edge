@@ -4,6 +4,7 @@
 // No inline script (the page's CSP forbids it) and no innerHTML with data: text goes in through textContent.
 
 import { mintSession } from "./session.js";
+import { createChat, chatHref, parseChatHash } from "./chat.js";
 
 const CFG = (typeof window !== "undefined" && window.HARBOR) || {};
 const $ = (id) => document.getElementById(id);
@@ -36,7 +37,7 @@ function tick() {
   set("next", `NEXT · ${first.name.toUpperCase()} ${days >= 1 ? `IN ${days}D` : "AT " + hhmm(first.at)}`);
 }
 
-function row(list, { href, tag, tagClass, title, meta }) {
+function row(list, { href, tag, tagClass, title, meta, chat }) {
   const li = document.createElement("li");
   const el = document.createElement(href ? "a" : "div");
   el.className = "glass row";
@@ -45,7 +46,9 @@ function row(list, { href, tag, tagClass, title, meta }) {
   const h = document.createElement("span"); h.className = "title"; h.textContent = title;
   const m = document.createElement("span"); m.className = "meta";
   for (const part of meta.filter(Boolean)) { const s = document.createElement("span"); s.textContent = part; m.append(s); }
-  el.append(t, h, m); li.append(el); list.append(li);
+  el.append(t, h, m); li.append(el);
+  if (chat) { const c = document.createElement("a"); c.className = "row-chat"; c.href = chat; c.textContent = "💬 Open thread"; li.append(c); }
+  list.append(li);
 }
 function empty(list, text) { const li = document.createElement("li"); li.className = "empty"; li.textContent = text; list.append(li); }
 
@@ -92,6 +95,7 @@ export function render(d, { stale = false } = {}) {
     // 8 Nov: work that already merged is flagged so it can be skipped; every row says how long it has waited.
     row(dl, {
       href: x.link ? `#/r${x.link}` : null,
+      chat: chatHref(x.link),
       // Earlier work from the same link is shown as context, not as a reason to skip (Connor, 8 Nov: keep the Postman card).
       tag: x.kind === "spec" ? "SPEC" : x.priority || "CARD",
       tagClass: x.kind === "spec" ? "spec" : x.priority,
@@ -103,7 +107,7 @@ export function render(d, { stale = false } = {}) {
 
   const bl = $("building-rows"); bl.replaceChildren();
   for (const x of b) {
-    row(bl, { href: x.failed ? x.failed.job || x.issue : x.blocked ? x.issue || buildHref(x) : buildHref(x), tag: x.failed ? "⚠ FAILED" : x.blocked ? "⏸ NEEDS YOU" : x.pull ? "REVIEW" : "🛠", tagClass: x.failed ? "fail" : x.blocked ? "blocked" : x.pull ? "open" : "", title: x.title, meta: [x.id, x.lane ? `${x.lane} lane` : "", x.failed ? failLine(x.failed) : x.blocked ? blockedLine(x.blocked) : ""] });
+    row(bl, { href: x.failed ? x.failed.job || x.issue : x.blocked ? x.issue || buildHref(x) : buildHref(x), tag: x.failed ? "⚠ FAILED" : x.blocked ? "⏸ NEEDS YOU" : x.pull ? "REVIEW" : "🛠", tagClass: x.failed ? "fail" : x.blocked ? "blocked" : x.pull ? "open" : "", title: x.title, meta: [x.id, x.lane ? `${x.lane} lane` : "", x.failed ? failLine(x.failed) : x.blocked ? blockedLine(x.blocked) : ""], chat: chatHref(x.link) });
   }
   if (!bl.children.length) empty(bl, d.queue?.queued ? `Nothing building. ${d.queue.queued} queued for a lane.` : "Nothing building.");
   const pl = $("pull-rows"); pl.replaceChildren();
@@ -195,7 +199,7 @@ function renderBuilds(d, { stale = false } = {}) {
     for (const x of items) {
       const f = col === "building" && x.failed;
       const bk = col === "building" && !f && x.blocked;
-      row(list, { href: f ? x.failed.job || x.issue || buildHref(x) : bk ? x.issue || buildHref(x) : buildHref(x), tag: f ? "⚠ FAILED" : bk ? "⏸ NEEDS YOU" : x.priority || "CARD", tagClass: f ? "fail" : bk ? "blocked" : col === "shipped" ? "merged" : x.priority, title: x.title || "(untitled)", meta: buildMeta(x, col) });
+      row(list, { href: f ? x.failed.job || x.issue || buildHref(x) : bk ? x.issue || buildHref(x) : buildHref(x), tag: f ? "⚠ FAILED" : bk ? "⏸ NEEDS YOU" : x.priority || "CARD", tagClass: f ? "fail" : bk ? "blocked" : col === "shipped" ? "merged" : x.priority, title: x.title || "(untitled)", meta: buildMeta(x, col), chat: chatHref(x.link) });
       list.lastElementChild.firstElementChild.classList.add(`s-${col}`);
     }
     // Without PR access Harbor can't see open PRs: say so instead of a cheerful "nothing waiting" (8 Nov).
@@ -257,7 +261,8 @@ function wireBoard() {
 
 // ── Harbor shell (638O): Bridge is native; the other tabs show Rowboat's own screens in the frame. ──────────
 export const TABS = ["bridge", "builds", "spaces", "activity", "agents", "browse"];
-const NATIVE = { bridge: "app", builds: "builds" };
+const NATIVE = { bridge: "app", builds: "builds", chat: "chat" };
+let chat = null;
 
 /** "#/activity" → { tab, path }. Only paths inside this org are ever framed; anything else falls back to the Bridge. */
 export function resolveRoute(hash, org) {
@@ -279,11 +284,13 @@ export function resolveRoute(hash, org) {
 }
 
 function route() {
-  const { tab, path } = resolveRoute(location.hash, CFG.org);
+  const thread = parseChatHash(location.hash);
+  const { tab, path } = thread ? { tab: "chat", path: null } : resolveRoute(location.hash, CFG.org);
+  if (chat) { if (thread) { scrollTo(0, 0); chat.open(thread); } else chat.close(); }
   for (const a of document.querySelectorAll(".tabs a")) { if (a.dataset.tab === tab) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); }
   const frame = $("frame");
   for (const [t, id] of Object.entries(NATIVE)) $(id).hidden = t !== tab;
-  if (NATIVE[tab]) { frame.hidden = true; load(); return; }
+  if (NATIVE[tab]) { frame.hidden = true; if (tab !== "chat") load(); return; }
   if (frame.dataset.path !== path) { $("loadbar").hidden = false; frame.src = path; frame.dataset.path = path; }
   frame.hidden = false;
 }
@@ -337,6 +344,7 @@ if (typeof document !== "undefined" && document.getElementById("app")) {
   tick(); setInterval(tick, 15_000);
   try { tuckRailOnPhone(innerWidth, localStorage); } catch { /* storage off: the rail just starts docked */ }
   wireBoard();
+  if (CFG.apex && CFG.org) { chat = createChat({ apex: CFG.apex, org: CFG.org, $ }); chat.init(); }
   document.querySelector(".tabs").addEventListener("click", retap);
   $("frame").addEventListener("load", () => { $("loadbar").hidden = true; });
   addEventListener("hashchange", route);
