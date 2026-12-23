@@ -88,4 +88,11 @@ describe("dispatcher workflow", () => {
     assert.match(yml, /github\.event\.pull_request\.merged == true/);
     assert.match(yml, /github\.event\.label\.name == 'ready'/);
   });
+
+  test("a run with nothing to do can't push out a real one: the group and the job use the same condition", () => {
+    const flat = (x) => x.replace(/\s+/g, " ").replace(/\( /g, "(").replace(/ \)/g, ")").trim();
+    const group = /group: >-\n([\s\S]*?)\n  cancel-in-progress: false/.exec(yml)[1];
+    const job = /    if: \|\n([\s\S]*?)\n    runs-on:/.exec(yml)[1];
+    assert.equal(flat(group), `\${{ (${flat(job)}) && 'dispatch' || format('dispatch-skipped-{0}', github.run_id) }}`);
+  });
 });
