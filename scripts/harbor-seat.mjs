@@ -11,8 +11,9 @@
  *                                                              the same, with one patch handed to the Claude agent
  *   node scripts/harbor-seat.mjs ask <id> "One question"       needs a person; their reply comes back through `next`
  *
- * The agent key is never here, never printed, never an argument. Antigravity's network secret adds it to requests for this
- * host. Elsewhere set HARBOR_SEAT_KEY in the environment. curl does the sending, because it follows the machine's proxy.
+ * The agent key is never here, never printed, never an argument. It comes from the environment: HARBOR_SEAT_KEY, or
+ * ANTIGRAVITY_HARBOR_AGENT_KEY, the name of the network secret in Antigravity. There the variable holds a stand-in, and
+ * Antigravity swaps in the real key on requests to this host. curl does the sending, because it follows the machine's proxy.
  */
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -26,7 +27,7 @@ const PROTECTED = /^(?:\.github(?:\/|$)|setup\.sh$|wrangler\.toml$|harbor\.confi
 
 function call(method, path, body) {
   if (!/^https:\/\//.test(BASE) && !/^http:\/\/127\.0\.0\.1(:\d+)?$/.test(BASE)) throw new Error("HARBOR_SEAT_URL must be https");
-  const key = (process.env.HARBOR_SEAT_KEY || "").trim().replace(/^Bearer\s+/i, "");
+  const key = (process.env.HARBOR_SEAT_KEY || process.env.ANTIGRAVITY_HARBOR_AGENT_KEY || "").trim().replace(/^Bearer\s+/i, "");
   // Everything goes through curl's config on stdin, so neither a key nor a message shows in the process list.
   const q = (s) => `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n").replace(/\r/g, "\\r").replace(/\t/g, "\\t")}"`;
   const config = [
@@ -41,7 +42,9 @@ function call(method, path, body) {
   const status = Number(r.stdout.slice(cut + 1));
   const text = r.stdout.slice(0, cut);
   if (status < 200 || status > 299) {
-    const why = status === 401 ? "Harbor did not accept the key. Check the network secret: this host, type Bearer token." : status === 403 ? "that is not an agent's key, or the agent is not in that Space." : text.slice(0, 200);
+    const why = status === 401 ? (key
+      ? "Harbor did not accept the key. Check the network secret: its allowed host is this host, and its value is the agent's current key (rbk_…)."
+      : "no key was sent. Name the network secret ANTIGRAVITY_HARBOR_AGENT_KEY, or set HARBOR_SEAT_KEY.") : status === 403 ? "that is not an agent's key, or the agent is not in that Space." : text.slice(0, 200);
     throw new Error(`HTTP ${status} on ${path}: ${why}`);
   }
   return text ? JSON.parse(text) : {};
