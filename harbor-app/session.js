@@ -45,3 +45,19 @@ export async function mintSession(apexUrl, opts = {}) {
   const res = await f(`${apexUrl}/v1/session`, { method: "POST", credentials: "include", headers: { authorization: `Bearer ${token}` } }).catch(() => null);
   return !!res?.ok;
 }
+
+/**
+ * A call to Rowboat's own API with Harbor's session cookie (the chat pane uses it). Spaces and members live on the org's
+ * host; only the sign-in lives at the apex. On 401 it mints the cookie there once and retries. Returns the Response, or
+ * null when there is no sign-in to use.
+ */
+export async function rowboatFetch({ api, apex }, path, init = {}, opts = {}) {
+  const f = opts.f ?? globalThis.fetch?.bind(globalThis);
+  const go = () => f(`${api}${path}`, { ...init, credentials: "include", headers: { accept: "application/json", ...(init.headers || {}) } });
+  let res = await go();
+  if (res.status === 401) {
+    if (!(await mintSession(apex, { ...opts, f }))) return null;
+    res = await go();
+  }
+  return res;
+}

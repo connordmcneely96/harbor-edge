@@ -116,6 +116,23 @@
   <footer class="foot"><span id="b-asof">&nbsp;</span><a href="#/bridge">Back to Bridge</a></footer>
 </main>
 
+<main class="screen" id="chat" hidden aria-labelledby="h-chat">
+  <header class="glass chat-head">
+    <a class="btn-ghost" href="#/bridge">Back</a>
+    <h1 id="h-chat">Thread</h1>
+    <a class="btn-ghost" id="chat-rowboat" href="#/spaces">Decide in Rowboat</a>
+  </header>
+  <p class="hint">Same conversation as Rowboat. Decisions happen with the reactions in the thread.</p>
+  <p class="hint" id="chat-status" role="status"></p>
+  <ol class="msgs" id="chat-msgs" aria-live="polite"></ol>
+  <div class="chips" id="chat-agents" aria-label="Mention an agent"></div>
+  <form class="glass dock chat-form" id="chat-form">
+    <label for="chat-input" class="sr">Reply</label>
+    <textarea id="chat-input" rows="2" placeholder="Reply in the thread…" maxlength="60000"></textarea>
+    <button class="btn-signal" id="chat-send" type="submit">SEND</button>
+  </form>
+</main>
+
 <div class="gate" id="gate" hidden>
   <div class="glass gate-card">
     <h2>Sign in through Rowboat</h2>
