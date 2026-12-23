@@ -203,6 +203,8 @@ HARBOR_ADMINS = ""
 # 640B/640U: the engine hub's Claude seat. Default repo for its builds (blank = INTAKE_GH_REPO), and the repos
 # where an admin may pick "API key" (their builder reads the billing:api-key label). Its key is a secret.
 HUB_CLAUDE_REPO = ""
+# Who the wake email comes from (src/wake.ts). The send_email binding is added by setup.sh when GEMINI_WAKE_EMAIL is set.
+WAKE_FROM = "harbor@__ZONE_NAME__"
 HUB_CLAUDE_API_BILLING = ""
 # Model routing (src/models.ts): the AI Gateway every Workers AI call goes through ("off" to bypass),
 # optional model overrides, and weekly USD caps per agent. CF_ACCOUNT_ID lets Gemini go through
@@ -368,8 +370,8 @@ import { grokOnboardingRoute } from "./grok-onboarding";
 import { openWebUIRoute } from "./open-webui";
 import { appFor, appRoute, openWebUIAppUrl, OpenWebUIContainer, OrbitContainer } from "./apps";
 import { versionRoute } from "./_edge/version";
-import { mcpPostSpace, wakeTarget, type WakeInvocation } from "./wake";
-import { DOOR_PREFIX, doorKey, doorProbeResponse, doorRequest, doorResponse, isDoorDiscovery } from "./door";
+import { anyWake, mcpPostSpace, type WakeInvocation, type MailBinding } from "./wake";
+import { DOOR_PREFIX, doorKey, doorProbeResponse, doorReplies, doorRequest, doorResponse, finishAnswered, isDoorDiscovery } from "./door";
 
 export { AgentBrain, IntakeBrain, OrbitContainer, OpenWebUIContainer };
 
@@ -415,6 +417,10 @@ export interface Env {
   // Wake on mention (src/wake.ts): Grok Bot's webhook routine. Off unless both are set.
   GROK_WAKE_URL?: string;
   GROK_WAKE_KEY?: string;
+  // The same for Gemini: an email to the inbox its task watches. Off unless GEMINI_WAKE_EMAIL is set.
+  GEMINI_WAKE_EMAIL?: string;
+  WAKE_FROM?: string;
+  WAKE_MAIL?: MailBinding;
   /** 640B: the repo a hub build goes to by default (must be in BUILD_REPOS or be INTAKE_GH_REPO). */
   HUB_CLAUDE_REPO?: string;
   /** 640U: repos whose builder reads the billing label, so an admin may pick API key there (comma-separated). */
@@ -567,7 +573,18 @@ const worker = {
       if (!key || !env.AGENT_ORG || url.hostname !== `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) return new Response("Not found", { status: 404 });
       if (request.method === "GET") return doorProbeResponse();
       // Re-enter as a plain /mcp call, so the mention kicks after a post work the same way.
-      return doorResponse(await worker.fetch(doorRequest(request, key), env, ctx));
+      const replies = doorReplies(await request.clone().text().catch(() => ""));
+      const answer = doorResponse(await worker.fetch(doorRequest(request, key), env, ctx));
+      // An agent behind the door has no way to say it finished, so its answer in the thread says it (src/door.ts).
+      if (answer.ok && replies.length) {
+        const sent = answer.clone().text(); // the post is stored once its answer has fully arrived
+        const ask = (method: string, path: string, body?: unknown) => {
+          const to = new URL(path, url);
+          return proxyToHarbor(new Request(to, { method, headers: { authorization: `Bearer ${key}`, "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }), env, to);
+        };
+        ctx.waitUntil(sent.then(() => finishAnswered(replies, ask)).catch(() => {}));
+      }
+      return answer;
     }
 
     // 639F/G: orbit.<apex> and chat.<apex> (when set) are their own apps in their own containers.
@@ -636,7 +653,7 @@ const worker = {
       request.method === "POST" && (url.pathname === "/mcp" || /^\/v1\/spaces\/[^/]+\/messages$/.test(url.pathname));
     if (mayMention && env.AGENT_KEY && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       const posted = url.pathname !== "/mcp" ? ((await request.clone().json().catch(() => null)) as { threadRoot?: string } | null) : null;
-      const wakes = !!wakeTarget(env, "grok");
+      const wakes = anyWake(env);
       const mcpSpace = wakes && !posted ? mcpPostSpace(await request.clone().text().catch(() => "")) : null;
       const response = await proxyToHarbor(request, env, url);
       if (response.ok) ctx.waitUntil(env.AGENT_BRAIN.get(env.AGENT_BRAIN.idFromName("brain")).kick().catch(() => {}));
@@ -2006,7 +2023,7 @@ import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } fro
 import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
-import { sendWake, wakeTarget, wakesFor, type Wake, type WakeInvocation, type WakeMember } from "./wake";
+import { anyWake, canWake, mailTarget, sendWake, sendWakeMail, WAKE_ENGINES, WAKE_NAME, wakeTarget, wakesFor, type Wake, type WakeEngine, type WakeInvocation, type WakeMember } from "./wake";
 import { engineMember, handoffBlock, trainEngine, trainKey, trainPost, type TrainMember } from "./train";
 import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
@@ -4864,14 +4881,21 @@ export class IntakeBrain extends DurableObject<Env> {
     });
     await drain(sql, "mention", crypto.randomUUID(), async (row: InboxRow) => {
       const wake = JSON.parse(row.payload) as Wake;
-      const target = wakeTarget(this.env, wake.engine);
-      if (!target) throw new Error("GROK_WAKE_URL or GROK_WAKE_KEY is missing");
-      await sendWake(target, wake, this.threadLink(wake.spaceId, wake.threadRootId));
-      await this.ctx.storage.put("wake:last", { at: new Date().toISOString(), outcome: "woke Grok" });
+      const link = this.threadLink(wake.spaceId, wake.threadRootId);
+      if (wake.engine === "gemini") {
+        const target = mailTarget(this.env);
+        if (!target) throw new Error("GEMINI_WAKE_EMAIL is missing");
+        await sendWakeMail(target, wake, link);
+      } else {
+        const target = wakeTarget(this.env, "grok");
+        if (!target) throw new Error("GROK_WAKE_URL or GROK_WAKE_KEY is missing");
+        await sendWake(target, wake, link);
+      }
+      await this.ctx.storage.put(this.wakeKey(wake.engine), { at: new Date().toISOString(), outcome: wake.engine === "gemini" ? "emailed Gemini" : "woke Grok" });
     }, () => Date.now(), async (row, why) => {
-      const wake = JSON.parse(row.payload) as Wake;
-      await this.ctx.storage.put("wake:last", { at: new Date().toISOString(), outcome: `failed: ${why}`.slice(0, 160) });
-      await this.alert({ level: "high", title: "Harbor couldn't wake Grok", body: `A mention is waiting for Grok: ${why}. Tell Grok to check Harbor, then fix the routine.`, url: this.threadLink(wake.spaceId, wake.threadRootId) });
+      const wake = JSON.parse(row.payload) as Wake, name = WAKE_NAME[wake.engine];
+      await this.ctx.storage.put(this.wakeKey(wake.engine), { at: new Date().toISOString(), outcome: `failed: ${why}`.slice(0, 160) });
+      await this.alert({ level: "high", title: `Harbor couldn't wake ${name}`, body: `A mention is waiting for ${name}: ${why}. Tell ${name} to check Harbor, then fix ${wake.engine === "gemini" ? "the wake email" : "the routine"}.`, url: this.threadLink(wake.spaceId, wake.threadRootId) });
     });
     for (const kind of ["train", "mention"] as const) {
       const { open, nextAt } = openCount(sql, kind);
@@ -4883,10 +4907,10 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /** Queue a wake for each mention Rowboat accepted. The mention's own id is the key, so one mention is one wake. */
   async wakeFor(invocations: WakeInvocation[]): Promise<number> {
-    if (!wakeTarget(this.env, "grok")) return 0;
+    if (!anyWake(this.env)) return 0;
     const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: WakeMember[] };
     let n = 0;
-    for (const w of wakesFor(invocations, members)) if (enqueue(this.ctx.storage.sql, "mention", w.id, w)) n++;
+    for (const w of wakesFor(invocations, members)) if (canWake(this.env, w.engine) && enqueue(this.ctx.storage.sql, "mention", w.id, w)) n++;
     if (!n) return 0;
     const jobs = new Set((await this.ctx.storage.get<string[]>("jobs")) ?? []);
     jobs.add("inbox");
@@ -4898,16 +4922,24 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /** An agent posted over MCP: ask Rowboat who is waiting in that Space. */
   async wakeSpace(spaceId: string): Promise<number> {
-    if (!wakeTarget(this.env, "grok")) return 0;
+    if (!anyWake(this.env)) return 0;
     const { invocations } = (await this.harbor("GET", `/v1/spaces/${encodeURIComponent(spaceId)}/invocations`)) as { invocations: WakeInvocation[] };
     return this.wakeFor(invocations);
   }
 
-  /** "Grok wake: …" in "@LLD Agent status". */
+  private wakeKey(engine: WakeEngine): string {
+    return engine === "grok" ? "wake:last" : `wake:last:${engine}`;
+  }
+
+  /** "Grok wake: …" and "Gemini wake: …" in "@LLD Agent status". */
   private async wakeLine(): Promise<string> {
-    if (!wakeTarget(this.env, "grok")) return "Grok wake: off (GROK_WAKE_URL and GROK_WAKE_KEY not set).";
-    const last = await this.ctx.storage.get<{ at: string; outcome: string }>("wake:last");
-    return `Grok wake: on${last ? `, last ${last.at.slice(11, 16)}Z → ${last.outcome}` : ", nothing to wake yet"}.`;
+    const lines: string[] = [];
+    for (const e of WAKE_ENGINES) {
+      if (!canWake(this.env, e)) { lines.push(`${WAKE_NAME[e]} wake: off (${e === "grok" ? "GROK_WAKE_URL and GROK_WAKE_KEY" : "GEMINI_WAKE_EMAIL"} not set).`); continue; }
+      const last = await this.ctx.storage.get<{ at: string; outcome: string }>(this.wakeKey(e));
+      lines.push(`${WAKE_NAME[e]} wake: on${last ? `, last ${last.at.slice(11, 16)}Z → ${last.outcome}` : ", nothing to wake yet"}.`);
+    }
+    return lines.join("\n");
   }
 
   // ── notebook bridge: Gemini / NotebookLM (635A anchor) ─────────────────────
@@ -6094,6 +6126,43 @@ export function doorProbeResponse(): Response {
     headers: { "content-type": "application/json" }
   });
 }
+
+/** The threads an MCP call replies in. Empty for anything that isn't a reply. */
+export function doorReplies(body: string): { spaceId: string; threadRoot: string }[] {
+  try {
+    const parsed = JSON.parse(body) as unknown;
+    return (Array.isArray(parsed) ? parsed : [parsed]).flatMap((m) => {
+      const c = m as { method?: string; params?: { name?: string; arguments?: { spaceId?: unknown; threadRoot?: unknown } } };
+      const a = c?.params?.arguments;
+      return c?.method === "tools/call" && c.params?.name === "post_message" && typeof a?.spaceId === "string" && typeof a.threadRoot === "string" ? [{ spaceId: a.spaceId, threadRoot: a.threadRoot }] : [];
+    });
+  } catch { return []; }
+}
+
+interface OpenJob { id: string; agentId: string; state: string; createdAt: string; conversation: { spaceId: string; threadRootId: string } }
+
+/**
+ * Close the agent's open job in a thread it has just answered, so "Waiting for … to pick this up" goes away. MCP has no
+ * tool for that: only Rowboat's agent API can take or finish a job, and a client behind the door never calls it. A job is
+ * closed only when the agent's own message, newer than the job, is really in the thread.
+ */
+export async function finishAnswered(replies: { spaceId: string; threadRoot: string }[], ask: (method: string, path: string, body?: unknown) => Promise<Response>): Promise<number> {
+  const get = async (path: string) => { const r = await ask("GET", path); if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); };
+  const { invocations } = (await get("/v1/agent/invocations")) as { invocations: OpenJob[] };
+  let done = 0;
+  for (const { spaceId, threadRoot } of replies) {
+    const jobs = invocations.filter((i) => (i.state === "pending" || i.state === "working") && i.conversation.spaceId === spaceId && i.conversation.threadRootId === threadRoot);
+    if (!jobs.length) continue;
+    const { messages } = (await get(`/v1/spaces/${encodeURIComponent(spaceId)}/threads/${encodeURIComponent(threadRoot)}?limit=200`)) as { messages: { author?: { memberId?: string }; postedAt: string }[] };
+    for (const job of jobs) {
+      if (!messages.some((m) => m.author?.memberId === job.agentId && Date.parse(m.postedAt) >= Date.parse(job.createdAt))) continue;
+      const path = `/v1/agent/invocations/${encodeURIComponent(job.id)}`;
+      if (job.state === "pending" && !(await ask("POST", `${path}/ack`, {})).ok) continue;
+      if ((await ask("POST", `${path}/update`, { state: "done" })).ok) done++;
+    }
+  }
+  return done;
+}
 HARBOR_EOF
 
 cat > src/patch.ts <<'HARBOR_EOF'
@@ -6664,18 +6733,27 @@ cat > src/wake.ts <<'HARBOR_EOF'
  * Rowboat accepted, once per mention. The note names the thread and never what was said: the agent reads the thread
  * through its own seat, so what it may see is still decided by Rowboat.
  *
- * Off until both Worker secrets are set (GROK_WAKE_URL, GROK_WAKE_KEY). Pure decisions and one fetch; IntakeBrain keeps the
+ * Gemini has no address to call. Its tasks can start when an email arrives that matches a Gmail filter, so for Gemini the
+ * wake is a short email from Harbor's own domain to the inbox Gemini watches: the same IDs and link, never the words.
+ *
+ * Each is off until its Worker secrets are set (GROK_WAKE_URL and GROK_WAKE_KEY; GEMINI_WAKE_EMAIL). Pure decisions and one fetch; IntakeBrain keeps the
  * queue (src/inbox.ts, kind "mention"), so a failed wake waits, tries again, and ends in an alert.
  */
 
-export type WakeEngine = "grok";
-export interface WakeEnv { GROK_WAKE_URL?: string; GROK_WAKE_KEY?: string }
+export type WakeEngine = "grok" | "gemini";
+/** Cloudflare's send_email binding (setup.sh adds it only when GEMINI_WAKE_EMAIL is set). */
+export interface MailBinding { send(m: { from: { email: string; name: string }; to: string; subject: string; text: string }): Promise<unknown> }
+export interface WakeEnv { GROK_WAKE_URL?: string; GROK_WAKE_KEY?: string; GEMINI_WAKE_EMAIL?: string; WAKE_FROM?: string; WAKE_MAIL?: MailBinding }
+export const WAKE_ENGINES: WakeEngine[] = ["grok", "gemini"];
+export const WAKE_NAME: Record<WakeEngine, string> = { grok: "Grok", gemini: "Gemini" };
+export const WAKE_SUBJECT = "Harbor wake: Gemini has a mention waiting";
+const ADDRESS = /^[^\s@<>,;"]+@[^\s@<>,;"]+\.[^\s@<>,;"]+$/;
 export interface WakeInvocation { id: string; agentId: string; state: string; conversation: { spaceId: string; threadRootId: string } }
 export interface WakeMember { id: string; displayName: string; ownerId?: string; agentKind?: string }
 export interface Wake { engine: WakeEngine; id: string; spaceId: string; threadRootId: string }
 
 /** The routine's address and key, or null when either is missing or the address is not a plain https one. */
-export function wakeTarget(env: WakeEnv, engine: WakeEngine): { url: string; key: string } | null {
+export function wakeTarget(env: WakeEnv, engine: "grok"): { url: string; key: string } | null {
   if (engine !== "grok") return null;
   const key = (env.GROK_WAKE_KEY ?? "").trim().replace(/^Bearer\s+/i, ""); // the app also copies the whole header
   try {
@@ -6686,14 +6764,27 @@ export function wakeTarget(env: WakeEnv, engine: WakeEngine): { url: string; key
   }
 }
 
+/** Where Gemini's wake email goes, or null when a piece is missing. */
+export function mailTarget(env: WakeEnv): { mail: MailBinding; from: string; to: string } | null {
+  const to = (env.GEMINI_WAKE_EMAIL ?? "").trim(), from = (env.WAKE_FROM ?? "").trim();
+  return env.WAKE_MAIL && ADDRESS.test(to) && ADDRESS.test(from) ? { mail: env.WAKE_MAIL, from, to } : null;
+}
+
+export const canWake = (env: WakeEnv, engine: WakeEngine): boolean => !!(engine === "grok" ? wakeTarget(env, "grok") : mailTarget(env));
+export const anyWake = (env: WakeEnv): boolean => WAKE_ENGINES.some((e) => canWake(env, e));
+
 const isAgent = (m: WakeMember) => !!(m.ownerId || m.agentKind);
 
 /** Which mentions need a wake: accepted by Rowboat, not picked up yet, and for an agent that can be woken. */
 export function wakesFor(invocations: WakeInvocation[], members: WakeMember[]): Wake[] {
-  const grok = new Set(members.filter((m) => isAgent(m) && /\bgrok\b/i.test(m.displayName)).map((m) => m.id));
+  const engineOf = new Map<string, WakeEngine>();
+  for (const m of members) {
+    const engine = isAgent(m) ? WAKE_ENGINES.find((e) => new RegExp(`\\b${e}\\b`, "i").test(m.displayName)) : undefined;
+    if (engine) engineOf.set(m.id, engine);
+  }
   return (Array.isArray(invocations) ? invocations : [])
-    .filter((i) => i?.state === "pending" && grok.has(i.agentId) && !!i.conversation?.spaceId)
-    .map((i) => ({ engine: "grok" as const, id: i.id, spaceId: i.conversation.spaceId, threadRootId: i.conversation.threadRootId }));
+    .filter((i) => i?.state === "pending" && engineOf.has(i.agentId) && !!i.conversation?.spaceId)
+    .map((i) => ({ engine: engineOf.get(i.agentId)!, id: i.id, spaceId: i.conversation.spaceId, threadRootId: i.conversation.threadRootId }));
 }
 
 /** The Space an MCP call posted in, or null when it isn't a post. The answer is a stream, so the call is what gets read. */
@@ -6721,6 +6812,20 @@ export async function sendWake(target: { url: string; key: string }, wake: Wake,
   if (res.status === 200) return;
   const why = res.status === 401 || res.status === 403 ? "the key is wrong (GROK_WAKE_KEY)" : res.status === 400 ? "the routine is switched off in Grok Bot" : res.status === 404 ? "the routine's address is wrong (GROK_WAKE_URL)" : "Grok Bot did not take it";
   throw new Error(`${why}, HTTP ${res.status}`);
+}
+
+/** Email Gemini's inbox. The task that watches for it holds the instructions; the email only says where to look. */
+export async function sendWakeMail(target: { mail: MailBinding; from: string; to: string }, wake: Wake, link: string): Promise<void> {
+  const text = ["A mention is waiting for the Gemini Agent in Harbor.", "", `spaceId: ${wake.spaceId}`, `threadRootId: ${wake.threadRootId}`, `invocationId: ${wake.id}`, `link: ${link}`].join("\n");
+  try {
+    await target.mail.send({ from: { email: target.from, name: "Harbor" }, to: target.to, subject: WAKE_SUBJECT, text });
+  } catch (err) {
+    const code = String((err as { code?: unknown })?.code ?? "");
+    const why = /^E_SENDER_DOMAIN|^E_EMAIL_SENDING_NOT_READY|^E_SENDER_NOT/.test(code) ? "Harbor's domain is not set up for sending yet (Cloudflare, Email Sending, Onboard Domain)"
+      : /^E_RECIPIENT_(PLAN|NOT)/.test(code) ? "Gemini's inbox is not verified (Cloudflare, Email Routing, Destination addresses)"
+      : "the wake email was not sent";
+    throw new Error(`${why}${code ? `, ${code}` : ""}`); // never the address
+  }
 }
 HARBOR_EOF
 
@@ -11061,6 +11166,10 @@ if [[ -n "${HARBOR_IMAGE:-}" ]]; then
 elif ! docker info >/dev/null 2>&1; then
   die "Docker isn't available to build rowboat/apps/harbor. Start Docker, or set HARBOR_IMAGE to a prebuilt image."
 fi
+# Gemini's wake email needs a send_email binding; without the inbox there is nothing to bind.
+if [[ -n "${GEMINI_WAKE_EMAIL:-}" ]]; then
+  printf '\n[[send_email]]\nname = "WAKE_MAIL"\n' >> wrangler.toml
+fi
 grep -v '^#' wrangler.toml | grep -q '__[A-Z_]*__' && die "unfilled placeholder left in wrangler.toml"
 
 # ── 8. Typecheck ────────────────────────────────────────────────────────────
@@ -11089,7 +11198,7 @@ fi
 # ── 10. Deploy (secrets ship with the version, so the container never boots without DATABASE_URL) ──
 SECRETS_FILE="$(mktemp)"; chmod 600 "$SECRETS_FILE"; trap 'rm -f "$SECRETS_FILE"' EXIT
 node -e '
-  const keys = ["HARBOR_INTERNAL_KEY","HARBOR_INTEGRATION_KEY","BLOBS_S3_BUCKET","BLOBS_S3_ENDPOINT","BLOBS_S3_ACCESS_KEY_ID","BLOBS_S3_SECRET_ACCESS_KEY","AGENT_KEY","HUB_AGENT_KEY_CLAUDE","GROK_WAKE_URL","GROK_WAKE_KEY","GEMINI_API_KEY","INTAKE_GH_TOKEN","X_CLIENT_SECRET","GOOGLE_SA_JSON","GITHUB_WEBHOOK_SECRET","CF_AIG_TOKEN","NTFY_TOPIC","NTFY_TOKEN","TELEGRAM_BOT_TOKEN","TELEGRAM_CHAT_ID","PUSHOVER_TOKEN","PUSHOVER_USER","ORBIT_APP_KEY","ORBIT_DATABASE_URL","OPEN_WEBUI_SECRET_KEY","OPEN_WEBUI_DATABASE_URL","OPEN_WEBUI_AI_KEY"];
+  const keys = ["HARBOR_INTERNAL_KEY","HARBOR_INTEGRATION_KEY","BLOBS_S3_BUCKET","BLOBS_S3_ENDPOINT","BLOBS_S3_ACCESS_KEY_ID","BLOBS_S3_SECRET_ACCESS_KEY","AGENT_KEY","HUB_AGENT_KEY_CLAUDE","GROK_WAKE_URL","GROK_WAKE_KEY","GEMINI_WAKE_EMAIL","GEMINI_API_KEY","INTAKE_GH_TOKEN","X_CLIENT_SECRET","GOOGLE_SA_JSON","GITHUB_WEBHOOK_SECRET","CF_AIG_TOKEN","NTFY_TOPIC","NTFY_TOKEN","TELEGRAM_BOT_TOKEN","TELEGRAM_CHAT_ID","PUSHOVER_TOKEN","PUSHOVER_USER","ORBIT_APP_KEY","ORBIT_DATABASE_URL","OPEN_WEBUI_SECRET_KEY","OPEN_WEBUI_DATABASE_URL","OPEN_WEBUI_AI_KEY"];
   const out = { DATABASE_URL: process.env.NEON_POOLED_URL };
   for (const k of keys) if (process.env[k]) out[k] = process.env[k];
   // 639E: any MCP server token (MCP_TOKEN_ORBIT, MCP_TOKEN_GROKBOT, …) ships as a Worker secret.

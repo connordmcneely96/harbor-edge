@@ -1,7 +1,7 @@
 // 640C · the agent-key door (src/door.ts) and its wiring in the Worker.
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { doorKey, doorRequest, doorResponse, isDoorDiscovery } from "../src/door.ts";
+import { doorKey, doorReplies, doorRequest, doorResponse, finishAnswered, isDoorDiscovery } from "../src/door.ts";
 import worker from "../src/worker.ts";
 
 const KEY = "rbk_" + "A".repeat(20) + "b-_" + "9".repeat(20); // 43 chars after the prefix
@@ -67,5 +67,48 @@ describe("door in the Worker", () => {
     const res = await call(`${org}/mcp/k/${KEY}`, { method: "POST", body: "{}" });
     assert.equal(res.status, 503);
     assert.match(await res.text(), /Harbor is starting or unavailable/);
+  });
+});
+
+describe("an answer through the door finishes the job", () => {
+  const post = (args: object, name = "post_message") => JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } });
+  const job = (id: string, state: string, root = "r1") => ({ id, agentId: "gem", state, createdAt: "2026-12-23T19:34:00Z", conversation: { spaceId: "s1", threadRootId: root } });
+  const harbor = (invocations: unknown[], messages: unknown[]) => {
+    const log: string[] = [];
+    const ask = async (method: string, path: string, body?: { state?: string }) => {
+      if (method === "POST") { log.push(`${path.split("/").slice(4).join("/")}${body?.state ? `:${body.state}` : ""}`); return Response.json({}); }
+      return Response.json(path.includes("/threads/") ? { messages } : { invocations });
+    };
+    return { log, ask: ask as never };
+  };
+  const mine = { author: { memberId: "gem" }, postedAt: "2026-12-23T19:40:00Z" };
+  test("only a reply in a thread counts", () => {
+    assert.deepEqual(doorReplies(post({ spaceId: "s1", threadRoot: "r1", body: "x" })), [{ spaceId: "s1", threadRoot: "r1" }]);
+    for (const b of [post({ spaceId: "s1", body: "x" }), post({ spaceId: "s1", threadRoot: "r1" }, "read_thread"), "junk"]) assert.deepEqual(doorReplies(b), []);
+  });
+  test("the job in that thread is taken and finished; others are left alone", async () => {
+    const h = harbor([job("a", "pending"), job("b", "pending", "r2"), job("c", "waiting")], [mine]);
+    assert.equal(await finishAnswered([{ spaceId: "s1", threadRoot: "r1" }], h.ask), 1);
+    assert.deepEqual(h.log, ["a/ack", "a/update:done"]);
+  });
+  test("no message of its own after the ask, no finish", async () => {
+    for (const messages of [[], [{ ...mine, author: { memberId: "connor" } }], [{ ...mine, postedAt: "2026-12-23T19:00:00Z" }]]) {
+      const h = harbor([job("a", "pending")], messages);
+      assert.equal(await finishAnswered([{ spaceId: "s1", threadRoot: "r1" }], h.ask), 0);
+      assert.deepEqual(h.log, []);
+    }
+  });
+  test("in the Worker: the reply goes through untouched, then the job is closed with the agent's own key", async () => {
+    const seen: string[] = [], waits: Promise<unknown>[] = [];
+    const HARBOR = { testFetch: async (r: Request) => {
+      const path = new URL(r.url).pathname;
+      seen.push(`${r.method} ${path} ${r.headers.get("authorization") === `Bearer ${KEY}`}`);
+      if (path === "/mcp") return new Response("data: ok\n\n", { headers: { "content-type": "text/event-stream" } });
+      return Response.json(path.includes("/threads/") ? { messages: [mine] } : { invocations: [job("a", "pending")] });
+    } };
+    const res = await worker.fetch(new Request(`${org}/mcp/k/${KEY}`, { method: "POST", body: post({ spaceId: "s1", threadRoot: "r1", body: "hi" }) }), { ...(env as object), HARBOR } as never, { waitUntil: (p: Promise<unknown>) => void waits.push(p) } as never);
+    assert.equal(await res.text(), "data: ok\n\n");
+    await Promise.all(waits);
+    assert.deepEqual(seen, ["POST /mcp true", "GET /v1/agent/invocations true", "GET /v1/spaces/s1/threads/r1 true", "POST /v1/agent/invocations/a/ack true", "POST /v1/agent/invocations/a/update true"]);
   });
 });

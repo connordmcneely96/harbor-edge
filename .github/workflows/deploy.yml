@@ -80,6 +80,8 @@ jobs:
           # Wake on mention (src/wake.ts): Grok Bot's webhook routine. Harbor doesn't wake Grok without both.
           GROK_WAKE_URL: ${{ secrets.GROK_WAKE_URL }}
           GROK_WAKE_KEY: ${{ secrets.GROK_WAKE_KEY }}
+          # The inbox Gemini's task watches. A secret because the repo and its logs are public.
+          GEMINI_WAKE_EMAIL: ${{ secrets.GEMINI_WAKE_EMAIL }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           INTAKE_GH_TOKEN: ${{ secrets.INTAKE_GH_TOKEN }}
           X_CLIENT_SECRET: ${{ secrets.X_CLIENT_SECRET }}

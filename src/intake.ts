@@ -49,7 +49,7 @@ import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } fro
 import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
-import { sendWake, wakeTarget, wakesFor, type Wake, type WakeInvocation, type WakeMember } from "./wake";
+import { anyWake, canWake, mailTarget, sendWake, sendWakeMail, WAKE_ENGINES, WAKE_NAME, wakeTarget, wakesFor, type Wake, type WakeEngine, type WakeInvocation, type WakeMember } from "./wake";
 import { engineMember, handoffBlock, trainEngine, trainKey, trainPost, type TrainMember } from "./train";
 import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
@@ -2907,14 +2907,21 @@ export class IntakeBrain extends DurableObject<Env> {
     });
     await drain(sql, "mention", crypto.randomUUID(), async (row: InboxRow) => {
       const wake = JSON.parse(row.payload) as Wake;
-      const target = wakeTarget(this.env, wake.engine);
-      if (!target) throw new Error("GROK_WAKE_URL or GROK_WAKE_KEY is missing");
-      await sendWake(target, wake, this.threadLink(wake.spaceId, wake.threadRootId));
-      await this.ctx.storage.put("wake:last", { at: new Date().toISOString(), outcome: "woke Grok" });
+      const link = this.threadLink(wake.spaceId, wake.threadRootId);
+      if (wake.engine === "gemini") {
+        const target = mailTarget(this.env);
+        if (!target) throw new Error("GEMINI_WAKE_EMAIL is missing");
+        await sendWakeMail(target, wake, link);
+      } else {
+        const target = wakeTarget(this.env, "grok");
+        if (!target) throw new Error("GROK_WAKE_URL or GROK_WAKE_KEY is missing");
+        await sendWake(target, wake, link);
+      }
+      await this.ctx.storage.put(this.wakeKey(wake.engine), { at: new Date().toISOString(), outcome: wake.engine === "gemini" ? "emailed Gemini" : "woke Grok" });
     }, () => Date.now(), async (row, why) => {
-      const wake = JSON.parse(row.payload) as Wake;
-      await this.ctx.storage.put("wake:last", { at: new Date().toISOString(), outcome: `failed: ${why}`.slice(0, 160) });
-      await this.alert({ level: "high", title: "Harbor couldn't wake Grok", body: `A mention is waiting for Grok: ${why}. Tell Grok to check Harbor, then fix the routine.`, url: this.threadLink(wake.spaceId, wake.threadRootId) });
+      const wake = JSON.parse(row.payload) as Wake, name = WAKE_NAME[wake.engine];
+      await this.ctx.storage.put(this.wakeKey(wake.engine), { at: new Date().toISOString(), outcome: `failed: ${why}`.slice(0, 160) });
+      await this.alert({ level: "high", title: `Harbor couldn't wake ${name}`, body: `A mention is waiting for ${name}: ${why}. Tell ${name} to check Harbor, then fix ${wake.engine === "gemini" ? "the wake email" : "the routine"}.`, url: this.threadLink(wake.spaceId, wake.threadRootId) });
     });
     for (const kind of ["train", "mention"] as const) {
       const { open, nextAt } = openCount(sql, kind);
@@ -2926,10 +2933,10 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /** Queue a wake for each mention Rowboat accepted. The mention's own id is the key, so one mention is one wake. */
   async wakeFor(invocations: WakeInvocation[]): Promise<number> {
-    if (!wakeTarget(this.env, "grok")) return 0;
+    if (!anyWake(this.env)) return 0;
     const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: WakeMember[] };
     let n = 0;
-    for (const w of wakesFor(invocations, members)) if (enqueue(this.ctx.storage.sql, "mention", w.id, w)) n++;
+    for (const w of wakesFor(invocations, members)) if (canWake(this.env, w.engine) && enqueue(this.ctx.storage.sql, "mention", w.id, w)) n++;
     if (!n) return 0;
     const jobs = new Set((await this.ctx.storage.get<string[]>("jobs")) ?? []);
     jobs.add("inbox");
@@ -2941,16 +2948,24 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /** An agent posted over MCP: ask Rowboat who is waiting in that Space. */
   async wakeSpace(spaceId: string): Promise<number> {
-    if (!wakeTarget(this.env, "grok")) return 0;
+    if (!anyWake(this.env)) return 0;
     const { invocations } = (await this.harbor("GET", `/v1/spaces/${encodeURIComponent(spaceId)}/invocations`)) as { invocations: WakeInvocation[] };
     return this.wakeFor(invocations);
   }
 
-  /** "Grok wake: …" in "@LLD Agent status". */
+  private wakeKey(engine: WakeEngine): string {
+    return engine === "grok" ? "wake:last" : `wake:last:${engine}`;
+  }
+
+  /** "Grok wake: …" and "Gemini wake: …" in "@LLD Agent status". */
   private async wakeLine(): Promise<string> {
-    if (!wakeTarget(this.env, "grok")) return "Grok wake: off (GROK_WAKE_URL and GROK_WAKE_KEY not set).";
-    const last = await this.ctx.storage.get<{ at: string; outcome: string }>("wake:last");
-    return `Grok wake: on${last ? `, last ${last.at.slice(11, 16)}Z → ${last.outcome}` : ", nothing to wake yet"}.`;
+    const lines: string[] = [];
+    for (const e of WAKE_ENGINES) {
+      if (!canWake(this.env, e)) { lines.push(`${WAKE_NAME[e]} wake: off (${e === "grok" ? "GROK_WAKE_URL and GROK_WAKE_KEY" : "GEMINI_WAKE_EMAIL"} not set).`); continue; }
+      const last = await this.ctx.storage.get<{ at: string; outcome: string }>(this.wakeKey(e));
+      lines.push(`${WAKE_NAME[e]} wake: on${last ? `, last ${last.at.slice(11, 16)}Z → ${last.outcome}` : ", nothing to wake yet"}.`);
+    }
+    return lines.join("\n");
   }
 
   // ── notebook bridge: Gemini / NotebookLM (635A anchor) ─────────────────────
