@@ -5,6 +5,7 @@
 
 import { mintSession } from "./session.js";
 import { createChat, chatHref, parseChatHash } from "./chat.js";
+import { createFiles, parseFilesHash } from "./files.js";
 
 const CFG = (typeof window !== "undefined" && window.HARBOR) || {};
 const $ = (id) => document.getElementById(id);
@@ -261,8 +262,8 @@ function wireBoard() {
 
 // ── Harbor shell (638O): Bridge is native; the other tabs show Rowboat's own screens in the frame. ──────────
 export const TABS = ["bridge", "builds", "spaces", "activity", "agents", "browse"];
-const NATIVE = { bridge: "app", builds: "builds", chat: "chat" };
-let chat = null;
+const NATIVE = { bridge: "app", builds: "builds", chat: "chat", files: "files" };
+let chat = null, files = null, lastChat = null;
 
 /** "#/activity" → { tab, path }. Only paths inside this org are ever framed; anything else falls back to the Bridge. */
 export function resolveRoute(hash, org) {
@@ -285,12 +286,21 @@ export function resolveRoute(hash, org) {
 
 function route() {
   const thread = parseChatHash(location.hash);
-  const { tab, path } = thread ? { tab: "chat", path: null } : resolveRoute(location.hash, CFG.org);
+  const filesView = !thread ? parseFilesHash(location.hash) : null;
+  const { tab, path } = thread ? { tab: "chat", path: null } : filesView ? { tab: "files", path: null } : resolveRoute(location.hash, CFG.org);
+  if (thread) lastChat = thread;
   if (chat) { if (thread) { scrollTo(0, 0); chat.open(thread); } else chat.close(); }
+  if (files) {
+    if (filesView) {
+      scrollTo(0, 0);
+      const back = lastChat && lastChat.space === filesView.space ? `#/chat/${lastChat.space}/${lastChat.root}` : "#/bridge";
+      files.open(filesView.space, back);
+    } else files.close();
+  }
   for (const a of document.querySelectorAll(".tabs a")) { if (a.dataset.tab === tab) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); }
   const frame = $("frame");
   for (const [t, id] of Object.entries(NATIVE)) $(id).hidden = t !== tab;
-  if (NATIVE[tab]) { frame.hidden = true; if (tab !== "chat") load(); return; }
+  if (NATIVE[tab]) { frame.hidden = true; if (tab !== "chat" && tab !== "files") load(); return; }
   if (frame.dataset.path !== path) { $("loadbar").hidden = false; frame.src = path; frame.dataset.path = path; }
   frame.hidden = false;
 }
@@ -344,7 +354,10 @@ if (typeof document !== "undefined" && document.getElementById("app")) {
   tick(); setInterval(tick, 15_000);
   try { tuckRailOnPhone(innerWidth, localStorage); } catch { /* storage off: the rail just starts docked */ }
   wireBoard();
-  if (CFG.api && CFG.apex && CFG.org) { chat = createChat({ api: CFG.api, apex: CFG.apex, org: CFG.org, $ }); chat.init(); }
+  if (CFG.api && CFG.apex && CFG.org) {
+    chat = createChat({ api: CFG.api, apex: CFG.apex, org: CFG.org, $ }); chat.init();
+    files = createFiles({ api: CFG.api, apex: CFG.apex, org: CFG.org, $ }); files.init();
+  }
   document.querySelector(".tabs").addEventListener("click", retap);
   $("frame").addEventListener("load", () => { $("loadbar").hidden = true; });
   addEventListener("hashchange", route);
