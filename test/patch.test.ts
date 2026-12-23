@@ -78,3 +78,8 @@ describe("hubIssue with a patch", () => {
     assert.doesNotMatch(b, /\*\*Patch\*\*/);
   });
 });
+
+test("a patch from Antigravity is Gemini's", () => {
+  assert.equal(engineOf("Antigravity", "patch ready"), "gemini");
+  assert.equal(engineOf("Chief of Staff - Grok", "checked against antigravity"), "grok");
+});

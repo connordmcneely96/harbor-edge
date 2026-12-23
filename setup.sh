@@ -6514,8 +6514,8 @@ export function refusePatch(paths: string[], extra = false): string | null {
 /** Which engine wrote the patch, from the author's name or the message text ("from Grok"). */
 export function engineOf(authorName: string, text: string): Engine | null {
   for (const s of [authorName, text]) {
-    const m = s.match(/\b(grok|gemini)\b/i);
-    if (m) return m[1]!.toLowerCase() as Engine;
+    const m = s.match(/\b(grok|gemini|antigravity)\b/i);
+    if (m) return m[1]!.toLowerCase() === "grok" ? "grok" : "gemini"; // Antigravity is Gemini's builder seat
   }
   return null;
 }
@@ -7250,9 +7250,13 @@ export function trainEngine(payload: Record<string, any>): { engine: TrainEngine
   return { engine: engines[0]!, issue: { number: issue.number, title: String(issue.title ?? ""), url: String(issue.html_url ?? "") } };
 }
 
-/** The agent member for an engine: a member whose name contains it (never a person). */
+/**
+ * The agent member that builds for an engine: a member whose name contains it (never a person). Gemini has two seats. The
+ * Gemini app researches and answers but can't open a repo (23 Dec, #158), so builds go to the Antigravity member when there is one.
+ */
 export function engineMember(members: TrainMember[], engine: TrainEngine): TrainMember | null {
-  return members.find((m) => m.kind !== "person" && m.kind !== "human" && m.displayName.toLowerCase().includes(engine)) ?? null;
+  const named = (name: string) => members.find((m) => m.kind !== "person" && m.kind !== "human" && m.displayName.toLowerCase().includes(name)) ?? null;
+  return (engine === "gemini" ? named("antigravity") : null) ?? named(engine);
 }
 
 /**

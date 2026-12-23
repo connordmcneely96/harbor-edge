@@ -1,0 +1,151 @@
+#!/usr/bin/env node
+/**
+ * An engine's seat in Harbor, from its own cloud computer (runway 52, 67). For an engine nothing outside can start, such as
+ * the Antigravity agent (Gemini's builder) in a cloud automation: it runs on a schedule and asks Harbor what is waiting.
+ *
+ *   node scripts/harbor-seat.mjs check                         who am I, and what waits (changes nothing)
+ *   node scripts/harbor-seat.mjs next                          claim one job and print it, or NOTHING / BUSY
+ *   node scripts/harbor-seat.mjs beat <id> "Running tests"     still working; Harbor gives up on 30 silent minutes
+ *   node scripts/harbor-seat.mjs reply <id> note.md            answer in the thread, and finish
+ *   node scripts/harbor-seat.mjs reply <id> note.md --patch 158-gemini.patch --issue 158
+ *                                                              the same, with one patch handed to the Claude agent
+ *   node scripts/harbor-seat.mjs ask <id> "One question"       needs a person; their reply comes back through `next`
+ *
+ * The agent key is never here, never printed, never an argument. Antigravity's network secret adds it to requests for this
+ * host. Elsewhere set HARBOR_SEAT_KEY in the environment. curl does the sending, because it follows the machine's proxy.
+ */
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const BASE = (process.env.HARBOR_SEAT_URL || "https://lld-team.spaces.leadershiplegacydigital.com").replace(/\/+$/, "");
+const MAX_BODY = 65_536; // Rowboat's limit for one message
+const STALE_MS = 35 * 60_000; // Rowboat gives up on 30 silent minutes; past that the run that held it is gone
+const GIVE_UP_MS = 6 * 3_600_000;
+const PROTECTED = /^(?:\.github(?:\/|$)|setup\.sh$|wrangler\.toml$|harbor\.config\.env$|scripts\/dispatch\.mjs$)/;
+
+function call(method, path, body) {
+  if (!/^https:\/\//.test(BASE) && !/^http:\/\/127\.0\.0\.1(:\d+)?$/.test(BASE)) throw new Error("HARBOR_SEAT_URL must be https");
+  const key = (process.env.HARBOR_SEAT_KEY || "").trim().replace(/^Bearer\s+/i, "");
+  // Everything goes through curl's config on stdin, so neither a key nor a message shows in the process list.
+  const q = (s) => `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n").replace(/\r/g, "\\r").replace(/\t/g, "\\t")}"`;
+  const config = [
+    `url = ${q(BASE + path)}`, `request = ${q(method)}`, "silent", "show-error", "max-time = 60", `write-out = "\\n%{http_code}"`,
+    `header = "accept: application/json"`,
+    ...(key ? [`header = ${q(`authorization: Bearer ${key}`)}`] : []),
+    ...(body === undefined ? [] : [`header = "content-type: application/json"`, `data-raw = ${q(JSON.stringify(body))}`]),
+  ].join("\n");
+  const r = spawnSync("curl", ["--config", "-"], { input: config, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
+  if (r.error || r.status !== 0) throw new Error(`could not reach Harbor: ${(r.stderr || String(r.error)).trim().slice(0, 200)}`);
+  const cut = r.stdout.lastIndexOf("\n");
+  const status = Number(r.stdout.slice(cut + 1));
+  const text = r.stdout.slice(0, cut);
+  if (status < 200 || status > 299) {
+    const why = status === 401 ? "Harbor did not accept the key. Check the network secret: this host, type Bearer token." : status === 403 ? "that is not an agent's key, or the agent is not in that Space." : text.slice(0, 200);
+    throw new Error(`HTTP ${status} on ${path}: ${why}`);
+  }
+  return text ? JSON.parse(text) : {};
+}
+
+const listed = () => call("GET", "/v1/agent/invocations").invocations ?? [];
+const update = (id, body) => call("POST", `/v1/agent/invocations/${encodeURIComponent(id)}/update`, body);
+const ack = (id) => call("POST", `/v1/agent/invocations/${encodeURIComponent(id)}/ack`);
+const line = (s) => String(s).replace(/\s+/g, " ").trim();
+
+/** What to do with the list: an answer first, then the oldest waiting mention, then a job whose run died. One job at a time. */
+export function pick(invocations, now) {
+  const age = (i) => now - Date.parse(i.updatedAt);
+  const old = [...invocations].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+  const dead = old.filter((i) => i.state === "working" && now - Date.parse(i.createdAt) > GIVE_UP_MS && age(i) > STALE_MS);
+  const live = old.find((i) => i.state === "working" && age(i) <= STALE_MS);
+  if (live) return { dead, busy: live };
+  const pending = old.filter((i) => i.state === "pending");
+  const job = pending.find((i) => i.answers) ?? pending[0] ?? old.find((i) => i.state === "working" && !dead.includes(i));
+  return { dead, job: job ?? null };
+}
+
+/** The files a patch names, without a/ and b/. */
+const paths = (patch) => [...patch.matchAll(/^(?:diff --git a\/(\S+) b\/(\S+)|(?:---|\+\+\+) [ab]\/(\S+)|(?:rename|copy) (?:from|to) (\S+))/gm)].flatMap((m) => m.slice(1).filter(Boolean));
+
+/** The message that hands a patch to the Claude agent: the words Harbor looks for, then the patch, byte for byte. */
+export function patchMessage(note, patch, issue, claude) {
+  const text = patch.replace(/\r\n/g, "\n").replace(/\n*$/, "\n");
+  if (!/^diff --git /m.test(text)) throw new Error("that file is not a git patch (git format-patch makes one)");
+  if (/^(?:diff --git |--- a\/)/m.test(note)) throw new Error("the note holds a second patch; keep the note to words");
+  const bad = [...new Set(paths(text).filter((p) => PROTECTED.test(p)))];
+  if (bad.length) throw new Error(`this patch touches protected files: ${bad.join(", ")}`);
+  const fence = "`".repeat(Math.max(2, ...(text.match(/`+/g) ?? []).map((r) => r.length)) + 1);
+  const mention = `[@${claude.displayName.replace(/[\[\]]/g, "")}](#member:${claude.id})`;
+  const body = `${mention} patch ready for train issue #${issue}. Closes #${issue}\n\n${note.trim()}\n\n${fence}diff\n${text}${fence}`;
+  if (body.length > MAX_BODY) throw new Error(`the message is ${body.length} characters and Harbor takes ${MAX_BODY}; make the patch smaller, or ask Connor to split the issue`);
+  return body;
+}
+
+function find(id) {
+  const inv = listed().find((i) => i.id === id);
+  if (!inv) throw new Error(`no open job ${id}; it may be finished or cancelled`);
+  return inv;
+}
+
+function main([cmd, id, arg, ...rest]) {
+  if (cmd === "check") {
+    const all = listed(); // only an agent's key may read this
+    console.log(`Connected as ${call("GET", "/v1/me").member?.displayName ?? "an agent"}. Open jobs: ${all.length}${all.length ? ` (${all.map((i) => i.state).join(", ")})` : ""}.`);
+    return;
+  }
+  if (cmd === "next") {
+    const { dead, busy, job } = pick(listed(), Date.now());
+    for (const d of dead) update(d.id, { state: "failed", error: "The run stopped before it finished, more than once. Mention me again to retry." });
+    if (busy) return console.log(`BUSY: another run is on ${busy.id}. Stop here.`);
+    if (!job) return console.log("NOTHING: no job is waiting. Stop here.");
+    let work = job;
+    if (job.state === "pending") ack(job.id);
+    if (job.answers) {
+      update(job.answers, { state: "working", activity: "Reading your answer" });
+      update(job.id, { state: "done" });
+      work = { ...job, id: job.answers };
+    } else update(job.id, { state: "working", activity: "Reading the request" });
+    const { spaceId, threadRootId } = job.conversation;
+    let thread = [];
+    try {
+      const t = call("GET", `/v1/spaces/${encodeURIComponent(spaceId)}/threads/${encodeURIComponent(threadRootId)}?limit=30`);
+      thread = [t.root, ...(t.replies ?? t.messages ?? [])].filter(Boolean).map((m) => ({ id: m.id, author: m.author?.displayName ?? m.author?.memberId, body: String(m.body ?? "").slice(0, 8000) }));
+    } catch { /* the request itself is enough to start */ }
+    console.log(JSON.stringify({ id: work.id, isAnswer: !!job.answers, resumed: job.state === "working", space: job.where?.spaceName, request: job.trigger.body, instructions: job.instructions, thread }, null, 2));
+    return;
+  }
+  if (cmd === "beat" && id) return void (update(id, { state: "working", activity: line(arg || "Working").slice(0, 200) }), console.log("ok"));
+  if (cmd === "ask" && id && arg) {
+    const inv = find(id);
+    call("POST", `/v1/spaces/${encodeURIComponent(inv.conversation.spaceId)}/messages`, { threadRoot: inv.conversation.threadRootId, body: `⏸ I need an answer: ${arg.trim()}`, actingMode: "direct" });
+    update(id, { state: "waiting", activity: line(arg).slice(0, 200) });
+    return console.log("Asked. Stop here; the answer arrives through `next`.");
+  }
+  if (cmd === "reply" && id && arg) {
+    const opt = (n) => (rest.includes(n) ? rest[rest.indexOf(n) + 1] : undefined);
+    const note = readFileSync(arg, "utf8");
+    const file = opt("--patch");
+    const issue = Number(opt("--issue"));
+    let body = note.trim();
+    let claude;
+    if (file) {
+      if (!Number.isInteger(issue) || issue < 1) throw new Error("--patch needs --issue <number>");
+      claude = (call("GET", "/v1/members").members ?? []).find((m) => (m.agentKind || m.ownerId) && /\bclaude\b/i.test(m.displayName));
+      if (!claude) throw new Error("no Claude agent in Harbor's member list");
+      body = patchMessage(note, readFileSync(file, "utf8"), issue, claude);
+    }
+    if (!body) throw new Error("the note is empty");
+    if (body.length > MAX_BODY) throw new Error(`the note is ${body.length} characters and Harbor takes ${MAX_BODY}`);
+    const inv = find(id);
+    const sent = call("POST", `/v1/spaces/${encodeURIComponent(inv.conversation.spaceId)}/messages`, { threadRoot: inv.conversation.threadRootId, body, actingMode: "direct" });
+    update(id, { state: "done" });
+    const refused = claude && (sent.invocations ?? []).find((i) => i.agentId === claude.id && i.state === "refused");
+    if (refused) throw new Error(`posted, but Harbor would not hand it to Claude: ${refused.refusal?.message ?? "refused"}`);
+    return console.log(file ? "Posted with the patch and handed to the Claude agent. Done." : "Posted. Done.");
+  }
+  throw new Error("use: check | next | beat <id> <text> | reply <id> <note file> [--patch <file> --issue <n>] | ask <id> <question>");
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try { main(process.argv.slice(2)); } catch (err) { console.error(`harbor-seat: ${err.message}`); process.exit(1); }
+}

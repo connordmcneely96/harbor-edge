@@ -102,8 +102,8 @@ export function refusePatch(paths: string[], extra = false): string | null {
 /** Which engine wrote the patch, from the author's name or the message text ("from Grok"). */
 export function engineOf(authorName: string, text: string): Engine | null {
   for (const s of [authorName, text]) {
-    const m = s.match(/\b(grok|gemini)\b/i);
-    if (m) return m[1]!.toLowerCase() as Engine;
+    const m = s.match(/\b(grok|gemini|antigravity)\b/i);
+    if (m) return m[1]!.toLowerCase() === "grok" ? "grok" : "gemini"; // Antigravity is Gemini's builder seat
   }
   return null;
 }

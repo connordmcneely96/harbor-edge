@@ -1,0 +1,130 @@
+// Runway 52, 67 · an engine's seat from its own computer (scripts/harbor-seat.mjs), against a stand-in Harbor.
+import { test, describe } from "node:test";
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { spawn } from "node:child_process";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+// @ts-expect-error plain JS, no types
+import { patchMessage, pick } from "../scripts/harbor-seat.mjs";
+import { extractPatch, refusePatch, trainIssue } from "../src/patch.ts";
+
+const now = Date.parse("2026-12-22T18:00:00Z");
+const at = (min: number) => new Date(now - min * 60_000).toISOString();
+const inv = (id: string, state: string, age: number, more = {}) => ({
+  id, state, agentId: "gem", conversation: { spaceId: "s1", threadRootId: "root1" }, trigger: { messageId: "m1", authorId: "lld", body: "build #158" },
+  where: { spaceKind: "shared", spaceName: "team" }, createdAt: at(age), updatedAt: at(age), ...more,
+});
+const CLAUDE = { id: "cl1", displayName: "Claude", agentKind: "custom", ownerId: "connor" };
+const PATCH = ["From abc Mon Sep 17 00:00:00 2001", "Subject: [PATCH] chat pane", "", "diff --git a/harbor-app/app.js b/harbor-app/app.js", "--- a/harbor-app/app.js", "+++ b/harbor-app/app.js", "@@ -1,2 +1,3 @@", " const a = 1;", "+const tick = \"```\\n\\\\ \\\"é ✅\\\"\";", " ```", ""].join("\n");
+
+describe("pick: one job at a time", () => {
+  test("an answer goes before an older mention; nothing waiting is null", () => {
+    assert.equal(pick([inv("old", "pending", 50), inv("ans", "pending", 5, { answers: "w1" }), inv("w1", "waiting", 60)], now).job.id, "ans");
+    assert.equal(pick([inv("w1", "waiting", 60)], now).job, null);
+  });
+  test("a live run blocks a second one; a dead run is taken again; after six hours it is given up", () => {
+    assert.equal(pick([inv("a", "working", 10), inv("b", "pending", 5)], now).busy.id, "a");
+    assert.equal(pick([inv("a", "working", 60)], now).job.id, "a");
+    const r = pick([inv("a", "working", 400), inv("b", "pending", 5)], now);
+    assert.deepEqual([r.dead.map((d: { id: string }) => d.id), r.job.id], [["a"], "b"]);
+  });
+});
+
+describe("patchMessage: what Harbor reads back", () => {
+  test("the patch survives byte for byte, names its issue, and mentions Claude", () => {
+    const body = patchMessage("555 tests pass.", PATCH, 158, CLAUDE);
+    const got = extractPatch(body)!;
+    assert.equal(got.patch, PATCH);
+    assert.equal(got.extra, false);
+    assert.equal(refusePatch(got.paths, got.extra), null);
+    assert.equal(trainIssue(got.rest), 158);
+    assert.match(body, /^\[@Claude\]\(#member:cl1\)/);
+  });
+  test("refuses protected files, a note with a second patch, a non-patch and an oversized one", () => {
+    for (const p of [".github/workflows/x.yml", "setup.sh", "wrangler.toml", "harbor.config.env", "scripts/dispatch.mjs"]) {
+      const bad = PATCH.replaceAll("harbor-app/app.js", p);
+      assert.throws(() => patchMessage("n", bad, 158, CLAUDE), /protected/, p);
+      assert.ok(refusePatch(extractPatch(bad)!.paths), `Harbor refuses ${p} too`);
+    }
+    assert.throws(() => patchMessage(PATCH, PATCH, 158, CLAUDE), /second patch/);
+    assert.throws(() => patchMessage("n", "hello", 158, CLAUDE), /not a git patch/);
+    assert.throws(() => patchMessage("n", PATCH + " x".repeat(40_000), 158, CLAUDE), /takes 65536/);
+  });
+});
+
+async function seat(args: string[], list: unknown[], opts: { status?: number; refuse?: boolean } = {}) {
+  const calls: { method: string; path: string; auth?: string; body?: any }[] = [];
+  const server = createServer(async (req, res) => {
+    let raw = "";
+    for await (const c of req) raw += c;
+    const path = req.url!;
+    calls.push({ method: req.method!, path, auth: req.headers.authorization, body: raw ? JSON.parse(raw) : undefined });
+    res.statusCode = opts.status ?? 200;
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify(
+      path === "/v1/agent/invocations" ? { invocations: list }
+      : path === "/v1/me" ? { member: { id: "gem", displayName: "Gemini Agent" } }
+      : path === "/v1/members" ? { members: [{ id: "p1", displayName: "Claude Person" }, CLAUDE] }
+      : path.includes("/threads/") ? { root: { id: "root1", author: { memberId: "lld" }, body: "issue #158" }, messages: [] }
+      : path.endsWith("/messages") ? { message: { id: "new" }, invocations: [{ agentId: "cl1", state: opts.refuse ? "refused" : "pending" }] }
+      : { ok: true }));
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const child = spawn(process.execPath, ["scripts/harbor-seat.mjs", ...args], { env: { ...process.env, HARBOR_SEAT_URL: url, HARBOR_SEAT_KEY: "Bearer test-key", NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" } });
+  let out = "";
+  child.stdout.on("data", (d) => (out += d));
+  child.stderr.on("data", (d) => (out += d));
+  const code = await new Promise<number>((r) => child.on("close", r));
+  server.close();
+  return { out, code, calls, did: calls.map((c) => `${c.method} ${c.path}`) };
+}
+const fresh = (id: string, state: string, more = {}) => ({ ...inv(id, state, 0, more), createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+
+describe("the commands", () => {
+  test("check changes nothing", async () => {
+    const r = await seat(["check"], [fresh("i1", "pending")]);
+    assert.match(r.out, /Connected as Gemini Agent\. Open jobs: 1 \(pending\)/);
+    assert.ok(r.did.every((d) => d.startsWith("GET ")));
+    assert.ok(r.calls.every((c) => c.auth === "Bearer test-key"));
+  });
+  test("next claims the job and prints the request and the thread", async () => {
+    const r = await seat(["next"], [fresh("i1", "pending")]);
+    const got = JSON.parse(r.out);
+    assert.deepEqual([got.id, got.request, got.thread[0].body], ["i1", "build #158", "issue #158"]);
+    assert.ok(r.did.includes("POST /v1/agent/invocations/i1/ack"));
+  });
+  test("next with nothing waiting says so and changes nothing", async () => {
+    const r = await seat(["next"], []);
+    assert.match(r.out, /^NOTHING/);
+    assert.equal(r.did.length, 1);
+  });
+  test("an answer puts the waiting job back to work under its own id", async () => {
+    const r = await seat(["next"], [fresh("w1", "waiting"), fresh("a1", "pending", { answers: "w1" })]);
+    assert.equal(JSON.parse(r.out).id, "w1");
+    assert.deepEqual(r.calls.filter((c) => c.path.endsWith("/update")).map((c) => [c.path.split("/")[4], c.body.state]), [["w1", "working"], ["a1", "done"]]);
+  });
+  test("reply with a patch posts it whole in the thread, then finishes the job", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "seat-"));
+    writeFileSync(join(dir, "n.md"), "All tests pass.");
+    writeFileSync(join(dir, "p.patch"), PATCH);
+    const args = ["reply", "i1", join(dir, "n.md"), "--patch", join(dir, "p.patch"), "--issue", "158"];
+    const r = await seat(args, [fresh("i1", "working")]);
+    assert.equal(r.code, 0, r.out);
+    const post = r.calls.find((c) => c.path === "/v1/spaces/s1/messages")!;
+    assert.equal(post.body.threadRoot, "root1");
+    assert.equal(extractPatch(post.body.body)!.patch, PATCH);
+    assert.deepEqual(r.calls.at(-1)!.body, { state: "done" });
+    const no = await seat(args, [fresh("i1", "working")], { refuse: true });
+    assert.equal(no.code, 1);
+    assert.match(no.out, /would not hand it to Claude/);
+  });
+  test("a wrong key is explained and never printed", async () => {
+    const r = await seat(["check"], [], { status: 401 });
+    assert.equal(r.code, 1);
+    assert.match(r.out, /did not accept the key/);
+    assert.doesNotMatch(r.out, /test-key/);
+  });
+});

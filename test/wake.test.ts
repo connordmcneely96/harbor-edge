@@ -114,3 +114,7 @@ describe("Gemini's wake: an email to the inbox its task watches", () => {
     }
   });
 });
+
+test("Antigravity works on its own schedule: a mention of it emails nobody", () => {
+  assert.deepEqual(wakesFor([inv("1", "ag")], [{ id: "ag", displayName: "Antigravity", ownerId: "u" }]), []);
+});
