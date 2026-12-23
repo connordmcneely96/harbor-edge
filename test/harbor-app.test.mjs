@@ -13,7 +13,7 @@ describe("Harbor app install", () => {
     const dist = mkdtempSync(join(tmpdir(), "dist-"));
     const msg = installApp(dist, { APEX_DOMAIN: "spaces.example.com", AGENT_ORG: "lld-team" });
     assert.match(msg, /installed at \/harbor\//);
-    for (const f of ["index.html", "app.js", "session.js", "app.css", "manifest.webmanifest", "config.js"]) assert.ok(existsSync(join(dist, "harbor", f)), f);
+    for (const f of ["index.html", "app.js", "chat.js", "files.js", "session.js", "app.css", "manifest.webmanifest", "config.js"]) assert.ok(existsSync(join(dist, "harbor", f)), f);
     assert.equal(readFileSync(join(dist, "harbor", "config.js"), "utf8"), 'window.HARBOR = {"api":"https://lld-team.spaces.example.com","apex":"https://spaces.example.com","org":"lld-team"};\n');
   });
   test("refuses odd config values", () => {
@@ -280,5 +280,156 @@ describe("Harbor chat pane (29d)", () => {
     assert.equal((html.match(/data-tab="/g) || []).length, 5);
     const css = read("../harbor-app/app.css");
     for (const sel of [".btn-ghost", ".chip", ".row-chat", ".chat-form textarea"]) assert.match(css, new RegExp(`${sel.replace(".", "\\.")}\\{[^}]*min-height:44px`), sel);
+  });
+});
+
+import {
+  attachmentMarkdown,
+  blobApiUrl,
+  blobWireUrl,
+  filesHref,
+  formatBytes,
+  liveAssets,
+  parseFilesHash,
+  parseMessageParts,
+  safeAssetPath,
+  sha256Hex,
+  spaceBadge,
+  uploadBlob,
+} from "../harbor-app/files.js";
+import { composeMessage } from "../harbor-app/chat.js";
+
+describe("Harbor files and chat attachments (29e)", () => {
+  const SPACE = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+  const HOST = "lld-team.spaces.example.com";
+  const HASH = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"; // sha256("hello")
+
+  test("files routes accept valid Space IDs and reject traversal", () => {
+    assert.deepEqual(parseFilesHash(`#/files/${SPACE}`), { space: SPACE });
+    assert.equal(filesHref(SPACE), `#/files/${SPACE}`);
+    assert.equal(parseFilesHash("#/files/a/b"), null);
+    assert.equal(parseFilesHash("#/files/.."), null);
+    assert.equal(filesHref("../x"), null);
+  });
+
+  test("sha256Hex handles Uint8Array and subarray views", async () => {
+    const raw = new TextEncoder().encode("xxhelloxx");
+    assert.equal(await sha256Hex(raw.subarray(2, 7)), HASH);
+  });
+
+  test("uploadBlob sends raw bytes with x-blob-sha256 and handles refusals", async () => {
+    const seen = [];
+    const bytes = new TextEncoder().encode("hello");
+    const okApi = async (path, init) => {
+      seen.push([path, init.method, init.headers, init.body]);
+      return Response.json({ blob: { hash: HASH, size: 5, mime: "image/png", width: 10, height: 20 } });
+    };
+    const blob = await uploadBlob(okApi, SPACE, bytes, "image/png");
+    assert.equal(blob.hash, HASH);
+    assert.equal(seen[0][0], `/v1/spaces/${SPACE}/blobs`);
+    assert.equal(seen[0][1], "PUT");
+    assert.equal(seen[0][2]["x-blob-sha256"], HASH);
+    assert.equal(seen[0][2]["content-type"], "image/png");
+    assert.deepEqual(seen[0][3], bytes);
+
+    await assert.rejects(() => uploadBlob(async () => new Response(null, { status: 403 }), SPACE, bytes, "image/png"), /permission/);
+    await assert.rejects(() => uploadBlob(async () => new Response(null, { status: 413 }), SPACE, bytes, "image/png"), /too large/);
+    await assert.rejects(() => uploadBlob(async () => null, SPACE, bytes, "image/png"), /Signed out/);
+    await assert.rejects(() => uploadBlob(async () => Response.json({ blob: { hash: "bad" } }), SPACE, bytes, "image/png"), /Unexpected/);
+  });
+
+  test("wire links and composeMessage match Rowboat's blob grammar", () => {
+    const imgBlob = { hash: HASH, size: 5, mime: "image/jpeg", width: 800, height: 600 };
+    const docBlob = { hash: HASH, size: 1200, mime: "application/pdf" };
+    assert.equal(
+      blobWireUrl(HOST, SPACE, HASH, "my photo.jpg", { width: 800, height: 600 }),
+      `https://${HOST}/s/${SPACE}/b/${HASH}?name=my%20photo.jpg&w=800&h=600`,
+    );
+    assert.equal(
+      attachmentMarkdown(HOST, SPACE, imgBlob, "shot [1].jpg"),
+      `![shot 1 .jpg](https://${HOST}/s/${SPACE}/b/${HASH}?name=shot%20%5B1%5D.jpg&w=800&h=600)`,
+    );
+    assert.equal(
+      attachmentMarkdown(HOST, SPACE, docBlob, "spec.pdf"),
+      `[spec.pdf](https://${HOST}/s/${SPACE}/b/${HASH}?name=spec.pdf)`,
+    );
+    assert.equal(
+      blobApiUrl(`https://${HOST}`, SPACE, HASH, { name: "a b.pdf", download: true }),
+      `https://${HOST}/v1/spaces/${SPACE}/blobs/${HASH}?name=a%20b.pdf&download=1`,
+    );
+    const body = composeMessage("", [], [
+      { status: "uploading", name: "pending.png" },
+      { status: "error", name: "bad.png" },
+      { status: "done", name: "pic.jpg", blob: imgBlob },
+    ], HOST, SPACE);
+    assert.equal(body, `![pic.jpg](https://${HOST}/s/${SPACE}/b/${HASH}?name=pic.jpg&w=800&h=600)`);
+  });
+
+  test("parseMessageParts renders only this org's blob links outside code", () => {
+    const msg = [
+      "Look:",
+      `![pic.jpg](https://${HOST}/s/${SPACE}/b/${HASH}?name=my%20pic.jpg&w=640&h=480)`,
+      `[doc.pdf](https://${HOST}/s/${SPACE}/b/${HASH}?name=doc.pdf)`,
+      `\`![code.png](https://${HOST}/s/${SPACE}/b/${HASH})\``,
+      `![evil.png](https://evil.example/s/${SPACE}/b/${HASH})`,
+    ].join("\n");
+    const parts = parseMessageParts(msg, HOST);
+    assert.deepEqual(
+      parts.filter((p) => p.kind !== "text"),
+      [
+        { kind: "image", name: "my pic.jpg", spaceId: SPACE, hash: HASH, width: 640, height: 480 },
+        { kind: "file", name: "doc.pdf", spaceId: SPACE, hash: HASH },
+      ],
+    );
+    assert.ok(parts.some((p) => p.kind === "text" && p.text.includes("code.png")));
+    assert.ok(parts.some((p) => p.kind === "text" && p.text.includes("evil.example")));
+  });
+
+  test("safeAssetPath, liveAssets, spaceBadge and formatBytes", () => {
+    assert.equal(safeAssetPath("../a/b.png", "image/png", 1), "..-a-b.png");
+    assert.equal(safeAssetPath("..", "image/png", 42), "upload-42.png");
+    assert.equal(safeAssetPath("", "image/jpeg", 7), "upload-7.jpg");
+    assert.deepEqual(
+      liveAssets([
+        { id: "2", path: "z.md" },
+        { id: "3", path: "trash.md", state: "deleted" },
+        { id: "1", path: "a/notes.md" },
+      ]).map((a) => a.id),
+      ["1", "2"],
+    );
+    assert.equal(spaceBadge({ visibility: "private", kind: "shared" }), "Private");
+    assert.equal(spaceBadge({ kind: "direct" }), "DM");
+    assert.equal(spaceBadge({ visibility: "open", kind: "shared" }), "");
+    assert.equal(formatBytes(500), "500 B");
+    assert.equal(formatBytes(2048), "2.0 KB");
+  });
+
+  test("files rules: no innerHTML, no inline script, hidden until opened, 44px targets, phone pickers, still 5 tabs", () => {
+    const read = (p) => readFileSync(new URL(p, import.meta.url), "utf8");
+    for (const f of ["../harbor-app/files.js", "../harbor-app/chat.js"]) {
+      assert.doesNotMatch(read(f), /innerHTML|insertAdjacentHTML|document\.write/, f);
+    }
+    assert.doesNotMatch(read("../harbor-app/app.js"), /\.innerHTML\s*=|insertAdjacentHTML|document\.write/);
+    const html = read("../harbor-app/index.html");
+    assert.doesNotMatch(html, /<script>(?!<\/script>)/);
+    assert.equal((html.match(/data-tab="/g) || []).length, 5);
+    assert.match(html, /id="chat-file-camera"[^>]*accept="image\/\*"[^>]*capture="environment"/);
+    assert.match(html, /id="chat-file-photo"[^>]*accept="image\/\*"[^>]*multiple/);
+    assert.match(html, /id="chat-file-any"[^>]*type="file"/);
+    const pane = html.slice(html.indexOf('id="chat"'), html.indexOf('id="gate"'));
+    assert.doesNotMatch(pane, /<button[^>]*>\s*(approve|✅)/i);
+    const css = read("../harbor-app/app.css");
+    assert.doesNotMatch(css, /#files\.screen\{/, "an id rule would beat .screen[hidden]");
+    for (const sel of [".msg-img-link", ".msg-file", ".file-row"]) assert.match(css, new RegExp(`${sel.replace(".", "\\.")}\\{[^}]*min-height:44px`), sel);
+  });
+
+  test("a very long reply is cut, never the file link after it", () => {
+    const blob = { hash: HASH, size: 5, mime: "application/pdf" };
+    const body = composeMessage("x".repeat(70_000), [], [{ status: "done", name: "a.pdf", blob }], HOST, SPACE);
+    assert.ok(body.length <= 65_536);
+    assert.ok(body.endsWith(attachmentMarkdown(HOST, SPACE, blob, "a.pdf")));
+  });
+  test("a hidden image or Download button stays hidden", () => {
+    assert.match(readFileSync(new URL("../harbor-app/app.css", import.meta.url), "utf8"), /\.msg-img\[hidden\],\.btn-ghost\[hidden\]\{display:none\}/, "their display rules would beat [hidden]");
   });
 });

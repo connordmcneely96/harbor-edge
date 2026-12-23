@@ -120,17 +120,57 @@
   <header class="glass chat-head">
     <a class="btn-ghost" href="#/bridge">Back</a>
     <h1 id="h-chat">Thread</h1>
-    <a class="btn-ghost" id="chat-rowboat" href="#/spaces">Decide in Rowboat</a>
+    <div class="chat-actions">
+      <a class="btn-ghost" id="chat-files" href="#/spaces">Files</a>
+      <a class="btn-ghost" id="chat-rowboat" href="#/spaces">Decide in Rowboat</a>
+    </div>
   </header>
   <p class="hint">Same conversation as Rowboat. Decisions happen with the reactions in the thread.</p>
   <p class="hint" id="chat-status" role="status"></p>
   <ol class="msgs" id="chat-msgs" aria-live="polite"></ol>
   <div class="chips" id="chat-agents" aria-label="Mention an agent"></div>
+  <div class="chips" id="chat-attachments" aria-label="Attachments"></div>
+  <div class="chips" aria-label="Attach from phone">
+    <label class="chip" for="chat-file-camera">Camera</label>
+    <label class="chip" for="chat-file-photo">Photos</label>
+    <label class="chip" for="chat-file-any">File</label>
+    <input class="sr" id="chat-file-camera" type="file" accept="image/*" capture="environment">
+    <input class="sr" id="chat-file-photo" type="file" accept="image/*" multiple>
+    <input class="sr" id="chat-file-any" type="file" multiple>
+  </div>
   <form class="glass dock chat-form" id="chat-form">
     <label for="chat-input" class="sr">Reply</label>
     <textarea id="chat-input" rows="2" placeholder="Reply in the thread…" maxlength="60000"></textarea>
     <button class="btn-signal" id="chat-send" type="submit">SEND</button>
   </form>
+</main>
+
+<main class="screen" id="files" hidden aria-labelledby="h-files">
+  <header class="glass chat-head">
+    <a class="btn-ghost" id="files-back" href="#/bridge">Back</a>
+    <h1 id="h-files">Files</h1>
+    <a class="btn-ghost" id="files-rowboat" href="#/spaces">Open in Rowboat</a>
+  </header>
+  <p class="hint" id="files-space"></p>
+  <nav class="chips" id="files-spaces" aria-label="Your spaces"></nav>
+  <div class="chips" aria-label="Add a file">
+    <label class="chip" for="files-upload-camera">Camera</label>
+    <label class="chip" for="files-upload-photo">Photos</label>
+    <label class="chip" for="files-upload-any">Upload file</label>
+    <input class="sr" id="files-upload-camera" type="file" accept="image/*" capture="environment">
+    <input class="sr" id="files-upload-photo" type="file" accept="image/*" multiple>
+    <input class="sr" id="files-upload-any" type="file" multiple>
+  </div>
+  <p class="hint" id="files-status" role="status"></p>
+  <section class="glass file-preview" id="files-preview" hidden aria-label="File preview">
+    <div class="tele-row">
+      <b id="files-preview-name"></b>
+      <button class="btn-ghost" id="files-preview-close" type="button">Close</button>
+    </div>
+    <div id="files-preview-body"></div>
+    <a class="btn-ghost" id="files-preview-download" hidden target="_blank" rel="noopener">Download</a>
+  </section>
+  <ol class="rows" id="files-list" aria-live="polite"></ol>
 </main>
 
 <div class="gate" id="gate" hidden>
