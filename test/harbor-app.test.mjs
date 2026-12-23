@@ -422,4 +422,14 @@ describe("Harbor files and chat attachments (29e)", () => {
     assert.doesNotMatch(css, /#files\.screen\{/, "an id rule would beat .screen[hidden]");
     for (const sel of [".msg-img-link", ".msg-file", ".file-row"]) assert.match(css, new RegExp(`${sel.replace(".", "\\.")}\\{[^}]*min-height:44px`), sel);
   });
+
+  test("a very long reply is cut, never the file link after it", () => {
+    const blob = { hash: HASH, size: 5, mime: "application/pdf" };
+    const body = composeMessage("x".repeat(70_000), [], [{ status: "done", name: "a.pdf", blob }], HOST, SPACE);
+    assert.ok(body.length <= 65_536);
+    assert.ok(body.endsWith(attachmentMarkdown(HOST, SPACE, blob, "a.pdf")));
+  });
+  test("a hidden image or Download button stays hidden", () => {
+    assert.match(readFileSync(new URL("../harbor-app/app.css", import.meta.url), "utf8"), /\.msg-img\[hidden\],\.btn-ghost\[hidden\]\{display:none\}/, "their display rules would beat [hidden]");
+  });
 });

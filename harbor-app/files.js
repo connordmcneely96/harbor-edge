@@ -159,7 +159,7 @@ function el(tag, cls, text) {
 }
 
 export function createFiles({ api: host, apex, org, $ }) {
-  let cur = null, seq = 0, previewUrl = null, backHref = "#/bridge", spaces = [];
+  let cur = null, seq = 0, previewSeq = 0, previewUrl = null, backHref = "#/bridge", spaces = [];
   const api = (path, init) => rowboatFetch({ api: host, apex }, path, init);
 
   function revokePreview() {
@@ -167,6 +167,7 @@ export function createFiles({ api: host, apex, org, $ }) {
   }
 
   function closePreview() {
+    previewSeq++; // a slower file tapped earlier must not land in a newer preview
     revokePreview();
     $("files-preview").hidden = true;
     $("files-preview-name").textContent = "";
@@ -196,6 +197,7 @@ export function createFiles({ api: host, apex, org, $ }) {
 
   async function openAsset(asset, mySeq) {
     closePreview();
+    const mine = previewSeq, stale = () => mySeq !== seq || mine !== previewSeq;
     const preview = $("files-preview"), body = $("files-preview-body"), dl = $("files-preview-download");
     $("files-preview-name").textContent = asset.path;
     preview.hidden = false;
@@ -205,11 +207,11 @@ export function createFiles({ api: host, apex, org, $ }) {
       if (isImageMime(asset.blob.mime)) {
         body.append(el("p", "hint", "Loading image…"));
         const r = await api(blobApiUrl("", cur, asset.blob.hash) || `/v1/spaces/${encodeURIComponent(cur)}/blobs/${asset.blob.hash}`).catch(() => null);
-        if (mySeq !== seq) return;
+        if (stale()) return;
         body.replaceChildren();
         if (!r?.ok) { body.append(el("p", "hint", r?.status === 403 ? "Private file: access denied." : `Could not load image (${r ? `HTTP ${r.status}` : "signed out"}).`)); return; }
         const obj = await r.blob();
-        if (mySeq !== seq) return;
+        if (stale()) return;
         previewUrl = URL.createObjectURL(obj);
         const img = el("img", "msg-img");
         img.src = previewUrl;
@@ -222,7 +224,7 @@ export function createFiles({ api: host, apex, org, $ }) {
     }
     body.append(el("p", "hint", "Loading file…"));
     const r = await api(`/v1/spaces/${encodeURIComponent(cur)}/assets/${encodeURIComponent(asset.id)}`).catch(() => null);
-    if (mySeq !== seq) return;
+    if (stale()) return;
     body.replaceChildren();
     if (!r?.ok) { body.append(el("p", "hint", r?.status === 403 ? "Private file: access denied." : `Could not read file (${r ? `HTTP ${r.status}` : "signed out"}).`)); return; }
     const json = await r.json().catch(() => null);
@@ -295,7 +297,9 @@ export function createFiles({ api: host, apex, org, $ }) {
         if (!r.ok) throw new Error(`Could not save "${path}" (HTTP ${r.status}; that name may already exist).`);
         ok++;
       } catch (err) {
-        if (mySeq === seq) status.textContent = err?.message || "Upload failed.";
+        if (mySeq !== seq) return;
+        if (ok) await refresh(mySeq); // the ones before it were saved
+        if (mySeq === seq) status.textContent = `${ok ? `Added ${ok}. ` : ""}${err?.message || "Upload failed."}`;
         return;
       }
     }

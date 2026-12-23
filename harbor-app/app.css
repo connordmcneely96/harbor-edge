@@ -171,3 +171,4 @@ h1.brandline{margin:0}
 .file-preview{padding:12px;display:grid;gap:10px}
 .file-preview[hidden]{display:none}
 .file-text{margin:0;max-height:50dvh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:400 12.5px/1.45 var(--mono);color:var(--ink);background:rgba(0,0,0,.24);padding:10px;border-radius:10px}
+.msg-img[hidden],.btn-ghost[hidden]{display:none}

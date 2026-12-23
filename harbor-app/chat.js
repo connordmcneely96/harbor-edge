@@ -53,8 +53,9 @@ export function composeMessage(text, agents = [], attachments = [], host = "", s
       .filter((a) => a && a.status === "done" && a.blob?.hash)
       .map((a) => attachmentMarkdown(host, spaceId, a.blob, a.name))
     : [];
-  const joined = [body, lines.join("\n")].filter(Boolean).join("\n\n").slice(0, 60_000);
-  return joined || null;
+  // A long text gives way, never a link: half a link is a lost file. Rowboat takes 65,536 characters.
+  const links = lines.join("\n");
+  return [body?.slice(0, Math.max(0, 65_000 - links.length)), links].filter(Boolean).join("\n\n") || null;
 }
 
 /** A message as people read it: mention tokens become "@Name". */
@@ -143,20 +144,23 @@ export function createChat({ api: host, apex, org, $ }) {
     const cached = imgUrls.get(key);
     if (typeof cached === "string" && cached.startsWith("blob:")) { img.src = cached; img.hidden = false; note.textContent = ""; return; }
     if (cached === "failed") { note.textContent = "Image unavailable."; return; }
-    if (cached === "loading") return;
-    imgUrls.set(key, "loading");
+    // The list is redrawn while an image loads, so every copy drawn meanwhile waits for the same bytes.
+    const show = (src, text) => { for (const w of waiting) { if (src) { w.img.src = src; w.img.hidden = false; } w.note.textContent = text; } };
+    if (Array.isArray(cached)) { cached.push({ img, note }); return; }
+    const waiting = [{ img, note }];
+    imgUrls.set(key, waiting);
     const r = await api(blobApiUrl("", spaceId, hash)).catch(() => null);
     if (mySeq !== viewSeq) { imgUrls.delete(key); return; }
     if (!r?.ok) {
       imgUrls.set(key, "failed");
-      note.textContent = r?.status === 403 ? "Private image." : "Image unavailable.";
+      show(null, r?.status === 403 ? "Private image." : "Image unavailable.");
       return;
     }
     const obj = await r.blob();
     if (mySeq !== viewSeq) { imgUrls.delete(key); return; }
     const url = URL.createObjectURL(obj);
     imgUrls.set(key, url);
-    if (img.isConnected) { img.src = url; img.hidden = false; note.textContent = ""; }
+    show(url, "");
   }
 
   async function loadMembers() {
