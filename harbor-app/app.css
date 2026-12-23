@@ -141,7 +141,7 @@ h1.brandline{margin:0}
 .failbar.warn{border-color:var(--lamp);color:var(--lamp)}
 
 /* Chat pane (29d): Rowboat's own thread. Every tap target is at least 44px. */
-#chat.screen{display:flex;flex-direction:column;min-height:100dvh}
+#chat.screen:not([hidden]){display:flex;flex-direction:column;min-height:100dvh}
 .chat-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px}
 .chat-head h1{font:700 15px var(--display);margin:0}
 .btn-ghost{display:inline-grid;place-items:center;min-height:44px;padding:0 12px;border:1px solid var(--line,#2a3b4a);border-radius:10px;color:var(--ink);text-decoration:none;font:600 13px var(--sans)}

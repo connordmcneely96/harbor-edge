@@ -230,7 +230,7 @@ test("Decide rows say how long they have waited (8 Nov)", () => {
   assert.equal(waitedLine(now - 3 * 86_400_000, now), "waiting 3d");
 });
 
-import { parseThreadLink, chatHref, parseChatHash, agentsOf, composeBody, withMention, visible } from "../harbor-app/chat.js";
+import { parseThreadLink, chatHref, parseChatHash, agentsOf, composeBody, withMention, visible, readable } from "../harbor-app/chat.js";
 import { rowboatFetch } from "../harbor-app/session.js";
 
 describe("Harbor chat pane (29d)", () => {
@@ -256,10 +256,19 @@ describe("Harbor chat pane (29d)", () => {
     const calls = [];
     const f = async (u, o) => { calls.push([u, o?.method, o?.credentials]); return new Response(null, { status: calls.length === 1 ? 401 : 200 }); };
     const storage = memStore({ issuer: "https://s.example.com", clientId: "c", tokens: { access: "a", refresh: "r", expiresAt: Date.now() + 3600e3 } });
-    const res = await rowboatFetch("https://s.example.com", "/v1/members", {}, { f, storage });
+    const res = await rowboatFetch({ api: "https://team.s.example.com", apex: "https://s.example.com" }, "/v1/members", {}, { f, storage });
     assert.equal(res.status, 200);
-    assert.deepEqual(calls.map((c) => c[0]), ["https://s.example.com/v1/members", "https://s.example.com/v1/session", "https://s.example.com/v1/members"]);
+    assert.deepEqual(calls.map((c) => c[0]), ["https://team.s.example.com/v1/members", "https://s.example.com/v1/session", "https://team.s.example.com/v1/members"], "messages on the team host, sign-in on the apex");
     assert.equal(calls[0][2], "include");
+  });
+  test("a mention is sent as Rowboat's token, and read back as a name", () => {
+    const agents = [{ id: "g1", displayName: "Gemini" }, { id: "g2", displayName: "Gemini Agent" }];
+    const sent = composeBody("@Gemini Agent look, @Gemini too; me@Gemini.com and [@Gemini](#member:g1) stay", agents);
+    assert.equal(sent, "[@Gemini Agent](#member:g2) look, [@Gemini](#member:g1) too; me@Gemini.com and [@Gemini](#member:g1) stay");
+    assert.equal(readable(sent), "@Gemini Agent look, @Gemini too; me@Gemini.com and @Gemini stay");
+  });
+  test("the pane is hidden until a thread opens it", () => {
+    assert.doesNotMatch(readFileSync(new URL("../harbor-app/app.css", import.meta.url), "utf8"), /#chat\.screen\{/, "an id rule would beat .screen[hidden]");
   });
   test("no innerHTML or inline script, no approve button, 44px targets, no new tab", () => {
     const read = (p) => readFileSync(new URL(p, import.meta.url), "utf8");

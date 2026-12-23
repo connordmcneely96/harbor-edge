@@ -344,7 +344,7 @@ if (typeof document !== "undefined" && document.getElementById("app")) {
   tick(); setInterval(tick, 15_000);
   try { tuckRailOnPhone(innerWidth, localStorage); } catch { /* storage off: the rail just starts docked */ }
   wireBoard();
-  if (CFG.apex && CFG.org) { chat = createChat({ apex: CFG.apex, org: CFG.org, $ }); chat.init(); }
+  if (CFG.api && CFG.apex && CFG.org) { chat = createChat({ api: CFG.api, apex: CFG.apex, org: CFG.org, $ }); chat.init(); }
   document.querySelector(".tabs").addEventListener("click", retap);
   $("frame").addEventListener("load", () => { $("loadbar").hidden = true; });
   addEventListener("hashchange", route);

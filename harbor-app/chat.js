@@ -32,11 +32,21 @@ export function agentsOf(members) {
   return (members || []).filter((m) => m && (m.ownerId || m.agentKind) && m.displayName);
 }
 
-/** Text to post: trimmed, capped, empty → null. A mention is just the agent's name after "@", as people type it in Rowboat. */
-export function composeBody(text) {
-  const t = (text || "").trim();
-  return t ? t.slice(0, 60_000) : null;
+/**
+ * Text to post: trimmed, capped, empty → null. Rowboat only reads a mention as a link token, [@Name](#member:<id>), so
+ * "@Name" of a known agent becomes one; as plain text it would reach nobody.
+ */
+export function composeBody(text, agents = []) {
+  let t = (text || "").trim().slice(0, 60_000);
+  for (const a of [...agents].sort((x, y) => y.displayName.length - x.displayName.length)) {
+    const name = a.displayName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    t = t.replace(new RegExp(`(^|[^\\w[@])@${name}(?![\\w])`, "g"), (_, before) => `${before}[@${a.displayName.replace(/[\[\]]/g, "")}](#member:${a.id})`);
+  }
+  return t || null;
 }
+
+/** A message as people read it: mention tokens become "@Name". */
+export const readable = (body) => String(body || "").replace(/\[([@#][^\]\n]*)\]\(#(?:member:[^)\s]+|space:[^)\s]+|here|rowboat)\)/g, "$1");
 
 /** Adds "@Name " to the draft once, at the start of a new word. */
 export function withMention(draft, name) {
@@ -53,9 +63,9 @@ export function visible(thread) {
 function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
 function hhmm(iso) { const d = new Date(iso); return Number.isNaN(+d) ? "" : `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; }
 
-export function createChat({ apex, org, $ }) {
+export function createChat({ api: host, apex, org, $ }) {
   let cur = null, names = new Map(), agents = [], timer = 0, me = null, sending = false;
-  const api = (path, init) => rowboatFetch(apex, path, init);
+  const api = (path, init) => rowboatFetch({ api: host, apex }, path, init);
 
   async function loadMembers() {
     if (agents.length) return;
@@ -85,7 +95,7 @@ export function createChat({ apex, org, $ }) {
     for (const m of visible(thread)) {
       const mine = me && m.author?.memberId === me;
       const li = el("li", `msg${mine ? " mine" : ""}`);
-      li.append(el("span", "who", `${names.get(m.author?.memberId) || "Someone"} · ${hhmm(m.postedAt)}`), el("p", "txt", m.body));
+      li.append(el("span", "who", `${names.get(m.author?.memberId) || "Someone"} · ${hhmm(m.postedAt)}`), el("p", "txt", readable(m.body)));
       const rx = (m.reactions || []).filter((x) => x.memberIds?.length).map((x) => `${x.emoji} ${x.memberIds.length}`).join("  ");
       if (rx) li.append(el("span", "rx", rx));
       list.append(li);
@@ -96,7 +106,7 @@ export function createChat({ apex, org, $ }) {
 
   async function send(e) {
     e.preventDefault();
-    const input = $("chat-input"), body = composeBody(input.value);
+    const input = $("chat-input"), body = composeBody(input.value, agents);
     if (!body || !cur || sending) return;
     sending = true; $("chat-send").disabled = true;
     const r = await api(`/v1/spaces/${encodeURIComponent(cur.space)}/messages`, {
