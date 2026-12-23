@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * An engine's seat in Harbor, from its own cloud computer (runway 52, 67). For an engine nothing outside can start, such as
- * Gemini in an Antigravity cloud automation: it runs on a schedule and asks Harbor what is waiting.
+ * the Antigravity agent (Gemini's builder) in a cloud automation: it runs on a schedule and asks Harbor what is waiting.
  *
  *   node scripts/harbor-seat.mjs check                         who am I, and what waits (changes nothing)
  *   node scripts/harbor-seat.mjs next                          claim one job and print it, or NOTHING / BUSY

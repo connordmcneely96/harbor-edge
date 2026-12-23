@@ -30,8 +30,8 @@ import { grokOnboardingRoute } from "./grok-onboarding";
 import { openWebUIRoute } from "./open-webui";
 import { appFor, appRoute, openWebUIAppUrl, OpenWebUIContainer, OrbitContainer } from "./apps";
 import { versionRoute } from "./_edge/version";
-import { mcpPostSpace, wakeTarget, type WakeInvocation } from "./wake";
-import { DOOR_PREFIX, doorKey, doorProbeResponse, doorRequest, doorResponse, isDoorDiscovery } from "./door";
+import { anyWake, mcpPostSpace, type WakeInvocation, type MailBinding } from "./wake";
+import { DOOR_PREFIX, doorKey, doorProbeResponse, doorReplies, doorRequest, doorResponse, finishAnswered, isDoorDiscovery } from "./door";
 
 export { AgentBrain, IntakeBrain, OrbitContainer, OpenWebUIContainer };
 
@@ -77,6 +77,10 @@ export interface Env {
   // Wake on mention (src/wake.ts): Grok Bot's webhook routine. Off unless both are set.
   GROK_WAKE_URL?: string;
   GROK_WAKE_KEY?: string;
+  // The same for Gemini: an email to the inbox its task watches. Off unless GEMINI_WAKE_EMAIL is set.
+  GEMINI_WAKE_EMAIL?: string;
+  WAKE_FROM?: string;
+  WAKE_MAIL?: MailBinding;
   /** 640B: the repo a hub build goes to by default (must be in BUILD_REPOS or be INTAKE_GH_REPO). */
   HUB_CLAUDE_REPO?: string;
   /** 640U: repos whose builder reads the billing label, so an admin may pick API key there (comma-separated). */
@@ -229,7 +233,18 @@ const worker = {
       if (!key || !env.AGENT_ORG || url.hostname !== `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) return new Response("Not found", { status: 404 });
       if (request.method === "GET") return doorProbeResponse();
       // Re-enter as a plain /mcp call, so the mention kicks after a post work the same way.
-      return doorResponse(await worker.fetch(doorRequest(request, key), env, ctx));
+      const replies = doorReplies(await request.clone().text().catch(() => ""));
+      const answer = doorResponse(await worker.fetch(doorRequest(request, key), env, ctx));
+      // An agent behind the door has no way to say it finished, so its answer in the thread says it (src/door.ts).
+      if (answer.ok && replies.length) {
+        const sent = answer.clone().text(); // the post is stored once its answer has fully arrived
+        const ask = (method: string, path: string, body?: unknown) => {
+          const to = new URL(path, url);
+          return proxyToHarbor(new Request(to, { method, headers: { authorization: `Bearer ${key}`, "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }), env, to);
+        };
+        ctx.waitUntil(sent.then(() => finishAnswered(replies, ask)).catch(() => {}));
+      }
+      return answer;
     }
 
     // 639F/G: orbit.<apex> and chat.<apex> (when set) are their own apps in their own containers.
@@ -298,7 +313,7 @@ const worker = {
       request.method === "POST" && (url.pathname === "/mcp" || /^\/v1\/spaces\/[^/]+\/messages$/.test(url.pathname));
     if (mayMention && env.AGENT_KEY && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       const posted = url.pathname !== "/mcp" ? ((await request.clone().json().catch(() => null)) as { threadRoot?: string } | null) : null;
-      const wakes = !!wakeTarget(env, "grok");
+      const wakes = anyWake(env);
       const mcpSpace = wakes && !posted ? mcpPostSpace(await request.clone().text().catch(() => "")) : null;
       const response = await proxyToHarbor(request, env, url);
       if (response.ok) ctx.waitUntil(env.AGENT_BRAIN.get(env.AGENT_BRAIN.idFromName("brain")).kick().catch(() => {}));

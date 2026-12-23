@@ -203,6 +203,8 @@ HARBOR_ADMINS = ""
 # 640B/640U: the engine hub's Claude seat. Default repo for its builds (blank = INTAKE_GH_REPO), and the repos
 # where an admin may pick "API key" (their builder reads the billing:api-key label). Its key is a secret.
 HUB_CLAUDE_REPO = ""
+# Who the wake email comes from (src/wake.ts). The send_email binding is added by setup.sh when GEMINI_WAKE_EMAIL is set.
+WAKE_FROM = "harbor@__ZONE_NAME__"
 HUB_CLAUDE_API_BILLING = ""
 # Model routing (src/models.ts): the AI Gateway every Workers AI call goes through ("off" to bypass),
 # optional model overrides, and weekly USD caps per agent. CF_ACCOUNT_ID lets Gemini go through
@@ -368,8 +370,8 @@ import { grokOnboardingRoute } from "./grok-onboarding";
 import { openWebUIRoute } from "./open-webui";
 import { appFor, appRoute, openWebUIAppUrl, OpenWebUIContainer, OrbitContainer } from "./apps";
 import { versionRoute } from "./_edge/version";
-import { mcpPostSpace, wakeTarget, type WakeInvocation } from "./wake";
-import { DOOR_PREFIX, doorKey, doorProbeResponse, doorRequest, doorResponse, isDoorDiscovery } from "./door";
+import { anyWake, mcpPostSpace, type WakeInvocation, type MailBinding } from "./wake";
+import { DOOR_PREFIX, doorKey, doorProbeResponse, doorReplies, doorRequest, doorResponse, finishAnswered, isDoorDiscovery } from "./door";
 
 export { AgentBrain, IntakeBrain, OrbitContainer, OpenWebUIContainer };
 
@@ -415,6 +417,10 @@ export interface Env {
   // Wake on mention (src/wake.ts): Grok Bot's webhook routine. Off unless both are set.
   GROK_WAKE_URL?: string;
   GROK_WAKE_KEY?: string;
+  // The same for Gemini: an email to the inbox its task watches. Off unless GEMINI_WAKE_EMAIL is set.
+  GEMINI_WAKE_EMAIL?: string;
+  WAKE_FROM?: string;
+  WAKE_MAIL?: MailBinding;
   /** 640B: the repo a hub build goes to by default (must be in BUILD_REPOS or be INTAKE_GH_REPO). */
   HUB_CLAUDE_REPO?: string;
   /** 640U: repos whose builder reads the billing label, so an admin may pick API key there (comma-separated). */
@@ -567,7 +573,18 @@ const worker = {
       if (!key || !env.AGENT_ORG || url.hostname !== `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) return new Response("Not found", { status: 404 });
       if (request.method === "GET") return doorProbeResponse();
       // Re-enter as a plain /mcp call, so the mention kicks after a post work the same way.
-      return doorResponse(await worker.fetch(doorRequest(request, key), env, ctx));
+      const replies = doorReplies(await request.clone().text().catch(() => ""));
+      const answer = doorResponse(await worker.fetch(doorRequest(request, key), env, ctx));
+      // An agent behind the door has no way to say it finished, so its answer in the thread says it (src/door.ts).
+      if (answer.ok && replies.length) {
+        const sent = answer.clone().text(); // the post is stored once its answer has fully arrived
+        const ask = (method: string, path: string, body?: unknown) => {
+          const to = new URL(path, url);
+          return proxyToHarbor(new Request(to, { method, headers: { authorization: `Bearer ${key}`, "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }), env, to);
+        };
+        ctx.waitUntil(sent.then(() => finishAnswered(replies, ask)).catch(() => {}));
+      }
+      return answer;
     }
 
     // 639F/G: orbit.<apex> and chat.<apex> (when set) are their own apps in their own containers.
@@ -636,7 +653,7 @@ const worker = {
       request.method === "POST" && (url.pathname === "/mcp" || /^\/v1\/spaces\/[^/]+\/messages$/.test(url.pathname));
     if (mayMention && env.AGENT_KEY && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       const posted = url.pathname !== "/mcp" ? ((await request.clone().json().catch(() => null)) as { threadRoot?: string } | null) : null;
-      const wakes = !!wakeTarget(env, "grok");
+      const wakes = anyWake(env);
       const mcpSpace = wakes && !posted ? mcpPostSpace(await request.clone().text().catch(() => "")) : null;
       const response = await proxyToHarbor(request, env, url);
       if (response.ok) ctx.waitUntil(env.AGENT_BRAIN.get(env.AGENT_BRAIN.idFromName("brain")).kick().catch(() => {}));
@@ -1107,6 +1124,158 @@ export { METHOD_RULES, allowedMethods, validateMethod } from "./http-method-vali
 export type { MethodRule } from "./http-method-validation";
 HARBOR_EOF
 
+cat > src/task-shape.ts <<'HARBOR_EOF'
+/**
+ * T03 (runway 55) · One task shape for the three intakes.
+ *
+ * An idea, a source or a plan sprint all become the same task record, and the record
+ * names where it came from. An unknown origin is refused, never guessed.
+ * Pure: no network, no storage, no model call, no clock read (the caller passes createdAt).
+ */
+
+export const TASK_SHAPE_VERSION = "task-shape-v1";
+
+/** The three intakes. Nothing else is an origin. */
+export const TASK_ORIGINS = ["idea", "source", "sprint"] as const;
+export type TaskOrigin = (typeof TASK_ORIGINS)[number];
+
+/** Lanes as Harbor labels them (`lane:engine` / `lane:ui`). */
+export const TASK_LANES = ["engine", "ui"] as const;
+export type TaskLane = (typeof TASK_LANES)[number];
+
+/** Kinds as the split-and-tag step names them (item 61). */
+export const TASK_KINDS = ["scout", "digest", "research", "spec", "code", "check"] as const;
+export type TaskKindName = (typeof TASK_KINDS)[number];
+
+export interface TaskRecord {
+  id: string;
+  title: string;
+  /** Which intake it came from. */
+  origin: TaskOrigin;
+  /** The origin's own reference: an idea id, a source URL or card id, a sprint id. */
+  originRef: string;
+  /** Null when the intake did not name one; never guessed. */
+  lane: TaskLane | null;
+  kind: TaskKindName | null;
+  /** owner/name, or null when not chosen yet. */
+  targetRepo: string | null;
+  /** ISO 8601 time, as given by the caller. */
+  createdAt: string;
+}
+
+/** What an intake hands in. Only origin, title, originRef and createdAt are required. */
+export interface TaskInput {
+  origin: unknown;
+  title: unknown;
+  originRef: unknown;
+  createdAt: unknown;
+  id?: unknown;
+  lane?: unknown;
+  kind?: unknown;
+  targetRepo?: unknown;
+}
+
+export type TaskResult =
+  | { ok: true; task: TaskRecord }
+  | { ok: false; reasons: string[] };
+
+export function isTaskOrigin(value: unknown): value is TaskOrigin {
+  return typeof value === "string" && (TASK_ORIGINS as readonly string[]).includes(value);
+}
+
+const text = (v: unknown): string | null => (typeof v === "string" && v.trim() ? v.trim() : null);
+const given = (v: unknown): boolean => v !== undefined && v !== null && v !== "";
+
+/** An ISO 8601 date-time with a zone, that is also a real date. */
+function isoTime(v: unknown): string | null {
+  const s = text(v);
+  if (!s) return null;
+  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/);
+  if (!m) return null;
+  const t = Date.parse(s);
+  if (Number.isNaN(t)) return null;
+  // Date.parse rolls 2026-02-30 over to March; refuse that instead.
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  if (d.getUTCFullYear() !== Number(m[1]) || d.getUTCMonth() !== Number(m[2]) - 1 || d.getUTCDate() !== Number(m[3])) return null;
+  if (Number(m[4]) > 23 || Number(m[5]) > 59 || Number(m[6] ?? 0) > 59) return null;
+  return s;
+}
+
+/** Every problem with an input, or the record. Nothing is filled in by guessing. */
+export function buildTask(input: TaskInput): TaskResult {
+  const reasons: string[] = [];
+  const i = (input ?? {}) as TaskInput;
+
+  if (!isTaskOrigin(i.origin)) {
+    reasons.push(`unknown origin ${JSON.stringify(i.origin ?? null)}: expected one of ${TASK_ORIGINS.join(", ")}`);
+  }
+  const title = text(i.title);
+  if (!title) reasons.push("title is missing");
+  const originRef = text(i.originRef);
+  if (!originRef) reasons.push("origin reference is missing");
+  const createdAt = isoTime(i.createdAt);
+  if (!createdAt) reasons.push("created at must be an ISO 8601 time with a zone");
+
+  let lane: TaskLane | null = null;
+  if (given(i.lane)) {
+    if (typeof i.lane === "string" && (TASK_LANES as readonly string[]).includes(i.lane)) lane = i.lane as TaskLane;
+    else reasons.push(`unknown lane ${JSON.stringify(i.lane)}: expected engine or ui`);
+  }
+  let kind: TaskKindName | null = null;
+  if (given(i.kind)) {
+    if (typeof i.kind === "string" && (TASK_KINDS as readonly string[]).includes(i.kind)) kind = i.kind as TaskKindName;
+    else reasons.push(`unknown kind ${JSON.stringify(i.kind)}: expected one of ${TASK_KINDS.join(", ")}`);
+  }
+  let targetRepo: string | null = null;
+  if (given(i.targetRepo)) {
+    const r = text(i.targetRepo);
+    if (r && /^[\w.-]+\/[\w.-]+$/.test(r)) targetRepo = r;
+    else reasons.push(`target repo ${JSON.stringify(i.targetRepo)} is not owner/name`);
+  }
+  let id: string | null = null;
+  if (given(i.id)) {
+    id = text(i.id);
+    if (!id) reasons.push("id is blank");
+  }
+
+  if (reasons.length) return { ok: false, reasons };
+  const origin = i.origin as TaskOrigin;
+  return {
+    ok: true,
+    task: {
+      id: id ?? `${origin}:${originRef}`,
+      title: title!,
+      origin,
+      originRef: originRef!,
+      lane,
+      kind,
+      targetRepo,
+      createdAt: createdAt!,
+    },
+  };
+}
+
+type FromIntake = Omit<TaskInput, "origin">;
+
+/** An approved or proposed idea. */
+export const taskFromIdea = (input: FromIntake): TaskResult => buildTask({ ...input, origin: "idea" });
+/** A saved source (link, card or note). */
+export const taskFromSource = (input: FromIntake): TaskResult => buildTask({ ...input, origin: "source" });
+/** A story from a plan sprint. */
+export const taskFromSprint = (input: FromIntake): TaskResult => buildTask({ ...input, origin: "sprint" });
+
+/** Checks a value already claims to be a task record. */
+export function isTaskRecord(value: unknown): value is TaskRecord {
+  if (!value || typeof value !== "object") return false;
+  const v = value as Record<string, unknown>;
+  const r = buildTask({
+    origin: v.origin, title: v.title, originRef: v.originRef, createdAt: v.createdAt,
+    id: v.id, lane: v.lane, kind: v.kind, targetRepo: v.targetRepo,
+  });
+  return r.ok && typeof v.id === "string" && v.id.length > 0;
+}
+HARBOR_EOF
+
 cat > src/agent.ts <<'HARBOR_EOF'
 /**
  * The group's own agent: a Harbor agent member that answers @mentions.
@@ -1202,7 +1371,7 @@ async function eachId(ids: string[], run: (id: string) => Promise<string>): Prom
   return out.join("\n");
 }
 
-export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "decisions" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | null {
+export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "decisions" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | { kind: "reassign"; taskId: string; engine: "gemini" | "claude" | "grok" } | null {
   let text = withoutSelf(body, selfName);
   // Drop "harbor"/"please" only as whole words, so a repo named "harbor-edge" survives.
   text = text.replace(/`/g, " ").trim().replace(/^(?:(?:harbor|please)\s+)+/i, "").replace(/\s+please$/i, "").trim().replace(/\s+/g, " ");
@@ -1212,6 +1381,9 @@ export function repoCommand(body: string, selfName = ""): { kind: "target"; id: 
   const t = text.match(/^(?:trace|where is) (\S+?)[.!?]?$/i);
   if (t) return { kind: "trace", id: t[1]! };
   if (/^connect (?:nexus )?sprints[.!?]?$/i.test(text)) return { kind: "connect" };
+  // 640I: "reassign <taskId> <gemini|claude|grok>" — Connor moves a claim (admins). Task IDs hold a colon, so "give this to Grok" stays ordinary talk.
+  const ra = text.match(/^(?:reassign|give|hand(?:\s+off)?) (\S+:\S+) (?:to |→ )?(gemini|claude|grok)[.!?]?$/i);
+  if (ra) return { kind: "reassign", taskId: ra[1]!, engine: ra[2]!.toLowerCase() as "gemini" | "claude" | "grok" };
   const a = text.match(/^(?:approve|dispatch|go) (\S+?)[.!?]?$/i);
   if (a) return { kind: "approve", id: a[1]! };
   // 638W: by tracker ID, so it works in a digest thread that holds several cards.
@@ -1233,7 +1405,7 @@ export function decides(action: string, body: string, selfName = ""): boolean {
   if (action !== "chat") return false;
   if (["run", "resume"].includes(command(body, selfName) ?? "")) return true;
   const rc = repoCommand(body, selfName);
-  if (rc) return ["approve", "skip", "target", "connect"].includes(rc.kind);
+  if (rc) return ["approve", "skip", "target", "connect", "reassign"].includes(rc.kind);
   const ins = instructionIntent(body, selfName);
   if (ins) return ins.kind !== "revise";
   const card = cardIntent(body, selfName);
@@ -1561,6 +1733,7 @@ export class AgentBrain extends DurableObject<Env> {
           : rc.kind === "decisions" ? renderDecisions(await intake.decisions(spaceId))
           : rc.kind === "trace" ? await intake.trace(rc.id)
           : rc.kind === "connect" ? (this.mayResume(inv.trigger.authorId, who) ? await intake.sprintsConnectLink(who) : `Only ${this.env.HARBOR_ADMINS} can connect Nexus Sprints.`)
+          : rc.kind === "reassign" ? (this.mayResume(inv.trigger.authorId, who) ? await intake.reassignAutopilotClaim(rc.taskId, rc.engine, who) : `Only ${this.env.HARBOR_ADMINS} can reassign claims.`)
           : rc.kind === "approve" ? await intake.approveById(rc.id, who, inv.trigger.authorId)
           : rc.kind === "skip" || rc.kind === "revise" ? await eachId(rc.ids, (id) => (rc.kind === "skip" ? intake.skipById(id, who) : intake.reviseById(id, rc.notes, who)))
           : await intake.setTarget(rc.id, rc.repo);
@@ -1984,7 +2157,8 @@ cat > src/intake.ts <<'HARBOR_EOF'
  *   /_intake/grokbot   live grokbot.dev feed.json, parsed: count + first ?limit= templates (src/fetch-grokbot-templates.ts)
  *   /_intake/model-routing/nemotron   Nemotron 3.5 Lightning routing candidate + its note vs router-v3 (src/nemo-nemotron-routing.ts)
  *   /_intake/orbit   Orbit MCP server (ORBIT_MCP_URL): configured or not, and its tool list only; read-only, never calls a tool (src/orbit-mcp.ts)
- *   /_intake/autopilot   640T sprint autopilot: free build slot → next ready sprint → split/tag (640H / item 61) → planning round (640P / items 60–62); stop at PR (src/sprint-autopilot.ts)
+ *   /_intake/autopilot   640T sprint autopilot: free build slot → next ready sprint → split/tag (640H / item 61) → planning round (640P / item 60) → claim within lanes (640I / item 62); stop at PR (src/sprint-autopilot.ts)
+ *   /_intake/reassign    640I: Connor reassigns a claim (`?task=&to=gemini|claude|grok`)
  *
  * H1 loop (630T/630U/630V/630W): one Harbor ID rides on the card, the issue and every
  * status line; GitHub webhooks (/_github/hook, verified in worker.ts) post PR opened,
@@ -2006,7 +2180,7 @@ import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } fro
 import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
-import { sendWake, wakeTarget, wakesFor, type Wake, type WakeInvocation, type WakeMember } from "./wake";
+import { anyWake, canWake, mailTarget, sendWake, sendWakeMail, WAKE_ENGINES, WAKE_NAME, wakeTarget, wakesFor, type Wake, type WakeEngine, type WakeInvocation, type WakeMember } from "./wake";
 import { engineMember, handoffBlock, trainEngine, trainKey, trainPost, type TrainMember } from "./train";
 import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
@@ -2026,11 +2200,13 @@ import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yaml
 import { engineOf, extractPatch, refusePatch } from "./patch";
 import { HUB_LABEL, HUB_RECHECK_MS, apiBillingOn, decideBilling, heartbeatDue, answerComment, hubBridgeLine, hubCapabilities, hubIssue, hubProgress, needsYou, hubRepos, isAdmin, pickRepo, type HubInvocation } from "./hub";
 import {
-  AUTOPILOT_VERSION, LOOP_CAP, PLANNING_ROUND_VERSION, SPLIT_AND_TAG_VERSION, TASK_TAGS,
+  AUTOPILOT_VERSION, CLAIM_TTL_MS, CLAIM_WITHIN_LANES_VERSION, LOOP_CAP,
+  PLANNING_ROUND_VERSION, SPLIT_AND_TAG_VERSION, TASK_TAGS,
   autopilotStatusLine, autopilotTick,
-  formatMergedPlan, formatTaggedTasks, readySprintsFromItems, recordPullRequest,
-  stoppedAtPlan, stoppedAtTaggedTasks, taggedSnapshotFromRound,
-  type Lane as AutopilotLane, type MergedPlan, type PlanningRound,
+  claimsHeldKey, claimsSnapshotFromRound, formatClaims, formatMergedPlan, formatTaggedTasks,
+  readySprintsFromItems, reassignClaim, recordPullRequest,
+  stoppedAtClaims, stoppedAtPlan, stoppedAtTaggedTasks, taggedSnapshotFromRound,
+  type EngineId, type Lane as AutopilotLane, type MergedPlan, type PlanningRound,
 } from "./sprint-autopilot";
 
 const INSTANCE = "harbor-primary";
@@ -2620,23 +2796,37 @@ export class IntakeBrain extends DurableObject<Env> {
           const round = (await this.ctx.storage.get<PlanningRound>("autopilot:round")) ?? null;
           const last = (await this.ctx.storage.get<{ at: string; outcome: string }>("autopilot:last")) ?? null;
           const taggedSnapshot = round ? taggedSnapshotFromRound(round) : null;
+          const claimsSnapshot = round ? claimsSnapshotFromRound(round, Date.now()) : null;
           return {
             version: AUTOPILOT_VERSION,
             planningRound: PLANNING_ROUND_VERSION,
             splitAndTag: SPLIT_AND_TAG_VERSION,
+            claimWithinLanes: CLAIM_WITHIN_LANES_VERSION,
             tags: [...TASK_TAGS],
+            claimTtlMs: CLAIM_TTL_MS,
             stop: "pull_request",
             planStop: "plan",
             tagStop: "tagged_tasks",
+            claimStop: "claims",
             mayMergeOrDeploy: false,
             stoppedAtPlan: stoppedAtPlan(round?.mergedPlan),
             stoppedAtTaggedTasks: stoppedAtTaggedTasks(taggedSnapshot),
+            stoppedAtClaims: stoppedAtClaims(claimsSnapshot),
             status: autopilotStatusLine(round, last, this.maxOpenPerLane()),
             taggedTasks: taggedSnapshot
               ? {
                   count: taggedSnapshot.tasks.length,
                   tags: [...TASK_TAGS],
                   byTag: Object.fromEntries(TASK_TAGS.map((tag) => [tag, taggedSnapshot.tasks.filter((t) => t.kind === tag).map((t) => t.id)])),
+                }
+              : null,
+            claims: claimsSnapshot
+              ? {
+                  count: claimsSnapshot.claims.length,
+                  openLoops: round?.openLoops ?? 0,
+                  loopCap: LOOP_CAP,
+                  engines: claimsSnapshot.claims.map((c) => c.engine),
+                  tasks: claimsSnapshot.claims.map((c) => c.taskId),
                 }
               : null,
             mergedPlan: round?.mergedPlan
@@ -2690,23 +2880,29 @@ export class IntakeBrain extends DurableObject<Env> {
       const round = (await this.ctx.storage.get<PlanningRound>("autopilot:round")) ?? null;
       const last = (await this.ctx.storage.get<{ at: string; outcome: string }>("autopilot:last")) ?? null;
       const taggedSnapshot = round ? taggedSnapshotFromRound(round) : null;
+      const claimsSnapshot = round ? claimsSnapshotFromRound(round, Date.now()) : null;
       return Response.json({
         ok: true,
         version: AUTOPILOT_VERSION,
         planningRound: PLANNING_ROUND_VERSION,
         splitAndTag: SPLIT_AND_TAG_VERSION,
+        claimWithinLanes: CLAIM_WITHIN_LANES_VERSION,
         tags: [...TASK_TAGS],
         loopCap: LOOP_CAP,
+        claimTtlMs: CLAIM_TTL_MS,
         stop: "pull_request",
         planStop: "plan",
         tagStop: "tagged_tasks",
+        claimStop: "claims",
         mayMergeOrDeploy: false,
         stoppedAtPlan: stoppedAtPlan(round?.mergedPlan),
         stoppedAtTaggedTasks: stoppedAtTaggedTasks(taggedSnapshot),
+        stoppedAtClaims: stoppedAtClaims(claimsSnapshot),
         outcome,
         status: autopilotStatusLine(round, last, this.maxOpenPerLane()),
         chat: round?.mergedPlan ? formatMergedPlan(round.mergedPlan) : null,
         taggedChat: taggedSnapshot ? formatTaggedTasks(taggedSnapshot) : null,
+        claimsChat: claimsSnapshot ? formatClaims(claimsSnapshot) : null,
         taggedTasks: taggedSnapshot
           ? {
               count: taggedSnapshot.tasks.length,
@@ -2714,9 +2910,28 @@ export class IntakeBrain extends DurableObject<Env> {
               byTag: Object.fromEntries(TASK_TAGS.map((tag) => [tag, taggedSnapshot.tasks.filter((t) => t.kind === tag).map((t) => t.id)])),
             }
           : null,
+        claims: claimsSnapshot
+          ? {
+              count: claimsSnapshot.claims.length,
+              openLoops: round?.openLoops ?? 0,
+              loopCap: LOOP_CAP,
+              engines: claimsSnapshot.claims.map((c) => c.engine),
+              tasks: claimsSnapshot.claims.map((c) => c.taskId),
+            }
+          : null,
         round,
         last,
       });
+    }
+    if (url.pathname === "/_intake/reassign") {
+      // 640I: Connor reassigns a claim (phone backup for `@LLD Agent reassign …`).
+      const taskId = (url.searchParams.get("task") ?? "").trim();
+      const to = (url.searchParams.get("to") ?? "").trim().toLowerCase();
+      if (!taskId || !["gemini", "claude", "grok"].includes(to)) {
+        return new Response("use ?task=<taskId>&to=gemini|claude|grok", { status: 400 });
+      }
+      const text = await this.reassignAutopilotClaim(taskId, to as EngineId, "the reassign link");
+      return page("Claim reassigned", `<p>${text.replace(/</g, "&lt;")}</p>`);
     }
     if (url.pathname === "/_intake/pause" || url.pathname === "/_intake/resume") {
       const on = url.pathname.endsWith("pause");
@@ -3854,10 +4069,11 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /**
    * 640T · Sprint autopilot: when a build slot is free, hand the next ready sprint to
-   * split/tag (640H / item 61) then the planning round (640P / items 60–62). Tagged tasks
-   * (scout…check) and one merged plan land in the project chat; engines claim under LOOP_CAP;
-   * the round stops at the PR. Never merges, never deploys. Safe to call from the daily/weekly
-   * alarm or /_intake/autopilot.
+   * split/tag (640H / item 61), the planning round (640P / item 60), then claim within
+   * lanes (640I / item 62). Tagged tasks (scout…check) and one merged plan land in the
+   * project chat; engines claim only their lane/role under LOOP_CAP with a time lease;
+   * the round stops at the PR. Never merges, never deploys. Safe to call from the
+   * daily/weekly alarm or /_intake/autopilot.
    */
   async autopilotSweep(log: string[] = []): Promise<string> {
     const paused = !!(await this.paused());
@@ -3912,6 +4128,10 @@ export class IntakeBrain extends DurableObject<Env> {
       await this.ctx.storage.put("autopilot:round", action.round);
       outcome = `claimed ${action.claims.map((c) => `${c.engine}@${c.taskId}`).join(", ")} (${action.round.openLoops}/${LOOP_CAP} loops)`;
       log.push(`autopilot: ${outcome}`);
+      // 640I proof: post lane claims (TTL + reassign hint) in the project chat.
+      await this.postClaims(action.round).catch((err) => {
+        log.push(`autopilot: claims chat failed: ${String(err).slice(0, 120)}`);
+      });
     } else if (action.kind === "await_pr") {
       await this.ctx.storage.put("autopilot:round", action.round);
       outcome = `awaiting PR for ${action.round.sprintId} (${action.round.openLoops}/${LOOP_CAP} loops; stop at PR)`;
@@ -3945,6 +4165,47 @@ export class IntakeBrain extends DurableObject<Env> {
       body: formatMergedPlan(plan),
       actingMode: "direct",
     });
+  }
+
+  /** 640I: live lane claims (TTL + Connor reassign hint) in the project (#digest) chat. */
+  private async postClaims(round: PlanningRound): Promise<void> {
+    const snap = claimsSnapshotFromRound(round, Date.now());
+    if (!snap || !snap.claims.length) return;
+    // A lease that ran out and was taken again by the same engine is not news: post only when who holds what changed.
+    const held = claimsHeldKey(round, Date.now());
+    if (!held || (await this.ctx.storage.get<string>("autopilot:claims-posted")) === held) return;
+    const spaceId = await this.digestSpace();
+    await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, {
+      body: formatClaims(snap),
+      actingMode: "direct",
+    });
+    await this.ctx.storage.put("autopilot:claims-posted", held);
+  }
+
+  /**
+   * 640I · Connor reassigns a claim to another engine (admins / reassign link).
+   * Target must be allowed to claim that lane + tag role. Never merges or deploys.
+   */
+  async reassignAutopilotClaim(taskId: string, to: EngineId, who: string): Promise<string> {
+    const round = (await this.ctx.storage.get<PlanningRound>("autopilot:round")) ?? null;
+    if (!round) return "No active planning round to reassign in.";
+    const result = reassignClaim(round, taskId, to, Date.now());
+    if (!result.ok) {
+      const why =
+        result.reason === "out_of_lane" ? "that engine's seated lanes don't include this task's lane"
+        : result.reason === "wrong_role" ? "that engine's specialty doesn't match this task's tag"
+        : result.reason === "loop_cap" ? `loop cap ${LOOP_CAP} is full`
+        : result.reason === "unknown_task" ? "no such task in the round"
+        : result.reason === "unknown_engine" ? "unknown engine"
+        : result.reason;
+      return `Could not reassign \`${taskId}\` to **${to}**: ${why}.`;
+    }
+    await this.ctx.storage.put("autopilot:round", result.round);
+    const from = result.previous ? ` (was **${result.previous}**)` : "";
+    const outcome = `reassigned \`${taskId}\` → **${to}**${from} by ${who}`;
+    await this.ctx.storage.put("autopilot:last", { at: new Date().toISOString(), outcome });
+    await this.postClaims(result.round).catch(() => {});
+    return `🔐 Reassigned \`${taskId}\` to **${to}**${from}. Fresh ${Math.round(CLAIM_TTL_MS / 60_000)}m lease. Loop ${result.round.openLoops}/${LOOP_CAP}. Harbor still never merges or deploys.`;
   }
 
   /** When a PR opens for an autopilot sprint story, record it and stop at PR (never merge). */
@@ -4864,14 +5125,21 @@ export class IntakeBrain extends DurableObject<Env> {
     });
     await drain(sql, "mention", crypto.randomUUID(), async (row: InboxRow) => {
       const wake = JSON.parse(row.payload) as Wake;
-      const target = wakeTarget(this.env, wake.engine);
-      if (!target) throw new Error("GROK_WAKE_URL or GROK_WAKE_KEY is missing");
-      await sendWake(target, wake, this.threadLink(wake.spaceId, wake.threadRootId));
-      await this.ctx.storage.put("wake:last", { at: new Date().toISOString(), outcome: "woke Grok" });
+      const link = this.threadLink(wake.spaceId, wake.threadRootId);
+      if (wake.engine === "gemini") {
+        const target = mailTarget(this.env);
+        if (!target) throw new Error("GEMINI_WAKE_EMAIL is missing");
+        await sendWakeMail(target, wake, link);
+      } else {
+        const target = wakeTarget(this.env, "grok");
+        if (!target) throw new Error("GROK_WAKE_URL or GROK_WAKE_KEY is missing");
+        await sendWake(target, wake, link);
+      }
+      await this.ctx.storage.put(this.wakeKey(wake.engine), { at: new Date().toISOString(), outcome: wake.engine === "gemini" ? "emailed Gemini" : "woke Grok" });
     }, () => Date.now(), async (row, why) => {
-      const wake = JSON.parse(row.payload) as Wake;
-      await this.ctx.storage.put("wake:last", { at: new Date().toISOString(), outcome: `failed: ${why}`.slice(0, 160) });
-      await this.alert({ level: "high", title: "Harbor couldn't wake Grok", body: `A mention is waiting for Grok: ${why}. Tell Grok to check Harbor, then fix the routine.`, url: this.threadLink(wake.spaceId, wake.threadRootId) });
+      const wake = JSON.parse(row.payload) as Wake, name = WAKE_NAME[wake.engine];
+      await this.ctx.storage.put(this.wakeKey(wake.engine), { at: new Date().toISOString(), outcome: `failed: ${why}`.slice(0, 160) });
+      await this.alert({ level: "high", title: `Harbor couldn't wake ${name}`, body: `A mention is waiting for ${name}: ${why}. Tell ${name} to check Harbor, then fix ${wake.engine === "gemini" ? "the wake email" : "the routine"}.`, url: this.threadLink(wake.spaceId, wake.threadRootId) });
     });
     for (const kind of ["train", "mention"] as const) {
       const { open, nextAt } = openCount(sql, kind);
@@ -4883,10 +5151,10 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /** Queue a wake for each mention Rowboat accepted. The mention's own id is the key, so one mention is one wake. */
   async wakeFor(invocations: WakeInvocation[]): Promise<number> {
-    if (!wakeTarget(this.env, "grok")) return 0;
+    if (!anyWake(this.env)) return 0;
     const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: WakeMember[] };
     let n = 0;
-    for (const w of wakesFor(invocations, members)) if (enqueue(this.ctx.storage.sql, "mention", w.id, w)) n++;
+    for (const w of wakesFor(invocations, members)) if (canWake(this.env, w.engine) && enqueue(this.ctx.storage.sql, "mention", w.id, w)) n++;
     if (!n) return 0;
     const jobs = new Set((await this.ctx.storage.get<string[]>("jobs")) ?? []);
     jobs.add("inbox");
@@ -4898,16 +5166,24 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /** An agent posted over MCP: ask Rowboat who is waiting in that Space. */
   async wakeSpace(spaceId: string): Promise<number> {
-    if (!wakeTarget(this.env, "grok")) return 0;
+    if (!anyWake(this.env)) return 0;
     const { invocations } = (await this.harbor("GET", `/v1/spaces/${encodeURIComponent(spaceId)}/invocations`)) as { invocations: WakeInvocation[] };
     return this.wakeFor(invocations);
   }
 
-  /** "Grok wake: …" in "@LLD Agent status". */
+  private wakeKey(engine: WakeEngine): string {
+    return engine === "grok" ? "wake:last" : `wake:last:${engine}`;
+  }
+
+  /** "Grok wake: …" and "Gemini wake: …" in "@LLD Agent status". */
   private async wakeLine(): Promise<string> {
-    if (!wakeTarget(this.env, "grok")) return "Grok wake: off (GROK_WAKE_URL and GROK_WAKE_KEY not set).";
-    const last = await this.ctx.storage.get<{ at: string; outcome: string }>("wake:last");
-    return `Grok wake: on${last ? `, last ${last.at.slice(11, 16)}Z → ${last.outcome}` : ", nothing to wake yet"}.`;
+    const lines: string[] = [];
+    for (const e of WAKE_ENGINES) {
+      if (!canWake(this.env, e)) { lines.push(`${WAKE_NAME[e]} wake: off (${e === "grok" ? "GROK_WAKE_URL and GROK_WAKE_KEY" : "GEMINI_WAKE_EMAIL"} not set).`); continue; }
+      const last = await this.ctx.storage.get<{ at: string; outcome: string }>(this.wakeKey(e));
+      lines.push(`${WAKE_NAME[e]} wake: on${last ? `, last ${last.at.slice(11, 16)}Z → ${last.outcome}` : ", nothing to wake yet"}.`);
+    }
+    return lines.join("\n");
   }
 
   // ── notebook bridge: Gemini / NotebookLM (635A anchor) ─────────────────────
@@ -6094,6 +6370,43 @@ export function doorProbeResponse(): Response {
     headers: { "content-type": "application/json" }
   });
 }
+
+/** The threads an MCP call replies in. Empty for anything that isn't a reply. */
+export function doorReplies(body: string): { spaceId: string; threadRoot: string }[] {
+  try {
+    const parsed = JSON.parse(body) as unknown;
+    return (Array.isArray(parsed) ? parsed : [parsed]).flatMap((m) => {
+      const c = m as { method?: string; params?: { name?: string; arguments?: { spaceId?: unknown; threadRoot?: unknown } } };
+      const a = c?.params?.arguments;
+      return c?.method === "tools/call" && c.params?.name === "post_message" && typeof a?.spaceId === "string" && typeof a.threadRoot === "string" ? [{ spaceId: a.spaceId, threadRoot: a.threadRoot }] : [];
+    });
+  } catch { return []; }
+}
+
+interface OpenJob { id: string; agentId: string; state: string; createdAt: string; conversation: { spaceId: string; threadRootId: string } }
+
+/**
+ * Close the agent's open job in a thread it has just answered, so "Waiting for … to pick this up" goes away. MCP has no
+ * tool for that: only Rowboat's agent API can take or finish a job, and a client behind the door never calls it. A job is
+ * closed only when the agent's own message, newer than the job, is really in the thread.
+ */
+export async function finishAnswered(replies: { spaceId: string; threadRoot: string }[], ask: (method: string, path: string, body?: unknown) => Promise<Response>): Promise<number> {
+  const get = async (path: string) => { const r = await ask("GET", path); if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); };
+  const { invocations } = (await get("/v1/agent/invocations")) as { invocations: OpenJob[] };
+  let done = 0;
+  for (const { spaceId, threadRoot } of replies) {
+    const jobs = invocations.filter((i) => (i.state === "pending" || i.state === "working") && i.conversation.spaceId === spaceId && i.conversation.threadRootId === threadRoot);
+    if (!jobs.length) continue;
+    const { messages } = (await get(`/v1/spaces/${encodeURIComponent(spaceId)}/threads/${encodeURIComponent(threadRoot)}?limit=200`)) as { messages: { author?: { memberId?: string }; postedAt: string }[] };
+    for (const job of jobs) {
+      if (!messages.some((m) => m.author?.memberId === job.agentId && Date.parse(m.postedAt) >= Date.parse(job.createdAt))) continue;
+      const path = `/v1/agent/invocations/${encodeURIComponent(job.id)}`;
+      if (job.state === "pending" && !(await ask("POST", `${path}/ack`, {})).ok) continue;
+      if ((await ask("POST", `${path}/update`, { state: "done" })).ok) done++;
+    }
+  }
+  return done;
+}
 HARBOR_EOF
 
 cat > src/patch.ts <<'HARBOR_EOF'
@@ -6223,6 +6536,316 @@ export function fenced(patch: string): string {
   const longest = Math.max(2, ...(patch.match(/`+/g) ?? []).map((r) => r.length));
   const f = "`".repeat(longest + 1);
   return `${f}diff\n${patch}${f}`;
+}
+HARBOR_EOF
+cat > src/atlas.ts <<'HARBOR_EOF'
+/**
+ * T05 (runway 56) · The Atlas as a table.
+ *
+ * Parses Atlas rows and returns the links for one phase, never a Held or care-list link.
+ * A row that cannot be read is counted and reported, never dropped in silence.
+ * Pure: no network, no storage, no clock. Loading the real table is a later sprint, so the
+ * caller hands the table in (text or rows). This file holds no Atlas content.
+ *
+ * Input shapes:
+ * - a Markdown table whose header names the fields (column order does not matter);
+ * - an array of objects keyed by field name;
+ * - an array of arrays, the first of which is the header.
+ * Field names ignore case, spaces, underscores, hyphens and backticks, and accept the
+ * spellings "licence"/"license" and "licence word"/"license word".
+ */
+
+export const ATLAS_VERSION = "atlas-v1";
+
+export const ATLAS_FIELDS = ["id", "title", "link", "section", "phase", "licence", "held", "careList"] as const;
+export type AtlasField = (typeof ATLAS_FIELDS)[number];
+
+export interface AtlasRow {
+  id: string;
+  title: string;
+  link: string;
+  section: string;
+  phase: string;
+  /** The licence word, as written. */
+  licence: string;
+  held: boolean;
+  careList: boolean;
+  /** 1-based position of the row among the table's data rows. */
+  row: number;
+}
+
+export interface UnreadableRow {
+  /** 1-based position of the row among the table's data rows. */
+  row: number;
+  reasons: string[];
+}
+
+export interface AtlasTable {
+  rows: AtlasRow[];
+  unreadable: UnreadableRow[];
+  /** Problems with the table as a whole (for example a missing column). */
+  problems: string[];
+  counts: {
+    /** Every data row handed in, readable or not. */
+    input: number;
+    read: number;
+    unreadable: number;
+  };
+}
+
+export interface AtlasPhaseResult {
+  phase: string;
+  /** Readable rows of this phase that are neither Held nor on the care list. */
+  rows: AtlasRow[];
+  /** The links of those rows, in table order. */
+  links: string[];
+  /** Readable rows of this phase left out because they are Held or on the care list. */
+  excluded: { row: number; id: string; why: ("held" | "care list")[] }[];
+  unreadable: UnreadableRow[];
+  problems: string[];
+  counts: {
+    input: number;
+    read: number;
+    unreadable: number;
+    /** Readable rows of this phase, before leaving Held and care-list rows out. */
+    inPhase: number;
+    returned: number;
+    excluded: number;
+    /** Readable rows of other phases. */
+    otherPhases: number;
+  };
+}
+
+export type AtlasInput = string | readonly unknown[];
+
+const ALIASES: Record<string, AtlasField> = {
+  id: "id",
+  title: "title",
+  link: "link",
+  section: "section",
+  phase: "phase",
+  licence: "licence",
+  license: "licence",
+  licenceword: "licence",
+  licenseword: "licence",
+  held: "held",
+  carelist: "careList",
+  care: "careList",
+};
+
+const REQUIRED: AtlasField[] = ["id", "title", "link", "phase", "held", "careList"];
+
+function fieldOf(name: unknown): AtlasField | null {
+  if (typeof name !== "string") return null;
+  const key = name.toLowerCase().replace(/[\s_\-\x60*]/g, "");
+  return ALIASES[key] ?? null;
+}
+
+const TRUE_WORDS = new Set(["yes", "y", "true", "1", "x", "✓", "held", "care", "care list", "carelist", "care-list"]);
+const FALSE_WORDS = new Set(["", "no", "n", "false", "0", "-", "—", "–"]);
+
+/** yes/no flag, or null when the cell cannot be read as one. */
+function flag(v: unknown): boolean | null {
+  if (typeof v === "boolean") return v;
+  if (v === undefined || v === null) return null; // not said is not "no": the row is reported instead
+  if (typeof v === "number") return v === 1 ? true : v === 0 ? false : null;
+  if (typeof v !== "string") return null;
+  const s = v.trim().toLowerCase();
+  if (TRUE_WORDS.has(s)) return true;
+  if (FALSE_WORDS.has(s)) return false;
+  return null;
+}
+
+const cellText = (v: unknown): string | null => {
+  if (v === undefined || v === null) return "";
+  if (typeof v === "string") return v.trim();
+  if (typeof v === "number") return String(v);
+  return null;
+};
+
+/** Splits one Markdown table line into cells; "\|" is a literal pipe. */
+function splitMarkdownRow(line: string): string[] {
+  let s = line.trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+  const cells: string[] = [];
+  let cur = "";
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]!;
+    if (c === "\\" && s[i + 1] === "|") { cur += "|"; i++; continue; }
+    if (c === "|") { cells.push(cur.trim()); cur = ""; continue; }
+    cur += c;
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+const isSeparator = (cells: string[]): boolean => cells.length > 0 && cells.every((c) => /^:?-{1,}:?$/.test(c.trim()));
+
+/** Turns any accepted input into a header plus data rows (arrays of cells or objects). */
+function toTable(input: AtlasInput): { header: unknown[] | null; data: unknown[]; problems: string[] } {
+  const problems: string[] = [];
+  if (typeof input === "string") {
+    const lines = input.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.includes("|"));
+    if (!lines.length) return { header: null, data: [], problems: ["no table found in the text"] };
+    const header = splitMarkdownRow(lines[0]!);
+    let rest = lines.slice(1);
+    if (rest.length && isSeparator(splitMarkdownRow(rest[0]!))) rest = rest.slice(1);
+    return { header, data: rest.map(splitMarkdownRow), problems };
+  }
+  if (!Array.isArray(input)) return { header: null, data: [], problems: ["input is neither table text nor a list of rows"] };
+  if (!input.length) return { header: [], data: [], problems };
+  const first = input[0];
+  if (Array.isArray(first)) {
+    return { header: first as unknown[], data: input.slice(1), problems };
+  }
+  if (first && typeof first === "object") {
+    const names = new Set<string>();
+    for (const r of input) if (r && typeof r === "object" && !Array.isArray(r)) for (const k of Object.keys(r)) names.add(k);
+    return { header: [...names], data: [...input], problems };
+  }
+  return { header: null, data: [...input], problems: ["the first row is not a header or a row"] };
+}
+
+const HELD = /^held\b/i;
+const CARE = /^care[\s_-]?list\b/i;
+
+/** One spelling per link, to spot the same link in two rows. */
+const linkKey = (link: string): string => link.trim().toLowerCase().replace(/^https?:\/\/(www\.)?/, "").replace(/#.*$/, "").replace(/\/+$/, "");
+
+function readRow(raw: unknown, columns: Map<AtlasField, unknown>, n: number, width: number | null): AtlasRow | UnreadableRow {
+  const reasons: string[] = [];
+  const get = (f: AtlasField): unknown => {
+    const col = columns.get(f);
+    if (col === undefined) return undefined;
+    if (Array.isArray(raw)) return raw[col as number];
+    return (raw as Record<string, unknown>)[col as string];
+  };
+
+  if (Array.isArray(raw)) {
+    if (width !== null && raw.length !== width) reasons.push(`has ${raw.length} cells, the header has ${width}`);
+  } else if (!raw || typeof raw !== "object") {
+    return { row: n, reasons: ["row is not an object or a list of cells"] };
+  }
+
+  const textOf = (f: AtlasField, label: string): string => {
+    const t = cellText(get(f));
+    if (t === null) { reasons.push(`${label} is not text`); return ""; }
+    return t;
+  };
+  const id = textOf("id", "id");
+  const title = textOf("title", "title");
+  const link = textOf("link", "link");
+  const section = textOf("section", "section");
+  const phase = textOf("phase", "phase");
+  const licence = textOf("licence", "licence word");
+
+  if (!id) reasons.push("id is missing");
+  if (!title) reasons.push("title is missing");
+  if (!link) reasons.push("link is missing");
+  if (!phase) reasons.push("phase is missing");
+
+  const heldRaw = get("held");
+  const held = flag(heldRaw);
+  if (held === null) reasons.push(`held ${JSON.stringify(heldRaw)} is not yes or no`);
+  const careRaw = get("careList");
+  const care = flag(careRaw);
+  if (care === null) reasons.push(`care list ${JSON.stringify(careRaw)} is not yes or no`);
+
+  if (reasons.length) return { row: n, reasons };
+  return {
+    id, title, link, section, phase, licence,
+    // The Atlas also marks a row by its section or licence word, so either one counts, whatever the flag says.
+    held: held! || HELD.test(licence) || HELD.test(section),
+    careList: care! || CARE.test(licence) || CARE.test(section),
+    row: n,
+  };
+}
+
+/** Reads every Atlas row. Unreadable rows are counted and listed with their reasons. */
+export function parseAtlas(input: AtlasInput): AtlasTable {
+  const { header, data, problems } = toTable(input);
+  const unreadable: UnreadableRow[] = [];
+  const rows: AtlasRow[] = [];
+
+  const columns = new Map<AtlasField, unknown>();
+  let width: number | null = null;
+  if (header) {
+    const objects = data.length > 0 ? data.every((d) => d && typeof d === "object" && !Array.isArray(d)) : typeof input !== "string" && !Array.isArray(input[0]);
+    header.forEach((name, i) => {
+      const f = fieldOf(name);
+      if (f && !columns.has(f)) columns.set(f, objects ? name : i);
+    });
+    if (!objects) width = header.length;
+    const missing = REQUIRED.filter((f) => !columns.has(f));
+    if (missing.length && (data.length || header.length)) {
+      problems.push(`missing column${missing.length > 1 ? "s" : ""}: ${missing.join(", ")}`);
+    }
+    if (missing.length) {
+      data.forEach((_, i) => unreadable.push({ row: i + 1, reasons: [`table is missing column(s): ${missing.join(", ")}`] }));
+      return finish(rows, unreadable, problems, data.length);
+    }
+  } else {
+    data.forEach((_, i) => unreadable.push({ row: i + 1, reasons: [...problems] }));
+    return finish(rows, unreadable, problems, data.length);
+  }
+
+  data.forEach((raw, i) => {
+    const r = readRow(raw, columns, i + 1, width);
+    if ("reasons" in r) unreadable.push(r);
+    else rows.push(r);
+  });
+  return finish(rows, unreadable, problems, data.length);
+}
+
+function finish(rows: AtlasRow[], unreadable: UnreadableRow[], problems: string[], input: number): AtlasTable {
+  unreadable.sort((a, b) => a.row - b.row);
+  return { rows, unreadable, problems, counts: { input, read: rows.length, unreadable: unreadable.length } };
+}
+
+const samePhase = (a: string, b: string): boolean => a.trim().toLowerCase() === b.trim().toLowerCase();
+
+/** The links (and rows) for one phase. Never a Held or care-list row. */
+export function atlasForPhase(input: AtlasInput | AtlasTable, phase: string): AtlasPhaseResult {
+  const table = isTable(input) ? input : parseAtlas(input as AtlasInput);
+  const want = typeof phase === "string" ? phase.trim() : "";
+  const problems = [...table.problems];
+  if (!want) problems.push("no phase was named");
+
+  const inPhase = want ? table.rows.filter((r) => samePhase(r.phase, want)) : [];
+  // A link that is Held or on the care list in any row, in any phase, stays out everywhere.
+  const heldLinks = new Set(table.rows.filter((r) => r.held).map((r) => linkKey(r.link)));
+  const careLinks = new Set(table.rows.filter((r) => r.careList).map((r) => linkKey(r.link)));
+  const why = (r: AtlasRow): ("held" | "care list")[] => [
+    ...(heldLinks.has(linkKey(r.link)) ? ["held" as const] : []),
+    ...(careLinks.has(linkKey(r.link)) ? ["care list" as const] : []),
+  ];
+  const rows = inPhase.filter((r) => !why(r).length);
+  const excluded = inPhase.filter((r) => why(r).length).map((r) => ({ row: r.row, id: r.id, why: why(r) }));
+  const otherPhases = want ? table.rows.length - inPhase.length : table.rows.length;
+
+  return {
+    phase: want,
+    rows,
+    links: rows.map((r) => r.link),
+    excluded,
+    unreadable: table.unreadable,
+    problems,
+    counts: {
+      input: table.counts.input,
+      read: table.counts.read,
+      unreadable: table.counts.unreadable,
+      inPhase: inPhase.length,
+      returned: rows.length,
+      excluded: excluded.length,
+      otherPhases,
+    },
+  };
+}
+
+function isTable(v: unknown): v is AtlasTable {
+  return !!v && typeof v === "object" && !Array.isArray(v) && Array.isArray((v as AtlasTable).rows)
+    && Array.isArray((v as AtlasTable).unreadable) && !!(v as AtlasTable).counts;
 }
 HARBOR_EOF
 cat > src/hub.ts <<'HARBOR_EOF'
@@ -6664,18 +7287,27 @@ cat > src/wake.ts <<'HARBOR_EOF'
  * Rowboat accepted, once per mention. The note names the thread and never what was said: the agent reads the thread
  * through its own seat, so what it may see is still decided by Rowboat.
  *
- * Off until both Worker secrets are set (GROK_WAKE_URL, GROK_WAKE_KEY). Pure decisions and one fetch; IntakeBrain keeps the
+ * Gemini has no address to call. Its tasks can start when an email arrives that matches a Gmail filter, so for Gemini the
+ * wake is a short email from Harbor's own domain to the inbox Gemini watches: the same IDs and link, never the words.
+ *
+ * Each is off until its Worker secrets are set (GROK_WAKE_URL and GROK_WAKE_KEY; GEMINI_WAKE_EMAIL). Pure decisions and one fetch; IntakeBrain keeps the
  * queue (src/inbox.ts, kind "mention"), so a failed wake waits, tries again, and ends in an alert.
  */
 
-export type WakeEngine = "grok";
-export interface WakeEnv { GROK_WAKE_URL?: string; GROK_WAKE_KEY?: string }
+export type WakeEngine = "grok" | "gemini";
+/** Cloudflare's send_email binding (setup.sh adds it only when GEMINI_WAKE_EMAIL is set). */
+export interface MailBinding { send(m: { from: { email: string; name: string }; to: string; subject: string; text: string }): Promise<unknown> }
+export interface WakeEnv { GROK_WAKE_URL?: string; GROK_WAKE_KEY?: string; GEMINI_WAKE_EMAIL?: string; WAKE_FROM?: string; WAKE_MAIL?: MailBinding }
+export const WAKE_ENGINES: WakeEngine[] = ["grok", "gemini"];
+export const WAKE_NAME: Record<WakeEngine, string> = { grok: "Grok", gemini: "Gemini" };
+export const WAKE_SUBJECT = "Harbor wake: Gemini has a mention waiting";
+const ADDRESS = /^[^\s@<>,;"]+@[^\s@<>,;"]+\.[^\s@<>,;"]+$/;
 export interface WakeInvocation { id: string; agentId: string; state: string; conversation: { spaceId: string; threadRootId: string } }
 export interface WakeMember { id: string; displayName: string; ownerId?: string; agentKind?: string }
 export interface Wake { engine: WakeEngine; id: string; spaceId: string; threadRootId: string }
 
 /** The routine's address and key, or null when either is missing or the address is not a plain https one. */
-export function wakeTarget(env: WakeEnv, engine: WakeEngine): { url: string; key: string } | null {
+export function wakeTarget(env: WakeEnv, engine: "grok"): { url: string; key: string } | null {
   if (engine !== "grok") return null;
   const key = (env.GROK_WAKE_KEY ?? "").trim().replace(/^Bearer\s+/i, ""); // the app also copies the whole header
   try {
@@ -6686,14 +7318,27 @@ export function wakeTarget(env: WakeEnv, engine: WakeEngine): { url: string; key
   }
 }
 
+/** Where Gemini's wake email goes, or null when a piece is missing. */
+export function mailTarget(env: WakeEnv): { mail: MailBinding; from: string; to: string } | null {
+  const to = (env.GEMINI_WAKE_EMAIL ?? "").trim(), from = (env.WAKE_FROM ?? "").trim();
+  return env.WAKE_MAIL && ADDRESS.test(to) && ADDRESS.test(from) ? { mail: env.WAKE_MAIL, from, to } : null;
+}
+
+export const canWake = (env: WakeEnv, engine: WakeEngine): boolean => !!(engine === "grok" ? wakeTarget(env, "grok") : mailTarget(env));
+export const anyWake = (env: WakeEnv): boolean => WAKE_ENGINES.some((e) => canWake(env, e));
+
 const isAgent = (m: WakeMember) => !!(m.ownerId || m.agentKind);
 
 /** Which mentions need a wake: accepted by Rowboat, not picked up yet, and for an agent that can be woken. */
 export function wakesFor(invocations: WakeInvocation[], members: WakeMember[]): Wake[] {
-  const grok = new Set(members.filter((m) => isAgent(m) && /\bgrok\b/i.test(m.displayName)).map((m) => m.id));
+  const engineOf = new Map<string, WakeEngine>();
+  for (const m of members) {
+    const engine = isAgent(m) ? WAKE_ENGINES.find((e) => new RegExp(`\\b${e}\\b`, "i").test(m.displayName)) : undefined;
+    if (engine) engineOf.set(m.id, engine);
+  }
   return (Array.isArray(invocations) ? invocations : [])
-    .filter((i) => i?.state === "pending" && grok.has(i.agentId) && !!i.conversation?.spaceId)
-    .map((i) => ({ engine: "grok" as const, id: i.id, spaceId: i.conversation.spaceId, threadRootId: i.conversation.threadRootId }));
+    .filter((i) => i?.state === "pending" && engineOf.has(i.agentId) && !!i.conversation?.spaceId)
+    .map((i) => ({ engine: engineOf.get(i.agentId)!, id: i.id, spaceId: i.conversation.spaceId, threadRootId: i.conversation.threadRootId }));
 }
 
 /** The Space an MCP call posted in, or null when it isn't a post. The answer is a stream, so the call is what gets read. */
@@ -6722,24 +7367,40 @@ export async function sendWake(target: { url: string; key: string }, wake: Wake,
   const why = res.status === 401 || res.status === 403 ? "the key is wrong (GROK_WAKE_KEY)" : res.status === 400 ? "the routine is switched off in Grok Bot" : res.status === 404 ? "the routine's address is wrong (GROK_WAKE_URL)" : "Grok Bot did not take it";
   throw new Error(`${why}, HTTP ${res.status}`);
 }
+
+/** Email Gemini's inbox. The task that watches for it holds the instructions; the email only says where to look. */
+export async function sendWakeMail(target: { mail: MailBinding; from: string; to: string }, wake: Wake, link: string): Promise<void> {
+  const text = ["A mention is waiting for the Gemini Agent in Harbor.", "", `spaceId: ${wake.spaceId}`, `threadRootId: ${wake.threadRootId}`, `invocationId: ${wake.id}`, `link: ${link}`].join("\n");
+  try {
+    await target.mail.send({ from: { email: target.from, name: "Harbor" }, to: target.to, subject: WAKE_SUBJECT, text });
+  } catch (err) {
+    const code = String((err as { code?: unknown })?.code ?? "");
+    const why = /^E_SENDER_DOMAIN|^E_EMAIL_SENDING_NOT_READY|^E_SENDER_NOT/.test(code) ? "Harbor's domain is not set up for sending yet (Cloudflare, Email Sending, Onboard Domain)"
+      : /^E_RECIPIENT_(PLAN|NOT)/.test(code) ? "Gemini's inbox is not verified (Cloudflare, Email Routing, Destination addresses)"
+      : "the wake email was not sent";
+    throw new Error(`${why}${code ? `, ${code}` : ""}`); // never the address
+  }
+}
 HARBOR_EOF
 
 cat > src/sprint-autopilot.ts <<'HARBOR_EOF'
 /**
  * 640T · Sprint autopilot (runway item 69) + 640P · Planning round (runway item 60)
- * + 640H · Split and tag (runway item 61).
+ * + 640H · Split and tag (runway item 61) + 640I · Claim within lanes (runway item 62).
  *
  * When a build slot is free, the dispatcher hands the next ready sprint to the hub's
  * planning round (item 60). One prompt goes to every seated engine (Gemini, Claude, Grok);
  * each returns a short plan and the tasks it wants. Code merges the plans; ties go to the
  * routing table or to Connor. An approved idea is split and tagged scout/digest/research/
- * spec/code/check (item 61), then claim within lanes under a time lease (item 62), research
- * and build inside the loop cap / lanes / budget Connor set, and stop at the pull request.
- * A person merges. Never deploys.
+ * spec/code/check (item 61). Engines then claim only tasks in their lane/role under a time
+ * lease (item 62 / 640I); stale claims free themselves; Connor reassigns with one command.
+ * Research and build stay inside the loop cap / lanes / budget Connor set, and stop at the
+ * pull request. A person merges. Never deploys.
  *
  * Pure decisions live here; IntakeBrain (src/intake.ts) makes the calls. Atlas patterns
- * folded into this slice: queue across bots, claim-by-lane with time limits, stop at PR,
- * loop cap of 4 (15 Dec ruling), `/fork` when approaches disagree (routing table / Connor).
+ * folded into this slice: queue across bots (grokbot-queue), claim-by-lane with time limits
+ * (Orca / Paradev / claude-bulkhead), stop at PR, loop cap of 4 (15 Dec ruling), `/fork`
+ * when approaches disagree (routing table / Connor).
  */
 
 export const AUTOPILOT_VERSION = "sprint-autopilot-v1";
@@ -6750,11 +7411,24 @@ export const PLANNING_ROUND_VERSION = "planning-round-v1";
 /** 640H / item 61: an approved idea becomes tasks tagged scout…check in the hub. */
 export const SPLIT_AND_TAG_VERSION = "split-and-tag-v1";
 
+/** 640I / item 62: engines claim only their lane/role; time lease; Connor reassigns. */
+export const CLAIM_WITHIN_LANES_VERSION = "claim-within-lanes-v1";
+
 /** 15 Dec ruling: at most this many concurrent claim/build loops per planning round. */
 export const LOOP_CAP = 4;
 
 /** Claim lease (claim-within-lanes / grokbot-queue pattern): silent engines lose the claim. */
 export const CLAIM_TTL_MS = 30 * 60_000;
+
+/** Why a claim or reassign is refused (pinned; never a model). */
+export type ClaimRejectReason =
+  | "unknown_task"
+  | "unknown_engine"
+  | "out_of_lane"
+  | "wrong_role"
+  | "already_claimed"
+  | "loop_cap"
+  | "engine_busy";
 
 export type EngineId = "gemini" | "claude" | "grok";
 /** Connor decides ties the routing table cannot break (640P). */
@@ -7254,10 +7928,230 @@ function activeClaims(claims: Claim[], now: number): Claim[] {
   return claims.filter((c) => c.expiresAt > now);
 }
 
+function seatById(engines: EngineSeat[], id: EngineId): EngineSeat | undefined {
+  return engines.find((e) => e.id === id);
+}
+
+/**
+ * Item 62 · Lane gate: an engine may claim a task only when (1) the story lane is in
+ * its seated lanes and (2) the item-61 tag maps to its claim role via TAG_TO_ROLE.
+ */
+export function engineMayClaim(engine: EngineSeat, task: TaggedTask): true | ClaimRejectReason {
+  if (!engine.lanes.includes(task.lane)) return "out_of_lane";
+  if (TAG_TO_ROLE[task.kind] !== engine.specialty) return "wrong_role";
+  return true;
+}
+
+function phaseAfterClaims(round: PlanningRound, claims: Claim[]): RoundPhase {
+  const claimedIds = new Set(claims.map((c) => c.taskId));
+  if (!claims.length) return round.phase === "capped" ? "capped" : "claiming";
+  return round.tasks.every((t) => claimedIds.has(t.id)) ? "building" : "claiming";
+}
+
+/**
+ * Item 62 · One engine tries one task. Rejects out-of-lane / wrong-role / occupied /
+ * loop-cap / busy-engine. Stops at the claim (no merge/deploy).
+ */
+export function tryClaim(
+  round: PlanningRound,
+  engineId: EngineId,
+  taskId: string,
+  now: number,
+  engines: EngineSeat[] = SEATED_ENGINES,
+  loopCap: number = LOOP_CAP,
+): { ok: true; claim: Claim; round: PlanningRound } | { ok: false; reason: ClaimRejectReason } {
+  const engine = seatById(engines, engineId);
+  if (!engine) return { ok: false, reason: "unknown_engine" };
+  const task = round.tasks.find((t) => t.id === taskId);
+  if (!task) return { ok: false, reason: "unknown_task" };
+  const may = engineMayClaim(engine, task);
+  if (may !== true) return { ok: false, reason: may };
+
+  const live = activeClaims(round.claims, now);
+  if (live.some((c) => c.taskId === taskId)) return { ok: false, reason: "already_claimed" };
+  if (live.some((c) => c.engine === engineId)) return { ok: false, reason: "engine_busy" };
+  if (live.length >= loopCap) return { ok: false, reason: "loop_cap" };
+
+  const claim: Claim = {
+    taskId,
+    engine: engineId,
+    lane: task.lane,
+    claimedAt: now,
+    expiresAt: now + CLAIM_TTL_MS,
+  };
+  const claims = [...live, claim];
+  return {
+    ok: true,
+    claim,
+    round: {
+      ...round,
+      claims,
+      openLoops: claims.length,
+      phase: phaseAfterClaims(round, claims),
+      stopReason: undefined,
+    },
+  };
+}
+
+/**
+ * Item 62 · Connor reassigns with one command: free any live claim on the task and
+ * hand it to another engine that may claim that lane + tag role. Fresh TTL; loop cap
+ * respected. Never merges or deploys.
+ */
+export function reassignClaim(
+  round: PlanningRound,
+  taskId: string,
+  toEngineId: EngineId,
+  now: number,
+  engines: EngineSeat[] = SEATED_ENGINES,
+  loopCap: number = LOOP_CAP,
+): { ok: true; claim: Claim; round: PlanningRound; previous: EngineId | null } | { ok: false; reason: ClaimRejectReason } {
+  const engine = seatById(engines, toEngineId);
+  if (!engine) return { ok: false, reason: "unknown_engine" };
+  const task = round.tasks.find((t) => t.id === taskId);
+  if (!task) return { ok: false, reason: "unknown_task" };
+  const may = engineMayClaim(engine, task);
+  if (may !== true) return { ok: false, reason: may };
+
+  const live = activeClaims(round.claims, now);
+  const previous = live.find((c) => c.taskId === taskId)?.engine ?? null;
+  // Drop the task's claim and any claim the target engine already holds (one claim each).
+  const kept = live.filter((c) => c.taskId !== taskId && c.engine !== toEngineId);
+  if (kept.length >= loopCap) return { ok: false, reason: "loop_cap" };
+
+  const claim: Claim = {
+    taskId,
+    engine: toEngineId,
+    lane: task.lane,
+    claimedAt: now,
+    expiresAt: now + CLAIM_TTL_MS,
+  };
+  const claims = [...kept, claim];
+  // Ownership follows the reassignment so later claimWithinLanes prefers the new engine.
+  const tasks = round.tasks.map((t) => (t.id === taskId ? { ...t, owner: toEngineId as OwnerId } : t));
+  const mergedPlan = round.mergedPlan
+    ? {
+        ...round.mergedPlan,
+        tasks: round.mergedPlan.tasks.map((t) =>
+          t.id === taskId ? { ...t, owner: toEngineId as OwnerId, source: "connor" as OwnershipSource } : t,
+        ),
+      }
+    : round.mergedPlan;
+  return {
+    ok: true,
+    claim,
+    previous,
+    round: {
+      ...round,
+      tasks,
+      mergedPlan,
+      claims,
+      openLoops: claims.length,
+      phase: phaseAfterClaims({ ...round, tasks }, claims),
+      stopReason: undefined,
+    },
+  };
+}
+
+/** One idea → lane-scoped claims under the loop cap; item 62 stops here (no merge/deploy). */
+export interface ClaimRoundResult {
+  version: typeof CLAIM_WITHIN_LANES_VERSION;
+  idea: string;
+  sprintId: string;
+  claims: Claim[];
+  tasks: TaggedTask[];
+  loopCap: number;
+  claimTtlMs: number;
+  /** Item 62 stops here. Autopilot (69) may continue to PR after. */
+  stop: "claims";
+}
+
+/** Whether claim-within-lanes produced live claims and stops short of merge/deploy (640I). */
+export function stoppedAtClaims(result: ClaimRoundResult | null | undefined): boolean {
+  return !!result
+    && result.stop === "claims"
+    && result.claims.length > 0
+    && result.claims.length <= result.loopCap
+    && mayMergeOrDeploy() === false;
+}
+
+/**
+ * Fingerprint of who holds which live claim. Intake posts the claims chat only when this
+ * changes, so a 30-minute lease that expires and is taken again by the same engine is silent.
+ */
+export function claimsHeldKey(round: PlanningRound, now: number): string | null {
+  const snap = claimsSnapshotFromRound(round, now);
+  if (!snap || !snap.claims.length) return null;
+  return [round.sprintId, ...snap.claims.map((c) => `${c.engine}@${c.taskId}`).sort()].join(" ");
+}
+
+/** Snapshot of a live round's claims for status / chat (640I). */
+export function claimsSnapshotFromRound(round: PlanningRound, now: number, idea?: string): ClaimRoundResult | null {
+  const claims = activeClaims(round.claims, now);
+  if (!claims.length && !round.tasks.length) return null;
+  return {
+    version: CLAIM_WITHIN_LANES_VERSION,
+    idea: idea ?? round.sprintId,
+    sprintId: round.sprintId,
+    claims,
+    tasks: round.tasks,
+    loopCap: LOOP_CAP,
+    claimTtlMs: CLAIM_TTL_MS,
+    stop: "claims",
+  };
+}
+
+/** Project-chat / status body: lane claims for one idea (640I proof). */
+export function formatClaims(result: ClaimRoundResult): string {
+  const rows = result.claims.length
+    ? result.claims.map((c) => {
+        const task = result.tasks.find((t) => t.id === c.taskId);
+        const tag = task?.kind ?? "?";
+        const role = task ? TAG_TO_ROLE[task.kind] : "?";
+        return `- **${c.engine}** ← \`${tag}\` (${role}) ${task?.title ?? c.taskId} · lane ${c.lane} · ID \`${c.taskId}\` · until +${Math.round((c.expiresAt - c.claimedAt) / 60_000)}m`;
+      })
+    : ["- _(no live claims)_"];
+  return [
+    `🔐 **Claim within lanes** (${result.version}) — stop at claims · loop cap ${result.loopCap} · TTL ${Math.round(result.claimTtlMs / 60_000)}m`,
+    "",
+    `Idea: ${result.idea}`,
+    "",
+    "### Claims",
+    ...rows,
+    "",
+    "Connor: `@LLD Agent reassign <taskId> <gemini|claude|grok>` (one command).",
+    "",
+    "_Stale claims free themselves. Harbor never merges or deploys from this step._",
+  ].join("\n");
+}
+
+/**
+ * Proof helper (640I): one idea → planning round → claim within lanes → stop at claims.
+ */
+export function claimRoundForIdea(
+  idea: string,
+  now: number,
+  opts: StartPlanningOpts & { stories?: SprintStory[] } = {},
+): { result: ClaimRoundResult; chat: string; round: PlanningRound } {
+  const { round: planned } = planningRoundForIdea(idea, now, opts);
+  const { round } = claimWithinLanes(planned, opts.engines ?? SEATED_ENGINES, now, opts.loopCap ?? LOOP_CAP);
+  const result: ClaimRoundResult = {
+    version: CLAIM_WITHIN_LANES_VERSION,
+    idea: idea.trim() || planned.sprintId,
+    sprintId: round.sprintId,
+    claims: activeClaims(round.claims, now),
+    tasks: round.tasks,
+    loopCap: opts.loopCap ?? LOOP_CAP,
+    claimTtlMs: CLAIM_TTL_MS,
+    stop: "claims",
+  };
+  return { result, chat: formatClaims(result), round };
+}
+
 /**
  * Item 62 · Claim within lanes: each seated engine claims the next unclaimed task
  * that matches its specialty and lane (preferring tasks it owns from the merged plan),
- * under LOOP_CAP, with a time lease.
+ * under LOOP_CAP, with a time lease. Out-of-lane / wrong-role tasks are never claimed.
  * Expired claims free the slot (queue-across-bots / grokbot-queue pattern).
  */
 export function claimWithinLanes(
@@ -7271,30 +8165,45 @@ export function claimWithinLanes(
   const room = Math.max(0, loopCap - live.length);
   const fresh: Claim[] = [];
   if (room === 0) {
-    const next: PlanningRound = { ...round, claims: live, openLoops: live.length, phase: live.length ? "building" : "capped", stopReason: live.length ? round.stopReason : `loop cap ${loopCap}` };
+    const next: PlanningRound = {
+      ...round,
+      claims: live,
+      openLoops: live.length,
+      phase: live.length ? "building" : "capped",
+      stopReason: live.length ? round.stopReason : `loop cap ${loopCap}`,
+    };
     return { claims: [], round: next };
   }
 
   for (const engine of engines) {
     if (fresh.length >= room) break;
     if (live.some((c) => c.engine === engine.id) || fresh.some((c) => c.engine === engine.id)) continue;
-    const owned = round.tasks.find(
-      (t) => !claimedIds.has(t.id) && t.owner === engine.id && TAG_TO_ROLE[t.kind] === engine.specialty && engine.lanes.includes(t.lane),
-    );
+    const fit = (t: TaggedTask) => !claimedIds.has(t.id) && engineMayClaim(engine, t) === true;
+    const owned = round.tasks.find((t) => fit(t) && t.owner === engine.id);
     const task = owned
-      ?? round.tasks.find((t) => !claimedIds.has(t.id) && TAG_TO_ROLE[t.kind] === engine.specialty && engine.lanes.includes(t.lane) && (!t.owner || t.owner === engine.id || !isEngineId(t.owner)));
+      ?? round.tasks.find((t) => fit(t) && (!t.owner || t.owner === engine.id || !isEngineId(t.owner)));
     if (!task) continue;
-    const claim: Claim = { taskId: task.id, engine: engine.id, lane: task.lane, claimedAt: now, expiresAt: now + CLAIM_TTL_MS };
+    const claim: Claim = {
+      taskId: task.id,
+      engine: engine.id,
+      lane: task.lane,
+      claimedAt: now,
+      expiresAt: now + CLAIM_TTL_MS,
+    };
     fresh.push(claim);
     claimedIds.add(task.id);
   }
 
   const claims = [...live, ...fresh];
-  const allClaimedOrDone = round.tasks.every((t) => claimedIds.has(t.id));
-  const phase: RoundPhase = claims.length ? (allClaimedOrDone ? "building" : "claiming") : round.phase;
   return {
     claims: fresh,
-    round: { ...round, claims, openLoops: claims.length, phase, stopReason: undefined },
+    round: {
+      ...round,
+      claims,
+      openLoops: claims.length,
+      phase: phaseAfterClaims(round, claims),
+      stopReason: undefined,
+    },
   };
 }
 
@@ -7401,10 +8310,13 @@ export function autopilotStatusLine(
       (round.mergedPlan.tiesForConnor.length ? `, ${round.mergedPlan.tiesForConnor.length} for Connor` : ", no ties") +
       "."
     : "";
+  const claimBit = round
+    ? ` Claim within lanes (${CLAIM_WITHIN_LANES_VERSION}): ${round.openLoops} live · TTL ${Math.round(CLAIM_TTL_MS / 60_000)}m.`
+    : "";
   if (!round && !last) return `${base} Idle.`;
   if (!round) return `${base} Last: ${last!.outcome} (${last!.at.slice(11, 16)}Z).`;
   const prs = round.prUrls.length ? `; ${round.prUrls.length} PR(s)` : "";
-  return `${base}${tagBit}${planBit} Round ${round.sprintId} · ${round.phase} · ${round.openLoops}/${LOOP_CAP} loops${prs}${round.stopReason ? ` · ${round.stopReason}` : ""}.`;
+  return `${base}${tagBit}${planBit}${claimBit} Round ${round.sprintId} · ${round.phase} · ${round.openLoops}/${LOOP_CAP} loops${prs}${round.stopReason ? ` · ${round.stopReason}` : ""}.`;
 }
 
 /**
@@ -11061,6 +11973,10 @@ if [[ -n "${HARBOR_IMAGE:-}" ]]; then
 elif ! docker info >/dev/null 2>&1; then
   die "Docker isn't available to build rowboat/apps/harbor. Start Docker, or set HARBOR_IMAGE to a prebuilt image."
 fi
+# Gemini's wake email needs a send_email binding; without the inbox there is nothing to bind.
+if [[ -n "${GEMINI_WAKE_EMAIL:-}" ]]; then
+  printf '\n[[send_email]]\nname = "WAKE_MAIL"\n' >> wrangler.toml
+fi
 grep -v '^#' wrangler.toml | grep -q '__[A-Z_]*__' && die "unfilled placeholder left in wrangler.toml"
 
 # ── 8. Typecheck ────────────────────────────────────────────────────────────
@@ -11089,7 +12005,7 @@ fi
 # ── 10. Deploy (secrets ship with the version, so the container never boots without DATABASE_URL) ──
 SECRETS_FILE="$(mktemp)"; chmod 600 "$SECRETS_FILE"; trap 'rm -f "$SECRETS_FILE"' EXIT
 node -e '
-  const keys = ["HARBOR_INTERNAL_KEY","HARBOR_INTEGRATION_KEY","BLOBS_S3_BUCKET","BLOBS_S3_ENDPOINT","BLOBS_S3_ACCESS_KEY_ID","BLOBS_S3_SECRET_ACCESS_KEY","AGENT_KEY","HUB_AGENT_KEY_CLAUDE","GROK_WAKE_URL","GROK_WAKE_KEY","GEMINI_API_KEY","INTAKE_GH_TOKEN","X_CLIENT_SECRET","GOOGLE_SA_JSON","GITHUB_WEBHOOK_SECRET","CF_AIG_TOKEN","NTFY_TOPIC","NTFY_TOKEN","TELEGRAM_BOT_TOKEN","TELEGRAM_CHAT_ID","PUSHOVER_TOKEN","PUSHOVER_USER","ORBIT_APP_KEY","ORBIT_DATABASE_URL","OPEN_WEBUI_SECRET_KEY","OPEN_WEBUI_DATABASE_URL","OPEN_WEBUI_AI_KEY"];
+  const keys = ["HARBOR_INTERNAL_KEY","HARBOR_INTEGRATION_KEY","BLOBS_S3_BUCKET","BLOBS_S3_ENDPOINT","BLOBS_S3_ACCESS_KEY_ID","BLOBS_S3_SECRET_ACCESS_KEY","AGENT_KEY","HUB_AGENT_KEY_CLAUDE","GROK_WAKE_URL","GROK_WAKE_KEY","GEMINI_WAKE_EMAIL","GEMINI_API_KEY","INTAKE_GH_TOKEN","X_CLIENT_SECRET","GOOGLE_SA_JSON","GITHUB_WEBHOOK_SECRET","CF_AIG_TOKEN","NTFY_TOPIC","NTFY_TOKEN","TELEGRAM_BOT_TOKEN","TELEGRAM_CHAT_ID","PUSHOVER_TOKEN","PUSHOVER_USER","ORBIT_APP_KEY","ORBIT_DATABASE_URL","OPEN_WEBUI_SECRET_KEY","OPEN_WEBUI_DATABASE_URL","OPEN_WEBUI_AI_KEY"];
   const out = { DATABASE_URL: process.env.NEON_POOLED_URL };
   for (const k of keys) if (process.env[k]) out[k] = process.env[k];
   // 639E: any MCP server token (MCP_TOKEN_ORBIT, MCP_TOKEN_GROKBOT, …) ships as a Worker secret.

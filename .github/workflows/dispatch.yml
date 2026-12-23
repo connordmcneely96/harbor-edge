@@ -20,8 +20,16 @@ on:
 permissions:
   contents: read
 
+# One dispatch at a time. GitHub keeps only the newest waiting run, which is fine between real wake-ups, because the
+# last one sees everything. But the dispatcher's own `building` label also starts a run, and that run is skipped. In the
+# same group it replaced the real run waiting behind it, and a free slot stayed empty (23 Dec, after #192). So a run
+# with nothing to do gets a group of its own. Keep this list the same as the job's `if`.
 concurrency:
-  group: dispatch
+  group: >-
+    ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+    (github.event_name == 'pull_request' && github.event.pull_request.merged == true) ||
+    (github.event_name == 'issues' && (github.event.action == 'closed' || github.event.label.name == 'ready')))
+    && 'dispatch' || format('dispatch-skipped-{0}', github.run_id) }}
   cancel-in-progress: false
 
 jobs:

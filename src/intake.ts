@@ -27,7 +27,8 @@
  *   /_intake/grokbot   live grokbot.dev feed.json, parsed: count + first ?limit= templates (src/fetch-grokbot-templates.ts)
  *   /_intake/model-routing/nemotron   Nemotron 3.5 Lightning routing candidate + its note vs router-v3 (src/nemo-nemotron-routing.ts)
  *   /_intake/orbit   Orbit MCP server (ORBIT_MCP_URL): configured or not, and its tool list only; read-only, never calls a tool (src/orbit-mcp.ts)
- *   /_intake/autopilot   640T sprint autopilot: free build slot → next ready sprint → split/tag (640H / item 61) → planning round (640P / items 60–62); stop at PR (src/sprint-autopilot.ts)
+ *   /_intake/autopilot   640T sprint autopilot: free build slot → next ready sprint → split/tag (640H / item 61) → planning round (640P / item 60) → claim within lanes (640I / item 62); stop at PR (src/sprint-autopilot.ts)
+ *   /_intake/reassign    640I: Connor reassigns a claim (`?task=&to=gemini|claude|grok`)
  *
  * H1 loop (630T/630U/630V/630W): one Harbor ID rides on the card, the issue and every
  * status line; GitHub webhooks (/_github/hook, verified in worker.ts) post PR opened,
@@ -49,7 +50,7 @@ import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } fro
 import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
-import { sendWake, wakeTarget, wakesFor, type Wake, type WakeInvocation, type WakeMember } from "./wake";
+import { anyWake, canWake, mailTarget, sendWake, sendWakeMail, WAKE_ENGINES, WAKE_NAME, wakeTarget, wakesFor, type Wake, type WakeEngine, type WakeInvocation, type WakeMember } from "./wake";
 import { engineMember, handoffBlock, trainEngine, trainKey, trainPost, type TrainMember } from "./train";
 import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
@@ -69,11 +70,13 @@ import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yaml
 import { engineOf, extractPatch, refusePatch } from "./patch";
 import { HUB_LABEL, HUB_RECHECK_MS, apiBillingOn, decideBilling, heartbeatDue, answerComment, hubBridgeLine, hubCapabilities, hubIssue, hubProgress, needsYou, hubRepos, isAdmin, pickRepo, type HubInvocation } from "./hub";
 import {
-  AUTOPILOT_VERSION, LOOP_CAP, PLANNING_ROUND_VERSION, SPLIT_AND_TAG_VERSION, TASK_TAGS,
+  AUTOPILOT_VERSION, CLAIM_TTL_MS, CLAIM_WITHIN_LANES_VERSION, LOOP_CAP,
+  PLANNING_ROUND_VERSION, SPLIT_AND_TAG_VERSION, TASK_TAGS,
   autopilotStatusLine, autopilotTick,
-  formatMergedPlan, formatTaggedTasks, readySprintsFromItems, recordPullRequest,
-  stoppedAtPlan, stoppedAtTaggedTasks, taggedSnapshotFromRound,
-  type Lane as AutopilotLane, type MergedPlan, type PlanningRound,
+  claimsHeldKey, claimsSnapshotFromRound, formatClaims, formatMergedPlan, formatTaggedTasks,
+  readySprintsFromItems, reassignClaim, recordPullRequest,
+  stoppedAtClaims, stoppedAtPlan, stoppedAtTaggedTasks, taggedSnapshotFromRound,
+  type EngineId, type Lane as AutopilotLane, type MergedPlan, type PlanningRound,
 } from "./sprint-autopilot";
 
 const INSTANCE = "harbor-primary";
@@ -663,23 +666,37 @@ export class IntakeBrain extends DurableObject<Env> {
           const round = (await this.ctx.storage.get<PlanningRound>("autopilot:round")) ?? null;
           const last = (await this.ctx.storage.get<{ at: string; outcome: string }>("autopilot:last")) ?? null;
           const taggedSnapshot = round ? taggedSnapshotFromRound(round) : null;
+          const claimsSnapshot = round ? claimsSnapshotFromRound(round, Date.now()) : null;
           return {
             version: AUTOPILOT_VERSION,
             planningRound: PLANNING_ROUND_VERSION,
             splitAndTag: SPLIT_AND_TAG_VERSION,
+            claimWithinLanes: CLAIM_WITHIN_LANES_VERSION,
             tags: [...TASK_TAGS],
+            claimTtlMs: CLAIM_TTL_MS,
             stop: "pull_request",
             planStop: "plan",
             tagStop: "tagged_tasks",
+            claimStop: "claims",
             mayMergeOrDeploy: false,
             stoppedAtPlan: stoppedAtPlan(round?.mergedPlan),
             stoppedAtTaggedTasks: stoppedAtTaggedTasks(taggedSnapshot),
+            stoppedAtClaims: stoppedAtClaims(claimsSnapshot),
             status: autopilotStatusLine(round, last, this.maxOpenPerLane()),
             taggedTasks: taggedSnapshot
               ? {
                   count: taggedSnapshot.tasks.length,
                   tags: [...TASK_TAGS],
                   byTag: Object.fromEntries(TASK_TAGS.map((tag) => [tag, taggedSnapshot.tasks.filter((t) => t.kind === tag).map((t) => t.id)])),
+                }
+              : null,
+            claims: claimsSnapshot
+              ? {
+                  count: claimsSnapshot.claims.length,
+                  openLoops: round?.openLoops ?? 0,
+                  loopCap: LOOP_CAP,
+                  engines: claimsSnapshot.claims.map((c) => c.engine),
+                  tasks: claimsSnapshot.claims.map((c) => c.taskId),
                 }
               : null,
             mergedPlan: round?.mergedPlan
@@ -733,23 +750,29 @@ export class IntakeBrain extends DurableObject<Env> {
       const round = (await this.ctx.storage.get<PlanningRound>("autopilot:round")) ?? null;
       const last = (await this.ctx.storage.get<{ at: string; outcome: string }>("autopilot:last")) ?? null;
       const taggedSnapshot = round ? taggedSnapshotFromRound(round) : null;
+      const claimsSnapshot = round ? claimsSnapshotFromRound(round, Date.now()) : null;
       return Response.json({
         ok: true,
         version: AUTOPILOT_VERSION,
         planningRound: PLANNING_ROUND_VERSION,
         splitAndTag: SPLIT_AND_TAG_VERSION,
+        claimWithinLanes: CLAIM_WITHIN_LANES_VERSION,
         tags: [...TASK_TAGS],
         loopCap: LOOP_CAP,
+        claimTtlMs: CLAIM_TTL_MS,
         stop: "pull_request",
         planStop: "plan",
         tagStop: "tagged_tasks",
+        claimStop: "claims",
         mayMergeOrDeploy: false,
         stoppedAtPlan: stoppedAtPlan(round?.mergedPlan),
         stoppedAtTaggedTasks: stoppedAtTaggedTasks(taggedSnapshot),
+        stoppedAtClaims: stoppedAtClaims(claimsSnapshot),
         outcome,
         status: autopilotStatusLine(round, last, this.maxOpenPerLane()),
         chat: round?.mergedPlan ? formatMergedPlan(round.mergedPlan) : null,
         taggedChat: taggedSnapshot ? formatTaggedTasks(taggedSnapshot) : null,
+        claimsChat: claimsSnapshot ? formatClaims(claimsSnapshot) : null,
         taggedTasks: taggedSnapshot
           ? {
               count: taggedSnapshot.tasks.length,
@@ -757,9 +780,28 @@ export class IntakeBrain extends DurableObject<Env> {
               byTag: Object.fromEntries(TASK_TAGS.map((tag) => [tag, taggedSnapshot.tasks.filter((t) => t.kind === tag).map((t) => t.id)])),
             }
           : null,
+        claims: claimsSnapshot
+          ? {
+              count: claimsSnapshot.claims.length,
+              openLoops: round?.openLoops ?? 0,
+              loopCap: LOOP_CAP,
+              engines: claimsSnapshot.claims.map((c) => c.engine),
+              tasks: claimsSnapshot.claims.map((c) => c.taskId),
+            }
+          : null,
         round,
         last,
       });
+    }
+    if (url.pathname === "/_intake/reassign") {
+      // 640I: Connor reassigns a claim (phone backup for `@LLD Agent reassign …`).
+      const taskId = (url.searchParams.get("task") ?? "").trim();
+      const to = (url.searchParams.get("to") ?? "").trim().toLowerCase();
+      if (!taskId || !["gemini", "claude", "grok"].includes(to)) {
+        return new Response("use ?task=<taskId>&to=gemini|claude|grok", { status: 400 });
+      }
+      const text = await this.reassignAutopilotClaim(taskId, to as EngineId, "the reassign link");
+      return page("Claim reassigned", `<p>${text.replace(/</g, "&lt;")}</p>`);
     }
     if (url.pathname === "/_intake/pause" || url.pathname === "/_intake/resume") {
       const on = url.pathname.endsWith("pause");
@@ -1897,10 +1939,11 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /**
    * 640T · Sprint autopilot: when a build slot is free, hand the next ready sprint to
-   * split/tag (640H / item 61) then the planning round (640P / items 60–62). Tagged tasks
-   * (scout…check) and one merged plan land in the project chat; engines claim under LOOP_CAP;
-   * the round stops at the PR. Never merges, never deploys. Safe to call from the daily/weekly
-   * alarm or /_intake/autopilot.
+   * split/tag (640H / item 61), the planning round (640P / item 60), then claim within
+   * lanes (640I / item 62). Tagged tasks (scout…check) and one merged plan land in the
+   * project chat; engines claim only their lane/role under LOOP_CAP with a time lease;
+   * the round stops at the PR. Never merges, never deploys. Safe to call from the
+   * daily/weekly alarm or /_intake/autopilot.
    */
   async autopilotSweep(log: string[] = []): Promise<string> {
     const paused = !!(await this.paused());
@@ -1955,6 +1998,10 @@ export class IntakeBrain extends DurableObject<Env> {
       await this.ctx.storage.put("autopilot:round", action.round);
       outcome = `claimed ${action.claims.map((c) => `${c.engine}@${c.taskId}`).join(", ")} (${action.round.openLoops}/${LOOP_CAP} loops)`;
       log.push(`autopilot: ${outcome}`);
+      // 640I proof: post lane claims (TTL + reassign hint) in the project chat.
+      await this.postClaims(action.round).catch((err) => {
+        log.push(`autopilot: claims chat failed: ${String(err).slice(0, 120)}`);
+      });
     } else if (action.kind === "await_pr") {
       await this.ctx.storage.put("autopilot:round", action.round);
       outcome = `awaiting PR for ${action.round.sprintId} (${action.round.openLoops}/${LOOP_CAP} loops; stop at PR)`;
@@ -1988,6 +2035,47 @@ export class IntakeBrain extends DurableObject<Env> {
       body: formatMergedPlan(plan),
       actingMode: "direct",
     });
+  }
+
+  /** 640I: live lane claims (TTL + Connor reassign hint) in the project (#digest) chat. */
+  private async postClaims(round: PlanningRound): Promise<void> {
+    const snap = claimsSnapshotFromRound(round, Date.now());
+    if (!snap || !snap.claims.length) return;
+    // A lease that ran out and was taken again by the same engine is not news: post only when who holds what changed.
+    const held = claimsHeldKey(round, Date.now());
+    if (!held || (await this.ctx.storage.get<string>("autopilot:claims-posted")) === held) return;
+    const spaceId = await this.digestSpace();
+    await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, {
+      body: formatClaims(snap),
+      actingMode: "direct",
+    });
+    await this.ctx.storage.put("autopilot:claims-posted", held);
+  }
+
+  /**
+   * 640I · Connor reassigns a claim to another engine (admins / reassign link).
+   * Target must be allowed to claim that lane + tag role. Never merges or deploys.
+   */
+  async reassignAutopilotClaim(taskId: string, to: EngineId, who: string): Promise<string> {
+    const round = (await this.ctx.storage.get<PlanningRound>("autopilot:round")) ?? null;
+    if (!round) return "No active planning round to reassign in.";
+    const result = reassignClaim(round, taskId, to, Date.now());
+    if (!result.ok) {
+      const why =
+        result.reason === "out_of_lane" ? "that engine's seated lanes don't include this task's lane"
+        : result.reason === "wrong_role" ? "that engine's specialty doesn't match this task's tag"
+        : result.reason === "loop_cap" ? `loop cap ${LOOP_CAP} is full`
+        : result.reason === "unknown_task" ? "no such task in the round"
+        : result.reason === "unknown_engine" ? "unknown engine"
+        : result.reason;
+      return `Could not reassign \`${taskId}\` to **${to}**: ${why}.`;
+    }
+    await this.ctx.storage.put("autopilot:round", result.round);
+    const from = result.previous ? ` (was **${result.previous}**)` : "";
+    const outcome = `reassigned \`${taskId}\` → **${to}**${from} by ${who}`;
+    await this.ctx.storage.put("autopilot:last", { at: new Date().toISOString(), outcome });
+    await this.postClaims(result.round).catch(() => {});
+    return `🔐 Reassigned \`${taskId}\` to **${to}**${from}. Fresh ${Math.round(CLAIM_TTL_MS / 60_000)}m lease. Loop ${result.round.openLoops}/${LOOP_CAP}. Harbor still never merges or deploys.`;
   }
 
   /** When a PR opens for an autopilot sprint story, record it and stop at PR (never merge). */
@@ -2907,14 +2995,21 @@ export class IntakeBrain extends DurableObject<Env> {
     });
     await drain(sql, "mention", crypto.randomUUID(), async (row: InboxRow) => {
       const wake = JSON.parse(row.payload) as Wake;
-      const target = wakeTarget(this.env, wake.engine);
-      if (!target) throw new Error("GROK_WAKE_URL or GROK_WAKE_KEY is missing");
-      await sendWake(target, wake, this.threadLink(wake.spaceId, wake.threadRootId));
-      await this.ctx.storage.put("wake:last", { at: new Date().toISOString(), outcome: "woke Grok" });
+      const link = this.threadLink(wake.spaceId, wake.threadRootId);
+      if (wake.engine === "gemini") {
+        const target = mailTarget(this.env);
+        if (!target) throw new Error("GEMINI_WAKE_EMAIL is missing");
+        await sendWakeMail(target, wake, link);
+      } else {
+        const target = wakeTarget(this.env, "grok");
+        if (!target) throw new Error("GROK_WAKE_URL or GROK_WAKE_KEY is missing");
+        await sendWake(target, wake, link);
+      }
+      await this.ctx.storage.put(this.wakeKey(wake.engine), { at: new Date().toISOString(), outcome: wake.engine === "gemini" ? "emailed Gemini" : "woke Grok" });
     }, () => Date.now(), async (row, why) => {
-      const wake = JSON.parse(row.payload) as Wake;
-      await this.ctx.storage.put("wake:last", { at: new Date().toISOString(), outcome: `failed: ${why}`.slice(0, 160) });
-      await this.alert({ level: "high", title: "Harbor couldn't wake Grok", body: `A mention is waiting for Grok: ${why}. Tell Grok to check Harbor, then fix the routine.`, url: this.threadLink(wake.spaceId, wake.threadRootId) });
+      const wake = JSON.parse(row.payload) as Wake, name = WAKE_NAME[wake.engine];
+      await this.ctx.storage.put(this.wakeKey(wake.engine), { at: new Date().toISOString(), outcome: `failed: ${why}`.slice(0, 160) });
+      await this.alert({ level: "high", title: `Harbor couldn't wake ${name}`, body: `A mention is waiting for ${name}: ${why}. Tell ${name} to check Harbor, then fix ${wake.engine === "gemini" ? "the wake email" : "the routine"}.`, url: this.threadLink(wake.spaceId, wake.threadRootId) });
     });
     for (const kind of ["train", "mention"] as const) {
       const { open, nextAt } = openCount(sql, kind);
@@ -2926,10 +3021,10 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /** Queue a wake for each mention Rowboat accepted. The mention's own id is the key, so one mention is one wake. */
   async wakeFor(invocations: WakeInvocation[]): Promise<number> {
-    if (!wakeTarget(this.env, "grok")) return 0;
+    if (!anyWake(this.env)) return 0;
     const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: WakeMember[] };
     let n = 0;
-    for (const w of wakesFor(invocations, members)) if (enqueue(this.ctx.storage.sql, "mention", w.id, w)) n++;
+    for (const w of wakesFor(invocations, members)) if (canWake(this.env, w.engine) && enqueue(this.ctx.storage.sql, "mention", w.id, w)) n++;
     if (!n) return 0;
     const jobs = new Set((await this.ctx.storage.get<string[]>("jobs")) ?? []);
     jobs.add("inbox");
@@ -2941,16 +3036,24 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /** An agent posted over MCP: ask Rowboat who is waiting in that Space. */
   async wakeSpace(spaceId: string): Promise<number> {
-    if (!wakeTarget(this.env, "grok")) return 0;
+    if (!anyWake(this.env)) return 0;
     const { invocations } = (await this.harbor("GET", `/v1/spaces/${encodeURIComponent(spaceId)}/invocations`)) as { invocations: WakeInvocation[] };
     return this.wakeFor(invocations);
   }
 
-  /** "Grok wake: …" in "@LLD Agent status". */
+  private wakeKey(engine: WakeEngine): string {
+    return engine === "grok" ? "wake:last" : `wake:last:${engine}`;
+  }
+
+  /** "Grok wake: …" and "Gemini wake: …" in "@LLD Agent status". */
   private async wakeLine(): Promise<string> {
-    if (!wakeTarget(this.env, "grok")) return "Grok wake: off (GROK_WAKE_URL and GROK_WAKE_KEY not set).";
-    const last = await this.ctx.storage.get<{ at: string; outcome: string }>("wake:last");
-    return `Grok wake: on${last ? `, last ${last.at.slice(11, 16)}Z → ${last.outcome}` : ", nothing to wake yet"}.`;
+    const lines: string[] = [];
+    for (const e of WAKE_ENGINES) {
+      if (!canWake(this.env, e)) { lines.push(`${WAKE_NAME[e]} wake: off (${e === "grok" ? "GROK_WAKE_URL and GROK_WAKE_KEY" : "GEMINI_WAKE_EMAIL"} not set).`); continue; }
+      const last = await this.ctx.storage.get<{ at: string; outcome: string }>(this.wakeKey(e));
+      lines.push(`${WAKE_NAME[e]} wake: on${last ? `, last ${last.at.slice(11, 16)}Z → ${last.outcome}` : ", nothing to wake yet"}.`);
+    }
+    return lines.join("\n");
   }
 
   // ── notebook bridge: Gemini / NotebookLM (635A anchor) ─────────────────────

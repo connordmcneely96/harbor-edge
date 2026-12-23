@@ -75,3 +75,40 @@ export function doorProbeResponse(): Response {
     headers: { "content-type": "application/json" }
   });
 }
+
+/** The threads an MCP call replies in. Empty for anything that isn't a reply. */
+export function doorReplies(body: string): { spaceId: string; threadRoot: string }[] {
+  try {
+    const parsed = JSON.parse(body) as unknown;
+    return (Array.isArray(parsed) ? parsed : [parsed]).flatMap((m) => {
+      const c = m as { method?: string; params?: { name?: string; arguments?: { spaceId?: unknown; threadRoot?: unknown } } };
+      const a = c?.params?.arguments;
+      return c?.method === "tools/call" && c.params?.name === "post_message" && typeof a?.spaceId === "string" && typeof a.threadRoot === "string" ? [{ spaceId: a.spaceId, threadRoot: a.threadRoot }] : [];
+    });
+  } catch { return []; }
+}
+
+interface OpenJob { id: string; agentId: string; state: string; createdAt: string; conversation: { spaceId: string; threadRootId: string } }
+
+/**
+ * Close the agent's open job in a thread it has just answered, so "Waiting for … to pick this up" goes away. MCP has no
+ * tool for that: only Rowboat's agent API can take or finish a job, and a client behind the door never calls it. A job is
+ * closed only when the agent's own message, newer than the job, is really in the thread.
+ */
+export async function finishAnswered(replies: { spaceId: string; threadRoot: string }[], ask: (method: string, path: string, body?: unknown) => Promise<Response>): Promise<number> {
+  const get = async (path: string) => { const r = await ask("GET", path); if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); };
+  const { invocations } = (await get("/v1/agent/invocations")) as { invocations: OpenJob[] };
+  let done = 0;
+  for (const { spaceId, threadRoot } of replies) {
+    const jobs = invocations.filter((i) => (i.state === "pending" || i.state === "working") && i.conversation.spaceId === spaceId && i.conversation.threadRootId === threadRoot);
+    if (!jobs.length) continue;
+    const { messages } = (await get(`/v1/spaces/${encodeURIComponent(spaceId)}/threads/${encodeURIComponent(threadRoot)}?limit=200`)) as { messages: { author?: { memberId?: string }; postedAt: string }[] };
+    for (const job of jobs) {
+      if (!messages.some((m) => m.author?.memberId === job.agentId && Date.parse(m.postedAt) >= Date.parse(job.createdAt))) continue;
+      const path = `/v1/agent/invocations/${encodeURIComponent(job.id)}`;
+      if (job.state === "pending" && !(await ask("POST", `${path}/ack`, {})).ok) continue;
+      if ((await ask("POST", `${path}/update`, { state: "done" })).ok) done++;
+    }
+  }
+  return done;
+}

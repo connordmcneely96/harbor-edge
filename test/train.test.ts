@@ -33,6 +33,11 @@ describe("the post", () => {
     assert.equal(engineMember(members, "grok")?.id, "a1");
     assert.equal(engineMember(members, "gemini")?.id, "a2");
     assert.equal(engineMember([{ id: "u9", displayName: "Grok Fan", kind: "person" }], "grok"), null);
+    // Gemini's builds go to Antigravity once it has a seat; the Gemini app can't open a repo (23 Dec).
+    const both = [...members, { id: "a9", displayName: "Antigravity" }];
+    assert.equal(engineMember(both, "gemini")?.id, "a9");
+    assert.equal(engineMember(both, "grok")?.id, "a1");
+    assert.equal(engineMember([{ id: "u8", displayName: "Antigravity Fan", kind: "person" }, ...members], "gemini")?.id, "a2");
   });
   test("holds number, title, link, the phrase, and a mention token Rowboat's parser strips", () => {
     const text = trainPost(members[1]!, { number: 155, title: "T01 · Hand-off", url: "https://github.com/o/r/issues/155" });
