@@ -54,7 +54,7 @@ describe("patchMessage: what Harbor reads back", () => {
   });
 });
 
-async function seat(args: string[], list: unknown[], opts: { status?: number; refuse?: boolean } = {}) {
+async function seat(args: string[], list: unknown[], opts: { status?: number; refuse?: boolean; keys?: Record<string, string> } = {}) {
   const calls: { method: string; path: string; auth?: string; body?: any }[] = [];
   const server = createServer(async (req, res) => {
     let raw = "";
@@ -73,7 +73,7 @@ async function seat(args: string[], list: unknown[], opts: { status?: number; re
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
-  const child = spawn(process.execPath, ["scripts/harbor-seat.mjs", ...args], { env: { ...process.env, HARBOR_SEAT_URL: url, HARBOR_SEAT_KEY: "Bearer test-key", NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" } });
+  const child = spawn(process.execPath, ["scripts/harbor-seat.mjs", ...args], { env: { ...process.env, HARBOR_SEAT_URL: url, HARBOR_SEAT_KEY: "", ANTIGRAVITY_HARBOR_AGENT_KEY: "", ...(opts.keys ?? { HARBOR_SEAT_KEY: "Bearer test-key" }), NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" } });
   let out = "";
   child.stdout.on("data", (d) => (out += d));
   child.stderr.on("data", (d) => (out += d));
@@ -120,6 +120,14 @@ describe("the commands", () => {
     const no = await seat(args, [fresh("i1", "working")], { refuse: true });
     assert.equal(no.code, 1);
     assert.match(no.out, /would not hand it to Claude/);
+  });
+  test("Antigravity's stand-in is sent as the bearer; with no key at all it says so", async () => {
+    const r = await seat(["check"], [], { keys: { ANTIGRAVITY_HARBOR_AGENT_KEY: "stand-in" } });
+    assert.equal(r.code, 0, r.out);
+    assert.ok(r.calls.every((c) => c.auth === "Bearer stand-in"));
+    const none = await seat(["check"], [], { status: 401, keys: {} });
+    assert.match(none.out, /no key was sent/);
+    assert.equal(none.calls[0]!.auth, undefined);
   });
   test("a wrong key is explained and never printed", async () => {
     const r = await seat(["check"], [], { status: 401 });
