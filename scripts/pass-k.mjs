@@ -15,8 +15,10 @@ export async function passK({ candidates, cases, k }) {
       for (let run = 1; run <= k; run++) {
         let ok = false;
         try {
-          const out = await fn(c.input, { run, session: {} }); // fresh session each run
-          ok = out && typeof out === "object" && "pass" in out ? Boolean(out.pass) : Boolean(out);
+          // Fresh session and a fresh copy of the input, so one run can't change what the next one sees.
+          const out = await fn(structuredClone(c.input), { run, session: {} });
+          // Only a plain `true` or `{ pass: true }` passes. An error object or a word like "fail" does not.
+          ok = out === true || out?.pass === true;
         } catch {
           ok = false;
         }
@@ -33,7 +35,8 @@ export async function passK({ candidates, cases, k }) {
 export function formatReport(report) {
   const lines = [];
   for (const [name, r] of Object.entries(report)) {
-    lines.push(`${name}: pass^${r.k} = ${r.passK.toFixed(2)} (${r.passedCases}/${r.total} cases)`);
+    // Rounded down, so 1.00 only ever means every case passed.
+    lines.push(`${name}: pass^${r.k} = ${(Math.floor((r.passedCases * 100) / (r.total || 1)) / 100).toFixed(2)} (${r.passedCases}/${r.total} cases)`);
     for (const c of r.cases) {
       if (!c.passed) lines.push(`  FAIL ${c.id}: run ${c.failedRuns.join(", ")} of ${r.k}`);
     }
