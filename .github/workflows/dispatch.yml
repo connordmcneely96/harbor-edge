@@ -4,6 +4,7 @@
 # engine:gemini. It never merges or deploys; a person does.
 #   Kill switch: repository variable DISPATCH=off.   Cap: repository variable DISPATCH_CAP (default 4).
 #   Per-engine caps: repository variable DISPATCH_ENGINE_CAPS (default "grok=2,gemini=2").
+#   Fallback to Claude: repository variable DISPATCH_FALLBACK_HOURS (default 6, 0 = never).
 #   Needs the DISPATCH_TOKEN secret: a fine-grained token of a person with write access, Issues read and write on
 #   this repo only. The default Actions token cannot be used, because its comments do not start other workflows.
 name: dispatch
@@ -15,6 +16,8 @@ on:
     types: [labeled, closed]
   schedule:
     - cron: '23,53 * * * *'
+  repository_dispatch:
+    types: [train] # Harbor's night watch (src/intake.ts watch), because GitHub's own timer often runs hours late
   workflow_dispatch:
 
 permissions:
@@ -26,7 +29,7 @@ permissions:
 # with nothing to do gets a group of its own. Keep this list the same as the job's `if`.
 concurrency:
   group: >-
-    ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+    ${{ (github.event_name == 'schedule' || github.event_name == 'repository_dispatch' || github.event_name == 'workflow_dispatch' ||
     (github.event_name == 'pull_request' && github.event.pull_request.merged == true) ||
     (github.event_name == 'issues' && (github.event.action == 'closed' || github.event.label.name == 'ready')))
     && 'dispatch' || format('dispatch-skipped-{0}', github.run_id) }}
@@ -36,7 +39,7 @@ jobs:
   dispatch:
     # A closed PR only counts when it merged; a label only when it is `ready`.
     if: |
-      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'schedule' || github.event_name == 'repository_dispatch' || github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request' && github.event.pull_request.merged == true) ||
       (github.event_name == 'issues' && (github.event.action == 'closed' || github.event.label.name == 'ready'))
     runs-on: ubuntu-latest
@@ -60,4 +63,5 @@ jobs:
           DISPATCH: ${{ vars.DISPATCH }}
           DISPATCH_CAP: ${{ vars.DISPATCH_CAP }}
           DISPATCH_ENGINE_CAPS: ${{ vars.DISPATCH_ENGINE_CAPS }}
+          DISPATCH_FALLBACK_HOURS: ${{ vars.DISPATCH_FALLBACK_HOURS }}
         run: node scripts/dispatch.mjs

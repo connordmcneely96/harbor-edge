@@ -310,7 +310,8 @@ class_name = "IntakeBrain"
 # Daily intake at 13:00 UTC = 7am Central (8am during daylight time).
 # Weekly sprint proposal Monday 01:00 UTC = Sunday 7pm Central (8pm daylight). Keep in sync with WEEKLY_CRON.
 [triggers]
-crons = ["0 13 * * *", "0 1 * * 1"]
+# Night watch every 30 minutes: plain code, no model and no container. Keep in sync with WATCH_CRON.
+crons = ["0 13 * * *", "0 1 * * 1", "*/30 * * * *"]
 
 # Workers AI: the agent's default model (free daily allowance on this account).
 [ai]
@@ -377,6 +378,7 @@ export { AgentBrain, IntakeBrain, OrbitContainer, OpenWebUIContainer };
 
 /** Must match the weekly entry in wrangler.toml [triggers]. */
 const WEEKLY_CRON = "0 1 * * 1";
+const WATCH_CRON = "*/30 * * * *";
 
 export interface Env {
   HARBOR: DurableObjectNamespace<HarborContainer>;
@@ -675,8 +677,9 @@ const worker = {
     return proxyToHarbor(request, env, url);
   },
 
-  /** wrangler.toml [triggers]: the daily intake, and the weekly sprint proposal (Monday 01:00 UTC). */
+  /** wrangler.toml [triggers]: the daily intake, the weekly sprint proposal (Monday 01:00 UTC) and the night watch. */
   async scheduled(event: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
+    if (event.cron === WATCH_CRON) return env.INTAKE.get(env.INTAKE.idFromName("intake")).watch();
     await env.INTAKE.get(env.INTAKE.idFromName("intake")).schedule(event.cron === WEEKLY_CRON ? "weekly" : "daily");
   },
 } satisfies ExportedHandler<Env>;
@@ -5064,6 +5067,30 @@ export class IntakeBrain extends DurableObject<Env> {
     return "ignored";
   }
 
+  /**
+   * Night watch (cron, every 30 minutes): alert on quiet builds and start the dispatcher while work is waiting. GitHub's own
+   * timer runs hours late, so without this a failed build waits for the next merge. No model, no Rowboat call.
+   */
+  async watch(): Promise<void> {
+    if (!this.env.INTAKE_GH_TOKEN || (await this.paused())) return;
+    await this.stallSweep().catch((err) => console.error(JSON.stringify({ msg: "stall sweep failed", error: String(err).slice(0, 200) })));
+    const repo = this.knowledgeRepo(); // Harbor's own repo holds the dispatcher
+    let outcome = "nothing waiting";
+    try {
+      const waiting = await Promise.all(["ready", "building"].map((l) => this.gh("GET", `/repos/${repo}/issues?state=open&labels=${l}&per_page=1`))) as unknown[][];
+      if (waiting.some((x) => x.length)) {
+        await this.gh("POST", `/repos/${repo}/dispatches`, { event_type: "train" });
+        outcome = "started the dispatcher";
+      }
+    } catch (err) {
+      outcome = `failed: ${String(err).slice(0, 120)}`;
+      console.error(JSON.stringify({ msg: "night watch failed", error: outcome }));
+      const last = await this.ctx.storage.get<{ outcome: string }>("watch:last");
+      if (!last?.outcome.startsWith("failed")) await this.alert({ level: "high", title: "Night watch failed", body: "Harbor could not start the sprint dispatcher. Ask @LLD Agent status for the reason.", url: `https://github.com/${repo}/actions/workflows/dispatch.yml` });
+    }
+    await this.ctx.storage.put("watch:last", { at: new Date().toISOString(), outcome });
+  }
+
   /** T13 (src/stall.ts): a `building` issue with no news and no open pull request raises one alert per stall, in every build repo. */
   private async stallSweep(): Promise<void> {
     if ((await this.paused()) || Date.now() - ((await this.ctx.storage.get<number>("stall:last")) ?? 0) < SWEEP_EVERY_MS) return;
@@ -5183,6 +5210,8 @@ export class IntakeBrain extends DurableObject<Env> {
       const last = await this.ctx.storage.get<{ at: string; outcome: string }>(this.wakeKey(e));
       lines.push(`${WAKE_NAME[e]} wake: on${last ? `, last ${last.at.slice(11, 16)}Z → ${last.outcome}` : ", nothing to wake yet"}.`);
     }
+    const watch = await this.ctx.storage.get<{ at: string; outcome: string }>("watch:last");
+    if (watch) lines.push(`Night watch: last ${watch.at.slice(11, 16)}Z → ${watch.outcome}.`);
     return lines.join("\n");
   }
 

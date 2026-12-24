@@ -19,10 +19,13 @@
 //   - dependencies: a line "Depends on: #12, #13" in the body; every one must be closed as completed.
 //   - failure (Claude only): a builder comment "encountered an error" answering every dispatch so far gets one
 //     retry; two failures → needs-human.
+//   - fallback (Grok and Gemini): a hand-off with no patch after DISPATCH_FALLBACK_HOURS (default 6; 0 turns it off)
+//     moves to the Claude builder, once. It does not move while a pull request or a filed patch for it is open.
 //   - kill switch: repository variable DISPATCH=off stops all dispatching.
 export const MARK = '<!-- harbor-dispatch -->';
 export const DEFAULT_CAP = 4;
 export const MAX_FAILURES = 2;
+export const DEFAULT_FALLBACK_HOURS = 6;
 export const ENGINES = ['claude', 'grok', 'gemini'];
 export const DEFAULT_ENGINE_CAPS = { grok: 2, gemini: 2 };
 
@@ -51,6 +54,25 @@ export function engineCaps(raw) {
   return out;
 }
 
+/** Hours a Grok or Gemini hand-off may sit with no patch. Unset or a bad value is the default; 0 is off. */
+export function fallbackHours(raw) {
+  const s = String(raw ?? '').trim();
+  return /^\d+(\.\d+)?$/.test(s) ? Number(s) : DEFAULT_FALLBACK_HOURS;
+}
+
+/** Issues whose work has come back: an open pull request closes it, or an open `hub` issue carries its patch. */
+export function answeredIssues(open) {
+  const out = new Set();
+  for (const i of open) {
+    if (i.pull) {
+      for (const m of i.body.matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)/gi)) out.add(Number(m[1]));
+    } else if (i.labels.includes('hub')) {
+      for (const m of i.body.matchAll(/#(\d+)\b/g)) out.add(Number(m[1]));
+    }
+  }
+  return out;
+}
+
 export function dispatchBody(issue, attempt, engine = 'claude') {
   if (engine === 'claude') {
     return `${MARK}\n@claude run this GOAL (dispatch attempt ${attempt}). Follow AGENTS.md: \`npm run typecheck\`, \`node scripts/check-embeds.mjs\` and \`npm test\` must pass. Open a PR whose description includes \`Closes #${issue.number}\`. Never mark your own work complete; attach the evidence.`;
@@ -60,17 +82,19 @@ export function dispatchBody(issue, attempt, engine = 'claude') {
 }
 
 /**
- * Pure decision. `issues` are the open issues ({number, labels, body, comments:[{user, body}]});
- * `done` is the set of issue numbers closed as completed. Returns the actions to take, in order.
+ * Pure decision. `issues` are the open issues ({number, labels, body, comments:[{user, body, at}]});
+ * `done` is the set of issue numbers closed as completed; `answered` the ones whose patch or pull request is open. Returns the actions to take, in order.
  */
-export function plan({ issues, done = new Set(), cap = DEFAULT_CAP, caps = DEFAULT_ENGINE_CAPS, enabled = true }) {
+export function plan({ issues, done = new Set(), cap = DEFAULT_CAP, caps = DEFAULT_ENGINE_CAPS, enabled = true, now = 0, answered = new Set(), fallback = DEFAULT_FALLBACK_HOURS }) {
   if (!enabled) return [];
   const actions = [];
   let held = 0;
   const heldBy = {};
   for (const i of issues.filter((x) => has(x, 'building')).sort((a, b) => a.number - b.number)) {
     const engine = engineOf(i) ?? 'claude';
-    const dispatches = i.comments.filter((c) => c.body.includes(MARK)).length;
+    const sent = i.comments.filter((c) => c.body.includes(MARK));
+    // Only Claude's own dispatches count against Claude's failures: an issue moved from Grok carries Grok's note too.
+    const dispatches = sent.filter((c) => c.body.includes('@claude')).length;
     const errors = engine === 'claude' ? i.comments.filter(builderError).length : 0;
     if (errors >= MAX_FAILURES) {
       actions.push({ type: 'needs-human', issue: i.number, reason: `${errors} failed builds` });
@@ -79,6 +103,12 @@ export function plan({ issues, done = new Set(), cap = DEFAULT_CAP, caps = DEFAU
     held += 1;
     heldBy[engine] = (heldBy[engine] ?? 0) + 1;
     if (errors > 0 && errors >= dispatches) actions.push({ type: 'retry', issue: i.number, attempt: dispatches + 1, engine });
+    const last = Math.max(...sent.map((c) => Date.parse(c.at ?? '')).filter(Number.isFinite));
+    if (engine !== 'claude' && fallback > 0 && !answered.has(i.number) && Number.isFinite(last) && now - last >= fallback * 3_600_000) {
+      actions.push({ type: 'fallback', issue: i.number, attempt: 1, engine: 'claude', from: engine });
+      heldBy[engine] -= 1; // the slot stays held, now by Claude
+      heldBy.claude = (heldBy.claude ?? 0) + 1;
+    }
   }
   let free = Math.max(0, cap - held);
   const queue = issues
@@ -103,11 +133,12 @@ export function plan({ issues, done = new Set(), cap = DEFAULT_CAP, caps = DEFAU
 
 // ── Runner (GitHub REST). Only this part talks to the network. ───────────────────────────────────────────────
 async function main() {
-  const { GITHUB_REPOSITORY: repo, DISPATCH_TOKEN: token, DISPATCH: sw, DISPATCH_CAP: capRaw, DISPATCH_ENGINE_CAPS: capsRaw, DRY_RUN: dry } = process.env;
+  const { GITHUB_REPOSITORY: repo, DISPATCH_TOKEN: token, DISPATCH: sw, DISPATCH_CAP: capRaw, DISPATCH_ENGINE_CAPS: capsRaw, DISPATCH_FALLBACK_HOURS: fallbackRaw, DRY_RUN: dry } = process.env;
   if (!repo) throw new Error('GITHUB_REPOSITORY is not set');
   if (!token) throw new Error('No DISPATCH_TOKEN secret. A comment from the default Actions token cannot start the builder, so the dispatcher needs a token of a person with write access (Issues: read and write).');
   const cap = Number.isInteger(Number(capRaw)) && Number(capRaw) > 0 ? Number(capRaw) : DEFAULT_CAP;
   const caps = engineCaps(capsRaw);
+  const fallback = fallbackHours(fallbackRaw);
   const api = async (path, init = {}) => {
     const r = await fetch(`https://api.github.com/repos/${repo}${path}`, {
       ...init,
@@ -116,19 +147,23 @@ async function main() {
     if (!r.ok) throw new Error(`${init.method ?? 'GET'} ${path} → ${r.status}`);
     return r.status === 204 ? null : r.json();
   };
-  const open = (await api('/issues?state=open&per_page=100')).filter((i) => !i.pull_request);
+  const all = await api('/issues?state=open&per_page=100');
+  const open = all.filter((i) => !i.pull_request);
   const tracked = open.filter((i) => i.labels.some((l) => ['ready', 'building'].includes(l.name)));
   const issues = [];
   for (const i of tracked) {
     const comments = await api(`/issues/${i.number}/comments?per_page=100`);
-    issues.push({ number: i.number, body: i.body ?? '', labels: i.labels.map((l) => l.name), comments: comments.map((c) => ({ user: c.user.login, body: c.body ?? '' })) });
+    issues.push({ number: i.number, body: i.body ?? '', labels: i.labels.map((l) => l.name), comments: comments.map((c) => ({ user: c.user.login, body: c.body ?? '', at: c.created_at })) });
   }
   const done = new Set();
   for (const n of new Set(issues.flatMap((i) => dependsOn(i.body)))) {
     const d = await api(`/issues/${n}`).catch(() => null);
     if (d && d.state === 'closed' && d.state_reason === 'completed') done.add(n);
   }
-  const actions = plan({ issues, done, cap, caps, enabled: sw !== 'off' });
+  // The issues list holds pull requests too, with their text. That is enough: a patch's pull
+  // request says "Closes #n" (src/patch.ts), and until it opens the hub issue that carries the patch is open.
+  const answered = answeredIssues(all.map((i) => ({ pull: !!i.pull_request, body: i.body ?? '', labels: i.labels.map((l) => l.name) })));
+  const actions = plan({ issues, done, cap, caps, enabled: sw !== 'off', now: Date.now(), answered, fallback });
   console.log(`dispatcher: switch ${sw === 'off' ? 'OFF' : 'on'} · cap ${cap} · engine caps ${JSON.stringify(caps)} · ${issues.filter((i) => i.labels.includes('building')).length} building · ${actions.length} action(s)`);
   for (const a of actions) {
     console.log(`  ${a.type} #${a.issue}${a.engine ? ` → ${a.engine}` : ''}${a.reason ? ` (${a.reason})` : ''}`);
@@ -139,6 +174,11 @@ async function main() {
       for (const l of ['building', 'ready']) if (issue.labels.includes(l)) await api(`/issues/${a.issue}/labels/${l}`, { method: 'DELETE' });
       await api(`/issues/${a.issue}/comments`, { method: 'POST', body: JSON.stringify({ body: `🔴 Dispatcher: ${a.reason}. Taken out of the queue; a person needs to look. Remove \`needs-human\` and add \`ready\` to try again.` }) });
     } else {
+      if (a.type === 'fallback') {
+        await api(`/issues/${a.issue}/labels/${encodeURIComponent(`engine:${a.from}`)}`, { method: 'DELETE' });
+        await api(`/issues/${a.issue}/labels`, { method: 'POST', body: JSON.stringify({ labels: ['engine:claude'] }) });
+        await api(`/issues/${a.issue}/comments`, { method: 'POST', body: JSON.stringify({ body: `🧭 Dispatcher: no patch from ${a.from} in ${fallback} h, so this moves to the Claude builder. ${a.from}: please stop work on it.` }) });
+      }
       if (a.type === 'dispatch') await api(`/issues/${a.issue}/labels`, { method: 'POST', body: JSON.stringify({ labels: ['building'] }) });
       await api(`/issues/${a.issue}/comments`, { method: 'POST', body: JSON.stringify({ body: dispatchBody(issue, a.attempt, a.engine) }) });
     }

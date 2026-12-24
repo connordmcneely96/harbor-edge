@@ -37,6 +37,7 @@ export { AgentBrain, IntakeBrain, OrbitContainer, OpenWebUIContainer };
 
 /** Must match the weekly entry in wrangler.toml [triggers]. */
 const WEEKLY_CRON = "0 1 * * 1";
+const WATCH_CRON = "*/30 * * * *";
 
 export interface Env {
   HARBOR: DurableObjectNamespace<HarborContainer>;
@@ -335,8 +336,9 @@ const worker = {
     return proxyToHarbor(request, env, url);
   },
 
-  /** wrangler.toml [triggers]: the daily intake, and the weekly sprint proposal (Monday 01:00 UTC). */
+  /** wrangler.toml [triggers]: the daily intake, the weekly sprint proposal (Monday 01:00 UTC) and the night watch. */
   async scheduled(event: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
+    if (event.cron === WATCH_CRON) return env.INTAKE.get(env.INTAKE.idFromName("intake")).watch();
     await env.INTAKE.get(env.INTAKE.idFromName("intake")).schedule(event.cron === WEEKLY_CRON ? "weekly" : "daily");
   },
 } satisfies ExportedHandler<Env>;

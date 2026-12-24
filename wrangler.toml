@@ -179,7 +179,8 @@ class_name = "IntakeBrain"
 # Daily intake at 13:00 UTC = 7am Central (8am during daylight time).
 # Weekly sprint proposal Monday 01:00 UTC = Sunday 7pm Central (8pm daylight). Keep in sync with WEEKLY_CRON.
 [triggers]
-crons = ["0 13 * * *", "0 1 * * 1"]
+# Night watch every 30 minutes: plain code, no model and no container. Keep in sync with WATCH_CRON.
+crons = ["0 13 * * *", "0 1 * * 1", "*/30 * * * *"]
 
 # Workers AI: the agent's default model (free daily allowance on this account).
 [ai]
