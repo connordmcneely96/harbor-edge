@@ -373,6 +373,7 @@ import { appFor, appRoute, openWebUIAppUrl, OpenWebUIContainer, OrbitContainer }
 import { versionRoute } from "./_edge/version";
 import { anyWake, mcpPostSpace, type WakeInvocation, type MailBinding } from "./wake";
 import { DOOR_PREFIX, doorKey, doorProbeResponse, doorReplies, doorRequest, doorResponse, finishAnswered, isDoorDiscovery } from "./door";
+import { agentOf, intakeOf } from "./tenant";
 
 export { AgentBrain, IntakeBrain, OrbitContainer, OpenWebUIContainer };
 
@@ -616,7 +617,7 @@ const worker = {
     if (url.pathname === "/open-webui" && url.hostname === env.APEX_DOMAIN) return openWebUIRoute(request, { OPEN_WEBUI_URL: env.OPEN_WEBUI_URL || openWebUIAppUrl(env) });
 
     if (url.pathname.startsWith("/_intake/") && url.hostname === env.APEX_DOMAIN) {
-      return env.INTAKE.get(env.INTAKE.idFromName("intake")).fetch(request);
+      return intakeOf(env).fetch(request);
     }
 
     // A ✅ on a digest card: let intake check it right away (the daily run catches any it misses).
@@ -626,7 +627,7 @@ const worker = {
       const response = await proxyToHarbor(request, env, url);
       if (response.ok && info?.action === "add" && info.emoji) {
         const [, spaceId, messageId] = reaction;
-        ctx.waitUntil(env.INTAKE.get(env.INTAKE.idFromName("intake")).onReaction(spaceId!, messageId!, info.emoji).catch(() => {}));
+        ctx.waitUntil(intakeOf(env).onReaction(spaceId!, messageId!, info.emoji).catch(() => {}));
         ctx.waitUntil(activity(request, env, url, { kind: "reaction", spaceId: spaceId!, emoji: info.emoji }));
       }
       return response;
@@ -639,7 +640,7 @@ const worker = {
       const response = await proxyToHarbor(request, env, url);
       if (response.ok && info?.action === "add" && Number.isInteger(info.answerId)) {
         const [, spaceId, messageId] = vote;
-        ctx.waitUntil(env.INTAKE.get(env.INTAKE.idFromName("intake")).onVote(spaceId!, messageId!, info.answerId!).catch(() => {}));
+        ctx.waitUntil(intakeOf(env).onVote(spaceId!, messageId!, info.answerId!).catch(() => {}));
         ctx.waitUntil(activity(request, env, url, { kind: "vote", spaceId: spaceId! }));
       }
       return response;
@@ -658,17 +659,17 @@ const worker = {
       const wakes = anyWake(env);
       const mcpSpace = wakes && !posted ? mcpPostSpace(await request.clone().text().catch(() => "")) : null;
       const response = await proxyToHarbor(request, env, url);
-      if (response.ok) ctx.waitUntil(env.AGENT_BRAIN.get(env.AGENT_BRAIN.idFromName("brain")).kick().catch(() => {}));
+      if (response.ok) ctx.waitUntil(agentOf(env).kick().catch(() => {}));
       // 640B: the same post may have mentioned Claude, whose connector lives in IntakeBrain.
-      if (response.ok && env.HUB_AGENT_KEY_CLAUDE) ctx.waitUntil(env.INTAKE.get(env.INTAKE.idFromName("intake")).hubKick().catch(() => {}));
+      if (response.ok && env.HUB_AGENT_KEY_CLAUDE) ctx.waitUntil(intakeOf(env).hubKick().catch(() => {}));
       // An agent mentioned here is woken in its own app (src/wake.ts). A post's answer lists who it reached; an MCP
       // answer is a stream, so intake asks Rowboat about that Space instead.
-      if (response.ok && mcpSpace) ctx.waitUntil(env.INTAKE.get(env.INTAKE.idFromName("intake")).wakeSpace(mcpSpace).catch(() => {}));
+      if (response.ok && mcpSpace) ctx.waitUntil(intakeOf(env).wakeSpace(mcpSpace).catch(() => {}));
       if (response.ok && posted) {
         const spaceId = url.pathname.split("/")[3]!;
         const answer = (await response.clone().json().catch(() => null)) as { message?: { author?: { memberId?: string } }; invocations?: WakeInvocation[] } | null;
         const authorId = answer?.message?.author?.memberId;
-        if (wakes && answer?.invocations?.length) ctx.waitUntil(env.INTAKE.get(env.INTAKE.idFromName("intake")).wakeFor(answer.invocations).catch(() => {}));
+        if (wakes && answer?.invocations?.length) ctx.waitUntil(intakeOf(env).wakeFor(answer.invocations).catch(() => {}));
         ctx.waitUntil(activity(request, env, url, { kind: "message", spaceId, reply: !!posted.threadRoot, ...(authorId ? { authorId } : {}) }));
       }
       return response;
@@ -679,8 +680,8 @@ const worker = {
 
   /** wrangler.toml [triggers]: the daily intake, the weekly sprint proposal (Monday 01:00 UTC) and the night watch. */
   async scheduled(event: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
-    if (event.cron === WATCH_CRON) return env.INTAKE.get(env.INTAKE.idFromName("intake")).watch();
-    await env.INTAKE.get(env.INTAKE.idFromName("intake")).schedule(event.cron === WEEKLY_CRON ? "weekly" : "daily");
+    if (event.cron === WATCH_CRON) return intakeOf(env).watch();
+    await intakeOf(env).schedule(event.cron === WEEKLY_CRON ? "weekly" : "daily");
   },
 } satisfies ExportedHandler<Env>;
 
@@ -698,7 +699,7 @@ async function activity(request: Request, env: Env, url: URL, ev: { kind: "messa
       const res = await proxyToHarbor(new Request(me, { headers: request.headers }), env, me);
       authorId = res.ok ? ((await res.json().catch(() => null)) as { member?: { id?: string } } | null)?.member?.id : undefined;
     }
-    await env.INTAKE.get(env.INTAKE.idFromName("intake")).onActivity({ ...ev, ...(authorId ? { authorId } : {}) });
+    await intakeOf(env).onActivity({ ...ev, ...(authorId ? { authorId } : {}) });
   } catch {
     /* alerts are best-effort; the person's action already went through */
   }
@@ -736,7 +737,7 @@ async function bridgeRoute(request: Request, env: Env, url: URL): Promise<Respon
   const who = await proxyToHarbor(new Request(me, { headers: bridgeAuthHeaders(request) }), env, me).catch(() => null);
   const member = who?.ok ? ((await who.json().catch(() => null)) as { member?: { id?: string; displayName?: string } } | null)?.member : undefined;
   if (!member?.id) return Response.json({ error: "signed out", signIn: env.WEB_DOMAIN ? `https://${env.WEB_DOMAIN}/` : null }, { status: 401, headers: { ...cors, "Cache-Control": "no-store" } });
-  const data = (await env.INTAKE.get(env.INTAKE.idFromName("intake")).bridge()) as Record<string, unknown>;
+  const data = (await intakeOf(env).bridge()) as Record<string, unknown>;
   return Response.json({ ...data, you: member.displayName ?? null }, { headers: { ...cors, "Cache-Control": "private, no-store" } });
 }
 
@@ -761,7 +762,7 @@ async function githubHook(request: Request, env: Env): Promise<Response> {
   } catch {
     return new Response("bad json", { status: 400 });
   }
-  const result = await env.INTAKE.get(env.INTAKE.idFromName("intake")).onGitHub(event, request.headers.get("x-github-delivery") ?? "", payload);
+  const result = await intakeOf(env).onGitHub(event, request.headers.get("x-github-delivery") ?? "", payload);
   return Response.json({ ok: true, result });
 }
 
@@ -1185,6 +1186,59 @@ export function scoreboard(rows: readonly ScoreRow[]): Score[] {
 }
 HARBOR_EOF
 
+cat > src/tenant.ts <<'HARBOR_EOF'
+/**
+ * Tenant seam (docs/multi-tenant.md). A tenant is one Rowboat organization, named by its host: <org>.<APEX_DOMAIN>.
+ * Each tenant gets its own pair of Durable Objects, so its cards, builds, captures and spend sit in its own database and
+ * no query can cross over. This file is the only place that names one (test/tenant.test.ts holds that).
+ *
+ * Today one tenant is on: AGENT_ORG. It keeps the names it was born with ("intake", "brain"), so its data stays put.
+ * Any other tenant is refused, not given the home one's data.
+ */
+import type { AgentBrain } from "./agent";
+import type { IntakeBrain } from "./intake";
+
+type Brains = { AGENT_ORG?: string; INTAKE: DurableObjectNamespace<IntakeBrain>; AGENT_BRAIN: DurableObjectNamespace<AgentBrain> };
+type Kind = "intake" | "brain";
+
+const SLUG = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+/** The organization a host names, or null for the apex, a deeper or foreign host, or a bad name. */
+export function tenantOfHost(hostname: string, apex: string): string | null {
+  const host = hostname.toLowerCase(), end = `.${apex.toLowerCase()}`;
+  if (!apex || !host.endsWith(end)) return null;
+  const slug = host.slice(0, -end.length);
+  return SLUG.test(slug) ? slug : null;
+}
+
+/** The Durable Object name for a tenant's brain. The home tenant keeps its original names. */
+export function brainName(kind: Kind, tenant: string, home: string): string {
+  if (tenant === home) return kind;
+  if (!SLUG.test(tenant)) throw new Error("bad tenant name");
+  return `${kind}:${tenant}`;
+}
+
+/** Whether Harbor's own layer runs for a tenant. One today; a signed-up list later. */
+export function tenantOn(env: { AGENT_ORG?: string }, tenant: string): boolean {
+  return tenant === (env.AGENT_ORG ?? "");
+}
+
+function named(env: Brains, kind: Kind, tenant: string): string {
+  if (!tenantOn(env, tenant)) throw new Error(`tenant ${JSON.stringify(tenant)} is not on`);
+  return brainName(kind, tenant, env.AGENT_ORG ?? "");
+}
+
+/** A tenant's intake brain. Calls that carry no tenant yet (timers, the GitHub webhook) use the home one. */
+export function intakeOf(env: Brains, tenant: string = env.AGENT_ORG ?? ""): DurableObjectStub<IntakeBrain> {
+  return env.INTAKE.get(env.INTAKE.idFromName(named(env, "intake", tenant)));
+}
+
+/** A tenant's LLD Agent brain. */
+export function agentOf(env: Brains, tenant: string = env.AGENT_ORG ?? ""): DurableObjectStub<AgentBrain> {
+  return env.AGENT_BRAIN.get(env.AGENT_BRAIN.idFromName(named(env, "brain", tenant)));
+}
+HARBOR_EOF
+
 cat > src/task-shape.ts <<'HARBOR_EOF'
 /**
  * T03 (runway 55) · One task shape for the three intakes.
@@ -1376,6 +1430,7 @@ import type { IntakeBrain } from "./intake";
 import { callTool, checkPlan, listTools, mcpIntent, mcpServers, tokenVar, type McpServer } from "./mcp";
 import { renderSkill, renderSkills, skillsIntent } from "./skills";
 import { appSend, orbitMcpUrl, type AppsEnv } from "./apps";
+import { intakeOf } from "./tenant";
 
 const INSTANCE = "harbor-primary";
 const THREAD_WINDOW = 40;
@@ -1706,7 +1761,7 @@ export class AgentBrain extends DurableObject<Env> {
 
       const { spaceId, threadRootId } = inv.conversation;
       const selfName = (await this.self()).displayName;
-      const intake = this.env.INTAKE.get(this.env.INTAKE.idFromName("intake"));
+      const intake = intakeOf(this.env);
       const say = async (body: string) => {
         await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body, actingMode: "direct" });
         await this.report(inv.id, { state: "done" });
@@ -1918,7 +1973,7 @@ export class AgentBrain extends DurableObject<Env> {
 
   /** The composer's pick-lists for this agent (Rowboat invocation options): re-sent only when they change. */
   private async declareCapabilities(): Promise<void> {
-    const intake = this.env.INTAKE.get(this.env.INTAKE.idFromName("intake"));
+    const intake = intakeOf(this.env);
     const repos = await intake.buildRepos();
     const caps = {
       stop: false,
@@ -1981,7 +2036,7 @@ export class AgentBrain extends DurableObject<Env> {
 
   private async complete(system: string, history: ChatTurn[]): Promise<string> {
     const r = route("lld.answer", this.env);
-    const intake = this.env.INTAKE.get(this.env.INTAKE.idFromName("intake"));
+    const intake = intakeOf(this.env);
     try {
       await intake.spendCheck(r.agent);
     } catch (err) {

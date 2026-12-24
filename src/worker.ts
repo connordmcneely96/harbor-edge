@@ -32,6 +32,7 @@ import { appFor, appRoute, openWebUIAppUrl, OpenWebUIContainer, OrbitContainer }
 import { versionRoute } from "./_edge/version";
 import { anyWake, mcpPostSpace, type WakeInvocation, type MailBinding } from "./wake";
 import { DOOR_PREFIX, doorKey, doorProbeResponse, doorReplies, doorRequest, doorResponse, finishAnswered, isDoorDiscovery } from "./door";
+import { agentOf, intakeOf } from "./tenant";
 
 export { AgentBrain, IntakeBrain, OrbitContainer, OpenWebUIContainer };
 
@@ -275,7 +276,7 @@ const worker = {
     if (url.pathname === "/open-webui" && url.hostname === env.APEX_DOMAIN) return openWebUIRoute(request, { OPEN_WEBUI_URL: env.OPEN_WEBUI_URL || openWebUIAppUrl(env) });
 
     if (url.pathname.startsWith("/_intake/") && url.hostname === env.APEX_DOMAIN) {
-      return env.INTAKE.get(env.INTAKE.idFromName("intake")).fetch(request);
+      return intakeOf(env).fetch(request);
     }
 
     // A ✅ on a digest card: let intake check it right away (the daily run catches any it misses).
@@ -285,7 +286,7 @@ const worker = {
       const response = await proxyToHarbor(request, env, url);
       if (response.ok && info?.action === "add" && info.emoji) {
         const [, spaceId, messageId] = reaction;
-        ctx.waitUntil(env.INTAKE.get(env.INTAKE.idFromName("intake")).onReaction(spaceId!, messageId!, info.emoji).catch(() => {}));
+        ctx.waitUntil(intakeOf(env).onReaction(spaceId!, messageId!, info.emoji).catch(() => {}));
         ctx.waitUntil(activity(request, env, url, { kind: "reaction", spaceId: spaceId!, emoji: info.emoji }));
       }
       return response;
@@ -298,7 +299,7 @@ const worker = {
       const response = await proxyToHarbor(request, env, url);
       if (response.ok && info?.action === "add" && Number.isInteger(info.answerId)) {
         const [, spaceId, messageId] = vote;
-        ctx.waitUntil(env.INTAKE.get(env.INTAKE.idFromName("intake")).onVote(spaceId!, messageId!, info.answerId!).catch(() => {}));
+        ctx.waitUntil(intakeOf(env).onVote(spaceId!, messageId!, info.answerId!).catch(() => {}));
         ctx.waitUntil(activity(request, env, url, { kind: "vote", spaceId: spaceId! }));
       }
       return response;
@@ -317,17 +318,17 @@ const worker = {
       const wakes = anyWake(env);
       const mcpSpace = wakes && !posted ? mcpPostSpace(await request.clone().text().catch(() => "")) : null;
       const response = await proxyToHarbor(request, env, url);
-      if (response.ok) ctx.waitUntil(env.AGENT_BRAIN.get(env.AGENT_BRAIN.idFromName("brain")).kick().catch(() => {}));
+      if (response.ok) ctx.waitUntil(agentOf(env).kick().catch(() => {}));
       // 640B: the same post may have mentioned Claude, whose connector lives in IntakeBrain.
-      if (response.ok && env.HUB_AGENT_KEY_CLAUDE) ctx.waitUntil(env.INTAKE.get(env.INTAKE.idFromName("intake")).hubKick().catch(() => {}));
+      if (response.ok && env.HUB_AGENT_KEY_CLAUDE) ctx.waitUntil(intakeOf(env).hubKick().catch(() => {}));
       // An agent mentioned here is woken in its own app (src/wake.ts). A post's answer lists who it reached; an MCP
       // answer is a stream, so intake asks Rowboat about that Space instead.
-      if (response.ok && mcpSpace) ctx.waitUntil(env.INTAKE.get(env.INTAKE.idFromName("intake")).wakeSpace(mcpSpace).catch(() => {}));
+      if (response.ok && mcpSpace) ctx.waitUntil(intakeOf(env).wakeSpace(mcpSpace).catch(() => {}));
       if (response.ok && posted) {
         const spaceId = url.pathname.split("/")[3]!;
         const answer = (await response.clone().json().catch(() => null)) as { message?: { author?: { memberId?: string } }; invocations?: WakeInvocation[] } | null;
         const authorId = answer?.message?.author?.memberId;
-        if (wakes && answer?.invocations?.length) ctx.waitUntil(env.INTAKE.get(env.INTAKE.idFromName("intake")).wakeFor(answer.invocations).catch(() => {}));
+        if (wakes && answer?.invocations?.length) ctx.waitUntil(intakeOf(env).wakeFor(answer.invocations).catch(() => {}));
         ctx.waitUntil(activity(request, env, url, { kind: "message", spaceId, reply: !!posted.threadRoot, ...(authorId ? { authorId } : {}) }));
       }
       return response;
@@ -338,8 +339,8 @@ const worker = {
 
   /** wrangler.toml [triggers]: the daily intake, the weekly sprint proposal (Monday 01:00 UTC) and the night watch. */
   async scheduled(event: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
-    if (event.cron === WATCH_CRON) return env.INTAKE.get(env.INTAKE.idFromName("intake")).watch();
-    await env.INTAKE.get(env.INTAKE.idFromName("intake")).schedule(event.cron === WEEKLY_CRON ? "weekly" : "daily");
+    if (event.cron === WATCH_CRON) return intakeOf(env).watch();
+    await intakeOf(env).schedule(event.cron === WEEKLY_CRON ? "weekly" : "daily");
   },
 } satisfies ExportedHandler<Env>;
 
@@ -357,7 +358,7 @@ async function activity(request: Request, env: Env, url: URL, ev: { kind: "messa
       const res = await proxyToHarbor(new Request(me, { headers: request.headers }), env, me);
       authorId = res.ok ? ((await res.json().catch(() => null)) as { member?: { id?: string } } | null)?.member?.id : undefined;
     }
-    await env.INTAKE.get(env.INTAKE.idFromName("intake")).onActivity({ ...ev, ...(authorId ? { authorId } : {}) });
+    await intakeOf(env).onActivity({ ...ev, ...(authorId ? { authorId } : {}) });
   } catch {
     /* alerts are best-effort; the person's action already went through */
   }
@@ -395,7 +396,7 @@ async function bridgeRoute(request: Request, env: Env, url: URL): Promise<Respon
   const who = await proxyToHarbor(new Request(me, { headers: bridgeAuthHeaders(request) }), env, me).catch(() => null);
   const member = who?.ok ? ((await who.json().catch(() => null)) as { member?: { id?: string; displayName?: string } } | null)?.member : undefined;
   if (!member?.id) return Response.json({ error: "signed out", signIn: env.WEB_DOMAIN ? `https://${env.WEB_DOMAIN}/` : null }, { status: 401, headers: { ...cors, "Cache-Control": "no-store" } });
-  const data = (await env.INTAKE.get(env.INTAKE.idFromName("intake")).bridge()) as Record<string, unknown>;
+  const data = (await intakeOf(env).bridge()) as Record<string, unknown>;
   return Response.json({ ...data, you: member.displayName ?? null }, { headers: { ...cors, "Cache-Control": "private, no-store" } });
 }
 
@@ -420,7 +421,7 @@ async function githubHook(request: Request, env: Env): Promise<Response> {
   } catch {
     return new Response("bad json", { status: 400 });
   }
-  const result = await env.INTAKE.get(env.INTAKE.idFromName("intake")).onGitHub(event, request.headers.get("x-github-delivery") ?? "", payload);
+  const result = await intakeOf(env).onGitHub(event, request.headers.get("x-github-delivery") ?? "", payload);
   return Response.json({ ok: true, result });
 }
 

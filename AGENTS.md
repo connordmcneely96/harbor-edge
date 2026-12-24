@@ -65,6 +65,10 @@ The deployment of Rowboat's Harbor (Spaces server) and Spaces web app to Cloudfl
 
 - A task's kind picks the engine through the one `ROUTING_TABLE` in `src/sprint-autopilot.ts`. No kind, an unknown kind, or an engine checking its own build goes to a person. An `engine:` label on a train issue wins. `docs/delegation.md` says how Grok's Chief of Staff passes work to one specialist.
 
+## Tenants (src/tenant.ts, docs/multi-tenant.md)
+
+- Reach Harbor's brains only through `intakeOf(env)` and `agentOf(env)`. Read `docs/multi-tenant.md` before adding a setting, a timer or a stored credential.
+
 ## Repo gateway: builds in the repo you choose (635E)
 
 - `BUILD_REPOS` (harbor.config.env) is the allowlist of repos Harbor may file build issues in. `INTAKE_GH_REPO` is always included and is the default. Harbor never pushes code; the target repo's own `claude.yml` workflow opens the PR.
