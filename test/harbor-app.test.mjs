@@ -13,7 +13,7 @@ describe("Harbor app install", () => {
     const dist = mkdtempSync(join(tmpdir(), "dist-"));
     const msg = installApp(dist, { APEX_DOMAIN: "spaces.example.com", AGENT_ORG: "lld-team" });
     assert.match(msg, /installed at \/harbor\//);
-    for (const f of ["index.html", "app.js", "chat.js", "files.js", "session.js", "app.css", "manifest.webmanifest", "config.js"]) assert.ok(existsSync(join(dist, "harbor", f)), f);
+    for (const f of ["index.html", "app.js", "chat.js", "files.js", "station.js", "session.js", "app.css", "manifest.webmanifest", "config.js"]) assert.ok(existsSync(join(dist, "harbor", f)), f);
     assert.equal(readFileSync(join(dist, "harbor", "config.js"), "utf8"), 'window.HARBOR = {"api":"https://lld-team.spaces.example.com","apex":"https://spaces.example.com","org":"lld-team"};\n');
   });
   test("refuses odd config values", () => {
@@ -463,5 +463,142 @@ describe("Harbor project chat (runway 54)", () => {
     const engines = new Set(visibleMsgs(thread).map((m) => engineOf(members.find((x) => x.id === m.author.memberId))));
     assert.deepEqual([...engines].sort(), ["claude", "gemini", "grok"]);
     assert.equal(pullLinks(thread.messages[1].body).length, 1);
+  });
+});
+
+import { STATION_STAGES, stationModel, stationLabel, renderStation } from "../harbor-app/station.js";
+
+function fakeDom() {
+  const make = (tag, ns = null) => ({
+    tag, ns, attrs: {}, children: [], textContent: "", className: "", hidden: false, href: "", target: "", rel: "",
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    append(...nodes) { this.children.push(...nodes); },
+    replaceChildren(...nodes) { this.children = [...nodes]; },
+  });
+  const byId = new Map(["station-map", "station-state", "station-crew", "station-note"].map((id) => [id, make("div")]));
+  return {
+    byId,
+    doc: {
+      getElementById: (id) => byId.get(id) ?? null,
+      createElement: (tag) => make(tag),
+      createElementNS: (ns, tag) => make(tag, ns),
+    },
+  };
+}
+
+describe("Station-lite map (T14, runway 34)", () => {
+  test("stage counts and lane totals match the Builds board at the same moment", () => {
+    const bridge = {
+      lanes: { engine: 2, ui: 0, limit: 2 },
+      review: { open: 1, mergedToday: 1 },
+      builds: {
+        onDeck: [{ id: "H-1", lane: "ui" }],
+        building: [
+          { id: "H-2", lane: "engine", failed: { after: "0s" }, blocked: { reason: "blocked" } },
+          { id: "H-3", lane: "engine", blocked: { reason: "no_pr" } },
+        ],
+        review: [{ id: "H-4", lane: "engine" }],
+        shipped: [{ id: "H-5", lane: "engine" }, { id: "H-6", lane: null }],
+      },
+      seats: {
+        line: "Gemini: not connected — no answer since 2026-12-23 14:00Z (asked about #168).",
+        seats: [
+          { id: "grok", ok: true, since: null, line: "Grok: last post 2026-12-24 14:00Z." },
+          { id: "gemini", ok: false, since: "2026-12-23T14:00:00Z", line: "Gemini: not connected — no answer since 2026-12-23 14:00Z (asked about #168)." },
+        ],
+      },
+      engines: [
+        { id: "i1", glyph: "🛠", text: "Claude is building", link: "https://github.com/connordmcneely96/harbor-edge/issues/164" },
+        { id: "i2", glyph: "⏸", text: "Claude waits for you: pick lane", link: "javascript:alert(1)" },
+      ],
+    };
+    const m = stationModel(bridge);
+    assert.deepEqual(m.stages.map((s) => s.key), COLS);
+    assert.deepEqual(m.stages.map((s) => s.count), COLS.map((c) => bridge.builds[c].length));
+    assert.equal(m.total, 6);
+    assert.equal(m.stages[1].failed, 1);
+    assert.equal(m.stages[1].blocked, 1);
+    for (let i = 0; i < COLS.length; i++) {
+      assert.equal(m.lanes.reduce((sum, l) => sum + l.cells[i].count, 0), bridge.builds[COLS[i]].length);
+    }
+    assert.deepEqual(m.lanes.map((l) => l.key), ["engine", "ui", "other"]);
+    assert.deepEqual(m.lanes[0].cells[1].pips, ["fail", "blocked"]);
+    assert.deepEqual(m.crew.map((c) => [c.id, c.state, c.status]), [
+      ["grok", "online", "ONLINE"],
+      ["gemini", "quiet", "QUIET"],
+      ["claude", "waiting", "1 WAITING"],
+    ]);
+    assert.equal(m.note, bridge.seats.line);
+    assert.equal(m.links.filter((x) => x.text?.includes("Gemini")).length, 0, "quiet seat line is not duplicated");
+    assert.equal(m.links[0].link, "https://github.com/connordmcneely96/harbor-edge/issues/164");
+    assert.equal(m.links[1].link, null, "non-https engine link is dropped");
+    assert.match(stationLabel(m), /On deck 1, Building 2, Review 1, Shipped 2/);
+  });
+
+  test("empty lanes stay empty, missing builds stay unknown, and nothing is invented", () => {
+    const empty = stationModel({
+      lanes: { engine: 0, ui: 0, limit: 2 },
+      review: { open: null, mergedToday: 0 },
+      builds: { onDeck: [], building: [], review: [], shipped: [] },
+    });
+    assert.deepEqual(empty.lanes.map((l) => [l.key, l.empty, l.slotText]), [
+      ["engine", true, "0/2 · empty"],
+      ["ui", true, "0/2 · empty"],
+    ]);
+    assert.deepEqual(empty.stages.map((s) => s.count), [0, 0, 0, 0]);
+    assert.equal(empty.stages[2].blind, true);
+    assert.deepEqual(empty.crew, []);
+    assert.match(empty.note, /Pull requests: Read/);
+
+    const unknown = stationModel({});
+    assert.deepEqual(unknown.stages.map((s) => s.count), [null, null, null, null]);
+    assert.equal(unknown.total, null);
+    assert.equal(unknown.hasBuilds, false);
+    assert.match(unknown.note, /Update Harbor/);
+  });
+
+  test("renderStation writes crisp SVG via createElementNS with matching counts and honors paused/stale", () => {
+    const { doc, byId } = fakeDom();
+    const prev = globalThis.document;
+    globalThis.document = doc;
+    try {
+      const m = renderStation({
+        paused: { by: "Connor", at: "2026-12-24T12:00:00Z" },
+        lanes: { engine: 1, ui: 0, limit: 2 },
+        builds: { onDeck: [], building: [{ id: "H-9", lane: "engine" }], review: [], shipped: [{ id: "H-8", lane: "engine" }, { id: "H-7", lane: "engine" }] },
+        seats: { seats: [{ id: "grok", ok: true, line: "Grok: nothing asked yet." }] },
+      }, { stale: false });
+      assert.equal(byId.get("station-state").textContent, "PAUSED");
+      const svg = byId.get("station-map").children[0];
+      assert.equal(svg.tag, "svg");
+      assert.equal(svg.ns, "http://www.w3.org/2000/svg");
+      assert.equal(svg.attrs.role, "img");
+      assert.equal(svg.attrs["aria-label"], stationLabel(m));
+      const nums = svg.children
+        .filter((n) => n.tag === "g" && String(n.attrs.class).startsWith("st-col"))
+        .slice(0, STATION_STAGES.length)
+        .map((g) => g.children.find((c) => c.attrs?.class === "st-num")?.textContent);
+      assert.deepEqual(nums, ["0", "1", "0", "2"]);
+      assert.equal(byId.get("station-crew").hidden, true);
+      assert.equal(byId.get("station-note").hidden, true);
+
+      renderStation({ builds: { onDeck: [], building: [], review: [], shipped: [] } }, { stale: true });
+      assert.equal(byId.get("station-state").textContent, "OFFLINE");
+    } finally {
+      globalThis.document = prev;
+    }
+  });
+
+  test("station rules: no innerHTML, no inline script, still 5 tabs, reduced motion stops live pulse", () => {
+    const read = (p) => readFileSync(new URL(p, import.meta.url), "utf8");
+    assert.doesNotMatch(read("../harbor-app/station.js"), /innerHTML|insertAdjacentHTML|document\.write/);
+    const html = read("../harbor-app/index.html");
+    assert.doesNotMatch(html, /<script>(?!<\/script>)/);
+    assert.equal((html.match(/data-tab="/g) || []).length, 5);
+    assert.match(html, /id="station-map"/);
+    const css = read("../harbor-app/app.css");
+    const reduced = css.slice(css.lastIndexOf("@media (prefers-reduced-motion:reduce)"));
+    assert.match(reduced, /\.station-live\{animation:none\}/);
+    assert.doesNotMatch(css, /#station[^{]*\{/);
   });
 });

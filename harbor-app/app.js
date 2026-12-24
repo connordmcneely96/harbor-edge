@@ -6,6 +6,7 @@
 import { mintSession } from "./session.js";
 import { createChat, chatHref, parseChatHash } from "./chat.js";
 import { createFiles, parseFilesHash } from "./files.js";
+import { renderStation } from "./station.js";
 
 const CFG = (typeof window !== "undefined" && window.HARBOR) || {};
 const $ = (id) => document.getElementById(id);
@@ -238,6 +239,7 @@ function renderBuilds(d, { stale = false } = {}) {
   if (!$("builds").hidden && week != null && !stale) { try { localStorage.setItem(SEEN, String(week)); } catch { /* fine */ } }
   set("b-asof", $("asof")?.textContent || "");
   $("builds").setAttribute("aria-busy", "false");
+  renderStation(d, { stale });
 }
 
 function wireBoard() {
