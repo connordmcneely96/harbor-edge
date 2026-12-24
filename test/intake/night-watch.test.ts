@@ -33,7 +33,7 @@ describe("night watch", () => {
     for (const o of [{ ready: 1 }, { building: 1 }]) {
       const { b, kv, calls, sent } = brain(o);
       await b.watch();
-      assert.deepEqual(sent().map((c) => [c.method, c.path, c.body]), [["POST", "/repos/o/harbor-edge/dispatches", '{"event_type":"train"}']]);
+      assert.deepEqual(sent().map((c) => [c.method, c.path, c.body]), [["POST", "/repos/connordmcneely96/harbor-edge/dispatches", '{"event_type":"train"}']]);
       assert.equal(kv.get("watch:last").outcome, "started the dispatcher");
       assert.ok(calls.every((c) => c.host === "api.github.com"), "no Rowboat and no model call");
     }
