@@ -36,6 +36,7 @@ import type { IntakeBrain } from "./intake";
 import { callTool, checkPlan, listTools, mcpIntent, mcpServers, tokenVar, type McpServer } from "./mcp";
 import { renderSkill, renderSkills, skillsIntent } from "./skills";
 import { appSend, orbitMcpUrl, type AppsEnv } from "./apps";
+import { intakeOf } from "./tenant";
 
 const INSTANCE = "harbor-primary";
 const THREAD_WINDOW = 40;
@@ -366,7 +367,7 @@ export class AgentBrain extends DurableObject<Env> {
 
       const { spaceId, threadRootId } = inv.conversation;
       const selfName = (await this.self()).displayName;
-      const intake = this.env.INTAKE.get(this.env.INTAKE.idFromName("intake"));
+      const intake = intakeOf(this.env);
       const say = async (body: string) => {
         await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body, actingMode: "direct" });
         await this.report(inv.id, { state: "done" });
@@ -578,7 +579,7 @@ export class AgentBrain extends DurableObject<Env> {
 
   /** The composer's pick-lists for this agent (Rowboat invocation options): re-sent only when they change. */
   private async declareCapabilities(): Promise<void> {
-    const intake = this.env.INTAKE.get(this.env.INTAKE.idFromName("intake"));
+    const intake = intakeOf(this.env);
     const repos = await intake.buildRepos();
     const caps = {
       stop: false,
@@ -641,7 +642,7 @@ export class AgentBrain extends DurableObject<Env> {
 
   private async complete(system: string, history: ChatTurn[]): Promise<string> {
     const r = route("lld.answer", this.env);
-    const intake = this.env.INTAKE.get(this.env.INTAKE.idFromName("intake"));
+    const intake = intakeOf(this.env);
     try {
       await intake.spendCheck(r.agent);
     } catch (err) {
