@@ -1,0 +1,42 @@
+// pass^k runner (T18, runway 75). A case passes only if all k fresh runs pass.
+// The thing under test is passed in; this file makes no network or model call.
+
+/**
+ * @param {{candidates: Record<string, (input: any, ctx: {run: number, session: object}) => any>,
+ *          cases: {id: string, input?: any}[], k: number}} opts
+ */
+export async function passK({ candidates, cases, k }) {
+  if (!Number.isInteger(k) || k < 1) throw new RangeError("k must be a positive integer");
+  const report = {};
+  for (const [name, fn] of Object.entries(candidates)) {
+    const results = [];
+    for (const c of cases) {
+      const failedRuns = [];
+      for (let run = 1; run <= k; run++) {
+        let ok = false;
+        try {
+          const out = await fn(c.input, { run, session: {} }); // fresh session each run
+          ok = out && typeof out === "object" && "pass" in out ? Boolean(out.pass) : Boolean(out);
+        } catch {
+          ok = false;
+        }
+        if (!ok) failedRuns.push(run);
+      }
+      results.push({ id: c.id, passed: failedRuns.length === 0, failedRuns, firstFailedRun: failedRuns[0] ?? null });
+    }
+    const passedCases = results.filter((r) => r.passed).length;
+    report[name] = { k, cases: results, passedCases, total: cases.length, passK: cases.length ? passedCases / cases.length : 0 };
+  }
+  return report;
+}
+
+export function formatReport(report) {
+  const lines = [];
+  for (const [name, r] of Object.entries(report)) {
+    lines.push(`${name}: pass^${r.k} = ${r.passK.toFixed(2)} (${r.passedCases}/${r.total} cases)`);
+    for (const c of r.cases) {
+      if (!c.passed) lines.push(`  FAIL ${c.id}: run ${c.failedRuns.join(", ")} of ${r.k}`);
+    }
+  }
+  return lines.join("\n");
+}
