@@ -150,6 +150,9 @@ h1.brandline{margin:0}
 .msg{display:grid;gap:4px;padding:8px 12px;border-radius:12px;background:rgba(255,255,255,.05);max-width:88%;align-self:flex-start}
 .msg.mine{align-self:flex-end;background:rgba(0,180,216,.14)}
 .msg .who{font:500 11px var(--mono);color:var(--muted)}
+.msg.engine{border-left:3px solid var(--muted)}
+.msg.engine-gemini{border-left-color:#8ab4f8}.msg.engine-claude{border-left-color:#e8a87c}.msg.engine-grok{border-left-color:#c9c9c9}.msg.engine-antigravity{border-left-color:#b794f6}
+.msg-pr{display:inline-flex;align-items:center;min-height:44px;padding:0 12px;border:1px solid var(--line);border-radius:10px;color:var(--ink);text-decoration:none;font:500 13px var(--sans);overflow-wrap:anywhere}
 .msg .txt{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:15px}
 .msg .rx{font-size:13px}
 .chips{display:flex;gap:8px;flex-wrap:wrap;margin:6px 0}

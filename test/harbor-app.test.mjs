@@ -433,3 +433,35 @@ describe("Harbor files and chat attachments (29e)", () => {
     assert.match(readFileSync(new URL("../harbor-app/app.css", import.meta.url), "utf8"), /\.msg-img\[hidden\],\.btn-ghost\[hidden\]\{display:none\}/, "their display rules would beat [hidden]");
   });
 });
+
+import { engineOf, pullLinks, visible as visibleMsgs } from "../harbor-app/chat.js";
+
+describe("Harbor project chat (runway 54)", () => {
+  test("engine comes from the member record, never the text", () => {
+    assert.equal(engineOf({ id: "a", displayName: "Gemini Agent", agentKind: "mcp" }), "gemini");
+    assert.equal(engineOf({ id: "b", displayName: "Claude", ownerId: "u1" }), "claude");
+    assert.equal(engineOf({ id: "c", displayName: "Grok Bot", agentKind: "http" }), "grok");
+    assert.equal(engineOf({ id: "d", displayName: "Antigravity", agentKind: "x" }), "antigravity");
+    assert.equal(engineOf({ id: "e", displayName: "LLD Agent", agentKind: "x" }), "agent");
+    assert.equal(engineOf({ id: "h", displayName: "Chief of Staff - Grok", agentKind: "claude-code" }), "grok", "the seat's name wins over its connector");
+    assert.equal(engineOf({ id: "i", displayName: "Helper", agentKind: "gemini-cli" }), "gemini");
+    assert.equal(engineOf({ id: "f", displayName: "Claude fan" }), null, "a person named Claude is not an engine");
+    assert.equal(engineOf(null), null);
+  });
+  test("pull request links are found once each, github.com only", () => {
+    const t = "PR https://github.com/o/r/pull/12 and again https://github.com/o/r/pull/12 plus https://evil.com/o/r/pull/3 and https://github.com/a/b/pull/7.";
+    assert.deepEqual(pullLinks(t).map((p) => `${p.repo}#${p.number}`), ["o/r#12", "a/b#7"]);
+    assert.deepEqual(pullLinks(null), []);
+  });
+  test("three engines and one file preview render from the thread data", () => {
+    const thread = { root: { id: "1", body: "plan", author: { memberId: "g" } }, messages: [
+      { id: "2", body: "progress", author: { memberId: "c" } },
+      { id: "3", body: "PR https://github.com/o/r/pull/9", author: { memberId: "k" } },
+      { id: "4", body: "![shot.png](https://x/v1/spaces/s/blobs/h)", author: { memberId: "g" } },
+    ] };
+    const members = [{ id: "g", displayName: "Gemini", agentKind: "a" }, { id: "c", displayName: "Claude", agentKind: "a" }, { id: "k", displayName: "Grok", agentKind: "a" }];
+    const engines = new Set(visibleMsgs(thread).map((m) => engineOf(members.find((x) => x.id === m.author.memberId))));
+    assert.deepEqual([...engines].sort(), ["claude", "gemini", "grok"]);
+    assert.equal(pullLinks(thread.messages[1].body).length, 1);
+  });
+});
