@@ -2,7 +2,7 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { MARK, DEFAULT_CAP, dependsOn, dispatchBody, engineCaps, engineOf, plan } from "../scripts/dispatch.mjs";
+import { MARK, DEFAULT_CAP, DEFAULT_FALLBACK_HOURS, answeredIssues, dependsOn, dispatchBody, engineCaps, engineOf, fallbackHours, plan } from "../scripts/dispatch.mjs";
 
 const issue = (number, labels, body = "", comments = []) => ({ number, labels, body, comments });
 const sent = { user: "connordmcneely96", body: `${MARK}\n@claude run this GOAL` };
@@ -94,5 +94,56 @@ describe("dispatcher workflow", () => {
     const group = /group: >-\n([\s\S]*?)\n  cancel-in-progress: false/.exec(yml)[1];
     const job = /    if: \|\n([\s\S]*?)\n    runs-on:/.exec(yml)[1];
     assert.equal(flat(group), `\${{ (${flat(job)}) && 'dispatch' || format('dispatch-skipped-{0}', github.run_id) }}`);
+  });
+});
+
+describe("dispatcher: a quiet Grok or Gemini hand-off moves to Claude", () => {
+  const now = Date.parse("2026-12-24T06:00:00Z");
+  const note = (engine, at) => ({ user: "connordmcneely96", body: dispatchBody({ number: 1 }, 1, engine), at });
+  const held = (n, engine, at) => issue(n, ["ready", "building", `engine:${engine}`], "", [note(engine, at)]);
+
+  test("moves after the limit, not before, and never when it is off or the switch is off", () => {
+    const old = held(1, "grok", "2026-12-24T00:00:00Z"), fresh = held(2, "gemini", "2026-12-24T00:00:01Z");
+    assert.equal(DEFAULT_FALLBACK_HOURS, 6);
+    assert.deepEqual(plan({ issues: [old, fresh], now }), [{ type: "fallback", issue: 1, attempt: 1, engine: "claude", from: "grok" }]);
+    assert.deepEqual(plan({ issues: [old], now, fallback: 0 }), []);
+    assert.deepEqual(plan({ issues: [old], now, enabled: false }), []);
+  });
+
+  test("a returned patch or an open pull request keeps it where it is", () => {
+    const answered = answeredIssues([
+      { pull: true, body: "Closes #1", labels: [] },
+      { pull: false, body: "Patch for #2", labels: ["hub"] },
+      { pull: false, body: "mentions #3", labels: ["train"] },
+    ]);
+    assert.deepEqual([...answered], [1, 2]);
+    assert.deepEqual(plan({ issues: [held(1, "grok", "2026-12-23T00:00:00Z")], now, answered }), []);
+  });
+
+  test("a Claude build is never moved, and a hand-off with no readable time waits", () => {
+    assert.deepEqual(plan({ issues: [issue(1, ["building"], "", [{ ...sent, at: "2026-12-20T00:00:00Z" }]), held(2, "grok", undefined)], now }), []);
+  });
+
+  test("the slot stays held, and the first engine gets its own cap back", () => {
+    const issues = [held(1, "grok", "2026-12-23T00:00:00Z"), held(2, "grok", "2026-12-24T05:00:00Z"), issue(3, ["ready", "engine:grok"]), issue(4, ["ready"])];
+    assert.deepEqual(plan({ issues, now, cap: 3 }).map((x) => [x.type, x.issue]), [["fallback", 1], ["dispatch", 3]]);
+  });
+
+  test("after the move, Claude gets its retry and then a person: the first engine's note is not counted", () => {
+    const moved = (...after) => issue(1, ["ready", "building", "engine:claude"], "", [note("grok", "2026-12-23T00:00:00Z"), sent, ...after]);
+    assert.deepEqual(plan({ issues: [moved(failed)], now }).map((x) => [x.type, x.attempt]), [["retry", 2]]);
+    assert.deepEqual(plan({ issues: [moved(failed, sent, failed)], now }).map((x) => x.type), ["needs-human"]);
+  });
+
+  test("the hours setting: default, a number, off, and junk", () => {
+    assert.deepEqual([undefined, "", "4", "0", "soon", "-1"].map(fallbackHours), [6, 6, 4, 0, 6, 6]);
+  });
+
+  test("Harbor's timer, GitHub's workflow and wrangler agree", () => {
+    const yml = readFileSync(new URL("../.github/workflows/dispatch.yml", import.meta.url), "utf8");
+    assert.match(yml, /repository_dispatch:\n\s+types: \[train\]/);
+    assert.equal(yml.match(/github\.event_name == 'repository_dispatch'/g).length, 2, "the group and the job agree");
+    const cron = /WATCH_CRON = "([^"]+)"/.exec(readFileSync(new URL("../src/worker.ts", import.meta.url), "utf8"))[1];
+    assert.ok(readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8").includes(`"${cron}"`));
   });
 });
