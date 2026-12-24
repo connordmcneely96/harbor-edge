@@ -4,6 +4,7 @@
 # engine:gemini. It never merges or deploys; a person does.
 #   Kill switch: repository variable DISPATCH=off.   Cap: repository variable DISPATCH_CAP (default 4).
 #   Per-engine caps: repository variable DISPATCH_ENGINE_CAPS (default "grok=2,gemini=2").
+#   Grok on GitHub: repository variable DISPATCH_GROK_TRIGGER (e.g. "@cursor"). Blank = hand-off note and patch.
 #   Needs the DISPATCH_TOKEN secret: a fine-grained token of a person with write access, Issues read and write on
 #   this repo only. The default Actions token cannot be used, because its comments do not start other workflows.
 name: dispatch
@@ -60,4 +61,5 @@ jobs:
           DISPATCH: ${{ vars.DISPATCH }}
           DISPATCH_CAP: ${{ vars.DISPATCH_CAP }}
           DISPATCH_ENGINE_CAPS: ${{ vars.DISPATCH_ENGINE_CAPS }}
+          DISPATCH_GROK_TRIGGER: ${{ vars.DISPATCH_GROK_TRIGGER }}
         run: node scripts/dispatch.mjs

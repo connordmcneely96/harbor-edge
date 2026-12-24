@@ -18,6 +18,7 @@ describe("trainEngine", () => {
   });
   test("claude, no engine, both engines, not building, other label, PR, closed, other action: nothing", () => {
     assert.equal(trainEngine(hook(["building", "engine:claude"])), null);
+    assert.equal(trainEngine(hook(["building", "engine:grok", "started:github"])), null); // Grok already started on GitHub
     assert.equal(trainEngine(hook(["building"])), null);
     assert.equal(trainEngine(hook(["building", "engine:grok", "engine:gemini"])), null);
     assert.equal(trainEngine(hook(["engine:grok", "ready"], "engine:grok")), null);
