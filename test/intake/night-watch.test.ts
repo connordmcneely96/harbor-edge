@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { IntakeBrain } from "../../src/intake.ts";
 
-function brain(o: { ready?: number; building?: number; paused?: boolean; refuse?: boolean; token?: string } = {}) {
+function brain(o: { ready?: number; building?: number; paused?: boolean; refuse?: boolean; failed?: boolean; token?: string } = {}) {
   const db = new DatabaseSync(":memory:");
   const kv = new Map<string, any>(o.paused ? [["paused", { by: "Connor", at: "now" }]] : []);
   const ctx = {
@@ -19,13 +19,17 @@ function brain(o: { ready?: number; building?: number; paused?: boolean; refuse?
     const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
     calls.push({ host: url.hostname, path: url.pathname, method: init?.method ?? "GET", body: String(init?.body ?? "") });
     if (url.pathname.endsWith("/dispatches")) return o.refuse ? new Response("{}", { status: 403 }) : new Response(null, { status: 204 });
+    if (o.failed && url.pathname === "/repos/o/harbor-edge/issues/74/comments") return Response.json([{ user: { login: "claude[bot]" }, body: "**Claude encountered an error after 9s** —— [View job](https://github.com/o/harbor-edge/actions/runs/1)", created_at: "2026-12-24T08:00:00Z", html_url: "u" }]);
+    if (o.failed && url.pathname === "/repos/o/harbor-edge/issues/74") return Response.json({ state: "open", html_url: "u" });
     const label = url.searchParams.get("labels") as "ready" | "building" | null;
     const n = label && url.searchParams.get("per_page") === "1" ? o[label] ?? 0 : 0;
     return Response.json(Array.from({ length: n }, (_, i) => ({ number: i + 1 })));
   }) as typeof fetch;
   const env = { AGENT_ORG: "lld-team", APEX_DOMAIN: "spaces.example.com", INTAKE_GH_TOKEN: o.token ?? "t", INTAKE_GH_REPO: "o/harbor-edge", BUILD_REPOS: "o/harbor-edge", NTFY_TOPIC: "x" };
   const sent = () => calls.filter((c) => c.path.endsWith("/dispatches"));
-  return { b: new IntakeBrain(ctx as never, env as never), kv, calls, sent };
+  const b = new IntakeBrain(ctx as never, env as never);
+  if (o.failed) db.prepare("INSERT INTO items (id, title, status, priority, card, issue, issue_repo, created_at) VALUES (?,?,?,?,?,?,?,?)").run("idea", "My idea", "promoted", "P1", "{}", 74, "o/harbor-edge", Date.now());
+  return { b, kv, calls, sent };
 }
 
 describe("night watch", () => {
@@ -57,5 +61,13 @@ describe("night watch", () => {
     assert.equal(first, 1);
     assert.equal(calls.filter((c) => c.host !== "api.github.com").length, 1);
     assert.match(kv.get("watch:last").outcome, /^failed: .*403/);
+  });
+  test("an approved idea whose build failed overnight pings the phone once", async () => {
+    const { b, calls } = brain({ failed: true });
+    const pings = () => calls.filter((c) => c.host.includes("ntfy")).length;
+    await b.watch();
+    assert.equal(pings(), 1);
+    await b.watch();
+    assert.equal(pings(), 1);
   });
 });

@@ -2936,11 +2936,13 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /**
    * Night watch (cron, every 30 minutes): alert on quiet builds and start the dispatcher while work is waiting. GitHub's own
-   * timer runs hours late, so without this a failed build waits for the next merge. No model, no Rowboat call.
+   * timer runs hours late, so without this a failed build waits for the next merge. No model; Rowboat only hears of a failure.
    */
   async watch(): Promise<void> {
     if (!this.env.INTAKE_GH_TOKEN || (await this.paused())) return;
     await this.stallSweep().catch((err) => console.error(JSON.stringify({ msg: "stall sweep failed", error: String(err).slice(0, 200) })));
+    // Builds approved from a card are not train issues: this reads GitHub for them and tells the team once if one failed.
+    await this.syncBuilds([], true).catch((err) => console.error(JSON.stringify({ msg: "build sync failed", error: String(err).slice(0, 200) })));
     const repo = this.knowledgeRepo(); // Harbor's own repo holds the dispatcher
     let outcome = "nothing waiting";
     try {
