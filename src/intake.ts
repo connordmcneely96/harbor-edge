@@ -178,6 +178,9 @@ export function builderVerdict(comments: BuilderComment[]): BuilderVerdict {
   };
 }
 
+/** A run that died in under ten seconds never started work: a credit, key or plan limit. */
+const QUICK_FAIL = /^[0-9]s$/;
+
 /** A build repo named as "in <repo>" / "to <repo>" in text (short name, case-insensitive), or null. */
 export function repoNamedIn(text: string, repos: string[]): string | null {
   for (const r of repos) {
@@ -2390,8 +2393,8 @@ export class IntakeBrain extends DurableObject<Env> {
           if (have?.state !== state) { await recordPull(r, repo, pr, state); if (state !== "open") freed = true; }
           if (state !== "closed") continue; // merged or in review: settled. A closed-unmerged PR falls through to the issue.
         }
-        const issue = (await this.gh("GET", `/repos/${repo}/issues/${r.issue}`)) as { state?: string; state_reason?: string | null; html_url?: string };
-        const prev = r.build ? (JSON.parse(String(r.build)) as { state?: string; at?: string }) : null;
+        const issue = (await this.gh("GET", `/repos/${repo}/issues/${r.issue}`)) as { state?: string; state_reason?: string | null; html_url?: string; labels?: unknown };
+        const prev = r.build ? (JSON.parse(String(r.build)) as { state?: string; at?: string; since?: number }) : null;
         if (issue.state === "closed") {
           if (prev?.state !== "closed") { sql("UPDATE items SET build = ? WHERE id = ?", JSON.stringify({ state: "closed", reason: issue.state_reason ?? null, at: new Date().toISOString() }), r.id); tally.fixed++; freed = true; }
           continue;
@@ -2400,6 +2403,11 @@ export class IntakeBrain extends DurableObject<Env> {
         let verdict = builderVerdict(Array.isArray(comments) ? comments : []);
         // The builder finished, its issue is still open and no PR exists (and Harbor could see PRs): nothing is building.
         if (verdict?.state === "ok" && !pr && access.get(repo)?.ok) verdict = { ...verdict, state: "blocked", reason: "no_pr" };
+        if (verdict?.state === "failed") {
+          // The second run hasn't written yet. After an hour it isn't coming, and the failure stands.
+          if (prev?.state === "retrying" && prev.at === verdict.at && Date.now() - (prev.since ?? 0) < 3_600_000) continue;
+          if (prev?.at !== verdict.at && await this.retryBuild(r, repo, verdict, issue.labels, comments)) { tally.fixed++; continue; }
+        }
         if (verdict?.state === "failed" || verdict?.state === "blocked") {
           if (verdict.state === "failed") tally.failed++;
           if (prev?.state === verdict.state && prev.at === verdict.at) continue;
@@ -2480,13 +2488,38 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.alert({ level: "normal", title: `Build needs you: ${tid}`, body: `${String(item.title ?? "A Harbor build")} in ${repo.split("/")[1]}: the builder ${why}.`, url: issueUrl || v.job || undefined }).catch(() => []);
   }
 
+  /**
+   * One automatic second try for a build approved from a card, for the whole life of that card. True when it was started.
+   * Not when: Harbor is paused; the run died in seconds (a credit, key or plan limit, so it would die again); an API key
+   * pays; the dispatcher owns the issue (`building`); the failure is over a day old; or a person has already restarted it.
+   */
+  private async retryBuild(item: Record<string, unknown>, repo: string, v: NonNullable<BuilderVerdict>, labels: unknown, comments: BuilderComment[] = []): Promise<boolean> {
+    const names = (Array.isArray(labels) ? labels : []).map((l) => (typeof l === "string" ? l : String((l as { name?: string })?.name ?? "")));
+    const age = Date.now() - Date.parse(v.at);
+    if (!(age < 86_400_000) || QUICK_FAIL.test(v.after ?? "") || names.includes("billing:api-key") || names.includes("building")) return false;
+    if (Array.isArray(comments) && comments.some((c) => String(c.created_at) > v.at && (c.body ?? "").includes("@claude"))) return false;
+    const key = `build-retry:${item.id}`;
+    if ((await this.paused()) || (await this.ctx.storage.get(key))) return false;
+    await this.ctx.storage.put(key, new Date().toISOString()); // before the comment: a crash costs the retry, never a loop
+    try {
+      await this.gh("POST", `/repos/${repo}/issues/${item.issue}/comments`, { body: "@claude The last run stopped with an error. Try this issue once more, from the start. Follow AGENTS.md. (Harbor's one automatic retry.)" });
+    } catch (err) {
+      console.error(JSON.stringify({ msg: "build retry failed", error: String(err).slice(0, 200) }));
+      return false;
+    }
+    this.ctx.storage.sql.exec("UPDATE items SET build = ? WHERE id = ?", JSON.stringify({ state: "retrying", at: v.at, since: Date.now() }), item.id);
+    if (item.space_id && item.root_id) await this.say(String(item.space_id), String(item.root_id), `🔁 The builder stopped with an error, so Harbor started it once more. Nothing to do now. · ID \`${shortId(String(item.id))}\``).catch(() => {});
+    return true;
+  }
+
   /** One ping and one thread line per new builder failure, with where to look and how to retry. */
   private async builderFailed(item: Record<string, unknown>, repo: string, v: NonNullable<BuilderVerdict>, issueUrl: string): Promise<void> {
     const tid = shortId(String(item.id));
-    const quick = v.after && /^[0-9]s$/.test(v.after) ? " It stopped at the first API call, which usually means the Anthropic API credit or key." : "";
+    const again = await this.ctx.storage.get(`build-retry:${item.id}`) ? " Harbor already tried it a second time." : "";
+    const quick = v.after && QUICK_FAIL.test(v.after) ? " It stopped at the first API call, which usually means the Anthropic API credit or key." : "";
     const where = v.job ? `[the job log](${v.job})` : `[the issue](${issueUrl})`;
-    if (item.space_id && item.root_id) await this.say(String(item.space_id), String(item.root_id), `⚠️ The builder couldn't build this (${repo.split("/")[1]} [#${item.issue}](${issueUrl})).${quick} See ${where}. To retry, comment \`@claude\` on the issue. · ID \`${tid}\``).catch(() => {});
-    await this.alert({ level: "high", title: `Build failed: ${tid}`, body: `${String(item.title ?? "A Harbor build")} in ${repo.split("/")[1]} errored${v.after ? ` after ${v.after}` : ""}.${quick}`, url: v.job ?? issueUrl }).catch(() => []);
+    if (item.space_id && item.root_id) await this.say(String(item.space_id), String(item.root_id), `⚠️ The builder couldn't build this (${repo.split("/")[1]} [#${item.issue}](${issueUrl})).${again}${quick} See ${where}. To retry, comment \`@claude\` on the issue. · ID \`${tid}\``).catch(() => {});
+    await this.alert({ level: "high", title: `Build failed: ${tid}`, body: `${String(item.title ?? "A Harbor build")} in ${repo.split("/")[1]} errored${v.after ? ` after ${v.after}` : ""}.${again}${quick}`, url: v.job ?? issueUrl }).catch(() => []);
   }
 
   // ── Bridge (634D / 638D): the read-only data behind the Harbor app's home screen ────────────
@@ -2899,11 +2932,12 @@ export class IntakeBrain extends DurableObject<Env> {
     }
 
     if (event === "issue_comment" && payload.action === "created") {
-      const issue = payload.issue as { number: number; html_url: string; pull_request?: unknown };
+      const issue = payload.issue as { number: number; html_url: string; pull_request?: unknown; labels?: unknown };
       const item = issue.pull_request ? undefined : byIssue(issue.number);
       const v = item ? builderVerdict([payload.comment as BuilderComment]) : null;
       if (!item || !v) return "not a builder verdict";
       if (v.state === "failed" || v.state === "blocked") {
+        if (v.state === "failed" && await this.retryBuild(item, repo, v, issue.labels)) { this.bridgeCache = null; return "retried"; }
         this.ctx.storage.sql.exec("UPDATE items SET build = ? WHERE id = ?", JSON.stringify({ state: v.state, at: v.at, job: v.job, after: v.after, reason: v.reason ?? null, issue: issue.html_url }), item.id);
         if (v.state === "failed") await this.builderFailed(item, repo, v, issue.html_url);
         else await this.builderBlocked(item, repo, v, issue.html_url);
