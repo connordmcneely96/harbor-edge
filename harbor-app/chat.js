@@ -68,6 +68,27 @@ export function withMention(draft, name) {
   return `${draft || ""}${draft && !/\s$/.test(draft) ? " " : ""}${tag} `;
 }
 
+/**
+ * The engine a member speaks for, from the member record only (its name and agentKind), never from message text.
+ * Returns "gemini" | "claude" | "grok" | "antigravity" | "agent" (any other agent) | null (a person or unknown).
+ */
+export function engineOf(member) {
+  if (!member || !(member.ownerId || member.agentKind)) return null;
+  const k = `${member.displayName || ""} ${member.agentKind || ""}`.toLowerCase();
+  return ["antigravity", "gemini", "claude", "grok"].find((e) => k.includes(e)) || "agent";
+}
+
+/** GitHub pull request links in a text: [{ repo, number, url }], one per pull request, in order. */
+export function pullLinks(text) {
+  const out = [], seen = new Set();
+  for (const m of String(text || "").matchAll(/https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d{1,7})(?![\d\w])/g)) {
+    if (seen.has(m[0])) continue;
+    seen.add(m[0]);
+    out.push({ repo: m[1], number: Number(m[2]), url: m[0] });
+  }
+  return out;
+}
+
 /** Thread messages in reading order: root first, deleted and empty ones dropped. */
 export function visible(thread) {
   return [thread?.root, ...(thread?.messages || [])].filter((m) => m && !m.deletedAt && m.body);
@@ -77,7 +98,7 @@ function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.
 function hhmm(iso) { const d = new Date(iso); return Number.isNaN(+d) ? "" : `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; }
 
 export function createChat({ api: host, apex, org, $ }) {
-  let cur = null, names = new Map(), agents = [], timer = 0, me = null, sending = false;
+  let cur = null, names = new Map(), engines = new Map(), agents = [], timer = 0, me = null, sending = false;
   let attachments = [], attachSeq = 0, viewSeq = 0;
   const imgUrls = new Map();
   const hostName = apiHostOf(host);
@@ -169,6 +190,7 @@ export function createChat({ api: host, apex, org, $ }) {
     if (!r?.ok) return;
     const { members } = await r.json().catch(() => ({}));
     names = new Map((members || []).map((m) => [m.id, m.displayName]));
+    engines = new Map((members || []).map((m) => [m.id, engineOf(m)]));
     agents = agentsOf(members);
     const box = $("chat-agents"); box.replaceChildren();
     for (const a of agents) {
@@ -193,12 +215,18 @@ export function createChat({ api: host, apex, org, $ }) {
     list.replaceChildren();
     for (const m of visible(thread)) {
       const mine = me && m.author?.memberId === me;
-      const li = el("li", `msg${mine ? " mine" : ""}`);
-      li.append(el("span", "who", `${names.get(m.author?.memberId) || "Someone"} · ${hhmm(m.postedAt)}`));
+      const engine = engines.get(m.author?.memberId) || null;
+      const li = el("li", `msg${mine ? " mine" : ""}${engine ? ` engine engine-${engine}` : ""}`);
+      li.append(el("span", "who", `${engine ? "🤖 " : ""}${names.get(m.author?.memberId) || "Someone"} · ${hhmm(m.postedAt)}`));
       for (const part of parseMessageParts(m.body, hostName)) {
         if (part.kind === "text") {
           const t = readable(part.text).trim();
           if (t) li.append(el("p", "txt", t));
+          for (const pr of pullLinks(t)) {
+            const a = el("a", "msg-pr", `🔀 ${pr.repo} #${pr.number}`);
+            a.href = pr.url; a.target = "_blank"; a.rel = "noopener";
+            li.append(a);
+          }
         } else if (part.kind === "image") {
           const wrap = el("div", "msg-media");
           const link = el("a", "msg-img-link");
