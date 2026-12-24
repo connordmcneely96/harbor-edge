@@ -443,6 +443,8 @@ describe("Harbor project chat (runway 54)", () => {
     assert.equal(engineOf({ id: "c", displayName: "Grok Bot", agentKind: "http" }), "grok");
     assert.equal(engineOf({ id: "d", displayName: "Antigravity", agentKind: "x" }), "antigravity");
     assert.equal(engineOf({ id: "e", displayName: "LLD Agent", agentKind: "x" }), "agent");
+    assert.equal(engineOf({ id: "h", displayName: "Chief of Staff - Grok", agentKind: "claude-code" }), "grok", "the seat's name wins over its connector");
+    assert.equal(engineOf({ id: "i", displayName: "Helper", agentKind: "gemini-cli" }), "gemini");
     assert.equal(engineOf({ id: "f", displayName: "Claude fan" }), null, "a person named Claude is not an engine");
     assert.equal(engineOf(null), null);
   });

@@ -74,8 +74,9 @@ export function withMention(draft, name) {
  */
 export function engineOf(member) {
   if (!member || !(member.ownerId || member.agentKind)) return null;
-  const k = `${member.displayName || ""} ${member.agentKind || ""}`.toLowerCase();
-  return ["antigravity", "gemini", "claude", "grok"].find((e) => k.includes(e)) || "agent";
+  // The name a person gave the seat wins; its connector kind only fills in when the name says nothing.
+  const from = (v) => ["antigravity", "gemini", "claude", "grok"].find((e) => String(v || "").toLowerCase().includes(e));
+  return from(member.displayName) || from(member.agentKind) || "agent";
 }
 
 /** GitHub pull request links in a text: [{ repo, number, url }], one per pull request, in order. */
