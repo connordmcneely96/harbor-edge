@@ -178,8 +178,11 @@ function svgEl(tag, attrs = {}, text) {
   return e;
 }
 
+/** Two or three crew cards a row: four would cut the names on a phone. */
+const crewCols = (model) => Math.max(2, Math.min(model.crew.length, 3));
+
 function buildSvg(model) {
-  const crewRows = model.crew.length ? Math.ceil(model.crew.length / Math.max(2, Math.min(model.crew.length, 4))) : 0;
+  const crewRows = model.crew.length ? Math.ceil(model.crew.length / crewCols(model)) : 0;
   const crewTop = 86 + model.lanes.length * 50 + 8;
   const height = model.crew.length ? crewTop + 14 + crewRows * 44 + 4 : crewTop + 58;
   const svg = svgEl("svg", {
@@ -204,30 +207,30 @@ function buildSvg(model) {
     const g = svgEl("g", { class: `st-col st-${s.key}` });
     g.append(svgEl("rect", { class: "st-pier", x, y: 12, width: COL_W, height: 52, rx: 10 }));
     g.append(svgEl("rect", { class: "st-pier-bar", x: x + 8, y: 16, width: COL_W - 16, height: 3, rx: 1.5 }));
-    g.append(svgEl("text", { class: "st-lbl", x: cx, y: 31, "text-anchor": "middle" }, s.label));
-    g.append(svgEl("text", { class: "st-num", x: cx, y: 53, "text-anchor": "middle" }, s.count == null ? "—" : String(s.count)));
+    g.append(svgEl("text", { class: "st-lbl", x: cx, y: 33, "text-anchor": "middle" }, s.label));
+    g.append(svgEl("text", { class: "st-num", x: cx, y: 56, "text-anchor": "middle" }, s.count == null ? "—" : String(s.count)));
     if (s.failed > 0) {
-      g.append(svgEl("circle", { class: "st-dot fail", cx: x + COL_W - 10, cy: 23, r: 3.5 }));
+      g.append(svgEl("circle", { class: "st-dot fail", cx: x + COL_W - 12, cy: 48, r: 3.5 }));
     } else if (s.blocked > 0) {
-      g.append(svgEl("circle", { class: "st-dot blocked", cx: x + COL_W - 10, cy: 23, r: 3.5 }));
+      g.append(svgEl("circle", { class: "st-dot blocked", cx: x + COL_W - 12, cy: 48, r: 3.5 }));
     } else if (s.blind) {
-      g.append(svgEl("circle", { class: "st-dot blind", cx: x + COL_W - 10, cy: 23, r: 3.5 }));
+      g.append(svgEl("circle", { class: "st-dot blind", cx: x + COL_W - 12, cy: 48, r: 3.5 }));
     } else if (s.key === "building" && s.count > 0) {
-      g.append(svgEl("circle", { class: "st-dot active station-live", cx: x + COL_W - 10, cy: 23, r: 3.5 }));
+      g.append(svgEl("circle", { class: "st-dot active station-live", cx: x + COL_W - 12, cy: 48, r: 3.5 }));
     }
     svg.append(g);
   });
 
   // Lanes divider and rows.
   svg.append(svgEl("text", { class: "st-lbl", x: 12, y: 78 }, "LANES"));
-  svg.append(svgEl("line", { class: "st-rule", x1: 52, y1: 75, x2: 448, y2: 75 }));
+  svg.append(svgEl("line", { class: "st-rule", x1: 62, y1: 75, x2: 448, y2: 75 }));
 
   model.lanes.forEach((lane, r) => {
     const ry = 86 + r * 50;
     const midY = ry + 22;
     svg.append(svgEl("line", { class: "st-channel", x1: COL_X[0], y1: midY, x2: COL_X[3] + COL_W, y2: midY }));
     svg.append(svgEl("text", { class: "st-lane-name", x: 12, y: ry + 18 }, lane.label));
-    svg.append(svgEl("text", { class: `st-sub${lane.empty ? " st-empty-txt" : ""}`, x: 12, y: ry + 32 }, lane.slotText));
+    svg.append(svgEl("text", { class: `st-sub${lane.empty ? " st-empty-txt" : ""}`, x: 12, y: ry + 34 }, lane.slotText));
 
     lane.cells.forEach((cell, c) => {
       const x = COL_X[c];
@@ -251,7 +254,7 @@ function buildSvg(model) {
 
   // Crew dock.
   svg.append(svgEl("text", { class: "st-lbl", x: 12, y: crewTop + 4 }, "CREW"));
-  svg.append(svgEl("line", { class: "st-rule", x1: 46, y1: crewTop + 1, x2: 448, y2: crewTop + 1 }));
+  svg.append(svgEl("line", { class: "st-rule", x1: 54, y1: crewTop + 1, x2: 448, y2: crewTop + 1 }));
 
   if (!model.crew.length) {
     svg.append(svgEl("rect", { class: "st-berth-empty", x: 12, y: crewTop + 14, width: 436, height: 34, rx: 9 }));
@@ -259,7 +262,7 @@ function buildSvg(model) {
     return svg;
   }
 
-  const cols = Math.max(2, Math.min(model.crew.length, 4));
+  const cols = crewCols(model);
   const bw = Math.floor((436 - (cols - 1) * 8) / cols);
   model.crew.forEach((member, i) => {
     const col = i % cols;
@@ -284,10 +287,10 @@ function buildSvg(model) {
     } else {
       g.append(svgEl("circle", { class: "st-beacon-idle", cx, cy, r: 5 }));
     }
-    const maxChars = Math.max(8, Math.floor((bw - 38) / 6.2));
+    const maxChars = Math.max(8, Math.floor((bw - 38) / 8));
     const name = member.name.length > maxChars ? `${member.name.slice(0, maxChars - 1)}…` : member.name;
-    g.append(svgEl("text", { class: "st-crew-name", x: bx + 30, y: by + 15 }, name));
-    g.append(svgEl("text", { class: "st-crew-state", x: bx + 30, y: by + 27 }, member.status));
+    g.append(svgEl("text", { class: "st-crew-name", x: bx + 30, y: by + 16 }, name));
+    g.append(svgEl("text", { class: "st-crew-state", x: bx + 30, y: by + 30 }, member.status));
     svg.append(g);
   });
 

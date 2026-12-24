@@ -177,14 +177,18 @@ h1.brandline{margin:0}
 .msg-img[hidden],.btn-ghost[hidden]{display:none}
 
 /* Station-lite map (T14, runway 34): own geometric shapes in Harbor tokens; empty lanes stay dashed and quiet. */
-.station{padding:10px 12px;display:grid;gap:8px}
-.station-head{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.station{padding:4px 12px}
+.station[open]{padding-bottom:12px}
+.station-head{display:flex;justify-content:space-between;align-items:center;gap:8px;min-height:44px;cursor:pointer;list-style:none}
+.station-head::-webkit-details-marker{display:none}
+.station-head h2::after{content:" ▸";color:var(--muted)}
+.station[open] .station-head h2::after{content:" ▾"}
 .station-head h2{font:600 18px/1 var(--display);letter-spacing:.04em;text-transform:uppercase;margin:0}
 .station-pill{font:500 10px var(--mono);letter-spacing:.06em;color:var(--brand);border:1px solid var(--line);border-radius:999px;padding:3px 8px;white-space:nowrap}
 .station-pill.off{color:var(--signal);border-color:var(--signal)}
 .station-pill.warn{color:var(--lamp);border-color:var(--lamp)}
 .station-map{width:100%}
-.station-svg{display:block;width:100%;height:auto}
+.station-svg{display:block;width:100%;max-width:620px;height:auto}
 .st-onDeck{--st:var(--lamp)}.st-building{--st:var(--glow)}.st-review{--st:var(--tide)}.st-shipped{--st:var(--brand)}
 .st-link{stroke:var(--line-strong);stroke-width:1.2}
 .st-arrow{fill:var(--line-strong)}
@@ -192,26 +196,27 @@ h1.brandline{margin:0}
 .st-channel{stroke:var(--line);stroke-width:1;stroke-dasharray:2 4}
 .st-pier{fill:var(--surface);stroke:var(--line);stroke-width:1}
 .st-pier-bar{fill:var(--st)}
-.st-lbl{fill:var(--muted);font:500 8.5px var(--mono);letter-spacing:.06em}
-.st-num{fill:var(--ink);font:700 18px var(--display)}
+/* The drawing is 460 units wide and about 335px on a phone, so 14 here reads as about 10px there. */
+.st-lbl{fill:var(--muted);font:500 14px var(--mono)}
+.st-num{fill:var(--ink);font:700 22px var(--display)}
 .st-dot.fail{fill:var(--danger)}.st-dot.blocked{fill:var(--lamp)}.st-dot.active{fill:var(--glow)}.st-dot.blind{fill:none;stroke:var(--lamp);stroke-width:1.5}
-.st-lane-name{fill:var(--ink);font:600 10px var(--mono);letter-spacing:.05em}
-.st-sub{fill:var(--muted);font:500 8.5px var(--mono)}
+.st-lane-name{fill:var(--ink);font:600 14px var(--mono)}
+.st-sub{fill:var(--muted);font:500 12.5px var(--mono)}
 .st-sub.st-empty-txt{fill:var(--muted)}
 .st-berth-empty{fill:none;stroke:var(--line);stroke-width:1;stroke-dasharray:3 3}
-.st-zero{fill:var(--muted);font:500 10px var(--mono)}
+.st-zero{fill:var(--muted);font:500 14px var(--mono)}
 .st-berth{fill:var(--st);fill-opacity:.14;stroke:var(--st);stroke-opacity:.7;stroke-width:1}
 .st-pip{fill:var(--st)}.st-pip.fail{fill:var(--danger)}.st-pip.blocked{fill:var(--lamp)}
-.st-cell-num{fill:var(--ink);font:700 14px var(--display)}
+.st-cell-num{fill:var(--ink);font:700 18px var(--display)}
 .st-crew-working{--crew:var(--glow);--crew-txt:var(--tide)}.st-crew-online{--crew:var(--brand);--crew-txt:var(--brand)}.st-crew-waiting{--crew:var(--lamp);--crew-txt:var(--lamp)}.st-crew-quiet,.st-crew-failed{--crew:var(--danger);--crew-txt:var(--danger)}.st-crew-done{--crew:var(--brand);--crew-txt:var(--brand)}.st-crew-idle{--crew:var(--line-strong);--crew-txt:var(--muted)}
 .st-crew-card{fill:var(--surface);stroke:var(--line);stroke-width:1}
 .st-beacon-ring{fill:none;stroke:var(--crew);stroke-width:1.3}
 .st-beacon-fill{fill:var(--crew)}
 .st-beacon-slash{stroke:var(--crew);stroke-width:1.5;stroke-linecap:round}
 .st-beacon-idle{fill:none;stroke:var(--crew);stroke-width:1.3;stroke-dasharray:2 2}
-.st-crew-name{fill:var(--ink);font:600 10px var(--sans)}
-.st-crew-state{fill:var(--crew-txt);font:500 8px var(--mono);letter-spacing:.05em}
-.station-crew{list-style:none;margin:0;padding:0;display:grid;gap:6px}
+.st-crew-name{fill:var(--ink);font:600 14px var(--sans)}
+.st-crew-state{fill:var(--crew-txt);font:500 12.5px var(--mono)}
+.station-crew{list-style:none;margin:8px 0 0;padding:0;display:grid;gap:6px}
 .station-crew[hidden],.station-note[hidden]{display:none}
 .station-detail{display:flex;align-items:center;padding:8px 10px;border:1px solid var(--line);border-radius:10px;font:500 11.5px/1.35 var(--mono);color:var(--muted);text-decoration:none;overflow-wrap:anywhere}
 a.station-detail{min-height:44px;color:var(--ink)}
