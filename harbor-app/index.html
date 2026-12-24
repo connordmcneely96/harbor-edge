@@ -99,6 +99,15 @@
   </section>
 
   <p class="glass failbar" id="b-alert" role="status" hidden></p>
+  <details class="glass station" id="station">
+    <summary class="station-head">
+      <h2 id="h-station">Station map</h2>
+      <span class="station-pill" id="station-state">—</span>
+    </summary>
+    <div class="station-map" id="station-map"></div>
+    <ul class="station-crew" id="station-crew" hidden></ul>
+    <p class="hint station-note" id="station-note" hidden></p>
+  </details>
   <nav class="stages" id="stages" aria-label="Build stages">
     <button type="button" data-col="onDeck" aria-current="true"><span>On deck</span><b id="c-onDeck">0</b></button>
     <button type="button" data-col="building"><span>Building</span><b id="c-building">0</b></button>
