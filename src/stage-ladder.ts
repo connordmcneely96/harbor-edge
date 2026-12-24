@@ -32,7 +32,7 @@ export function stageLabel(s: Stage): string {
 /** One check result. Blocked and Done ignore it; Ready stays Ready on a clean one. */
 export function checkResult(s: Stage, passed: boolean): Stage {
   if (s.kind === "blocked" || s.kind === "done") return s;
-  if (!passed) return START;
+  if (passed !== true) return START; // a word like "failure" is not a pass
   const clean = (s.kind === "watching" ? s.clean : s.kind === "ready" ? CLEAN_CHECKS_NEEDED : 0) + 1;
   return clean >= CLEAN_CHECKS_NEEDED ? { kind: "ready" } : { kind: "watching", clean };
 }
@@ -50,10 +50,13 @@ export function unblock(s: Stage): Stage {
   return s.kind === "blocked" ? START : s;
 }
 
-/** The only way to Done: a person merged it. Only a ready build can be merged here. */
+/**
+ * The only way to Done: a person merged it. A person can merge from any stage, so a merge is recorded as it
+ * happened; refusing one would leave a merged build on the board. A bot's name is refused. The first merge stands.
+ */
 export function markMerged(s: Stage, mergedBy: string): Stage {
   const who = typeof mergedBy === "string" ? mergedBy.trim() : "";
   if (!who) throw new Error("Done needs the person who merged it");
-  if (s.kind !== "ready") throw new Error(`Only a build that is Ready for review can be merged, not ${stageLabel(s)}`);
-  return { kind: "done", mergedBy: who };
+  if (/\[bot\]$/i.test(who)) throw new Error("Done needs a person, not a bot");
+  return s.kind === "done" ? s : { kind: "done", mergedBy: who };
 }

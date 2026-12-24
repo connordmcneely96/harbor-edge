@@ -35,13 +35,28 @@ describe("stage ladder", () => {
     assert.throws(() => block(START, undefined as unknown as string), /question/);
   });
 
-  test("a check can never reach Done; only a person's merge of a ready build does", () => {
+  test("a check can never reach Done; only a person's merge does", () => {
     let s: Stage = START;
     for (let i = 0; i < 10; i++) { s = checkResult(s, true); assert.notEqual(s.kind, "done"); }
-    assert.throws(() => markMerged(START, "kurt"), /Ready for review/);
+    assert.throws(() => markMerged(s, "claude[bot]"), /not a bot/);
     assert.throws(() => markMerged(s, ""), /merged it/);
     const done = markMerged(s, "kurt");
     assert.equal(checkResult(done, false), done);
     assert.throws(() => block(done, "why?"), /merged/);
+  });
+
+  test("a merge a person made early is still Done, and the first merge stands", () => {
+    for (const from of [START, checkResult(START, true), block(START, "why?")]) {
+      assert.equal(stageLabel(markMerged(from, "kurt")), "Done");
+    }
+    const done = markMerged(START, "kurt");
+    assert.equal(markMerged(done, "someone-else"), done);
+  });
+
+  test("only a true check counts as clean", () => {
+    const watching = checkResult(START, true);
+    for (const v of ["failure", "false", 1, null, undefined]) {
+      assert.deepEqual(checkResult(watching, v as unknown as boolean), START);
+    }
   });
 });
