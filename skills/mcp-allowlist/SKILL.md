@@ -24,6 +24,16 @@ MCP_SERVERS=name=https://host/path,name2=https://other/mcp
 
 Orbit can join as `orbit` via Harbor's container (`withAppServers`) unless `MCP_SERVERS` already names it.
 
+## Tool gate (runway 259)
+
+Everything starts **off**. A server on the allowlist, and Harbor's own app servers, answer nothing until a person approves exactly what it lists (`src/tool-gate.ts`, records in the agent's own storage; an unreadable record counts as not approved).
+
+- `@LLD Agent tools` shows each server as on, off, not approved or changed.
+- `@LLD Agent check <server>` shows version, what it can read, what it can change and the scan findings, as plain text, and keeps the fingerprint it showed in that thread.
+- `@LLD Agent approve tool <server>` in that thread approves it. A person only (never an agent; `HARBOR_ADMINS` applies when set). If the server changed since it was shown, it is refused and the new listing is shown.
+- `@LLD Agent turn off <server>`: any person.
+- The gate checks the same list `callTool` reads, inside the call. A change switches the server off with one phone alert naming the tools.
+
 ## Read-only rule (pinned)
 
 A tool runs only if:

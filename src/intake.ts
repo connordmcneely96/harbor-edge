@@ -2759,6 +2759,11 @@ export class IntakeBrain extends DurableObject<Env> {
     return sent;
   }
 
+  /** Runway 259: the tool gate switched a tool server off. One phone alert; the agent calls this once per switch-off. */
+  async toolGateAlert(title: string, body: string): Promise<string[]> {
+    return this.alert({ level: "high", title: title.slice(0, 120), body: body.slice(0, 400), url: this.webUrl() });
+  }
+
   /** "@LLD Agent alert test": proves the phone path end to end. */
   async testAlert(who: string): Promise<string> {
     // Telegram set up halfway (bot token, no chat ID): name the chats the bot can see, so the right ID gets saved.
