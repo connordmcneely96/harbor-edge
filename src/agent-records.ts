@@ -2,7 +2,9 @@
  * One connection record per agent (runway 249, first slice).
  *
  * How each agent is reached used to be matched by name inside src/wake.ts and src/train.ts. It is one typed list now.
- * A new agent joins by adding a record here, not by changing code. A value nobody has confirmed is `null`: never a guess.
+ * An agent that polls, or comes in through the agent door, joins by adding a record here. One reached by webhook or email is
+ * found from its record too, but Harbor can only send to Grok's webhook and Gemini's inbox today: a new one also needs its
+ * address and key wired in src/wake.ts, src/intake.ts and the deploy. A value nobody has confirmed is `null`: never a guess.
  * A record may name the secret it uses (an environment variable name). It never holds a value.
  */
 
@@ -32,11 +34,12 @@ export const PAYERS: Payer[] = ["own-runtime", "own-key", "free-pool"];
 /** Reaches that start an agent the moment it is mentioned (src/wake.ts). */
 export const WAKE_REACHES: Reach[] = ["webhook", "email"];
 
+// All four run on the owner's own plan, on their side: Harbor holds no plan sign-in (docs/multi-tenant.md, rule 6).
 export const AGENT_RECORDS: AgentRecord[] = [
-  { id: "claude", names: ["Claude"], engine: "claude", reach: "builder", pays: null, harness: "claude-code-action", skills: null, mcp: null, work: ["code", "check"] },
-  { id: "grok-chief", names: ["Grok"], engine: "grok", reach: "webhook", pays: null, harness: null, skills: null, mcp: null, work: ["scout", "digest", "spec"], secret: "GROK_WAKE_KEY" },
-  { id: "gemini-agent", names: ["Gemini"], engine: "gemini", reach: "email", pays: null, harness: null, skills: null, mcp: null, work: ["research"], secret: "GEMINI_WAKE_EMAIL" },
-  { id: "antigravity", names: ["Antigravity"], engine: "gemini", reach: "poll", pays: null, harness: null, skills: null, mcp: null, work: ["code"] },
+  { id: "claude", names: ["Claude"], engine: "claude", reach: "builder", pays: "own-runtime", harness: "claude-code-action", skills: null, mcp: null, work: ["code", "check"] },
+  { id: "grok-chief", names: ["Grok"], engine: "grok", reach: "webhook", pays: "own-runtime", harness: null, skills: null, mcp: null, work: ["scout", "digest", "spec"], secret: "GROK_WAKE_KEY" },
+  { id: "gemini-agent", names: ["Gemini"], engine: "gemini", reach: "email", pays: "own-runtime", harness: null, skills: null, mcp: null, work: ["research"], secret: "GEMINI_WAKE_EMAIL" },
+  { id: "antigravity", names: ["Antigravity"], engine: "gemini", reach: "poll", pays: "own-runtime", harness: null, skills: null, mcp: null, work: ["code"] },
 ];
 
 const SECRET_NAME = /^[A-Z][A-Z0-9_]{2,}$/;
