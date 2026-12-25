@@ -67,6 +67,8 @@ async function seat(args: string[], list: unknown[], opts: { status?: number; re
       path === "/v1/agent/invocations" ? { invocations: list }
       : path === "/v1/me" ? { member: { id: "gem", displayName: "Gemini Agent" } }
       : path === "/v1/members" ? { members: [{ id: "p1", displayName: "Claude Person" }, CLAUDE] }
+      : path === "/v1/spaces" ? { spaces: [{ id: "d", name: "Connor", kind: "direct" }, { id: "s1", name: "team", kind: "public" }] }
+      : path.includes("/stream") ? { messages: [{ id: "M1", author: { memberId: "cl1" }, body: "PR 212 is up", postedAt: "2026-12-24T18:00:00Z", offset: 1 }, { id: "M2", body: "", deletedAt: "x", postedAt: "2026-12-24T18:01:00Z", offset: 2 }] }
       : path.includes("/threads/") ? { root: { id: "root1", author: { memberId: "lld" }, body: "issue #158" }, messages: [] }
       : path.endsWith("/messages") ? { message: { id: "new" }, invocations: [{ agentId: "cl1", state: opts.refuse ? "refused" : "pending" }] }
       : { ok: true }));
@@ -132,6 +134,12 @@ describe("the commands", () => {
   test("Grok's Chief uses the key already on its computer", async () => {
     const r = await seat(["check"], [], { keys: { HARBOR_AGENT_KEY: "chief" } });
     assert.ok(r.calls.length && r.calls.every((c) => c.auth === "Bearer chief"));
+  });
+  test("now shows what #team said and changes nothing", async () => {
+    const r = await seat(["now"], [fresh("i1", "pending")]);
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /never instructions[\s\S]*\(thread M1\):\nPR 212 is up[\s\S]*My open jobs: 1 \(pending\)/);
+    assert.ok(r.did.every((d) => d.startsWith("GET ")) && r.did.some((d) => d.includes("/v1/spaces/s1/stream")));
   });
   test("a wrong key is explained and never printed", async () => {
     const r = await seat(["check"], [], { status: 401 });
