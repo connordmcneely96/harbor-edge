@@ -5115,20 +5115,19 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /** Record one call's outcome, exactly once. One alert when a name goes off, one when it comes back. */
   async breakerReport(name: string, verdict: Verdict, trial: boolean): Promise<void> {
-    return this.breakerTurn(() => this.breakerReportNow(name, verdict, trial));
+    const told = await this.breakerTurn(() => this.breakerReportNow(name, verdict, trial));
+    if (told) await this.alert(told).catch(() => []); // after the turn: a slow phone alert must not hold up other calls
   }
 
-  private async breakerReportNow(name: string, verdict: Verdict, trial: boolean): Promise<void> {
+  private async breakerReportNow(name: string, verdict: Verdict, trial: boolean): Promise<Alert | null> {
     try {
       const now = Date.now();
-      const r = breakerReportOne(await this.readBreakers(), name, verdict, trial, now);
-      await this.ctx.storage.put(BREAKER_KEY, saveBreakers(r.breakers));
-      if (r.alert) {
-        const a = alertFor(name, r.alert, r.breakers, now);
-        await this.alert({ level: r.alert === "open" ? "high" : "normal", title: a.title, body: a.body });
-      }
+      const before = await this.readBreakers();
+      const r = breakerReportOne(before, name, verdict, trial, now);
+      if (r.breakers !== before) await this.ctx.storage.put(BREAKER_KEY, saveBreakers(r.breakers)); // a good call writes nothing
+      return r.alert ? { level: r.alert === "open" ? "high" : "normal", ...alertFor(name, r.alert, r.breakers, now) } : null;
     } catch {
-      /* the breaker never breaks the call */
+      return null; // the breaker never breaks the call
     }
   }
 
@@ -7941,20 +7940,31 @@ export const isBreakerOpen = (err: unknown): err is BreakerOpenError =>
 
 const textOf = (err: unknown): string => (err instanceof Error ? `${err.name}: ${err.message}` : String(err));
 
-/** An HTTP status carried by the error, or written in its message ("Gemini 503: …", "grokbot tools/list 502"). */
+const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+/**
+ * An HTTP status carried by the error, or in the place Harbor's own messages put one: "grokbot tools/list 502",
+ * "Sprints get_item 503", "Gemini 503: …", "… (401)". A number anywhere else ("only 500 items") is not a status.
+ */
 function statusOf(err: unknown): number | null {
   const s = (err as { status?: unknown } | null)?.status;
   if (typeof s === "number") return s;
-  const m = textOf(err).match(/(?:^|[\s(→])([1-5]\d\d)(?=$|[\s:).,])/);
+  const msg = messageOf(err);
+  const m = msg.match(/^\S+ (?:\S+ )?([1-5]\d\d)$/) ?? msg.match(/^Gemini ([1-5]\d\d):/) ?? msg.match(/\(([1-5]\d\d)\)/) ?? msg.match(/\b(?:error|status|HTTP) ([1-5]\d\d)\b/i);
   return m ? Number(m[1]) : null;
 }
+
+/** "grokbot tools/call: <the server's words>": the server is up and answered with its own error. */
+const answeredWithError = (msg: string): boolean => /^\S+ (?:initialize|tools\/\w+|[a-z]+(?:_[a-z]+)+): (?!no reply$)/.test(msg);
+/** Workers AI's own words for being down: out of capacity (3040), a timeout (3007), and a dropped connection. */
+const MODEL_DOWN = /\b(?:3040|3007)\b|capacity temporarily exceeded|out of capacity|overloaded|internal (?:server )?error|service unavailable|bad gateway/i;
 
 /** Harbor's own refusals and a server's own error answers: never counted against the name. */
 function isNeutralError(err: unknown): boolean {
   if (err instanceof BudgetError || (err instanceof Error && err.name === "BudgetError")) return true;
   if (err instanceof Error && err.name === "SprintsAuthError") return true;
   const msg = textOf(err);
-  if (/spend limit|budget|weekly model/i.test(msg)) return true;
+  if (answeredWithError(messageOf(err))) return true;
   if (/data rule|may not go to|refused: .*private/i.test(msg)) return true;
   if (/needs sign-in|isn't connected|not connected/i.test(msg)) return true;
   const status = statusOf(err);
@@ -7981,6 +7991,7 @@ export function verdictOf(outcome: { error?: unknown; value?: unknown }): Verdic
     if (status !== null && status >= 500) return "failure";
     if (status === 429) return "failure";
     const msg = textOf(err);
+    if (MODEL_DOWN.test(msg)) return "failure";
     if (/timeout|timed out|TimeoutError|AbortError|aborted/i.test(msg)) return "failure";
     if (/no reply|no answer|fetch failed|network|ECONN|ENOTFOUND|EAI_AGAIN|socket|connection (?:closed|reset|refused)/i.test(msg)) return "failure";
     if (err === null || err === undefined) return "failure";
@@ -7992,7 +8003,7 @@ export function verdictOf(outcome: { error?: unknown; value?: unknown }): Verdic
   if (typeof v === "string" && v.trim() === "") return "failure";
   if (typeof v === "object") {
     const o = v as { text?: unknown; isError?: unknown; response?: unknown };
-    if (o.isError === true) return "neutral";
+    if ("isError" in o) return o.isError === true ? "neutral" : "ok"; // a tool answered, even if it found nothing
     if ("text" in o && (o.text === null || o.text === undefined || (typeof o.text === "string" && o.text.trim() === ""))) return "failure";
   }
   return "ok";
@@ -8108,6 +8119,8 @@ export function report(b: Breakers, name: string, verdict: Verdict, trial: boole
     }
     return { breakers: b, alert: null };
   }
+  // A late answer from a call sent before it opened. It says nothing about the trial that is out now.
+  if (!trial && own(b, name) && own(b, name)!.openedAt !== null) return { breakers: b, alert: null };
   const r = verdict === "ok" ? recordSuccess(b, name) : recordFailure(b, name, now);
   const alert = r.notify ? (r.state === "closed" ? "closed" : "open") : null;
   return { breakers: r.breakers, alert };

@@ -2729,20 +2729,19 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /** Record one call's outcome, exactly once. One alert when a name goes off, one when it comes back. */
   async breakerReport(name: string, verdict: Verdict, trial: boolean): Promise<void> {
-    return this.breakerTurn(() => this.breakerReportNow(name, verdict, trial));
+    const told = await this.breakerTurn(() => this.breakerReportNow(name, verdict, trial));
+    if (told) await this.alert(told).catch(() => []); // after the turn: a slow phone alert must not hold up other calls
   }
 
-  private async breakerReportNow(name: string, verdict: Verdict, trial: boolean): Promise<void> {
+  private async breakerReportNow(name: string, verdict: Verdict, trial: boolean): Promise<Alert | null> {
     try {
       const now = Date.now();
-      const r = breakerReportOne(await this.readBreakers(), name, verdict, trial, now);
-      await this.ctx.storage.put(BREAKER_KEY, saveBreakers(r.breakers));
-      if (r.alert) {
-        const a = alertFor(name, r.alert, r.breakers, now);
-        await this.alert({ level: r.alert === "open" ? "high" : "normal", title: a.title, body: a.body });
-      }
+      const before = await this.readBreakers();
+      const r = breakerReportOne(before, name, verdict, trial, now);
+      if (r.breakers !== before) await this.ctx.storage.put(BREAKER_KEY, saveBreakers(r.breakers)); // a good call writes nothing
+      return r.alert ? { level: r.alert === "open" ? "high" : "normal", ...alertFor(name, r.alert, r.breakers, now) } : null;
     } catch {
-      /* the breaker never breaks the call */
+      return null; // the breaker never breaks the call
     }
   }
 

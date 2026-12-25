@@ -6,7 +6,7 @@ import { IntakeBrain } from "../src/intake.ts";
 import { AgentBrain } from "../src/agent.ts";
 import { BudgetError } from "../src/models.ts";
 import {
-  SPRINTS, breakerStatusLine, countsAsFailure, guarded, loadBreakers, mcpName, modelName, verdictOf,
+  SPRINTS, ask as askOne, report as reportOne, breakerStatusLine, countsAsFailure, guarded, loadBreakers, mcpName, modelName, verdictOf,
 } from "../src/breaker-use.ts";
 import { createBreakers } from "../src/breaker.ts";
 
@@ -94,6 +94,23 @@ describe("what counts as a failure", () => {
     assert.equal(countsAsFailure({ error: Object.assign(new Error("Gemini 400: bad request"), { status: 400 }) }), false);
     assert.equal(countsAsFailure({ value: { text: "unknown argument", isError: true } }), false);
     assert.equal(verdictOf({ error: new BudgetError("x") }), "neutral");
+  });
+
+  test("Cloudflare's own words for a model being down count; a number or a word in someone's text does not", () => {
+    for (const t of ["3040: Capacity temporarily exceeded, please try again.", "AiError: 3007: Request timeout", "InferenceUpstreamError: internal server error"]) assert.equal(countsAsFailure({ error: new Error(t) }), true, t);
+    for (const t of ["grokbot tools/call: only 500 items allowed", "grokbot tools/call: timed out waiting for your repo", "Sprints seed_knowledge: network name is required", "AiError: 5006: bad input, must be under 500 characters"]) assert.equal(countsAsFailure({ error: new Error(t) }), false, t);
+    assert.equal(countsAsFailure({ error: new Error("budget-tool tools/list 503") }), true, "a server called budget-tool can still be down");
+    assert.equal(countsAsFailure({ value: { text: "", isError: false } }), false, "a tool that found nothing answered");
+  });
+
+  test("a late answer from before it opened does not end the trial", () => {
+    let b = createBreakers();
+    for (let i = 0; i < 3; i++) b = reportOne(b, "mcp:x", "failure", false, i).breakers;
+    const trial = askOne(b, "mcp:x", 61_000);
+    assert.equal(trial.trial, true);
+    assert.equal(reportOne(trial.breakers, "mcp:x", "ok", false, 61_001).alert, null);
+    assert.equal(reportOne(trial.breakers, "mcp:x", "failure", false, 61_001).breakers, trial.breakers);
+    assert.equal(reportOne(trial.breakers, "mcp:x", "ok", true, 61_002).alert, "closed");
   });
 
   test("a stored record that cannot be read starts fresh", () => {
