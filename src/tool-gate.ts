@@ -19,7 +19,7 @@
  * - Entry and tool names like "constructor" or "__proto__" behave like any other name.
  */
 
-import { isReadOnly } from "./mcp";
+import { isReadOnly, type FullListing } from "./mcp";
 
 export interface GateTool {
   name: string;
@@ -199,7 +199,7 @@ const SCHEMA_NAME = /^http:\/\/json-schema\.org\//i;
 const TOO_DEEP = 20;
 
 /** A name safe to show a person: a key hidden in it is not repeated, and invisible characters are dropped. */
-function shown(name: string): string {
+export function shown(name: string): string {
   if (SECRETS.some((re) => re.test(name))) return "[name looks like a key]";
   return name.replace(new RegExp(HIDDEN.source, "gu"), "");
 }
@@ -378,4 +378,165 @@ export async function check(gate: ToolGate, entry: string, listing: Listing): Pr
     ? "changed earlier and not approved again since; a person must approve it again"
     : `changed since approval: ${describeChanges(changes)}`;
   return off("changed", reason, next, r.on, changes);
+}
+
+// ---------- wiring: records in the agent's own storage, commands, the call-time check ----------
+
+/** The agent's own storage (a Durable Object's `ctx.storage` fits). */
+export interface GateStore {
+  get(key: string): Promise<unknown>;
+  put(key: string, value: unknown): Promise<void>;
+}
+
+const RECORDS_KEY = "toolgate:records";
+const shownKey = (server: string, thread: string) => `toolgate:shown:${server}:${thread}`;
+
+/** Plain JSON for storage. */
+export function exportGate(gate: ToolGate): Record<string, GateRecord> {
+  const out: Record<string, GateRecord> = {};
+  for (const k of Object.keys(gate.records)) Object.defineProperty(out, k, { value: gate.records[k], enumerable: true, writable: true, configurable: true });
+  return out;
+}
+
+const readableListing = (l: unknown): l is Listing =>
+  !!l && typeof l === "object" && Array.isArray((l as Listing).tools) && (l as Listing).tools.every((t) => !!t && typeof t.name === "string");
+
+const readableRecord = (r: unknown): r is GateRecord => {
+  if (!r || typeof r !== "object") return false;
+  const { approval: a, changed, on } = r as GateRecord;
+  if (typeof changed !== "boolean" || typeof on !== "boolean" || !a || typeof a !== "object") return false;
+  if (a.status === "none") return true;
+  if (a.status === "revoked") return typeof a.by === "string";
+  return a.status === "approved" && typeof a.fingerprint === "string" && typeof a.by === "string" && typeof a.at === "number" && readableListing(a.listing);
+};
+
+/** Records that cannot be read are dropped, which counts as not approved. */
+export function importGate(raw: unknown): ToolGate {
+  let gate = createGate();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return gate;
+  for (const k of Object.keys(raw)) {
+    const r = (raw as Record<string, unknown>)[k];
+    if (readableRecord(r)) gate = withRecord(gate, k, r);
+  }
+  return gate;
+}
+
+async function loadGate(store: GateStore): Promise<ToolGate> {
+  try { return importGate(await store.get(RECORDS_KEY)); } catch { return createGate(); }
+}
+
+const saveGate = (store: GateStore, gate: ToolGate) => store.put(RECORDS_KEY, exportGate(gate));
+
+/** The first line of every listing Harbor posts. The LLD Agent leaves those posts out of what its model reads. */
+export const LISTING_START = "Tool server ";
+const NAMES_SHOWN = 40;
+
+// One read-change-write at a time per store, so two checks never both switch it off and alert.
+const chains = new WeakMap<object, Promise<unknown>>();
+function locked<T>(store: GateStore, fn: () => Promise<T>): Promise<T> {
+  const run = (chains.get(store) ?? Promise.resolve()).then(fn, fn);
+  chains.set(store, run.catch(() => undefined));
+  return run;
+}
+
+/** A tool name or finding as plain text: no links, mentions, formatting or invisible characters. */
+export const plainText = (s: string): string => shown(s).replace(/[`\[\]@<>*#|]/g, " ").replace(/\s+/g, " ").trim().slice(0, 80);
+
+export interface Verdict { on: boolean; status: CheckStatus; reason: string }
+export type Alerter = (title: string, body: string) => Promise<unknown>;
+
+/** The check at call time. Saves the result, and sends one alert when an approved server switches off. */
+export function gateCheck(store: GateStore, server: string, listing: FullListing, alert: Alerter): Promise<Verdict> {
+  return locked(store, async () => {
+    const before = await loadGate(store);
+    const r = await check(before, server, listing);
+    if (r.gate !== before) await saveGate(store, r.gate); // nothing changed: nothing written, so a failed read can't wipe the others
+    if (r.notify) {
+      const c = r.changes;
+      const names = c ? [...c.added, ...c.changed, ...c.removed] : [];
+      const list = names.length ? names.map(plainText).join(", ") : c?.versionChanged ? "the server's version" : "its tool list";
+      await alert(`Tool server ${server} switched off`, `${server} changed (${list}) and is off until a person approves it again: @LLD Agent check ${server}, then approve tool ${server}.`).catch(() => undefined);
+    }
+    return { on: r.on, status: r.status, reason: r.reason };
+  });
+}
+
+export async function gateStatus(store: GateStore, server: string): Promise<"approved" | "revoked" | "none"> {
+  const r = recordOf(await loadGate(store), server);
+  return r ? r.approval.status : "none";
+}
+
+/** The call-time check as the callback `callTool` and `listGated` take: null when on, else why not. Never the server's own words. */
+export const gateFor = (store: GateStore, server: string, alert: Alerter) => async (listing: FullListing): Promise<string | null> => {
+  const v = await gateCheck(store, server, listing, alert);
+  return v.on ? null : v.status === "changed" ? "changed since approval" : v.status === "revoked" ? "turned off" : "not approved";
+};
+
+/** "@LLD Agent check grokbot" / "approve tool grokbot" / "turn off grokbot". Pinned parsing, server names only. */
+export function toolGateIntent(text: string, names: string[]): { kind: "check" | "approve" | "off"; server: string } | null {
+  const t = text.replace(/`/g, " ").trim().replace(/\s+/g, " ").replace(/[.!?]$/, "");
+  for (const n of names) {
+    const e = n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (new RegExp(`^check ${e}$`, "i").test(t)) return { kind: "check", server: n };
+    if (new RegExp(`^approve tool ${e}$`, "i").test(t)) return { kind: "approve", server: n };
+    if (new RegExp(`^(?:turn|switch) off ${e}$`, "i").test(t)) return { kind: "off", server: n };
+  }
+  return null;
+}
+
+/** What `check <server>` shows: version, what it can read, what it can change, what the scan found. Plain text. */
+export async function describeListing(server: string, listing: FullListing, fp: string, state: string): Promise<string> {
+  const p = permissions(listing);
+  const more = (n: number) => (n > NAMES_SHOWN ? `, and ${n - NAMES_SHOWN} more` : "");
+  const names = (l: string[]) => (l.length ? l.slice(0, NAMES_SHOWN).map(plainText).join(", ") + more(l.length) : "nothing");
+  const found = scan(listing);
+  return [
+    `${LISTING_START}${server}: ${state}`,
+    `Version: ${plainText(listing.version) || "not given"}`,
+    `Can read: ${names(p.read)}`,
+    `Can change: ${names(p.change)} (Harbor never runs these)`,
+    `Scan: ${found.length ? found.slice(0, NAMES_SHOWN).map((f) => `${plainText(f.tool)}: ${f.reason}`).join("; ") + more(found.length) : "nothing found"}`,
+    `Fingerprint: ${fp.slice(0, 16)}`,
+    `To allow it, reply in this thread: @LLD Agent approve tool ${server}`,
+  ].join("\n");
+}
+
+/** `check`: show it, and keep the fingerprint shown in this thread for `approve`. */
+export async function checkTool(store: GateStore, server: string, thread: string, listing: FullListing, alert: Alerter): Promise<string> {
+  const v = await gateCheck(store, server, listing, alert);
+  const fp = await fingerprint(listing);
+  await store.put(shownKey(server, thread), fp);
+  const state = v.on ? "on (approved, listing unchanged)" : v.status === "changed" ? `changed (off): ${plainText(v.reason)}` : v.status === "revoked" ? "off (turned off)" : "not approved (off)";
+  return describeListing(server, listing, fp, state);
+}
+
+/** `approve tool`: a person only, in the thread where `check` showed this exact fingerprint. */
+export function approveTool(
+  store: GateStore, server: string, thread: string, listing: FullListing,
+  approver: Approver, alert: Alerter, now: number,
+): Promise<string> {
+  return locked(store, async () => {
+    if (approver.kind !== "person") return "Only a person can approve a tool server. It stays off.";
+    const shownFp = await store.get(shownKey(server, thread));
+    if (typeof shownFp !== "string" || !shownFp) return `Check it first: reply @LLD Agent check ${server} in this thread, then approve.`;
+    const gate = await loadGate(store);
+    const r = await approve(gate, server, listing, approver, shownFp, now);
+    if (!r.approved) {
+      await store.put(shownKey(server, thread), r.fingerprint);
+      return await describeListing(server, listing, r.fingerprint, `not approved, ${r.reason}. This is what it lists now`);
+    }
+    await saveGate(store, r.gate);
+    await store.put(shownKey(server, thread), "");
+    return `Tool server ${server} is on, approved by ${plainText(approver.name)}. It switches off by itself if its listing changes.`;
+  });
+}
+
+/** `turn off`: any person may. */
+export function turnOff(store: GateStore, server: string, by: string, now: number): Promise<string> {
+  return locked(store, async () => {
+    const r = revoke(await loadGate(store), server, by, now);
+    if (!r.revoked) return `Tool server ${server} was never approved, so it is already off.`;
+    await saveGate(store, r.gate);
+    return `Tool server ${server} is off. It stays off until a person approves it again.`;
+  });
 }

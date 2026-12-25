@@ -9,6 +9,7 @@ import {
   SPRINTS, ask as askOne, report as reportOne, breakerStatusLine, countsAsFailure, guarded, loadBreakers, mcpName, modelName, verdictOf,
 } from "../src/breaker-use.ts";
 import { createBreakers } from "../src/breaker.ts";
+import { approveTool, checkTool } from "../src/tool-gate.ts";
 
 function intakeWith(env: Record<string, unknown> = {}) {
   const db = new DatabaseSync(":memory:");
@@ -50,7 +51,9 @@ function agentWith(intake: IntakeBrain, opts: { dead: Set<string>; modelError?: 
     },
     INTAKE: { idFromName: (n: string) => n, get: () => intake },
   };
-  const ctx = { storage: { get: async () => undefined, put: async () => {}, getAlarm: async () => null, setAlarm: async () => {} } };
+  const kept = new Map<string, unknown>(); // the agent's own storage: the tool gate keeps its approvals here
+  const store = { get: async (k: string) => kept.get(k), put: async (k: string, v: unknown) => void kept.set(k, v) };
+  const ctx = { storage: { ...store, getAlarm: async () => null, setAlarm: async () => {} } };
   const agent = new AgentBrain(ctx as never, env as never) as unknown as Mcp & { complete(s: string, h: unknown[]): Promise<string> };
   const alertFetch = globalThis.fetch;
   globalThis.fetch = (async (req: Request) => {
@@ -62,15 +65,23 @@ function agentWith(intake: IntakeBrain, opts: { dead: Set<string>; modelError?: 
     opts.calls[name] = (opts.calls[name] ?? 0) + (msg.method === "tools/list" || msg.method === "tools/call" ? 1 : 0);
     if (opts.dead.has(name) && msg.method !== "initialize") return new Response("down", { status: 503 });
     let result: unknown = {};
-    if (msg.method === "tools/list") result = { tools: [{ name: "search_templates", description: "Search", inputSchema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] }, annotations: { readOnlyHint: true } }] };
+    if (msg.method === "tools/list") result = { tools: [TOOL] };
     if (msg.method === "tools/call") result = { content: [{ type: "text", text: "found 2 templates" }] };
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (msg.method === "initialize") headers["mcp-session-id"] = "s";
     return new Response(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }), { status: 200, headers });
   }) as typeof fetch;
-  return { agent, restore: () => { globalThis.fetch = realFetch; } };
+  const approveAll = async () => {
+    const listing = { version: "", tools: [TOOL] };
+    for (const name of ["dead", "live"]) {
+      await checkTool(store, name, "t", listing, async () => {});
+      await approveTool(store, name, "t", listing, { name: "Connor", kind: "person" }, async () => {}, 1);
+    }
+  };
+  return { agent, approveAll, restore: () => { globalThis.fetch = realFetch; } };
 }
 
+const TOOL = { name: "search_templates", description: "Search", inputSchema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] }, annotations: { readOnlyHint: true } };
 const servers = [{ name: "dead", url: "https://dead.example.com/mcp" }, { name: "live", url: "https://live.example.com/mcp" }];
 
 describe("what counts as a failure", () => {
@@ -129,7 +140,10 @@ describe("proof: a planted dead tool server", () => {
     const alerts = captureAlerts();
     const calls: Record<string, number> = {};
     const dead = new Set(["dead"]);
-    const { agent } = agentWith(brain, { dead, calls });
+    const { agent, approveAll } = agentWith(brain, { dead, calls });
+    assert.match(await agent.mcpAnswer({ kind: "ask", server: "live", question: "find x" }, servers), /not approved/, "the tool gate comes first");
+    assert.deepEqual(calls, {}, "nothing was contacted");
+    await approveAll();
 
     for (let i = 0; i < 3; i++) {
       const reply = await agent.mcpAnswer({ kind: "ask", server: "dead", question: "find x" }, servers);
