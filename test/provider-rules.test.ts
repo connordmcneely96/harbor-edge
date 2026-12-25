@@ -10,7 +10,9 @@ import {
   RULE_ANSWERS,
   checkPayment,
   getProviderRule,
+  providerOfEngine,
 } from "../src/provider-rules.ts";
+import { AGENT_RECORDS } from "../src/agent-records.ts";
 
 describe("provider rules table", () => {
   test("covers every provider and payment way exactly once with metadata", () => {
@@ -117,6 +119,24 @@ describe("checkPayment", () => {
       assert.equal(omitted.allowed, false, `${provider} omitted`);
       assert.equal(omitted.answer, "ask", `${provider} omitted`);
     }
+  });
+
+  test("a free model named later still needs the work to be known public", () => {
+    const later = PROVIDER_RULES.map((r) => (r.way === "free-pool" ? { ...r, answer: "yes" as const, source: "named by a person" } : r));
+    assert.equal(checkPayment({ provider: "google", way: "free-pool", content: "public" }, later).allowed, true);
+    assert.equal(checkPayment({ provider: "google", way: "free-pool" }, later).answer, "ask");
+    assert.equal(checkPayment({ provider: "google", way: "free-pool", content: "private" }, later).answer, "no");
+  });
+
+  test("something that is not a name is not repeated back", () => {
+    const key = "sk-abcdefghijklmnop1234567890";
+    assert.equal(checkPayment({ provider: key, way: "own-key" }).reason.includes(key), false);
+    assert.equal(checkPayment({ provider: "grok", way: key }).reason.includes(key), false);
+  });
+
+  test("every agent on record has a row", () => {
+    for (const r of AGENT_RECORDS) assert.ok(getProviderRule(providerOfEngine(r.engine), r.pays), r.id);
+    assert.equal(providerOfEngine("xena"), null);
   });
 
   test("refuses unknown providers, unknown ways, unknown content scopes, and prototype names", () => {

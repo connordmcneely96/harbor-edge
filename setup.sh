@@ -1239,9 +1239,10 @@ function asOneOf<T extends string>(allowed: readonly T[], value: unknown): T | n
   return norm !== null && (allowed as readonly string[]).includes(norm) ? (norm as T) : null;
 }
 
+/** Only a short plain name is repeated: someone may paste a key into the wrong box. */
 function describe(value: unknown): string {
   const norm = normalize(value);
-  return norm ?? JSON.stringify(value);
+  return norm !== null && /^[a-z][a-z0-9 _-]{0,23}$/.test(norm) ? norm : "not a name Harbor knows";
 }
 
 /** Look up one row by provider and payment way. Returns null if either is unknown. */
@@ -1252,13 +1253,18 @@ export function getProviderRule(provider: unknown, way: unknown): ProviderRule |
   return PROVIDER_RULES.find((r) => r.provider === p && r.way === w) ?? null;
 }
 
+/** The table's name for an engine in src/agent-records.ts. Null when there is no row for it. */
+export function providerOfEngine(engine: string): Provider | null {
+  return engine === "gemini" ? "google" : asOneOf(PROVIDERS, engine);
+}
+
 /**
  * Check whether a provider may be paid in the given way.
  * Only an explicit `"yes"` row with a found source (and not `plan-in-harbor`) is allowed.
  * Unknown providers, unknown ways, unknown content scopes, `plan-in-harbor`, and `free-pool`
  * with private content are always refused with a reason.
  */
-export function checkPayment(input: PaymentCheckInput): PaymentDecision {
+export function checkPayment(input: PaymentCheckInput, rules: readonly ProviderRule[] = PROVIDER_RULES): PaymentDecision {
   if (!input || typeof input !== "object") {
     return { allowed: false, answer: "no", reason: "Invalid payment check input.", row: null };
   }
@@ -1297,7 +1303,7 @@ export function checkPayment(input: PaymentCheckInput): PaymentDecision {
     content = parsed;
   }
 
-  const row = getProviderRule(provider, way);
+  const row = rules.find((r) => r.provider === provider && r.way === way) ?? null;
   if (!row) {
     return {
       allowed: false,
@@ -1318,6 +1324,10 @@ export function checkPayment(input: PaymentCheckInput): PaymentDecision {
       reason: "free-pool is for public work only; private content is refused.",
       row,
     };
+  }
+
+  if (row.way === "free-pool" && content === undefined && row.answer === "yes") {
+    return { allowed: false, answer: "ask", reason: "free-pool is for public work only; say whether this is public.", row };
   }
 
   if (row.answer === "no") {
