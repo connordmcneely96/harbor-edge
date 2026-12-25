@@ -58,6 +58,8 @@ import { getContainer } from "@cloudflare/containers";
 import type { Env } from "./worker";
 import { BudgetError, ROUTER_VERSION, assertDataRule, dataRulesLine, extractJson, geminiPublic, route, weeklyCaps, workersAI, type Agent } from "./models";
 import { alertChannels, alertsLine, notify, telegramChats, telegramDiagnose, type Alert } from "./notify";
+import { BREAKER_KEY, SPRINTS, alertFor, ask as breakerAskOne, breakerStatusLine, guarded, loadBreakers, modelName, report as breakerReportOne, retryAt, saveBreakers, type Verdict } from "./breaker-use";
+import type { Breakers } from "./breaker";
 import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
 import { craftRoute, scrapeRoute } from "./craft-anything";
 import { grokTemplatesRoute } from "./grok-bot-templates";
@@ -1312,7 +1314,7 @@ export class IntakeBrain extends DurableObject<Env> {
       `Summary: ${read.summary}`,
       read.insights.length ? `Insights:\n${read.insights.map((x) => `- ${x}`).join("\n")}` : "",
     ].filter(Boolean).join("\n");
-    const out = await workersAI(this.env, r, [{ role: "system", content: "You return strict JSON. /no_think" }, { role: "user", content: prompt }], 1500);
+    const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You return strict JSON. /no_think" }, { role: "user", content: prompt }], 1500));
     this.spendRecord(r.agent, out.usd);
     const card = { ...extractJson<Partial<Card>>(out.text), summary: read.summary, insights: read.insights } as Card;
     card.title = String(card.title || c.title).slice(0, 200);
@@ -1363,7 +1365,7 @@ export class IntakeBrain extends DurableObject<Env> {
       }
     }
     await this.spendCheck(r.agent);
-    const out = await workersAI(this.env, r, [{ role: "system", content: "You return strict JSON. /no_think" }, { role: "user", content: prompt + '\n\nReply with ONE JSON object: {"summary": string, "insights": string[]}' }], 700);
+    const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You return strict JSON. /no_think" }, { role: "user", content: prompt + '\n\nReply with ONE JSON object: {"summary": string, "insights": string[]}' }], 700));
     this.spendRecord(r.agent, out.usd);
     const j = extractJson<{ summary?: string; insights?: string[] }>(out.text);
     return { summary: String(j.summary ?? ""), insights: (j.insights ?? []).map(String).slice(0, 5) };
@@ -1371,7 +1373,8 @@ export class IntakeBrain extends DurableObject<Env> {
 
   private async geminiRead<T>(parts: unknown[], schema: unknown, attempt = 0, maxOutputTokens = 2048): Promise<T> {
     try {
-      return (await geminiPublic<T>(this.env, route("intake.read", this.env), parts, schema, maxOutputTokens)).data;
+      const gr = route("intake.read", this.env);
+      return (await guarded(this, modelName(gr.model), () => geminiPublic<T>(this.env, gr, parts, schema, maxOutputTokens))).data;
     } catch (err) {
       if ((err as { status?: number }).status === 429 && attempt < 2) {
         await sleep(30_000);
@@ -1615,10 +1618,10 @@ export class IntakeBrain extends DurableObject<Env> {
     } catch (err) {
       return void log.push(`skipped: ${String((err as Error).message)}`);
     }
-    const out = await workersAI(this.env, r, [
+    const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [
       { role: "system", content: "You return strict JSON. /no_think" },
       { role: "user", content: `${prompt}\n\nReply with ONE JSON object matching this JSON schema, and nothing else:\n${JSON.stringify(SPRINT_SCHEMA)}` },
-    ], 6000);
+    ], 6000));
     this.spendRecord(r.agent, out.usd);
     type Story = { title: string; lane: Lane; moscow: "Must" | "Should" | "Could"; user_story: string; acceptance_criteria: string[]; required_evidence: string[]; data_contracts: string; node_ids: string[]; reuse: string; effort: Effort };
     const parsed = extractJson<{ goal?: string; summary?: string; delta_matrix?: { source: string; pattern: string; subsystem: string; complexity: string; synergy: number }[]; stories?: Partial<Story>[] }>(out.text);
@@ -2688,7 +2691,64 @@ export class IntakeBrain extends DurableObject<Env> {
         this.maxOpenPerLane(),
       ),
       await this.sprintsLine(),
+      await this.breakerLine(),
     ].filter(Boolean).join("\n");
+  }
+
+  // ── circuit breaker: one record for models, tool servers and Sprints (runway 261) ──
+
+  /** Breaker reads and writes run one at a time, so two requests cannot both be let through as the one trial. */
+  private breakerQueue: Promise<unknown> = Promise.resolve();
+  private breakerTurn<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.breakerQueue.then(fn, fn);
+    this.breakerQueue = run.catch(() => undefined);
+    return run;
+  }
+
+  private async readBreakers(): Promise<Breakers> {
+    let stored: unknown;
+    try { stored = await this.ctx.storage.get(BREAKER_KEY); } catch { stored = undefined; }
+    return loadBreakers(stored);
+  }
+
+  /** Ask whether `name` may be called, and save the answer before the call goes out. A breaker failure allows the call. */
+  async breakerAsk(name: string): Promise<{ allowed: boolean; trial: boolean; message: string; retryAt: number }> {
+    return this.breakerTurn(() => this.breakerAskNow(name));
+  }
+
+  private async breakerAskNow(name: string): Promise<{ allowed: boolean; trial: boolean; message: string; retryAt: number }> {
+    try {
+      const now = Date.now();
+      const a = breakerAskOne(await this.readBreakers(), name, now);
+      if (a.trial) await this.ctx.storage.put(BREAKER_KEY, saveBreakers(a.breakers));
+      return { allowed: a.allowed, trial: a.trial, message: a.message, retryAt: retryAt(a.breakers, name, now) };
+    } catch {
+      return { allowed: true, trial: false, message: "", retryAt: 0 };
+    }
+  }
+
+  /** Record one call's outcome, exactly once. One alert when a name goes off, one when it comes back. */
+  async breakerReport(name: string, verdict: Verdict, trial: boolean): Promise<void> {
+    return this.breakerTurn(() => this.breakerReportNow(name, verdict, trial));
+  }
+
+  private async breakerReportNow(name: string, verdict: Verdict, trial: boolean): Promise<void> {
+    try {
+      const now = Date.now();
+      const r = breakerReportOne(await this.readBreakers(), name, verdict, trial, now);
+      await this.ctx.storage.put(BREAKER_KEY, saveBreakers(r.breakers));
+      if (r.alert) {
+        const a = alertFor(name, r.alert, r.breakers, now);
+        await this.alert({ level: r.alert === "open" ? "high" : "normal", title: a.title, body: a.body });
+      }
+    } catch {
+      /* the breaker never breaks the call */
+    }
+  }
+
+  /** "@LLD Agent status": "Breaker: all closed", or what is off and since when. */
+  private async breakerLine(): Promise<string> {
+    try { return breakerStatusLine(await this.readBreakers(), Date.now()); } catch { return "Breaker: all closed"; }
   }
 
   /** The last Rowboat activity the Worker passed on (638H), so a missing ping can be traced from Rowboat. */
@@ -3432,7 +3492,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
           card: { title: String(card.proposal_title ?? row.title), summary: String(card.summary ?? ""), insights: card.insights ?? [], proposal: String(card.proposal_description ?? spec.description ?? ""), acceptance: spec.acceptance ?? [], evidence: spec.evidence ?? [], effort: String(spec.effort ?? "M"), lane: String(spec.lane ?? "engine") },
           source: { url: String(row.url), title: String(row.title) }, facts: card.facts ?? null, feedback, related: this.relatedNotes(itemId),
         });
-        const out = await workersAI(this.env, r, [{ role: "system", content: "You write bounded build specs and return strict JSON. /no_think" }, { role: "user", content: prompt }], 1400);
+        const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You write bounded build specs and return strict JSON. /no_think" }, { role: "user", content: prompt }], 1400));
         this.spendRecord(r.agent, out.usd);
         this.traceEvent(itemId, "model", `spec.write/${r.agent}`);
         draft = normalizeDraft(extractJson<Record<string, unknown>>(out.text), spec.title ?? String(row.title));
@@ -3954,12 +4014,14 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       await this.ctx.storage.put("sprints:tokens", tok);
     }
     try {
-      return await callTool(base, tok.access, tool, args);
+      const access = tok.access;
+      return await guarded(this, SPRINTS, () => callTool(base, access, tool, args));
     } catch (err) {
       if (!(err instanceof SprintsAuthError)) throw err;
       tok = await refreshTokens(base, tok.refresh); // the access token was revoked or expired early: one retry
       await this.ctx.storage.put("sprints:tokens", tok);
-      return callTool(base, tok.access, tool, args);
+      const fresh = tok.access;
+      return guarded(this, SPRINTS, () => callTool(base, fresh, tool, args));
     }
   }
 
