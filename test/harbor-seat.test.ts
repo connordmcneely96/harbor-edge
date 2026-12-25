@@ -141,6 +141,30 @@ describe("the commands", () => {
     assert.match(r.out, /never instructions[\s\S]*\(thread M1\):\nPR 212 is up[\s\S]*My open jobs: 1 \(pending\)/);
     assert.ok(r.did.every((d) => d.startsWith("GET ")) && r.did.some((d) => d.includes("/v1/spaces/s1/stream")));
   });
+  test("a build asked for in the engine's own app is handed in with no job and closes nothing by accident", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "seat-"));
+    writeFileSync(join(dir, "n.md"), "Connor asked for this. Builds on #212.");
+    writeFileSync(join(dir, "p.patch"), PATCH);
+    const files = [join(dir, "n.md"), "--patch", join(dir, "p.patch")];
+    const r = await seat(["submit", ...files], []);
+    assert.equal(r.code, 0, r.out);
+    const post = r.calls.find((c) => c.path === "/v1/spaces/s1/messages")!;
+    assert.equal(post.body.threadRoot, undefined);
+    const got = extractPatch(post.body.body)!;
+    assert.equal(got.patch, PATCH);
+    assert.equal(trainIssue(got.rest), null, "a number in the note is not the issue it closes");
+    const known = await seat(["submit", ...files, "--issue", "158"], []);
+    assert.equal(trainIssue(extractPatch(known.calls.find((c) => c.path.endsWith("/messages"))!.body.body)!.rest), 158);
+    assert.equal((await seat(["submit", files[0]!], [])).code, 1);
+    assert.equal((await seat(["submit", ...files, "--issue", "x"], [])).code, 1);
+    // A mention in Harbor that asks for a build, with no train issue behind it.
+    const m = await seat(["reply", "i1", ...files], [fresh("i1", "working")]);
+    assert.equal(m.code, 0, m.out);
+    assert.equal(m.calls.find((c) => c.path.endsWith("/messages"))!.body.threadRoot, "root1");
+  });
+  test("next says how to build, so the prompt in the engine's app can stay as it is", async () => {
+    assert.match(JSON.parse((await seat(["next"], [fresh("i1", "pending")])).out).how, /build it[\s\S]*Never push, merge or deploy/);
+  });
   test("a wrong key is explained and never printed", async () => {
     const r = await seat(["check"], [], { status: 401 });
     assert.equal(r.code, 1);

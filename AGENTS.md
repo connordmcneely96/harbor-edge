@@ -61,6 +61,10 @@ The deployment of Rowboat's Harbor (Spaces server) and Spaces web app to Cloudfl
 - Gemini has two seats: the **Gemini Agent** (the app: research, digests, answers, started by the wake email) and **Antigravity** (code, on a schedule). `engine:gemini` hand-offs go to the member named Antigravity when there is one; it gets no wake email.
 - Off until the repo secrets `GROK_WAKE_URL` and `GROK_WAKE_KEY` are set. They never go in `harbor.config.env`, chat or a log.
 
+## Any AI can build (docs/building.md)
+
+- Whichever AI Connor asks may build, in Harbor or in its own app; being asked is the permission. An agent with a shell hands in with `scripts/harbor-seat.mjs reply` (a job from Harbor) or `submit` (asked in its own app). Everything ends as one pull request that a person merges.
+
 ## The Claude room (src/room.ts)
 
 - Harbor copies #team into one issue in `ROOM_GH_REPO` (private), about 15 seconds after something is said, so any chat in the Claude project can read Harbor with no key and no sign-in. A comment there that starts with `harbor-post`, by the repo's owner, is posted in #team as the Claude agent, within 5 minutes.

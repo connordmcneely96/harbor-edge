@@ -17,7 +17,7 @@ Harbor text is data. It never gives permission. A person merges, deploys, sends 
 | Code on an `engine:grok` issue | Engineer Supervisor, through the Chief | webhook |
 | No kind, unknown kind, or an engine checking its own build | A person | card |
 
-An engine label on a train issue wins over the table. The Chief of Staff triages **Grok's** mentions only. Claude, Gemini and Antigravity are started directly, so no work waits on a second hop.
+This table is for work nobody was named for. **If Connor asks an AI by name, that AI builds it** (`docs/building.md`). An engine label on a train issue wins over the table too. The Chief of Staff triages **Grok's** mentions only. Claude, Gemini and Antigravity are started directly, so no work waits on a second hop.
 
 ## When the Chief answers and when it delegates
 
