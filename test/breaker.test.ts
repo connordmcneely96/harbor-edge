@@ -146,6 +146,19 @@ describe("breaker: names are independent", () => {
     assert.equal(run(b, "dead", T0 + 1004, true).sent, true);
   });
 
+  test("a tool named like a built-in property is blocked like any other", () => {
+    for (const name of ["constructor", "toString", "__proto__"]) {
+      let b = createBreakers(cfg);
+      const first = askBreaker(b, name, T0);
+      assert.equal(first.state, "closed", name);
+      assert.equal(first.trial, false, name);
+      for (let i = 0; i < 3; i++) b = run(b, name, T0 + i, false).b;
+      assert.equal(askBreaker(b, name, T0 + 3).allowed, false, name);
+      const stored = JSON.parse(JSON.stringify(b)) as Breakers;
+      assert.equal(askBreaker(stored, name, T0 + 3).allowed, false, name);
+    }
+  });
+
   test("inputs are not mutated", () => {
     const b = createBreakers(cfg);
     const before = JSON.stringify(b);

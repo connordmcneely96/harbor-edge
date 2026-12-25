@@ -91,7 +91,9 @@ export function createBreakers(config: Partial<BreakerConfig> = {}): Breakers {
   return { config: breakerConfig(config), records: {} };
 }
 
-const recordOf = (b: Breakers, name: string): BreakerRecord => b.records[name] ?? fresh(b.config);
+/** Own records only: a tool may be called "constructor", which every object already has. */
+const recordOf = (b: Breakers, name: string): BreakerRecord =>
+  Object.prototype.hasOwnProperty.call(b.records, name) ? b.records[name] : fresh(b.config);
 
 const withRecord = (b: Breakers, name: string, r: BreakerRecord): Breakers => ({
   config: b.config,
