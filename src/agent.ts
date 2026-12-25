@@ -34,7 +34,7 @@ import type { Env } from "./worker";
 import { BudgetError, extractJson, route, workersAI } from "./models";
 import type { IntakeBrain } from "./intake";
 import { callTool, checkPlan, listGated, mcpIntent, mcpServers, tokenVar, type McpServer } from "./mcp";
-import { approveTool, checkTool, gateFor, gateStatus, toolGateIntent, turnOff } from "./tool-gate";
+import { LISTING_START, approveTool, checkTool, gateFor, gateStatus, toolGateIntent, turnOff } from "./tool-gate";
 import { renderSkill, renderSkills, skillsIntent } from "./skills";
 import { appSend, orbitMcpUrl, type AppsEnv } from "./apps";
 import { intakeOf } from "./tenant";
@@ -515,7 +515,9 @@ export class AgentBrain extends DurableObject<Env> {
       const history: ChatTurn[] = [];
       for (const m of [thread.root, ...thread.messages]) {
         if (!m || m.deletedAt || !m.body) continue;
-        if (m.author.memberId === me.id) history.push({ role: "assistant", content: plain(m.body) });
+        // A tool server's names are for the person deciding, never for the model (runway 259).
+        if (m.author.memberId === me.id && m.body.startsWith(LISTING_START)) history.push({ role: "assistant", content: "[I showed a tool server's listing for a person to check.]" });
+        else if (m.author.memberId === me.id) history.push({ role: "assistant", content: plain(m.body) });
         else history.push({ role: "user", content: `${this.names.get(m.author.memberId) ?? "Someone"}: ${plain(m.body)}` });
       }
       // The triggering message is always last, even if the window cut it off.

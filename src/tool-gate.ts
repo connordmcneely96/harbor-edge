@@ -427,6 +427,10 @@ async function loadGate(store: GateStore): Promise<ToolGate> {
 
 const saveGate = (store: GateStore, gate: ToolGate) => store.put(RECORDS_KEY, exportGate(gate));
 
+/** The first line of every listing Harbor posts. The LLD Agent leaves those posts out of what its model reads. */
+export const LISTING_START = "Tool server ";
+const NAMES_SHOWN = 40;
+
 // One read-change-write at a time per store, so two checks never both switch it off and alert.
 const chains = new WeakMap<object, Promise<unknown>>();
 function locked<T>(store: GateStore, fn: () => Promise<T>): Promise<T> {
@@ -444,8 +448,9 @@ export type Alerter = (title: string, body: string) => Promise<unknown>;
 /** The check at call time. Saves the result, and sends one alert when an approved server switches off. */
 export function gateCheck(store: GateStore, server: string, listing: FullListing, alert: Alerter): Promise<Verdict> {
   return locked(store, async () => {
-    const r = await check(await loadGate(store), server, listing);
-    await saveGate(store, r.gate);
+    const before = await loadGate(store);
+    const r = await check(before, server, listing);
+    if (r.gate !== before) await saveGate(store, r.gate); // nothing changed: nothing written, so a failed read can't wipe the others
     if (r.notify) {
       const c = r.changes;
       const names = c ? [...c.added, ...c.changed, ...c.removed] : [];
@@ -456,21 +461,15 @@ export function gateCheck(store: GateStore, server: string, listing: FullListing
   });
 }
 
-/** Whether a server has ever been approved, from the records alone (no call to the server). */
-export async function everApproved(store: GateStore, server: string): Promise<boolean> {
-  const r = recordOf(await loadGate(store), server);
-  return r?.approval.status === "approved";
-}
-
 export async function gateStatus(store: GateStore, server: string): Promise<"approved" | "revoked" | "none"> {
   const r = recordOf(await loadGate(store), server);
   return r ? r.approval.status : "none";
 }
 
-/** The call-time check as the callback `callTool` and `listGated` take: null when on, else why not. */
+/** The call-time check as the callback `callTool` and `listGated` take: null when on, else why not. Never the server's own words. */
 export const gateFor = (store: GateStore, server: string, alert: Alerter) => async (listing: FullListing): Promise<string | null> => {
   const v = await gateCheck(store, server, listing, alert);
-  return v.on ? null : v.reason;
+  return v.on ? null : v.status === "changed" ? "changed since approval" : v.status === "revoked" ? "turned off" : "not approved";
 };
 
 /** "@LLD Agent check grokbot" / "approve tool grokbot" / "turn off grokbot". Pinned parsing, server names only. */
@@ -488,14 +487,15 @@ export function toolGateIntent(text: string, names: string[]): { kind: "check" |
 /** What `check <server>` shows: version, what it can read, what it can change, what the scan found. Plain text. */
 export async function describeListing(server: string, listing: FullListing, fp: string, state: string): Promise<string> {
   const p = permissions(listing);
-  const names = (l: string[]) => (l.length ? l.map(plainText).join(", ") : "nothing");
+  const more = (n: number) => (n > NAMES_SHOWN ? `, and ${n - NAMES_SHOWN} more` : "");
+  const names = (l: string[]) => (l.length ? l.slice(0, NAMES_SHOWN).map(plainText).join(", ") + more(l.length) : "nothing");
   const found = scan(listing);
   return [
-    `Tool server ${server}: ${state}`,
+    `${LISTING_START}${server}: ${state}`,
     `Version: ${plainText(listing.version) || "not given"}`,
     `Can read: ${names(p.read)}`,
     `Can change: ${names(p.change)} (Harbor never runs these)`,
-    `Scan: ${found.length ? found.map((f) => `${plainText(f.tool)}: ${f.reason}`).join("; ") : "nothing found"}`,
+    `Scan: ${found.length ? found.slice(0, NAMES_SHOWN).map((f) => `${plainText(f.tool)}: ${f.reason}`).join("; ") + more(found.length) : "nothing found"}`,
     `Fingerprint: ${fp.slice(0, 16)}`,
     `To allow it, reply in this thread: @LLD Agent approve tool ${server}`,
   ].join("\n");
@@ -523,7 +523,7 @@ export function approveTool(
     const r = await approve(gate, server, listing, approver, shownFp, now);
     if (!r.approved) {
       await store.put(shownKey(server, thread), r.fingerprint);
-      return `Not approved: ${r.reason}.\n${await describeListing(server, listing, r.fingerprint, "changed since it was shown")}`;
+      return await describeListing(server, listing, r.fingerprint, `not approved, ${r.reason}. This is what it lists now`);
     }
     await saveGate(store, r.gate);
     await store.put(shownKey(server, thread), "");
