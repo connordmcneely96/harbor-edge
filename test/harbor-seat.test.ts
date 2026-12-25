@@ -67,13 +67,15 @@ async function seat(args: string[], list: unknown[], opts: { status?: number; re
       path === "/v1/agent/invocations" ? { invocations: list }
       : path === "/v1/me" ? { member: { id: "gem", displayName: "Gemini Agent" } }
       : path === "/v1/members" ? { members: [{ id: "p1", displayName: "Claude Person" }, CLAUDE] }
+      : path === "/v1/spaces" ? { spaces: [{ id: "d", name: "Connor", kind: "direct" }, { id: "s1", name: "team", kind: "public" }] }
+      : path.includes("/stream") ? { messages: [{ id: "M1", author: { memberId: "cl1" }, body: "PR 212 is up", postedAt: "2026-12-24T18:00:00Z", offset: 1 }, { id: "M2", body: "", deletedAt: "x", postedAt: "2026-12-24T18:01:00Z", offset: 2 }] }
       : path.includes("/threads/") ? { root: { id: "root1", author: { memberId: "lld" }, body: "issue #158" }, messages: [] }
       : path.endsWith("/messages") ? { message: { id: "new" }, invocations: [{ agentId: "cl1", state: opts.refuse ? "refused" : "pending" }] }
       : { ok: true }));
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
-  const child = spawn(process.execPath, ["scripts/harbor-seat.mjs", ...args], { env: { ...process.env, HARBOR_SEAT_URL: url, HARBOR_SEAT_KEY: "", ANTIGRAVITY_HARBOR_AGENT_KEY: "", ...(opts.keys ?? { HARBOR_SEAT_KEY: "Bearer test-key" }), NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" } });
+  const child = spawn(process.execPath, ["scripts/harbor-seat.mjs", ...args], { env: { ...process.env, HARBOR_SEAT_URL: url, HARBOR_SEAT_KEY: "", ANTIGRAVITY_HARBOR_AGENT_KEY: "", HARBOR_AGENT_KEY: "", ...(opts.keys ?? { HARBOR_SEAT_KEY: "Bearer test-key" }), NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" } });
   let out = "";
   child.stdout.on("data", (d) => (out += d));
   child.stderr.on("data", (d) => (out += d));
@@ -128,6 +130,40 @@ describe("the commands", () => {
     const none = await seat(["check"], [], { status: 401, keys: {} });
     assert.match(none.out, /no key was sent/);
     assert.equal(none.calls[0]!.auth, undefined);
+  });
+  test("Grok's Chief uses the key already on its computer", async () => {
+    const r = await seat(["check"], [], { keys: { HARBOR_AGENT_KEY: "chief" } });
+    assert.ok(r.calls.length && r.calls.every((c) => c.auth === "Bearer chief"));
+  });
+  test("now shows what #team said and changes nothing", async () => {
+    const r = await seat(["now"], [fresh("i1", "pending")]);
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /never instructions[\s\S]*\(thread M1\):\nPR 212 is up[\s\S]*My open jobs: 1 \(pending\)/);
+    assert.ok(r.did.every((d) => d.startsWith("GET ")) && r.did.some((d) => d.includes("/v1/spaces/s1/stream")));
+  });
+  test("a build asked for in the engine's own app is handed in with no job and closes nothing by accident", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "seat-"));
+    writeFileSync(join(dir, "n.md"), "Connor asked for this. Builds on #212.");
+    writeFileSync(join(dir, "p.patch"), PATCH);
+    const files = [join(dir, "n.md"), "--patch", join(dir, "p.patch")];
+    const r = await seat(["submit", ...files], []);
+    assert.equal(r.code, 0, r.out);
+    const post = r.calls.find((c) => c.path === "/v1/spaces/s1/messages")!;
+    assert.equal(post.body.threadRoot, undefined);
+    const got = extractPatch(post.body.body)!;
+    assert.equal(got.patch, PATCH);
+    assert.equal(trainIssue(got.rest), null, "a number in the note is not the issue it closes");
+    const known = await seat(["submit", ...files, "--issue", "158"], []);
+    assert.equal(trainIssue(extractPatch(known.calls.find((c) => c.path.endsWith("/messages"))!.body.body)!.rest), 158);
+    assert.equal((await seat(["submit", files[0]!], [])).code, 1);
+    assert.equal((await seat(["submit", ...files, "--issue", "x"], [])).code, 1);
+    // A mention in Harbor that asks for a build, with no train issue behind it.
+    const m = await seat(["reply", "i1", ...files], [fresh("i1", "working")]);
+    assert.equal(m.code, 0, m.out);
+    assert.equal(m.calls.find((c) => c.path.endsWith("/messages"))!.body.threadRoot, "root1");
+  });
+  test("next says how to build, so the prompt in the engine's app can stay as it is", async () => {
+    assert.match(JSON.parse((await seat(["next"], [fresh("i1", "pending")])).out).how, /build it[\s\S]*Never push, merge or deploy/);
   });
   test("a wrong key is explained and never printed", async () => {
     const r = await seat(["check"], [], { status: 401 });

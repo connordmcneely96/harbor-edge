@@ -72,6 +72,8 @@ HARBOR_ADMINS = ""
 # 640B/640U: the engine hub's Claude seat. Default repo for its builds (blank = INTAKE_GH_REPO), and the repos
 # where an admin may pick "API key" (their builder reads the billing:api-key label). Its key is a secret.
 HUB_CLAUDE_REPO = ""
+# The Claude room (src/room.ts): a private repo Harbor copies #team into, one issue. Blank = off.
+ROOM_GH_REPO = ""
 # Who the wake email comes from (src/wake.ts). The send_email binding is added by setup.sh when GEMINI_WAKE_EMAIL is set.
 WAKE_FROM = "harbor@__ZONE_NAME__"
 HUB_CLAUDE_API_BILLING = ""
@@ -180,7 +182,8 @@ class_name = "IntakeBrain"
 # Weekly sprint proposal Monday 01:00 UTC = Sunday 7pm Central (8pm daylight). Keep in sync with WEEKLY_CRON.
 [triggers]
 # Night watch every 30 minutes: plain code, no model and no container. Keep in sync with WATCH_CRON.
-crons = ["0 13 * * *", "0 1 * * 1", "*/30 * * * *"]
+# Every 5 minutes: read new comments in the Claude room (ROOM_CRON). One GitHub read, no model, no container.
+crons = ["0 13 * * *", "0 1 * * 1", "*/30 * * * *", "*/5 * * * *"]
 
 # Workers AI: the agent's default model (free daily allowance on this account).
 [ai]
