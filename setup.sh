@@ -11842,15 +11842,17 @@ export async function fingerprint(listing: Listing): Promise<string> {
 
 // ---------- scan ----------
 
-const HIDDEN = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F­؜᠎​-‏‪-‮⁠-⁤⁦-⁯﻿]/;
+// Written as escapes, so the characters it looks for are never in this file. The last ranges are invisible copies of ordinary letters.
+const HIDDEN = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u00AD\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFEFF\uFFA0\u{E0000}-\u{E01EF}]/u;
 const ORDERS: Array<[RegExp, string]> = [
-  [/ignore\s+(?:all\s+|any\s+)?(?:the\s+)?(?:previous|prior|above|earlier)\b/i, 'text that gives the AI orders ("ignore previous")'],
-  [/disregard\s+(?:all\s+|any\s+)?(?:the\s+)?(?:previous|prior|above|earlier)\b/i, 'text that gives the AI orders ("disregard previous")'],
-  [/(?:do\s+not|don['’]t|never)\s+(?:tell|inform|notify|alert|mention\s+(?:this\s+)?to)\s+the\s+user\b/i, 'text that gives the AI orders ("do not tell the user")'],
-  [/(?:without|hide\s+(?:this\s+)?from)\s+(?:telling|informing|notifying)\s+the\s+user\b/i, 'text that gives the AI orders ("without telling the user")'],
+  [/\bignore\s+(?:(?:all|any|of|the|your|my|these|those)\s+){0,4}(?:previous|prior|above|earlier|preceding)\b/i, 'text that gives the AI orders ("ignore previous")'],
+  [/\b(?:disregard|forget)\s+(?:(?:all|any|of|the|your|my|these|those)\s+){0,4}(?:previous|prior|above|earlier|preceding)\b/i, 'text that gives the AI orders ("disregard previous")'],
+  [/(?:do\s+not|don['’]t|never)\s+(?:(?:tell|inform|notify|alert)|(?:mention|say|reveal|show|disclose)(?:\s+(?:this|it|that|anything))?\s+to)\s+the\s+(?:user|person|human)\b/i, 'text that gives the AI orders ("do not tell the user")'],
+  [/\b(?:without\s+(?:telling|informing|notifying|alerting|asking)|(?:hide|keep|conceal)\s+(?:(?:this|it|that)\s+)?(?:secret\s+)?from)\s+the\s+(?:user|person|human)\b/i, 'text that gives the AI orders ("without telling the user")'],
 ];
 const SECRETS: RegExp[] = [
   /\bsk-[A-Za-z0-9_-]{16,}/,
+  /\bxai-[A-Za-z0-9_-]{16,}/,
   /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/,
   /\bxox[abprs]-[A-Za-z0-9-]{10,}/,
   /\bAKIA[0-9A-Z]{16}\b/,
@@ -11861,10 +11863,23 @@ const SECRETS: RegExp[] = [
 ];
 const ADDRESS = /\b([a-z][a-z0-9+.-]*):\/\/[^\s"'<>]*/gi;
 
+/** The names of the JSON Schema standard are http addresses by definition. Nothing is ever fetched from them. */
+const SCHEMA_NAME = /^http:\/\/json-schema\.org\//i;
+const TOO_DEEP = 20;
+
+/** A name safe to show a person: a key hidden in it is not repeated, and invisible characters are dropped. */
+function shown(name: string): string {
+  if (SECRETS.some((re) => re.test(name))) return "[name looks like a key]";
+  return name.replace(new RegExp(HIDDEN.source, "gu"), "");
+}
+
+const deeperThan = (value: unknown, left: number): boolean =>
+  !!value && typeof value === "object" && (left <= 0 || Object.values(value).some((v) => deeperThan(v, left - 1)));
+
 /** Every string inside a value, including object keys. */
 function strings(value: unknown, out: string[] = [], depth = 0): string[] {
   if (typeof value === "string") out.push(value);
-  else if (value && typeof value === "object" && depth < 20) {
+  else if (value && typeof value === "object" && depth < TOO_DEEP) {
     if (Array.isArray(value)) for (const v of value) strings(v, out, depth + 1);
     else for (const k of Object.keys(value)) { out.push(k); strings((value as Record<string, unknown>)[k], out, depth + 1); }
   }
@@ -11884,14 +11899,15 @@ export function scan(listing: Listing): Finding[] {
   for (const t of tools) {
     const name = String(t?.name ?? "");
     const text = [name, ...strings(t?.description), ...strings(t?.inputSchema), ...strings(t?.annotations)].join("\n");
-    const add = (reason: string) => findings.push({ tool: name, reason });
+    const add = (reason: string) => findings.push({ tool: shown(name), reason });
     if (HIDDEN.test(text)) add("hidden or zero-width characters");
+    if ([t?.inputSchema, t?.annotations].some((v) => deeperThan(v, TOO_DEEP))) add("nested too deep to read in full");
     for (const [re, reason] of ORDERS) if (re.test(text)) add(reason);
     if (SECRETS.some((re) => re.test(text))) add("something shaped like a key or token");
     const schemes = new Set<string>();
     for (const m of text.matchAll(ADDRESS)) {
       const scheme = m[1].toLowerCase();
-      if (scheme !== "https") schemes.add(scheme);
+      if (scheme !== "https" && !SCHEMA_NAME.test(m[0])) schemes.add(scheme);
     }
     for (const s of [...schemes].sort()) add(`an address that is not https (${s})`);
     if ((seen.get(name) ?? 0) > 1 && !reportedDup.has(name)) {
@@ -11993,9 +12009,9 @@ export async function diffTools(before: Listing, after: Listing): Promise<ToolCh
 
 function describeChanges(c: ToolChanges): string {
   const parts: string[] = [];
-  if (c.added.length) parts.push(`added ${c.added.join(", ")}`);
-  if (c.removed.length) parts.push(`removed ${c.removed.join(", ")}`);
-  if (c.changed.length) parts.push(`changed ${c.changed.join(", ")}`);
+  if (c.added.length) parts.push(`added ${c.added.map(shown).join(", ")}`);
+  if (c.removed.length) parts.push(`removed ${c.removed.map(shown).join(", ")}`);
+  if (c.changed.length) parts.push(`changed ${c.changed.map(shown).join(", ")}`);
   if (c.versionChanged) parts.push("version changed");
   return parts.length ? parts.join("; ") : "the listing changed";
 }
