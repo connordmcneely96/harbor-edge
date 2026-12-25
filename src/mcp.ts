@@ -70,7 +70,7 @@ function readRpc(contentType: string, text: string, id: number): Rpc | null {
 }
 
 /** One MCP session over Streamable HTTP: initialize → initialized → the given calls. */
-export async function mcpSession<T>(server: McpServer, token: string | undefined, body: (rpc: (method: string, params: unknown) => Promise<Record<string, unknown>>) => Promise<T>, send: Fetch = (r) => fetch(r)): Promise<T> {
+export async function mcpSession<T>(server: McpServer, token: string | undefined, body: (rpc: (method: string, params: unknown) => Promise<Record<string, unknown>>, init: Record<string, unknown>) => Promise<T>, send: Fetch = (r) => fetch(r)): Promise<T> {
   const headers: Record<string, string> = { "content-type": "application/json", accept: "application/json, text/event-stream" };
   if (token) headers.authorization = `Bearer ${token}`;
   let id = 0;
@@ -86,28 +86,63 @@ export async function mcpSession<T>(server: McpServer, token: string | undefined
     if (reply.error) throw new Error(`${server.name} ${method}: ${String(reply.error.message ?? "error").slice(0, 200)}`);
     return reply.result ?? {};
   };
-  await call("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "harbor-edge", version: "1" } });
+  const init = await call("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "harbor-edge", version: "1" } });
   await (await post({ jsonrpc: "2.0", method: "notifications/initialized" })).text().catch(() => "");
-  return body(call);
+  return body(call, init);
+}
+
+/** What a server lists, uncut: the version it gives at initialize and each tool as sent (runway 259, the tool gate reads this). */
+export type FullListing = { version: string; tools: Array<{ name: string; description?: string; inputSchema?: unknown; annotations?: unknown }> };
+/** The tool gate's verdict on a listing: null when the server may be used, else why not. */
+export type GateCheck = (listing: FullListing) => Promise<string | null>;
+
+const fullListing = (init: Record<string, unknown>, r: Record<string, unknown>): FullListing => {
+  const info = init.serverInfo && typeof init.serverInfo === "object" ? (init.serverInfo as { version?: unknown }) : {};
+  const raw = Array.isArray(r.tools) ? (r.tools as Array<Record<string, unknown>>) : [];
+  return {
+    version: typeof info.version === "string" ? info.version : "",
+    tools: raw.filter((t) => t && typeof t.name === "string" && t.name).map((t) => ({
+      name: t.name as string,
+      ...(t.description !== undefined ? { description: t.description as string } : {}),
+      ...(t.inputSchema !== undefined ? { inputSchema: t.inputSchema } : {}),
+      ...(t.annotations !== undefined ? { annotations: t.annotations } : {}),
+    })),
+  };
+};
+
+const cut = (t: Record<string, unknown>): McpTool => ({
+  name: String(t.name).slice(0, 100),
+  description: typeof t.description === "string" ? t.description.slice(0, 300) : "",
+  readOnly: isReadOnly(t as { name: string; annotations?: Record<string, unknown> }),
+  inputSchema: t.inputSchema && typeof t.inputSchema === "object" ? (t.inputSchema as Record<string, unknown>) : undefined,
+});
+
+/** One session: the full, uncut listing for the gate, and the cut tools only if the gate lets the server through. */
+export async function listGated(server: McpServer, token: string | undefined, send: Fetch | undefined, gate: GateCheck): Promise<{ listing: FullListing; refused: string | null; tools: McpTool[] }> {
+  return mcpSession(server, token, async (rpc, init) => {
+    const listing = fullListing(init, await rpc("tools/list", {}));
+    const refused = await gate(listing);
+    return { listing, refused, tools: refused ? [] : listing.tools.map((t) => cut(t as Record<string, unknown>)) };
+  }, send);
 }
 
 export async function listTools(server: McpServer, token?: string, send?: Fetch): Promise<McpTool[]> {
   return mcpSession(server, token, async (rpc) => {
     const r = await rpc("tools/list", {});
     const tools = Array.isArray(r.tools) ? (r.tools as Array<Record<string, unknown>>) : [];
-    return tools.filter((t) => typeof t.name === "string" && t.name).map((t) => ({
-      name: String(t.name).slice(0, 100),
-      description: typeof t.description === "string" ? t.description.slice(0, 300) : "",
-      readOnly: isReadOnly(t as { name: string; annotations?: Record<string, unknown> }),
-      inputSchema: t.inputSchema && typeof t.inputSchema === "object" ? (t.inputSchema as Record<string, unknown>) : undefined,
-    }));
+    return tools.filter((t) => typeof t.name === "string" && t.name).map(cut);
   }, send);
 }
 
 /** Call one tool after checking it against the server's own list and the read-only rule. Returns its text. */
-export async function callTool(server: McpServer, tool: string, args: Record<string, unknown>, token?: string, send?: Fetch): Promise<{ text: string; isError: boolean }> {
-  return mcpSession(server, token, async (rpc) => {
+export async function callTool(server: McpServer, tool: string, args: Record<string, unknown>, token?: string, send?: Fetch, gate?: GateCheck): Promise<{ text: string; isError: boolean }> {
+  return mcpSession(server, token, async (rpc, init) => {
     const list = await rpc("tools/list", {});
+    // Runway 259: the gate checks this same list, inside this call. Off means the tool is not called.
+    if (gate) {
+      const refused = await gate(fullListing(init, list));
+      if (refused) throw new Error(`${server.name} is off: ${refused}`);
+    }
     const t = (Array.isArray(list.tools) ? (list.tools as Array<Record<string, unknown>>) : []).find((x) => x.name === tool);
     if (!t) throw new Error(`${server.name} has no tool "${tool}"`);
     if (!isReadOnly(t as { name: string; annotations?: Record<string, unknown> })) throw new Error(`${server.name}/${tool} can change things, and Harbor only runs read-only tools`);
