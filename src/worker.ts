@@ -22,19 +22,19 @@
  */
 import { Container, getContainer } from "@cloudflare/containers";
 import { Client } from "pg";
-import { AgentBrain, audioDecisions } from "./agent";
+import { AgentBrain, audioDecisions, withAppServers } from "./agent";
 import { IntakeBrain } from "./intake";
 import { validateMethod } from "./http-method-validation";
 import { GROK_BOT_TEMPLATES } from "./grok-bot-templates";
 import { grokOnboardingRoute } from "./grok-onboarding";
 import { openWebUIRoute } from "./open-webui";
-import { appFor, appRoute, openWebUIAppUrl, OpenWebUIContainer, OrbitContainer } from "./apps";
+import { appFor, appRoute, openWebUIAppUrl, OpenWebUIContainer, OrbitContainer, type AppsEnv } from "./apps";
 import { versionRoute } from "./_edge/version";
 import { anyWake, mcpPostSpace, type WakeInvocation, type MailBinding } from "./wake";
 import { DOOR_PREFIX, doorKey, doorProbeResponse, doorReplies, doorRequest, doorResponse, finishAnswered, isDoorDiscovery } from "./door";
 import { agentOf, intakeOf } from "./tenant";
 import { buildCatalog } from "./catalog";
-import { tokenVar } from "./mcp";
+import { mcpServers, tokenVar } from "./mcp";
 
 export { AgentBrain, IntakeBrain, OrbitContainer, OpenWebUIContainer };
 
@@ -426,8 +426,11 @@ async function catalogRoute(request: Request, env: Env, url: URL): Promise<Respo
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...cors, "Access-Control-Allow-Methods": "GET", "Access-Control-Max-Age": "600" } });
   if (request.method !== "GET") return Response.json({ error: "read-only" }, { status: 405, headers: { ...cors, Allow: "GET" } });
   if (!(await memberOf(request, env, url))) return signedOut(env, cors);
-  // The gate's records live in the LLD Agent's own storage and are not read here yet, so no server is shown as approved.
-  const catalog = await buildCatalog({ servers: env.MCP_SERVERS, token: (n) => (env as unknown as Record<string, string | undefined>)[tokenVar(n)] });
+  const listed = mcpServers(env.MCP_SERVERS);
+  const all = withAppServers(listed, env as unknown as AppsEnv);
+  // Approvals live in the LLD Agent's own storage. If they can't be read, no server is shown as approved.
+  const states = await (async () => agentOf(env).toolGateStates(all.map((s) => s.name)))().catch(() => null);
+  const catalog = await buildCatalog({ servers: env.MCP_SERVERS, own: all.slice(listed.length), gate: (n) => states?.[n] ?? null, token: (n) => (env as unknown as Record<string, string | undefined>)[tokenVar(n)] });
   return Response.json(catalog, { headers: { ...cors, "Cache-Control": "private, no-store" } });
 }
 

@@ -23,7 +23,8 @@ function el(tag, cls, text) {
 
 export function card(e) {
   const c = el("article", "glass catalog-card");
-  c.append(el("h3", "", e.name), el("p", "", e.description));
+  c.append(el("h3", "", e.name));
+  if (e.description && e.description !== "Not recorded") c.append(el("p", "", e.description));
   const st = el("span", `catalog-state ${String(e.state?.code ?? "").replace(/[^a-z-]/g, "")}`, e.state?.label ?? "Not recorded");
   c.append(st);
   const dl = el("dl");
@@ -63,7 +64,7 @@ export function createCatalog({ api, apex, $ }) {
   }
   return {
     init() { $("catalog-search").addEventListener("input", draw); },
-    open() { if (!entries) load(); else draw(); },
+    open() { if (entries) draw(); load(); }, // always ask again: an approval may have changed since
     close() {},
   };
 }

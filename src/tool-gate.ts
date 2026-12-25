@@ -466,6 +466,15 @@ export async function gateStatus(store: GateStore, server: string): Promise<"app
   return r ? r.approval.status : "none";
 }
 
+/** What the records hold for each server, for a screen to show. "changed" was approved, then listed something else: it is off. */
+export async function gateStates(store: GateStore, servers: string[]): Promise<Record<string, "approved" | "changed" | "revoked" | "none">> {
+  const gate = await loadGate(store);
+  return Object.fromEntries(servers.map((s) => {
+    const r = recordOf(gate, s);
+    return [s, !r ? "none" : r.approval.status === "approved" && r.changed ? "changed" : r.approval.status];
+  }));
+}
+
 /** The call-time check as the callback `callTool` and `listGated` take: null when on, else why not. Never the server's own words. */
 export const gateFor = (store: GateStore, server: string, alert: Alerter) => async (listing: FullListing): Promise<string | null> => {
   const v = await gateCheck(store, server, listing, alert);

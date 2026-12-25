@@ -5,6 +5,7 @@ import { buildCatalog, NOT_CHECKED, NOT_RECORDED, NOT_REACHED, A_PERSON_DECIDES,
 import { SKILLS } from "../src/skills-data.ts";
 import { AGENT_RECORDS } from "../src/agent-records.ts";
 import { mcpServers } from "../src/mcp.ts";
+import { approveTool, checkTool, gateCheck, gateStates } from "../src/tool-gate.ts";
 import worker from "../src/worker.ts";
 
 const SERVERS = "alpha=https://a.example.com/mcp,beta=https://b.example.com/mcp";
@@ -39,6 +40,31 @@ describe("tool catalog", () => {
     assert.equal(c.entries.find((e) => e.id === "mcp:alpha")!.state.code, "approved");
     const slow = await buildCatalog({ servers: SERVERS, send: () => new Promise(() => {}), waitMs: 20 });
     assert.equal(slow.entries.find((e) => e.id === "mcp:alpha")!.state.label, NOT_REACHED);
+  });
+
+  test("a server that changed after approval is off, one that wants a sign-in says so, Harbor's own is listed without being asked", async () => {
+    const asked: string[] = [];
+    const c = await buildCatalog({
+      servers: SERVERS, own: [{ name: "orbit", url: "https://orbit.example.com/mcp" }], gate: (n) => (n === "alpha" ? "changed" : "approved"),
+      send: async (r) => { asked.push(new URL(r.url).host); return new URL(r.url).host === "b.example.com" ? new Response("", { status: 401 }) : send(r); },
+    });
+    const label = (id: string) => c.entries.find((e) => e.id === id)!.state.label;
+    assert.equal(label("mcp:alpha"), "Changed, so it is off");
+    assert.equal(label("mcp:beta"), "Needs sign-in");
+    assert.equal(label("mcp:orbit"), "Approved by a person");
+    assert.equal(asked.includes("orbit.example.com"), false);
+  });
+
+  test("the states come from what a person approved", async () => {
+    const data = new Map<string, unknown>();
+    const store = { get: async (k: string) => data.get(k), put: async (k: string, v: unknown) => void data.set(k, v) };
+    const one = { version: "1", tools: [{ name: "find" }] };
+    for (const n of ["alpha", "beta"]) {
+      await checkTool(store, n, "t", one, async () => {});
+      await approveTool(store, n, "t", one, { name: "Connor", kind: "person" }, async () => {}, 1);
+    }
+    await gateCheck(store, "beta", { version: "2", tools: [] }, async () => {});
+    assert.deepEqual(await gateStates(store, ["alpha", "beta", "gamma"]), { alpha: "approved", beta: "changed", gamma: "none" });
   });
 
   test("a server's own tool words never reach the answer", async () => {

@@ -366,19 +366,19 @@ cat > src/worker.ts <<'HARBOR_EOF'
  */
 import { Container, getContainer } from "@cloudflare/containers";
 import { Client } from "pg";
-import { AgentBrain, audioDecisions } from "./agent";
+import { AgentBrain, audioDecisions, withAppServers } from "./agent";
 import { IntakeBrain } from "./intake";
 import { validateMethod } from "./http-method-validation";
 import { GROK_BOT_TEMPLATES } from "./grok-bot-templates";
 import { grokOnboardingRoute } from "./grok-onboarding";
 import { openWebUIRoute } from "./open-webui";
-import { appFor, appRoute, openWebUIAppUrl, OpenWebUIContainer, OrbitContainer } from "./apps";
+import { appFor, appRoute, openWebUIAppUrl, OpenWebUIContainer, OrbitContainer, type AppsEnv } from "./apps";
 import { versionRoute } from "./_edge/version";
 import { anyWake, mcpPostSpace, type WakeInvocation, type MailBinding } from "./wake";
 import { DOOR_PREFIX, doorKey, doorProbeResponse, doorReplies, doorRequest, doorResponse, finishAnswered, isDoorDiscovery } from "./door";
 import { agentOf, intakeOf } from "./tenant";
 import { buildCatalog } from "./catalog";
-import { tokenVar } from "./mcp";
+import { mcpServers, tokenVar } from "./mcp";
 
 export { AgentBrain, IntakeBrain, OrbitContainer, OpenWebUIContainer };
 
@@ -770,8 +770,11 @@ async function catalogRoute(request: Request, env: Env, url: URL): Promise<Respo
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...cors, "Access-Control-Allow-Methods": "GET", "Access-Control-Max-Age": "600" } });
   if (request.method !== "GET") return Response.json({ error: "read-only" }, { status: 405, headers: { ...cors, Allow: "GET" } });
   if (!(await memberOf(request, env, url))) return signedOut(env, cors);
-  // The gate's records live in the LLD Agent's own storage and are not read here yet, so no server is shown as approved.
-  const catalog = await buildCatalog({ servers: env.MCP_SERVERS, token: (n) => (env as unknown as Record<string, string | undefined>)[tokenVar(n)] });
+  const listed = mcpServers(env.MCP_SERVERS);
+  const all = withAppServers(listed, env as unknown as AppsEnv);
+  // Approvals live in the LLD Agent's own storage. If they can't be read, no server is shown as approved.
+  const states = await (async () => agentOf(env).toolGateStates(all.map((s) => s.name)))().catch(() => null);
+  const catalog = await buildCatalog({ servers: env.MCP_SERVERS, own: all.slice(listed.length), gate: (n) => states?.[n] ?? null, token: (n) => (env as unknown as Record<string, string | undefined>)[tokenVar(n)] });
   return Response.json(catalog, { headers: { ...cors, "Cache-Control": "private, no-store" } });
 }
 
@@ -1815,7 +1818,7 @@ import type { Env } from "./worker";
 import { BudgetError, extractJson, route, workersAI } from "./models";
 import type { IntakeBrain } from "./intake";
 import { callTool, checkPlan, listGated, mcpIntent, mcpServers, tokenVar, type McpServer } from "./mcp";
-import { LISTING_START, approveTool, checkTool, gateFor, gateStatus, toolGateIntent, turnOff } from "./tool-gate";
+import { LISTING_START, approveTool, checkTool, gateFor, gateStates, gateStatus, toolGateIntent, turnOff } from "./tool-gate";
 import { renderSkill, renderSkills, skillsIntent } from "./skills";
 import { appSend, orbitMcpUrl, type AppsEnv } from "./apps";
 import { intakeOf } from "./tenant";
@@ -2402,6 +2405,11 @@ export class AgentBrain extends DurableObject<Env> {
         ? await checkTool(store, srv.name, thread, listing, alert)
         : await approveTool(store, srv.name, thread, listing, { name: name!, kind: "person" }, alert, Date.now());
     } catch (err) { return `🔴 ${String((err as Error).message ?? err).slice(0, 200)}`; }
+  }
+
+  /** For the tool catalog screen: what a person decided about each server. Reads only. */
+  async toolGateStates(servers: string[]): Promise<Record<string, "approved" | "changed" | "revoked" | "none">> {
+    return gateStates(this.ctx.storage, servers);
   }
 
   private mayResume(memberId: string, name: string): boolean {
@@ -12286,7 +12294,9 @@ export const A_PERSON_DECIDES = "A person decides";
 
 export type CatalogKind = "mcp" | "skill" | "agent";
 /** What the tool gate holds for a server. `null` = the gate's records were not read, which is never shown as approved. */
-export type GateState = "approved" | "revoked" | "none" | null;
+export type GateState = "approved" | "changed" | "revoked" | "none" | null;
+/** Whether a server answered. `null` = not asked. */
+export type Reached = "yes" | "sign-in" | "no" | null;
 
 export interface CatalogEntry {
   id: string;
@@ -12311,6 +12321,8 @@ export interface Catalog {
 export interface CatalogInput {
   /** The MCP_SERVERS value. */
   servers?: string;
+  /** Harbor's own app servers. Listed, never asked: asking would start a sleeping container just to draw a page. */
+  own?: McpServer[];
   /** A server's token by name; never leaves this file. Only used to ask the server whether it answers. */
   token?: (name: string) => string | undefined;
   /** What the tool gate says for a server. Leave out when the gate's records can't be read. */
@@ -12373,9 +12385,11 @@ export function agentEntry(r: AgentRecord): CatalogEntry {
 /** The host only: the path may carry an id, and credentials never belong here. */
 const hostOf = (url: string): string => { try { return new URL(safeUrl(url) ?? "").host || NOT_RECORDED; } catch { return NOT_RECORDED; } };
 
-export function mcpEntry(s: McpServer, reached: boolean | null, gate: GateState): CatalogEntry {
+export function mcpEntry(s: McpServer, reached: Reached, gate: GateState): CatalogEntry {
   const state =
-    reached === false ? { code: "not-reached", label: NOT_REACHED }
+    reached === "no" ? { code: "not-reached", label: NOT_REACHED }
+    : reached === "sign-in" ? { code: "not-reached", label: "Needs sign-in" }
+    : gate === "changed" ? { code: "off", label: "Changed, so it is off" }
     : gate === "approved" ? { code: "approved", label: "Approved by a person" }
     : gate === "revoked" ? { code: "off", label: "Turned off" }
     : { code: "not-checked", label: NOT_CHECKED };
@@ -12394,18 +12408,18 @@ export function mcpEntry(s: McpServer, reached: boolean | null, gate: GateState)
 }
 
 /** Whether a server answers a tool listing. Never throws; says nothing about what it lists. */
-async function reaches(s: McpServer, input: CatalogInput): Promise<boolean> {
+async function reaches(s: McpServer, input: CatalogInput): Promise<Reached> {
   try {
     await listGated(s, input.token?.(s.name), input.send, async () => "not checked");
-    return true;
-  } catch {
-    return false;
+    return "yes";
+  } catch (err) {
+    return /needs sign-in/.test(String((err as Error)?.message)) ? "sign-in" : "no";
   }
 }
 
 /** One server that fails or hangs never stops the rest. */
-async function probe(servers: McpServer[], input: CatalogInput): Promise<boolean[]> {
-  const wait = new Promise<boolean>((resolve) => setTimeout(() => resolve(false), input.waitMs ?? 8_000));
+async function probe(servers: McpServer[], input: CatalogInput): Promise<Reached[]> {
+  const wait = new Promise<Reached>((resolve) => setTimeout(() => resolve("no"), input.waitMs ?? 8_000));
   return Promise.all(servers.map((s) => Promise.race([reaches(s, input), wait])));
 }
 
@@ -12416,6 +12430,7 @@ export async function buildCatalog(input: CatalogInput = {}): Promise<Catalog> {
     version: CATALOG_VERSION,
     entries: [
       ...servers.map((s, i) => mcpEntry(s, reached[i]!, input.gate?.(s.name) ?? null)),
+      ...(input.own ?? []).filter((o) => !servers.some((s) => s.name === o.name)).map((s) => mcpEntry(s, null, input.gate?.(s.name) ?? null)),
       ...(input.skills ?? SKILLS).map(skillEntry),
       ...(input.agents ?? AGENT_RECORDS).map(agentEntry),
     ],
@@ -13071,6 +13086,15 @@ export function gateCheck(store: GateStore, server: string, listing: FullListing
 export async function gateStatus(store: GateStore, server: string): Promise<"approved" | "revoked" | "none"> {
   const r = recordOf(await loadGate(store), server);
   return r ? r.approval.status : "none";
+}
+
+/** What the records hold for each server, for a screen to show. "changed" was approved, then listed something else: it is off. */
+export async function gateStates(store: GateStore, servers: string[]): Promise<Record<string, "approved" | "changed" | "revoked" | "none">> {
+  const gate = await loadGate(store);
+  return Object.fromEntries(servers.map((s) => {
+    const r = recordOf(gate, s);
+    return [s, !r ? "none" : r.approval.status === "approved" && r.changed ? "changed" : r.approval.status];
+  }));
 }
 
 /** The call-time check as the callback `callTool` and `listGated` take: null when on, else why not. Never the server's own words. */
