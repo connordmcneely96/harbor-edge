@@ -7891,6 +7891,94 @@ export function needsHumanAlert(i: StallIssue) {
   return { level: "high" as const, title: `Needs a person: #${i.number}`, body: `${oneLine(i.title)} left the queue. The reason is on the issue. Remove needs-human and add ready to try again.`, url: i.url };
 }
 HARBOR_EOF
+cat > src/agent-records.ts <<'HARBOR_EOF'
+/**
+ * One connection record per agent (runway 249, first slice).
+ *
+ * How each agent is reached used to be matched by name inside src/wake.ts and src/train.ts. It is one typed list now.
+ * A new agent joins by adding a record here, not by changing code. A value nobody has confirmed is `null`: never a guess.
+ * A record may name the secret it uses (an environment variable name). It never holds a value.
+ */
+
+/** How Harbor gets work to the agent. */
+export type Reach = "builder" | "webhook" | "email" | "poll" | "door";
+/** Who pays for the agent's work. */
+export type Payer = "own-runtime" | "own-key" | "free-pool";
+
+export interface AgentRecord {
+  id: string;
+  /** Names it answers to: a member whose display name contains one of them (whole word) is this agent. */
+  names: string[];
+  engine: string;
+  reach: Reach;
+  pays: Payer | null;
+  harness: string | null;
+  skills: string[] | null;
+  mcp: string[] | null;
+  /** Kinds of work it takes (docs/delegation.md). */
+  work: string[] | null;
+  /** The name of the secret it uses, e.g. GROK_WAKE_KEY. Never the value. */
+  secret?: string;
+}
+
+export const REACHES: Reach[] = ["builder", "webhook", "email", "poll", "door"];
+export const PAYERS: Payer[] = ["own-runtime", "own-key", "free-pool"];
+/** Reaches that start an agent the moment it is mentioned (src/wake.ts). */
+export const WAKE_REACHES: Reach[] = ["webhook", "email"];
+
+export const AGENT_RECORDS: AgentRecord[] = [
+  { id: "claude", names: ["Claude"], engine: "claude", reach: "builder", pays: null, harness: "claude-code-action", skills: null, mcp: null, work: ["code", "check"] },
+  { id: "grok-chief", names: ["Grok"], engine: "grok", reach: "webhook", pays: null, harness: null, skills: null, mcp: null, work: ["scout", "digest", "spec"], secret: "GROK_WAKE_KEY" },
+  { id: "gemini-agent", names: ["Gemini"], engine: "gemini", reach: "email", pays: null, harness: null, skills: null, mcp: null, work: ["research"], secret: "GEMINI_WAKE_EMAIL" },
+  { id: "antigravity", names: ["Antigravity"], engine: "gemini", reach: "poll", pays: null, harness: null, skills: null, mcp: null, work: ["code"] },
+];
+
+const SECRET_NAME = /^[A-Z][A-Z0-9_]{2,}$/;
+const KEY_SHAPES = [/\b(?:sk|pk|xai|ghp|gho|github_pat|AIza|crsr|glpat|xox[bap])[-_][A-Za-z0-9_-]{8,}/, /\bBearer\s+\S{8,}/i, /\b[A-Za-z0-9+/_-]{32,}={0,2}(?![A-Za-z0-9])/];
+
+/** True when text looks like a key or token value rather than a name. */
+export const looksLikeKey = (s: string): boolean => KEY_SHAPES.some((r) => r.test(s));
+
+const strings = (r: AgentRecord): string[] => [r.id, r.engine, r.harness ?? "", ...r.names, ...(r.skills ?? []), ...(r.mcp ?? []), ...(r.work ?? []), r.secret ?? ""];
+
+/** Plain reasons a list of records is refused; empty when it is fine. */
+export function recordProblems(records: AgentRecord[]): string[] {
+  const out: string[] = [];
+  const ids = new Set<string>(), claimed = new Map<string, string>();
+  for (const r of records) {
+    const who = `Record "${r?.id}"`;
+    if (!r || typeof r.id !== "string" || !r.id.trim()) { out.push("A record has no id"); continue; }
+    if (ids.has(r.id)) out.push(`Two records have the id "${r.id}"`);
+    ids.add(r.id);
+    if (!REACHES.includes(r.reach)) out.push(`${who} has an unknown way in "${String(r.reach)}" (use ${REACHES.join(", ")})`);
+    if (r.pays !== null && !PAYERS.includes(r.pays)) out.push(`${who} has an unknown payer "${String(r.pays)}" (use ${PAYERS.join(", ")} or null)`);
+    if (!r.engine || typeof r.engine !== "string") out.push(`${who} has no engine`);
+    if (!Array.isArray(r.names) || !r.names.length || r.names.some((n) => typeof n !== "string" || !n.trim())) out.push(`${who} answers to no name`);
+    for (const n of Array.isArray(r.names) ? r.names : []) {
+      const k = String(n).trim().toLowerCase();
+      const other = claimed.get(k);
+      if (other !== undefined && other !== r.id) out.push(`Records "${other}" and "${r.id}" both claim the name "${n}"`);
+      claimed.set(k, r.id);
+    }
+    if (r.secret !== undefined && !SECRET_NAME.test(r.secret)) out.push(`${who} must name its secret (like GROK_WAKE_KEY), not hold a value`);
+    if (strings(r).some(looksLikeKey)) out.push(`${who} holds something that looks like a key; keep only the secret's name`);
+  }
+  return out;
+}
+
+/** Throws one plain sentence naming every problem. */
+export function assertRecords(records: AgentRecord[]): AgentRecord[] {
+  const p = recordProblems(records);
+  if (p.length) throw new Error(`Agent records refused: ${p.join("; ")}.`);
+  return records;
+}
+assertRecords(AGENT_RECORDS);
+
+const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** Whole-word, case-insensitive: does a display name answer to one of the record's names? */
+export const answersTo = (r: AgentRecord, displayName: string): boolean => r.names.some((n) => new RegExp(`\\b${escape(n.trim())}\\b`, "i").test(displayName));
+HARBOR_EOF
+
 cat > src/train.ts <<'HARBOR_EOF'
 /**
  * T01 · Hand-off notes post themselves into Harbor (runway 67, 88).
@@ -7902,6 +7990,8 @@ cat > src/train.ts <<'HARBOR_EOF'
  * the author's, no shared space, or past AGENT_HOP_LIMIT). This file holds the pure decisions;
  * IntakeBrain (src/intake.ts) makes the calls and keeps the once-per-issue record.
  */
+
+import { AGENT_RECORDS, assertRecords, type AgentRecord } from "./agent-records";
 
 export type TrainEngine = "grok" | "gemini";
 
@@ -7931,9 +8021,16 @@ export function trainEngine(payload: Record<string, any>): { engine: TrainEngine
  * The agent member that builds for an engine: a member whose name contains it (never a person). Gemini has two seats. The
  * Gemini app researches and answers but can't open a repo (23 Dec, #158), so builds go to the Antigravity member when there is one.
  */
-export function engineMember(members: TrainMember[], engine: TrainEngine): TrainMember | null {
-  const named = (name: string) => members.find((m) => m.kind !== "person" && m.kind !== "human" && m.displayName.toLowerCase().includes(name)) ?? null;
-  return (engine === "gemini" ? named("antigravity") : null) ?? named(engine);
+export function engineMember(members: TrainMember[], engine: string, records: AgentRecord[] = AGENT_RECORDS): TrainMember | null {
+  if (records !== AGENT_RECORDS) assertRecords(records);
+  const mine = records.filter((r) => r.engine === engine);
+  mine.sort((a, b) => Number(!!b.work?.includes("code")) - Number(!!a.work?.includes("code"))); // the one that takes code first
+  const agents = members.filter((m) => m.kind !== "person" && m.kind !== "human");
+  for (const r of mine) {
+    const hit = agents.find((m) => r.names.some((n) => m.displayName.toLowerCase().includes(n.trim().toLowerCase())));
+    if (hit) return hit;
+  }
+  return null;
 }
 
 /**
@@ -7975,17 +8072,20 @@ cat > src/wake.ts <<'HARBOR_EOF'
  * queue (src/inbox.ts, kind "mention"), so a failed wake waits, tries again, and ends in an alert.
  */
 
-export type WakeEngine = "grok" | "gemini";
+import { AGENT_RECORDS, WAKE_REACHES, answersTo, assertRecords, type AgentRecord, type Reach } from "./agent-records";
+
+/** An engine name from an agent record: "grok" and "gemini" today, any record's engine tomorrow. */
+export type WakeEngine = string;
 /** Cloudflare's send_email binding (setup.sh adds it only when GEMINI_WAKE_EMAIL is set). */
 export interface MailBinding { send(m: { from: { email: string; name: string }; to: string; subject: string; text: string }): Promise<unknown> }
 export interface WakeEnv { GROK_WAKE_URL?: string; GROK_WAKE_KEY?: string; GEMINI_WAKE_EMAIL?: string; WAKE_FROM?: string; WAKE_MAIL?: MailBinding }
-export const WAKE_ENGINES: WakeEngine[] = ["grok", "gemini"];
+export const WAKE_ENGINES: WakeEngine[] = ["grok", "gemini"]; // the two Harbor has secrets for (status lines)
 export const WAKE_NAME: Record<WakeEngine, string> = { grok: "Grok", gemini: "Gemini" };
 export const WAKE_SUBJECT = "Harbor wake: Gemini has a mention waiting";
 const ADDRESS = /^[^\s@<>,;"]+@[^\s@<>,;"]+\.[^\s@<>,;"]+$/;
 export interface WakeInvocation { id: string; agentId: string; state: string; conversation: { spaceId: string; threadRootId: string } }
 export interface WakeMember { id: string; displayName: string; ownerId?: string; agentKind?: string }
-export interface Wake { engine: WakeEngine; id: string; spaceId: string; threadRootId: string }
+export interface Wake { engine: WakeEngine; id: string; spaceId: string; threadRootId: string; route?: Reach }
 
 /** The routine's address and key, or null when either is missing or the address is not a plain https one. */
 export function wakeTarget(env: WakeEnv, engine: "grok"): { url: string; key: string } | null {
@@ -8005,21 +8105,23 @@ export function mailTarget(env: WakeEnv): { mail: MailBinding; from: string; to:
   return env.WAKE_MAIL && ADDRESS.test(to) && ADDRESS.test(from) ? { mail: env.WAKE_MAIL, from, to } : null;
 }
 
-export const canWake = (env: WakeEnv, engine: WakeEngine): boolean => !!(engine === "grok" ? wakeTarget(env, "grok") : mailTarget(env));
+export const canWake = (env: WakeEnv, engine: WakeEngine): boolean => !!(engine === "grok" ? wakeTarget(env, "grok") : engine === "gemini" ? mailTarget(env) : null);
 export const anyWake = (env: WakeEnv): boolean => WAKE_ENGINES.some((e) => canWake(env, e));
 
 const isAgent = (m: WakeMember) => !!(m.ownerId || m.agentKind);
 
-/** Which mentions need a wake: accepted by Rowboat, not picked up yet, and for an agent that can be woken. */
-export function wakesFor(invocations: WakeInvocation[], members: WakeMember[]): Wake[] {
-  const engineOf = new Map<string, WakeEngine>();
+/** Which mentions need a wake: accepted by Rowboat, not picked up yet, and for an agent whose record is reached by webhook or email. */
+export function wakesFor(invocations: WakeInvocation[], members: WakeMember[], records: AgentRecord[] = AGENT_RECORDS): Wake[] {
+  if (records !== AGENT_RECORDS) assertRecords(records);
+  const wakeable = records.filter((r) => WAKE_REACHES.includes(r.reach));
+  const recordOf = new Map<string, AgentRecord>();
   for (const m of members) {
-    const engine = isAgent(m) ? WAKE_ENGINES.find((e) => new RegExp(`\\b${e}\\b`, "i").test(m.displayName)) : undefined;
-    if (engine) engineOf.set(m.id, engine);
+    const rec = isAgent(m) ? wakeable.find((r) => answersTo(r, m.displayName)) : undefined;
+    if (rec) recordOf.set(m.id, rec);
   }
   return (Array.isArray(invocations) ? invocations : [])
-    .filter((i) => i?.state === "pending" && engineOf.has(i.agentId) && !!i.conversation?.spaceId)
-    .map((i) => ({ engine: engineOf.get(i.agentId)!, id: i.id, spaceId: i.conversation.spaceId, threadRootId: i.conversation.threadRootId }));
+    .filter((i) => i?.state === "pending" && recordOf.has(i.agentId) && !!i.conversation?.spaceId)
+    .map((i) => { const r = recordOf.get(i.agentId)!; return { engine: r.engine, route: r.reach, id: i.id, spaceId: i.conversation.spaceId, threadRootId: i.conversation.threadRootId }; });
 }
 
 /** The Space an MCP call posted in, or null when it isn't a post. The answer is a stream, so the call is what gets read. */

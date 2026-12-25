@@ -13,17 +13,20 @@
  * queue (src/inbox.ts, kind "mention"), so a failed wake waits, tries again, and ends in an alert.
  */
 
-export type WakeEngine = "grok" | "gemini";
+import { AGENT_RECORDS, WAKE_REACHES, answersTo, assertRecords, type AgentRecord, type Reach } from "./agent-records";
+
+/** An engine name from an agent record: "grok" and "gemini" today, any record's engine tomorrow. */
+export type WakeEngine = string;
 /** Cloudflare's send_email binding (setup.sh adds it only when GEMINI_WAKE_EMAIL is set). */
 export interface MailBinding { send(m: { from: { email: string; name: string }; to: string; subject: string; text: string }): Promise<unknown> }
 export interface WakeEnv { GROK_WAKE_URL?: string; GROK_WAKE_KEY?: string; GEMINI_WAKE_EMAIL?: string; WAKE_FROM?: string; WAKE_MAIL?: MailBinding }
-export const WAKE_ENGINES: WakeEngine[] = ["grok", "gemini"];
+export const WAKE_ENGINES: WakeEngine[] = ["grok", "gemini"]; // the two Harbor has secrets for (status lines)
 export const WAKE_NAME: Record<WakeEngine, string> = { grok: "Grok", gemini: "Gemini" };
 export const WAKE_SUBJECT = "Harbor wake: Gemini has a mention waiting";
 const ADDRESS = /^[^\s@<>,;"]+@[^\s@<>,;"]+\.[^\s@<>,;"]+$/;
 export interface WakeInvocation { id: string; agentId: string; state: string; conversation: { spaceId: string; threadRootId: string } }
 export interface WakeMember { id: string; displayName: string; ownerId?: string; agentKind?: string }
-export interface Wake { engine: WakeEngine; id: string; spaceId: string; threadRootId: string }
+export interface Wake { engine: WakeEngine; id: string; spaceId: string; threadRootId: string; route?: Reach }
 
 /** The routine's address and key, or null when either is missing or the address is not a plain https one. */
 export function wakeTarget(env: WakeEnv, engine: "grok"): { url: string; key: string } | null {
@@ -43,21 +46,23 @@ export function mailTarget(env: WakeEnv): { mail: MailBinding; from: string; to:
   return env.WAKE_MAIL && ADDRESS.test(to) && ADDRESS.test(from) ? { mail: env.WAKE_MAIL, from, to } : null;
 }
 
-export const canWake = (env: WakeEnv, engine: WakeEngine): boolean => !!(engine === "grok" ? wakeTarget(env, "grok") : mailTarget(env));
+export const canWake = (env: WakeEnv, engine: WakeEngine): boolean => !!(engine === "grok" ? wakeTarget(env, "grok") : engine === "gemini" ? mailTarget(env) : null);
 export const anyWake = (env: WakeEnv): boolean => WAKE_ENGINES.some((e) => canWake(env, e));
 
 const isAgent = (m: WakeMember) => !!(m.ownerId || m.agentKind);
 
-/** Which mentions need a wake: accepted by Rowboat, not picked up yet, and for an agent that can be woken. */
-export function wakesFor(invocations: WakeInvocation[], members: WakeMember[]): Wake[] {
-  const engineOf = new Map<string, WakeEngine>();
+/** Which mentions need a wake: accepted by Rowboat, not picked up yet, and for an agent whose record is reached by webhook or email. */
+export function wakesFor(invocations: WakeInvocation[], members: WakeMember[], records: AgentRecord[] = AGENT_RECORDS): Wake[] {
+  if (records !== AGENT_RECORDS) assertRecords(records);
+  const wakeable = records.filter((r) => WAKE_REACHES.includes(r.reach));
+  const recordOf = new Map<string, AgentRecord>();
   for (const m of members) {
-    const engine = isAgent(m) ? WAKE_ENGINES.find((e) => new RegExp(`\\b${e}\\b`, "i").test(m.displayName)) : undefined;
-    if (engine) engineOf.set(m.id, engine);
+    const rec = isAgent(m) ? wakeable.find((r) => answersTo(r, m.displayName)) : undefined;
+    if (rec) recordOf.set(m.id, rec);
   }
   return (Array.isArray(invocations) ? invocations : [])
-    .filter((i) => i?.state === "pending" && engineOf.has(i.agentId) && !!i.conversation?.spaceId)
-    .map((i) => ({ engine: engineOf.get(i.agentId)!, id: i.id, spaceId: i.conversation.spaceId, threadRootId: i.conversation.threadRootId }));
+    .filter((i) => i?.state === "pending" && recordOf.has(i.agentId) && !!i.conversation?.spaceId)
+    .map((i) => { const r = recordOf.get(i.agentId)!; return { engine: r.engine, route: r.reach, id: i.id, spaceId: i.conversation.spaceId, threadRootId: i.conversation.threadRootId }; });
 }
 
 /** The Space an MCP call posted in, or null when it isn't a post. The answer is a stream, so the call is what gets read. */

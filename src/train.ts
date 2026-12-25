@@ -9,6 +9,8 @@
  * IntakeBrain (src/intake.ts) makes the calls and keeps the once-per-issue record.
  */
 
+import { AGENT_RECORDS, assertRecords, type AgentRecord } from "./agent-records";
+
 export type TrainEngine = "grok" | "gemini";
 
 export interface TrainIssue { number: number; title: string; url: string }
@@ -37,9 +39,16 @@ export function trainEngine(payload: Record<string, any>): { engine: TrainEngine
  * The agent member that builds for an engine: a member whose name contains it (never a person). Gemini has two seats. The
  * Gemini app researches and answers but can't open a repo (23 Dec, #158), so builds go to the Antigravity member when there is one.
  */
-export function engineMember(members: TrainMember[], engine: TrainEngine): TrainMember | null {
-  const named = (name: string) => members.find((m) => m.kind !== "person" && m.kind !== "human" && m.displayName.toLowerCase().includes(name)) ?? null;
-  return (engine === "gemini" ? named("antigravity") : null) ?? named(engine);
+export function engineMember(members: TrainMember[], engine: string, records: AgentRecord[] = AGENT_RECORDS): TrainMember | null {
+  if (records !== AGENT_RECORDS) assertRecords(records);
+  const mine = records.filter((r) => r.engine === engine);
+  mine.sort((a, b) => Number(!!b.work?.includes("code")) - Number(!!a.work?.includes("code"))); // the one that takes code first
+  const agents = members.filter((m) => m.kind !== "person" && m.kind !== "human");
+  for (const r of mine) {
+    const hit = agents.find((m) => r.names.some((n) => m.displayName.toLowerCase().includes(n.trim().toLowerCase())));
+    if (hit) return hit;
+  }
+  return null;
 }
 
 /**
