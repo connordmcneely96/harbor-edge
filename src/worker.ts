@@ -33,6 +33,8 @@ import { versionRoute } from "./_edge/version";
 import { anyWake, mcpPostSpace, type WakeInvocation, type MailBinding } from "./wake";
 import { DOOR_PREFIX, doorKey, doorProbeResponse, doorReplies, doorRequest, doorResponse, finishAnswered, isDoorDiscovery } from "./door";
 import { agentOf, intakeOf } from "./tenant";
+import { buildCatalog } from "./catalog";
+import { tokenVar } from "./mcp";
 
 export { AgentBrain, IntakeBrain, OrbitContainer, OpenWebUIContainer };
 
@@ -260,6 +262,10 @@ const worker = {
     if (url.pathname === "/api/v1/bridge" && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return bridgeRoute(request, env, url);
     }
+    // 255 (647Y): the tool catalog, same sign-in and same allowed origin as the bridge. Read-only.
+    if (url.pathname === "/api/v1/catalog" && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
+      return catalogRoute(request, env, url);
+    }
 
     if (url.hostname === env.APEX_DOMAIN) {
       const notAllowed = validateMethod(url.pathname, request.method);
@@ -392,17 +398,37 @@ export function bridgeAuthHeaders(request: Request): Record<string, string> {
   return h;
 }
 
-async function bridgeRoute(request: Request, env: Env, url: URL): Promise<Response> {
-  const cors = bridgeCors(env, request.headers.get("Origin"));
-  if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...cors, "Access-Control-Allow-Methods": "GET", "Access-Control-Max-Age": "600" } });
-  if (request.method !== "GET") return Response.json({ error: "read-only" }, { status: 405, headers: { ...cors, Allow: "GET" } });
+/** The signed-in member behind a request, asked of Rowboat's /v1/me; null when signed out. */
+async function memberOf(request: Request, env: Env, url: URL): Promise<{ id?: string; displayName?: string } | null> {
   const me = new URL("/v1/me", url);
   // Rowboat honours its session cookie only alongside an Origin it trusts (HARBOR_WEB_ORIGINS), so pass that on too.
   const who = await proxyToHarbor(new Request(me, { headers: bridgeAuthHeaders(request) }), env, me).catch(() => null);
   const member = who?.ok ? ((await who.json().catch(() => null)) as { member?: { id?: string; displayName?: string } } | null)?.member : undefined;
-  if (!member?.id) return Response.json({ error: "signed out", signIn: env.WEB_DOMAIN ? `https://${env.WEB_DOMAIN}/` : null }, { status: 401, headers: { ...cors, "Cache-Control": "no-store" } });
+  return member?.id ? member : null;
+}
+
+const signedOut = (env: Env, cors: Record<string, string>) =>
+  Response.json({ error: "signed out", signIn: env.WEB_DOMAIN ? `https://${env.WEB_DOMAIN}/` : null }, { status: 401, headers: { ...cors, "Cache-Control": "no-store" } });
+
+async function bridgeRoute(request: Request, env: Env, url: URL): Promise<Response> {
+  const cors = bridgeCors(env, request.headers.get("Origin"));
+  if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...cors, "Access-Control-Allow-Methods": "GET", "Access-Control-Max-Age": "600" } });
+  if (request.method !== "GET") return Response.json({ error: "read-only" }, { status: 405, headers: { ...cors, Allow: "GET" } });
+  const member = await memberOf(request, env, url);
+  if (!member) return signedOut(env, cors);
   const data = (await intakeOf(env).bridge()) as Record<string, unknown>;
   return Response.json({ ...data, you: member.displayName ?? null }, { headers: { ...cors, "Cache-Control": "private, no-store" } });
+}
+
+/** GET /api/v1/catalog: every tool Harbor has, built from the repo's own lists. No secret, key or token in the answer. */
+async function catalogRoute(request: Request, env: Env, url: URL): Promise<Response> {
+  const cors = bridgeCors(env, request.headers.get("Origin"));
+  if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...cors, "Access-Control-Allow-Methods": "GET", "Access-Control-Max-Age": "600" } });
+  if (request.method !== "GET") return Response.json({ error: "read-only" }, { status: 405, headers: { ...cors, Allow: "GET" } });
+  if (!(await memberOf(request, env, url))) return signedOut(env, cors);
+  // The gate's records live in the LLD Agent's own storage and are not read here yet, so no server is shown as approved.
+  const catalog = await buildCatalog({ servers: env.MCP_SERVERS, token: (n) => (env as unknown as Record<string, string | undefined>)[tokenVar(n)] });
+  return Response.json(catalog, { headers: { ...cors, "Cache-Control": "private, no-store" } });
 }
 
 // ── GitHub webhook (630T) ───────────────────────────────────────────────────

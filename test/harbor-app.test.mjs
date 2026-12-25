@@ -7,13 +7,14 @@ import { join } from "node:path";
 import { appConfig, installApp } from "../web-theme/apply.mjs";
 import { nextEvents, blockedLine, waitedLine } from "../harbor-app/app.js";
 import { bridgeCors } from "../src/worker.ts";
+import { groupEntries } from "../harbor-app/catalog.js";
 
 describe("Harbor app install", () => {
   test("lands at /harbor/ with its config", () => {
     const dist = mkdtempSync(join(tmpdir(), "dist-"));
     const msg = installApp(dist, { APEX_DOMAIN: "spaces.example.com", AGENT_ORG: "lld-team" });
     assert.match(msg, /installed at \/harbor\//);
-    for (const f of ["index.html", "app.js", "chat.js", "files.js", "station.js", "session.js", "app.css", "manifest.webmanifest", "config.js"]) assert.ok(existsSync(join(dist, "harbor", f)), f);
+    for (const f of ["index.html", "app.js", "chat.js", "files.js", "station.js", "catalog.js", "session.js", "app.css", "manifest.webmanifest", "config.js"]) assert.ok(existsSync(join(dist, "harbor", f)), f);
     assert.equal(readFileSync(join(dist, "harbor", "config.js"), "utf8"), 'window.HARBOR = {"api":"https://lld-team.spaces.example.com","apex":"https://spaces.example.com","org":"lld-team"};\n');
   });
   test("refuses odd config values", () => {
@@ -600,5 +601,23 @@ describe("Station-lite map (T14, runway 34)", () => {
     const reduced = css.slice(css.lastIndexOf("@media (prefers-reduced-motion:reduce)"));
     assert.match(reduced, /\.station-live\{animation:none\}/);
     assert.doesNotMatch(css, /#station[^{]*\{/);
+  });
+});
+
+describe("Tool catalog screen (255)", () => {
+  const e = (kind, name, extra = {}) => ({ kind, name, maker: "m", description: "d", can: "c", pays: "p", license: "l", state: { label: "Listed" }, ...extra });
+  test("grouped by kind in a fixed order, and the search box narrows by name or maker", () => {
+    const all = [e("agent", "Claude"), e("skill", "harbor-ship"), e("mcp", "grokbot", { maker: "Served from mcp.grokbot.dev" })];
+    assert.deepEqual(groupEntries(all, "").map((g) => g.kind), ["mcp", "skill", "agent"]);
+    assert.deepEqual(groupEntries(all, "GROKBOT").flatMap((g) => g.entries.map((x) => x.name)), ["grokbot"]);
+    assert.deepEqual(groupEntries(all, "zzz"), []);
+  });
+  test("opens from the Agents tab: no new tab, a 44px link, a 44px search box", () => {
+    const html = readFileSync(new URL("../harbor-app/index.html", import.meta.url), "utf8");
+    assert.equal((html.match(/data-tab="/g) || []).length, 5);
+    assert.doesNotMatch(html, /data-tab="catalog"/);
+    const css = readFileSync(new URL("../harbor-app/app.css", import.meta.url), "utf8");
+    assert.match(css, /\.catalog-link\{[^}]*min-height:44px/);
+    assert.match(css, /\.catalog-search\{[^}]*min-height:44px/);
   });
 });

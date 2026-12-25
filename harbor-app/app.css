@@ -227,3 +227,21 @@ a.station-detail:hover,a.station-detail:focus-visible{border-color:var(--glow)}
 .station-live{animation:station-pulse 2.4s ease-in-out infinite}
 @keyframes station-pulse{50%{opacity:.45}}
 @media (prefers-reduced-motion:reduce){.station-live{animation:none}}
+
+/* Tool catalog (255 / 647Y): opens from the Agents tab. Harbor colors, 44px touch targets. */
+.catalog-link{position:fixed;right:14px;bottom:calc(76px + env(safe-area-inset-bottom));z-index:21;display:inline-grid;place-items:center;min-height:44px;min-width:44px;padding:0 16px;border-radius:22px;background:var(--signal);color:var(--on-signal);font:600 13px var(--sans);text-decoration:none}
+.catalog-link[hidden]{display:none}
+.catalog-search{width:100%;min-height:44px;background:var(--surface);border:1px solid var(--line-strong);border-radius:10px;color:var(--ink);font:inherit;font-size:16px;padding:10px 12px}
+.catalog-search::placeholder{color:var(--muted)}
+.catalog-group h2{font:800 15px var(--display);letter-spacing:.08em;color:var(--muted);margin:14px 0 6px}
+.catalog-card{padding:12px;margin:0 0 8px;overflow-wrap:anywhere}
+.catalog-card h3{margin:0 0 4px;font:600 16px var(--sans)}
+.catalog-card dl{margin:8px 0 0;display:grid;grid-template-columns:auto 1fr;gap:2px 10px;font-size:13px}
+.catalog-card dt{color:var(--muted)}
+.catalog-card dd{margin:0}
+.catalog-card p{margin:0;font-size:14px}
+.catalog-state{display:inline-block;margin-top:6px;padding:2px 10px;border-radius:12px;border:1px solid var(--line-strong);font:500 12px var(--mono);color:var(--ink)}
+.catalog-state.approved{border-color:var(--brand);color:var(--brand)}
+.catalog-state.not-reached,.catalog-state.off{border-color:var(--signal);color:var(--signal)}
+.catalog-state.not-checked{border-color:var(--lamp);color:var(--lamp)}
+#catalog.screen:not([hidden]){display:flex;flex-direction:column;min-height:100dvh}

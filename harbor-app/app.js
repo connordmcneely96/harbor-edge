@@ -7,6 +7,7 @@ import { mintSession } from "./session.js";
 import { createChat, chatHref, parseChatHash } from "./chat.js";
 import { createFiles, parseFilesHash } from "./files.js";
 import { renderStation } from "./station.js";
+import { createCatalog } from "./catalog.js";
 
 const CFG = (typeof window !== "undefined" && window.HARBOR) || {};
 const $ = (id) => document.getElementById(id);
@@ -264,8 +265,8 @@ function wireBoard() {
 
 // ── Harbor shell (638O): Bridge is native; the other tabs show Rowboat's own screens in the frame. ──────────
 export const TABS = ["bridge", "builds", "spaces", "activity", "agents", "browse"];
-const NATIVE = { bridge: "app", builds: "builds", chat: "chat", files: "files" };
-let chat = null, files = null, lastChat = null;
+const NATIVE = { bridge: "app", builds: "builds", chat: "chat", files: "files", catalog: "catalog" };
+let chat = null, files = null, catalog = null, lastChat = null;
 
 /** "#/activity" → { tab, path }. Only paths inside this org are ever framed; anything else falls back to the Bridge. */
 export function resolveRoute(hash, org) {
@@ -289,7 +290,8 @@ export function resolveRoute(hash, org) {
 function route() {
   const thread = parseChatHash(location.hash);
   const filesView = !thread ? parseFilesHash(location.hash) : null;
-  const { tab, path } = thread ? { tab: "chat", path: null } : filesView ? { tab: "files", path: null } : resolveRoute(location.hash, CFG.org);
+  const catalogView = !thread && !filesView && location.hash === "#/catalog";
+  const { tab, path } = thread ? { tab: "chat", path: null } : filesView ? { tab: "files", path: null } : catalogView ? { tab: "catalog", path: null } : resolveRoute(location.hash, CFG.org);
   if (thread) lastChat = thread;
   if (chat) { if (thread) { scrollTo(0, 0); chat.open(thread); } else chat.close(); }
   if (files) {
@@ -299,10 +301,13 @@ function route() {
       files.open(filesView.space, back);
     } else files.close();
   }
-  for (const a of document.querySelectorAll(".tabs a")) { if (a.dataset.tab === tab) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); }
+  if (catalog) { if (catalogView) { scrollTo(0, 0); catalog.open(); } else catalog.close(); }
+  const lit = tab === "catalog" ? "agents" : tab; // the catalog opens from the Agents tab: no tab of its own
+  $("catalog-link").hidden = tab !== "agents";
+  for (const a of document.querySelectorAll(".tabs a")) { if (a.dataset.tab === lit) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); }
   const frame = $("frame");
   for (const [t, id] of Object.entries(NATIVE)) $(id).hidden = t !== tab;
-  if (NATIVE[tab]) { frame.hidden = true; if (tab !== "chat" && tab !== "files") load(); return; }
+  if (NATIVE[tab]) { frame.hidden = true; if (tab !== "chat" && tab !== "files" && tab !== "catalog") load(); return; }
   if (frame.dataset.path !== path) { $("loadbar").hidden = false; frame.src = path; frame.dataset.path = path; }
   frame.hidden = false;
 }
@@ -319,7 +324,7 @@ export function tuckRailOnPhone(width, storage) {
 /** Tapping the tab you're already on goes back to its start: top of a native screen, the tab's own page in the frame. */
 function retap(e) {
   const a = e.target.closest(".tabs a");
-  if (!a || a.getAttribute("aria-current") !== "page") return;
+  if (!a || a.getAttribute("aria-current") !== "page" || location.hash === "#/catalog") return;
   e.preventDefault();
   const tab = a.dataset.tab;
   if (NATIVE[tab]) { scrollTo({ top: 0, behavior: "smooth" }); if (tab === "builds") $("board").scrollTo({ left: 0, behavior: "smooth" }); return; }
@@ -359,6 +364,7 @@ if (typeof document !== "undefined" && document.getElementById("app")) {
   if (CFG.api && CFG.apex && CFG.org) {
     chat = createChat({ api: CFG.api, apex: CFG.apex, org: CFG.org, $ }); chat.init();
     files = createFiles({ api: CFG.api, apex: CFG.apex, org: CFG.org, $ }); files.init();
+    catalog = createCatalog({ api: CFG.api, apex: CFG.apex, $ }); catalog.init();
   }
   document.querySelector(".tabs").addEventListener("click", retap);
   $("frame").addEventListener("load", () => { $("loadbar").hidden = true; });
