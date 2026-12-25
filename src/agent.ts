@@ -34,7 +34,7 @@ import type { Env } from "./worker";
 import { BudgetError, extractJson, route, workersAI } from "./models";
 import type { IntakeBrain } from "./intake";
 import { callTool, checkPlan, listGated, mcpIntent, mcpServers, tokenVar, type McpServer } from "./mcp";
-import { LISTING_START, approveTool, checkTool, gateFor, gateStatus, toolGateIntent, turnOff } from "./tool-gate";
+import { LISTING_START, approveTool, checkTool, gateFor, gateStates, gateStatus, toolGateIntent, turnOff } from "./tool-gate";
 import { renderSkill, renderSkills, skillsIntent } from "./skills";
 import { appSend, orbitMcpUrl, type AppsEnv } from "./apps";
 import { intakeOf } from "./tenant";
@@ -621,6 +621,11 @@ export class AgentBrain extends DurableObject<Env> {
         ? await checkTool(store, srv.name, thread, listing, alert)
         : await approveTool(store, srv.name, thread, listing, { name: name!, kind: "person" }, alert, Date.now());
     } catch (err) { return `🔴 ${String((err as Error).message ?? err).slice(0, 200)}`; }
+  }
+
+  /** For the tool catalog screen: what a person decided about each server. Reads only. */
+  async toolGateStates(servers: string[]): Promise<Record<string, "approved" | "changed" | "revoked" | "none">> {
+    return gateStates(this.ctx.storage, servers);
   }
 
   private mayResume(memberId: string, name: string): boolean {

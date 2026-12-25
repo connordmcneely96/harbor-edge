@@ -182,6 +182,20 @@
   <ol class="rows" id="files-list" aria-live="polite"></ol>
 </main>
 
+<main class="screen" id="catalog" hidden aria-labelledby="h-catalog">
+  <header class="glass chat-head">
+    <a class="btn-ghost" href="#/agents">Back</a>
+    <h1 id="h-catalog">Tool catalog</h1>
+  </header>
+  <p class="hint">Every tool Harbor has today. Read only: nothing here turns anything on or off yet.</p>
+  <label class="sr" for="catalog-search">Search tools</label>
+  <input class="catalog-search" id="catalog-search" type="search" placeholder="Search by name, maker or what it does" autocomplete="off">
+  <p class="hint" id="catalog-status" role="status"></p>
+  <div id="catalog-list"></div>
+</main>
+
+<a class="catalog-link" id="catalog-link" href="#/catalog" hidden>Tool catalog</a>
+
 <div class="gate" id="gate" hidden>
   <div class="glass gate-card">
     <h2>Sign in through Rowboat</h2>
