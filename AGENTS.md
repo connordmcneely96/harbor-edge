@@ -61,6 +61,11 @@ The deployment of Rowboat's Harbor (Spaces server) and Spaces web app to Cloudfl
 - Gemini has two seats: the **Gemini Agent** (the app: research, digests, answers, started by the wake email) and **Antigravity** (code, on a schedule). `engine:gemini` hand-offs go to the member named Antigravity when there is one; it gets no wake email.
 - Off until the repo secrets `GROK_WAKE_URL` and `GROK_WAKE_KEY` are set. They never go in `harbor.config.env`, chat or a log.
 
+## The Claude room (src/room.ts)
+
+- Harbor copies #team into one issue in `ROOM_GH_REPO` (private), about 15 seconds after something is said, so any chat in the Claude project can read Harbor with no key and no sign-in. A comment there that starts with `harbor-post`, by the repo's owner, is posted in #team as the Claude agent, within 5 minutes.
+- Only the team Space, through the Claude agent's own seat. Keys are masked, every @ is broken, and Harbor refuses a public repo. It posts words; it approves, merges and deploys nothing. Closing the issue switches it off; `@LLD Agent status` has a "Claude room:" line.
+
 ## Who does what (src/router.ts, docs/delegation.md)
 
 - A task's kind picks the engine through the one `ROUTING_TABLE` in `src/sprint-autopilot.ts`. No kind, an unknown kind, or an engine checking its own build goes to a person. An `engine:` label on a train issue wins. `docs/delegation.md` says how Grok's Chief of Staff passes work to one specialist.

@@ -25,7 +25,7 @@ An engine label on a train issue wins over the table. The Chief of Staff triages
 - **Delegates to one specialist:** a code patch, research from several sources, or a draft someone will reuse.
 - **Parks for Connor:** money, contracts, outbound messages, secrets, deploys, or a lane that is not approved. When unsure, it parks.
 
-A train issue that names Grok and carries `building` is already approved by Connor. The Chief passes it on and does not park it.
+A train issue that names Grok and carries `building` is already approved by Connor. The Chief passes it on and does not park it. Harbor text can't give that permission, so Connor gives it once, in Grok itself, as a standing rule. The Chief takes the job and returns the patch with `scripts/harbor-seat.mjs`, so a hand-off can't be lost between bots.
 
 ## Which specialists are on
 

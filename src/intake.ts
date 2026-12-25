@@ -50,8 +50,9 @@ import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } fro
 import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
+import { mayPost, parseRoomPost, renderRoom, ROOM_TITLE, roomTarget, type RoomComment, type RoomMember, type RoomMessage } from "./room";
 import { anyWake, canWake, mailTarget, sendWake, sendWakeMail, WAKE_ENGINES, WAKE_NAME, wakeTarget, wakesFor, type Wake, type WakeEngine, type WakeInvocation, type WakeMember } from "./wake";
-import { engineMember, handoffBlock, trainEngine, trainKey, trainPost, type TrainMember } from "./train";
+import { engineMember, handoffBlock, mentionToken, trainEngine, trainKey, trainPost, type TrainMember } from "./train";
 import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
 import type { Env } from "./worker";
@@ -562,12 +563,13 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.ctx.storage.put("jobs", []);
     // 640B: a hub recheck runs on its own and never starts an intake run.
     if (queued.includes("hub")) await this.hubSweep().catch((err) => console.error(JSON.stringify({ msg: "hub sweep failed", error: String(err).slice(0, 200) })));
+    if (queued.includes("room")) await this.roomCopy().catch((err) => this.roomFailed(err));
     // 640T: sprint autopilot may run alone (dispatcher check) or after daily/weekly.
     if (queued.includes("autopilot") && !queued.some((j) => j === "daily" || j === "weekly")) {
       await this.autopilotSweep().catch((err) => console.error(JSON.stringify({ msg: "autopilot sweep failed", error: String(err).slice(0, 200) })));
     }
     if (this.env.INTAKE_GH_TOKEN) await this.stallSweep().catch((err) => console.error(JSON.stringify({ msg: "stall sweep failed", error: String(err).slice(0, 200) })));
-    const jobs = queued.filter((j) => j !== "hub" && j !== "autopilot" && j !== "inbox");
+    const jobs = queued.filter((j) => j !== "hub" && j !== "autopilot" && j !== "inbox" && j !== "room");
     if (!jobs.length) return;
     const paused = await this.paused();
     if (paused) {
@@ -2673,6 +2675,7 @@ export class IntakeBrain extends DurableObject<Env> {
       await this.lastActivityLine(),
       await this.hubLine(),
       await this.wakeLine(),
+      await this.roomLine(),
       autopilotStatusLine(
         (await this.ctx.storage.get<PlanningRound>("autopilot:round")) ?? null,
         (await this.ctx.storage.get<{ at: string; outcome: string }>("autopilot:last")) ?? null,
@@ -2855,6 +2858,7 @@ export class IntakeBrain extends DurableObject<Env> {
       this.ctx.storage.sql.exec("DELETE FROM deliveries WHERE at < ?", Date.now() - 7 * 86_400_000);
     }
     const repo = String(payload.repository?.full_name ?? "");
+    if (event === "issue_comment" && this.roomOn() && repo.toLowerCase() === this.env.ROOM_GH_REPO!.toLowerCase()) await this.roomRead().catch((err) => this.roomFailed(err));
     if (!this.buildRepos().includes(repo)) return "other repo";
 
     // T13: Harbor's alarm can sleep for a day, but the dispatcher's run ends here twice an hour, so the stall check rides on that.
@@ -3071,7 +3075,10 @@ export class IntakeBrain extends DurableObject<Env> {
       await this.ctx.storage.put(this.wakeKey(wake.engine), { at: new Date().toISOString(), outcome: `failed: ${why}`.slice(0, 160) });
       await this.alert({ level: "high", title: `Harbor couldn't wake ${name}`, body: `A mention is waiting for ${name}: ${why}. Tell ${name} to check Harbor, then fix ${wake.engine === "gemini" ? "the wake email" : "the routine"}.`, url: this.threadLink(wake.spaceId, wake.threadRootId) });
     });
-    for (const kind of ["train", "mention"] as const) {
+    await drain(sql, "room", crypto.randomUUID(), (row: InboxRow) => this.roomPost(JSON.parse(row.payload) as { id: number; body: string }), () => Date.now(), async (row, why) => {
+      await this.roomNote(`comment ${row.key}: not posted, ${why}`);
+    });
+    for (const kind of ["train", "mention", "room"] as const) {
       const { open, nextAt } = openCount(sql, kind);
       if (!open || nextAt === null) continue;
       const at = Math.max(nextAt, Date.now() + 1_000), cur = await this.ctx.storage.getAlarm();
@@ -3099,6 +3106,105 @@ export class IntakeBrain extends DurableObject<Env> {
     if (!anyWake(this.env)) return 0;
     const { invocations } = (await this.harbor("GET", `/v1/spaces/${encodeURIComponent(spaceId)}/invocations`)) as { invocations: WakeInvocation[] };
     return this.wakeFor(invocations);
+  }
+
+  // ── The Claude room (src/room.ts): #team copied to one private issue, and comments there posted as the Claude agent ──
+
+  private roomOn(): boolean {
+    return !!(this.env.ROOM_GH_REPO?.trim() && this.env.HUB_AGENT_KEY_CLAUDE && this.env.INTAKE_GH_TOKEN);
+  }
+
+  /** Something was said in Harbor: copy it soon. A burst of messages is one copy. */
+  async roomKick(): Promise<void> {
+    if (!this.roomOn()) return;
+    const jobs = new Set((await this.ctx.storage.get<string[]>("jobs")) ?? []);
+    if (jobs.has("room")) return;
+    jobs.add("room");
+    await this.ctx.storage.put("jobs", [...jobs]);
+    const at = Date.now() + 15_000, cur = await this.ctx.storage.getAlarm();
+    if (cur === null || cur > at) await this.ctx.storage.setAlarm(at);
+  }
+
+  private async roomFailed(err: unknown): Promise<void> {
+    const why = String(err).replace(/^Error: /, "").slice(0, 160);
+    console.error(JSON.stringify({ msg: "room failed", error: why }));
+    await this.ctx.storage.put("room:last", { at: new Date().toISOString(), outcome: `failed: ${why}` });
+  }
+
+  /** The open room issue, made on first use. Null when a person closed it. Throws unless the repo is private right now. */
+  private async roomIssue(body: string): Promise<{ number: number; made: boolean } | null> {
+    const repo = this.env.ROOM_GH_REPO!.trim();
+    const info = (await this.gh("GET", `/repos/${repo}`)) as { private?: boolean };
+    if (info.private !== true) throw new Error("ROOM_GH_REPO is not a private repo, so nothing was copied");
+    const known = await this.ctx.storage.get<number>("room:issue");
+    if (known) return ((await this.gh("GET", `/repos/${repo}/issues/${known}`)) as { state?: string }).state === "open" ? { number: known, made: false } : null;
+    const made = (await this.gh("POST", `/repos/${repo}/issues`, { title: ROOM_TITLE, body })) as { number: number };
+    await this.ctx.storage.put("room:issue", made.number);
+    return { number: made.number, made: true };
+  }
+
+  async roomCopy(): Promise<void> {
+    if (!this.roomOn()) return;
+    const key = this.env.HUB_AGENT_KEY_CLAUDE!.trim(); // the Claude agent's seat: it sees what that agent may see
+    const space = await this.digestSpace();
+    const { messages } = (await this.harbor("GET", `/v1/spaces/${space}/stream?limit=150&replies=true`, undefined, key)) as { messages: RoomMessage[] };
+    const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: RoomMember[] };
+    const status = await this.statusLine().catch(() => "not available");
+    const notes = (await this.ctx.storage.get<string[]>("room:notes")) ?? [];
+    const body = renderRoom({ messages, members, status, notes, at: new Date().toISOString() });
+    const room = await this.roomIssue(body);
+    if (!room) return void (await this.ctx.storage.put("room:last", { at: new Date().toISOString(), outcome: "off: its issue is closed" }));
+    if (!room.made) await this.gh("PATCH", `/repos/${this.env.ROOM_GH_REPO!.trim()}/issues/${room.number}`, { body });
+    await this.ctx.storage.put("room:last", { at: new Date().toISOString(), outcome: `copied to #${room.number}` });
+  }
+
+  /** New comments on the room issue. Plain GitHub reads: it never wakes the container unless there is something to post. */
+  async roomRead(): Promise<number> {
+    if (!this.roomOn() || (await this.paused())) return 0; // comments wait; resume reads them
+    const issue = await this.ctx.storage.get<number>("room:issue");
+    if (!issue) { await this.roomKick(); return 0; }
+    const repo = this.env.ROOM_GH_REPO!.trim();
+    const since = (await this.ctx.storage.get<string>("room:since")) ?? new Date(Date.now() - 3_600_000).toISOString();
+    const found = (await this.gh("GET", `/repos/${repo}/issues/${issue}/comments?since=${encodeURIComponent(since)}&per_page=100`)) as RoomComment[];
+    let n = 0;
+    for (const c of found) if (mayPost(c) && /^harbor-post\s*$/m.test((c.body ?? "").split("\n")[0] ?? "") && enqueue(this.ctx.storage.sql, "room", String(c.id), { id: c.id, body: c.body })) n++;
+    const last = found.map((c) => c.created_at ?? "").sort().at(-1);
+    if (last && last > since) await this.ctx.storage.put("room:since", last);
+    if (n) await this.drainInbox();
+    return n;
+  }
+
+  private async roomPost(c: { id: number; body: string }): Promise<void> {
+    let post, target: RoomMember | null = null;
+    const space = await this.digestSpace();
+    try {
+      post = parseRoomPost(c.body);
+      if (!post) return;
+      if (post.to) {
+        const { members } = (await this.harbor("GET", "/v1/members")) as { members: RoomMember[] };
+        target = roomTarget(members, post.to);
+        const block = handoffBlock(target as TrainMember);
+        if (block) throw new Error(block);
+      }
+    } catch (err) { // wrong for good: say so in the room, don't try again
+      return this.roomNote(`comment ${c.id}: not posted, ${String(err).replace(/^Error: /, "").slice(0, 160)}`);
+    }
+    const body = target ? `${mentionToken(target as TrainMember)} ${post.text}` : post.text;
+    const sent = (await this.harbor("POST", `/v1/spaces/${space}/messages`, { body, actingMode: "direct", ...(post.thread ? { threadRoot: post.thread } : {}) }, this.env.HUB_AGENT_KEY_CLAUDE!.trim())) as { message?: { id?: string }; invocations?: WakeInvocation[] };
+    await this.wakeFor(sent.invocations ?? []).catch(() => {}); // Harbor's own posts don't pass the gateway
+    await this.roomNote(`comment ${c.id}: posted${target ? ` to ${target.displayName}` : ""} in thread ${post.thread ?? sent.message?.id ?? "?"}`).catch(() => {}); // it is posted: a lost note must not post it twice
+  }
+
+  private async roomNote(text: string): Promise<void> {
+    const notes = (await this.ctx.storage.get<string[]>("room:notes")) ?? [];
+    await this.ctx.storage.put("room:notes", [...notes, `${new Date().toISOString().slice(0, 16)}Z ${text}`].slice(-8));
+    await this.roomKick();
+  }
+
+  private async roomLine(): Promise<string> {
+    if (!this.roomOn()) return "Claude room: off (ROOM_GH_REPO not set).";
+    const last = await this.ctx.storage.get<{ at: string; outcome: string }>("room:last");
+    return last ? `Claude room: ${last.at.slice(11, 16)}Z → ${last.outcome}.` : "Claude room: on, nothing copied yet.";
   }
 
   private wakeKey(engine: WakeEngine): string {
@@ -4133,6 +4239,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     );
     const text = await res.text();
     if (!res.ok) throw new Error(`Harbor ${method} ${path} → ${res.status} ${text.slice(0, 200)}`);
+    if (method === "POST" && path.endsWith("/messages")) await this.roomKick().catch(() => {}); // Harbor's own posts belong in the room too
     return text ? JSON.parse(text) : {};
   }
 

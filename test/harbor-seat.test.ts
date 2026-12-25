@@ -73,7 +73,7 @@ async function seat(args: string[], list: unknown[], opts: { status?: number; re
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
-  const child = spawn(process.execPath, ["scripts/harbor-seat.mjs", ...args], { env: { ...process.env, HARBOR_SEAT_URL: url, HARBOR_SEAT_KEY: "", ANTIGRAVITY_HARBOR_AGENT_KEY: "", ...(opts.keys ?? { HARBOR_SEAT_KEY: "Bearer test-key" }), NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" } });
+  const child = spawn(process.execPath, ["scripts/harbor-seat.mjs", ...args], { env: { ...process.env, HARBOR_SEAT_URL: url, HARBOR_SEAT_KEY: "", ANTIGRAVITY_HARBOR_AGENT_KEY: "", HARBOR_AGENT_KEY: "", ...(opts.keys ?? { HARBOR_SEAT_KEY: "Bearer test-key" }), NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" } });
   let out = "";
   child.stdout.on("data", (d) => (out += d));
   child.stderr.on("data", (d) => (out += d));
@@ -128,6 +128,10 @@ describe("the commands", () => {
     const none = await seat(["check"], [], { status: 401, keys: {} });
     assert.match(none.out, /no key was sent/);
     assert.equal(none.calls[0]!.auth, undefined);
+  });
+  test("Grok's Chief uses the key already on its computer", async () => {
+    const r = await seat(["check"], [], { keys: { HARBOR_AGENT_KEY: "chief" } });
+    assert.ok(r.calls.length && r.calls.every((c) => c.auth === "Bearer chief"));
   });
   test("a wrong key is explained and never printed", async () => {
     const r = await seat(["check"], [], { status: 401 });

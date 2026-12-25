@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
- * An engine's seat in Harbor, from its own cloud computer (runway 52, 67). For an engine nothing outside can start, such as
- * the Antigravity agent (Gemini's builder) in a cloud automation: it runs on a schedule and asks Harbor what is waiting.
+ * An engine's seat in Harbor, from its own cloud computer (runway 52, 67). It asks Harbor what is waiting and does one job.
+ * Antigravity (Gemini's builder) runs it on a schedule. Grok's Chief of Staff runs it when Harbor calls its routine
+ * (src/wake.ts), and hands the build to the Engineer Supervisor bot inside Grok.
  *
  *   node scripts/harbor-seat.mjs check                         who am I, and what waits (changes nothing)
  *   node scripts/harbor-seat.mjs next                          claim one job and print it, or NOTHING / BUSY
@@ -11,8 +12,8 @@
  *                                                              the same, with one patch handed to the Claude agent
  *   node scripts/harbor-seat.mjs ask <id> "One question"       needs a person; their reply comes back through `next`
  *
- * The agent key is never here, never printed, never an argument. It comes from the environment: HARBOR_SEAT_KEY, or
- * ANTIGRAVITY_HARBOR_AGENT_KEY, the name of the network secret in Antigravity. There the variable holds a stand-in, and
+ * The agent key is never here, never printed, never an argument. It comes from the environment: HARBOR_SEAT_KEY, ANTIGRAVITY_HARBOR_AGENT_KEY,
+ * the name of the network secret in Antigravity, or HARBOR_AGENT_KEY, the name on Grok's computer. In Antigravity the variable holds a stand-in, and
  * Antigravity swaps in the real key on requests to this host. curl does the sending, because it follows the machine's proxy.
  */
 import { spawnSync } from "node:child_process";
@@ -27,7 +28,7 @@ const PROTECTED = /^(?:\.github(?:\/|$)|setup\.sh$|wrangler\.toml$|harbor\.confi
 
 function call(method, path, body) {
   if (!/^https:\/\//.test(BASE) && !/^http:\/\/127\.0\.0\.1(:\d+)?$/.test(BASE)) throw new Error("HARBOR_SEAT_URL must be https");
-  const key = (process.env.HARBOR_SEAT_KEY || process.env.ANTIGRAVITY_HARBOR_AGENT_KEY || "").trim().replace(/^Bearer\s+/i, "");
+  const key = (process.env.HARBOR_SEAT_KEY || process.env.ANTIGRAVITY_HARBOR_AGENT_KEY || process.env.HARBOR_AGENT_KEY || "").trim().replace(/^Bearer\s+/i, "");
   // Everything goes through curl's config on stdin, so neither a key nor a message shows in the process list.
   const q = (s) => `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n").replace(/\r/g, "\\r").replace(/\t/g, "\\t")}"`;
   const config = [
@@ -44,7 +45,7 @@ function call(method, path, body) {
   if (status < 200 || status > 299) {
     const why = status === 401 ? (key
       ? "Harbor did not accept the key. Check the network secret: its allowed host is this host, and its value is the agent's current key (rbk_…)."
-      : "no key was sent. Name the network secret ANTIGRAVITY_HARBOR_AGENT_KEY, or set HARBOR_SEAT_KEY.") : status === 403 ? "that is not an agent's key, or the agent is not in that Space." : text.slice(0, 200);
+      : "no key was sent. Name the network secret ANTIGRAVITY_HARBOR_AGENT_KEY, HARBOR_AGENT_KEY on Grok's computer, or set HARBOR_SEAT_KEY.") : status === 403 ? "that is not an agent's key, or the agent is not in that Space." : text.slice(0, 200);
     throw new Error(`HTTP ${status} on ${path}: ${why}`);
   }
   return text ? JSON.parse(text) : {};

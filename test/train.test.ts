@@ -45,7 +45,8 @@ describe("the post", () => {
     assert.match(text, /#155/);
     assert.match(text, /T01 · Hand-off/);
     assert.match(text, /https:\/\/github\.com\/o\/r\/issues\/155/);
-    assert.match(text, /one patch back in this thread/);
+    assert.match(text, /one patch back in this thread/i);
+    assert.match(text, /approved this batch/); // Grok's Chief parks a job that doesn't say so (24 Dec)
     assert.equal(mentionToken(members[2]!), "[@Gemini](#member:a2)");
     assert.ok(!requestText(text).includes("#member:"));
   });

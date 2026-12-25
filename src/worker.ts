@@ -39,6 +39,7 @@ export { AgentBrain, IntakeBrain, OrbitContainer, OpenWebUIContainer };
 /** Must match the weekly entry in wrangler.toml [triggers]. */
 const WEEKLY_CRON = "0 1 * * 1";
 const WATCH_CRON = "*/30 * * * *";
+const ROOM_CRON = "*/5 * * * *";
 
 export interface Env {
   HARBOR: DurableObjectNamespace<HarborContainer>;
@@ -85,6 +86,8 @@ export interface Env {
   WAKE_MAIL?: MailBinding;
   /** 640B: the repo a hub build goes to by default (must be in BUILD_REPOS or be INTAKE_GH_REPO). */
   HUB_CLAUDE_REPO?: string;
+  /** The private repo whose one issue mirrors #team for Claude's project chats (src/room.ts). */
+  ROOM_GH_REPO?: string;
   /** 640U: repos whose builder reads the billing label, so an admin may pick API key there (comma-separated). */
   HUB_CLAUDE_API_BILLING?: string;
   AGENT_MODEL?: string;
@@ -316,14 +319,15 @@ const worker = {
     if (mayMention && env.AGENT_KEY && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       const posted = url.pathname !== "/mcp" ? ((await request.clone().json().catch(() => null)) as { threadRoot?: string } | null) : null;
       const wakes = anyWake(env);
-      const mcpSpace = wakes && !posted ? mcpPostSpace(await request.clone().text().catch(() => "")) : null;
+      const mcpSpace = !posted ? mcpPostSpace(await request.clone().text().catch(() => "")) : null;
       const response = await proxyToHarbor(request, env, url);
       if (response.ok) ctx.waitUntil(agentOf(env).kick().catch(() => {}));
       // 640B: the same post may have mentioned Claude, whose connector lives in IntakeBrain.
       if (response.ok && env.HUB_AGENT_KEY_CLAUDE) ctx.waitUntil(intakeOf(env).hubKick().catch(() => {}));
       // An agent mentioned here is woken in its own app (src/wake.ts). A post's answer lists who it reached; an MCP
       // answer is a stream, so intake asks Rowboat about that Space instead.
-      if (response.ok && mcpSpace) ctx.waitUntil(intakeOf(env).wakeSpace(mcpSpace).catch(() => {}));
+      if (response.ok && (posted || mcpSpace) && env.ROOM_GH_REPO) ctx.waitUntil(intakeOf(env).roomKick().catch(() => {}));
+      if (response.ok && wakes && mcpSpace) ctx.waitUntil(intakeOf(env).wakeSpace(mcpSpace).catch(() => {}));
       if (response.ok && posted) {
         const spaceId = url.pathname.split("/")[3]!;
         const answer = (await response.clone().json().catch(() => null)) as { message?: { author?: { memberId?: string } }; invocations?: WakeInvocation[] } | null;
@@ -340,6 +344,7 @@ const worker = {
   /** wrangler.toml [triggers]: the daily intake, the weekly sprint proposal (Monday 01:00 UTC) and the night watch. */
   async scheduled(event: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
     if (event.cron === WATCH_CRON) return intakeOf(env).watch();
+    if (event.cron === ROOM_CRON) return void (await intakeOf(env).roomRead());
     await intakeOf(env).schedule(event.cron === WEEKLY_CRON ? "weekly" : "daily");
   },
 } satisfies ExportedHandler<Env>;

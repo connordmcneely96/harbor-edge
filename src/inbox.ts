@@ -11,7 +11,7 @@
 /** The slice of `ctx.storage.sql` used here. */
 export interface InboxSql { exec(query: string, ...bindings: unknown[]): { toArray(): Record<string, unknown>[] } }
 
-export type InboxKind = "train" | "mention" | "merge" | "timer" | "webhook";
+export type InboxKind = "train" | "mention" | "merge" | "timer" | "webhook" | "room";
 export interface InboxRow { id: number; kind: string; key: string; payload: string; attempts: number }
 
 export const LEASE_MS = 120_000;
