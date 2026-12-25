@@ -155,3 +155,23 @@ test("the decision list keeps a private Space's cards in that Space, and hides o
   assert.deepEqual((await b.decisions("team")).map((d: { title: string }) => d.title), ["card a"]);
   assert.deepEqual((await b.decisions("mine")).map((d: { title: string }) => d.title).sort(), ["card a", "card b"]);
 });
+
+test("a long patch: the issue first, then its parts, then the start; if a part fails nothing is built", async () => {
+  const patch = "diff --git a/src/x.ts b/src/x.ts\n--- a/src/x.ts\n+++ b/src/x.ts\n@@ -1 +1,2 @@\n" + `+${"y".repeat(70)}\n`.repeat(850);
+  for (const fail of [false, true]) {
+    const { b, seen, world } = brain();
+    const said: string[] = [], patched: any[] = [];
+    world.invocations = [{ id: "inv2", state: "pending", conversation: { spaceId: "s", threadRootId: "r2" }, trigger: { messageId: "m", authorId: "u1", body: `[@Claude](#member:c) patch ready\n\n\`\`\`\`diff\n${patch}\`\`\`\`` }, where: { spaceName: "team", spaceKind: "public" }, updatedAt: new Date().toISOString() }];
+    b.isPrivateSpace = async () => false;
+    const gh = b.gh;
+    b.gh = async (m: string, p: string, body?: any) => {
+      if (m === "POST" && p.endsWith("/comments")) { if (fail && said.length === 1) throw new Error("GitHub 502"); said.push(body.body); return {}; }
+      if (m === "PATCH") { patched.push([p, body]); return {}; }
+      return gh(m, p, body);
+    };
+    await b.hubSweepOnce();
+    assert.equal(seen.gh.length, 1);
+    if (fail) { assert.deepEqual(patched, [["/repos/o/r/issues/99", { state: "closed" }]]); assert.ok(!said.some((x) => x.startsWith("@claude"))); }
+    else { assert.ok(said.length >= 3 && said.at(-1)!.startsWith("@claude")); assert.equal(patched.length, 0); }
+  }
+});

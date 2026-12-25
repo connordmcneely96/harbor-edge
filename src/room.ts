@@ -18,7 +18,8 @@
 export const ROOM_TITLE = "Harbor room: Claude's view of #team (written by Harbor)";
 /** GitHub takes 65,536 characters in an issue body. */
 export const ROOM_MAX = 58_000;
-const MESSAGE_MAX = 1_800;
+/** The newest messages are kept whole up to this; older ones are shortened, so one long answer can be read and the room still goes back days. */
+const MESSAGE_MAX = 1_800, RECENT = 12, RECENT_MAX = 14_000;
 
 export interface RoomMessage { id: string; threadRoot?: string; author?: { memberId?: string }; body: string; postedAt: string; offset: number; deletedAt?: string }
 export interface RoomMember { id: string; displayName: string; ownerId?: string; agentKind?: string; kind?: string }
@@ -33,12 +34,14 @@ const SECRETS: RegExp[] = [
   /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/gi,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
 ];
+/** One-time links and signed addresses: the value after a key-like name in a web address. */
+const IN_LINK = /([?&#](?:n|code|state|token|access_token|refresh_token|key|api_key|sig|signature|secret|password|invite|authorization_id|X-Amz-[A-Za-z-]+)=)[^\s&#)"'<>\]]{8,}/gi;
 const LABELLED = /\b(password|passcode|passwd|secret|api[ _-]?key|token)(\s*(?:is|[:=])\s*)(["'`]?)[^\s"'`]{6,}/gi;
 
 export function scrub(text: string): string {
   let t = text;
   for (const re of SECRETS) t = t.replace(re, "[key hidden]");
-  t = t.replace(LABELLED, "$1$2[hidden]");
+  t = t.replace(IN_LINK, "$1[hidden]").replace(LABELLED, "$1$2[hidden]");
   // Rowboat's mention link → the bare name; then every @ gets a zero-width space, so GitHub and the builder see no mention.
   return t.replace(/\[@([^\]]*)\]\(#[a-z]+(?::[^)]*)?\)/g, "@$1").replace(/@/g, "@\u200b");
 }
@@ -74,8 +77,10 @@ export function renderRoom(o: { messages: RoomMessage[]; members: RoomMember[]; 
   let left = 0;
   const live = o.messages.filter((m) => !m.deletedAt && m.body).sort((a, b) => b.offset - a.offset);
   for (const m of live) {
-    const text = scrub(m.body); // mask first: a cut could split a key into a shape the masks don't know
-    const cut = text.length > MESSAGE_MAX ? `${text.slice(0, MESSAGE_MAX)}\n… (${text.length - MESSAGE_MAX} more characters in Harbor)` : text;
+    // Mask first: a cut could split a key into a shape the masks don't know. A patch is only named: it is on GitHub.
+    const text = scrub(m.body).replace(/^(`{3,})diff\n[\s\S]*?^\1\s*$/gm, (p) => `[patch, ${p.length} characters]`);
+    const max = blocks.length < RECENT ? RECENT_MAX : MESSAGE_MAX;
+    const cut = text.length > max ? `${text.slice(0, max)}\n… (${text.length - max} more characters in Harbor)` : text;
     const block = `\n**${scrub(name.get(m.author?.memberId ?? "") ?? "someone")}** · ${m.postedAt.slice(0, 16).replace("T", " ")}Z · ${m.threadRoot ? "reply in" : "thread"} \`${m.threadRoot ?? m.id}\`\n${quote(cut)}\n`;
     if (size + block.length > ROOM_MAX) { left = live.length - blocks.length; break; }
     blocks.push(block);

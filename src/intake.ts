@@ -2165,7 +2165,13 @@ export class IntakeBrain extends DurableObject<Env> {
           }
         }
         const bill = decideBilling(inv.options?.billing, isAdmin(this.env.HARBOR_ADMINS, inv.trigger.authorId, who), apiBillingOn(this.env.HUB_CLAUDE_API_BILLING, repo));
-        const issue = (await this.gh("POST", `/repos/${repo}/issues`, hubIssue(inv, { repo, billing: bill.billing, threadUrl: this.threadLink(spaceId, threadRootId), who }))) as { number: number; html_url: string };
+        const { comments, ...draft } = hubIssue(inv, { repo, billing: bill.billing, threadUrl: this.threadLink(spaceId, threadRootId), who });
+        const issue = (await this.gh("POST", `/repos/${repo}/issues`, draft)) as { number: number; html_url: string };
+        try { for (const body of comments ?? []) await this.gh("POST", `/repos/${repo}/issues/${issue.number}/comments`, { body }); }
+        catch (err) { // half a patch must not be built
+          await this.gh("PATCH", `/repos/${repo}/issues/${issue.number}`, { state: "closed" }).catch(() => {});
+          throw err;
+        }
         this.ctx.storage.sql.exec("INSERT OR REPLACE INTO hub (id, repo, issue, issue_url, space_id, root_id, state, reported_at) VALUES (?, ?, ?, ?, ?, ?, 'working', ?)", inv.id, repo, issue.number, issue.html_url, spaceId, threadRootId, Date.now());
         const pays = bill.billing === "api_key" ? "the API key" : "the subscription";
         await say(`On it. Build filed in ${repo.split("/")[1]}: ${issue.html_url}. Runs on ${pays}.${bill.note ? ` ${bill.note}` : ""} I'll post the pull request here.`);

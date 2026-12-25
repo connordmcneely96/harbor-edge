@@ -2,7 +2,7 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { badPath, engineOf, extractPatch, fenced, patchPaths, refusePatch, trainIssue } from "../src/patch.ts";
-import { hubIssue, type HubInvocation } from "../src/hub.ts";
+import { hubIssue, patchParts, type HubInvocation } from "../src/hub.ts";
 
 const PATCH = "diff --git a/src/x.ts b/src/x.ts\n--- a/src/x.ts\n+++ b/src/x.ts\n@@ -1,2 +1,3 @@\n a\n+b  \n\tc `` ```\n";
 const inv = (body: string): HubInvocation => ({
@@ -83,3 +83,26 @@ test("a patch from Antigravity is Gemini's", () => {
   assert.equal(engineOf("Antigravity", "patch ready"), "gemini");
   assert.equal(engineOf("Chief of Staff - Grok", "checked against antigravity"), "grok");
 });
+
+describe("a patch too long for one GitHub issue (Antigravity's #164, 24 Dec)", () => {
+  const big = PATCH + Array.from({ length: 2_000 }, (_, i) => `+line ${i} ${"y".repeat(20)}\n`).join("") + "+last ``` line\n";
+  test("goes out in numbered comments that join back byte for byte, and only the last one starts the builder", () => {
+    const i = hubIssue(inv(msg(big)), o);
+    assert.ok(i.body.length < 60_000 && !i.body.includes("@claude") && !i.body.includes("+line 5 "));
+    assert.match(i.body, /Closes #150/);
+    const parts = i.comments!.slice(0, -1);
+    assert.ok(parts.length >= 2);
+    assert.equal(parts.map((c) => extractInner(c)).join(""), big);
+    for (const c of i.comments!) assert.ok(c.length < 60_000);
+    assert.ok(parts.every((c) => !c.includes("@claude")) && i.comments!.at(-1)!.startsWith("@claude "));
+  });
+  test("a patch that fits is one issue, as before; one that would start the builder early is refused", () => {
+    assert.equal(hubIssue(inv(msg(PATCH)), o).comments, undefined);
+    assert.throws(() => hubIssue(inv(msg(big + "+@claude\n")), o), /two smaller patches/);
+  });
+  test("parts split only at line ends", () => {
+    for (const p of patchParts(big, 500).slice(0, -1)) assert.ok(p.endsWith("\n") && p.length <= 500);
+    assert.equal(patchParts(big, 500).join(""), big);
+  });
+});
+const extractInner = (c: string) => { const m = c.match(/\n(`{3,})diff\n([\s\S]*)\1$/)!; return m[2]!; };

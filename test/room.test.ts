@@ -23,7 +23,7 @@ describe("what leaves Harbor", () => {
     }
   });
   test("a key that straddles the length cut doesn't leak its start", () => {
-    assert.doesNotMatch(room([msg(1, `${"x".repeat(1_790)} rbk_A1b2C3d4E5f6G7h8`)]), /rbk_/);
+    assert.doesNotMatch(room([msg(1, `${"x".repeat(13_990)} rbk_A1b2C3d4E5f6G7h8`)]), /rbk_/);
   });
   test("no text can start a builder or ping anyone: every @ is broken, in names, words and status", () => {
     const out = renderRoom({ messages: [msg(1, "[@Claude](#member:c) and @claude, @connordmcneely96")], members: [...members, { id: "x", displayName: "@claude", ownerId: "u" }], status: "@claude hi", notes: ["@claude"], at: "now" });
@@ -37,6 +37,20 @@ describe("what leaves Harbor", () => {
     assert.ok(out.includes("n150.") && !out.includes("> n1."));
     assert.ok(out.indexOf("n149.") < out.indexOf("n150."));
     assert.match(out, /older messages are left out/);
+  });
+  test("a one-time link is copied without its code, an ordinary link whole", () => {
+    const out = room([msg(1, "Open https://x.test/connect?n=oSjv9iYGgmCDaKZtf7Ps and https://x.test/map?from=-746.7,498.7&page=2")]);
+    assert.doesNotMatch(out, /oSjv9iYG/);
+    assert.match(out, /map\?from=-746\.7,498\.7&page=2/);
+  });
+  test("a long recent answer stays whole, an old one is shortened, and a patch is only named", () => {
+    const long = `start ${"z".repeat(9_000)} end`;
+    assert.match(room([msg(1, long)]), /z end/);
+    const later = Array.from({ length: 12 }, (_, i) => msg(i + 2, "ok"));
+    assert.doesNotMatch(room([msg(1, long), ...later]), /z end/);
+    const out = room([msg(1, `ready\n\n\`\`\`\`diff\n+a\n\`\`\`\n+b\n\`\`\`\`\nthanks`)]);
+    assert.match(out, /ready[\s\S]*\[patch, \d+ characters\][\s\S]*thanks/);
+    assert.doesNotMatch(out, /\+b/);
   });
   test("a reply names its thread, so an answer can go back there", () => {
     assert.match(room([msg(2, "yes", { threadRoot: T })]), new RegExp(`reply in \`${T}\``));
