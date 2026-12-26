@@ -1,0 +1,61 @@
+# 639F / 639G · Finishes setting up Orbit (tasks) and Open WebUI (chat): database, keys and Orbit's owner link.
+# Manual only: Actions → Set up Orbit and chat → Run workflow. Safe to run again: it never replaces a key or deletes data.
+#
+# Values are made in the run and go straight into the Harbor Worker's secrets. They are masked and never printed.
+# Orbit's one-time owner link goes to Telegram (or ntfy), never into this log (scripts/apps-setup.mjs).
+name: Set up Orbit and chat
+
+on:
+  workflow_dispatch:
+    inputs:
+      app:
+        description: "Which app"
+        type: choice
+        options: [both, orbit, chat]
+        default: both
+      new_link:
+        description: "Send a new Orbit owner link (only if the first one was lost or expired)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+# The same group as Deploy Harbor: the two never change the Worker at the same time.
+concurrency:
+  group: deploy-harbor
+  cancel-in-progress: false
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Load harbor.config.env
+        run: grep -E '^(APEX_DOMAIN|ORBIT_HOST|OPEN_WEBUI_HOST)=' harbor.config.env >> "$GITHUB_ENV"
+
+      - name: Install the Postgres client
+        run: npm install --no-save --no-audit --no-fund --ignore-scripts "pg@$(node -p 'require("./package.json").dependencies.pg')"
+
+      - name: Set up
+        env:
+          NEON_DIRECT_URL: ${{ secrets.NEON_DIRECT_URL }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
+          OPEN_WEBUI_AI_KEY: ${{ secrets.OPEN_WEBUI_AI_KEY }}
+          APP: ${{ inputs.app }}
+          NEW_LINK: ${{ inputs.new_link }}
+        run: |
+          [[ "$APP" =~ ^(both|orbit|chat)$ ]] || { echo "::error::app must be both, orbit or chat"; exit 1; }
+          node scripts/apps-setup.mjs --app "$APP" $([[ "$NEW_LINK" == "true" ]] && echo --new-link)

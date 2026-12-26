@@ -170,6 +170,9 @@ saver's note says what it is.
 - Until an app's secrets exist its host answers 503 naming them (never their values) and no container starts. Secrets come only from GitHub Secrets through deploy.yml → setup.sh's secrets file.
 - Orbit's MCP joins the agents' tools as `orbit` (`withAppServers`), reached straight through its container (`appSend`), with the read-only Orbit API token `MCP_TOKEN_ORBIT`.
 
+- **Setting them up:** Actions → Set up Orbit and chat (`scripts/apps-setup.mjs`). It makes each app's database, database login and keys, and puts them straight into the Worker's secrets. Orbit's owner link goes to Telegram. Orbit needs a database with a special text order, so don't make it by hand in Neon. A key that exists is never replaced: Orbit's saved secrets depend on it.
+- Orbit's files live on the container's own disk until its owner turns on a bucket in **Admin → Storage**. Until then an uploaded file is lost when the container sleeps.
+
 ## EveryApp Gateway (639H)
 - The Gateway lives at `apps.leadershiplegacydigital.com` in Connor's Cloudflare account. It is set up only by **Actions → Set up EveryApp** (`.github/workflows/everyapp-setup.yml`), which runs `scripts/everyapp-setup.mjs`.
 - The one-time owner link is masked, replaced in every log line, and sent only to Telegram (or ntfy). With neither set, the run refuses to start.
