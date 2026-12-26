@@ -22,7 +22,7 @@
  */
 import { Container, getContainer } from "@cloudflare/containers";
 import { Client } from "pg";
-import { AgentBrain, audioDecisions, withAppServers } from "./agent";
+import { AgentBrain, audioDecisions, ownAppNotSetUp, withAppServers } from "./agent";
 import { IntakeBrain } from "./intake";
 import { validateMethod } from "./http-method-validation";
 import { GROK_BOT_TEMPLATES } from "./grok-bot-templates";
@@ -430,7 +430,7 @@ async function catalogRoute(request: Request, env: Env, url: URL): Promise<Respo
   const all = withAppServers(listed, env as unknown as AppsEnv);
   // Approvals live in the LLD Agent's own storage. If they can't be read, no server is shown as approved.
   const states = await (async () => agentOf(env).toolGateStates(all.map((s) => s.name)))().catch(() => null);
-  const catalog = await buildCatalog({ servers: env.MCP_SERVERS, own: all.slice(listed.length), gate: (n) => states?.[n] ?? null, token: (n) => (env as unknown as Record<string, string | undefined>)[tokenVar(n)] });
+  const catalog = await buildCatalog({ servers: env.MCP_SERVERS, own: all.slice(listed.length), notSetUp: all.filter((s) => ownAppNotSetUp(s, env as unknown as AppsEnv)).map((s) => s.name), gate: (n) => states?.[n] ?? null, token: (n) => (env as unknown as Record<string, string | undefined>)[tokenVar(n)] });
   return Response.json(catalog, { headers: { ...cors, "Cache-Control": "private, no-store" } });
 }
 
