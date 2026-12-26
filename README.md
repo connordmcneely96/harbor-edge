@@ -34,7 +34,7 @@ Already done for you:
 
 Your part:
 1. **Domain.** Tell an AI (or edit `harbor.config.env` in the GitHub app) which Cloudflare domain to use. Replace the three `CHANGE_ME` lines.
-2. **Cloudflare.** Upgrade to Workers Paid ($5/mo; Containers need it). Then go to My Profile → API Tokens → Create Token → "Edit Cloudflare Workers" template, and add **Edit** for Hyperdrive, Containers and Zone DNS.
+2. **Cloudflare.** Upgrade to Workers Paid ($5/mo; Containers need it). Then go to My Profile → API Tokens → Create Token → "Edit Cloudflare Workers" template, and add **Edit** for Hyperdrive, Containers and Zone DNS. Add **D1 Edit** too if you will set up EveryApp.
 3. **Neon** (neon.tech). Create a project and tap Connect. Copy the string with pooling **on** and the one with pooling **off**.
 4. **GitHub secrets.** In this repo, open Settings → Secrets and variables → Actions → *New repository secret*, and add:
 

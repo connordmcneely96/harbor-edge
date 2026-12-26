@@ -2,12 +2,35 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, existsSync } from "node:fs";
-import { channel, line, ownerLink, redact, secretsIn, sendPrivately } from "../scripts/everyapp-setup.mjs";
+import { channel, line, missingPermissions, ownerLink, redact, secretsIn, sendPrivately } from "../scripts/everyapp-setup.mjs";
 
 const claim = {
   v: 1, type: "action_required", action: "claim_owner", message: "Create the owner account",
   data: { url: "https://apps.leadershiplegacydigital.com/setup#token=est_abcDEF123456789", expiresAt: "2026-11-10T00:00:00Z", waiting: true },
 };
+
+describe("the token's permissions are checked first", () => {
+  const env = { CLOUDFLARE_API_TOKEN: "t", CLOUDFLARE_ACCOUNT_ID: "a" };
+  const cf = (refuse, zone = true) => async (url) => {
+    if (refuse.some((r) => url.includes(r))) return new Response("{}", { status: 403 });
+    if (url.includes("/zones?name=")) return Response.json({ result: zone && url.endsWith("=example.com") ? [{ id: "z" }] : [] });
+    return Response.json({ result: [] });
+  };
+  test("25 Dec: a token without D1 is named, before anything runs", async () => {
+    assert.deepEqual(await missingPermissions(env, "apps.example.com", cf(["/d1/"])), ["Account · D1 · Edit"]);
+  });
+  test("every gap comes in one answer; a full token has none", async () => {
+    assert.equal((await missingPermissions(env, "apps.example.com", cf(["/d1/", "/kv/", "/dns_records"]))).length, 3);
+    assert.deepEqual(await missingPermissions(env, "apps.example.com", cf([])), []);
+    assert.match((await missingPermissions(env, "apps.example.com", cf([], false)))[0], /Zone Resources/);
+  });
+  test("Cloudflare being down is not called a missing permission", async () => {
+    assert.deepEqual(await missingPermissions(env, "apps.example.com", async () => { throw new Error("down"); }), []);
+  });
+  test("an error shows its reason, not only its first line", () => {
+    assert.match(line({ type: "error", code: "X", message: "Couldn't check\nCloudflare refused to list its databases" }), /refused to list/);
+  });
+});
 
 describe("owner link stays out of the log", () => {
   test("the claim link is found, masked and replaced", () => {

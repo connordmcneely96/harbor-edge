@@ -67,12 +67,43 @@ export async function sendPrivately(env, text, send = fetch) {
   return via;
 }
 
+/** What EveryApp reads before it installs anything, with the name Cloudflare's token page gives each permission. */
+const NEEDS = [
+  { name: "Account · Workers Scripts · Edit", path: (a) => `/accounts/${a}/workers/scripts` },
+  { name: "Account · D1 · Edit", path: (a) => `/accounts/${a}/d1/database?per_page=10` },
+  { name: "Account · Workers KV Storage · Edit", path: (a) => `/accounts/${a}/storage/kv/namespaces?per_page=10` },
+];
+
+/**
+ * The permissions the token is missing, all of them at once. It can only see that a read is refused: a token with
+ * Read where Edit is needed passes here and is refused later by EveryApp itself. A network fault is not "missing".
+ */
+export async function missingPermissions(env, domain, send = fetch) {
+  const get = async (path) => {
+    const r = await send(`https://api.cloudflare.com/client/v4${path}`, { headers: { Authorization: `Bearer ${env.CLOUDFLARE_API_TOKEN}` } }).catch(() => null);
+    return { refused: r?.status === 401 || r?.status === 403, body: r?.ok ? await r.json().catch(() => null) : null };
+  };
+  const missing = [];
+  for (const n of NEEDS) if ((await get(n.path(env.CLOUDFLARE_ACCOUNT_ID))).refused) missing.push(n.name);
+  // The zone is the longest parent of the address this token can see.
+  const parts = domain.split(".");
+  let zone = null, asked = false;
+  for (let i = 0; i < parts.length - 1 && !zone; i++) {
+    const z = await get(`/zones?name=${encodeURIComponent(parts.slice(i).join("."))}`);
+    if (z.body || z.refused) asked = true;
+    zone = z.body?.result?.[0]?.id ?? null;
+  }
+  if (!zone && asked) missing.push("Zone · Zone · Read (and the domain under Zone Resources)");
+  if (zone && (await get(`/zones/${zone}/dns_records?per_page=5`)).refused) missing.push("Zone · DNS · Edit");
+  return missing;
+}
+
 /** One printable log line for an event. */
 export function line(ev) {
   const e = redact(ev);
   const head = e.type === "step" ? `${e.status === "ok" ? "🟢" : e.status === "fail" ? "🔴" : "⚪"} ${e.step} ${e.status}`
     : e.type === "error" ? `🔴 ${e.code}` : e.type === "warning" ? `🟡 ${e.code}` : e.type === "action_required" ? `🟡 ${e.action}` : e.type === "done" ? "🟢 done" : `· ${e.step ?? e.type}`;
-  return `${head}${e.message ? `: ${String(e.message).split("\n")[0]}` : ""}`;
+  return `${head}${e.message ? `: ${String(e.message).split("\n").slice(0, e.type === "error" ? 3 : 1).join(" ")}` : ""}`;
 }
 
 async function main() {
@@ -84,6 +115,13 @@ async function main() {
   }
   if (!channel(process.env)) {
     console.error("::error::Add TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID (or NTFY_TOPIC) as repo secrets first. The owner link goes there, never into this log.");
+    process.exit(1);
+  }
+  const missing = await missingPermissions(process.env, domain);
+  if (missing.length) {
+    const text = `The Cloudflare token (CLOUDFLARE_API_TOKEN) is missing: ${missing.join("; ")}. Nothing was changed. Add ${missing.length === 1 ? "it" : "them"} at https://dash.cloudflare.com/profile/api-tokens (the token's ⋯ menu, Edit), then run this again. The token's value stays the same.`;
+    console.error(`::error::${text}`);
+    if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## EveryApp setup\n🔴 ${text}\n`);
     process.exit(1);
   }
   const cmd = ["setup", "--domain", domain, "--json", ...(args.includes("--access") ? [] : ["--no-access"])];
