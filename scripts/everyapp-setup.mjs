@@ -106,6 +106,17 @@ export function line(ev) {
   return `${head}${e.message ? `: ${String(e.message).split("\n").slice(0, e.type === "error" ? 3 : 1).join(" ")}` : ""}`;
 }
 
+/**
+ * What the run's result is. EveryApp exits 2 when only a person can finish. For the owner account that is not a
+ * failure: it is installed, and the link on the phone still works. Any other stop keeps its own exit code.
+ */
+export function outcome(code, last, sentLink) {
+  if (code === 2 && last?.type === "action_required" && last.action === "claim_owner" && sentLink) {
+    return { exit: 0, note: "EveryApp is installed. One step is left: open the link on your phone and create the owner account. It works for 24 hours from when it was sent. No need to run this again." };
+  }
+  return { exit: code ?? 1, note: null };
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const domain = args[args.indexOf("--domain") + 1];
@@ -144,10 +155,13 @@ async function main() {
     last = ev;
   }
   const code = await new Promise((r) => child.on("close", r));
+  const end = outcome(code, last, sent.size > 0);
+  if (end.note) console.log(`::warning::${end.note}`);
   const d = redact(last?.data ?? {});
   const summary = [
     "## EveryApp setup",
     `- Result: ${last?.type === "done" ? "🟢 done" : last?.type === "error" ? `🔴 ${last.code}` : last?.type === "action_required" ? `🟡 waiting: ${last.action}` : "⚪ no result"}`,
+    end.note ? `- ${end.note}` : "",
     d.gatewayUrl ? `- Gateway: ${d.gatewayUrl}` : "",
     d.adminUrl ? `- Admin: ${d.adminUrl}` : "",
     d.owner?.email || d.owner ? `- Owner: set` : "",
@@ -156,7 +170,7 @@ async function main() {
   ].filter(Boolean).join("\n");
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary + "\n");
   console.log(summary);
-  process.exit(code ?? 1);
+  process.exit(end.exit);
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) await main();
