@@ -91,7 +91,8 @@ export function orbitOwnerLink({ url, key, origin }, run = runOrbit) {
   const r = run(["setup-token", "rotate"], vars);
   const link = r.stdout.match(/https:\/\/\S+\/setup\?token=\S+/)?.[0];
   if (link?.startsWith(`${origin}/`)) return { link };
-  if (/setup (?:has already been completed|is (?:already )?complete)/i.test(r.stdout + r.stderr)) return { done: true };
+  // 0.6.0 answers a link request with "session or token is invalid" once there is an owner: the link's row is gone.
+  if (/setup (?:has already been completed|is (?:already )?complete)|session or token is invalid or expired/i.test(r.stdout + r.stderr)) return { done: true };
   throw new Error(`Orbit didn't give an owner link: ${why(r)}`);
 }
 
@@ -135,10 +136,12 @@ export async function setUp(name, { env, connect, secrets, orbit = orbitOwnerLin
     // Orbit wants base64 of exactly 32 bytes; Open WebUI takes any long string.
     const key = randomBytes(32).toString("base64");
     for (const v of [url, new URL(url).password, key]) mask(v);
+    // The login's password has just changed. If Orbit already runs on it, the new one is saved whatever happens next.
+    if (!fresh) await secrets.put(app.url, url);
     const first = name === "orbit" ? orbit({ url, key, origin }) : null;
     if (first?.link) mask(first.link);
     if (!have.has(app.key)) await secrets.put(app.key, key);
-    await secrets.put(app.url, url);
+    if (fresh) await secrets.put(app.url, url);
     if (first?.link) {
       await send(env, `Orbit: create the owner account (works once):\n${first.link}`);
       return `🟢 **Orbit** is set up at ${origin}. The owner link went to your phone.`;
