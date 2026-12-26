@@ -14199,7 +14199,10 @@ if [[ -z "${SKIP_DNS:-}" ]]; then
   ZONE_ID="$(api "https://api.cloudflare.com/client/v4/zones?name=$ZONE_NAME" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const r=JSON.parse(s).result;process.stdout.write(r[0]?.id??"")})' || true)"
   if [[ -n "$ZONE_ID" ]]; then
     for name in "$APEX_DOMAIN" "*.$APEX_DOMAIN"; do
-      if api "https://api.cloudflare.com/client/v4/zones/$ZONE_ID/dns_records?name=$name" | grep -q '"count":0'; then
+      # A refused read is not an answer: without this, a token with no DNS access read as "already exists" (25 Dec).
+      if ! records="$(api "https://api.cloudflare.com/client/v4/zones/$ZONE_ID/dns_records?name=$name" 2>/dev/null)"; then
+        warn "DNS: couldn't check $name (token needs Zone:DNS:Edit). Nothing was changed; make sure the record exists and is proxied"
+      elif grep -q '"count":0' <<<"$records"; then
         api -X POST "https://api.cloudflare.com/client/v4/zones/$ZONE_ID/dns_records" \
           --data "{\"type\":\"AAAA\",\"name\":\"$name\",\"content\":\"100::\",\"proxied\":true,\"comment\":\"harbor-edge worker route\"}" >/dev/null \
           && log "DNS: created proxied AAAA $name" || warn "DNS: couldn't create $name (token needs Zone:DNS:Edit)"
