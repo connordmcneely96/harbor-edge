@@ -2,7 +2,7 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, existsSync } from "node:fs";
-import { channel, line, missingPermissions, ownerLink, redact, secretsIn, sendPrivately } from "../scripts/everyapp-setup.mjs";
+import { channel, line, missingPermissions, outcome, ownerLink, redact, secretsIn, sendPrivately } from "../scripts/everyapp-setup.mjs";
 
 const claim = {
   v: 1, type: "action_required", action: "claim_owner", message: "Create the owner account",
@@ -30,6 +30,17 @@ describe("the token's permissions are checked first", () => {
   test("an error shows its reason, not only its first line", () => {
     assert.match(line({ type: "error", code: "X", message: "Couldn't check\nCloudflare refused to list its databases" }), /refused to list/);
   });
+});
+
+test("26 Dec: waiting for the owner account is not a failure; every other stop still is", () => {
+  const waiting = { type: "action_required", action: "claim_owner" };
+  assert.equal(outcome(2, waiting, true).exit, 0);
+  assert.match(outcome(2, waiting, true).note, /installed.*24 hours/);
+  assert.equal(outcome(2, waiting, false).exit, 2, "no link was sent, so nobody can finish");
+  assert.equal(outcome(2, { type: "action_required", action: "cloudflare_login" }, true).exit, 2);
+  assert.equal(outcome(1, { type: "error" }, true).exit, 1);
+  assert.equal(outcome(null, null, false).exit, 1);
+  assert.deepEqual(outcome(0, { type: "done" }, true), { exit: 0, note: null });
 });
 
 describe("owner link stays out of the log", () => {
