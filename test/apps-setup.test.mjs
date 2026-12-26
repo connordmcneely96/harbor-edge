@@ -35,6 +35,13 @@ describe("addresses", () => {
   });
 });
 
+test("26 Dec: the connection is always encrypted, and Orbit is a version that can do that", () => {
+  assert.match(appUrl("postgresql://o:p@ep-x.neon.tech/harbor", APPS.orbit, "pw"), /sslmode=require$/);
+  assert.match(appUrl("postgresql://o:p@127.0.0.1:5599/harbor?sslmode=require", APPS.orbit, "pw"), /sslmode=require$/);
+  const [, major, minor, patch] = readFileSync(new URL("../apps/orbit/Dockerfile", import.meta.url), "utf8").match(/^FROM ghcr\.io\/coollabsio\/orbit:(\d+)\.(\d+)\.(\d+)$/m).map(Number);
+  assert.ok(major > 0 || minor > 5 || (minor === 5 && patch >= 1), "0.5.0 and older can't reach Neon");
+});
+
 describe("database", () => {
   test("a new one has the text order Orbit insists on, and is closed to everyone else", async () => {
     const pg = fakePg();
@@ -71,6 +78,13 @@ describe("set-up", () => {
     await setUp("orbit", { ...base, newLink: true });
     assert.deepEqual([...s.put.keys()], ["ORBIT_DATABASE_URL"]);
   });
+  test("asking for a new link never leaves a running Orbit with an old password, even when it fails", async () => {
+    const s = fakeSecrets(["ORBIT_APP_KEY", "ORBIT_DATABASE_URL"]);
+    const pg = fakePg({ role: true, db: { owner: "orbit_app", provider: "b" } });
+    await assert.rejects(setUp("orbit", { env, connect: pg.connect, secrets: s.secrets, newLink: true, orbit: () => { throw new Error("down"); } }), /down/);
+    const password = pg.ran.find((q) => q.startsWith("ALTER ROLE")).match(/PASSWORD '([^']+)'/)[1];
+    assert.equal(new URL(s.put.get("ORBIT_DATABASE_URL")).password, password);
+  });
   test("chat says what it still needs from a person, and turns vectors on", async () => {
     const pg = fakePg(), s = fakeSecrets();
     assert.match(await setUp("chat", { env, connect: pg.connect, secrets: s.secrets }), /OPEN_WEBUI_AI_KEY/);
@@ -90,6 +104,7 @@ describe("Orbit's own commands", () => {
   });
   test("an owner already there is not an error; a failure hides the address and the key", () => {
     assert.deepEqual(orbitOwnerLink(v, (a) => (a[0] === "migrate" ? { status: 0, stdout: "", stderr: "" } : { status: 1, stdout: "", stderr: "orbit: setup has already been completed" })), { done: true });
+    assert.deepEqual(orbitOwnerLink(v, (a) => (a[0] === "migrate" ? { status: 0, stdout: "", stderr: "" } : { status: 1, stdout: "", stderr: "orbit: session or token is invalid or expired" })), { done: true }, "0.6.0's words");
     assert.throws(() => orbitOwnerLink(v, () => ({ status: 1, stdout: "", stderr: `orbit: can't open ${v.url} with ${v.key}\nRecovery: x` })), (e) => /can't open \[database\] with \[key\]/.test(e.message));
   });
 });

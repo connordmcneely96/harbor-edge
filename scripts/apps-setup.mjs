@@ -15,7 +15,7 @@ import { appendFileSync, readFileSync } from "node:fs";
 import { channel, sendPrivately } from "./everyapp-setup.mjs";
 
 const HERE = new URL("..", import.meta.url);
-/** Orbit refuses a database with any other text order. Its own words: AGENTS.md at v0.2.1. */
+/** Orbit refuses a database with any other text order. Its own words: AGENTS.md at v0.6.0. */
 const ORBIT_LOCALE = "TEMPLATE template0 ENCODING 'UTF8' LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C.UTF-8' LOCALE 'C.UTF-8'";
 export const APPS = {
   orbit: { label: "Orbit", db: "orbit", role: "orbit_app", url: "ORBIT_DATABASE_URL", key: "ORBIT_APP_KEY", create: ORBIT_LOCALE, minPg: 17, extensions: [] },
@@ -25,9 +25,10 @@ export const APPS = {
 /** The address for one app: never the pooler (Orbit holds session locks), never Harbor's own database or login. */
 export function appUrl(direct, app, password) {
   const u = new URL(direct);
-  const local = u.hostname === "127.0.0.1" || u.hostname === "localhost";
+  // Always encrypted, except for a test database on this machine that doesn't ask for it.
+  const plain = (u.hostname === "127.0.0.1" || u.hostname === "localhost") && !u.searchParams.get("sslmode");
   const host = u.hostname.replace("-pooler.", ".");
-  return `postgresql://${app.role}:${password}@${host}${u.port ? `:${u.port}` : ""}/${app.db}${local ? "" : "?sslmode=require"}`;
+  return `postgresql://${app.role}:${password}@${host}${u.port ? `:${u.port}` : ""}/${app.db}${plain ? "" : "?sslmode=require"}`;
 }
 
 export const adminUrl = (direct, db) => {
@@ -90,7 +91,8 @@ export function orbitOwnerLink({ url, key, origin }, run = runOrbit) {
   const r = run(["setup-token", "rotate"], vars);
   const link = r.stdout.match(/https:\/\/\S+\/setup\?token=\S+/)?.[0];
   if (link?.startsWith(`${origin}/`)) return { link };
-  if (/setup (?:has already been completed|is (?:already )?complete)/i.test(r.stdout + r.stderr)) return { done: true };
+  // 0.6.0 answers a link request with "session or token is invalid" once there is an owner: the link's row is gone.
+  if (/setup (?:has already been completed|is (?:already )?complete)|session or token is invalid or expired/i.test(r.stdout + r.stderr)) return { done: true };
   throw new Error(`Orbit didn't give an owner link: ${why(r)}`);
 }
 
@@ -134,10 +136,12 @@ export async function setUp(name, { env, connect, secrets, orbit = orbitOwnerLin
     // Orbit wants base64 of exactly 32 bytes; Open WebUI takes any long string.
     const key = randomBytes(32).toString("base64");
     for (const v of [url, new URL(url).password, key]) mask(v);
+    // The login's password has just changed. If Orbit already runs on it, the new one is saved whatever happens next.
+    if (!fresh) await secrets.put(app.url, url);
     const first = name === "orbit" ? orbit({ url, key, origin }) : null;
     if (first?.link) mask(first.link);
     if (!have.has(app.key)) await secrets.put(app.key, key);
-    await secrets.put(app.url, url);
+    if (fresh) await secrets.put(app.url, url);
     if (first?.link) {
       await send(env, `Orbit: create the owner account (works once):\n${first.link}`);
       return `🟢 **Orbit** is set up at ${origin}. The owner link went to your phone.`;

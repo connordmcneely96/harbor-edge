@@ -14,7 +14,7 @@
 import { Container, getContainer } from "@cloudflare/containers";
 
 export const APPS_VERSION = "apps-v1";
-export const ORBIT_IMAGE_REF = "ghcr.io/coollabsio/orbit:0.2.1";
+export const ORBIT_IMAGE_REF = "ghcr.io/coollabsio/orbit:0.6.0";
 export const OPEN_WEBUI_IMAGE_REF = "ghcr.io/open-webui/open-webui:v0.13.3-slim";
 
 /** Workers AI models Open WebUI lists. Same open models Harbor's router uses (src/models.ts); no training on data. */
