@@ -620,4 +620,16 @@ describe("Tool catalog screen (255)", () => {
     assert.match(css, /\.catalog-link\{[^}]*min-height:44px/);
     assert.match(css, /\.catalog-search\{[^}]*min-height:44px/);
   });
+  test("switches: big tap targets, a busy state, one send at a time, POST with JSON, MCP servers only", () => {
+    const css = readFileSync(new URL("../harbor-app/app.css", import.meta.url), "utf8");
+    assert.match(css, /\.catalog-btn\{[^}]*min-height:48px/);
+    assert.match(css, /\.catalog-btn:disabled/);
+    const js = readFileSync(new URL("../harbor-app/catalog.js", import.meta.url), "utf8");
+    assert.match(js, /if \(busy\) return/);
+    assert.match(js, /aria-busy/);
+    assert.match(js, /method: "POST"/);
+    assert.match(js, /"content-type": "application\/json"/);
+    assert.match(js, /e\.kind === "mcp" && e\.switch/);
+    assert.match(js, /on\.hidden = !shown/);
+  });
 });

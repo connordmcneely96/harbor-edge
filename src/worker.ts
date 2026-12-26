@@ -266,6 +266,9 @@ const worker = {
     if (url.pathname === "/api/v1/catalog" && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return catalogRoute(request, env, url);
     }
+    if (url.pathname === SWITCH_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
+      return switchRoute(request, env, url);
+    }
 
     if (url.hostname === env.APEX_DOMAIN) {
       const notAllowed = validateMethod(url.pathname, request.method);
@@ -399,11 +402,11 @@ export function bridgeAuthHeaders(request: Request): Record<string, string> {
 }
 
 /** The signed-in member behind a request, asked of Rowboat's /v1/me; null when signed out. */
-async function memberOf(request: Request, env: Env, url: URL): Promise<{ id?: string; displayName?: string } | null> {
+async function memberOf(request: Request, env: Env, url: URL): Promise<{ id?: string; displayName?: string; kind?: string; ownerId?: string; agentKind?: string } | null> {
   const me = new URL("/v1/me", url);
   // Rowboat honours its session cookie only alongside an Origin it trusts (HARBOR_WEB_ORIGINS), so pass that on too.
   const who = await proxyToHarbor(new Request(me, { headers: bridgeAuthHeaders(request) }), env, me).catch(() => null);
-  const member = who?.ok ? ((await who.json().catch(() => null)) as { member?: { id?: string; displayName?: string } } | null)?.member : undefined;
+  const member = who?.ok ? ((await who.json().catch(() => null)) as { member?: { id?: string; displayName?: string; kind?: string; ownerId?: string; agentKind?: string } } | null)?.member : undefined;
   return member?.id ? member : null;
 }
 
@@ -432,6 +435,46 @@ async function catalogRoute(request: Request, env: Env, url: URL): Promise<Respo
   const states = await (async () => agentOf(env).toolGateStates(all.map((s) => s.name)))().catch(() => null);
   const catalog = await buildCatalog({ servers: env.MCP_SERVERS, own: all.slice(listed.length), notSetUp: all.filter((s) => ownAppNotSetUp(s, env as unknown as AppsEnv)).map((s) => s.name), gate: (n) => states?.[n] ?? null, token: (n) => (env as unknown as Record<string, string | undefined>)[tokenVar(n)] });
   return Response.json(catalog, { headers: { ...cors, "Cache-Control": "private, no-store" } });
+}
+
+const SWITCH_PATH = "/api/v1/catalog/switch";
+const SWITCH_ACTIONS = ["check", "on", "off"];
+
+/**
+ * POST /api/v1/catalog/switch (255, second slice): Check, Turn on and Turn off for an MCP server, by tap.
+ * Order matters: method and Origin are refused before anything is read or run; an agent's key is refused for every
+ * action; who may turn on is decided in the agent's brain (`mayResume`), never by the page. Same gate records as the
+ * thread commands. No key, token or full address is in any answer.
+ */
+async function switchRoute(request: Request, env: Env, url: URL): Promise<Response> {
+  const allowed = env.WEB_DOMAIN ? `https://${env.WEB_DOMAIN}` : "";
+  const origin = request.headers.get("Origin");
+  const originOk = !!allowed && origin === allowed;
+  const cors = originOk ? bridgeCors(env, origin) : { Vary: "Origin" };
+  const say = (status: number, body: object, extra: Record<string, string> = {}) =>
+    Response.json(body, { status, headers: { ...cors, "Cache-Control": "no-store", ...extra } });
+  if (request.method === "OPTIONS") {
+    if (!originOk) return new Response(null, { status: 403, headers: { Vary: "Origin" } });
+    return new Response(null, { status: 204, headers: { ...cors, "Access-Control-Allow-Methods": "POST", "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Max-Age": "600" } });
+  }
+  if (request.method !== "POST") return say(405, { error: "POST only" }, { Allow: "POST, OPTIONS" });
+  if (!originOk) return say(403, { error: "origin not allowed" });
+  if (!/^application\/json\s*(;|$)/i.test(request.headers.get("Content-Type") ?? "")) return say(415, { error: "JSON only" });
+  if (request.headers.get("Authorization")) return say(403, { error: "an agent's key is refused; sign in as a person" });
+  const member = await memberOf(request, env, url);
+  if (!member) return signedOut(env, cors);
+  if (member.kind === "agent" || member.ownerId || member.agentKind) return say(403, { error: "an agent is refused; sign in as a person" });
+  const raw = await request.text().catch(() => "");
+  let body: { server?: unknown; action?: unknown; fingerprint?: unknown } | null = null;
+  try { body = raw.length <= 2000 ? JSON.parse(raw) : null; } catch { body = null; }
+  if (!body || typeof body !== "object" || typeof body.server !== "string" || typeof body.action !== "string" || !SWITCH_ACTIONS.includes(body.action)
+    || (body.fingerprint !== undefined && typeof body.fingerprint !== "string")) return say(400, { error: "send {server, action: check|on|off, fingerprint?}" });
+  const answer = await agentOf(env).toolSwitch({
+    server: body.server, action: body.action as "check" | "on" | "off", ...(body.fingerprint ? { fingerprint: body.fingerprint } : {}),
+    memberId: member.id!, name: member.displayName ?? "",
+  }).catch(() => null);
+  if (!answer) return say(404, { error: "unknown tool server" });
+  return say(answer.status, { ok: answer.ok, text: answer.text, fingerprint: answer.fingerprint });
 }
 
 // ── GitHub webhook (630T) ───────────────────────────────────────────────────

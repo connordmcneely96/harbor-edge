@@ -19,7 +19,7 @@
  * - Entry and tool names like "constructor" or "__proto__" behave like any other name.
  */
 
-import { isReadOnly, type FullListing } from "./mcp";
+import { isReadOnly, toolErrorWords, type FullListing } from "./mcp";
 
 export interface GateTool {
   name: string;
@@ -548,4 +548,61 @@ export function turnOff(store: GateStore, server: string, by: string, now: numbe
     await saveGate(store, r.gate);
     return `Tool server ${server} is off. It stays off until a person approves it again.`;
   });
+}
+
+// ---------- the catalog screen: the same three commands, by tap (runway 255, second slice) ----------
+
+export type SwitchAction = "check" | "on" | "off";
+export interface SwitchRequest {
+  server: string;
+  action: SwitchAction;
+  /** The fingerprint the screen showed. Only "on" uses it. */
+  fingerprint?: string;
+  memberId: string;
+  name: string;
+}
+export interface SwitchAnswer {
+  status: number;
+  ok: boolean;
+  /** The same words the thread gets, as plain text. */
+  text: string;
+  /** The full fingerprint a check shows; null when there is nothing to turn on. */
+  fingerprint: string | null;
+}
+
+/** What a check last showed in a thread, or "" once it was used. Reads only. */
+export async function shownFingerprint(store: GateStore, server: string, thread: string): Promise<string> {
+  const v = await store.get(shownKey(server, thread));
+  return typeof v === "string" ? v : "";
+}
+
+/** The check's last line tells a thread what to type. On the screen the Turn on button does that. */
+const forScreen = (t: string): string => t.split("\n").filter((l) => !l.startsWith("To allow it, reply in this thread")).join("\n");
+
+/**
+ * One tap on the screen. Goes through `checkTool`, `approveTool` and `turnOff` and their one stored gate; there is no
+ * second approval path. A check shown on the screen is kept under that person's own key (`screen:<member>`), so it can't
+ * be used by anyone else, in a thread or on the screen. The caller has already decided who may turn a server on.
+ */
+export async function switchTool(
+  store: GateStore, req: SwitchRequest, listing: () => Promise<FullListing>, alert: Alerter, now: number,
+): Promise<SwitchAnswer> {
+  const thread = `screen:${req.memberId}`;
+  const { server } = req;
+  if (req.action === "off") return { status: 200, ok: true, text: await turnOff(store, server, req.name, now), fingerprint: null };
+  let list: FullListing;
+  try { list = await listing(); } catch (err) { return { status: 502, ok: false, text: `🔴 ${toolErrorWords(err)}`, fingerprint: null }; }
+  if (req.action === "check") {
+    const text = forScreen(await checkTool(store, server, thread, list, alert));
+    return { status: 200, ok: true, text, fingerprint: (await shownFingerprint(store, server, thread)) || null };
+  }
+  const shownFp = await shownFingerprint(store, server, thread);
+  if (!shownFp) return { status: 409, ok: false, text: "Check it first: tap Check, then Turn on.", fingerprint: null };
+  if (typeof req.fingerprint !== "string" || req.fingerprint !== shownFp) {
+    return { status: 409, ok: false, text: "What you saw is not what was last checked. Tap Check again. It stays off.", fingerprint: null };
+  }
+  const said = await approveTool(store, server, thread, list, { name: req.name, kind: "person" }, alert, now);
+  const after = await shownFingerprint(store, server, thread);
+  if (after === "") return { status: 200, ok: true, text: said, fingerprint: null };
+  return { status: 409, ok: false, text: forScreen(said), fingerprint: after };
 }

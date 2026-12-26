@@ -34,7 +34,7 @@ import type { Env } from "./worker";
 import { BudgetError, extractJson, route, workersAI } from "./models";
 import type { IntakeBrain } from "./intake";
 import { callTool, checkPlan, listGated, mcpIntent, mcpServers, tokenVar, type McpServer, toolErrorWords } from "./mcp";
-import { LISTING_START, approveTool, checkTool, gateFor, gateStates, gateStatus, toolGateIntent, turnOff } from "./tool-gate";
+import { LISTING_START, approveTool, checkTool, gateFor, gateStates, gateStatus, switchTool, toolGateIntent, turnOff, type SwitchAnswer, type SwitchRequest } from "./tool-gate";
 import { renderSkill, renderSkills, skillsIntent } from "./skills";
 import { appSend, orbitMcpUrl, type AppsEnv, missingFor } from "./apps";
 import { intakeOf } from "./tenant";
@@ -627,6 +627,23 @@ export class AgentBrain extends DurableObject<Env> {
   /** For the tool catalog screen: what a person decided about each server. Reads only. */
   async toolGateStates(servers: string[]): Promise<Record<string, "approved" | "changed" | "revoked" | "none">> {
     return gateStates(this.ctx.storage, servers);
+  }
+
+  /**
+   * The catalog screen's tap (runway 255). The Worker has already checked the sign-in, the Origin and that the caller is a
+   * person; the rules for who may turn on are decided here, the same as in a thread. null = no such server.
+   */
+  async toolSwitch(req: SwitchRequest): Promise<SwitchAnswer | null> {
+    const srv = withAppServers(mcpServers(this.env.MCP_SERVERS), this.env as unknown as AppsEnv).find((s) => s.name === req.server);
+    if (!srv) return null;
+    const refuse = (status: number, text: string): SwitchAnswer => ({ status, ok: false, text, fingerprint: null });
+    if (!req.name?.trim() || !req.memberId) return refuse(403, "Only a person can do that, and I can't tell who asked. The tool server stays as it is.");
+    if (req.action !== "off" && ownAppNotSetUp(srv, this.env as unknown as AppsEnv)) return refuse(409, `⚪ ${srv.name} isn't set up yet, so there is nothing to check. It stays off.`);
+    if (req.action === "on" && !this.mayResume(req.memberId, req.name)) return refuse(403, `Only ${this.env.HARBOR_ADMINS} can approve a tool server. It stays off.`);
+    const token = (this.env as unknown as Record<string, string | undefined>)[tokenVar(srv.name)];
+    const send = appSend(this.env as unknown as AppsEnv, srv.url);
+    const alert = (title: string, body: string) => intakeOf(this.env).toolGateAlert(title, body);
+    return switchTool(this.ctx.storage, req, async () => (await listGated(srv, token, send, async () => null)).listing, alert, Date.now());
   }
 
   private mayResume(memberId: string, name: string): boolean {

@@ -39,6 +39,8 @@ export interface CatalogEntry {
   /** Who pays. */
   pays: string;
   state: { code: string; label: string };
+  /** MCP servers only: whether the screen may offer Check / Turn on / Turn off. False while a server isn't set up. */
+  switch?: boolean;
 }
 
 export interface Catalog {
@@ -134,6 +136,7 @@ export function mcpEntry(s: McpServer, reached: Reached, gate: GateState): Catal
     can: gate === "approved" ? "Read-only tools only; Harbor never runs one that changes things" : "Not known until a person checks it",
     pays: NOT_RECORDED,
     state,
+    switch: true,
   };
 }
 
@@ -162,7 +165,7 @@ export async function buildCatalog(input: CatalogInput = {}): Promise<Catalog> {
       ...servers.map((s, i) => mcpEntry(s, reached[i]!, input.gate?.(s.name) ?? null)),
       ...(input.own ?? []).filter((o) => !servers.some((s) => s.name === o.name)).map((s) => {
         const e = mcpEntry(s, null, input.gate?.(s.name) ?? null);
-        return input.notSetUp?.includes(s.name) ? { ...e, can: "Nothing yet", state: { code: "not-reached", label: "Not set up yet" } } : e;
+        return input.notSetUp?.includes(s.name) ? { ...e, can: "Nothing yet", switch: false, state: { code: "not-reached", label: "Not set up yet" } } : e;
       }),
       ...(input.skills ?? SKILLS).map(skillEntry),
       ...(input.agents ?? AGENT_RECORDS).map(agentEntry),
