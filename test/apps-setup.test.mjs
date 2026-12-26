@@ -35,6 +35,13 @@ describe("addresses", () => {
   });
 });
 
+test("26 Dec: the connection is always encrypted, and Orbit is a version that can do that", () => {
+  assert.match(appUrl("postgresql://o:p@ep-x.neon.tech/harbor", APPS.orbit, "pw"), /sslmode=require$/);
+  assert.match(appUrl("postgresql://o:p@127.0.0.1:5599/harbor?sslmode=require", APPS.orbit, "pw"), /sslmode=require$/);
+  const [, major, minor, patch] = readFileSync(new URL("../apps/orbit/Dockerfile", import.meta.url), "utf8").match(/^FROM ghcr\.io\/coollabsio\/orbit:(\d+)\.(\d+)\.(\d+)$/m).map(Number);
+  assert.ok(major > 0 || minor > 5 || (minor === 5 && patch >= 1), "0.5.0 and older can't reach Neon");
+});
+
 describe("database", () => {
   test("a new one has the text order Orbit insists on, and is closed to everyone else", async () => {
     const pg = fakePg();

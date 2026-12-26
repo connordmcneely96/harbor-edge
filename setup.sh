@@ -13498,7 +13498,7 @@ cat > src/apps.ts <<'HARBOR_EOF'
 import { Container, getContainer } from "@cloudflare/containers";
 
 export const APPS_VERSION = "apps-v1";
-export const ORBIT_IMAGE_REF = "ghcr.io/coollabsio/orbit:0.2.1";
+export const ORBIT_IMAGE_REF = "ghcr.io/coollabsio/orbit:0.6.0";
 export const OPEN_WEBUI_IMAGE_REF = "ghcr.io/open-webui/open-webui:v0.13.3-slim";
 
 /** Workers AI models Open WebUI lists. Same open models Harbor's router uses (src/models.ts); no training on data. */
@@ -13711,7 +13711,7 @@ mkdir -p apps/orbit apps/open-webui
 cat > apps/orbit/Dockerfile <<'HARBOR_EOF'
 # 639F: Orbit, pinned. Cloudflare Containers builds from a Dockerfile, so this wraps the upstream image.
 # Keep the tag equal to ORBIT_IMAGE_REF in src/apps.ts (a test checks it).
-FROM ghcr.io/coollabsio/orbit:0.2.1
+FROM ghcr.io/coollabsio/orbit:0.6.0
 HARBOR_EOF
 
 cat > apps/open-webui/Dockerfile <<'HARBOR_EOF'
