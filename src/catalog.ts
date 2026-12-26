@@ -51,6 +51,8 @@ export interface CatalogInput {
   servers?: string;
   /** Harbor's own app servers. Listed, never asked: asking would start a sleeping container just to draw a page. */
   own?: McpServer[];
+  /** Names of own servers whose set-up isn't finished. */
+  notSetUp?: string[];
   /** A server's token by name; never leaves this file. Only used to ask the server whether it answers. */
   token?: (name: string) => string | undefined;
   /** What the tool gate says for a server. Leave out when the gate's records can't be read. */
@@ -158,7 +160,10 @@ export async function buildCatalog(input: CatalogInput = {}): Promise<Catalog> {
     version: CATALOG_VERSION,
     entries: [
       ...servers.map((s, i) => mcpEntry(s, reached[i]!, input.gate?.(s.name) ?? null)),
-      ...(input.own ?? []).filter((o) => !servers.some((s) => s.name === o.name)).map((s) => mcpEntry(s, null, input.gate?.(s.name) ?? null)),
+      ...(input.own ?? []).filter((o) => !servers.some((s) => s.name === o.name)).map((s) => {
+        const e = mcpEntry(s, null, input.gate?.(s.name) ?? null);
+        return input.notSetUp?.includes(s.name) ? { ...e, can: "Nothing yet", state: { code: "not-reached", label: "Not set up yet" } } : e;
+      }),
       ...(input.skills ?? SKILLS).map(skillEntry),
       ...(input.agents ?? AGENT_RECORDS).map(agentEntry),
     ],

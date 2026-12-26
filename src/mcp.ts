@@ -33,6 +33,18 @@ export function mcpServers(raw: string | undefined): McpServer[] {
   return out;
 }
 
+/** A server's HTTP failure in plain words, for a person. Anything else is already words, and comes back as it is. */
+export function toolErrorWords(err: unknown): string {
+  const msg = String((err as Error)?.message ?? err).slice(0, 200);
+  const m = msg.match(/^(\S+) \S+ (\d{3})$/);
+  if (!m) return msg;
+  const [, name, code] = m;
+  if (code === "530") return `Nothing answers at **${name}**'s address (error 530). It may not be set up yet, or the address is wrong. It stays off.`;
+  if (code === "404") return `**${name}**'s address is there, but it has no tool server at that path (error 404).`;
+  if (code!.startsWith("5")) return `**${name}** isn't working right now (error ${code}). Try again in a few minutes.`;
+  return `**${name}** refused the request (error ${code}).`;
+}
+
 export function safeUrl(raw: string): string | null {
   try {
     const u = new URL(raw);
