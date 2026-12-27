@@ -32,7 +32,7 @@ export function switchPanel(e, send, done) {
   let shown = null, busy = false;
   const paint = () => {
     on.hidden = !shown; // Turn on appears only after a check
-    off.hidden = e.state?.code !== "approved";
+    off.hidden = !e.on; // approved, even if it isn't answering right now
     for (const b of [check, on, off]) { b.disabled = busy; b.setAttribute("aria-busy", String(busy)); }
   };
   async function go(action, btn, label) {

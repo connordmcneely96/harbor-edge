@@ -631,5 +631,6 @@ describe("Tool catalog screen (255)", () => {
     assert.match(js, /"content-type": "application\/json"/);
     assert.match(js, /e\.kind === "mcp" && e\.switch/);
     assert.match(js, /on\.hidden = !shown/);
+    assert.match(js, /off\.hidden = !e\.on/);
   });
 });

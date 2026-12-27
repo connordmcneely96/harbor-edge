@@ -816,7 +816,8 @@ async function switchRoute(request: Request, env: Env, url: URL): Promise<Respon
   const answer = await agentOf(env).toolSwitch({
     server: body.server, action: body.action as "check" | "on" | "off", ...(body.fingerprint ? { fingerprint: body.fingerprint } : {}),
     memberId: member.id!, name: member.displayName ?? "",
-  }).catch(() => null);
+  }).catch(() => undefined);
+  if (answer === undefined) return say(502, { error: "Harbor couldn't finish that. Reload the page to see how the server stands now." });
   if (!answer) return say(404, { error: "unknown tool server" });
   return say(answer.status, { ok: answer.ok, text: answer.text, fingerprint: answer.fingerprint });
 }
@@ -12377,6 +12378,8 @@ export interface CatalogEntry {
   state: { code: string; label: string };
   /** MCP servers only: whether the screen may offer Check / Turn on / Turn off. False while a server isn't set up. */
   switch?: boolean;
+  /** Approved by a person, whether or not it answers right now: a server that is down can still be turned off. */
+  on?: boolean;
 }
 
 export interface Catalog {
@@ -12473,6 +12476,7 @@ export function mcpEntry(s: McpServer, reached: Reached, gate: GateState): Catal
     pays: NOT_RECORDED,
     state,
     switch: true,
+    on: gate === "approved",
   };
 }
 

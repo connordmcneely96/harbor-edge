@@ -41,6 +41,8 @@ export interface CatalogEntry {
   state: { code: string; label: string };
   /** MCP servers only: whether the screen may offer Check / Turn on / Turn off. False while a server isn't set up. */
   switch?: boolean;
+  /** Approved by a person, whether or not it answers right now: a server that is down can still be turned off. */
+  on?: boolean;
 }
 
 export interface Catalog {
@@ -137,6 +139,7 @@ export function mcpEntry(s: McpServer, reached: Reached, gate: GateState): Catal
     pays: NOT_RECORDED,
     state,
     switch: true,
+    on: gate === "approved",
   };
 }
 

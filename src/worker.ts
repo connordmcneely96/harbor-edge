@@ -472,7 +472,8 @@ async function switchRoute(request: Request, env: Env, url: URL): Promise<Respon
   const answer = await agentOf(env).toolSwitch({
     server: body.server, action: body.action as "check" | "on" | "off", ...(body.fingerprint ? { fingerprint: body.fingerprint } : {}),
     memberId: member.id!, name: member.displayName ?? "",
-  }).catch(() => null);
+  }).catch(() => undefined);
+  if (answer === undefined) return say(502, { error: "Harbor couldn't finish that. Reload the page to see how the server stands now." });
   if (!answer) return say(404, { error: "unknown tool server" });
   return say(answer.status, { ok: answer.ok, text: answer.text, fingerprint: answer.fingerprint });
 }

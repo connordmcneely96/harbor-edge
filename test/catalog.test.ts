@@ -1,7 +1,7 @@
 import { test, describe, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { buildCatalog, NOT_CHECKED, NOT_RECORDED, NOT_REACHED, A_PERSON_DECIDES, skillEntry } from "../src/catalog.ts";
+import { buildCatalog, mcpEntry, NOT_CHECKED, NOT_RECORDED, NOT_REACHED, A_PERSON_DECIDES, skillEntry } from "../src/catalog.ts";
 import { SKILLS } from "../src/skills-data.ts";
 import { AGENT_RECORDS } from "../src/agent-records.ts";
 import { mcpServers } from "../src/mcp.ts";
@@ -299,6 +299,12 @@ describe("POST /api/v1/catalog/switch (255, second slice)", () => {
     assert.equal(body.ok, false);
     assert.match(body.text, /^🔴 /);
     assert.doesNotMatch(JSON.stringify(body), /https:\/\/|a\.example\.com/);
+  });
+
+  test("an approved server that is down or needs a sign-in can still be turned off", () => {
+    const srv = { name: "grokbot", url: "https://mcp.grokbot.dev/mcp" } as never;
+    for (const reached of ["no", "sign-in", "yes", null] as const) assert.equal(mcpEntry(srv, reached, "approved").on, true, String(reached));
+    for (const gate of ["changed", "revoked", "none", null] as const) assert.equal(mcpEntry(srv, "yes", gate).on, false, String(gate));
   });
 
   test("the catalog gives only MCP servers a switch, and not one that isn't set up", async () => {
