@@ -35,6 +35,7 @@ export function ensurePullCounts(sql: PullCountSql): void {
     merged_at INTEGER,
     PRIMARY KEY (repo, pr)
   )`);
+  sql.exec(`CREATE TABLE IF NOT EXISTS pull_gaps (id INTEGER PRIMARY KEY CHECK (id = 1), gaps TEXT NOT NULL)`);
 }
 
 /**
@@ -97,6 +98,21 @@ export function recordMainMerges(sql: PullCountSql, repo: string, merges: MainMe
     if (recordPullCount(sql, repo, m.pr, "merged", m.at > 0 && Number.isFinite(m.at) ? m.at : null)) n++;
   }
   return n;
+}
+
+/** What the last sync could not read. Kept in storage, so a restart never turns an unread count into a plain 0. */
+export function readPullGaps(sql: PullCountSql): PullReadGap {
+  try {
+    const g = JSON.parse(String(sql.exec("SELECT gaps FROM pull_gaps WHERE id = 1").toArray()[0]?.gaps)) as PullReadGap;
+    if (Array.isArray(g?.pullsFailed) && Array.isArray(g?.mergesFailed)) return g;
+  } catch { /* nothing saved: no gap on record */ }
+  return { pullsFailed: [], mergesFailed: [] };
+}
+
+/** Writes only when the answer changed: a sync can run from a Bridge read, and a read that finds nothing new writes nothing. */
+export function savePullGaps(sql: PullCountSql, gaps: PullReadGap): void {
+  const next = JSON.stringify({ pullsFailed: [...gaps.pullsFailed].sort(), mergesFailed: [...gaps.mergesFailed].sort() });
+  if (next !== JSON.stringify(readPullGaps(sql))) sql.exec("INSERT OR REPLACE INTO pull_gaps (id, gaps) VALUES (1, ?)", next);
 }
 
 /** Non-draft open PRs waiting for review, and PRs merged in the last 24 hours by GitHub's merge time. */

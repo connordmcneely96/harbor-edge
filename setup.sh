@@ -2737,7 +2737,7 @@ cat > src/intake.ts <<'HARBOR_EOF'
  * that trains on prompts. Each agent has a weekly spend cap (AGENT_WEEKLY_USD).
  */
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
-import { ensurePullCounts, readPullCounts, recordMainMerges, recordPullList, recordPullWebhook, renderStandup, type PullReadGap } from "./pull-counts";
+import { ensurePullCounts, readPullCounts, recordMainMerges, recordPullList, recordPullWebhook, readPullGaps, renderStandup, savePullGaps } from "./pull-counts";
 import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
@@ -4988,7 +4988,6 @@ export class IntakeBrain extends DurableObject<Env> {
   private lastBuildSync = 0;
   /** From the last sync: merges on each build repo's main, and whether Harbor could read its pull requests. */
   private ghSnapshot: { merges: Record<string, MainMerge[]>; access: Record<string, { ok: boolean; error?: string; at: string }> } = { merges: {}, access: {} };
-  private pullReadGaps: PullReadGap = { pullsFailed: [], mergesFailed: [] };
 
   /**
    * Reconcile every dispatched card that has no merged PR on record: find its PR (merged / open / closed), or read the
@@ -5191,10 +5190,10 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     // Kept in memory: a fresh instance syncs again on its first Bridge read, and reading the Bridge writes nothing.
     this.ghSnapshot = { merges: recent, access: { ...this.ghSnapshot.access, ...Object.fromEntries(access) } };
-    this.pullReadGaps = {
+    savePullGaps(this.ctx.storage.sql, {
       pullsFailed: [...access.entries()].filter(([, a]) => !a.ok).map(([r]) => r),
       mergesFailed: [...mergeAccess.entries()].filter(([, ok]) => !ok).map(([r]) => r),
-    };
+    });
     if (tally.fixed) this.bridgeCache = null;
     // A slot may have opened: let waiting approved specs take it, the same as after a merge.
     if (freed && this.ctx.storage.sql.exec("SELECT 1 FROM items WHERE status = 'queued' LIMIT 1").toArray().length) await this.dispatchQueued(log).catch(() => {});
@@ -5617,7 +5616,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const q = (sql: string, ...args: unknown[]) => Number(this.ctx.storage.sql.exec(sql, ...args).toArray()[0]?.n ?? 0);
     const dispatched = q("SELECT COUNT(*) AS n FROM items WHERE status = 'promoted'");
     const queued = q("SELECT COUNT(*) AS n FROM items WHERE status = 'queued'");
-    return renderStandup(readPullCounts(this.ctx.storage.sql), { dispatched, queued, gaps: this.pullReadGaps });
+    return renderStandup(readPullCounts(this.ctx.storage.sql), { dispatched, queued, gaps: readPullGaps(this.ctx.storage.sql) });
   }
 
   private async say(spaceId: string, rootId: string, body: string): Promise<void> {
@@ -7911,6 +7910,7 @@ export function ensurePullCounts(sql: PullCountSql): void {
     merged_at INTEGER,
     PRIMARY KEY (repo, pr)
   )`);
+  sql.exec(`CREATE TABLE IF NOT EXISTS pull_gaps (id INTEGER PRIMARY KEY CHECK (id = 1), gaps TEXT NOT NULL)`);
 }
 
 /**
@@ -7973,6 +7973,21 @@ export function recordMainMerges(sql: PullCountSql, repo: string, merges: MainMe
     if (recordPullCount(sql, repo, m.pr, "merged", m.at > 0 && Number.isFinite(m.at) ? m.at : null)) n++;
   }
   return n;
+}
+
+/** What the last sync could not read. Kept in storage, so a restart never turns an unread count into a plain 0. */
+export function readPullGaps(sql: PullCountSql): PullReadGap {
+  try {
+    const g = JSON.parse(String(sql.exec("SELECT gaps FROM pull_gaps WHERE id = 1").toArray()[0]?.gaps)) as PullReadGap;
+    if (Array.isArray(g?.pullsFailed) && Array.isArray(g?.mergesFailed)) return g;
+  } catch { /* nothing saved: no gap on record */ }
+  return { pullsFailed: [], mergesFailed: [] };
+}
+
+/** Writes only when the answer changed: a sync can run from a Bridge read, and a read that finds nothing new writes nothing. */
+export function savePullGaps(sql: PullCountSql, gaps: PullReadGap): void {
+  const next = JSON.stringify({ pullsFailed: [...gaps.pullsFailed].sort(), mergesFailed: [...gaps.mergesFailed].sort() });
+  if (next !== JSON.stringify(readPullGaps(sql))) sql.exec("INSERT OR REPLACE INTO pull_gaps (id, gaps) VALUES (1, ?)", next);
 }
 
 /** Non-draft open PRs waiting for review, and PRs merged in the last 24 hours by GitHub's merge time. */

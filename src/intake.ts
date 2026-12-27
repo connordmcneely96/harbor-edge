@@ -47,7 +47,7 @@
  * that trains on prompts. Each agent has a weekly spend cap (AGENT_WEEKLY_USD).
  */
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
-import { ensurePullCounts, readPullCounts, recordMainMerges, recordPullList, recordPullWebhook, renderStandup, type PullReadGap } from "./pull-counts";
+import { ensurePullCounts, readPullCounts, recordMainMerges, recordPullList, recordPullWebhook, readPullGaps, renderStandup, savePullGaps } from "./pull-counts";
 import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
@@ -2298,7 +2298,6 @@ export class IntakeBrain extends DurableObject<Env> {
   private lastBuildSync = 0;
   /** From the last sync: merges on each build repo's main, and whether Harbor could read its pull requests. */
   private ghSnapshot: { merges: Record<string, MainMerge[]>; access: Record<string, { ok: boolean; error?: string; at: string }> } = { merges: {}, access: {} };
-  private pullReadGaps: PullReadGap = { pullsFailed: [], mergesFailed: [] };
 
   /**
    * Reconcile every dispatched card that has no merged PR on record: find its PR (merged / open / closed), or read the
@@ -2501,10 +2500,10 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     // Kept in memory: a fresh instance syncs again on its first Bridge read, and reading the Bridge writes nothing.
     this.ghSnapshot = { merges: recent, access: { ...this.ghSnapshot.access, ...Object.fromEntries(access) } };
-    this.pullReadGaps = {
+    savePullGaps(this.ctx.storage.sql, {
       pullsFailed: [...access.entries()].filter(([, a]) => !a.ok).map(([r]) => r),
       mergesFailed: [...mergeAccess.entries()].filter(([, ok]) => !ok).map(([r]) => r),
-    };
+    });
     if (tally.fixed) this.bridgeCache = null;
     // A slot may have opened: let waiting approved specs take it, the same as after a merge.
     if (freed && this.ctx.storage.sql.exec("SELECT 1 FROM items WHERE status = 'queued' LIMIT 1").toArray().length) await this.dispatchQueued(log).catch(() => {});
@@ -2927,7 +2926,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const q = (sql: string, ...args: unknown[]) => Number(this.ctx.storage.sql.exec(sql, ...args).toArray()[0]?.n ?? 0);
     const dispatched = q("SELECT COUNT(*) AS n FROM items WHERE status = 'promoted'");
     const queued = q("SELECT COUNT(*) AS n FROM items WHERE status = 'queued'");
-    return renderStandup(readPullCounts(this.ctx.storage.sql), { dispatched, queued, gaps: this.pullReadGaps });
+    return renderStandup(readPullCounts(this.ctx.storage.sql), { dispatched, queued, gaps: readPullGaps(this.ctx.storage.sql) });
   }
 
   private async say(spaceId: string, rootId: string, body: string): Promise<void> {

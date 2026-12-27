@@ -244,8 +244,9 @@ describe("IntakeBrain standup and webhook integration", () => {
       "/repos/o/nexus/pulls": [],
       "/repos/o/nexus/commits": [],
     };
-    const { b } = makeBrain(routes);
+    const { b, db } = makeBrain(routes);
     await b.syncBuilds([], true);
+    assert.deepEqual(JSON.parse(String(db.prepare("SELECT gaps FROM pull_gaps").get()?.gaps)), { pullsFailed: ["o/harbor-edge"], mergesFailed: ["o/harbor-edge"] }, "kept through a restart");
     let status = await b.statusLine();
     assert.match(status, /open PRs unknown · merged count unknown \(count may be incomplete: couldn't read GitHub for harbor-edge\)\./);
 
