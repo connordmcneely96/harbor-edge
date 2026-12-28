@@ -3,7 +3,7 @@ import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
-  appHost, appFor, missingFor, orbitEnv, openWebUIEnv, gatewayBase, forwarded, appRoute, appSend, orbitMcpUrl,
+  appHost, appFor, missingFor, orbitEnv, openWebUIEnv, modelBase, forwarded, appRoute, appSend, orbitMcpUrl,
   openWebUIAppUrl, ORBIT_IMAGE_REF, OPEN_WEBUI_IMAGE_REF, OPEN_WEBUI_MODELS, type AppsEnv,
 } from "../src/apps.ts";
 import { withAppServers } from "../src/agent.ts";
@@ -110,28 +110,30 @@ describe("container environment", () => {
   });
   test("Open WebUI: Workers AI through AI Gateway, named models, pgvector, no Ollama", () => {
     const e = openWebUIEnv({ ...base, CF_ACCOUNT_ID: "abc123", AI_GATEWAY: "default", OPEN_WEBUI_AI_KEY: "t", OPEN_WEBUI_DATABASE_URL: "postgres://x", OPEN_WEBUI_SECRET_KEY: "s" });
-    assert.equal(e.OPENAI_API_BASE_URL, "https://gateway.ai.cloudflare.com/v1/abc123/default/workers-ai/v1");
+    assert.equal(e.OPENAI_API_BASE_URL, "https://api.cloudflare.com/client/v4/accounts/abc123/ai/v1");
     assert.equal(e.ENABLE_OLLAMA_API, "false");
     assert.equal(e.VECTOR_DB, "pgvector");
     assert.equal(e.RAG_EMBEDDING_ENGINE, "openai");
     assert.equal(e.WEBUI_URL, "https://chat.leadershiplegacydigital.com");
     const cfg = JSON.parse(e.OPENAI_API_CONFIGS!);
     assert.deepEqual(cfg["0"].model_ids, [...OPEN_WEBUI_MODELS]);
-    assert.equal(cfg["0"].headers, undefined);
+    assert.deepEqual(cfg["0"].headers, { "cf-aig-gateway-id": "default" }, "one key; the gateway is named, not signed in to");
+    assert.equal(e.RAG_OPENAI_API_BASE_URL, e.OPENAI_API_BASE_URL, "embeddings don't fall back to OpenAI");
+    assert.equal(e.RAG_OPENAI_API_KEY, "t");
     assert.equal(e.STORAGE_PROVIDER, undefined, "no R2 keys → local files, no half-set S3");
   });
-  test("an authenticated gateway gets its header; R2 is used only when all four keys exist", () => {
+  test("gateway off sends no gateway header; R2 is used only when all four keys exist", () => {
     const e = openWebUIEnv({
-      ...base, CF_ACCOUNT_ID: "abc", CF_AIG_TOKEN: "aig",
+      ...base, CF_ACCOUNT_ID: "abc", AI_GATEWAY: "off",
       BLOBS_S3_BUCKET: "b", BLOBS_S3_ENDPOINT: "https://r2", BLOBS_S3_ACCESS_KEY_ID: "i", BLOBS_S3_SECRET_ACCESS_KEY: "s",
     });
-    assert.equal(JSON.parse(e.OPENAI_API_CONFIGS!)["0"].headers["cf-aig-authorization"], "Bearer aig");
+    assert.equal(JSON.parse(e.OPENAI_API_CONFIGS!)["0"].headers, undefined);
     assert.equal(e.STORAGE_PROVIDER, "s3");
     assert.equal(e.S3_KEY_PREFIX, "open-webui");
   });
-  test("no account id → no gateway URL", () => {
-    assert.equal(gatewayBase({ APEX_DOMAIN: "x" }), null);
-    assert.equal(gatewayBase({ APEX_DOMAIN: "x", CF_ACCOUNT_ID: "__CF_ACCOUNT_ID__" }), null);
+  test("no account id → no model URL", () => {
+    assert.equal(modelBase({ APEX_DOMAIN: "x" }), null);
+    assert.equal(modelBase({ APEX_DOMAIN: "x", CF_ACCOUNT_ID: "__CF_ACCOUNT_ID__" }), null);
   });
 });
 
@@ -162,6 +164,11 @@ describe("deploy wiring", () => {
     assert.match(readFileSync("apps/orbit/Dockerfile", "utf8"), new RegExp(`^FROM ${ORBIT_IMAGE_REF.replace(/[.]/g, "\\.")}$`, "m"));
     assert.match(readFileSync("apps/open-webui/Dockerfile", "utf8"), new RegExp(`^FROM ${OPEN_WEBUI_IMAGE_REF.replace(/[.]/g, "\\.")}$`, "m"));
     assert.doesNotMatch(ORBIT_IMAGE_REF + OPEN_WEBUI_IMAGE_REF, /:(latest|main)\b/);
+  });
+  test("Open WebUI's image updates Harbor's connection, then starts the app", () => {
+    const d = readFileSync("apps/open-webui/Dockerfile", "utf8");
+    assert.match(d, /^COPY harbor_connection\.py \/app\/backend\/harbor_connection\.py$/m);
+    assert.match(d, /harbor_connection\.py \|\| true; exec bash start\.sh/);
   });
   test("wrangler.toml: both containers capped at one instance, bound and exported", () => {
     for (const c of ["OrbitContainer", "OpenWebUIContainer"]) {

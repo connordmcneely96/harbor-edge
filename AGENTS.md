@@ -166,7 +166,7 @@ saver's note says what it is.
 - `src/apps.ts` runs Orbit (tasks) and Open WebUI (chat) as Cloudflare Containers. Each app owns a whole host under the apex (`ORBIT_HOST`, `OPEN_WEBUI_HOST`; a bare label like `orbit`). The existing `*.<apex>` route and DNS cover them; blank host = off.
 - Images are pinned in `apps/orbit/Dockerfile` and `apps/open-webui/Dockerfile` and must equal `ORBIT_IMAGE_REF` / `OPEN_WEBUI_IMAGE_REF` (a test checks). Never `latest` or `main`.
 - Each app has its own Neon database (`ORBIT_DATABASE_URL`, `OPEN_WEBUI_DATABASE_URL`), never Harbor's, and its own sign-in. Open WebUI files go to R2 via the `BLOBS_S3_*` keys; Orbit's storage bucket is set in its Admin → Storage.
-- Open WebUI's model is Workers AI through AI Gateway (`gatewayBase`), models pinned in `OPEN_WEBUI_MODELS`. No Ollama, no paid API.
+- Open WebUI's model is Workers AI through AI Gateway (`modelBase`: one key with Workers AI Read, the gateway named in a header), models pinned in `OPEN_WEBUI_MODELS`. Open WebUI keeps its first settings in its database, so `apps/open-webui/harbor_connection.py` updates Harbor's own connection at each start. No Ollama, no paid API.
 - Until an app's secrets exist its host answers 503 naming them (never their values) and no container starts. Secrets come only from GitHub Secrets through deploy.yml → setup.sh's secrets file.
 - Orbit's MCP joins the agents' tools as `orbit` (`withAppServers`), reached straight through its container (`appSend`), with the read-only Orbit API token `MCP_TOKEN_ORBIT`.
 

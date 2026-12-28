@@ -6,10 +6,10 @@
 //
 // Data: each app gets its OWN Neon database (ORBIT_DATABASE_URL, OPEN_WEBUI_DATABASE_URL), never Harbor's.
 // Files go to R2 (Open WebUI through the BLOBS_S3_* keys; Orbit through Admin → Storage, saved in its DB).
-// Model: Open WebUI talks to Workers AI through AI Gateway's OpenAI-compatible endpoint. No Ollama.
+// Model: Open WebUI talks to Workers AI on Cloudflare's OpenAI-compatible endpoint, through AI Gateway. No Ollama.
 // Each app keeps its own sign-in. Harbor never reads their data except Orbit's read-only MCP tools (mcp.ts).
 //
-// Images are pinned in apps/*/Dockerfile (Cloudflare can't pull ghcr.io directly, so each is a one-line FROM).
+// Images are pinned in apps/*/Dockerfile (Cloudflare can't pull ghcr.io directly, so each starts FROM the pinned image).
 
 import { Container, getContainer } from "@cloudflare/containers";
 
@@ -32,7 +32,6 @@ export interface AppsEnv {
   APEX_DOMAIN: string;
   CF_ACCOUNT_ID?: string;
   AI_GATEWAY?: string;
-  CF_AIG_TOKEN?: string;
   ORBIT_HOST?: string;
   OPEN_WEBUI_HOST?: string;
   ORBIT_APP_KEY?: string;
@@ -102,20 +101,23 @@ export function orbitEnv(env: AppsEnv): Record<string, string> {
   });
 }
 
-/** AI Gateway's OpenAI-compatible Workers AI endpoint for this account. */
-export function gatewayBase(env: AppsEnv): string | null {
+/**
+ * Cloudflare's OpenAI-compatible endpoint for this account. It takes one key, a token with Workers AI Read.
+ * The older gateway.ai.cloudflare.com address needs a second token (error 2009 without it).
+ */
+export function modelBase(env: AppsEnv): string | null {
   const acct = (env.CF_ACCOUNT_ID ?? "").trim();
   if (!acct || acct.startsWith("__")) return null;
-  return `https://gateway.ai.cloudflare.com/v1/${acct}/${(env.AI_GATEWAY || "default").trim()}/workers-ai/v1`;
+  return `https://api.cloudflare.com/client/v4/accounts/${acct}/ai/v1`;
 }
 
 export function openWebUIEnv(env: AppsEnv): Record<string, string> {
   const host = appHost(env, "chat");
-  const base = gatewayBase(env);
-  const aig = (env.CF_AIG_TOKEN ?? "").trim();
-  // Workers AI has no /models list, so the connection names its models. The gateway token rides as a header
-  // when the gateway is authenticated.
-  const configs = { "0": { enable: true, model_ids: [...OPEN_WEBUI_MODELS], ...(aig ? { headers: { "cf-aig-authorization": `Bearer ${aig}` } } : {}) } };
+  const base = modelBase(env);
+  const gateway = (env.AI_GATEWAY || "default").trim();
+  // Workers AI has no /models list, so the connection names its models. The header sends each chat through
+  // our AI Gateway, so its logs and spend caps still apply.
+  const configs = { "0": { enable: true, model_ids: [...OPEN_WEBUI_MODELS], ...(gateway !== "off" ? { headers: { "cf-aig-gateway-id": gateway } } : {}) } };
   const s3 = !!(env.BLOBS_S3_BUCKET && env.BLOBS_S3_ENDPOINT && env.BLOBS_S3_ACCESS_KEY_ID && env.BLOBS_S3_SECRET_ACCESS_KEY);
   return compact({
     PORT: "8080",
@@ -129,6 +131,9 @@ export function openWebUIEnv(env: AppsEnv): Record<string, string> {
     OPENAI_API_CONFIGS: JSON.stringify(configs),
     RAG_EMBEDDING_ENGINE: "openai",
     RAG_EMBEDDING_MODEL: OPEN_WEBUI_EMBED_MODEL,
+    // Open WebUI does not reuse the chat connection for embeddings: unset, it calls OpenAI with no key.
+    RAG_OPENAI_API_BASE_URL: base ?? undefined,
+    RAG_OPENAI_API_KEY: env.OPEN_WEBUI_AI_KEY,
     STORAGE_PROVIDER: s3 ? "s3" : undefined,
     S3_BUCKET_NAME: s3 ? env.BLOBS_S3_BUCKET : undefined,
     S3_ENDPOINT_URL: s3 ? env.BLOBS_S3_ENDPOINT : undefined,
