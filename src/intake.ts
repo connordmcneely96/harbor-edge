@@ -48,6 +48,7 @@
  */
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
 import { ensurePullCounts, readPullCounts, recordMainMerges, recordPullList, recordPullWebhook, readPullGaps, renderStandup, savePullGaps } from "./pull-counts";
+import { buildStandup, centralDateLabel, centralDay, inClaimOrder, type StandupCard, type StandupIssue, type StandupPull } from "./standup";
 import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
@@ -604,6 +605,8 @@ export class IntakeBrain extends DurableObject<Env> {
       const errors = log.filter((l) => /\bfailed\b/i.test(l) && !/^approvals?:/i.test(l));
       if (errors.length) await this.alert({ level: "high", title: `Harbor ${job} job had ${errors.length} error(s)`, body: errors.slice(0, 4).map((l) => `- ${l.slice(0, 200)}`).join("\n") });
       await this.ctx.storage.put(job === "weekly" ? "lastSprint" : "lastRun", { at: new Date(started).toISOString(), ms: Date.now() - started, log: log.slice(-40) });
+      // #250: one morning standup in #team after the daily job, even when intake found no links.
+      if (job === "daily") await this.morningStandup().catch((err) => console.error(JSON.stringify({ msg: "morning standup failed", error: String(err).slice(0, 200) })));
       // A run started from chat reports back in that thread, so "no cards" always comes with a reason.
       const reply = job === "daily" ? await this.ctx.storage.get<{ spaceId: string; rootId: string }>("runReply") : undefined;
       if (reply) {
@@ -1449,7 +1452,7 @@ export class IntakeBrain extends DurableObject<Env> {
       `📥 **Daily intake — ${date}**: ${keep.length} item${keep.length === 1 ? "" : "s"} worth a look${plan.current ? ` (${forNow} for ${plan.current}, the current MVP session)` : ""}${skipped.length ? `, ${skipped.length} skipped` : ""}.`,
       keep.length ? `Open this thread and tap **🔨 Build in …** under a card to dispatch it (or react ✅ to build in ${this.repo().split("/")[1]}).` : "",
       skipped.length ? `\nSkipped: ${skipped.map((d) => `[${cell(d.c.title).slice(0, 60)}](${d.c.url})`).join(" · ")}` : "",
-      this.standup(),
+      toSpace ? this.standup() : "", // #250: #team gets the morning standup instead, so it is not posted twice
       `\n_Scores are advisory (${SCORE_VERSION}); your ✅ is the decision._`,
     ].filter(Boolean).join("\n");
     const root = ((await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, {
@@ -2943,6 +2946,101 @@ export class IntakeBrain extends DurableObject<Env> {
     for (const r of rows) await this.promote(String(r.id), log);
     // 640T: a freed lane slot may hand the next ready sprint to the planning round.
     await this.autopilotSweep(log).catch((err) => log.push(`autopilot failed: ${String(err).slice(0, 120)}`));
+  }
+
+  /**
+   * #250 (runway 270): one morning standup in #team a day, from GitHub and Harbor's own tables. No model.
+   * One per Central date, claimed before posting, so a retry, a restart or a clock change never posts a second.
+   * Reads only: it never closes, relabels or marks anything. Paused Harbor posts nothing.
+   */
+  private async morningStandup(now = Date.now()): Promise<void> {
+    if (!this.env.AGENT_KEY || !this.env.AGENT_ORG) return;
+    if (await this.paused()) return;
+    const day = centralDay(now);
+    const sql = this.ctx.storage.sql;
+    const ms = (v: unknown) => { const t = typeof v === "number" ? v : Date.parse(String(v ?? "")); return Number.isFinite(t) && t > 0 ? t : null; };
+
+    // Harbor's own records: cards, specs, builds, and the checks it recorded for each pull request.
+    const rows = sql.exec("SELECT id, title, status, created_at, origin_space, issue, issue_repo, target_repo, space_id, root_id, build FROM items WHERE status IN ('posted','spec','promoted') ORDER BY created_at DESC LIMIT 300").toArray();
+    const cards: StandupCard[] = rows.map((r) => {
+      let b: { state?: string; reason?: string | null } | null = null;
+      try { b = r.build ? JSON.parse(String(r.build)) : null; } catch { b = null; }
+      return {
+        id: String(r.id), title: String(r.title ?? ""), status: String(r.status ?? ""), createdAt: ms(r.created_at),
+        private: !!r.origin_space, issue: r.issue == null ? null : Number(r.issue), repo: r.issue_repo ? String(r.issue_repo) : r.target_repo ? String(r.target_repo) : null,
+        spaceId: r.space_id ? String(r.space_id) : null, rootId: r.root_id ? String(r.root_id) : null,
+        buildState: b?.state ?? null, buildReason: b?.reason ?? null,
+      };
+    });
+    const privateIssue = (repo: string, n: number | null) => n != null && cards.some((c) => c.private && c.issue === n && (c.repo ?? repo) === repo);
+    const checksOf = new Map<string, string>();
+    for (const p of sql.exec("SELECT repo, pr, checks FROM pulls").toArray()) {
+      const w = String(p.checks ?? "").split(":").pop() ?? "";
+      if (w) checksOf.set(p.repo + "#" + p.pr, w);
+    }
+    const linked = new Map<string, number>();
+    for (const p of sql.exec("SELECT p.repo, p.pr, i.issue FROM pulls p JOIN items i ON i.id = p.item_id WHERE i.issue IS NOT NULL").toArray()) linked.set(p.repo + "#" + p.pr, Number(p.issue));
+
+    // GitHub, read only. A repo that can't be read makes that part unknown, never 0.
+    let pulls: StandupPull[] | null = [];
+    let issues: StandupIssue[] | null = [];
+    if (!this.env.INTAKE_GH_TOKEN) { pulls = null; issues = null; }
+    for (const repo of this.env.INTAKE_GH_TOKEN ? this.buildRepos() : []) {
+      const list = (await this.gh("GET", "/repos/" + repo + "/issues?state=open&per_page=100").catch(() => null)) as Array<Record<string, any>> | null;
+      if (!Array.isArray(list)) issues = null;
+      else if (issues) for (const i of list) {
+        if (!i || typeof i.number !== "number" || i.pull_request) continue;
+        const labels = (Array.isArray(i.labels) ? i.labels : []).map((l: unknown) => String((typeof l === "string" ? l : (l as { name?: unknown })?.name) ?? "").toLowerCase());
+        issues.push({
+          repo, number: i.number, title: String(i.title ?? ""), url: String(i.html_url ?? ""), labels,
+          createdAt: ms(i.created_at), updatedAt: ms(i.updated_at), dueAt: ms(i.milestone?.due_on), body: String(i.body ?? ""),
+          assignees: (Array.isArray(i.assignees) ? i.assignees : []).map((a: { login?: unknown }) => String(a?.login ?? "")).filter(Boolean),
+        });
+      }
+      const prs = (await this.gh("GET", "/repos/" + repo + "/pulls?state=all&sort=updated&direction=desc&per_page=100").catch(() => null)) as Array<Record<string, any>> | null;
+      if (!Array.isArray(prs)) pulls = null;
+      else if (pulls) for (const p of prs) {
+        if (!p || typeof p.number !== "number") continue;
+        let issue = linked.get(repo + "#" + p.number) ?? null;
+        if (issue == null) {
+          const m = String(p.body ?? "").match(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)/i) ?? String(p.head?.ref ?? "").match(/issue-(\d+)/);
+          if (m) issue = Number(m[1]);
+        }
+        pulls.push({
+          repo, number: p.number, title: String(p.title ?? ""), url: String(p.html_url ?? ""), draft: !!p.draft,
+          state: p.merged_at ? "merged" : p.state === "open" ? "open" : "closed",
+          createdAt: ms(p.created_at), mergedAt: ms(p.merged_at), checks: checksOf.get(repo + "#" + p.number) ?? null,
+          issue, private: privateIssue(repo, issue),
+        });
+      }
+    }
+
+    const prev = await this.ctx.storage.get<{ day: string; at: number; fingerprint?: string }>("standup:last");
+    if (prev?.day === day) return;
+    const label = centralDateLabel(now);
+    const result = buildStandup({ now, since: prev?.at ?? null, pulls, issues, cards, boardUrl: this.webUrl().replace(/\/$/, "") + "/harbor/", dateLabel: label });
+    let text = result.text;
+    if (!result.empty && prev?.fingerprint && prev.fingerprint === result.fingerprint) text = "🧭 **Morning standup — " + label + "**: nothing changed since yesterday.";
+
+    // Claim the day before posting: two runs at once, or a restart after the post, never post a second.
+    let claimed = false;
+    await inClaimOrder(() => this.ctx.blockConcurrencyWhile(async () => {
+      const last = await this.ctx.storage.get<{ day: string }>("standup:last");
+      if (last?.day === day) return;
+      await this.ctx.storage.put("standup:last", { day, at: now, fingerprint: result.fingerprint });
+      claimed = true;
+    }));
+    if (!claimed) return;
+    const spaceId = await this.digestSpace();
+    await this.harbor("POST", "/v1/spaces/" + spaceId + "/messages", { body: text, actingMode: "direct" });
+
+    // Stale work: tell the owning task in its own thread, once per task a day, with no mention (so no extra wake).
+    for (const n of result.notes) {
+      const key = "standup:note:" + n.key;
+      if ((await this.ctx.storage.get<string>(key)) === day) continue;
+      await this.ctx.storage.put(key, day);
+      await this.say(n.spaceId, n.rootId, n.body);
+    }
   }
 
   /** The morning standup line: builds open, PRs waiting for review, merged in the last day. */

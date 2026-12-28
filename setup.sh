@@ -3003,6 +3003,7 @@ cat > src/intake.ts <<'HARBOR_EOF'
  */
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
 import { ensurePullCounts, readPullCounts, recordMainMerges, recordPullList, recordPullWebhook, readPullGaps, renderStandup, savePullGaps } from "./pull-counts";
+import { buildStandup, centralDateLabel, centralDay, inClaimOrder, type StandupCard, type StandupIssue, type StandupPull } from "./standup";
 import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
@@ -3559,6 +3560,8 @@ export class IntakeBrain extends DurableObject<Env> {
       const errors = log.filter((l) => /\bfailed\b/i.test(l) && !/^approvals?:/i.test(l));
       if (errors.length) await this.alert({ level: "high", title: `Harbor ${job} job had ${errors.length} error(s)`, body: errors.slice(0, 4).map((l) => `- ${l.slice(0, 200)}`).join("\n") });
       await this.ctx.storage.put(job === "weekly" ? "lastSprint" : "lastRun", { at: new Date(started).toISOString(), ms: Date.now() - started, log: log.slice(-40) });
+      // #250: one morning standup in #team after the daily job, even when intake found no links.
+      if (job === "daily") await this.morningStandup().catch((err) => console.error(JSON.stringify({ msg: "morning standup failed", error: String(err).slice(0, 200) })));
       // A run started from chat reports back in that thread, so "no cards" always comes with a reason.
       const reply = job === "daily" ? await this.ctx.storage.get<{ spaceId: string; rootId: string }>("runReply") : undefined;
       if (reply) {
@@ -4404,7 +4407,7 @@ export class IntakeBrain extends DurableObject<Env> {
       `📥 **Daily intake — ${date}**: ${keep.length} item${keep.length === 1 ? "" : "s"} worth a look${plan.current ? ` (${forNow} for ${plan.current}, the current MVP session)` : ""}${skipped.length ? `, ${skipped.length} skipped` : ""}.`,
       keep.length ? `Open this thread and tap **🔨 Build in …** under a card to dispatch it (or react ✅ to build in ${this.repo().split("/")[1]}).` : "",
       skipped.length ? `\nSkipped: ${skipped.map((d) => `[${cell(d.c.title).slice(0, 60)}](${d.c.url})`).join(" · ")}` : "",
-      this.standup(),
+      toSpace ? this.standup() : "", // #250: #team gets the morning standup instead, so it is not posted twice
       `\n_Scores are advisory (${SCORE_VERSION}); your ✅ is the decision._`,
     ].filter(Boolean).join("\n");
     const root = ((await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, {
@@ -5898,6 +5901,101 @@ export class IntakeBrain extends DurableObject<Env> {
     for (const r of rows) await this.promote(String(r.id), log);
     // 640T: a freed lane slot may hand the next ready sprint to the planning round.
     await this.autopilotSweep(log).catch((err) => log.push(`autopilot failed: ${String(err).slice(0, 120)}`));
+  }
+
+  /**
+   * #250 (runway 270): one morning standup in #team a day, from GitHub and Harbor's own tables. No model.
+   * One per Central date, claimed before posting, so a retry, a restart or a clock change never posts a second.
+   * Reads only: it never closes, relabels or marks anything. Paused Harbor posts nothing.
+   */
+  private async morningStandup(now = Date.now()): Promise<void> {
+    if (!this.env.AGENT_KEY || !this.env.AGENT_ORG) return;
+    if (await this.paused()) return;
+    const day = centralDay(now);
+    const sql = this.ctx.storage.sql;
+    const ms = (v: unknown) => { const t = typeof v === "number" ? v : Date.parse(String(v ?? "")); return Number.isFinite(t) && t > 0 ? t : null; };
+
+    // Harbor's own records: cards, specs, builds, and the checks it recorded for each pull request.
+    const rows = sql.exec("SELECT id, title, status, created_at, origin_space, issue, issue_repo, target_repo, space_id, root_id, build FROM items WHERE status IN ('posted','spec','promoted') ORDER BY created_at DESC LIMIT 300").toArray();
+    const cards: StandupCard[] = rows.map((r) => {
+      let b: { state?: string; reason?: string | null } | null = null;
+      try { b = r.build ? JSON.parse(String(r.build)) : null; } catch { b = null; }
+      return {
+        id: String(r.id), title: String(r.title ?? ""), status: String(r.status ?? ""), createdAt: ms(r.created_at),
+        private: !!r.origin_space, issue: r.issue == null ? null : Number(r.issue), repo: r.issue_repo ? String(r.issue_repo) : r.target_repo ? String(r.target_repo) : null,
+        spaceId: r.space_id ? String(r.space_id) : null, rootId: r.root_id ? String(r.root_id) : null,
+        buildState: b?.state ?? null, buildReason: b?.reason ?? null,
+      };
+    });
+    const privateIssue = (repo: string, n: number | null) => n != null && cards.some((c) => c.private && c.issue === n && (c.repo ?? repo) === repo);
+    const checksOf = new Map<string, string>();
+    for (const p of sql.exec("SELECT repo, pr, checks FROM pulls").toArray()) {
+      const w = String(p.checks ?? "").split(":").pop() ?? "";
+      if (w) checksOf.set(p.repo + "#" + p.pr, w);
+    }
+    const linked = new Map<string, number>();
+    for (const p of sql.exec("SELECT p.repo, p.pr, i.issue FROM pulls p JOIN items i ON i.id = p.item_id WHERE i.issue IS NOT NULL").toArray()) linked.set(p.repo + "#" + p.pr, Number(p.issue));
+
+    // GitHub, read only. A repo that can't be read makes that part unknown, never 0.
+    let pulls: StandupPull[] | null = [];
+    let issues: StandupIssue[] | null = [];
+    if (!this.env.INTAKE_GH_TOKEN) { pulls = null; issues = null; }
+    for (const repo of this.env.INTAKE_GH_TOKEN ? this.buildRepos() : []) {
+      const list = (await this.gh("GET", "/repos/" + repo + "/issues?state=open&per_page=100").catch(() => null)) as Array<Record<string, any>> | null;
+      if (!Array.isArray(list)) issues = null;
+      else if (issues) for (const i of list) {
+        if (!i || typeof i.number !== "number" || i.pull_request) continue;
+        const labels = (Array.isArray(i.labels) ? i.labels : []).map((l: unknown) => String((typeof l === "string" ? l : (l as { name?: unknown })?.name) ?? "").toLowerCase());
+        issues.push({
+          repo, number: i.number, title: String(i.title ?? ""), url: String(i.html_url ?? ""), labels,
+          createdAt: ms(i.created_at), updatedAt: ms(i.updated_at), dueAt: ms(i.milestone?.due_on), body: String(i.body ?? ""),
+          assignees: (Array.isArray(i.assignees) ? i.assignees : []).map((a: { login?: unknown }) => String(a?.login ?? "")).filter(Boolean),
+        });
+      }
+      const prs = (await this.gh("GET", "/repos/" + repo + "/pulls?state=all&sort=updated&direction=desc&per_page=100").catch(() => null)) as Array<Record<string, any>> | null;
+      if (!Array.isArray(prs)) pulls = null;
+      else if (pulls) for (const p of prs) {
+        if (!p || typeof p.number !== "number") continue;
+        let issue = linked.get(repo + "#" + p.number) ?? null;
+        if (issue == null) {
+          const m = String(p.body ?? "").match(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)/i) ?? String(p.head?.ref ?? "").match(/issue-(\d+)/);
+          if (m) issue = Number(m[1]);
+        }
+        pulls.push({
+          repo, number: p.number, title: String(p.title ?? ""), url: String(p.html_url ?? ""), draft: !!p.draft,
+          state: p.merged_at ? "merged" : p.state === "open" ? "open" : "closed",
+          createdAt: ms(p.created_at), mergedAt: ms(p.merged_at), checks: checksOf.get(repo + "#" + p.number) ?? null,
+          issue, private: privateIssue(repo, issue),
+        });
+      }
+    }
+
+    const prev = await this.ctx.storage.get<{ day: string; at: number; fingerprint?: string }>("standup:last");
+    if (prev?.day === day) return;
+    const label = centralDateLabel(now);
+    const result = buildStandup({ now, since: prev?.at ?? null, pulls, issues, cards, boardUrl: this.webUrl().replace(/\/$/, "") + "/harbor/", dateLabel: label });
+    let text = result.text;
+    if (!result.empty && prev?.fingerprint && prev.fingerprint === result.fingerprint) text = "🧭 **Morning standup — " + label + "**: nothing changed since yesterday.";
+
+    // Claim the day before posting: two runs at once, or a restart after the post, never post a second.
+    let claimed = false;
+    await inClaimOrder(() => this.ctx.blockConcurrencyWhile(async () => {
+      const last = await this.ctx.storage.get<{ day: string }>("standup:last");
+      if (last?.day === day) return;
+      await this.ctx.storage.put("standup:last", { day, at: now, fingerprint: result.fingerprint });
+      claimed = true;
+    }));
+    if (!claimed) return;
+    const spaceId = await this.digestSpace();
+    await this.harbor("POST", "/v1/spaces/" + spaceId + "/messages", { body: text, actingMode: "direct" });
+
+    // Stale work: tell the owning task in its own thread, once per task a day, with no mention (so no extra wake).
+    for (const n of result.notes) {
+      const key = "standup:note:" + n.key;
+      if ((await this.ctx.storage.get<string>(key)) === day) continue;
+      await this.ctx.storage.put(key, day);
+      await this.say(n.spaceId, n.rootId, n.body);
+    }
   }
 
   /** The morning standup line: builds open, PRs waiting for review, merged in the last day. */
@@ -8313,6 +8411,281 @@ export function renderStandup(
     ? ` (count may be incomplete: couldn't read GitHub for ${failed.map((r) => r.split("/")[1] || r).join(", ")})`
     : "";
   return `\n🧭 **Standup:** ${openText} · ${mergedText}${queuedText}${gapText}.`;
+}
+HARBOR_EOF
+cat > src/standup.ts <<'HARBOR_EOF'
+// Morning standup from real records (runway 270, #250).
+//
+// One message a day in #team, after the daily intake job: what waits for Connor, what is blocked and why,
+// what is in progress, and what merged since the last standup. Plain code over GitHub issues and pull
+// requests and Harbor's own items/pulls tables. No model call. Nothing here writes to GitHub.
+// IntakeBrain (src/intake.ts) reads the records, posts the message and keeps the once-a-day marks.
+
+export const STANDUP_MAX_LINES = 10;
+export const REVIEW_OLD_MS = 2 * 86_400_000; // in review this long goes first, with its age
+export const STALE_MS = 3 * 86_400_000; // in progress with no news this long is stale
+const HOUR = 3_600_000;
+const DAY = 86_400_000;
+
+// Claims of the day run one at a time inside this instance, so two runs at once cannot both claim it.
+let claimChain: Promise<unknown> = Promise.resolve();
+export function inClaimOrder<T>(fn: () => Promise<T>): Promise<T> {
+  const run = claimChain.then(fn, fn);
+  claimChain = run.catch(() => {});
+  return run;
+}
+
+export interface StandupPull {
+  repo: string;
+  number: number;
+  title: string;
+  url: string;
+  draft: boolean;
+  state: "open" | "closed" | "merged";
+  /** When the pull request was opened (GitHub created_at), ms. */
+  createdAt: number | null;
+  mergedAt: number | null;
+  /** Checks conclusion when Harbor recorded one ("success", "failure", …); null when not known. */
+  checks: string | null;
+  issue: number | null;
+  private: boolean;
+}
+
+export interface StandupIssue {
+  repo: string;
+  number: number;
+  title: string;
+  url: string;
+  labels: string[];
+  createdAt: number | null;
+  updatedAt: number | null;
+  dueAt: number | null;
+  body: string;
+  assignees: string[];
+}
+
+/** A Harbor card or spec. */
+export interface StandupCard {
+  id: string;
+  title: string;
+  status: string;
+  createdAt: number | null;
+  private: boolean;
+  issue: number | null;
+  repo: string | null;
+  spaceId: string | null;
+  rootId: string | null;
+  /** items.build state: failed, blocked, retrying, closed … */
+  buildState: string | null;
+  buildReason: string | null;
+}
+
+export interface StandupInput {
+  now: number;
+  /** When the last standup was posted, ms; null on the first one (then "since" is the last day). */
+  since: number | null;
+  pulls: StandupPull[] | null; // null = GitHub could not be read
+  issues: StandupIssue[] | null;
+  cards: StandupCard[];
+  boardUrl: string;
+  dateLabel: string;
+}
+
+export interface StandupNote { key: string; spaceId: string; rootId: string; body: string }
+
+export interface StandupResult {
+  text: string;
+  notes: StandupNote[];
+  fingerprint: string;
+  empty: boolean;
+}
+
+/** The Central calendar day, YYYY-MM-DD. One standup per such day, so a clock change never makes two. */
+export function centralDay(now: number): string {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "America/Chicago", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(now));
+}
+
+export function centralDateLabel(now: number): string {
+  return new Date(now).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric", timeZone: "America/Chicago" });
+}
+
+/** One line of text, safe inside markdown: no line breaks, no link or mention syntax, short. */
+export function clean(s: unknown, max = 70): string {
+  const t = String(s ?? "").replace(/[\r\n\t]+/g, " ").replace(/[\[\]<>`@*_~|]/g, "").replace(/\s+/g, " ").trim();
+  return t.length > max ? t.slice(0, max - 1).trimEnd() + "…" : t;
+}
+
+export function age(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) ms = 0;
+  if (ms < HOUR) return `${Math.max(1, Math.round(ms / 60_000))}m`;
+  if (ms < 3 * DAY) return `${Math.floor(ms / HOUR)}h`;
+  return `${Math.floor(ms / DAY)}d`;
+}
+
+const repoName = (repo: string) => repo.split("/")[1] || repo;
+
+/** The agent that owns an issue: its engine label, else an assignee, else the Claude builder (no engine label = Claude). */
+export function ownerOf(issue: StandupIssue): string {
+  const engines = issue.labels.filter((l) => l.startsWith("engine:")).map((l) => l.slice(7)).filter(Boolean);
+  if (engines.length === 1) return engines[0]!;
+  if (engines.length > 1) return engines.join("/");
+  if (issue.assignees.length) return issue.assignees[0]!;
+  return "claude";
+}
+
+const NEXT_STEP = /(^|\n)\s*(?:[-*]\s*)?(?:\*\*)?next(?:\s+steps?)?(?:\*\*)?\s*[:\-–]/i;
+const BLOCK_REASON = /(?:blocked(?:\s+by|\s+on)?|waiting\s+(?:for|on)|reason)\s*[:\-–]?\s*([^\n]{3,120})/i;
+
+function issueName(i: { repo: string; number: number; title: string }): string {
+  return `${repoName(i.repo)} #${i.number} ${clean(i.title)}`.trim();
+}
+
+interface Line { text: string; key: string }
+
+/** Build the morning message and the per-task notes. Pure: same input, same output. */
+export function buildStandup(input: StandupInput): StandupResult {
+  const { now } = input;
+  const since = input.since ?? now - DAY;
+  const pullsKnown = input.pulls !== null;
+  const issuesKnown = input.issues !== null;
+  const pulls = input.pulls ?? [];
+  const issues = input.issues ?? [];
+  const cards = input.cards;
+
+  const openPulls = pulls.filter((p) => p.state === "open" && !p.draft);
+  const pullForIssue = (repo: string, n: number) => openPulls.find((p) => p.repo === repo && p.issue === n);
+
+  // 1. Waiting for Connor
+  const waiting: { line: Line; old: boolean; ageMs: number }[] = [];
+  for (const p of openPulls) {
+    if (p.private) continue;
+    if (p.checks && p.checks !== "success") continue; // not green: blocked below
+    const ageMs = p.createdAt ? now - p.createdAt : 0;
+    const old = !!p.createdAt && ageMs >= REVIEW_OLD_MS;
+    const green = p.checks === "success" ? "green, " : "";
+    waiting.push({
+      old, ageMs,
+      line: { key: `pr:${p.repo}#${p.number}`, text: `- PR ${repoName(p.repo)} #${p.number} ${clean(p.title)}: ${green}in review${p.createdAt ? ` ${age(ageMs)}` : ""}${old ? " (2 days or more)" : ""} · ${p.url}` },
+    });
+  }
+  for (const i of issues) {
+    if (!i.labels.includes("needs-human")) continue;
+    waiting.push({ old: false, ageMs: 0, line: { key: `nh:${i.repo}#${i.number}`, text: `- ${issueName(i)}: needs a person (needs-human) · ${i.url}` } });
+  }
+  let privateWaiting = 0;
+  for (const c of cards) {
+    if (c.status !== "posted" && c.status !== "spec") continue;
+    if (c.private) { privateWaiting++; continue; }
+    const what = c.status === "spec" ? "spec to approve" : "card to decide";
+    waiting.push({ old: false, ageMs: 0, line: { key: `card:${c.id}`, text: `- ${clean(c.title)}: ${what}${c.createdAt ? `, waiting ${age(now - c.createdAt)}` : ""}` } });
+  }
+  waiting.sort((a, b) => Number(b.old) - Number(a.old) || (a.old && b.old ? b.ageMs - a.ageMs : 0));
+
+  // 2. Blocked, and why
+  const blocked: Line[] = [];
+  const blockedKeys = new Set<string>();
+  for (const p of openPulls) {
+    if (p.private || !p.checks || p.checks === "success" || p.checks === "pending") continue;
+    blocked.push({ key: `pr:${p.repo}#${p.number}`, text: `- PR ${repoName(p.repo)} #${p.number} ${clean(p.title)}: checks ${clean(p.checks, 20)} · ${p.url}` });
+    if (p.issue) blockedKeys.add(`${p.repo}#${p.issue}`);
+  }
+  for (const c of cards) {
+    if (c.status !== "promoted" || (c.buildState !== "failed" && c.buildState !== "blocked")) continue;
+    const k = c.repo && c.issue ? `${c.repo}#${c.issue}` : `card:${c.id}`;
+    if (blockedKeys.has(k)) continue;
+    blockedKeys.add(k);
+    const reason = c.buildReason ? clean(c.buildReason, 80) : "no reason written";
+    const name = c.private ? "A private card's build" : c.issue ? `${repoName(c.repo ?? "")} #${c.issue} ${clean(c.title)}`.trim() : clean(c.title);
+    blocked.push({ key: k, text: `- ${name}: builder ${c.buildState}, ${reason}` });
+  }
+  for (const i of issues) {
+    if (!i.labels.includes("blocked") || i.labels.includes("needs-human")) continue;
+    const k = `${i.repo}#${i.number}`;
+    if (blockedKeys.has(k)) continue;
+    blockedKeys.add(k);
+    const m = i.body.match(BLOCK_REASON);
+    blocked.push({ key: k, text: `- ${issueName(i)}: ${m ? clean(m[1], 80) : "no reason written"} · ${i.url}` });
+  }
+
+  // 3. In progress, stale work, and each agent's state
+  const progress: Line[] = [];
+  const notes: StandupNote[] = [];
+  const agentTasks = new Map<string, { working: number; waiting: number }>();
+  const bump = (agent: string, kind: "working" | "waiting") => {
+    const a = agentTasks.get(agent) ?? { working: 0, waiting: 0 };
+    a[kind]++;
+    agentTasks.set(agent, a);
+  };
+  const cardFor = (repo: string, n: number) => cards.find((c) => c.issue === n && (c.repo ?? repo) === repo);
+  for (const i of issues) {
+    const agent = ownerOf(i);
+    if (i.labels.includes("needs-human")) { bump(agent, "waiting"); continue; }
+    if (!i.labels.includes("building")) {
+      if (i.labels.includes("ready")) bump(agent, "waiting");
+      continue;
+    }
+    const k = `${i.repo}#${i.number}`;
+    if (blockedKeys.has(k) || pullForIssue(i.repo, i.number)) { bump(agent, "waiting"); continue; }
+    bump(agent, "working");
+    const card = cardFor(i.repo, i.number);
+    const isPrivate = !!card?.private;
+    const missing: string[] = [];
+    if (i.updatedAt && now - i.updatedAt >= STALE_MS) missing.push(`no news for ${age(now - i.updatedAt)}`);
+    if (!NEXT_STEP.test(i.body)) missing.push("no next step written");
+    if (i.dueAt && i.dueAt < now) missing.push(`past its date (${centralDay(i.dueAt)})`);
+    const name = isPrivate ? `${repoName(i.repo)} #${i.number} (private card)` : issueName(i);
+    const howLong = i.createdAt ? `, open ${age(now - i.createdAt)}` : "";
+    progress.push({ key: k, text: `- ${agent}: ${name}${howLong}${missing.length ? ` · ⚠ ${missing.join(", ")}` : ""}` });
+    if (missing.length && card?.spaceId && card.rootId) {
+      notes.push({
+        key: k, spaceId: card.spaceId, rootId: card.rootId,
+        body: `🧭 Standup: ${repoName(i.repo)} #${i.number} is in progress and ${missing.join(", ")}. Please post where it stands and the next step in this thread.`,
+      });
+    }
+  }
+  const agents = [...agentTasks.entries()].sort(([a], [b]) => a.localeCompare(b))
+    .map(([a, t]) => `${a} ${t.working ? "working" : t.waiting ? "waiting" : "idle"}`);
+
+  // 4. Done since the last standup
+  const done: Line[] = pulls
+    .filter((p) => p.state === "merged" && p.mergedAt !== null && p.mergedAt > since && !p.private)
+    .sort((a, b) => (b.mergedAt ?? 0) - (a.mergedAt ?? 0))
+    .map((p) => ({ key: `pr:${p.repo}#${p.number}`, text: `- ${repoName(p.repo)} #${p.number} ${clean(p.title)} · ${p.url}` }));
+
+  const fingerprint = JSON.stringify([
+    waiting.map((w) => w.line.key).sort(), blocked.map((b) => b.key).sort(), progress.map((p) => p.key).sort(), done.map((d) => d.key).sort(),
+    privateWaiting, pullsKnown, issuesKnown,
+  ]);
+
+  const head = `🧭 **Morning standup — ${input.dateLabel}**`;
+  const nothing = !waiting.length && !privateWaiting && !blocked.length && !progress.length && !done.length;
+  if (nothing && pullsKnown && issuesKnown) {
+    return { text: `${head}: nothing changed since yesterday.`, notes: [], fingerprint, empty: true };
+  }
+
+  const body: string[] = [];
+  const section = (title: string, lines: Line[], unknown: boolean, extra: string[] = []) => {
+    if (unknown) { body.push(`**${title}:** unknown (GitHub could not be read)`); return; }
+    if (!lines.length && !extra.length) { body.push(`**${title}:** none`); return; }
+    body.push(`**${title}** (${lines.length + extra.length})`);
+    for (const l of lines) body.push(l.text);
+    body.push(...extra);
+  };
+  section("Waiting for Connor", waiting.map((w) => w.line), !pullsKnown || !issuesKnown,
+    privateWaiting ? [`- ${privateWaiting} private card${privateWaiting === 1 ? "" : "s"} waiting (not named here)`] : []);
+  section("Blocked", blocked, !pullsKnown);
+  section("In progress", progress, !issuesKnown, agents.length && issuesKnown ? [`- Agents: ${agents.join(" · ")}`] : []);
+  section("Done since the last standup", done, !pullsKnown);
+
+  const all = [head, ...body];
+  let text: string;
+  if (all.length <= STANDUP_MAX_LINES) text = all.join("\n");
+  else {
+    const kept = all.slice(0, STANDUP_MAX_LINES);
+    const dropped = all.length - STANDUP_MAX_LINES;
+    text = [...kept, `… and ${dropped} more · [board](${input.boardUrl})`].join("\n");
+  }
+  return { text, notes, fingerprint, empty: false };
 }
 HARBOR_EOF
 cat > src/inbox.ts <<'HARBOR_EOF'
