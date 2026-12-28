@@ -55,6 +55,21 @@ function row(list, { href, tag, tagClass, title, meta, chat }) {
 }
 function empty(list, text) { const li = document.createElement("li"); li.className = "empty"; li.textContent = text; list.append(li); }
 
+/** The apps row: opens each app in its own window, since each keeps its own sign-in. https addresses only. */
+function renderApps(apps) {
+  const nav = $("apps"); if (!nav) return;
+  const ok = (Array.isArray(apps) ? apps : []).filter((a) => a?.name && /^https:\/\//.test(a.url || ""));
+  nav.replaceChildren(...ok.map((a) => {
+    const link = document.createElement("a");
+    link.className = "glass gcell app-link"; link.href = a.url; link.target = "_blank"; link.rel = "noopener";
+    const name = document.createElement("div"); name.className = "val"; name.textContent = a.name;
+    const what = document.createElement("div"); what.className = "app-what"; what.textContent = a.what || "";
+    link.append(name, what);
+    return link;
+  }));
+  nav.hidden = !ok.length;
+}
+
 export function render(d, { stale = false } = {}) {
   for (const id of ["online", "b-online"]) {
     const online = $(id); if (!online) continue;
@@ -74,6 +89,8 @@ export function render(d, { stale = false } = {}) {
   $("m-spend-bar").style.width = d.spend?.cap ? `${Math.min(100, (100 * d.spend.usd) / d.spend.cap).toFixed(0)}%` : "0";
   set("m-review", d.review?.open == null ? "—" : String(d.review.open)); // null = Harbor can't see open PRs (8 Nov)
   set("m-review-s", d.review ? `${d.review.mergedToday} merged today` : " ");
+
+  renderApps(d.apps);
 
   const [first, second] = nextEvents();
   set("n-cal-v", first.name);
