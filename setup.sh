@@ -610,6 +610,9 @@ const worker = {
     if (url.pathname === "/api/v1/catalog" && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return catalogRoute(request, env, url);
     }
+    if (url.pathname === SWITCH_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
+      return switchRoute(request, env, url);
+    }
 
     if (url.hostname === env.APEX_DOMAIN) {
       const notAllowed = validateMethod(url.pathname, request.method);
@@ -743,11 +746,11 @@ export function bridgeAuthHeaders(request: Request): Record<string, string> {
 }
 
 /** The signed-in member behind a request, asked of Rowboat's /v1/me; null when signed out. */
-async function memberOf(request: Request, env: Env, url: URL): Promise<{ id?: string; displayName?: string } | null> {
+async function memberOf(request: Request, env: Env, url: URL): Promise<{ id?: string; displayName?: string; kind?: string; ownerId?: string; agentKind?: string } | null> {
   const me = new URL("/v1/me", url);
   // Rowboat honours its session cookie only alongside an Origin it trusts (HARBOR_WEB_ORIGINS), so pass that on too.
   const who = await proxyToHarbor(new Request(me, { headers: bridgeAuthHeaders(request) }), env, me).catch(() => null);
-  const member = who?.ok ? ((await who.json().catch(() => null)) as { member?: { id?: string; displayName?: string } } | null)?.member : undefined;
+  const member = who?.ok ? ((await who.json().catch(() => null)) as { member?: { id?: string; displayName?: string; kind?: string; ownerId?: string; agentKind?: string } } | null)?.member : undefined;
   return member?.id ? member : null;
 }
 
@@ -776,6 +779,47 @@ async function catalogRoute(request: Request, env: Env, url: URL): Promise<Respo
   const states = await (async () => agentOf(env).toolGateStates(all.map((s) => s.name)))().catch(() => null);
   const catalog = await buildCatalog({ servers: env.MCP_SERVERS, own: all.slice(listed.length), notSetUp: all.filter((s) => ownAppNotSetUp(s, env as unknown as AppsEnv)).map((s) => s.name), gate: (n) => states?.[n] ?? null, token: (n) => (env as unknown as Record<string, string | undefined>)[tokenVar(n)] });
   return Response.json(catalog, { headers: { ...cors, "Cache-Control": "private, no-store" } });
+}
+
+const SWITCH_PATH = "/api/v1/catalog/switch";
+const SWITCH_ACTIONS = ["check", "on", "off"];
+
+/**
+ * POST /api/v1/catalog/switch (255, second slice): Check, Turn on and Turn off for an MCP server, by tap.
+ * Order matters: method and Origin are refused before anything is read or run; an agent's key is refused for every
+ * action; who may turn on is decided in the agent's brain (`mayResume`), never by the page. Same gate records as the
+ * thread commands. No key, token or full address is in any answer.
+ */
+async function switchRoute(request: Request, env: Env, url: URL): Promise<Response> {
+  const allowed = env.WEB_DOMAIN ? `https://${env.WEB_DOMAIN}` : "";
+  const origin = request.headers.get("Origin");
+  const originOk = !!allowed && origin === allowed;
+  const cors = originOk ? bridgeCors(env, origin) : { Vary: "Origin" };
+  const say = (status: number, body: object, extra: Record<string, string> = {}) =>
+    Response.json(body, { status, headers: { ...cors, "Cache-Control": "no-store", ...extra } });
+  if (request.method === "OPTIONS") {
+    if (!originOk) return new Response(null, { status: 403, headers: { Vary: "Origin" } });
+    return new Response(null, { status: 204, headers: { ...cors, "Access-Control-Allow-Methods": "POST", "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Max-Age": "600" } });
+  }
+  if (request.method !== "POST") return say(405, { error: "POST only" }, { Allow: "POST, OPTIONS" });
+  if (!originOk) return say(403, { error: "origin not allowed" });
+  if (!/^application\/json\s*(;|$)/i.test(request.headers.get("Content-Type") ?? "")) return say(415, { error: "JSON only" });
+  if (request.headers.get("Authorization")) return say(403, { error: "an agent's key is refused; sign in as a person" });
+  const member = await memberOf(request, env, url);
+  if (!member) return signedOut(env, cors);
+  if (member.kind === "agent" || member.ownerId || member.agentKind) return say(403, { error: "an agent is refused; sign in as a person" });
+  const raw = await request.text().catch(() => "");
+  let body: { server?: unknown; action?: unknown; fingerprint?: unknown } | null = null;
+  try { body = raw.length <= 2000 ? JSON.parse(raw) : null; } catch { body = null; }
+  if (!body || typeof body !== "object" || typeof body.server !== "string" || typeof body.action !== "string" || !SWITCH_ACTIONS.includes(body.action)
+    || (body.fingerprint !== undefined && typeof body.fingerprint !== "string")) return say(400, { error: "send {server, action: check|on|off, fingerprint?}" });
+  const answer = await agentOf(env).toolSwitch({
+    server: body.server, action: body.action as "check" | "on" | "off", ...(body.fingerprint ? { fingerprint: body.fingerprint } : {}),
+    memberId: member.id!, name: member.displayName ?? "",
+  }).catch(() => undefined);
+  if (answer === undefined) return say(502, { error: "Harbor couldn't finish that. Reload the page to see how the server stands now." });
+  if (!answer) return say(404, { error: "unknown tool server" });
+  return say(answer.status, { ok: answer.ok, text: answer.text, fingerprint: answer.fingerprint });
 }
 
 // ── GitHub webhook (630T) ───────────────────────────────────────────────────
@@ -1818,7 +1862,7 @@ import type { Env } from "./worker";
 import { BudgetError, extractJson, route, workersAI } from "./models";
 import type { IntakeBrain } from "./intake";
 import { callTool, checkPlan, listGated, mcpIntent, mcpServers, tokenVar, type McpServer, toolErrorWords } from "./mcp";
-import { LISTING_START, approveTool, checkTool, gateFor, gateStates, gateStatus, toolGateIntent, turnOff } from "./tool-gate";
+import { LISTING_START, approveTool, checkTool, gateFor, gateStates, gateStatus, switchTool, toolGateIntent, turnOff, type SwitchAnswer, type SwitchRequest } from "./tool-gate";
 import { renderSkill, renderSkills, skillsIntent } from "./skills";
 import { appSend, orbitMcpUrl, type AppsEnv, missingFor } from "./apps";
 import { intakeOf } from "./tenant";
@@ -2411,6 +2455,23 @@ export class AgentBrain extends DurableObject<Env> {
   /** For the tool catalog screen: what a person decided about each server. Reads only. */
   async toolGateStates(servers: string[]): Promise<Record<string, "approved" | "changed" | "revoked" | "none">> {
     return gateStates(this.ctx.storage, servers);
+  }
+
+  /**
+   * The catalog screen's tap (runway 255). The Worker has already checked the sign-in, the Origin and that the caller is a
+   * person; the rules for who may turn on are decided here, the same as in a thread. null = no such server.
+   */
+  async toolSwitch(req: SwitchRequest): Promise<SwitchAnswer | null> {
+    const srv = withAppServers(mcpServers(this.env.MCP_SERVERS), this.env as unknown as AppsEnv).find((s) => s.name === req.server);
+    if (!srv) return null;
+    const refuse = (status: number, text: string): SwitchAnswer => ({ status, ok: false, text, fingerprint: null });
+    if (!req.name?.trim() || !req.memberId) return refuse(403, "Only a person can do that, and I can't tell who asked. The tool server stays as it is.");
+    if (req.action !== "off" && ownAppNotSetUp(srv, this.env as unknown as AppsEnv)) return refuse(409, `⚪ ${srv.name} isn't set up yet, so there is nothing to check. It stays off.`);
+    if (req.action === "on" && !this.mayResume(req.memberId, req.name)) return refuse(403, `Only ${this.env.HARBOR_ADMINS} can approve a tool server. It stays off.`);
+    const token = (this.env as unknown as Record<string, string | undefined>)[tokenVar(srv.name)];
+    const send = appSend(this.env as unknown as AppsEnv, srv.url);
+    const alert = (title: string, body: string) => intakeOf(this.env).toolGateAlert(title, body);
+    return switchTool(this.ctx.storage, req, async () => (await listGated(srv, token, send, async () => null)).listing, alert, Date.now());
   }
 
   private mayResume(memberId: string, name: string): boolean {
@@ -12315,6 +12376,10 @@ export interface CatalogEntry {
   /** Who pays. */
   pays: string;
   state: { code: string; label: string };
+  /** MCP servers only: whether the screen may offer Check / Turn on / Turn off. False while a server isn't set up. */
+  switch?: boolean;
+  /** Approved by a person, whether or not it answers right now: a server that is down can still be turned off. */
+  on?: boolean;
 }
 
 export interface Catalog {
@@ -12410,6 +12475,8 @@ export function mcpEntry(s: McpServer, reached: Reached, gate: GateState): Catal
     can: gate === "approved" ? "Read-only tools only; Harbor never runs one that changes things" : "Not known until a person checks it",
     pays: NOT_RECORDED,
     state,
+    switch: true,
+    on: gate === "approved",
   };
 }
 
@@ -12438,7 +12505,7 @@ export async function buildCatalog(input: CatalogInput = {}): Promise<Catalog> {
       ...servers.map((s, i) => mcpEntry(s, reached[i]!, input.gate?.(s.name) ?? null)),
       ...(input.own ?? []).filter((o) => !servers.some((s) => s.name === o.name)).map((s) => {
         const e = mcpEntry(s, null, input.gate?.(s.name) ?? null);
-        return input.notSetUp?.includes(s.name) ? { ...e, can: "Nothing yet", state: { code: "not-reached", label: "Not set up yet" } } : e;
+        return input.notSetUp?.includes(s.name) ? { ...e, can: "Nothing yet", switch: false, state: { code: "not-reached", label: "Not set up yet" } } : e;
       }),
       ...(input.skills ?? SKILLS).map(skillEntry),
       ...(input.agents ?? AGENT_RECORDS).map(agentEntry),
@@ -12662,7 +12729,7 @@ cat > src/tool-gate.ts <<'HARBOR_EOF'
  * - Entry and tool names like "constructor" or "__proto__" behave like any other name.
  */
 
-import { isReadOnly, type FullListing } from "./mcp";
+import { isReadOnly, toolErrorWords, type FullListing } from "./mcp";
 
 export interface GateTool {
   name: string;
@@ -13191,6 +13258,63 @@ export function turnOff(store: GateStore, server: string, by: string, now: numbe
     await saveGate(store, r.gate);
     return `Tool server ${server} is off. It stays off until a person approves it again.`;
   });
+}
+
+// ---------- the catalog screen: the same three commands, by tap (runway 255, second slice) ----------
+
+export type SwitchAction = "check" | "on" | "off";
+export interface SwitchRequest {
+  server: string;
+  action: SwitchAction;
+  /** The fingerprint the screen showed. Only "on" uses it. */
+  fingerprint?: string;
+  memberId: string;
+  name: string;
+}
+export interface SwitchAnswer {
+  status: number;
+  ok: boolean;
+  /** The same words the thread gets, as plain text. */
+  text: string;
+  /** The full fingerprint a check shows; null when there is nothing to turn on. */
+  fingerprint: string | null;
+}
+
+/** What a check last showed in a thread, or "" once it was used. Reads only. */
+export async function shownFingerprint(store: GateStore, server: string, thread: string): Promise<string> {
+  const v = await store.get(shownKey(server, thread));
+  return typeof v === "string" ? v : "";
+}
+
+/** The check's last line tells a thread what to type. On the screen the Turn on button does that. */
+const forScreen = (t: string): string => t.split("\n").filter((l) => !l.startsWith("To allow it, reply in this thread")).join("\n");
+
+/**
+ * One tap on the screen. Goes through `checkTool`, `approveTool` and `turnOff` and their one stored gate; there is no
+ * second approval path. A check shown on the screen is kept under that person's own key (`screen:<member>`), so it can't
+ * be used by anyone else, in a thread or on the screen. The caller has already decided who may turn a server on.
+ */
+export async function switchTool(
+  store: GateStore, req: SwitchRequest, listing: () => Promise<FullListing>, alert: Alerter, now: number,
+): Promise<SwitchAnswer> {
+  const thread = `screen:${req.memberId}`;
+  const { server } = req;
+  if (req.action === "off") return { status: 200, ok: true, text: await turnOff(store, server, req.name, now), fingerprint: null };
+  let list: FullListing;
+  try { list = await listing(); } catch (err) { return { status: 502, ok: false, text: `🔴 ${toolErrorWords(err)}`, fingerprint: null }; }
+  if (req.action === "check") {
+    const text = forScreen(await checkTool(store, server, thread, list, alert));
+    return { status: 200, ok: true, text, fingerprint: (await shownFingerprint(store, server, thread)) || null };
+  }
+  const shownFp = await shownFingerprint(store, server, thread);
+  if (!shownFp) return { status: 409, ok: false, text: "Check it first: tap Check, then Turn on.", fingerprint: null };
+  if (typeof req.fingerprint !== "string" || req.fingerprint !== shownFp) {
+    return { status: 409, ok: false, text: "What you saw is not what was last checked. Tap Check again. It stays off.", fingerprint: null };
+  }
+  const said = await approveTool(store, server, thread, list, { name: req.name, kind: "person" }, alert, now);
+  const after = await shownFingerprint(store, server, thread);
+  if (after === "") return { status: 200, ok: true, text: said, fingerprint: null };
+  return { status: 409, ok: false, text: forScreen(said), fingerprint: after };
 }
 HARBOR_EOF
 

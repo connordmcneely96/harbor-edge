@@ -245,3 +245,11 @@ a.station-detail:hover,a.station-detail:focus-visible{border-color:var(--glow)}
 .catalog-state.not-reached,.catalog-state.off{border-color:var(--signal);color:var(--signal)}
 .catalog-state.not-checked{border-color:var(--lamp);color:var(--lamp)}
 #catalog.screen:not([hidden]){display:flex;flex-direction:column;min-height:100dvh}
+.catalog-switch{margin-top:10px}
+.catalog-actions{display:flex;flex-wrap:wrap;gap:8px}
+.catalog-btn{flex:1 1 120px;min-height:48px;padding:0 16px;border-radius:12px;border:1px solid var(--line-strong);background:var(--surface);color:var(--ink);font:600 15px var(--sans);cursor:pointer}
+.catalog-btn.on{background:var(--signal);color:var(--on-signal);border-color:transparent}
+.catalog-btn[hidden]{display:none}
+.catalog-btn:disabled{opacity:.6;cursor:progress}
+.catalog-answer{margin:8px 0 0;padding:10px;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--surface);border:1px solid var(--line-strong);border-radius:10px;font:13px var(--sans);color:var(--ink)}
+.catalog-answer[hidden]{display:none}
