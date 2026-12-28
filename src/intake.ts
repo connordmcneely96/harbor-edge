@@ -47,6 +47,7 @@
  * that trains on prompts. Each agent has a weekly spend cap (AGENT_WEEKLY_USD).
  */
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
+import { ensurePullCounts, readPullCounts, recordMainMerges, recordPullList, recordPullWebhook, readPullGaps, renderStandup, savePullGaps } from "./pull-counts";
 import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
@@ -537,6 +538,7 @@ export class IntakeBrain extends DurableObject<Env> {
       // 640B: Claude's hub invocations and the build issue each became (src/hub.ts).
       ensureInbox(this.ctx.storage.sql); // T08: one inbox (src/inbox.ts)
       ensureTrace(this.ctx.storage.sql); // T11: one trace ID, end to end (src/trace.ts)
+      ensurePullCounts(this.ctx.storage.sql); // 638V correction: count every PR, card or not (src/pull-counts.ts)
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS hub (id TEXT PRIMARY KEY, repo TEXT, issue INTEGER, issue_url TEXT, space_id TEXT, root_id TEXT, state TEXT, reported_at INTEGER)`);
     });
   }
@@ -2369,19 +2371,32 @@ export class IntakeBrain extends DurableObject<Env> {
         access.set(repo, { ok: false, error: code, at: new Date().toISOString() });
         log.push(`build sync: can't read pull requests in ${repo} (${code}); using merges on main`);
       }
+      if (all.length) recordPullList(this.ctx.storage.sql, repo, all);
       prMaps.set(repo, pullsByIssue(all));
       return prMaps.get(repo)!;
     };
     // Merges on the default branch, from merge commits (Contents: read). Page 1 always; more only when a card needs it.
     const mergeState = new Map<string, { list: MainMerge[]; page: number; done: boolean }>();
+    const mergeAccess = new Map<string, boolean>();
     const mergesPage = async (repo: string) => {
       const s = mergeState.get(repo) ?? { list: [], page: 0, done: false };
       mergeState.set(repo, s);
       if (s.done || s.page >= 3) { s.done = true; return false; }
       s.page++;
-      const page = (await this.gh("GET", `/repos/${repo}/commits?per_page=100&page=${s.page}`).catch(() => [])) as MergeCommit[];
-      if (!Array.isArray(page) || page.length < 100) s.done = true;
-      if (Array.isArray(page)) s.list.push(...mainMerges(repo, page));
+      let page: MergeCommit[] | null = null;
+      try {
+        const res = await this.gh("GET", `/repos/${repo}/commits?per_page=100&page=${s.page}`);
+        if (Array.isArray(res)) { page = res as MergeCommit[]; if (!mergeAccess.has(repo)) mergeAccess.set(repo, true); }
+        else mergeAccess.set(repo, false);
+      } catch {
+        mergeAccess.set(repo, false);
+      }
+      if (!page || page.length < 100) s.done = true;
+      if (page) {
+        const merges = mainMerges(repo, page);
+        s.list.push(...merges);
+        recordMainMerges(this.ctx.storage.sql, repo, merges);
+      }
       return !s.done;
     };
     const findMerge = async (repo: string, r: Record<string, unknown>) => {
@@ -2509,6 +2524,10 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     // Kept in memory: a fresh instance syncs again on its first Bridge read, and reading the Bridge writes nothing.
     this.ghSnapshot = { merges: recent, access: { ...this.ghSnapshot.access, ...Object.fromEntries(access) } };
+    savePullGaps(this.ctx.storage.sql, {
+      pullsFailed: [...access.entries()].filter(([, a]) => !a.ok).map(([r]) => r),
+      mergesFailed: [...mergeAccess.entries()].filter(([, ok]) => !ok).map(([r]) => r),
+    });
     if (tally.fixed) this.bridgeCache = null;
     // A slot may have opened: let waiting approved specs take it, the same as after a merge.
     if (freed && this.ctx.storage.sql.exec("SELECT 1 FROM items WHERE status = 'queued' LIMIT 1").toArray().length) await this.dispatchQueued(log).catch(() => {});
@@ -2930,11 +2949,8 @@ export class IntakeBrain extends DurableObject<Env> {
   private standup(): string {
     const q = (sql: string, ...args: unknown[]) => Number(this.ctx.storage.sql.exec(sql, ...args).toArray()[0]?.n ?? 0);
     const dispatched = q("SELECT COUNT(*) AS n FROM items WHERE status = 'promoted'");
-    if (!dispatched) return "";
-    const review = q("SELECT COUNT(*) AS n FROM pulls WHERE state = 'open'");
-    const merged = q("SELECT COUNT(*) AS n FROM pulls WHERE state = 'merged' AND updated_at > ?", Date.now() - 86_400_000);
     const queued = q("SELECT COUNT(*) AS n FROM items WHERE status = 'queued'");
-    return `\n🧭 **Standup:** ${review} PR${review === 1 ? "" : "s"} waiting for review · ${merged} merged in the last day${queued ? ` · ${queued} queued for a lane` : ""}.`;
+    return renderStandup(readPullCounts(this.ctx.storage.sql), { dispatched, queued, gaps: readPullGaps(this.ctx.storage.sql) });
   }
 
   private async say(spaceId: string, rootId: string, body: string): Promise<void> {
@@ -2965,6 +2981,7 @@ export class IntakeBrain extends DurableObject<Env> {
 
     if (event === "pull_request") {
       const pr = payload.pull_request as GhPull;
+      recordPullWebhook(this.ctx.storage.sql, repo, payload.action, pr);
       const known = this.ctx.storage.sql.exec("SELECT item_id FROM pulls WHERE repo = ? AND pr = ?", repo, pr.number).toArray()[0];
       const issueNo = Number((pr.body ?? "").match(PR_CLOSES)?.[1] ?? (pr.head?.ref ?? "").match(/issue-(\d+)/)?.[1] ?? 0);
       const item = known ? this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ?", known.item_id).toArray()[0] : issueNo ? byIssue(issueNo) : undefined;
@@ -3102,6 +3119,7 @@ export class IntakeBrain extends DurableObject<Env> {
       if (!issues?.length) continue;
       const pulls = (await this.gh("GET", `/repos/${repo}/pulls?state=open&per_page=100`).catch(() => null)) as Array<Record<string, any>> | null;
       if (!pulls) continue;
+      recordPullList(this.ctx.storage.sql, repo, pulls);
       for (const i of stalledBuilds(issues, Date.now(), issuesWithPull(pulls))) {
         const key = stallKey(repo, i);
         if (await this.ctx.storage.get(key)) continue;

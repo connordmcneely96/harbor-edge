@@ -3002,6 +3002,7 @@ cat > src/intake.ts <<'HARBOR_EOF'
  * that trains on prompts. Each agent has a weekly spend cap (AGENT_WEEKLY_USD).
  */
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
+import { ensurePullCounts, readPullCounts, recordMainMerges, recordPullList, recordPullWebhook, readPullGaps, renderStandup, savePullGaps } from "./pull-counts";
 import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
@@ -3492,6 +3493,7 @@ export class IntakeBrain extends DurableObject<Env> {
       // 640B: Claude's hub invocations and the build issue each became (src/hub.ts).
       ensureInbox(this.ctx.storage.sql); // T08: one inbox (src/inbox.ts)
       ensureTrace(this.ctx.storage.sql); // T11: one trace ID, end to end (src/trace.ts)
+      ensurePullCounts(this.ctx.storage.sql); // 638V correction: count every PR, card or not (src/pull-counts.ts)
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS hub (id TEXT PRIMARY KEY, repo TEXT, issue INTEGER, issue_url TEXT, space_id TEXT, root_id TEXT, state TEXT, reported_at INTEGER)`);
     });
   }
@@ -5324,19 +5326,32 @@ export class IntakeBrain extends DurableObject<Env> {
         access.set(repo, { ok: false, error: code, at: new Date().toISOString() });
         log.push(`build sync: can't read pull requests in ${repo} (${code}); using merges on main`);
       }
+      if (all.length) recordPullList(this.ctx.storage.sql, repo, all);
       prMaps.set(repo, pullsByIssue(all));
       return prMaps.get(repo)!;
     };
     // Merges on the default branch, from merge commits (Contents: read). Page 1 always; more only when a card needs it.
     const mergeState = new Map<string, { list: MainMerge[]; page: number; done: boolean }>();
+    const mergeAccess = new Map<string, boolean>();
     const mergesPage = async (repo: string) => {
       const s = mergeState.get(repo) ?? { list: [], page: 0, done: false };
       mergeState.set(repo, s);
       if (s.done || s.page >= 3) { s.done = true; return false; }
       s.page++;
-      const page = (await this.gh("GET", `/repos/${repo}/commits?per_page=100&page=${s.page}`).catch(() => [])) as MergeCommit[];
-      if (!Array.isArray(page) || page.length < 100) s.done = true;
-      if (Array.isArray(page)) s.list.push(...mainMerges(repo, page));
+      let page: MergeCommit[] | null = null;
+      try {
+        const res = await this.gh("GET", `/repos/${repo}/commits?per_page=100&page=${s.page}`);
+        if (Array.isArray(res)) { page = res as MergeCommit[]; if (!mergeAccess.has(repo)) mergeAccess.set(repo, true); }
+        else mergeAccess.set(repo, false);
+      } catch {
+        mergeAccess.set(repo, false);
+      }
+      if (!page || page.length < 100) s.done = true;
+      if (page) {
+        const merges = mainMerges(repo, page);
+        s.list.push(...merges);
+        recordMainMerges(this.ctx.storage.sql, repo, merges);
+      }
       return !s.done;
     };
     const findMerge = async (repo: string, r: Record<string, unknown>) => {
@@ -5464,6 +5479,10 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     // Kept in memory: a fresh instance syncs again on its first Bridge read, and reading the Bridge writes nothing.
     this.ghSnapshot = { merges: recent, access: { ...this.ghSnapshot.access, ...Object.fromEntries(access) } };
+    savePullGaps(this.ctx.storage.sql, {
+      pullsFailed: [...access.entries()].filter(([, a]) => !a.ok).map(([r]) => r),
+      mergesFailed: [...mergeAccess.entries()].filter(([, ok]) => !ok).map(([r]) => r),
+    });
     if (tally.fixed) this.bridgeCache = null;
     // A slot may have opened: let waiting approved specs take it, the same as after a merge.
     if (freed && this.ctx.storage.sql.exec("SELECT 1 FROM items WHERE status = 'queued' LIMIT 1").toArray().length) await this.dispatchQueued(log).catch(() => {});
@@ -5885,11 +5904,8 @@ export class IntakeBrain extends DurableObject<Env> {
   private standup(): string {
     const q = (sql: string, ...args: unknown[]) => Number(this.ctx.storage.sql.exec(sql, ...args).toArray()[0]?.n ?? 0);
     const dispatched = q("SELECT COUNT(*) AS n FROM items WHERE status = 'promoted'");
-    if (!dispatched) return "";
-    const review = q("SELECT COUNT(*) AS n FROM pulls WHERE state = 'open'");
-    const merged = q("SELECT COUNT(*) AS n FROM pulls WHERE state = 'merged' AND updated_at > ?", Date.now() - 86_400_000);
     const queued = q("SELECT COUNT(*) AS n FROM items WHERE status = 'queued'");
-    return `\n🧭 **Standup:** ${review} PR${review === 1 ? "" : "s"} waiting for review · ${merged} merged in the last day${queued ? ` · ${queued} queued for a lane` : ""}.`;
+    return renderStandup(readPullCounts(this.ctx.storage.sql), { dispatched, queued, gaps: readPullGaps(this.ctx.storage.sql) });
   }
 
   private async say(spaceId: string, rootId: string, body: string): Promise<void> {
@@ -5920,6 +5936,7 @@ export class IntakeBrain extends DurableObject<Env> {
 
     if (event === "pull_request") {
       const pr = payload.pull_request as GhPull;
+      recordPullWebhook(this.ctx.storage.sql, repo, payload.action, pr);
       const known = this.ctx.storage.sql.exec("SELECT item_id FROM pulls WHERE repo = ? AND pr = ?", repo, pr.number).toArray()[0];
       const issueNo = Number((pr.body ?? "").match(PR_CLOSES)?.[1] ?? (pr.head?.ref ?? "").match(/issue-(\d+)/)?.[1] ?? 0);
       const item = known ? this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ?", known.item_id).toArray()[0] : issueNo ? byIssue(issueNo) : undefined;
@@ -6057,6 +6074,7 @@ export class IntakeBrain extends DurableObject<Env> {
       if (!issues?.length) continue;
       const pulls = (await this.gh("GET", `/repos/${repo}/pulls?state=open&per_page=100`).catch(() => null)) as Array<Record<string, any>> | null;
       if (!pulls) continue;
+      recordPullList(this.ctx.storage.sql, repo, pulls);
       for (const i of stalledBuilds(issues, Date.now(), issuesWithPull(pulls))) {
         const key = stallKey(repo, i);
         if (await this.ctx.storage.get(key)) continue;
@@ -8141,6 +8159,160 @@ export function needsYou(stop: BuilderStop | null, answeredAt: number): string |
 export function answerComment(body: string, who: string, issueNumber: number): string {
   const q = (body.replace(/\[@[^\]]*\]\(#[a-z]+(?::[^)]*)?\)/g, "").trim() || "(no text)").split(/\r?\n/).map((l) => `> ${l}`).join("\n");
   return `@claude continue this build with the answer below, from ${who} in the Harbor thread. Use it for this issue only.\n\n${q}\n\nFollow AGENTS.md. Open the pull request yourself, with \`Closes #${issueNumber}\` in its description. Never deploy. A person merges.`;
+}
+HARBOR_EOF
+cat > src/pull-counts.ts <<'HARBOR_EOF'
+// 638V correction (runway 29i): count every pull request in our build repos, card or not.
+//
+// `pulls` only stores pull requests tied to a Harbor card, and `updated_at` moves on late check results.
+// This table holds only (repo, pr, state, merged_at) so standup and status count every PR once, use GitHub's
+// merge time, skip drafts, and never let a repeated or late event reopen a merged PR.
+// Pure SQL on the Durable Object's SQLite, so tests run it on node:sqlite.
+
+export interface PullCountSql {
+  exec(query: string, ...bindings: unknown[]): { toArray(): Record<string, unknown>[] };
+}
+
+export type PullCountState = "open" | "draft" | "closed" | "merged";
+export interface PullCountSnapshot { review: number; merged: number }
+export interface PullReadGap { pullsFailed: string[]; mergesFailed: string[] }
+export interface PullRecord { number?: number; state?: string; draft?: boolean; merged?: boolean; merged_at?: string | null }
+export interface MainMergeRecord { pr: number; at: number }
+
+const DAY_MS = 86_400_000;
+
+function parseMs(iso: string | null | undefined): number | null {
+  if (!iso) return null;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function validPr(n: unknown): n is number {
+  return typeof n === "number" && Number.isInteger(n) && n > 0;
+}
+
+export function ensurePullCounts(sql: PullCountSql): void {
+  sql.exec(`CREATE TABLE IF NOT EXISTS pull_counts (
+    repo TEXT NOT NULL,
+    pr INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    merged_at INTEGER,
+    PRIMARY KEY (repo, pr)
+  )`);
+  sql.exec(`CREATE TABLE IF NOT EXISTS pull_gaps (id INTEGER PRIMARY KEY CHECK (id = 1), gaps TEXT NOT NULL)`);
+}
+
+/**
+ * Record one pull request's state for counting. Keyed by (repo, pr), so repeats count once.
+ * A merged row never moves back to open, draft or closed, and keeps its first known merge time.
+ */
+export function recordPullCount(sql: PullCountSql, repo: string, pr: number, state: PullCountState, mergedAt: number | null = null): boolean {
+  if (!repo || !validPr(pr)) return false;
+  const at = state === "merged" && mergedAt !== null && Number.isFinite(mergedAt) && mergedAt > 0 ? mergedAt : null;
+  try {
+    sql.exec(
+      `INSERT INTO pull_counts (repo, pr, state, merged_at) VALUES (?,?,?,?)
+       ON CONFLICT(repo, pr) DO UPDATE SET
+         state = CASE WHEN pull_counts.state = 'merged' THEN 'merged' ELSE excluded.state END,
+         merged_at = CASE
+           WHEN pull_counts.state = 'merged' THEN COALESCE(pull_counts.merged_at, excluded.merged_at)
+           ELSE excluded.merged_at
+         END`,
+      repo, pr, state, at,
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Update pull_counts from a GitHub `pull_request` webhook payload. Returns true when recorded. */
+export function recordPullWebhook(sql: PullCountSql, repo: string, action: string | undefined, pr: PullRecord | undefined, now = Date.now()): boolean {
+  if (!pr || !validPr(pr.number)) return false;
+  if (action === "closed") {
+    if (pr.merged || pr.merged_at) return recordPullCount(sql, repo, pr.number, "merged", parseMs(pr.merged_at) ?? now);
+    return recordPullCount(sql, repo, pr.number, "closed", null);
+  }
+  if (action === "opened" || action === "reopened") return recordPullCount(sql, repo, pr.number, pr.draft ? "draft" : "open", null);
+  if (action === "ready_for_review") return recordPullCount(sql, repo, pr.number, "open", null);
+  if (action === "converted_to_draft") return recordPullCount(sql, repo, pr.number, "draft", null);
+  return false;
+}
+
+/** Update pull_counts from a GitHub pulls list response already fetched by sync or stall sweep. */
+export function recordPullList(sql: PullCountSql, repo: string, pulls: PullRecord[]): number {
+  let n = 0;
+  for (const pr of pulls) {
+    if (!pr || !validPr(pr.number)) continue;
+    if (pr.merged || pr.merged_at) {
+      if (recordPullCount(sql, repo, pr.number, "merged", parseMs(pr.merged_at))) n++;
+    } else if (pr.state === "open") {
+      if (recordPullCount(sql, repo, pr.number, pr.draft ? "draft" : "open", null)) n++;
+    } else if (pr.state === "closed") {
+      if (recordPullCount(sql, repo, pr.number, "closed", null)) n++;
+    }
+  }
+  return n;
+}
+
+/** Update pull_counts from merge commits parsed by mainMerges(). */
+export function recordMainMerges(sql: PullCountSql, repo: string, merges: MainMergeRecord[]): number {
+  let n = 0;
+  for (const m of merges) {
+    if (recordPullCount(sql, repo, m.pr, "merged", m.at > 0 && Number.isFinite(m.at) ? m.at : null)) n++;
+  }
+  return n;
+}
+
+/** What the last sync could not read. Kept in storage, so a restart never turns an unread count into a plain 0. */
+export function readPullGaps(sql: PullCountSql): PullReadGap {
+  try {
+    const g = JSON.parse(String(sql.exec("SELECT gaps FROM pull_gaps WHERE id = 1").toArray()[0]?.gaps)) as PullReadGap;
+    if (Array.isArray(g?.pullsFailed) && Array.isArray(g?.mergesFailed)) return g;
+  } catch { /* nothing saved: no gap on record */ }
+  return { pullsFailed: [], mergesFailed: [] };
+}
+
+/** Writes only when the answer changed: a sync can run from a Bridge read, and a read that finds nothing new writes nothing. */
+export function savePullGaps(sql: PullCountSql, gaps: PullReadGap): void {
+  const next = JSON.stringify({ pullsFailed: [...gaps.pullsFailed].sort(), mergesFailed: [...gaps.mergesFailed].sort() });
+  if (next !== JSON.stringify(readPullGaps(sql))) sql.exec("INSERT OR REPLACE INTO pull_gaps (id, gaps) VALUES (1, ?)", next);
+}
+
+/** Non-draft open PRs waiting for review, and PRs merged in the last 24 hours by GitHub's merge time. */
+export function readPullCounts(sql: PullCountSql, now = Date.now()): PullCountSnapshot {
+  const n = (q: string, ...args: unknown[]) => Number(sql.exec(q, ...args).toArray()[0]?.n ?? 0);
+  return {
+    review: n("SELECT COUNT(*) AS n FROM pull_counts WHERE state = 'open'"),
+    merged: n("SELECT COUNT(*) AS n FROM pull_counts WHERE state = 'merged' AND merged_at > ?", now - DAY_MS),
+  };
+}
+
+/**
+ * Format the standup line shared by `@LLD Agent status` and the morning digest.
+ * Shows even with no dispatched card when there is something to count (or a GitHub read gap to warn about).
+ * Never shows 0 as a fact for a count GitHub could not supply.
+ */
+export function renderStandup(
+  counts: PullCountSnapshot,
+  opts: { dispatched: number; queued: number; gaps?: PullReadGap },
+): string {
+  const pullsFailed = opts.gaps?.pullsFailed ?? [];
+  const mergesFailed = opts.gaps?.mergesFailed ?? [];
+  const failed = [...new Set([...pullsFailed, ...mergesFailed])];
+  const incomplete = failed.length > 0;
+  if (!opts.dispatched && !opts.queued && !counts.review && !counts.merged && !incomplete) return "";
+  const openText = pullsFailed.length
+    ? "open PRs unknown"
+    : `${counts.review} PR${counts.review === 1 ? "" : "s"} waiting for review`;
+  const mergedText = !counts.merged && incomplete
+    ? "merged count unknown"
+    : `${counts.merged} merged in the last day`;
+  const queuedText = opts.queued ? ` · ${opts.queued} queued for a lane` : "";
+  const gapText = incomplete
+    ? ` (count may be incomplete: couldn't read GitHub for ${failed.map((r) => r.split("/")[1] || r).join(", ")})`
+    : "";
+  return `\n🧭 **Standup:** ${openText} · ${mergedText}${queuedText}${gapText}.`;
 }
 HARBOR_EOF
 cat > src/inbox.ts <<'HARBOR_EOF'
