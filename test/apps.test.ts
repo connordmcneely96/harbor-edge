@@ -60,6 +60,44 @@ describe("setup gate", () => {
   });
 });
 
+describe("waking up", () => {
+  const html = { headers: { accept: "text/html,application/xhtml+xml" } };
+  const url = "https://chat.leadershiplegacydigital.com/";
+  const env = (answer: () => Response): AppsEnv => ({
+    ...base, OPEN_WEBUI_SECRET_KEY: "s", OPEN_WEBUI_DATABASE_URL: "postgres://u:p@h/db", OPEN_WEBUI_AI_KEY: "k", CF_ACCOUNT_ID: "abc",
+    OPEN_WEBUI: { testFetch: async () => answer() } as never,
+  });
+  const slow = () => new Response("Failed to start container: The container is not listening in the TCP address 10.0.0.1:8080", { status: 500 });
+
+  test("a page load gets a page that reloads itself, not the library's error", async () => {
+    const res = await appRoute(new Request(url, html), env(slow), "chat");
+    assert.equal(res.status, 503);
+    assert.equal(res.headers.get("retry-after"), "8");
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    const body = await res.text();
+    assert.match(body, /Open WebUI is waking up/);
+    assert.match(body, /location\.reload/);
+    assert.match(body, /n <= 15/);
+    assert.doesNotMatch(body, /10\.0\.0\.1|postgres:/);
+  });
+  test("no free instance counts as waking too; an API call or a POST gets plain text", async () => {
+    const none = () => new Response("There is no Container instance available at this time.", { status: 503 });
+    for (const req of [new Request(url + "api/config"), new Request(url, { method: "POST", ...html })]) {
+      const res = await appRoute(req, env(none), "chat");
+      assert.equal(res.status, 503);
+      assert.match(res.headers.get("content-type")!, /text\/plain/);
+      assert.match(await res.text(), /waking up/);
+    }
+  });
+  test("the app's own answers pass through untouched, errors included", async () => {
+    for (const [body, status, type] of [["ok", 200, "text/html"], ["Internal Server Error", 500, "text/plain"], ['{"detail":"x"}', 500, "application/json"]] as const) {
+      const res = await appRoute(new Request(url, html), env(() => new Response(body, { status, headers: { "content-type": type } })), "chat");
+      assert.equal(res.status, status);
+      assert.equal(await res.text(), body);
+    }
+  });
+});
+
 describe("container environment", () => {
   test("Orbit gets only ORBIT_* names (it refuses unknown ones) and a production https origin", () => {
     const e = orbitEnv({ ...base, ORBIT_APP_KEY: "k", ORBIT_DATABASE_URL: "postgres://x" });
