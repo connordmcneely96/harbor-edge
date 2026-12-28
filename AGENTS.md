@@ -171,7 +171,7 @@ saver's note says what it is.
 - Orbit's MCP joins the agents' tools as `orbit` (`withAppServers`), reached straight through its container (`appSend`), with the read-only Orbit API token `MCP_TOKEN_ORBIT`.
 
 - **Setting them up:** Actions → Set up Orbit and chat (`scripts/apps-setup.mjs`). It makes each app's database, database login and keys, and puts them straight into the Worker's secrets. Orbit's owner link goes to Telegram. Orbit must be 0.5.1 or newer: 0.2.1 can't open an encrypted connection, and Neon takes nothing else (26 Dec). After changing Orbit's version, run Deploy Harbor before the set-up, so the container that starts is the new one. Orbit needs a database with a special text order, so don't make it by hand in Neon. A key that exists is never replaced: Orbit's saved secrets depend on it.
-- Orbit's files live on the container's own disk until its owner turns on a bucket in **Admin → Storage**. Until then an uploaded file is lost when the container sleeps.
+- Orbit's uploads go to R2 because the container's own disk is wiped when it sleeps. With any `BLOBS_S3_*` value missing, uploads stay on that disk and are lost.
 
 ## EveryApp Gateway (639H)
 - The Gateway lives at `apps.leadershiplegacydigital.com` in Connor's Cloudflare account. It is set up only by **Actions → Set up EveryApp** (`.github/workflows/everyapp-setup.yml`), which runs `scripts/everyapp-setup.mjs`.
