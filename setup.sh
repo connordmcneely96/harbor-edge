@@ -14013,11 +14013,11 @@ cat > src/apps.ts <<'HARBOR_EOF'
 // them to the app's container. Empty host = the app is off and nothing wakes.
 //
 // Data: each app gets its OWN Neon database (ORBIT_DATABASE_URL, OPEN_WEBUI_DATABASE_URL), never Harbor's.
-// Files go to R2 (Open WebUI through the BLOBS_S3_* keys; Orbit through Admin → Storage, saved in its DB).
-// Model: Open WebUI talks to Workers AI through AI Gateway's OpenAI-compatible endpoint. No Ollama.
+// Files go to R2 through the BLOBS_S3_* keys, each app in its own folder.
+// Model: Open WebUI talks to Workers AI on Cloudflare's OpenAI-compatible endpoint, through AI Gateway. No Ollama.
 // Each app keeps its own sign-in. Harbor never reads their data except Orbit's read-only MCP tools (mcp.ts).
 //
-// Images are pinned in apps/*/Dockerfile (Cloudflare can't pull ghcr.io directly, so each is a one-line FROM).
+// Images are pinned in apps/*/Dockerfile (Cloudflare can't pull ghcr.io directly, so each starts FROM the pinned image).
 
 import { Container, getContainer } from "@cloudflare/containers";
 
@@ -14040,7 +14040,6 @@ export interface AppsEnv {
   APEX_DOMAIN: string;
   CF_ACCOUNT_ID?: string;
   AI_GATEWAY?: string;
-  CF_AIG_TOKEN?: string;
   ORBIT_HOST?: string;
   OPEN_WEBUI_HOST?: string;
   ORBIT_APP_KEY?: string;
@@ -14094,9 +14093,15 @@ export function missingFor(env: AppsEnv, app: AppName): string[] {
   return missing;
 }
 
+/** Harbor's R2 bucket is usable only when all four settings exist. */
+function hasBucket(env: AppsEnv): boolean {
+  return !!(env.BLOBS_S3_BUCKET && env.BLOBS_S3_ENDPOINT && env.BLOBS_S3_ACCESS_KEY_ID && env.BLOBS_S3_SECRET_ACCESS_KEY);
+}
+
 /** Orbit reads only ORBIT_* variables and refuses unknown ones, so this list holds documented names only. */
 export function orbitEnv(env: AppsEnv): Record<string, string> {
   const host = appHost(env, "orbit");
+  const s3 = hasBucket(env);
   return compact({
     ORBIT_ENV: "production",
     ORBIT_BIND: "0.0.0.0",
@@ -14107,24 +14112,37 @@ export function orbitEnv(env: AppsEnv): Record<string, string> {
     ORBIT_TRUSTED_PROXIES: "0.0.0.0/0,::/0",
     ORBIT_APP_KEY: env.ORBIT_APP_KEY,
     ORBIT_DATABASE_URL: env.ORBIT_DATABASE_URL,
+    // The container's disk is wiped when it sleeps, so uploads go to Harbor's R2 bucket, in their own folder.
+    // Orbit records this place: to change it later, first set ORBIT_S3_ATTACHMENTS to "false" and let it move the files.
+    ORBIT_S3_ENDPOINT: s3 ? env.BLOBS_S3_ENDPOINT : undefined,
+    ORBIT_S3_BUCKET: s3 ? env.BLOBS_S3_BUCKET : undefined,
+    ORBIT_S3_PREFIX: s3 ? "orbit" : undefined,
+    ORBIT_S3_REGION: s3 ? "auto" : undefined,
+    ORBIT_S3_ACCESS_KEY_ID: s3 ? env.BLOBS_S3_ACCESS_KEY_ID : undefined,
+    ORBIT_S3_SECRET_ACCESS_KEY: s3 ? env.BLOBS_S3_SECRET_ACCESS_KEY : undefined,
+    ORBIT_S3_PATH_STYLE: s3 ? "true" : undefined,
+    ORBIT_S3_ATTACHMENTS: s3 ? "true" : undefined,
   });
 }
 
-/** AI Gateway's OpenAI-compatible Workers AI endpoint for this account. */
-export function gatewayBase(env: AppsEnv): string | null {
+/**
+ * Cloudflare's OpenAI-compatible endpoint for this account. It takes one key, a token with Workers AI Read.
+ * The older gateway.ai.cloudflare.com address needs a second token (error 2009 without it).
+ */
+export function modelBase(env: AppsEnv): string | null {
   const acct = (env.CF_ACCOUNT_ID ?? "").trim();
   if (!acct || acct.startsWith("__")) return null;
-  return `https://gateway.ai.cloudflare.com/v1/${acct}/${(env.AI_GATEWAY || "default").trim()}/workers-ai/v1`;
+  return `https://api.cloudflare.com/client/v4/accounts/${acct}/ai/v1`;
 }
 
 export function openWebUIEnv(env: AppsEnv): Record<string, string> {
   const host = appHost(env, "chat");
-  const base = gatewayBase(env);
-  const aig = (env.CF_AIG_TOKEN ?? "").trim();
-  // Workers AI has no /models list, so the connection names its models. The gateway token rides as a header
-  // when the gateway is authenticated.
-  const configs = { "0": { enable: true, model_ids: [...OPEN_WEBUI_MODELS], ...(aig ? { headers: { "cf-aig-authorization": `Bearer ${aig}` } } : {}) } };
-  const s3 = !!(env.BLOBS_S3_BUCKET && env.BLOBS_S3_ENDPOINT && env.BLOBS_S3_ACCESS_KEY_ID && env.BLOBS_S3_SECRET_ACCESS_KEY);
+  const base = modelBase(env);
+  const gateway = (env.AI_GATEWAY || "default").trim();
+  // Workers AI has no /models list, so the connection names its models. The header sends each chat through
+  // our AI Gateway, so its logs and spend caps still apply.
+  const configs = { "0": { enable: true, model_ids: [...OPEN_WEBUI_MODELS], ...(gateway !== "off" ? { headers: { "cf-aig-gateway-id": gateway } } : {}) } };
+  const s3 = hasBucket(env);
   return compact({
     PORT: "8080",
     WEBUI_URL: host ? `https://${host}` : undefined,
@@ -14137,6 +14155,9 @@ export function openWebUIEnv(env: AppsEnv): Record<string, string> {
     OPENAI_API_CONFIGS: JSON.stringify(configs),
     RAG_EMBEDDING_ENGINE: "openai",
     RAG_EMBEDDING_MODEL: OPEN_WEBUI_EMBED_MODEL,
+    // Open WebUI does not reuse the chat connection for embeddings: unset, it calls OpenAI with no key.
+    RAG_OPENAI_API_BASE_URL: base ?? undefined,
+    RAG_OPENAI_API_KEY: env.OPEN_WEBUI_AI_KEY,
     STORAGE_PROVIDER: s3 ? "s3" : undefined,
     S3_BUCKET_NAME: s3 ? env.BLOBS_S3_BUCKET : undefined,
     S3_ENDPOINT_URL: s3 ? env.BLOBS_S3_ENDPOINT : undefined,
@@ -14282,6 +14303,85 @@ cat > apps/open-webui/Dockerfile <<'HARBOR_EOF'
 # 639G: Open WebUI (slim: no bundled local models; embeddings come from Workers AI), pinned.
 # Keep the tag equal to OPEN_WEBUI_IMAGE_REF in src/apps.ts (a test checks it).
 FROM ghcr.io/open-webui/open-webui:v0.13.3-slim
+# Keeps Harbor's model connection current (Open WebUI stores its first settings and ignores later ones).
+COPY harbor_connection.py /app/backend/harbor_connection.py
+CMD ["bash", "-c", "python3 harbor_connection.py || true; exec bash start.sh"]
+HARBOR_EOF
+cat > apps/open-webui/harbor_connection.py <<'HARBOR_EOF'
+"""639G: before Open WebUI starts, point Harbor's own model connection at the current settings.
+
+Open WebUI copies its settings into its database on the first start and never reads them from the
+environment again, so a new address or key would be ignored. This updates only the connection Harbor made
+(a Workers AI address on Cloudflare). Connections, models and other settings a person added are left alone.
+Any problem here is one log line; Open WebUI still starts. Values are never printed.
+"""
+import json
+import os
+import re
+
+HARBOR_URL = re.compile(
+    r"^https://(gateway\.ai\.cloudflare\.com/v1/[^/]+/[^/]+/workers-ai/v1"
+    r"|api\.cloudflare\.com/client/v4/accounts/[^/]+/ai/v1)/?$"
+)
+UNSET_RAG = ("", "https://api.openai.com/v1")
+
+
+def plan(rows, url, key, configs):
+    """The rows to change: {config key: new value}. Pure, so it can be tested without Open WebUI."""
+    out = {}
+    urls = list(rows.get("openai.api_base_urls") or [])
+    keys = list(rows.get("openai.api_keys") or [])
+    saved = dict(rows.get("openai.api_configs") or {})
+    at = next((i for i, u in enumerate(urls) if HARBOR_URL.match(u or "")), None)
+    if at is not None:
+        keys += [""] * (len(urls) - len(keys))
+        urls[at], keys[at] = url, key
+        # Open WebUI files a connection's options under its position, or its address in older saves.
+        old = saved.get(str(at)) or {}
+        headers = {k: v for k, v in (old.get("headers") or {}).items() if not k.lower().startswith("cf-aig-")}
+        headers.update((configs.get("0") or {}).get("headers") or {})
+        saved[str(at)] = {**(configs.get("0") or {}), **old, "headers": headers}
+        out = {"openai.api_base_urls": urls, "openai.api_keys": keys, "openai.api_configs": saved}
+    rag = rows.get("rag.openai.api_base_url") or ""
+    if rows.get("rag.embedding_engine") == "openai" and (
+        HARBOR_URL.match(rag) or (rag in UNSET_RAG and not rows.get("rag.openai.api_key"))
+    ):
+        out.update({"rag.openai.api_base_url": url, "rag.openai.api_key": key})
+    return {k: v for k, v in out.items() if rows.get(k) != v}
+
+
+def main():
+    url, key = os.environ.get("OPENAI_API_BASE_URL", ""), os.environ.get("OPENAI_API_KEY", "")
+    if not (HARBOR_URL.match(url) and key and os.environ.get("DATABASE_URL")):
+        return "no Harbor connection in the settings; nothing to do"
+    import psycopg2
+
+    db = psycopg2.connect(os.environ["DATABASE_URL"], connect_timeout=15)
+    try:
+        with db, db.cursor() as cur:
+            cur.execute(
+                "select count(*) from information_schema.columns "
+                "where table_schema = current_schema() and table_name = 'config' and column_name in ('key', 'value')"
+            )
+            if cur.fetchone()[0] != 2:
+                return "first start; Open WebUI reads the settings itself"
+            cur.execute("select key, value from config where key like 'openai.%' or key like 'rag.%'")
+            changes = plan(dict(cur.fetchall()), url, key, json.loads(os.environ.get("OPENAI_API_CONFIGS") or "{}"))
+            for k, v in changes.items():
+                cur.execute(
+                    "update config set value = %s::json, updated_at = extract(epoch from now())::bigint where key = %s",
+                    (json.dumps(v), k),
+                )
+            return f"updated {', '.join(sorted(changes))}" if changes else "already current"
+    finally:
+        db.close()
+
+
+if __name__ == "__main__":
+    try:
+        print(f"harbor connection: {main()}", flush=True)
+    except Exception as e:  # never stop Open WebUI from starting; the type only, since text could hold the address
+        print(f"harbor connection: not updated ({type(e).__name__})", flush=True)
 HARBOR_EOF
 
 cat > src/routing-notes.ts <<'HARBOR_EOF'
