@@ -108,6 +108,15 @@ describe("container environment", () => {
     assert.equal(e.ORBIT_PUBLIC_ORIGIN, "https://orbit.leadershiplegacydigital.com");
     assert.ok(e.ORBIT_TRUSTED_PROXIES);
   });
+  test("Orbit's files go to Harbor's bucket in its own folder, only when all four keys exist", () => {
+    const keys = { BLOBS_S3_BUCKET: "b", BLOBS_S3_ENDPOINT: "https://r2", BLOBS_S3_ACCESS_KEY_ID: "i", BLOBS_S3_SECRET_ACCESS_KEY: "s" };
+    const s3 = (e: Record<string, string>) => Object.fromEntries(Object.entries(e).filter(([k]) => k.startsWith("ORBIT_S3_")));
+    assert.deepEqual(s3(orbitEnv({ ...base, ...keys })), {
+      ORBIT_S3_ENDPOINT: "https://r2", ORBIT_S3_BUCKET: "b", ORBIT_S3_PREFIX: "orbit", ORBIT_S3_REGION: "auto",
+      ORBIT_S3_ACCESS_KEY_ID: "i", ORBIT_S3_SECRET_ACCESS_KEY: "s", ORBIT_S3_PATH_STYLE: "true", ORBIT_S3_ATTACHMENTS: "true",
+    });
+    assert.deepEqual(s3(orbitEnv({ ...base, ...keys, BLOBS_S3_SECRET_ACCESS_KEY: "" })), {});
+  });
   test("Open WebUI: Workers AI through AI Gateway, named models, pgvector, no Ollama", () => {
     const e = openWebUIEnv({ ...base, CF_ACCOUNT_ID: "abc123", AI_GATEWAY: "default", OPEN_WEBUI_AI_KEY: "t", OPEN_WEBUI_DATABASE_URL: "postgres://x", OPEN_WEBUI_SECRET_KEY: "s" });
     assert.equal(e.OPENAI_API_BASE_URL, "https://api.cloudflare.com/client/v4/accounts/abc123/ai/v1");

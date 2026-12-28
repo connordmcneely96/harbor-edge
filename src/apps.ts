@@ -5,7 +5,7 @@
 // them to the app's container. Empty host = the app is off and nothing wakes.
 //
 // Data: each app gets its OWN Neon database (ORBIT_DATABASE_URL, OPEN_WEBUI_DATABASE_URL), never Harbor's.
-// Files go to R2 (Open WebUI through the BLOBS_S3_* keys; Orbit through Admin → Storage, saved in its DB).
+// Files go to R2 through the BLOBS_S3_* keys, each app in its own folder.
 // Model: Open WebUI talks to Workers AI on Cloudflare's OpenAI-compatible endpoint, through AI Gateway. No Ollama.
 // Each app keeps its own sign-in. Harbor never reads their data except Orbit's read-only MCP tools (mcp.ts).
 //
@@ -85,9 +85,15 @@ export function missingFor(env: AppsEnv, app: AppName): string[] {
   return missing;
 }
 
+/** Harbor's R2 bucket is usable only when all four settings exist. */
+function hasBucket(env: AppsEnv): boolean {
+  return !!(env.BLOBS_S3_BUCKET && env.BLOBS_S3_ENDPOINT && env.BLOBS_S3_ACCESS_KEY_ID && env.BLOBS_S3_SECRET_ACCESS_KEY);
+}
+
 /** Orbit reads only ORBIT_* variables and refuses unknown ones, so this list holds documented names only. */
 export function orbitEnv(env: AppsEnv): Record<string, string> {
   const host = appHost(env, "orbit");
+  const s3 = hasBucket(env);
   return compact({
     ORBIT_ENV: "production",
     ORBIT_BIND: "0.0.0.0",
@@ -98,6 +104,16 @@ export function orbitEnv(env: AppsEnv): Record<string, string> {
     ORBIT_TRUSTED_PROXIES: "0.0.0.0/0,::/0",
     ORBIT_APP_KEY: env.ORBIT_APP_KEY,
     ORBIT_DATABASE_URL: env.ORBIT_DATABASE_URL,
+    // The container's disk is wiped when it sleeps, so uploads go to Harbor's R2 bucket, in their own folder.
+    // Orbit records this place: to change it later, first set ORBIT_S3_ATTACHMENTS to "false" and let it move the files.
+    ORBIT_S3_ENDPOINT: s3 ? env.BLOBS_S3_ENDPOINT : undefined,
+    ORBIT_S3_BUCKET: s3 ? env.BLOBS_S3_BUCKET : undefined,
+    ORBIT_S3_PREFIX: s3 ? "orbit" : undefined,
+    ORBIT_S3_REGION: s3 ? "auto" : undefined,
+    ORBIT_S3_ACCESS_KEY_ID: s3 ? env.BLOBS_S3_ACCESS_KEY_ID : undefined,
+    ORBIT_S3_SECRET_ACCESS_KEY: s3 ? env.BLOBS_S3_SECRET_ACCESS_KEY : undefined,
+    ORBIT_S3_PATH_STYLE: s3 ? "true" : undefined,
+    ORBIT_S3_ATTACHMENTS: s3 ? "true" : undefined,
   });
 }
 
@@ -118,7 +134,7 @@ export function openWebUIEnv(env: AppsEnv): Record<string, string> {
   // Workers AI has no /models list, so the connection names its models. The header sends each chat through
   // our AI Gateway, so its logs and spend caps still apply.
   const configs = { "0": { enable: true, model_ids: [...OPEN_WEBUI_MODELS], ...(gateway !== "off" ? { headers: { "cf-aig-gateway-id": gateway } } : {}) } };
-  const s3 = !!(env.BLOBS_S3_BUCKET && env.BLOBS_S3_ENDPOINT && env.BLOBS_S3_ACCESS_KEY_ID && env.BLOBS_S3_SECRET_ACCESS_KEY);
+  const s3 = hasBucket(env);
   return compact({
     PORT: "8080",
     WEBUI_URL: host ? `https://${host}` : undefined,
