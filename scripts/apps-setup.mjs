@@ -148,10 +148,6 @@ export async function setUp(name, { env, connect, secrets, orbit = orbitOwnerLin
     }
     if (first?.done) return `🟢 **Orbit** at ${origin} already has an owner. Its database login was renewed.`;
   }
-  if (name === "chat") {
-    if (env.OPEN_WEBUI_AI_KEY?.trim() && !have.has("OPEN_WEBUI_AI_KEY")) await secrets.put("OPEN_WEBUI_AI_KEY", env.OPEN_WEBUI_AI_KEY.trim());
-    else if (!have.has("OPEN_WEBUI_AI_KEY")) return `🟡 **Open WebUI** has its database and key. It still needs one thing from you: the GitHub secret OPEN_WEBUI_AI_KEY (a Cloudflare token with only Workers AI).`;
-  }
   return fresh ? `🟢 **${app.label}** is set up at ${origin}.` : `⚪ **${app.label}** was already set up at ${origin}. Nothing was changed.`;
 }
 
