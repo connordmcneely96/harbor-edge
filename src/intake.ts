@@ -62,6 +62,7 @@ import { alertChannels, alertsLine, notify, telegramChats, telegramDiagnose, typ
 import { BREAKER_KEY, SPRINTS, alertFor, ask as breakerAskOne, breakerStatusLine, guarded, loadBreakers, modelName, report as breakerReportOne, retryAt, saveBreakers, type Verdict } from "./breaker-use";
 import type { Breakers } from "./breaker";
 import { promptHasNote, reuseKey, sqlReuseStore, withReuse, type ReuseStore } from "./answer-reuse";
+import { failureSignature, judge, loadThread, loopStatusLine, noteDone, noteFailure, stopLine, type LoopEvent, type LoopRole, type ThreadLoop } from "./loop-guard";
 import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
 import { craftRoute, scrapeRoute } from "./craft-anything";
 import { grokTemplatesRoute } from "./grok-bot-templates";
@@ -2149,6 +2150,7 @@ export class IntakeBrain extends DurableObject<Env> {
     for (const inv of invocations.filter((i) => i.state === "pending")) {
       // Paused: leave it pending (Rowboat never times out a pending one); it is picked up after resume.
       if (paused) { waiting = true; continue; }
+      if (!(await this.loopAllowsHub(inv))) continue; // #249: a stopped loop files no build
       const known = this.ctx.storage.sql.exec("SELECT id FROM hub WHERE id = ?", inv.id).toArray()[0];
       if (known) continue;
       // T07: a reply to a build that waits on a person continues that build. It never files a second one.
@@ -2644,6 +2646,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const deploy = await this.deployLine().catch((err) => `🔴 ${String(err).slice(0, 80)}`);
     const paused = await this.paused();
     const last = await this.ctx.storage.get<{ at: string; kind: string; outcome: string }>("act:last");
+    const loopStopped = await this.loopStopped();
     const data = {
       at: new Date().toISOString(),
       paused: paused ? { by: paused.by, at: paused.at } : null,
@@ -2658,6 +2661,7 @@ export class IntakeBrain extends DurableObject<Env> {
       decide, building, pulls, builds,
       engines: this.hubLines(),
       seats: await this.seatReport(),
+      loopStopped,
     };
     this.bridgeCache = { at: Date.now(), data };
     return data;
@@ -2735,6 +2739,7 @@ export class IntakeBrain extends DurableObject<Env> {
       ),
       await this.sprintsLine(),
       await this.breakerLine(),
+      await this.loopLine(),
     ].filter(Boolean).join("\n");
   }
 
@@ -3200,10 +3205,11 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /** Queue a wake for each mention Rowboat accepted. The mention's own id is the key, so one mention is one wake. */
   async wakeFor(invocations: WakeInvocation[]): Promise<number> {
+    const held = await this.loopHeld(invocations).catch(() => new Set<string>()); // #249: a stopped loop wakes nobody
     if (!anyWake(this.env)) return 0;
     const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: WakeMember[] };
     let n = 0;
-    for (const w of wakesFor(invocations, members)) if (canWake(this.env, w.engine) && enqueue(this.ctx.storage.sql, "mention", w.id, w)) n++;
+    for (const w of wakesFor(invocations, members)) if (!held.has(w.id) && canWake(this.env, w.engine) && enqueue(this.ctx.storage.sql, "mention", w.id, w)) n++;
     if (!n) return 0;
     const jobs = new Set((await this.ctx.storage.get<string[]>("jobs")) ?? []);
     jobs.add("inbox");
@@ -3211,6 +3217,187 @@ export class IntakeBrain extends DurableObject<Env> {
     const at = Date.now() + 500, cur = await this.ctx.storage.getAlarm();
     if (cur === null || cur > at) await this.ctx.storage.setAlarm(at);
     return n;
+  }
+
+
+  // ── loop limit: agents can't keep waking each other (runway 268, part 1) ──
+
+  private loopQueue: Promise<unknown> = Promise.resolve();
+  private loopTurn<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.loopQueue.then(fn, fn);
+    this.loopQueue = run.catch(() => undefined);
+    return run;
+  }
+
+  private loopKey(spaceId: string, rootId: string): string { return "loop:" + spaceId + ":" + rootId; }
+
+  /** Who is who: Harbor itself, agents, people. Null when the members can't be read. */
+  private async loopRoles(): Promise<{ me: string | null; agents: Set<string> } | null> {
+    try {
+      const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; kind?: string; ownerId?: string; agentKind?: string }[] };
+      if (!Array.isArray(members)) return null;
+      const me = await this.me().catch(() => null);
+      const agents = new Set(members.filter((m) => m.kind === "agent" || m.ownerId || m.agentKind).map((m) => m.id));
+      if (me) agents.add(me);
+      return { me, agents };
+    } catch { return null; }
+  }
+
+  private loopRole(authorId: string | null | undefined, roles: { me: string | null; agents: Set<string> } | null): LoopRole {
+    if (!authorId || !roles) return "unknown";
+    if (roles.me && authorId === roles.me) return "harbor";
+    return roles.agents.has(authorId) ? "agent" : "person";
+  }
+
+  private async loopSave(key: string, t: ThreadLoop): Promise<void> {
+    await this.ctx.storage.put(key, t);
+    const index = new Set((await this.ctx.storage.get<string[]>("loop:stopped")) ?? []);
+    if (t.stopped) index.add(key); else index.delete(key);
+    await this.ctx.storage.put("loop:stopped", [...index]);
+  }
+
+  /** Post the thread's one stop line, as Harbor. Marks it posted only when the post went through. */
+  private async loopPost(spaceId: string, rootId: string, t: ThreadLoop): Promise<void> {
+    if (!t.stopped || t.stopped.posted) return;
+    try {
+      await this.harbor("POST", "/v1/spaces/" + encodeURIComponent(spaceId) + "/messages", { threadRoot: rootId, body: stopLine(t.stopped.reason), actingMode: "direct" });
+      t.stopped.posted = true;
+    } catch (err) {
+      console.error(JSON.stringify({ msg: "loop stop not posted", error: String(err).slice(0, 120) }));
+    }
+  }
+
+  /**
+   * Bring a thread's record up to date from the thread itself: every message not judged yet, in stream order.
+   * This sees a person's reply that mentions nobody, and an agent's hand-off that never reached a wake.
+   * Returns the record and the invocation ids that must not wake or build.
+   */
+  private async loopSync(spaceId: string, rootId: string, roles: { me: string | null; agents: Set<string> } | null): Promise<{ t: ThreadLoop; held: Set<string> }> {
+    const key = this.loopKey(spaceId, rootId);
+    let t = loadThread(await this.ctx.storage.get(key).catch(() => undefined));
+    const held = new Set<string>();
+    type Msg = { id: string; offset?: number; postedAt?: string; author?: { memberId?: string }; mentions?: string[]; deletedAt?: string };
+    const page = (await this.harbor("GET", "/v1/spaces/" + encodeURIComponent(spaceId) + "/threads/" + encodeURIComponent(rootId) + "?limit=200")) as { root?: Msg; messages?: Msg[] };
+    if (!page || (!page.root && !Array.isArray(page.messages))) throw new Error("thread unreadable");
+    const msgs = [page.root, ...(page.messages ?? [])].filter((m): m is Msg => !!m && typeof m.id === "string" && !m.deletedAt);
+    msgs.sort((a, b) => (a.offset ?? 0) - (b.offset ?? 0));
+    type Inv = { id: string; agentId: string; state: string; error?: string; trigger?: { messageId?: string }; conversation?: { threadRootId?: string } };
+    const invs = ((await this.harbor("GET", "/v1/spaces/" + encodeURIComponent(spaceId) + "/invocations?threadRootId=" + encodeURIComponent(rootId)).catch(() => ({ invocations: [] }))) as { invocations?: Inv[] }).invocations ?? [];
+    const here = (Array.isArray(invs) ? invs : []).filter((i) => i && (!i.conversation?.threadRootId || i.conversation.threadRootId === rootId));
+    const order = new Map(msgs.map((m, i) => [m.id, i]));
+    for (const [idx, m] of msgs.entries()) {
+      if (t.messages.includes("m:" + m.id)) continue;
+      const offset = typeof m.offset === "number" ? m.offset : 0;
+      const authorId = m.author?.memberId ?? null;
+      const role = this.loopRole(authorId, roles);
+      if (role === "unknown") console.log(JSON.stringify({ msg: "loop guard: author can't be read, treated as a person", messageId: m.id }));
+      const mentions = (Array.isArray(m.mentions) ? m.mentions : []).filter((id) => !!roles?.agents.has(id));
+      // Failures and finished turns from earlier messages in the thread count against this one.
+      for (const i of here) {
+        const at = i.trigger?.messageId ? order.get(i.trigger.messageId) : undefined;
+        if (at !== undefined && at >= idx) continue;
+        if (i.state === "failed") t = noteFailure(t, i.id, failureSignature(i.error));
+        if (i.state === "done") t = noteDone(t, i.agentId);
+      }
+      if (role === "agent" && !mentions.length) {
+        t.messages.push("m:" + m.id);
+        if (offset > t.lastOffset) t.lastOffset = offset;
+        continue;
+      }
+      const e: LoopEvent = { key: "m:" + m.id, messageId: m.id, offset, at: Date.parse(m.postedAt ?? "") || Date.now(), authorId, role, mentions };
+      const d = judge(t, e);
+      t = d.thread;
+      if (d.action === "stop") for (const i of here) if (i.trigger?.messageId === m.id) held.add(i.id);
+      if (d.post) await this.loopPost(spaceId, rootId, t);
+    }
+    // A stopped thread holds every invocation its stopped message made, and any later agent hand-off.
+    if (t.stopped) for (const i of here) {
+      const at = i.trigger?.messageId ? order.get(i.trigger.messageId) : undefined;
+      const stopAt = order.get(t.stopped.messageId);
+      if (at !== undefined && stopAt !== undefined && at >= stopAt) held.add(i.id);
+    }
+    await this.loopSave(key, t);
+    return { t, held };
+  }
+
+  /** Invocation ids among these that a stopped loop holds back. Paused: nothing is judged or posted. */
+  private async loopHeld(invocations: WakeInvocation[]): Promise<Set<string>> {
+    const held = new Set<string>();
+    if (!Array.isArray(invocations) || !invocations.length || (await this.paused())) return held;
+    return this.loopTurn(async () => {
+      const roles = await this.loopRoles();
+      const threads = new Map<string, { spaceId: string; rootId: string; ids: string[] }>();
+      for (const i of invocations) {
+        if (!i?.id || !i.conversation?.spaceId || !i.conversation.threadRootId) continue;
+        const k = this.loopKey(i.conversation.spaceId, i.conversation.threadRootId);
+        const g = threads.get(k) ?? { spaceId: i.conversation.spaceId, rootId: i.conversation.threadRootId, ids: [] };
+        g.ids.push(i.id);
+        threads.set(k, g);
+      }
+      for (const g of threads.values()) {
+        let synced: { t: ThreadLoop; held: Set<string> } | null = null;
+        try { synced = await this.loopSync(g.spaceId, g.rootId, roles); } catch { synced = null; }
+        for (const id of g.ids) {
+          const inv = invocations.find((x) => x.id === id);
+          if (synced) {
+            if (synced.held.has(id)) held.add(id);
+            else if (await this.loopJudgeCarried(g.spaceId, g.rootId, inv, roles, true)) held.add(id);
+          } else if (await this.loopJudgeCarried(g.spaceId, g.rootId, inv, roles, false).catch(() => false)) held.add(id);
+        }
+      }
+      return held;
+    });
+  }
+
+  /**
+   * Judge an invocation from the fields it carries, when the thread read failed or did not include its message.
+   * onlyIfUnseen: after a good thread read, only an invocation whose message is not in the thread is judged here.
+   * An unknown author counts as a person.
+   */
+  private async loopJudgeCarried(spaceId: string, rootId: string, inv: WakeInvocation | undefined, roles: { me: string | null; agents: Set<string> } | null, onlyIfUnseen: boolean): Promise<boolean> {
+    if (!inv) return false;
+    const key = this.loopKey(spaceId, rootId);
+    const t = loadThread(await this.ctx.storage.get(key).catch(() => undefined));
+    const trig = (inv as { trigger?: { messageId?: string; authorId?: string } }).trigger;
+    const messageId = trig?.messageId ?? "";
+    if (onlyIfUnseen && (!messageId || t.messages.includes("m:" + messageId))) return false;
+    if (messageId && t.messages.includes("m:" + messageId)) return !!t.stopped;
+    if (t.seen.includes(inv.id)) return !!t.stopped;
+    const authorId = trig?.authorId ?? null;
+    const role = this.loopRole(authorId, roles);
+    if (role === "unknown") console.log(JSON.stringify({ msg: "loop guard: author can't be read, treated as a person", invocationId: inv.id }));
+    const d = judge(t, { key: inv.id, messageId, offset: 0, at: Date.now(), authorId, role, mentions: [inv.agentId] });
+    if (d.post) await this.loopPost(spaceId, rootId, d.thread);
+    await this.loopSave(key, d.thread);
+    return d.action === "stop";
+  }
+
+  /** The Claude builder's pending mention: false when a stopped loop means no build is filed. */
+  private async loopAllowsHub(inv: { id: string; agentId?: string; conversation: { spaceId: string; threadRootId: string }; trigger?: { messageId?: string; authorId?: string } }): Promise<boolean> {
+    try {
+      const held = await this.loopHeld([{ ...inv, agentId: inv.agentId ?? "", state: "pending" } as WakeInvocation]);
+      return !held.has(inv.id);
+    } catch { return true; }
+  }
+
+  /** Stopped threads, for status and the bridge. Ids and reasons only, never message text. */
+  private async loopStopped(): Promise<{ count: number; label: string; stops: { thread: string; from: string; to: string; when: string; reason: string; link: string }[] }> {
+    const stops: { thread: string; from: string; to: string; when: string; reason: string; link: string }[] = [];
+    try {
+      for (const key of (await this.ctx.storage.get<string[]>("loop:stopped")) ?? []) {
+        const t = loadThread(await this.ctx.storage.get(key));
+        if (!t.stopped) continue;
+        const rest = key.slice("loop:".length);
+        const cut = rest.indexOf(":");
+        const spaceId = rest.slice(0, cut), rootId = rest.slice(cut + 1);
+        stops.push({ thread: spaceId + "/" + rootId, from: t.stopped.from, to: t.stopped.to, when: new Date(t.stopped.at).toISOString(), reason: t.stopped.reason, link: this.threadLink(spaceId, rootId) });
+      }
+    } catch { /* status still answers */ }
+    return { count: stops.length, label: "Loop stopped", stops };
+  }
+
+  private async loopLine(): Promise<string> {
+    return loopStatusLine((await this.loopStopped()).count);
   }
 
   /** An agent posted over MCP: ask Rowboat who is waiting in that Space. */
