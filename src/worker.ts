@@ -37,6 +37,7 @@ import { buildCatalog } from "./catalog";
 import { mcpServers, tokenVar } from "./mcp";
 
 export { AgentBrain, IntakeBrain, OrbitContainer, OpenWebUIContainer };
+export { ContainerProxy } from "@cloudflare/containers"; // carries Open WebUI's model calls to src/app-models.ts
 
 /** Must match the weekly entry in wrangler.toml [triggers]. */
 const WEEKLY_CRON = "0 1 * * 1";
@@ -159,7 +160,6 @@ export interface Env {
   ORBIT_DATABASE_URL?: string;
   OPEN_WEBUI_SECRET_KEY?: string;
   OPEN_WEBUI_DATABASE_URL?: string;
-  OPEN_WEBUI_AI_KEY?: string;
   ORBIT?: DurableObjectNamespace<OrbitContainer>;
   OPEN_WEBUI?: DurableObjectNamespace<OpenWebUIContainer>;
 }

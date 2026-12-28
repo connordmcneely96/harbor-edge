@@ -117,8 +117,8 @@ CF_ACCOUNT_ID = "__CF_ACCOUNT_ID__"
 #   X_CLIENT_SECRET         X app's OAuth 2.0 client secret (only for a confidential X app)
 #   GOOGLE_SA_JSON          Google service account key JSON, to append to the NotebookLM Doc
 #   ORBIT_APP_KEY / ORBIT_DATABASE_URL       639F: Orbit's key (base64 of 32 random bytes) and its own Neon database
-#   OPEN_WEBUI_SECRET_KEY / OPEN_WEBUI_DATABASE_URL / OPEN_WEBUI_AI_KEY   639G: Open WebUI session key, its own
-#                           Neon database (pgvector), and a Cloudflare API token with Workers AI permission
+#   OPEN_WEBUI_SECRET_KEY / OPEN_WEBUI_DATABASE_URL   639G: Open WebUI session key and its own
+#                           Neon database (pgvector). Its models need no key.
 #   MCP_TOKEN_<NAME>        639E: token for an MCP server in MCP_SERVERS (MCP_TOKEN_ORBIT: a read-only Orbit API token)
 #   NTFY_TOPIC              phone alerts: your ntfy topic name (long and unguessable); PUSHOVER_TOKEN / PUSHOVER_USER optional
 

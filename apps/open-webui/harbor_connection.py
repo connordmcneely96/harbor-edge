@@ -2,7 +2,7 @@
 
 Open WebUI copies its settings into its database on the first start and never reads them from the
 environment again, so a new address or key would be ignored. This updates only the connection Harbor made
-(a Workers AI address on Cloudflare). Connections, models and other settings a person added are left alone.
+(Harbor's own address, or an earlier Workers AI one). Connections, models and other settings a person added are left alone.
 Any problem here is one log line; Open WebUI still starts. Values are never printed.
 """
 import json
@@ -12,6 +12,7 @@ import re
 HARBOR_URL = re.compile(
     r"^https://(gateway\.ai\.cloudflare\.com/v1/[^/]+/[^/]+/workers-ai/v1"
     r"|api\.cloudflare\.com/client/v4/accounts/[^/]+/ai/v1)/?$"
+    r"|^http://models\.harbor\.internal/v1/?$"
 )
 UNSET_RAG = ("", "https://api.openai.com/v1")
 

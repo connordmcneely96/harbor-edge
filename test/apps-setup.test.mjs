@@ -85,12 +85,10 @@ describe("set-up", () => {
     const password = pg.ran.find((q) => q.startsWith("ALTER ROLE")).match(/PASSWORD '([^']+)'/)[1];
     assert.equal(new URL(s.put.get("ORBIT_DATABASE_URL")).password, password);
   });
-  test("chat says what it still needs from a person, and turns vectors on", async () => {
+  test("chat needs nothing more from a person, and turns vectors on", async () => {
     const pg = fakePg(), s = fakeSecrets();
-    assert.match(await setUp("chat", { env, connect: pg.connect, secrets: s.secrets }), /OPEN_WEBUI_AI_KEY/);
+    assert.match(await setUp("chat", { env, connect: pg.connect, secrets: s.secrets }), /Open WebUI/);
     assert.ok(pg.ran.includes("CREATE EXTENSION IF NOT EXISTS vector"));
-    assert.match(await setUp("chat", { env: { ...env, OPEN_WEBUI_AI_KEY: "k" }, connect: pg.connect, secrets: s.secrets }), /Open WebUI/);
-    assert.equal(s.put.get("OPEN_WEBUI_AI_KEY"), "k");
   });
 });
 

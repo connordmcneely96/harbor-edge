@@ -3,7 +3,7 @@ import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
-  appHost, appFor, missingFor, orbitEnv, openWebUIEnv, modelBase, forwarded, appRoute, appSend, orbitMcpUrl,
+  appHost, appFor, missingFor, orbitEnv, openWebUIEnv, forwarded, appRoute, appSend, orbitMcpUrl,
   openWebUIAppUrl, ORBIT_IMAGE_REF, OPEN_WEBUI_IMAGE_REF, OPEN_WEBUI_MODELS, type AppsEnv,
 } from "../src/apps.ts";
 import { withAppServers } from "../src/agent.ts";
@@ -47,9 +47,9 @@ describe("setup gate", () => {
     assert.match(body, /Deploy Harbor/);
     assert.doesNotMatch(body, /s3cret-value/);
   });
-  test("Open WebUI needs its key, database, AI key and the account id; placeholders count as missing", () => {
-    assert.deepEqual(missingFor({ ...base, CF_ACCOUNT_ID: "__CF_ACCOUNT_ID__" }, "chat"), [
-      "OPEN_WEBUI_SECRET_KEY", "OPEN_WEBUI_DATABASE_URL", "OPEN_WEBUI_AI_KEY", "CF_ACCOUNT_ID", "OPEN_WEBUI binding",
+  test("Open WebUI needs its key and database, and nothing for its models; placeholders count as missing", () => {
+    assert.deepEqual(missingFor({ ...base, OPEN_WEBUI_SECRET_KEY: "__X__" }, "chat"), [
+      "OPEN_WEBUI_SECRET_KEY", "OPEN_WEBUI_DATABASE_URL", "OPEN_WEBUI binding",
     ]);
   });
   test("with everything set, the request goes to the container (stub throws → calm 502, no stack)", async () => {
@@ -64,7 +64,7 @@ describe("waking up", () => {
   const html = { headers: { accept: "text/html,application/xhtml+xml" } };
   const url = "https://chat.leadershiplegacydigital.com/";
   const env = (answer: () => Response): AppsEnv => ({
-    ...base, OPEN_WEBUI_SECRET_KEY: "s", OPEN_WEBUI_DATABASE_URL: "postgres://u:p@h/db", OPEN_WEBUI_AI_KEY: "k", CF_ACCOUNT_ID: "abc",
+    ...base, OPEN_WEBUI_SECRET_KEY: "s", OPEN_WEBUI_DATABASE_URL: "postgres://u:p@h/db",
     OPEN_WEBUI: { testFetch: async () => answer() } as never,
   });
   const slow = () => new Response("Failed to start container: The container is not listening in the TCP address 10.0.0.1:8080", { status: 500 });
@@ -118,31 +118,27 @@ describe("container environment", () => {
     assert.deepEqual(s3(orbitEnv({ ...base, ...keys, BLOBS_S3_SECRET_ACCESS_KEY: "" })), {});
   });
   test("Open WebUI: Workers AI through AI Gateway, named models, pgvector, no Ollama", () => {
-    const e = openWebUIEnv({ ...base, CF_ACCOUNT_ID: "abc123", AI_GATEWAY: "default", OPEN_WEBUI_AI_KEY: "t", OPEN_WEBUI_DATABASE_URL: "postgres://x", OPEN_WEBUI_SECRET_KEY: "s" });
-    assert.equal(e.OPENAI_API_BASE_URL, "https://api.cloudflare.com/client/v4/accounts/abc123/ai/v1");
+    const e = openWebUIEnv({ ...base, OPEN_WEBUI_DATABASE_URL: "postgres://x", OPEN_WEBUI_SECRET_KEY: "s" });
+    assert.equal(e.OPENAI_API_BASE_URL, "http://models.harbor.internal/v1");
     assert.equal(e.ENABLE_OLLAMA_API, "false");
     assert.equal(e.VECTOR_DB, "pgvector");
     assert.equal(e.RAG_EMBEDDING_ENGINE, "openai");
     assert.equal(e.WEBUI_URL, "https://chat.leadershiplegacydigital.com");
     const cfg = JSON.parse(e.OPENAI_API_CONFIGS!);
     assert.deepEqual(cfg["0"].model_ids, [...OPEN_WEBUI_MODELS]);
-    assert.deepEqual(cfg["0"].headers, { "cf-aig-gateway-id": "default" }, "one key; the gateway is named, not signed in to");
     assert.equal(e.RAG_OPENAI_API_BASE_URL, e.OPENAI_API_BASE_URL, "embeddings don't fall back to OpenAI");
-    assert.equal(e.RAG_OPENAI_API_KEY, "t");
+    assert.ok(e.OPENAI_API_KEY && e.RAG_OPENAI_API_KEY, "Open WebUI skips a connection with no key at all");
     assert.equal(e.STORAGE_PROVIDER, undefined, "no R2 keys → local files, no half-set S3");
   });
-  test("gateway off sends no gateway header; R2 is used only when all four keys exist", () => {
+  test("R2 is used only when all four keys exist", () => {
     const e = openWebUIEnv({
-      ...base, CF_ACCOUNT_ID: "abc", AI_GATEWAY: "off",
+      ...base, 
       BLOBS_S3_BUCKET: "b", BLOBS_S3_ENDPOINT: "https://r2", BLOBS_S3_ACCESS_KEY_ID: "i", BLOBS_S3_SECRET_ACCESS_KEY: "s",
     });
-    assert.equal(JSON.parse(e.OPENAI_API_CONFIGS!)["0"].headers, undefined);
     assert.equal(e.STORAGE_PROVIDER, "s3");
     assert.equal(e.S3_KEY_PREFIX, "open-webui");
   });
   test("no account id → no model URL", () => {
-    assert.equal(modelBase({ APEX_DOMAIN: "x" }), null);
-    assert.equal(modelBase({ APEX_DOMAIN: "x", CF_ACCOUNT_ID: "__CF_ACCOUNT_ID__" }), null);
   });
 });
 
@@ -196,11 +192,11 @@ describe("deploy wiring", () => {
     const deploy = readFileSync(".github/workflows/deploy.yml", "utf8");
     const setup = readFileSync("setup.sh", "utf8");
     const cfg = readFileSync("harbor.config.env", "utf8");
-    for (const k of ["ORBIT_APP_KEY", "ORBIT_DATABASE_URL", "OPEN_WEBUI_SECRET_KEY", "OPEN_WEBUI_DATABASE_URL", "OPEN_WEBUI_AI_KEY", "MCP_TOKEN_ORBIT"]) {
+    for (const k of ["ORBIT_APP_KEY", "ORBIT_DATABASE_URL", "OPEN_WEBUI_SECRET_KEY", "OPEN_WEBUI_DATABASE_URL", "MCP_TOKEN_ORBIT"]) {
       assert.match(deploy, new RegExp(`${k}: \\$\\{\\{ secrets\\.${k} \\}\\}`));
       assert.doesNotMatch(cfg, new RegExp(`^${k}=`, "m"));
     }
-    assert.match(setup, /"OPEN_WEBUI_AI_KEY"\]/);
+    assert.match(setup, /"OPEN_WEBUI_DATABASE_URL"\]/);
     assert.match(setup, /\^MCP_TOKEN_\[A-Z0-9_\]\+\$/);
     assert.match(setup, /s\|\^ORBIT_HOST = /);
   });
