@@ -53,6 +53,10 @@ a{color:var(--brand)}
 .grid3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
 .gcell{padding:8px 10px;min-width:0}
 .gcell .lbl{font:500 9.5px var(--mono);color:var(--muted);letter-spacing:.06em;text-transform:uppercase}
+.grid3[hidden]{display:none}
+.app-link{display:flex;flex-direction:column;justify-content:center;min-height:52px;color:var(--ink);text-decoration:none}
+.app-link:focus-visible{outline:2px solid var(--signal,#f7c948);outline-offset:2px}
+.app-what{font:400 11px/1.3 var(--sans);color:var(--muted)}
 .gcell .val{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .dock{display:flex;gap:8px;padding:8px}
 .dock input{flex:1;min-width:0;background:transparent;border:1px solid var(--line-strong);border-radius:10px;color:var(--ink);font:inherit;font-size:14px;padding:10px 12px}

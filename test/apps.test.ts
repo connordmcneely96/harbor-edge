@@ -3,7 +3,7 @@ import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
-  appHost, appFor, missingFor, orbitEnv, openWebUIEnv, forwarded, appRoute, appSend, orbitMcpUrl,
+  appHost, appFor, appLinks, missingFor, orbitEnv, openWebUIEnv, forwarded, appRoute, appSend, orbitMcpUrl,
   openWebUIAppUrl, ORBIT_IMAGE_REF, OPEN_WEBUI_IMAGE_REF, OPEN_WEBUI_MODELS, type AppsEnv,
 } from "../src/apps.ts";
 import { withAppServers } from "../src/agent.ts";
@@ -95,6 +95,18 @@ describe("waking up", () => {
       assert.equal(res.status, status);
       assert.equal(await res.text(), body);
     }
+  });
+});
+
+describe("apps on the Bridge", () => {
+  const chat = { OPEN_WEBUI_SECRET_KEY: "s", OPEN_WEBUI_DATABASE_URL: "postgres://x", OPEN_WEBUI: ns as never };
+  const orbit = { ORBIT_APP_KEY: "k", ORBIT_DATABASE_URL: "postgres://x", ORBIT: ns as never };
+  test("only apps that are set up show, with real addresses and no secret", () => {
+    const all = appLinks({ ...base, ...chat, ...orbit, MCP_SERVERS: "grokbot=https://mcp.grokbot.dev/mcp,everyapp=https://apps.example.com/mcp" });
+    assert.deepEqual(all.map((a) => a.url), ["https://chat.leadershiplegacydigital.com/", "https://orbit.leadershiplegacydigital.com/", "https://apps.example.com/"]);
+    assert.doesNotMatch(JSON.stringify(all), /postgres/);
+    assert.deepEqual(appLinks({ ...base, ...orbit }).map((a) => a.name), ["Orbit"]);
+    assert.deepEqual(appLinks({ ...base, MCP_SERVERS: "everyapp=http://apps.example.com/mcp" }), []);
   });
 });
 

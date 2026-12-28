@@ -273,3 +273,16 @@ export function openWebUIAppUrl(env: AppsEnv): string | undefined {
   const host = appHost(env, "chat");
   return host ? `https://${host}/` : undefined;
 }
+
+export type AppLink = { name: string; what: string; url: string };
+
+/** The apps a member can open from the Bridge. Only ones that are set up; an address is never guessed. */
+export function appLinks(env: AppsEnv & { MCP_SERVERS?: string }): AppLink[] {
+  const out: AppLink[] = [];
+  const chat = openWebUIAppUrl(env), orbit = appHost(env, "orbit");
+  if (chat && !missingFor(env, "chat").length) out.push({ name: "Open WebUI", what: "Private AI chat", url: chat });
+  if (orbit && !missingFor(env, "orbit").length) out.push({ name: "Orbit", what: "Client room", url: `https://${orbit}/` });
+  const every = /(?:^|,)\s*everyapp=(https:\/\/[a-z0-9.-]+)\/mcp\s*(?=,|$)/i.exec(env.MCP_SERVERS ?? "")?.[1];
+  if (every) out.push({ name: "EveryApp", what: "Our own small apps", url: `${every}/` });
+  return out;
+}

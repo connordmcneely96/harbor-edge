@@ -372,7 +372,7 @@ import { validateMethod } from "./http-method-validation";
 import { GROK_BOT_TEMPLATES } from "./grok-bot-templates";
 import { grokOnboardingRoute } from "./grok-onboarding";
 import { openWebUIRoute } from "./open-webui";
-import { appFor, appRoute, openWebUIAppUrl, OpenWebUIContainer, OrbitContainer, type AppsEnv } from "./apps";
+import { appFor, appLinks, appRoute, openWebUIAppUrl, OpenWebUIContainer, OrbitContainer, type AppsEnv } from "./apps";
 import { versionRoute } from "./_edge/version";
 import { anyWake, mcpPostSpace, type WakeInvocation, type MailBinding } from "./wake";
 import { DOOR_PREFIX, doorKey, doorProbeResponse, doorReplies, doorRequest, doorResponse, finishAnswered, isDoorDiscovery } from "./door";
@@ -764,7 +764,7 @@ async function bridgeRoute(request: Request, env: Env, url: URL): Promise<Respon
   const member = await memberOf(request, env, url);
   if (!member) return signedOut(env, cors);
   const data = (await intakeOf(env).bridge()) as Record<string, unknown>;
-  return Response.json({ ...data, you: member.displayName ?? null }, { headers: { ...cors, "Cache-Control": "private, no-store" } });
+  return Response.json({ ...data, apps: appLinks(env), you: member.displayName ?? null }, { headers: { ...cors, "Cache-Control": "private, no-store" } });
 }
 
 /** GET /api/v1/catalog: every tool Harbor has, built from the repo's own lists. No secret, key or token in the answer. */
@@ -14418,6 +14418,19 @@ export function orbitMcpUrl(env: AppsEnv): string | undefined {
 export function openWebUIAppUrl(env: AppsEnv): string | undefined {
   const host = appHost(env, "chat");
   return host ? `https://${host}/` : undefined;
+}
+
+export type AppLink = { name: string; what: string; url: string };
+
+/** The apps a member can open from the Bridge. Only ones that are set up; an address is never guessed. */
+export function appLinks(env: AppsEnv & { MCP_SERVERS?: string }): AppLink[] {
+  const out: AppLink[] = [];
+  const chat = openWebUIAppUrl(env), orbit = appHost(env, "orbit");
+  if (chat && !missingFor(env, "chat").length) out.push({ name: "Open WebUI", what: "Private AI chat", url: chat });
+  if (orbit && !missingFor(env, "orbit").length) out.push({ name: "Orbit", what: "Client room", url: `https://${orbit}/` });
+  const every = /(?:^|,)\s*everyapp=(https:\/\/[a-z0-9.-]+)\/mcp\s*(?=,|$)/i.exec(env.MCP_SERVERS ?? "")?.[1];
+  if (every) out.push({ name: "EveryApp", what: "Our own small apps", url: `${every}/` });
+  return out;
 }
 HARBOR_EOF
 

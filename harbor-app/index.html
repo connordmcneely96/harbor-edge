@@ -51,6 +51,8 @@
     <div class="glass gcell"><div class="lbl">Alerts</div><div class="val" id="g-alerts">—</div></div>
   </section>
 
+  <nav class="grid3" id="apps" aria-label="Apps" hidden></nav>
+
   <form class="glass dock" id="dock">
     <label for="cmd" class="sr">Ask Harbor</label>
     <input id="cmd" placeholder="Ask Harbor… (coming with 29b)" autocomplete="off" disabled>
@@ -187,7 +189,7 @@
     <a class="btn-ghost" href="#/agents">Back</a>
     <h1 id="h-catalog">Tool catalog</h1>
   </header>
-  <p class="hint">Every tool Harbor has today. Read only: nothing here turns anything on or off yet.</p>
+  <p class="hint">Every tool Harbor has today. Tool servers can be checked, turned on (admins only) and turned off here.</p>
   <label class="sr" for="catalog-search">Search tools</label>
   <input class="catalog-search" id="catalog-search" type="search" placeholder="Search by name, maker or what it does" autocomplete="off">
   <p class="hint" id="catalog-status" role="status"></p>
