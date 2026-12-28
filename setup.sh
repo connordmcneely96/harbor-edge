@@ -14193,6 +14193,43 @@ function setupPage(app: AppName, missing: string[]): Response {
   );
 }
 
+/** The container library's own words for "not up yet": a slow first start (Open WebUI takes over 20 s) or no free instance. */
+const NOT_UP = /^(Failed to start container:|There is no Container instance available)/;
+
+/** True when the container library answered instead of the app. The app's own errors pass through untouched. */
+export async function notUpYet(res: Response): Promise<boolean> {
+  if (res.status !== 500 && res.status !== 503) return false;
+  if (!(res.headers.get("content-type") ?? "").startsWith("text/plain")) return false;
+  return NOT_UP.test(await res.clone().text());
+}
+
+/**
+ * Shown while a sleeping app wakes. A page load gets a page that reloads itself every 8 s, at most 15 times
+ * (so a tab left open can't keep restarting a broken app). Anything else gets a plain 503 with Retry-After.
+ */
+export function wakingPage(app: AppName, request: Request): Response {
+  const name = app === "orbit" ? "Orbit" : "Open WebUI";
+  const page = request.method === "GET" && (request.headers.get("accept") ?? "").includes("text/html");
+  const headers = { "content-type": `text/${page ? "html" : "plain"}; charset=utf-8`, "cache-control": "no-store", "retry-after": "8" };
+  if (!page) return new Response(`🟡 ${name} is waking up. Try again in a few seconds.\n`, { status: 503, headers });
+  return new Response(
+    `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${name} is waking up</title>
+<body style="font:17px/1.5 system-ui,sans-serif;max-width:28rem;margin:20vh auto;padding:0 1.25rem;color-scheme:light dark">
+<p id="m">🟡 ${name} is waking up. It sleeps when nobody uses it. This page opens it by itself, usually within a minute.</p>
+<script>
+(function () {
+  var k = "harbor-waking", now = Date.now(), s = null;
+  try { s = JSON.parse(sessionStorage.getItem(k)); } catch (e) {}
+  var n = s && now - s.at < 60000 ? s.n + 1 : 1;
+  try { sessionStorage.setItem(k, JSON.stringify({ n: n, at: now })); } catch (e) { return; }
+  if (n <= 15) setTimeout(function () { location.reload(); }, 8000);
+  else document.getElementById("m").textContent = "🔴 ${name} did not start. Tell Harbor's team, then reload to try again.";
+})();
+</script>`,
+    { status: 503, headers },
+  );
+}
+
 /** Hand the request to the app's container (one instance per app). */
 export async function appRoute(request: Request, env: AppsEnv, app: AppName): Promise<Response> {
   const host = appHost(env, app)!;
@@ -14200,7 +14237,10 @@ export async function appRoute(request: Request, env: AppsEnv, app: AppName): Pr
   if (missing.length) return setupPage(app, missing);
   const ns = (app === "orbit" ? env.ORBIT : env.OPEN_WEBUI)!;
   try {
-    return await getContainer(ns as DurableObjectNamespace<Container<AppsEnv>>, app).fetch(forwarded(request, host));
+    const res = await getContainer(ns as DurableObjectNamespace<Container<AppsEnv>>, app).fetch(forwarded(request, host));
+    if (!(await notUpYet(res))) return res;
+    console.warn(JSON.stringify({ msg: "app container not up yet", app, status: res.status }));
+    return wakingPage(app, request);
   } catch (err) {
     console.error(JSON.stringify({ msg: "app container error", app, error: String(err) }));
     return new Response(`🔴 ${app === "orbit" ? "Orbit" : "Open WebUI"} is starting or failed to start. Try again in a minute.`, { status: 502, headers: { "content-type": "text/plain; charset=utf-8" } });
