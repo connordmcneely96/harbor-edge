@@ -60,6 +60,7 @@ import { BudgetError, ROUTER_VERSION, assertDataRule, dataRulesLine, extractJson
 import { alertChannels, alertsLine, notify, telegramChats, telegramDiagnose, type Alert } from "./notify";
 import { BREAKER_KEY, SPRINTS, alertFor, ask as breakerAskOne, breakerStatusLine, guarded, loadBreakers, modelName, report as breakerReportOne, retryAt, saveBreakers, type Verdict } from "./breaker-use";
 import type { Breakers } from "./breaker";
+import { promptHasNote, reuseKey, sqlReuseStore, withReuse, type ReuseStore } from "./answer-reuse";
 import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
 import { craftRoute, scrapeRoute } from "./craft-anything";
 import { grokTemplatesRoute } from "./grok-bot-templates";
@@ -503,6 +504,7 @@ export class IntakeBrain extends DurableObject<Env> {
   private promoting = new Set<string>();
   private cache = new Map<string, { at: number; value: unknown }>();
   private plan: Plan | null = null;
+  private reuse: ReuseStore | null = null; // #238: kept public intake.read answers
 
   constructor(ctx: DurableObjectState<{}>, env: Env) {
     super(ctx, env);
@@ -1354,21 +1356,43 @@ export class IntakeBrain extends DurableObject<Env> {
       const schema = { type: "OBJECT", properties: { summary: S(), insights: LIST }, required: ["summary", "insights"] };
       const parts: unknown[] = [{ text: prompt }];
       if (c.source === "youtube") parts.push({ file_data: { file_uri: c.url } });
-      try {
-        const out = await this.geminiRead<{ summary: string; insights: string[] }>(parts, schema);
-        return { summary: String(out.summary ?? ""), insights: (out.insights ?? []).map(String).slice(0, 5) };
-      } catch (err) {
-        if (c.source !== "youtube") throw err;
-        // Private, too long, or over the daily video allowance: judge it on its title and description.
-        const out = await this.geminiRead<{ summary: string; insights: string[] }>([{ text: prompt + "\n\n(The video itself couldn't be watched; work from the title and description, and say so in the summary.)" }], schema);
-        return { summary: String(out.summary ?? ""), insights: (out.insights ?? []).map(String).slice(0, 5) };
-      }
+      const ask = { task: r.task, dataClass: cls, routeData: r.data, hasNote: promptHasNote(parts, c.note) };
+      const clean = (o: { summary: string; insights: string[] }) => ({ summary: String(o.summary ?? ""), insights: (o.insights ?? []).map(String).slice(0, 5) });
+      const got = await withReuse({
+        ask, store: () => (this.reuse ??= sqlReuseStore(this.ctx.storage.sql)),
+        key: () => reuseKey({ provider: r.provider, model: r.model, routerVersion: ROUTER_VERSION, prompt: parts, schema, maxTokens: 2048 }),
+        revive: (t) => JSON.parse(t) as { summary: string; insights: string[] },
+        call: async () => {
+          try {
+            const out = await this.geminiRead<{ summary: string; insights: string[] }>(parts, schema);
+            const value = clean(out);
+            return { value, text: JSON.stringify(value), good: value.summary.trim() !== "" };
+          } catch (err) {
+            if (c.source !== "youtube") throw err;
+            // Private, too long, or over the daily video allowance: judge it on its title and description.
+            const out = await this.geminiRead<{ summary: string; insights: string[] }>([{ text: prompt + "\n\n(The video itself couldn't be watched; work from the title and description, and say so in the summary.)" }], schema);
+            return { value: clean(out), text: "", good: false }; // a fallback is never kept
+          }
+        },
+      });
+      return got.value;
     }
-    await this.spendCheck(r.agent);
-    const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You return strict JSON. /no_think" }, { role: "user", content: prompt + '\n\nReply with ONE JSON object: {"summary": string, "insights": string[]}' }], 700));
-    this.spendRecord(r.agent, out.usd);
-    const j = extractJson<{ summary?: string; insights?: string[] }>(out.text);
-    return { summary: String(j.summary ?? ""), insights: (j.insights ?? []).map(String).slice(0, 5) };
+    const user = prompt + '\n\nReply with ONE JSON object: {"summary": string, "insights": string[]}';
+    const ask = { task: r.task, dataClass: cls, routeData: r.data, hasNote: promptHasNote(prompt, c.note) };
+    const got = await withReuse({
+      ask, store: () => (this.reuse ??= sqlReuseStore(this.ctx.storage.sql)),
+      key: () => reuseKey({ provider: r.provider, model: r.model, routerVersion: ROUTER_VERSION, prompt: user, schema: null, maxTokens: 700 }),
+      revive: (t) => JSON.parse(t) as { summary: string; insights: string[] },
+      call: async () => {
+        await this.spendCheck(r.agent);
+        const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You return strict JSON. /no_think" }, { role: "user", content: user }], 700));
+        this.spendRecord(r.agent, out.usd);
+        const j = extractJson<{ summary?: string; insights?: string[] }>(out.text); // throws on a cut-off or non-JSON reply: not kept
+        const value = { summary: String(j.summary ?? ""), insights: (j.insights ?? []).map(String).slice(0, 5) };
+        return { value, text: JSON.stringify(value), good: value.summary.trim() !== "" };
+      },
+    });
+    return got.value; // reused: no spend check, no spend record, no breaker ask or report
   }
 
   private async geminiRead<T>(parts: unknown[], schema: unknown, attempt = 0, maxOutputTokens = 2048): Promise<T> {
