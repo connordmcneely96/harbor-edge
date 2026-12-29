@@ -80,6 +80,7 @@ import { factsBlock, githubFacts, githubTarget, pageFacts, type SourceFacts } fr
 import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId, randomToken, refreshTokens, sprintItem, sprintsBase, trackerId, type SprintStatus, type SprintsTokens } from "./sprints";
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 import { engineOf, extractPatch, refusePatch } from "./patch";
+import { crewOf, heldBy, newestRuns, pullFor, runOf, sayComment, sayProblem, type GhComment, type GhIssue, type Run } from "./live";
 import { HUB_LABEL, HUB_RECHECK_MS, apiBillingOn, decideBilling, heartbeatDue, answerComment, hubBridgeLine, hubCapabilities, hubIssue, hubProgress, needsYou, hubRepos, isAdmin, pickRepo, type HubInvocation } from "./hub";
 import {
   AUTOPILOT_VERSION, CLAIM_TTL_MS, CLAIM_WITHIN_LANES_VERSION, LOOP_CAP,
@@ -3038,6 +3039,88 @@ export class IntakeBrain extends DurableObject<Env> {
     const gone = new Set(subs.filter((_, i) => got[i] === "gone").map((s) => s.endpoint));
     if (gone.size) await this.ctx.storage.put("push:subs", (await this.pushSubs()).filter((s) => !gone.has(s.endpoint)));
     return got.includes("sent") ? "Harbor app sent" : got.every((g) => g === "gone") ? null : "Harbor app failed";
+  }
+
+  private liveCache: { at: number; data: Record<string, unknown> } | null = null;
+  private saidLast = new Map<string, number>();
+
+  /** Agents at work (302): each run's own checklist, who holds what, and the last tries. Read from GitHub and Harbor's records; a repo that can't be read is named. */
+  async agentsLive(): Promise<Record<string, unknown>> {
+    if (this.liveCache && Date.now() - this.liveCache.at < 10_000) return this.liveCache.data;
+    const now = Date.now(), runs: Run[] = [], held: ReturnType<typeof heldBy> = [], blind: string[] = [], titles = new Map<string, string>();
+    const hidden = (repo: string, n: number) => this.ctx.storage.sql.exec("SELECT 1 AS n FROM items WHERE issue = ? AND issue_repo = ? AND origin_space IS NOT NULL LIMIT 1", n, repo).toArray().length > 0;
+    await Promise.all(this.buildRepos().map(async (repo) => {
+      try {
+        const [comments, issues, pulls] = (await Promise.all([
+          this.gh("GET", `/repos/${repo}/issues/comments?sort=updated&direction=desc&per_page=50`),
+          this.gh("GET", `/repos/${repo}/issues?state=all&sort=updated&direction=desc&per_page=100`),
+          this.gh("GET", `/repos/${repo}/pulls?state=open&per_page=100`),
+        ])) as [GhComment[], GhIssue[], { number: number; body?: string | null; head?: { ref?: string } }[]];
+        for (const i of issues) titles.set(`${repo}#${i.number}`, String(i.title ?? ""));
+        held.push(...heldBy(repo, issues).filter((h) => !hidden(repo, h.number)));
+        for (const r of newestRuns(comments.flatMap((c) => runOf(repo, c, now) ?? []), now)) {
+          const c = comments.find((x) => x.user?.login === "claude[bot]" && x.issue_url?.endsWith(`/issues/${r.number}`) && Date.parse(x.created_at ?? "") === r.startedAt);
+          if (r.state === "done" && c && builderVerdict([c])?.state === "blocked") r.state = "blocked";
+          const priv = hidden(repo, r.number);
+          runs.push({ ...r, ...(priv ? { steps: [] } : {}), title: priv ? null : titles.get(`${repo}#${r.number}`) ?? null, pull: pullFor(r.number, pulls), open: issues.find((i) => i.number === r.number)?.state === "open" });
+        }
+      } catch (err) {
+        console.error(JSON.stringify({ msg: "agents screen can't read a repo", repo, error: String(err).slice(0, 200) }));
+        blind.push(repo.split("/")[1]!);
+      }
+    }));
+    const seats = (await this.seatReport()).seats, paused = await this.paused();
+    const list = newestRuns(runs, now);
+    const tries = (() => { try { return this.ctx.storage.sql.exec("SELECT repo, issue, agent, at, outcome, why FROM attempts ORDER BY at DESC, rowid DESC LIMIT 12").toArray(); } catch { return []; } })();
+    const data = {
+      at: new Date(now).toISOString(), paused: paused ? { by: paused.by, at: paused.at } : null, blind,
+      runs: list, held, crew: crewOf(list, held, seats),
+      tries: tries.map((t) => ({ repo: String(t.repo), issue: Number(t.issue), agent: String(t.agent), at: Number(t.at), outcome: String(t.outcome), why: String(t.why), title: hidden(String(t.repo), Number(t.issue)) ? null : [...titles].find(([k]) => k.toLowerCase() === `${t.repo}#${t.issue}`)?.[1] ?? null })),
+    };
+    if (!blind.length) this.liveCache = { at: now, data };
+    return data;
+  }
+
+  /** A follow-up from a person to the builder, on the open issue or on its open pull request. It starts one more run; it changes no code itself. */
+  async sayToRun(repo: string, number: number, text: string, who: string): Promise<{ status: number; ok: boolean; text: string; link?: string }> {
+    if (!this.buildRepos().includes(repo)) return { status: 404, ok: false, text: "Harbor only writes in its own build repos." };
+    const bad = sayProblem(text);
+    if (bad) return { status: 400, ok: false, text: bad };
+    const paused = await this.paused();
+    if (paused) return { status: 409, ok: false, text: `Harbor is paused by ${paused.by}. Resume it first.` };
+    const key = `${repo}#${number}\n${text.trim()}`, now = Date.now();
+    for (const [k, at] of this.saidLast) if (now - at > 120_000) this.saidLast.delete(k);
+    if (this.saidLast.has(key)) return { status: 200, ok: true, text: "Already sent." }; // a double tap, or a retry after a lost answer
+    this.saidLast.set(key, now);
+    try {
+      const issue = (await this.gh("GET", `/repos/${repo}/issues/${number}`)) as GhIssue;
+      if (issue.state !== "open") { this.saidLast.delete(key); return { status: 409, ok: false, text: "That one is closed. Start something new instead." }; }
+      const pull = issue.pull_request ? number : pullFor(number, (await this.gh("GET", `/repos/${repo}/pulls?state=open&per_page=100`)) as { number: number; body?: string | null; head?: { ref?: string } }[]);
+      const c = (await this.gh("POST", `/repos/${repo}/issues/${pull ?? number}/comments`, { body: sayComment(text, who, pull !== null) })) as { html_url?: string };
+      this.liveCache = null;
+      return { status: 200, ok: true, text: pull ? `Sent. It goes on with pull request #${pull}.` : "Sent. The builder takes it up as soon as it is free.", ...(c.html_url ? { link: c.html_url } : {}) };
+    } catch (err) {
+      this.saidLast.delete(key);
+      console.error(JSON.stringify({ msg: "follow-up not sent", repo, number, error: String(err).slice(0, 200) }));
+      return { status: 502, ok: false, text: "GitHub didn't take it. Your text is still here." };
+    }
+  }
+
+  /** Stop one builder run. Only a run of the builder's own workflow, in a build repo. Nothing is lost: what it pushed stays. */
+  async stopRun(repo: string, run: string): Promise<{ status: number; ok: boolean; text: string; link?: string }> {
+    if (!this.buildRepos().includes(repo)) return { status: 404, ok: false, text: "Harbor only stops runs in its own build repos." };
+    const link = `https://github.com/${repo}/actions/runs/${run}`;
+    try {
+      const r = (await this.gh("GET", `/repos/${repo}/actions/runs/${run}`)) as { path?: string; status?: string };
+      if (r.path?.split("@")[0] !== ".github/workflows/claude.yml") return { status: 403, ok: false, text: "That run isn't a builder. Harbor leaves it alone." };
+      if (r.status === "completed") { this.liveCache = null; return { status: 200, ok: true, text: "It had already finished." }; }
+      await this.gh("POST", `/repos/${repo}/actions/runs/${run}/cancel`);
+      this.liveCache = null;
+      return { status: 200, ok: true, text: "Stopping. GitHub can take a minute." };
+    } catch (err) {
+      console.error(JSON.stringify({ msg: "run not stopped", repo, run, error: String(err).slice(0, 200) }));
+      return / → (403|404) /.test(String(err)) ? { status: 403, ok: false, text: "Harbor's GitHub key isn't allowed to stop runs. Stop it on GitHub.", link } : { status: 502, ok: false, text: "GitHub didn't answer. Try again, or stop it on GitHub.", link };
+    }
   }
 
   /** A pull request in a build repo, laid out for a phone (299). A private repo's code stays on GitHub: names and counts only. */

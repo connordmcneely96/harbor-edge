@@ -188,6 +188,20 @@
   <ol class="rows" id="files-list" aria-live="polite"></ol>
 </main>
 
+<main class="screen" id="agents" hidden aria-labelledby="h-agents">
+  <header class="glass chat-head"><h1 id="h-agents">Agents</h1><button class="btn-ghost" type="button" data-new>New</button></header>
+  <div class="streak"><b class="streak-n" id="agents-n">–</b><span class="streak-t"><b id="agents-word">builds running</b><span id="agents-sub"></span></span></div>
+  <p class="hint" id="agents-status" role="status"></p>
+  <div class="works" id="agents-now"></div>
+  <section class="list" id="agents-after-wrap" aria-labelledby="h-after" hidden><h2 id="h-after">Today</h2><ol class="rows" id="agents-after"></ol></section>
+  <section class="list" aria-labelledby="h-crew"><h2 id="h-crew">Crew</h2><p class="hint">Tap one to ask it something.</p><ol class="rows" id="agents-crew"></ol></section>
+  <section class="list" id="agents-tries-wrap" aria-labelledby="h-tries" hidden><h2 id="h-tries">Last tries</h2><ol class="rows" id="agents-tries"></ol></section>
+  <nav class="rows agents-more" aria-label="More about agents">
+    <a class="app-link" href="#/catalog"><b>Tool catalog</b><span class="app-what">What each agent can use</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg></a>
+    <a class="app-link" id="agents-manage" href="#/agents"><b>Add or change an agent</b><span class="app-what">Keys and members, in Rowboat</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg></a>
+  </nav>
+</main>
+
 <main class="screen" id="catalog" hidden aria-labelledby="h-catalog">
   <header class="glass chat-head">
     <a class="icon-btn" href="#/agents" aria-label="Back to Agents"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></a>
@@ -219,8 +233,6 @@
   <p class="hint" id="sprints-status" role="status"></p>
   <div id="sprints-list"></div>
 </main>
-
-<a class="catalog-link" id="catalog-link" href="#/catalog" hidden>Tool catalog</a>
 
 <div class="gate" id="gate" hidden>
   <div class="glass gate-card">

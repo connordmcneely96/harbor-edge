@@ -274,6 +274,9 @@ const worker = {
     if ((url.pathname === PUSH_PATH || url.pathname === PULL_PATH) && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return url.pathname === PULL_PATH ? pullRoute(request, env, url) : pushRoute(request, env, url);
     }
+    if ((url.pathname === AGENTS_PATH || url.pathname.startsWith(`${AGENTS_PATH}/`)) && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
+      return agentsRoute(request, env, url);
+    }
     if (url.pathname === SWITCH_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return switchRoute(request, env, url);
     }
@@ -430,7 +433,7 @@ async function bridgeRoute(request: Request, env: Env, url: URL): Promise<Respon
   const member = await memberOf(request, env, url);
   if (!member) return signedOut(env, cors);
   const data = (await intakeOf(env).bridge()) as Record<string, unknown>;
-  return Response.json({ ...data, apps: appLinks(env), you: member.displayName ?? null }, { headers: { ...cors, "Cache-Control": "private, no-store" } });
+  return Response.json({ ...data, apps: appLinks(env), you: member.displayName ?? null, youId: member.id ?? null }, { headers: { ...cors, "Cache-Control": "private, no-store" } });
 }
 
 /** GET /api/v1/catalog: every tool Harbor has, built from the repo's own lists. No secret, key or token in the answer. */
@@ -521,6 +524,31 @@ async function pushRoute(request: Request, env: Env, url: URL): Promise<Response
   return r ? p.say(r.status, { ok: r.ok, text: r.text }) : p.say(502, { error: "Harbor couldn't save that. Nothing changed." });
 }
 
+const AGENTS_PATH = "/api/v1/agents";
+/**
+ * Agents at work (302). GET /api/v1/agents: every run with its steps. POST …/say {repo, number, text}: a follow-up to the builder.
+ * POST …/stop {repo, run}: stop one builder run. Signed-in people only; an agent's key is refused for all three.
+ */
+async function agentsRoute(request: Request, env: Env, url: URL): Promise<Response> {
+  if (url.pathname === AGENTS_PATH) {
+    const g = await personGet(request, env, url);
+    if (g instanceof Response) return g;
+    const data = await (async (): Promise<Record<string, unknown>> => intakeOf(env).agentsLive())().catch(() => null);
+    return data ? g.say(200, data) : g.say(502, { error: "Harbor can't see the agents right now." });
+  }
+  const p = await personPost(request, env, url);
+  if (p instanceof Response) return p;
+  const { say, member, body } = p, repo = body?.repo;
+  if (typeof repo !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return say(400, { error: "send repo as owner/name" });
+  type Said = { status: number; ok: boolean; text: string; link?: string };
+  let done: (() => Promise<Said>) | null = null;
+  if (url.pathname === `${AGENTS_PATH}/say` && Number.isInteger(body!.number) && (body!.number as number) > 0 && typeof body!.text === "string") done = async () => intakeOf(env).sayToRun(repo, body!.number as number, body!.text as string, member.displayName ?? "") as Promise<Said>;
+  if (url.pathname === `${AGENTS_PATH}/stop` && typeof body!.run === "string" && /^\d{1,20}$/.test(body!.run)) done = async () => intakeOf(env).stopRun(repo, body!.run as string) as Promise<Said>;
+  if (!done) return say(400, { error: "send {repo, number, text} to /say, or {repo, run} to /stop" });
+  const r = await done().catch(() => null);
+  return r ? say(r.status, { ok: r.ok, text: r.text, link: r.link ?? null }) : say(502, { error: "Harbor couldn't finish that. Look again in a moment before you retry." });
+}
+
 const SWITCH_PATH = "/api/v1/catalog/switch";
 const SWITCH_ACTIONS = ["check", "on", "off"];
 
@@ -572,7 +600,7 @@ async function personPost(request: Request, env: Env, url: URL): Promise<Respons
   if (isAgent(member)) return say(403, { error: "an agent is refused; sign in as a person" });
   const raw = await request.text().catch(() => "");
   let body: Record<string, unknown> | null = null;
-  try { body = raw.length <= 2000 ? JSON.parse(raw) : null; } catch { body = null; }
+  try { body = raw.length <= 6000 ? JSON.parse(raw) : null; } catch { body = null; }
   return { say, member, body: body && typeof body === "object" && !Array.isArray(body) ? body : null };
 }
 

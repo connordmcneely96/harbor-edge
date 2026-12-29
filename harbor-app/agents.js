@@ -1,0 +1,142 @@
+// Agents (runway 302 / 649T): who is working, on what, step by step, and a box to send a follow-up. Reads GET
+// <org host>/api/v1/agents (people only). The steps are the builder's own checklist on GitHub; nothing here is estimated.
+// Every word from GitHub goes in as text, never as HTML.
+
+import { mintSession } from "./session.js";
+import { el } from "./progress.js";
+import { buzz } from "./pwa.js";
+
+const NAME = { claude: "Claude", "grok-chief": "Chief of Staff, Grok", "gemini-agent": "Gemini", antigravity: "Antigravity" };
+const STATE = { working: ["Working", ""], quiet: ["No word", "blocked"], blocked: ["Needs you", "blocked"], failed: ["Failed", "fail"], done: ["Finished", "merged"] };
+const CREW = { working: ["Working", ""], asked: ["Asked", "open"], quiet: ["No answer", "blocked"], ready: ["Ready", "closed"], unseen: ["On its own", "closed"] };
+const TRY = { worked: ["Merged", "merged"], failed: ["Failed", "fail"], blocked: ["Stopped", "blocked"] };
+
+/** "just now", "4 min", "3 h", "2 d". */
+export function span(ms) { const m = Math.floor(Math.max(0, ms) / 60_000); return m < 1 ? "under a minute" : m < 60 ? `${m} min` : m < 2880 ? `${Math.floor(m / 60)} h` : `${Math.floor(m / 1440)} d`; }
+/** How far a run is, in words: the step it is on. A run with no checklist yet says so. */
+export function stepLine(r) {
+  if (r.state === "quiet") return "It stopped reporting. The run may have ended without saying so.";
+  const all = r.steps ?? [], next = all.find((s) => !s.done);
+  if (!all.length) return r.state === "working" ? (r.title ? "Reading the task" : "Private: its steps stay in its own thread") : r.state === "failed" ? "The run ended with an error" : r.state === "blocked" ? "It stopped with a question" : "";
+  if (r.state !== "working") return `${all.filter((s) => s.done).length} of ${all.length} steps ticked off`;
+  return next ? next.text : "Finishing up";
+}
+/** How often to look again: quickly while someone works, slowly when nobody does. */
+export const every = (d) => (d?.runs?.some((r) => r.state === "working") ? 12_000 : 40_000);
+const title = (r) => r.title ?? "A private task";
+const place = (r) => `${r.repo.split("/")[1]} #${r.number}`;
+
+function steps(r) {
+  const list = el("ol", "steps"); let on = r.state === "working";
+  for (const s of r.steps ?? []) {
+    const li = el("li", s.done ? "done" : on ? "now" : ""), word = s.done ? "Done: " : on ? "Now: " : "To do: ";
+    if (!s.done) on = false;
+    li.append(el("span", "sr", word), el("span", "", s.text)); list.append(li);
+  }
+  return list;
+}
+function meter(r) {
+  const n = r.steps?.length ?? 0, done = r.steps?.filter((s) => s.done).length ?? 0, b = el("div", "ticks");
+  b.setAttribute("role", "img"); b.setAttribute("aria-label", `${done} of ${n} steps done`);
+  for (let i = 0; i < n; i++) b.append(el("i", i < done ? "on" : ""));
+  return b;
+}
+function line(cls, { tag, tagClass, name, meta, run, href }) {
+  const li = el("li"), x = el(run ? "button" : href ? "a" : "div", `row ${cls}`), m = el("span", "meta");
+  if (run) { x.type = "button"; x.addEventListener("click", run); }
+  if (href) { x.href = href; x.target = "_blank"; x.rel = "noopener noreferrer"; }
+  for (const p of meta.filter(Boolean)) m.append(el("span", "", p));
+  x.append(el("span", `tag ${tagClass}`, tag), el("span", "title", name), m); li.append(x); return li;
+}
+
+export function createAgents({ api, apex, $, sheet, ask }) {
+  let data = null, open = false, timer = 0, busy = false, shown = null; // shown: the run in the sheet
+  const send = async (path, body) => {
+    const go = () => fetch(`${api}/api/v1/agents/${path}`, { method: "POST", credentials: "include", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    let r = await go(); if (r.status === 401 && apex && (await mintSession(apex))) r = await go();
+    const j = await r.json().catch(() => null); return { ok: r.ok && j?.ok !== false, text: j?.text ?? j?.error ?? `Harbor answered ${r.status}.`, link: j?.link ?? null };
+  };
+  const find = (k) => data?.runs?.find((r) => `${r.repo}#${r.number}` === k);
+
+  function detail(r) {
+    const box = el("div", "run"), key = `${r.repo}#${r.number}`, live = el("div", "run-live");
+    const paint = (x) => {
+      const tag = el("span", `tag ${STATE[x.state][1]}`, STATE[x.state][0]), top = el("div", "sp-top");
+      top.append(el("p", "sp-name", title(x)), tag);
+      const when = x.state === "working" ? `Started ${span(Date.now() - x.startedAt)} ago` : x.took ? `Took ${x.took}, ${span(Date.now() - x.updatedAt)} ago` : `Last word ${span(Date.now() - x.updatedAt)} ago`;
+      live.replaceChildren(top, el("p", "hint", `Claude, ${place(x)}. ${when}.`), ...(x.steps?.length ? [steps(x)] : [el("p", "", stepLine(x))]));
+    };
+    paint(r); box.append(live);
+    const links = el("div", "run-links");
+    const link = (label, href, reader) => { const a = el("a", "btn-ghost", label); a.href = href; a.target = "_blank"; a.rel = "noopener noreferrer"; if (!reader) a.dataset.github = "1"; links.append(a); };
+    if (r.pull) link(`Read pull request #${r.pull}`, `https://github.com/${r.repo}/pull/${r.pull}`, true);
+    link("Open on GitHub", r.run ? `https://github.com/${r.repo}/actions/runs/${r.run}` : r.link);
+    if (r.open) {
+      const form = el("form", "compose"), area = el("textarea"), say = el("p", "hint", "Goes on GitHub as a comment, so keep it free of keys and private details."), go = el("button", "btn-signal", "Send follow-up");
+      area.rows = 3; area.maxLength = 1500; area.placeholder = r.state === "blocked" ? "Answer its question" : "Tell it what to change or do next"; area.setAttribute("aria-label", "Follow-up for Claude"); go.type = "submit"; go.disabled = true; say.setAttribute("role", "status");
+      const store = `harbor-say:${key}`; try { area.value = sessionStorage.getItem(store) ?? ""; } catch { /* storage off */ }
+      const draw = () => { go.disabled = !area.value.trim(); }; draw();
+      area.addEventListener("input", () => { draw(); try { sessionStorage.setItem(store, area.value); } catch { /* fine */ } });
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault(); if (go.disabled) return; go.disabled = true; go.textContent = "Sending…";
+        const a = await send("say", { repo: r.repo, number: r.number, text: area.value }).catch(() => ({ ok: false, text: "No connection. Your text is still here." }));
+        go.textContent = "Send follow-up"; draw(); say.textContent = a.text;
+        if (a.ok) { area.value = ""; draw(); try { sessionStorage.removeItem(store); } catch { /* fine */ } buzz(12); setTimeout(load, 4000); }
+      });
+      form.append(area, say, go); box.append(form);
+    }
+    if (r.state === "working" && r.run) {
+      const stop = el("button", "btn-ghost run-stop", "Stop this run"), said = el("p", "hint"); stop.type = "button"; said.setAttribute("role", "status"); let sure = 0;
+      stop.addEventListener("click", async () => {
+        if (Date.now() - sure > 5000) { sure = Date.now(); stop.textContent = "Tap again to stop it"; setTimeout(() => { if (stop.textContent.startsWith("Tap")) stop.textContent = "Stop this run"; }, 5000); return; }
+        stop.disabled = true; stop.textContent = "Stopping…";
+        const a = await send("stop", { repo: r.repo, run: r.run }).catch(() => ({ ok: false, text: "No connection. It is still running." }));
+        said.textContent = a.text; stop.disabled = a.ok; stop.textContent = a.ok ? "Stop sent" : "Stop this run"; if (a.ok) setTimeout(load, 4000);
+      });
+      links.append(stop); box.append(links, said);
+    } else box.append(links);
+    shown = { key, paint };
+    sheet.open(place(r), box, { closed: () => { shown = null; } });
+  }
+
+  function draw({ stale = false } = {}) {
+    const d = data, now = $("agents-now"), after = $("agents-after"), crew = $("agents-crew"), tries = $("agents-tries");
+    if (!d) return;
+    const working = d.runs.filter((r) => r.state === "working"), rest = d.runs.filter((r) => r.state !== "working");
+    $("agents-n").textContent = String(working.length); $("agents-word").textContent = working.length === 1 ? "build running" : "builds running";
+    $("agents-sub").textContent = d.paused ? `Harbor is paused by ${d.paused.by}. Runs already going keep going.` : working.length ? "Tap one to see its steps or tell it something." : "Ask an agent, or approve a card, and it shows here.";
+    now.replaceChildren(...working.map((r) => {
+      const c = el("button", "work"); c.type = "button"; c.addEventListener("click", () => detail(r));
+      const foot = el("span", "work-foot"); foot.append(el("span", "", `Claude, ${place(r)}`), el("span", "", span(Date.now() - r.startedAt)));
+      c.append(el("b", "work-name", title(r)), el("span", "work-step", stepLine(r))); if (r.steps?.length) c.append(meter(r)); c.append(foot); return c;
+    }));
+    after.replaceChildren(
+      ...rest.map((r) => line("", { tag: STATE[r.state][0], tagClass: STATE[r.state][1], name: title(r), meta: [`Claude, ${place(r)}`, r.took ? `took ${r.took}` : "", `${span(Date.now() - r.updatedAt)} ago`], run: () => detail(r) })),
+      ...d.held.map((h) => line("", { tag: "Handed over", tagClass: "open", name: h.title, meta: [`${h.engine[0].toUpperCase()}${h.engine.slice(1)}, ${place(h)}`, "works on its own side"], href: h.link })));
+    $("agents-after-wrap").hidden = !after.children.length;
+    crew.replaceChildren(...d.crew.map((a) => line("", { tag: CREW[a.state][0], tagClass: CREW[a.state][1], name: NAME[a.id] ?? a.names[0], meta: [a.line, a.reach], run: () => ask(a.names[0]) })));
+    tries.replaceChildren(...d.tries.map((t) => line("", { tag: TRY[t.outcome]?.[0] ?? t.outcome, tagClass: TRY[t.outcome]?.[1] ?? "", name: t.title ?? `#${t.issue}`, meta: [`${t.agent[0].toUpperCase()}${t.agent.slice(1)}, #${t.issue}`, t.outcome === "worked" ? "" : t.why, `${span(Date.now() - t.at)} ago`] })));
+    $("agents-tries-wrap").hidden = !d.tries.length;
+    $("agents-status").textContent = stale ? "Offline. This is how it stood when last read." : d.blind.length ? `Harbor can't read ${d.blind.join(" and ")} right now, so work there may be missing.` : "";
+    const x = shown && find(shown.key); if (x) shown.paint(x); // the steps move; a half-typed follow-up stays
+  }
+
+  async function load() {
+    clearTimeout(timer);
+    if (busy) return;
+    busy = true;
+    try {
+      const get = () => fetch(`${api}/api/v1/agents`, { credentials: "include", headers: { accept: "application/json" } });
+      let r = await get(); if (r.status === 401 && apex && (await mintSession(apex))) r = await get();
+      if (r.status === 401) { $("gate").hidden = false; $("agents-status").textContent = "Signed out"; return; }
+      const j = r.ok ? await r.json() : null; if (!Array.isArray(j?.runs)) throw new Error("no answer");
+      data = j; draw();
+    } catch { if (data) draw({ stale: true }); else $("agents-status").textContent = "Can't reach Harbor. Trying again."; }
+    finally { busy = false; if (open && !document.hidden) timer = setTimeout(load, every(data)); }
+  }
+  return {
+    open() { open = true; draw(); load(); },
+    close() { open = false; clearTimeout(timer); },
+    init() { document.addEventListener("visibilitychange", () => { if (open && !document.hidden) load(); }); },
+  };
+}
