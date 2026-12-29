@@ -20,6 +20,7 @@
  * and X-Forwarded-Proto. Harbor trusts both (deployment.ts, origin.ts, ws.ts),
  * so org resolution and self-described URLs (MCP and OAuth metadata) stay correct.
  */
+import { readQuiet } from "./later";
 import { readSub } from "./push";
 import { Container, getContainer } from "@cloudflare/containers";
 import { Client } from "pg";
@@ -279,6 +280,9 @@ const worker = {
     if ((url.pathname === AGENTS_PATH || url.pathname.startsWith(`${AGENTS_PATH}/`)) && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return agentsRoute(request, env, url);
     }
+    if (url.pathname === LATER_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
+      return laterRoute(request, env, url);
+    }
     if (url.pathname === BUTTONS_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return buttonsRoute(request, env, url);
     }
@@ -369,7 +373,10 @@ const worker = {
   /** wrangler.toml [triggers]: the daily intake, the weekly sprint proposal (Monday 01:00 UTC) and the night watch. */
   async scheduled(event: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
     if (event.cron === WATCH_CRON) return intakeOf(env).watch();
-    if (event.cron === ROOM_CRON) return void (await intakeOf(env).roomRead());
+    if (event.cron === ROOM_CRON) {
+      await (async () => intakeOf(env).dueTick())().catch((err) => console.error(JSON.stringify({ msg: "later tick failed", error: String(err).slice(0, 200) }))); // 306: the room's copy never waits on it
+      return void (await intakeOf(env).roomRead());
+    }
     await intakeOf(env).schedule(event.cron === WEEKLY_CRON ? "weekly" : "daily");
   },
 } satisfies ExportedHandler<Env>;
@@ -437,8 +444,11 @@ async function bridgeRoute(request: Request, env: Env, url: URL): Promise<Respon
   if (request.method !== "GET") return Response.json({ error: "read-only" }, { status: 405, headers: { ...cors, Allow: "GET" } });
   const member = await memberOf(request, env, url);
   if (!member) return signedOut(env, cors);
-  const data = (await intakeOf(env).bridge()) as Record<string, unknown>;
-  return Response.json({ ...data, apps: appLinks(env), you: member.displayName ?? null, youId: member.id ?? null }, { headers: { ...cors, "Cache-Control": "private, no-store" } });
+  const [data, own] = await Promise.all([
+    (async () => (await intakeOf(env).bridge()) as Record<string, unknown>)(),
+    (async () => (member.id ? await intakeOf(env).laterOf(member.id) : null))().catch(() => null), // unreadable: every card shows, none is hidden
+  ]);
+  return Response.json({ ...data, later: own?.later ?? {}, back: own?.back ?? [], apps: appLinks(env), you: member.displayName ?? null, youId: member.id ?? null }, { headers: { ...cors, "Cache-Control": "private, no-store" } });
 }
 
 /** GET /api/v1/catalog: every tool Harbor has, built from the repo's own lists. No secret, key or token in the answer. */
@@ -500,6 +510,17 @@ async function buttonsRoute(request: Request, env: Env, url: URL): Promise<Respo
   return message ? p.say(200, { message }) : p.say(404, { error: "It isn't waiting any more." });
 }
 
+const LATER_PATH = "/api/v1/decide/later";
+/** POST /api/v1/decide/later {id, until}: put a waiting card off for yourself (ms), or bring it back (null). People only; it decides nothing. */
+async function laterRoute(request: Request, env: Env, url: URL): Promise<Response> {
+  const p = await personPost(request, env, url);
+  if (p instanceof Response) return p;
+  const id = p.body?.id, until = p.body?.until;
+  if (typeof id !== "string" || !/^H-[0-9A-Z]{4,12}$/.test(id) || (until !== null && typeof until !== "number")) return p.say(400, { error: "send {id, until}" });
+  const r = await (async (): Promise<{ status: number; ok: boolean; text: string }> => intakeOf(env).snooze(p.member.id!, id, until))().catch(() => null);
+  return r ? p.say(r.status, { ok: r.ok, text: r.text }) : p.say(502, { error: "Harbor couldn't save that. Nothing changed." });
+}
+
 const PULL_PATH = "/api/v1/pull";
 const PUSH_PATH = "/api/v1/push";
 /** GET for a signed-in person, from the Harbor app only. */
@@ -539,10 +560,17 @@ async function pushRoute(request: Request, env: Env, url: URL): Promise<Response
     const g = await personGet(request, env, url);
     if (g instanceof Response) return g;
     const key = await (async () => intakeOf(env).pushKey())().catch(() => null);
-    return key ? g.say(200, { key }) : g.say(502, { error: "Harbor can't set up alerts right now." });
+    const quiet = await (async () => intakeOf(env).quietOf(g.member.id!))().catch(() => null);
+    return key ? g.say(200, { key, quiet }) : g.say(502, { error: "Harbor can't set up alerts right now." });
   }
   const p = await personPost(request, env, url);
   if (p instanceof Response) return p;
+  if (p.body?.quiet) { // Settings → Quiet hours
+    const q = readQuiet(p.body.quiet);
+    if (!q) return p.say(400, { error: "Pick two different times." });
+    const s = await (async (): Promise<{ status: number; ok: boolean; text: string }> => intakeOf(env).setQuiet(p.member.id!, q))().catch(() => null);
+    return s ? p.say(200, { ok: s.ok, text: s.text }) : p.say(502, { error: "Harbor couldn't save that. Nothing changed." });
+  }
   if (typeof p.body?.test === "string") { // Settings → Send a test
     const t = await (async (): Promise<{ status: number; ok: boolean; text: string }> => intakeOf(env).pushTest((p.body!.test as string).slice(0, 1024), p.member.id!))().catch(() => null);
     return t ? p.say(200, { ok: t.ok, text: t.text }) : p.say(502, { error: "Harbor can't send alerts right now." });

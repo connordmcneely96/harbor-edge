@@ -46,13 +46,27 @@ export function createSettings({ api, apex, sheet, info }) {
         sw.setAttribute("aria-busy", "false"); tryRow();
       });
       const test = el("button", "btn-ghost", "Send a test"), heard = el("span", "", "Should show on this phone within seconds."), testRow = row("Test alert", heard, test); test.type = "button"; heard.setAttribute("role", "status"); testRow.hidden = true;
-      const tryRow = () => { testRow.hidden = sw.getAttribute("aria-checked") !== "true"; };
+      const tryRow = () => { testRow.hidden = sw.getAttribute("aria-checked") !== "true"; quietRead(); };
       test.addEventListener("click", async () => {
         test.disabled = true; heard.textContent = "Sending…";
         try { const sub = await mine(); heard.textContent = sub ? (await post({ test: sub.endpoint })).text : "This device isn't signed up. Turn the switch off and on."; } catch (e) { heard.textContent = e instanceof TypeError ? "No connection." : e.message; }
         test.disabled = false;
       });
-      box.append(row("Alerts on this device", why, sw), testRow);
+      // Quiet hours: yours, on every device. Harbor's own alerts wait and arrive together; Telegram keeps its own rules.
+      const quiet = el("button", "switch"), times = el("div", "quiet-times"), said = el("span", "", "Alerts wait, then arrive as one."), quietRow = row("Quiet hours", said, quiet), from = el("input"), to = el("input");
+      quiet.type = "button"; quiet.setAttribute("role", "switch"); quiet.setAttribute("aria-label", "Quiet hours"); quiet.setAttribute("aria-checked", "false"); said.setAttribute("role", "status"); quietRow.hidden = true; times.hidden = true;
+      const mins = (v) => { const m = /^(\d\d):(\d\d)$/.exec(v); return m ? Number(m[1]) * 60 + Number(m[2]) : NaN; }, hm = (n) => `${String(Math.floor(n / 60)).padStart(2, "0")}:${String(n % 60).padStart(2, "0")}`;
+      for (const [i, name, v] of [[from, "From", "22:00"], [to, "Until", "07:00"]]) { i.type = "time"; i.value = v; const l = el("label", "", name); l.append(i); times.append(l); }
+      const save = async (on) => {
+        const was = quiet.getAttribute("aria-checked"); quiet.setAttribute("aria-checked", String(on)); times.hidden = !on;
+        if (Number.isNaN(mins(from.value)) || Number.isNaN(mins(to.value))) { said.textContent = "Fill in both times."; return; }
+        try { said.textContent = (await post({ quiet: { on, from: mins(from.value), to: mins(to.value), tz: Intl.DateTimeFormat().resolvedOptions().timeZone } })).text; } catch (e) { quiet.setAttribute("aria-checked", was); times.hidden = was !== "true"; said.textContent = e instanceof TypeError ? "No connection. Nothing changed." : e.message; }
+      };
+      quiet.addEventListener("click", () => { buzz(10); save(quiet.getAttribute("aria-checked") !== "true"); });
+      for (const i of [from, to]) i.addEventListener("change", () => save(true));
+      let asked = false;
+      const quietRead = () => { quietRow.hidden = sw.getAttribute("aria-checked") !== "true"; times.hidden = quietRow.hidden || quiet.getAttribute("aria-checked") !== "true"; if (quietRow.hidden || asked) return; asked = true; ask().then(({ quiet: q }) => { if (!q) return; from.value = hm(q.from); to.value = hm(q.to); quiet.setAttribute("aria-checked", String(q.on)); times.hidden = !q.on; }).catch(() => { asked = false; }); };
+      box.append(row("Alerts on this device", why, sw), testRow, quietRow, times);
 
       const look = el("div", "seg"); look.setAttribute("role", "group"); look.setAttribute("aria-label", "Look");
       for (const [v, n] of [["dark", "Night"], ["light", "Day"], ["system", "Auto"]]) {

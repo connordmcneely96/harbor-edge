@@ -367,6 +367,7 @@ cat > src/worker.ts <<'HARBOR_EOF'
  * and X-Forwarded-Proto. Harbor trusts both (deployment.ts, origin.ts, ws.ts),
  * so org resolution and self-described URLs (MCP and OAuth metadata) stay correct.
  */
+import { readQuiet } from "./later";
 import { readSub } from "./push";
 import { Container, getContainer } from "@cloudflare/containers";
 import { Client } from "pg";
@@ -626,6 +627,9 @@ const worker = {
     if ((url.pathname === AGENTS_PATH || url.pathname.startsWith(`${AGENTS_PATH}/`)) && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return agentsRoute(request, env, url);
     }
+    if (url.pathname === LATER_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
+      return laterRoute(request, env, url);
+    }
     if (url.pathname === BUTTONS_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return buttonsRoute(request, env, url);
     }
@@ -716,7 +720,10 @@ const worker = {
   /** wrangler.toml [triggers]: the daily intake, the weekly sprint proposal (Monday 01:00 UTC) and the night watch. */
   async scheduled(event: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
     if (event.cron === WATCH_CRON) return intakeOf(env).watch();
-    if (event.cron === ROOM_CRON) return void (await intakeOf(env).roomRead());
+    if (event.cron === ROOM_CRON) {
+      await (async () => intakeOf(env).dueTick())().catch((err) => console.error(JSON.stringify({ msg: "later tick failed", error: String(err).slice(0, 200) }))); // 306: the room's copy never waits on it
+      return void (await intakeOf(env).roomRead());
+    }
     await intakeOf(env).schedule(event.cron === WEEKLY_CRON ? "weekly" : "daily");
   },
 } satisfies ExportedHandler<Env>;
@@ -784,8 +791,11 @@ async function bridgeRoute(request: Request, env: Env, url: URL): Promise<Respon
   if (request.method !== "GET") return Response.json({ error: "read-only" }, { status: 405, headers: { ...cors, Allow: "GET" } });
   const member = await memberOf(request, env, url);
   if (!member) return signedOut(env, cors);
-  const data = (await intakeOf(env).bridge()) as Record<string, unknown>;
-  return Response.json({ ...data, apps: appLinks(env), you: member.displayName ?? null, youId: member.id ?? null }, { headers: { ...cors, "Cache-Control": "private, no-store" } });
+  const [data, own] = await Promise.all([
+    (async () => (await intakeOf(env).bridge()) as Record<string, unknown>)(),
+    (async () => (member.id ? await intakeOf(env).laterOf(member.id) : null))().catch(() => null), // unreadable: every card shows, none is hidden
+  ]);
+  return Response.json({ ...data, later: own?.later ?? {}, back: own?.back ?? [], apps: appLinks(env), you: member.displayName ?? null, youId: member.id ?? null }, { headers: { ...cors, "Cache-Control": "private, no-store" } });
 }
 
 /** GET /api/v1/catalog: every tool Harbor has, built from the repo's own lists. No secret, key or token in the answer. */
@@ -847,6 +857,17 @@ async function buttonsRoute(request: Request, env: Env, url: URL): Promise<Respo
   return message ? p.say(200, { message }) : p.say(404, { error: "It isn't waiting any more." });
 }
 
+const LATER_PATH = "/api/v1/decide/later";
+/** POST /api/v1/decide/later {id, until}: put a waiting card off for yourself (ms), or bring it back (null). People only; it decides nothing. */
+async function laterRoute(request: Request, env: Env, url: URL): Promise<Response> {
+  const p = await personPost(request, env, url);
+  if (p instanceof Response) return p;
+  const id = p.body?.id, until = p.body?.until;
+  if (typeof id !== "string" || !/^H-[0-9A-Z]{4,12}$/.test(id) || (until !== null && typeof until !== "number")) return p.say(400, { error: "send {id, until}" });
+  const r = await (async (): Promise<{ status: number; ok: boolean; text: string }> => intakeOf(env).snooze(p.member.id!, id, until))().catch(() => null);
+  return r ? p.say(r.status, { ok: r.ok, text: r.text }) : p.say(502, { error: "Harbor couldn't save that. Nothing changed." });
+}
+
 const PULL_PATH = "/api/v1/pull";
 const PUSH_PATH = "/api/v1/push";
 /** GET for a signed-in person, from the Harbor app only. */
@@ -886,10 +907,17 @@ async function pushRoute(request: Request, env: Env, url: URL): Promise<Response
     const g = await personGet(request, env, url);
     if (g instanceof Response) return g;
     const key = await (async () => intakeOf(env).pushKey())().catch(() => null);
-    return key ? g.say(200, { key }) : g.say(502, { error: "Harbor can't set up alerts right now." });
+    const quiet = await (async () => intakeOf(env).quietOf(g.member.id!))().catch(() => null);
+    return key ? g.say(200, { key, quiet }) : g.say(502, { error: "Harbor can't set up alerts right now." });
   }
   const p = await personPost(request, env, url);
   if (p instanceof Response) return p;
+  if (p.body?.quiet) { // Settings → Quiet hours
+    const q = readQuiet(p.body.quiet);
+    if (!q) return p.say(400, { error: "Pick two different times." });
+    const s = await (async (): Promise<{ status: number; ok: boolean; text: string }> => intakeOf(env).setQuiet(p.member.id!, q))().catch(() => null);
+    return s ? p.say(200, { ok: s.ok, text: s.text }) : p.say(502, { error: "Harbor couldn't save that. Nothing changed." });
+  }
   if (typeof p.body?.test === "string") { // Settings → Send a test
     const t = await (async (): Promise<{ status: number; ok: boolean; text: string }> => intakeOf(env).pushTest((p.body!.test as string).slice(0, 1024), p.member.id!))().catch(() => null);
     return t ? p.say(200, { ok: t.ok, text: t.text }) : p.say(502, { error: "Harbor can't send alerts right now." });
@@ -3521,6 +3549,7 @@ import { factsBlock, githubFacts, githubTarget, pageFacts, type SourceFacts } fr
 import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId, randomToken, refreshTokens, sprintItem, sprintsBase, trackerId, type SprintStatus, type SprintsTokens } from "./sprints";
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 import { engineOf, extractPatch, refusePatch } from "./patch";
+import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet } from "./later";
 import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
 import { crewOf, heldBy, newestRuns, pullFor, runOf, sayComment, sayProblem, type GhComment, type GhIssue, type Run } from "./live";
 import { HUB_LABEL, HUB_RECHECK_MS, apiBillingOn, decideBilling, heartbeatDue, answerComment, hubBridgeLine, hubCapabilities, hubIssue, hubProgress, needsYou, hubRepos, isAdmin, pickRepo, type HubInvocation } from "./hub";
@@ -3972,6 +4001,8 @@ export class IntakeBrain extends DurableObject<Env> {
           /* already there */
         }
       }
+      // Later (306): one row per person and card. told = the return was announced.
+      this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS snoozes (member TEXT, item TEXT, until INTEGER, told INTEGER DEFAULT 0, PRIMARY KEY (member, item))`);
       this.ctx.storage.sql.exec(`CREATE INDEX IF NOT EXISTS items_msg ON items(message_id)`);
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS prs (pr INTEGER PRIMARY KEY, item_id TEXT, url TEXT, state TEXT, checks TEXT, head TEXT, updated_at INTEGER)`);
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, at INTEGER)`);
@@ -6486,8 +6517,20 @@ export class IntakeBrain extends DurableObject<Env> {
     return { status: 200, ok: true, text: "Alerts are off for this device." };
   }
   private async pushAll(a: Alert): Promise<string | null> {
-    const text = pushText(a), subs = text ? (await this.pushSubs()).filter((s) => s.memberId !== a.from) : [];
-    if (!text || !subs.length) return null;
+    return this.pushTo(a, (await this.pushSubs()).filter((s) => s.memberId !== a.from));
+  }
+  /** One alert to these devices. A person in their quiet hours gets it afterwards, with the rest. */
+  private async pushTo(a: Alert, to: PushSub[]): Promise<string | null> {
+    const text = pushText(a);
+    if (!text || !to.length) return null;
+    const hush = new Set<string>();
+    if (a.level !== "emergency") for (const id of new Set(to.map((s) => s.memberId))) {
+      if (!quietNow(await this.ctx.storage.get<Quiet>(`push:quiet:${id}`), Date.now())) continue;
+      hush.add(id);
+      await this.ctx.storage.put(`push:held:${id}`, [...((await this.ctx.storage.get<Held[]>(`push:held:${id}`)) ?? []), { title: a.title.slice(0, 120), body: a.body.slice(0, 400), ...(a.url ? { url: a.url } : {}) }].slice(-HELD_MAX));
+    }
+    const subs = to.filter((s) => !hush.has(s.memberId));
+    if (!subs.length) return "Harbor app held (quiet hours)";
     const keys = await this.vapid();
     const got = await Promise.all(subs.map((s) => sendPush(s, text, keys, this.pushContact(), a.level !== "normal")));
     const gone = new Set(subs.filter((_, i) => got[i] === "gone").map((s) => s.endpoint));
@@ -6495,6 +6538,51 @@ export class IntakeBrain extends DurableObject<Env> {
     if (bad) console.error(JSON.stringify({ msg: "push failed", why: bad }));
     if (gone.size) await this.ctx.storage.put("push:subs", (await this.pushSubs()).filter((s) => !gone.has(s.endpoint)));
     return got.includes("sent") ? "Harbor app sent" : got.every((g) => g === "gone") ? null : "Harbor app failed";
+  }
+
+  // ── later and quiet hours (306) ────────────────────────────────────────────
+  private waitingItems(): Map<string, string> {
+    return new Map(this.ctx.storage.sql.exec("SELECT id, title, card FROM items WHERE status IN ('posted','spec')").toArray().map((r) => [trackerId(String(r.id)), String((JSON.parse(String(r.card ?? "null")) as { proposal_title?: string } | null)?.proposal_title || r.title || "")]));
+  }
+  /** What one person put off, and what has come back to them. */
+  async laterOf(memberId: string): Promise<{ later: Record<string, number>; back: string[] }> {
+    const now = Date.now(), rows = this.ctx.storage.sql.exec("SELECT item, until FROM snoozes WHERE member = ?", memberId).toArray();
+    return { later: Object.fromEntries(rows.filter((r) => Number(r.until) > now).map((r) => [String(r.item), Number(r.until)])), back: rows.filter((r) => Number(r.until) <= now).map((r) => String(r.item)) };
+  }
+  /** Put a waiting card off for one person, or bring it back (until = null). It decides nothing and hides it from nobody else. */
+  async snooze(memberId: string, tracker: string, until: number | null): Promise<{ status: number; ok: boolean; text: string }> {
+    if (until === null) {
+      this.ctx.storage.sql.exec("DELETE FROM snoozes WHERE member = ? AND item = ?", memberId, tracker);
+      return { status: 200, ok: true, text: "It is back in your list." };
+    }
+    if (!snoozeOk(until, Date.now())) return { status: 400, ok: false, text: "Pick a time within the next month." };
+    if (!this.waitingItems().has(tracker)) return { status: 404, ok: false, text: "It isn't waiting any more." };
+    this.ctx.storage.sql.exec("INSERT INTO snoozes (member, item, until, told) VALUES (?, ?, ?, 0) ON CONFLICT(member, item) DO UPDATE SET until = excluded.until, told = 0", memberId, tracker, until);
+    return { status: 200, ok: true, text: "Put off." };
+  }
+  async quietOf(memberId: string): Promise<Quiet | null> { return (await this.ctx.storage.get<Quiet>(`push:quiet:${memberId}`)) ?? null; }
+  async setQuiet(memberId: string, q: Quiet): Promise<{ status: number; ok: boolean; text: string }> {
+    await this.ctx.storage.put(`push:quiet:${memberId}`, q);
+    await this.dueTick(); // turned off or moved: anything held goes out now
+    return { status: 200, ok: true, text: q.on ? "Saved. Alerts in those hours wait and arrive together." : "Quiet hours are off." };
+  }
+  /** Every five minutes: cards whose time has come, and alerts whose quiet hours have ended. Marked first, so nothing is said twice. */
+  async dueTick(now = Date.now()): Promise<void> {
+    const waiting = this.waitingItems(), home = `${this.pushContact()}/harbor/`, due = new Map<string, string[]>();
+    for (const r of this.ctx.storage.sql.exec("SELECT member, item, until, told FROM snoozes").toArray()) {
+      const m = String(r.member), id = String(r.item);
+      if (!waiting.has(id)) this.ctx.storage.sql.exec("DELETE FROM snoozes WHERE member = ? AND item = ?", m, id); // decided meanwhile
+      else if (Number(r.until) <= now && !Number(r.told)) { this.ctx.storage.sql.exec("UPDATE snoozes SET told = 1 WHERE member = ? AND item = ?", m, id); due.set(m, [...(due.get(m) ?? []), waiting.get(id)!]); }
+    }
+    const subs = await this.pushSubs();
+    for (const [m, titles] of due) await this.pushTo(backAlert(titles, home), subs.filter((s) => s.memberId === m)).catch(() => null);
+    for (const [key, held] of await this.ctx.storage.list<Held[]>({ prefix: "push:held:" })) {
+      const m = key.slice("push:held:".length);
+      if (quietNow(await this.quietOf(m), now)) continue;
+      await this.ctx.storage.delete(key);
+      const a = heldAlert(held, home);
+      if (a) await this.pushTo(a, subs.filter((s) => s.memberId === m)).catch(() => null);
+    }
   }
 
   private liveCache: { at: number; data: Record<string, unknown> } | null = null;
@@ -9703,6 +9791,52 @@ export function mergeBlock(repo: string, p: MergePull, files: { filename: string
   if (files.length < p.changed_files) return "It changes too many files to check here. Merge it on GitHub.";
   if (files.some((f) => [f.filename, f.previous_filename ?? ""].some((n) => /^\.github\//i.test(n)))) return "It changes the workflows that check and deploy Harbor. Read those and merge it on GitHub.";
   return null;
+}
+HARBOR_EOF
+
+cat > src/later.ts <<'HARBOR_EOF'
+/**
+ * Later and quiet hours (runway 306 / 649X). A snooze is one person's own: it never hides a card from anyone else, and it decides
+ * nothing. Quiet hours hold Harbor's own phone alerts and hand them over in one message when they end.
+ *
+ * This file holds the pure decisions; IntakeBrain (src/intake.ts) stores and sends.
+ */
+
+import type { Alert } from "./notify";
+
+export const SNOOZE_MAX_MS = 31 * 86_400_000;
+/** A usable return time: in the future, within a month. */
+export function snoozeOk(until: unknown, now: number): until is number {
+  return typeof until === "number" && Number.isInteger(until) && until > now + 30_000 && until < now + SNOOZE_MAX_MS;
+}
+
+/** Minutes after midnight in the person's own time zone. from > to crosses midnight. */
+export interface Quiet { on: boolean; from: number; to: number; tz: string }
+export function readQuiet(v: unknown): Quiet | null {
+  const q = v as Partial<Quiet> | null, min = (n: unknown): n is number => typeof n === "number" && Number.isInteger(n) && n >= 0 && n < 1440;
+  if (!q || typeof q.on !== "boolean" || !min(q.from) || !min(q.to) || q.from === q.to || typeof q.tz !== "string" || q.tz.length > 60) return null;
+  try { new Intl.DateTimeFormat("en-US", { timeZone: q.tz }); } catch { return null; }
+  return { on: q.on, from: q.from, to: q.to, tz: q.tz };
+}
+export function quietNow(q: Quiet | null | undefined, now: number): boolean {
+  if (!q?.on) return false;
+  const p = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: q.tz, hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(new Date(now)).map((x) => [x.type, x.value]));
+  const at = Number(p.hour) * 60 + Number(p.minute);
+  return q.from < q.to ? at >= q.from && at < q.to : at >= q.from || at < q.to;
+}
+
+export type Held = Pick<Alert, "title" | "body" | "url">;
+export const HELD_MAX = 50;
+/** Everything held, as one alert. One held alert keeps its own words and link. */
+export function heldAlert(held: Held[], home: string): Alert | null {
+  if (!held.length) return null;
+  if (held.length === 1) return { level: "normal", ...held[0]! };
+  const titles = [...new Set(held.map((h) => h.title))];
+  return { level: "normal", title: `${held.length} alerts while it was quiet`, body: titles.slice(-4).reverse().map((t) => t.slice(0, 80)).join("\n") + (titles.length > 4 ? `\nand ${titles.length - 4} more` : ""), url: home };
+}
+/** The alert for cards that just came back. */
+export function backAlert(titles: string[], home: string): Alert {
+  return titles.length === 1 ? { level: "normal", title: "Back from later", body: titles[0]!.slice(0, 200), url: home } : { level: "normal", title: `${titles.length} cards are back`, body: titles.slice(0, 4).map((t) => t.slice(0, 80)).join("\n"), url: home };
 }
 HARBOR_EOF
 
