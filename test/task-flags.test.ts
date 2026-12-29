@@ -6,7 +6,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ensureAttempts, type AttemptSql } from "../src/attempts.ts";
-import { QUIET_MS, STUCK_MS, closeFlag, closeNoRecord, ensureFlags, flagsLine, hasRecord, isRecordComment, mayCloseFlag, openFlags, parseCloseCommand, raiseFlag, raiseSilence, silenceKinds } from "../src/task-flags.ts";
+import { QUIET_MS, STUCK_MS, closeFlag, closeNoRecord, ensureFlags, flagsLine, hasRecord, isRecordComment, mayCloseFlag, openFlags, parseCloseCommand, raiseFlag, raiseSilence, silenceKinds, clearSilence, fromTeam } from "../src/task-flags.ts";
 import { buildStandup } from "../src/standup.ts";
 
 const wrap = (d: DatabaseSync): AttemptSql => ({
@@ -25,6 +25,15 @@ const issue = (n: number, ago: number, extra: Record<string, unknown> = {}) =>
 const no = () => false;
 
 describe("silence flags", () => {
+  test("news takes the flag down, and a later silence raises it again; other repos and a person's note are left alone", () => {
+    const sql = mem(), H = 3_600_000;
+    const raise = (r: string, i: object[]) => raiseSilence(sql, r, i as never, NOW, new Set(), no);
+    raise("o/r", [issue(7, 50 * H), issue(8, 50 * H), issue(9, 50 * H)]); raise("o/other", [issue(7, 50 * H)]);
+    closeFlag(sql, "o/r", 9, "quiet", "waiting on a key", "Connor", NOW);
+    clearSilence(sql, "o/r", [issue(7, 1 * H), issue(9, 50 * H)], NOW, new Set()); // 7 moved, 8 is not building any more, 9 is still silent
+    assert.deepEqual(openFlags(sql).map((t) => [t.repo, t.number, t.kinds]), [["o/r", 9, ["stuck"]], ["o/other", 7, ["quiet", "stuck"]]]);
+    assert.deepEqual(raise("o/r", [issue(7, 25 * H), issue(9, 50 * H)]), ["7:quiet"]);
+  });
   test("a planted silent task raises quiet at 24 hours and stuck at 48, once each", () => {
     const sql = mem();
     const kinds = (ago: number) => { raiseSilence(sql, "O/R", [issue(7, ago)], NOW, new Set(), no); return openFlags(sql).flatMap((t) => t.kinds); };
@@ -76,13 +85,15 @@ describe("silence flags", () => {
 });
 
 describe("no record", () => {
-  const comment = (body: string) => ({ body });
+  const comment = (body: string, author_association = "OWNER") => ({ body, author_association });
   test("a pull request or a comment that says what was done is a record; a note elsewhere is not", () => {
     assert.equal(hasRecord(5, new Set([5]), []), true);
     assert.equal(hasRecord(5, new Set([6]), []), false); // someone else's pull request
     assert.equal(hasRecord(5, new Set(), [comment("Implemented the sweep and added tests for it.")]), true);
     for (const body of ["ok", "📌 Slot held for Grok. Added to the queue.", "🧭 Dispatcher: finished a check of the slots here", "**Claude is working… added a thing soon**", "📒 Attempt record (data) built fixed done", "/flag close quiet it was fixed and done by hand", "Thanks, looks good to me, will look later", ""]) assert.equal(isRecordComment(comment(body)), false, body);
     assert.equal(hasRecord(5, new Set(), null as never), false);
+    assert.equal(hasRecord(5, new Set(), [comment("Implemented the sweep and added tests for it.", "NONE")]), false, "a stranger on a public repo writes no record");
+    assert.equal(fromTeam({ author_association: "NONE", user: { type: "Bot" } }), true);
   });
   test("writing the record on that same task closes it; another task's record does not", () => {
     const sql = mem();

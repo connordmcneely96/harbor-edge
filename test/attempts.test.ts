@@ -133,7 +133,7 @@ describe("the Worker's hooks", () => {
     await b.onGitHub("issues", "c1", closed);
     await b.onGitHub("issues", "c2", closed);
     assert.deepEqual(openFlags(sql).map((t) => [t.number, t.kinds]), [[8, ["no_record"]]]);
-    const note = (n: number, body: string) => ({ action: "created", repository, issue: { number: n, labels: [] }, comment: { id: n * 10 + body.length, body, user: { login: "x", type: "User" } } });
+    const note = (n: number, body: string) => ({ action: "created", repository, issue: { number: n, labels: [] }, comment: { id: n * 10 + body.length, body, author_association: "MEMBER", user: { login: "x", type: "User" } } });
     await b.onGitHub("issue_comment", "n1", note(9, "Implemented everything and added the tests.")); // a record on another task
     await b.onGitHub("issue_comment", "n2", note(8, "see the thread somewhere")); // not a record
     assert.equal(openFlags(sql).length, 1);

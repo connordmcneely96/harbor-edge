@@ -63,6 +63,18 @@ export function silenceKinds(issue: Record<string, any>, now: number, inReview: 
   return age >= STUCK_MS ? ["quiet", "stuck"] : age >= QUIET_MS ? ["quiet"] : [];
 }
 
+/** News takes the silence flags down: a building task that moved again, or is not building any more. The row goes, so a later silence flags again. */
+export function clearSilence(sql: AttemptSql, repo: string, building: Array<Record<string, any>>, now: number, inReview: Set<number>): void {
+  const still = new Map((Array.isArray(building) ? building : []).map((i) => [Number(i.number), silenceKinds(i, now, inReview)]));
+  for (const r of sql.exec("SELECT issue, kind FROM task_flags WHERE repo = ? AND kind IN ('quiet','stuck') AND closed_at IS NULL", repo.toLowerCase()).toArray())
+    if (!still.get(Number(r.issue))?.includes(r.kind as FlagKind)) sql.exec("DELETE FROM task_flags WHERE repo = ? AND issue = ? AND kind = ?", repo.toLowerCase(), Number(r.issue), String(r.kind));
+}
+
+/** harbor-edge is public, so anyone can comment. Only the team and its bots can write a record, a note or a builder's result. */
+export function fromTeam(c: { author_association?: unknown; user?: { type?: unknown } | null } | null | undefined): boolean {
+  return ["OWNER", "MEMBER", "COLLABORATOR"].includes(String(c?.author_association ?? "").toUpperCase()) || c?.user?.type === "Bot";
+}
+
 /** Raise the silence flags for a list of open building issues. Returns the flags that are new. */
 export function raiseSilence(sql: AttemptSql, repo: string, issues: Array<Record<string, any>>, now: number, inReview: Set<number>, isPrivate: (n: number) => boolean): string[] {
   const out: string[] = [];
@@ -84,8 +96,8 @@ export function isRecordComment(c: { body?: unknown } | null | undefined): boole
 }
 
 /** A task has a record when its own pull request exists or one comment on it says what was done. */
-export function hasRecord(issue: number, pullIssues: Set<number>, comments: Array<{ body?: unknown }>): boolean {
-  return pullIssues.has(issue) || (Array.isArray(comments) ? comments : []).some((c) => isRecordComment(c));
+export function hasRecord(issue: number, pullIssues: Set<number>, comments: Array<{ body?: unknown; author_association?: unknown; user?: { type?: unknown } | null }>): boolean {
+  return pullIssues.has(issue) || (Array.isArray(comments) ? comments : []).some((c) => fromTeam(c) && isRecordComment(c));
 }
 
 /** Writing the record closes "no record" on that same task, and only that one. */

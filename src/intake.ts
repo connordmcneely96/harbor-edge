@@ -52,7 +52,7 @@ import { buildStandup, centralDateLabel, centralDay, centralHour, inClaimOrder, 
 import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
 import { agentOfPull, attemptsFor, ensureAttempts, handoffRecord, recordAttempt } from "./attempts";
-import { closeFlag, closeNoRecord, closeSilence, ensureFlags, flagsLine, hasRecord, isRecordComment, mayCloseFlag, openFlags, parseCloseCommand, raiseFlag, raiseSilence } from "./task-flags";
+import { clearSilence, closeFlag, closeNoRecord, closeSilence, ensureFlags, flagsLine, fromTeam, hasRecord, isRecordComment, mayCloseFlag, openFlags, parseCloseCommand, raiseFlag, raiseSilence } from "./task-flags";
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
 import { mayPost, parseRoomPost, renderRoom, ROOM_TITLE, roomTarget, type RoomComment, type RoomMember, type RoomMessage } from "./room";
 import { anyWake, canWake, mailTarget, sendWake, sendWakeMail, WAKE_ENGINES, WAKE_NAME, wakeTarget, wakesFor, type Wake, type WakeEngine, type WakeInvocation, type WakeMember } from "./wake";
@@ -3337,7 +3337,10 @@ export class IntakeBrain extends DurableObject<Env> {
       const withPull = issuesWithPull(all);
       for (const n of withPull) closeNoRecord(sql, repo, n, "its pull request exists");
       const priv = (n: number) => sql.exec("SELECT 1 AS n FROM items WHERE issue = ? AND issue_repo = ? AND origin_space IS NOT NULL LIMIT 1", n, repo).toArray().length > 0;
-      raiseSilence(sql, repo, building ?? [], Date.now(), issuesWithPull(all.filter((p) => p.state === "open")), priv);
+      if (!building) return; // unread is not empty
+      const inReview = issuesWithPull(all.filter((p) => p.state === "open"));
+      clearSilence(sql, repo, building, Date.now(), inReview);
+      raiseSilence(sql, repo, building, Date.now(), inReview, priv);
     } catch (err) {
       console.error(JSON.stringify({ msg: "task sweep failed", error: String(err).slice(0, 200) }));
     }
@@ -3362,7 +3365,7 @@ export class IntakeBrain extends DurableObject<Env> {
   /** #251: one comment on a task. A record closes "no record"; a person's `/flag close` closes a flag with a note; a stopped builder is logged. */
   private commentFlags(repo: string, n: number, c: Record<string, any> | undefined, issue: Record<string, any> | undefined): void {
     const sql = this.ctx.storage.sql;
-    if (!c) return;
+    if (!c || !fromTeam(c)) return; // a stranger's comment on a public issue changes nothing
     const cmd = parseCloseCommand(c.body);
     if (cmd) { if (mayCloseFlag(c)) closeFlag(sql, repo, n, cmd.kind, cmd.note, String(c.user?.login ?? "a person")); return; }
     if (isRecordComment(c)) closeNoRecord(sql, repo, n, "a comment says what was done");
