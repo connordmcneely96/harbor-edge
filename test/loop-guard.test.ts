@@ -308,7 +308,7 @@ describe("IntakeBrain loop limit", () => {
     const { mk, msg, inv, queued, stops } = world();
     const b = mk();
     msg("r", "p", ["g"]); inv("i0", "g", "r", "r", "done"); // Connor asks Grok; Grok's turn ends when it hands on
-    msg("m1", "g", ["gem"], "r"); await b.wakeFor([inv("i1", "gem", "m1", "r", "done")]);
+    msg("m1", "g", ["gem"], "r"); const i1 = inv("i1", "gem", "m1", "r"); await b.wakeFor([i1]); i1.state = "done";
     msg("m2", "gem", ["g"], "r"); await b.wakeFor([inv("i2", "g", "m2", "r")]);
     assert.equal(stops().length, 0);
     assert.deepEqual(queued(), ["i1", "i2"]);
