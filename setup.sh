@@ -606,6 +606,10 @@ const worker = {
     if (url.pathname === "/api/v1/bridge" && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return bridgeRoute(request, env, url);
     }
+    // 293 (649K): every sprint in the plans, and a person's approval of one. Signed-in people only; no agent key.
+    if ((url.pathname === "/api/v1/sprints" || url.pathname === APPROVE_PATH) && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
+      return url.pathname === APPROVE_PATH ? sprintApproveRoute(request, env, url) : sprintsRoute(request, env, url);
+    }
     // 255 (647Y): the tool catalog, same sign-in and same allowed origin as the bridge. Read-only.
     if (url.pathname === "/api/v1/catalog" && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return catalogRoute(request, env, url);
@@ -746,7 +750,9 @@ export function bridgeAuthHeaders(request: Request): Record<string, string> {
 }
 
 /** The signed-in member behind a request, asked of Rowboat's /v1/me; null when signed out. */
-async function memberOf(request: Request, env: Env, url: URL): Promise<{ id?: string; displayName?: string; kind?: string; ownerId?: string; agentKind?: string } | null> {
+type Member = { id?: string; displayName?: string; kind?: string; ownerId?: string; agentKind?: string };
+type Say = (status: number, body: object, extra?: Record<string, string>) => Response;
+async function memberOf(request: Request, env: Env, url: URL): Promise<Member | null> {
   const me = new URL("/v1/me", url);
   // Rowboat honours its session cookie only alongside an Origin it trusts (HARBOR_WEB_ORIGINS), so pass that on too.
   const who = await proxyToHarbor(new Request(me, { headers: bridgeAuthHeaders(request) }), env, me).catch(() => null);
@@ -781,6 +787,32 @@ async function catalogRoute(request: Request, env: Env, url: URL): Promise<Respo
   return Response.json(catalog, { headers: { ...cors, "Cache-Control": "private, no-store" } });
 }
 
+const APPROVE_PATH = "/api/v1/sprints/approve";
+
+/** GET /api/v1/sprints (293): the plans' sprint list, with each one's builds and approval. It holds private plans, so people only. */
+async function sprintsRoute(request: Request, env: Env, url: URL): Promise<Response> {
+  const cors = bridgeCors(env, request.headers.get("Origin"));
+  if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...cors, "Access-Control-Allow-Methods": "GET", "Access-Control-Max-Age": "600" } });
+  if (request.method !== "GET") return Response.json({ error: "read-only" }, { status: 405, headers: { ...cors, Allow: "GET" } });
+  const member = await memberOf(request, env, url);
+  if (!member) return signedOut(env, cors);
+  if (isAgent(member)) return Response.json({ error: "the plans are for people; an agent is refused" }, { status: 403, headers: { ...cors, "Cache-Control": "no-store" } });
+  const data = await (async () => intakeOf(env).sprintList())().catch(() => null);
+  if (!data) return Response.json({ error: "Harbor can't read the sprint list right now." }, { status: 502, headers: { ...cors, "Cache-Control": "no-store" } });
+  return Response.json(data, { headers: { ...cors, "Cache-Control": "private, no-store" } });
+}
+
+/** POST /api/v1/sprints/approve (293): a person approves a sprint, or takes it back. A record only: nothing starts here. */
+async function sprintApproveRoute(request: Request, env: Env, url: URL): Promise<Response> {
+  const p = await personPost(request, env, url);
+  if (p instanceof Response) return p;
+  const { say, member, body } = p;
+  if (!body || typeof body.id !== "string" || !body.id || body.id.length > 40 || (body.action !== "approve" && body.action !== "undo")) return say(400, { error: "send {id, action: approve|undo}" });
+  const answer = await (async () => intakeOf(env).approveSprint(body.id as string, body.action as "approve" | "undo", member.id!, member.displayName ?? ""))().catch(() => null);
+  if (!answer) return say(502, { error: "Harbor couldn't finish that. Nothing changed. Try again in a moment." });
+  return say(answer.status, { ok: answer.ok, text: answer.text, approval: answer.approval ?? null });
+}
+
 const SWITCH_PATH = "/api/v1/catalog/switch";
 const SWITCH_ACTIONS = ["check", "on", "off"];
 
@@ -791,11 +823,33 @@ const SWITCH_ACTIONS = ["check", "on", "off"];
  * thread commands. No key, token or full address is in any answer.
  */
 async function switchRoute(request: Request, env: Env, url: URL): Promise<Response> {
+  const p = await personPost(request, env, url);
+  if (p instanceof Response) return p;
+  const { say, member } = p;
+  const body = p.body as { server?: unknown; action?: unknown; fingerprint?: unknown } | null;
+  if (!body || typeof body.server !== "string" || typeof body.action !== "string" || !SWITCH_ACTIONS.includes(body.action)
+    || (body.fingerprint !== undefined && typeof body.fingerprint !== "string")) return say(400, { error: "send {server, action: check|on|off, fingerprint?}" });
+  const answer = await agentOf(env).toolSwitch({
+    server: body.server, action: body.action as "check" | "on" | "off", ...(body.fingerprint ? { fingerprint: body.fingerprint } : {}),
+    memberId: member.id!, name: member.displayName ?? "",
+  }).catch(() => undefined);
+  if (answer === undefined) return say(502, { error: "Harbor couldn't finish that. Reload the page to see how the server stands now." });
+  if (!answer) return say(404, { error: "unknown tool server" });
+  return say(answer.status, { ok: answer.ok, text: answer.text, fingerprint: answer.fingerprint });
+}
+
+const isAgent = (m: Member) => m.kind === "agent" || !!m.ownerId || !!m.agentKind;
+
+/**
+ * A tap from the Harbor app that changes something: POST, our own web origin, JSON, and a signed-in person.
+ * Method and Origin are refused before anything is read or run; an agent's key is refused.
+ */
+async function personPost(request: Request, env: Env, url: URL): Promise<Response | { say: Say; member: Member; body: Record<string, unknown> | null }> {
   const allowed = env.WEB_DOMAIN ? `https://${env.WEB_DOMAIN}` : "";
   const origin = request.headers.get("Origin");
   const originOk = !!allowed && origin === allowed;
   const cors = originOk ? bridgeCors(env, origin) : { Vary: "Origin" };
-  const say = (status: number, body: object, extra: Record<string, string> = {}) =>
+  const say: Say = (status, body, extra = {}) =>
     Response.json(body, { status, headers: { ...cors, "Cache-Control": "no-store", ...extra } });
   if (request.method === "OPTIONS") {
     if (!originOk) return new Response(null, { status: 403, headers: { Vary: "Origin" } });
@@ -807,19 +861,11 @@ async function switchRoute(request: Request, env: Env, url: URL): Promise<Respon
   if (request.headers.get("Authorization")) return say(403, { error: "an agent's key is refused; sign in as a person" });
   const member = await memberOf(request, env, url);
   if (!member) return signedOut(env, cors);
-  if (member.kind === "agent" || member.ownerId || member.agentKind) return say(403, { error: "an agent is refused; sign in as a person" });
+  if (isAgent(member)) return say(403, { error: "an agent is refused; sign in as a person" });
   const raw = await request.text().catch(() => "");
-  let body: { server?: unknown; action?: unknown; fingerprint?: unknown } | null = null;
+  let body: Record<string, unknown> | null = null;
   try { body = raw.length <= 2000 ? JSON.parse(raw) : null; } catch { body = null; }
-  if (!body || typeof body !== "object" || typeof body.server !== "string" || typeof body.action !== "string" || !SWITCH_ACTIONS.includes(body.action)
-    || (body.fingerprint !== undefined && typeof body.fingerprint !== "string")) return say(400, { error: "send {server, action: check|on|off, fingerprint?}" });
-  const answer = await agentOf(env).toolSwitch({
-    server: body.server, action: body.action as "check" | "on" | "off", ...(body.fingerprint ? { fingerprint: body.fingerprint } : {}),
-    memberId: member.id!, name: member.displayName ?? "",
-  }).catch(() => undefined);
-  if (answer === undefined) return say(502, { error: "Harbor couldn't finish that. Reload the page to see how the server stands now." });
-  if (!answer) return say(404, { error: "unknown tool server" });
-  return say(answer.status, { ok: answer.ok, text: answer.text, fingerprint: answer.fingerprint });
+  return { say, member, body: body && typeof body === "object" && !Array.isArray(body) ? body : null };
 }
 
 // ── GitHub webhook (630T) ───────────────────────────────────────────────────
@@ -3017,6 +3063,7 @@ import { alertChannels, alertsLine, notify, telegramChats, telegramDiagnose, typ
 import { BREAKER_KEY, SPRINTS, alertFor, ask as breakerAskOne, breakerStatusLine, guarded, loadBreakers, modelName, report as breakerReportOne, retryAt, saveBreakers, type Verdict } from "./breaker-use";
 import type { Breakers } from "./breaker";
 import { promptHasNote, reuseKey, sqlReuseStore, withReuse, type ReuseStore } from "./answer-reuse";
+import { SPRINT_LIST_PATH, SPRINT_LIST_TTL, approvedLine, buildsByRunway, parseSprintList, stillWaiting, whyNotApprovable, type SprintApproval, type SprintBuild, type SprintList } from "./sprint-list";
 import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
 import { craftRoute, scrapeRoute } from "./craft-anything";
 import { grokTemplatesRoute } from "./grok-bot-templates";
@@ -5668,6 +5715,67 @@ export class IntakeBrain extends DurableObject<Env> {
   }
 
 
+  // ── the sprint list: every plan's sprints, opened and approved in Harbor (runway 293) ──
+
+  private sprintFile: { at: number; list: SprintList; builds: Record<string, SprintBuild[]> | null } | null = null;
+
+  /** The list from the private repo and the train's issues. Kept a few minutes; a failed read keeps the last good list. */
+  private async sprintSource(): Promise<{ at: number; list: SprintList; builds: Record<string, SprintBuild[]> | null }> {
+    if (this.sprintFile && Date.now() - this.sprintFile.at < SPRINT_LIST_TTL) return this.sprintFile;
+    try {
+      const f = (await this.gh("GET", `/repos/${this.repo()}/contents/${SPRINT_LIST_PATH}`)) as { content?: string };
+      const list = parseSprintList(fromB64(String(f.content ?? "")));
+      let builds: Record<string, SprintBuild[]> | null = {};
+      for (const repo of this.buildRepos()) {
+        const got = await this.gh("GET", `/repos/${repo}/issues?labels=train&state=all&per_page=100`).catch(() => null);
+        if (!Array.isArray(got)) { builds = null; break; } // unknown is shown as unknown, never as "no builds"
+        for (const [n, b] of Object.entries(buildsByRunway(got))) (builds[n] ??= []).push(...b);
+      }
+      this.sprintFile = { at: Date.now(), list, builds };
+    } catch (err) {
+      if (!this.sprintFile) throw err;
+    }
+    return this.sprintFile!;
+  }
+
+  private async approvedSprints(): Promise<Record<string, SprintApproval>> {
+    return (await this.ctx.storage.get<Record<string, SprintApproval>>("sprints:approved")) ?? {};
+  }
+
+  private async approvedSprintsLine(): Promise<string> {
+    const all = await this.approvedSprints();
+    if (!Object.keys(all).length) return approvedLine({});
+    return approvedLine(stillWaiting(all, (await this.sprintSource().catch(() => null))?.builds ?? null));
+  }
+
+  /** For the Sprints screen. Null builds means GitHub's issues could not be read. */
+  async sprintList(): Promise<Record<string, unknown>> {
+    const { list, builds } = await this.sprintSource();
+    return { ...list, builds, approved: stillWaiting(await this.approvedSprints(), builds) };
+  }
+
+  /** A person's yes to a sprint, or taking it back. Kept with who and when. It files and starts nothing. */
+  async approveSprint(id: string, action: "approve" | "undo", memberId: string, name: string): Promise<{ status: number; ok: boolean; text: string; approval?: SprintApproval }> {
+    const admins = this.env.HARBOR_ADMINS;
+    if (admins?.trim() && !isAdmin(admins, memberId, name)) return { status: 403, ok: false, text: `Only ${admins} can approve a sprint.` };
+    const { list, builds } = await this.sprintSource();
+    const s = list.sprints.find((x) => x.id === id);
+    if (!s) return { status: 404, ok: false, text: "That sprint isn't in the list any more. Reload the page." };
+    const all = await this.approvedSprints();
+    if (action === "undo") {
+      delete all[id];
+      await this.ctx.storage.put("sprints:approved", all);
+      return { status: 200, ok: true, text: "Taken back. It isn't approved now." };
+    }
+    if (stillWaiting(all, builds)[id]) return { status: 200, ok: true, text: `Already approved by ${all[id]!.by}.`, approval: all[id] };
+    const no = whyNotApprovable(s, builds?.[id]);
+    if (no) return { status: 409, ok: false, text: no };
+    const approval = { by: name || "someone", at: new Date().toISOString(), title: s.title.slice(0, 160) };
+    all[id] = approval;
+    await this.ctx.storage.put("sprints:approved", all);
+    return { status: 200, ok: true, text: "Approved.", approval };
+  }
+
   /** One-line status for "@agent status". */
   async statusLine(): Promise<string> {
     const p = await this.paused();
@@ -5683,6 +5791,7 @@ export class IntakeBrain extends DurableObject<Env> {
       await this.hubLine(),
       await this.wakeLine(),
       await this.roomLine(),
+      await this.approvedSprintsLine(),
       autopilotStatusLine(
         (await this.ctx.storage.get<PlanningRound>("autopilot:round")) ?? null,
         (await this.ctx.storage.get<{ at: string; outcome: string }>("autopilot:last")) ?? null,
@@ -11567,6 +11676,79 @@ export function recordDeploy(sql: TraceSql, repo: string, runUrl: string, starte
   }
 }
 HARBOR_EOF
+cat > src/sprint-list.ts <<'HARBOR_EOF'
+/**
+ * Sprint list (runway 293 / 649K): every sprint in the plans, opened and approved from Harbor.
+ *
+ * The list itself is a file in the private default repo (plans/sprint-list.json), never in this public one:
+ * it holds the master plan. Harbor reads it with its own GitHub token and gives it to signed-in people only.
+ * An approval is a person's "build this one". It is a record, not a build: nothing starts, merges or deploys here.
+ */
+
+export const SPRINT_LIST_PATH = "plans/sprint-list.json";
+/** How long a read of the file and of the build issues is reused. */
+export const SPRINT_LIST_TTL = 5 * 60_000;
+
+export interface SprintEntry { id: string; title: string; group: string; section: string; status: string; [k: string]: unknown }
+export interface SprintList { asOf: string; groups: [string, string][]; sprints: SprintEntry[] }
+export interface SprintBuild { number: number; url: string; state: "ready" | "building" | "waiting" | "merged" | "closed"; at: string }
+export interface SprintApproval { by: string; at: string; title: string }
+
+/** The file, checked. Throws when it isn't a sprint list, so the screen says "can't read" and never shows half of one. */
+export function parseSprintList(text: string): SprintList {
+  const d = JSON.parse(text) as SprintList;
+  const str = (v: unknown) => typeof v === "string" && v.length > 0;
+  if (!d || !Array.isArray(d.sprints) || !d.sprints.length || !Array.isArray(d.groups)) throw new Error("not a sprint list");
+  const seen = new Set<string>();
+  for (const s of d.sprints) {
+    if (!s || !str(s.id) || !str(s.title) || !str(s.group) || !str(s.section) || !str(s.status)) throw new Error("a sprint is missing a field");
+    if (seen.has(s.id)) throw new Error(`two sprints share the ID ${s.id}`);
+    seen.add(s.id);
+  }
+  return { asOf: String(d.asOf ?? ""), groups: d.groups, sprints: d.sprints };
+}
+
+type Issue = { number?: number; title?: string; html_url?: string; state?: string; state_reason?: string | null; created_at?: string; labels?: ({ name?: string } | string)[]; pull_request?: unknown };
+
+/** Build issues by sprint number, read from titles such as "Loop limit (runway 268, part 1)" or "(runway 67, 88)". */
+export function buildsByRunway(issues: unknown): Record<string, SprintBuild[]> {
+  const out: Record<string, SprintBuild[]> = {};
+  for (const i of (Array.isArray(issues) ? issues : []) as Issue[]) {
+    if (!i || typeof i.number !== "number" || i.pull_request) continue;
+    const m = String(i.title ?? "").match(/\(runway ([^)]*)\)/i);
+    if (!m) continue;
+    const labels = (i.labels ?? []).map((l) => (typeof l === "string" ? l : l?.name ?? ""));
+    const state: SprintBuild["state"] = i.state === "closed" ? (i.state_reason === "completed" ? "merged" : "closed")
+      : labels.includes("building") ? "building" : labels.includes("ready") ? "ready" : "waiting";
+    // "268, part 1" is one sprint; "67, 88" is two.
+    for (const n of new Set(m[1]!.replace(/part \d+/gi, "").match(/\b\d+[a-z]?\b/g) ?? [])) (out[n] ??= []).push({ number: i.number, url: String(i.html_url ?? ""), state, at: String(i.created_at ?? "") });
+  }
+  for (const list of Object.values(out)) list.sort((a, b) => b.number - a.number);
+  return out;
+}
+
+/** Done, set aside, or already open as a build: nothing to approve. */
+export function whyNotApprovable(s: SprintEntry, builds: SprintBuild[] | undefined): string | null {
+  if (s.status === "done") return "It's done already.";
+  if (s.status === "skip") return "The plan set this one aside. Ask Claude to bring it back first.";
+  const open = (builds ?? []).find((b) => b.state === "building" || b.state === "ready" || b.state === "waiting");
+  return open ? `Build #${open.number} is already open for it.` : null;
+}
+
+/** Approvals no build has answered yet: one is answered when a build issue for it was opened after the yes. */
+export function stillWaiting(approved: Record<string, SprintApproval>, builds: Record<string, SprintBuild[]> | null): Record<string, SprintApproval> {
+  return Object.fromEntries(Object.entries(approved).filter(([id, a]) => !(builds?.[id] ?? []).some((b) => Date.parse(b.at) > Date.parse(a.at))));
+}
+
+/** The status line, for people and for the agents' room: what was approved and has no open build yet. */
+export function approvedLine(approved: Record<string, SprintApproval>): string {
+  const all = Object.entries(approved).sort((a, b) => a[1].at.localeCompare(b[1].at));
+  if (!all.length) return "Sprints approved in Harbor: none waiting.";
+  const some = all.slice(0, 10).map(([id, a]) => `${id} (${a.by}, ${a.at.slice(0, 10)})`).join(", ");
+  return `✅ Sprints approved in Harbor, waiting for a build: ${some}${all.length > 10 ? ` and ${all.length - 10} more` : ""}.`;
+}
+HARBOR_EOF
+
 cat > src/sprints.ts <<'HARBOR_EOF'
 // One tracker, one ID (630U).
 //

@@ -14,7 +14,7 @@ describe("Harbor app install", () => {
     const dist = mkdtempSync(join(tmpdir(), "dist-"));
     const msg = installApp(dist, { APEX_DOMAIN: "spaces.example.com", AGENT_ORG: "lld-team" });
     assert.match(msg, /installed at \/harbor\//);
-    for (const f of ["index.html", "app.js", "chat.js", "files.js", "station.js", "catalog.js", "session.js", "app.css", "manifest.webmanifest", "config.js"]) assert.ok(existsSync(join(dist, "harbor", f)), f);
+    for (const f of ["index.html", "app.js", "chat.js", "files.js", "station.js", "catalog.js", "sprints.js", "session.js", "app.css", "manifest.webmanifest", "config.js"]) assert.ok(existsSync(join(dist, "harbor", f)), f);
     assert.equal(readFileSync(join(dist, "harbor", "config.js"), "utf8"), 'window.HARBOR = {"api":"https://lld-team.spaces.example.com","apex":"https://spaces.example.com","org":"lld-team"};\n');
   });
   test("refuses odd config values", () => {

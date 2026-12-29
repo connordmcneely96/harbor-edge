@@ -262,6 +262,10 @@ const worker = {
     if (url.pathname === "/api/v1/bridge" && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return bridgeRoute(request, env, url);
     }
+    // 293 (649K): every sprint in the plans, and a person's approval of one. Signed-in people only; no agent key.
+    if ((url.pathname === "/api/v1/sprints" || url.pathname === APPROVE_PATH) && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
+      return url.pathname === APPROVE_PATH ? sprintApproveRoute(request, env, url) : sprintsRoute(request, env, url);
+    }
     // 255 (647Y): the tool catalog, same sign-in and same allowed origin as the bridge. Read-only.
     if (url.pathname === "/api/v1/catalog" && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return catalogRoute(request, env, url);
@@ -402,7 +406,9 @@ export function bridgeAuthHeaders(request: Request): Record<string, string> {
 }
 
 /** The signed-in member behind a request, asked of Rowboat's /v1/me; null when signed out. */
-async function memberOf(request: Request, env: Env, url: URL): Promise<{ id?: string; displayName?: string; kind?: string; ownerId?: string; agentKind?: string } | null> {
+type Member = { id?: string; displayName?: string; kind?: string; ownerId?: string; agentKind?: string };
+type Say = (status: number, body: object, extra?: Record<string, string>) => Response;
+async function memberOf(request: Request, env: Env, url: URL): Promise<Member | null> {
   const me = new URL("/v1/me", url);
   // Rowboat honours its session cookie only alongside an Origin it trusts (HARBOR_WEB_ORIGINS), so pass that on too.
   const who = await proxyToHarbor(new Request(me, { headers: bridgeAuthHeaders(request) }), env, me).catch(() => null);
@@ -437,6 +443,32 @@ async function catalogRoute(request: Request, env: Env, url: URL): Promise<Respo
   return Response.json(catalog, { headers: { ...cors, "Cache-Control": "private, no-store" } });
 }
 
+const APPROVE_PATH = "/api/v1/sprints/approve";
+
+/** GET /api/v1/sprints (293): the plans' sprint list, with each one's builds and approval. It holds private plans, so people only. */
+async function sprintsRoute(request: Request, env: Env, url: URL): Promise<Response> {
+  const cors = bridgeCors(env, request.headers.get("Origin"));
+  if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...cors, "Access-Control-Allow-Methods": "GET", "Access-Control-Max-Age": "600" } });
+  if (request.method !== "GET") return Response.json({ error: "read-only" }, { status: 405, headers: { ...cors, Allow: "GET" } });
+  const member = await memberOf(request, env, url);
+  if (!member) return signedOut(env, cors);
+  if (isAgent(member)) return Response.json({ error: "the plans are for people; an agent is refused" }, { status: 403, headers: { ...cors, "Cache-Control": "no-store" } });
+  const data = await (async () => intakeOf(env).sprintList())().catch(() => null);
+  if (!data) return Response.json({ error: "Harbor can't read the sprint list right now." }, { status: 502, headers: { ...cors, "Cache-Control": "no-store" } });
+  return Response.json(data, { headers: { ...cors, "Cache-Control": "private, no-store" } });
+}
+
+/** POST /api/v1/sprints/approve (293): a person approves a sprint, or takes it back. A record only: nothing starts here. */
+async function sprintApproveRoute(request: Request, env: Env, url: URL): Promise<Response> {
+  const p = await personPost(request, env, url);
+  if (p instanceof Response) return p;
+  const { say, member, body } = p;
+  if (!body || typeof body.id !== "string" || !body.id || body.id.length > 40 || (body.action !== "approve" && body.action !== "undo")) return say(400, { error: "send {id, action: approve|undo}" });
+  const answer = await (async () => intakeOf(env).approveSprint(body.id as string, body.action as "approve" | "undo", member.id!, member.displayName ?? ""))().catch(() => null);
+  if (!answer) return say(502, { error: "Harbor couldn't finish that. Nothing changed. Try again in a moment." });
+  return say(answer.status, { ok: answer.ok, text: answer.text, approval: answer.approval ?? null });
+}
+
 const SWITCH_PATH = "/api/v1/catalog/switch";
 const SWITCH_ACTIONS = ["check", "on", "off"];
 
@@ -447,11 +479,33 @@ const SWITCH_ACTIONS = ["check", "on", "off"];
  * thread commands. No key, token or full address is in any answer.
  */
 async function switchRoute(request: Request, env: Env, url: URL): Promise<Response> {
+  const p = await personPost(request, env, url);
+  if (p instanceof Response) return p;
+  const { say, member } = p;
+  const body = p.body as { server?: unknown; action?: unknown; fingerprint?: unknown } | null;
+  if (!body || typeof body.server !== "string" || typeof body.action !== "string" || !SWITCH_ACTIONS.includes(body.action)
+    || (body.fingerprint !== undefined && typeof body.fingerprint !== "string")) return say(400, { error: "send {server, action: check|on|off, fingerprint?}" });
+  const answer = await agentOf(env).toolSwitch({
+    server: body.server, action: body.action as "check" | "on" | "off", ...(body.fingerprint ? { fingerprint: body.fingerprint } : {}),
+    memberId: member.id!, name: member.displayName ?? "",
+  }).catch(() => undefined);
+  if (answer === undefined) return say(502, { error: "Harbor couldn't finish that. Reload the page to see how the server stands now." });
+  if (!answer) return say(404, { error: "unknown tool server" });
+  return say(answer.status, { ok: answer.ok, text: answer.text, fingerprint: answer.fingerprint });
+}
+
+const isAgent = (m: Member) => m.kind === "agent" || !!m.ownerId || !!m.agentKind;
+
+/**
+ * A tap from the Harbor app that changes something: POST, our own web origin, JSON, and a signed-in person.
+ * Method and Origin are refused before anything is read or run; an agent's key is refused.
+ */
+async function personPost(request: Request, env: Env, url: URL): Promise<Response | { say: Say; member: Member; body: Record<string, unknown> | null }> {
   const allowed = env.WEB_DOMAIN ? `https://${env.WEB_DOMAIN}` : "";
   const origin = request.headers.get("Origin");
   const originOk = !!allowed && origin === allowed;
   const cors = originOk ? bridgeCors(env, origin) : { Vary: "Origin" };
-  const say = (status: number, body: object, extra: Record<string, string> = {}) =>
+  const say: Say = (status, body, extra = {}) =>
     Response.json(body, { status, headers: { ...cors, "Cache-Control": "no-store", ...extra } });
   if (request.method === "OPTIONS") {
     if (!originOk) return new Response(null, { status: 403, headers: { Vary: "Origin" } });
@@ -463,19 +517,11 @@ async function switchRoute(request: Request, env: Env, url: URL): Promise<Respon
   if (request.headers.get("Authorization")) return say(403, { error: "an agent's key is refused; sign in as a person" });
   const member = await memberOf(request, env, url);
   if (!member) return signedOut(env, cors);
-  if (member.kind === "agent" || member.ownerId || member.agentKind) return say(403, { error: "an agent is refused; sign in as a person" });
+  if (isAgent(member)) return say(403, { error: "an agent is refused; sign in as a person" });
   const raw = await request.text().catch(() => "");
-  let body: { server?: unknown; action?: unknown; fingerprint?: unknown } | null = null;
+  let body: Record<string, unknown> | null = null;
   try { body = raw.length <= 2000 ? JSON.parse(raw) : null; } catch { body = null; }
-  if (!body || typeof body !== "object" || typeof body.server !== "string" || typeof body.action !== "string" || !SWITCH_ACTIONS.includes(body.action)
-    || (body.fingerprint !== undefined && typeof body.fingerprint !== "string")) return say(400, { error: "send {server, action: check|on|off, fingerprint?}" });
-  const answer = await agentOf(env).toolSwitch({
-    server: body.server, action: body.action as "check" | "on" | "off", ...(body.fingerprint ? { fingerprint: body.fingerprint } : {}),
-    memberId: member.id!, name: member.displayName ?? "",
-  }).catch(() => undefined);
-  if (answer === undefined) return say(502, { error: "Harbor couldn't finish that. Reload the page to see how the server stands now." });
-  if (!answer) return say(404, { error: "unknown tool server" });
-  return say(answer.status, { ok: answer.ok, text: answer.text, fingerprint: answer.fingerprint });
+  return { say, member, body: body && typeof body === "object" && !Array.isArray(body) ? body : null };
 }
 
 // ── GitHub webhook (630T) ───────────────────────────────────────────────────

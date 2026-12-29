@@ -62,6 +62,7 @@ import { alertChannels, alertsLine, notify, telegramChats, telegramDiagnose, typ
 import { BREAKER_KEY, SPRINTS, alertFor, ask as breakerAskOne, breakerStatusLine, guarded, loadBreakers, modelName, report as breakerReportOne, retryAt, saveBreakers, type Verdict } from "./breaker-use";
 import type { Breakers } from "./breaker";
 import { promptHasNote, reuseKey, sqlReuseStore, withReuse, type ReuseStore } from "./answer-reuse";
+import { SPRINT_LIST_PATH, SPRINT_LIST_TTL, approvedLine, buildsByRunway, parseSprintList, stillWaiting, whyNotApprovable, type SprintApproval, type SprintBuild, type SprintList } from "./sprint-list";
 import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
 import { craftRoute, scrapeRoute } from "./craft-anything";
 import { grokTemplatesRoute } from "./grok-bot-templates";
@@ -2713,6 +2714,67 @@ export class IntakeBrain extends DurableObject<Env> {
   }
 
 
+  // ── the sprint list: every plan's sprints, opened and approved in Harbor (runway 293) ──
+
+  private sprintFile: { at: number; list: SprintList; builds: Record<string, SprintBuild[]> | null } | null = null;
+
+  /** The list from the private repo and the train's issues. Kept a few minutes; a failed read keeps the last good list. */
+  private async sprintSource(): Promise<{ at: number; list: SprintList; builds: Record<string, SprintBuild[]> | null }> {
+    if (this.sprintFile && Date.now() - this.sprintFile.at < SPRINT_LIST_TTL) return this.sprintFile;
+    try {
+      const f = (await this.gh("GET", `/repos/${this.repo()}/contents/${SPRINT_LIST_PATH}`)) as { content?: string };
+      const list = parseSprintList(fromB64(String(f.content ?? "")));
+      let builds: Record<string, SprintBuild[]> | null = {};
+      for (const repo of this.buildRepos()) {
+        const got = await this.gh("GET", `/repos/${repo}/issues?labels=train&state=all&per_page=100`).catch(() => null);
+        if (!Array.isArray(got)) { builds = null; break; } // unknown is shown as unknown, never as "no builds"
+        for (const [n, b] of Object.entries(buildsByRunway(got))) (builds[n] ??= []).push(...b);
+      }
+      this.sprintFile = { at: Date.now(), list, builds };
+    } catch (err) {
+      if (!this.sprintFile) throw err;
+    }
+    return this.sprintFile!;
+  }
+
+  private async approvedSprints(): Promise<Record<string, SprintApproval>> {
+    return (await this.ctx.storage.get<Record<string, SprintApproval>>("sprints:approved")) ?? {};
+  }
+
+  private async approvedSprintsLine(): Promise<string> {
+    const all = await this.approvedSprints();
+    if (!Object.keys(all).length) return approvedLine({});
+    return approvedLine(stillWaiting(all, (await this.sprintSource().catch(() => null))?.builds ?? null));
+  }
+
+  /** For the Sprints screen. Null builds means GitHub's issues could not be read. */
+  async sprintList(): Promise<Record<string, unknown>> {
+    const { list, builds } = await this.sprintSource();
+    return { ...list, builds, approved: stillWaiting(await this.approvedSprints(), builds) };
+  }
+
+  /** A person's yes to a sprint, or taking it back. Kept with who and when. It files and starts nothing. */
+  async approveSprint(id: string, action: "approve" | "undo", memberId: string, name: string): Promise<{ status: number; ok: boolean; text: string; approval?: SprintApproval }> {
+    const admins = this.env.HARBOR_ADMINS;
+    if (admins?.trim() && !isAdmin(admins, memberId, name)) return { status: 403, ok: false, text: `Only ${admins} can approve a sprint.` };
+    const { list, builds } = await this.sprintSource();
+    const s = list.sprints.find((x) => x.id === id);
+    if (!s) return { status: 404, ok: false, text: "That sprint isn't in the list any more. Reload the page." };
+    const all = await this.approvedSprints();
+    if (action === "undo") {
+      delete all[id];
+      await this.ctx.storage.put("sprints:approved", all);
+      return { status: 200, ok: true, text: "Taken back. It isn't approved now." };
+    }
+    if (stillWaiting(all, builds)[id]) return { status: 200, ok: true, text: `Already approved by ${all[id]!.by}.`, approval: all[id] };
+    const no = whyNotApprovable(s, builds?.[id]);
+    if (no) return { status: 409, ok: false, text: no };
+    const approval = { by: name || "someone", at: new Date().toISOString(), title: s.title.slice(0, 160) };
+    all[id] = approval;
+    await this.ctx.storage.put("sprints:approved", all);
+    return { status: 200, ok: true, text: "Approved.", approval };
+  }
+
   /** One-line status for "@agent status". */
   async statusLine(): Promise<string> {
     const p = await this.paused();
@@ -2728,6 +2790,7 @@ export class IntakeBrain extends DurableObject<Env> {
       await this.hubLine(),
       await this.wakeLine(),
       await this.roomLine(),
+      await this.approvedSprintsLine(),
       autopilotStatusLine(
         (await this.ctx.storage.get<PlanningRound>("autopilot:round")) ?? null,
         (await this.ctx.storage.get<{ at: string; outcome: string }>("autopilot:last")) ?? null,
