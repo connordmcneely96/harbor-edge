@@ -3,17 +3,31 @@
 // plans and other people's pages: everything goes in through textContent, never as HTML.
 
 import { mintSession } from "./session.js";
+import { PILES, bar, freshness, projectRow } from "./progress.js";
+import { buzz, toast } from "./pwa.js";
 
-const STATUS = { done: "Done", part: "Part built", todo: "To do", hold: "On hold", skip: "Set aside" };
+const STATUS = { done: "Done", built: "Built", part: "Part built", review: "In review", building: "Building", todo: "To do", hold: "On hold", skip: "Set aside" };
 const BUILD = { ready: "Queued", building: "Building", waiting: "Filed", merged: "Merged", closed: "Closed" };
 const LIVE = ["building", "ready", "waiting"];
 
-/** The one word shown beside a sprint: an open build beats an approval, which beats the plan's own status. */
-export function stateOf(s, builds, approved) {
+/** The one word shown beside a sprint: what GitHub and people say now (states), else an open build, an approval, the plan. */
+export function stateOf(s, builds, approved, states) {
+  const now = states?.[s.id] ?? s.status;
+  if (["done", "built", "review", "building"].includes(now)) return { code: now, label: STATUS[now] };
   const open = (builds?.[s.id] ?? []).find((b) => LIVE.includes(b.state));
-  if (open && s.status !== "done") return { code: "building", label: BUILD[open.state] };
+  if (open) return { code: "building", label: BUILD[open.state] };
   if (approved?.[s.id]) return { code: "approved", label: "Approved" };
-  return { code: STATUS[s.status] ? s.status : "todo", label: STATUS[s.status] ?? "To do" };
+  return { code: STATUS[now] ? now : "todo", label: STATUS[now] ?? "To do" };
+}
+
+/** Which of the four piles a state belongs to; none for work the plan set aside. */
+export function pileOf(state) {
+  return state === "done" || state === "built" ? state : state === "skip" ? null : ["part", "review", "building"].includes(state) ? "doing" : "left";
+}
+export function tallyOf(sprints, states) {
+  const t = { done: 0, built: 0, doing: 0, left: 0, total: 0 };
+  for (const s of sprints) { const p = pileOf(states?.[s.id] ?? s.status); if (p) { t[p]++; t.total++; } }
+  return t;
 }
 
 /** Sprints for one plan, one filter and one search, by section in the plan's own order. A search looks through every plan. */
@@ -26,7 +40,9 @@ export function pickSprints(data, { group, show, query }) {
       if (number ? s.id.toLowerCase() !== number : !words.every((w) => `${s.id} ${s.ref ?? ""} ${s.title} ${s.what ?? ""} ${s.section} ${(s.todo ?? []).join(" ")}`.toLowerCase().includes(w))) continue;
     } else {
       if (s.group !== group && show !== "approved") continue;
-      if (show === "open" && (s.status === "done" || s.status === "skip")) continue;
+      const now = data.states?.[s.id] ?? s.status;
+      if (show === "open" && (now === "done" || now === "skip")) continue;
+      if (PILES.some(([k]) => k === show) && pileOf(now) !== show) continue;
       if (show === "atlas" && !s.atlas) continue;
       if (show === "approved" && !data.approved?.[s.id]) continue;
     }
@@ -68,55 +84,87 @@ export function sprintBody(s, data, act) {
   if (s.look) box.append(el("h4", "", "Look at first"), el("p", "", s.look));
   const builds = data.builds?.[s.id] ?? [];
   list("Builds", builds.map((b) => link(b.url, `#${b.number} ${BUILD[b.state] ?? b.state}`)));
-  if (data.builds === null) box.append(el("p", "hint", "Builds: unknown. GitHub could not be read."));
+  list("Pull requests", (data.pulls?.[s.id] ?? []).map((p) => link(p.url, `${p.repo.split("/").pop()} #${p.number} ${p.state === "open" ? "in review" : "merged"}`)));
+  if (data.builds === null || data.pulls === null) box.append(el("p", "hint", "Builds: unknown. GitHub could not be read."));
   list("Where it came from", (s.sources ?? []).map(([id, title, url]) => link(url, `${id}: ${title}`)));
   if (s.reread) box.append(el("p", "hint", `Before it is built, ${s.reread} of its links get read again in full.`));
   const yes = data.approved?.[s.id], open = builds.some((b) => LIVE.includes(b.state));
-  if (s.status !== "done" && s.status !== "skip" && !open) {
-    const btn = el("button", `catalog-btn ${yes ? "off" : "on"}`, yes ? "Take back" : "Approve"); btn.type = "button";
-    const say = el("p", "hint", yes ? `Approved by ${yes.by}. Waiting for Claude to file the build.` : ""); say.setAttribute("role", "status");
+  const now = data.states?.[s.id] ?? s.status, seen = data.confirmed?.[s.id];
+  // What a person can do here: say a built one works, take that back, or approve what is left.
+  const can = now === "built" ? ["seen", "I saw it work", "Try it first. This marks it done."]
+    : seen && s.status !== "done" ? ["unseen", "Take back", `${seen.by} saw it work.`]
+    : now === "done" || now === "skip" || open ? null
+    : yes ? ["undo", "Take back", `Approved by ${yes.by}. Waiting for Claude to file the build.`] : ["approve", "Approve", ""];
+  if (can) {
+    const [action, label, text] = can;
+    const btn = el("button", `catalog-btn ${action === "approve" || action === "seen" ? "on" : "off"}`, label); btn.type = "button";
+    const say = el("p", "hint", text); say.setAttribute("role", "status");
     btn.addEventListener("click", async () => {
       if (btn.disabled) return; // no double send
       btn.disabled = true; btn.setAttribute("aria-busy", "true"); btn.textContent = "Working…";
-      const r = await act(s.id, yes ? "undo" : "approve").catch(() => ({ ok: false, text: "Couldn't reach Harbor. Nothing changed. Try again in a moment." }));
-      if (!r.ok) { btn.disabled = false; btn.setAttribute("aria-busy", "false"); btn.textContent = yes ? "Take back" : "Approve"; say.textContent = r.text; }
+      const r = await act(s.id, action).catch(() => ({ ok: false, text: "Couldn't reach Harbor. Nothing changed. Try again in a moment." }));
+      if (!r.ok) { btn.disabled = false; btn.setAttribute("aria-busy", "false"); btn.textContent = label; say.textContent = r.text; }
     });
     const bar = el("div", "catalog-actions"); bar.append(btn); box.append(bar, say);
   }
   return box;
 }
 
-export function createSprints({ api, apex, $ }) {
+export function createSprints({ api, apex, $, sheet }) {
   let data = null, loading = false, group = "harbor", show = "open";
-  const opened = new Set(), openRows = new Set();
+  const opened = new Set(); let showing = null;
 
   function row(s) {
-    const d = el("details", "sp-row"), sum = el("summary"), st = stateOf(s, data.builds, data.approved);
+    const b = el("button", "sp-row"), st = stateOf(s, data.builds, data.approved, data.states);
     const id = /^[0-9a-f]{8}$|^[a-z]+\w*-[a-z]+$/.test(s.id) ? "" : s.id; // the tracker's own keys say nothing to a person
-    sum.append(el("span", "sp-id", id), el("span", "sp-title", s.title), el("span", `sp-state ${st.code}`, st.label));
-    d.append(sum);
-    const fill = () => { if (d.open && d.childElementCount === 1) d.append(sprintBody(s, data, act)); };
-    d.addEventListener("toggle", () => { if (d.open) openRows.add(s.id); else openRows.delete(s.id); fill(); });
-    if (openRows.has(s.id)) { d.open = true; fill(); }
-    return d;
+    b.type = "button"; b.setAttribute("aria-haspopup", "dialog");
+    b.append(el("span", "sp-id", id), el("span", "sp-title", s.title), el("span", `sp-state ${st.code}`, st.label));
+    b.addEventListener("click", () => show1(s));
+    return b;
   }
+
+  /** One sprint, in the sheet: its state and title, then everything the plan holds about it. */
+  function content(s) {
+    const st = stateOf(s, data.builds, data.approved, data.states), top = el("div", "sp-top");
+    top.append(el("p", "sp-name", s.title), el("span", `sp-state ${st.code}`, st.label));
+    const box = el("div"); box.append(top, sprintBody(s, data, act)); return box;
+  }
+  function show1(s) {
+    if (!sheet) return;
+    showing = s;
+    sheet.open(/^\d/.test(s.id) && !/^[0-9a-f]{8}$/.test(s.id) ? `Sprint ${s.id}` : "Sprint", content(s), { closed: () => { showing = null; } });
+  }
+  const refresh = () => { if (showing && sheet.isOpen) sheet.fill(content(data.sprints.find((x) => x.id === showing.id && x.group === showing.group) ?? showing)); };
 
   function draw() {
     const list = $("sprints-list"); list.replaceChildren();
-    const chips = $("sprints-groups"); chips.replaceChildren();
+    const projects = $("sprints-groups"), piles = $("sprints-piles"); projects.replaceChildren(); piles.replaceChildren();
     if (!data) return;
-    const query = $("sprints-search").value.trim();
+    const query = $("sprints-search").value.trim(), across = !!query || show === "approved";
+    const mine = (key) => tallyOf(data.sprints.filter((s) => s.group === key), data.states);
     for (const [key, name] of data.groups) {
-      const b = el("button", "chip", name); b.type = "button"; b.setAttribute("aria-pressed", String(key === group && !query && show !== "approved"));
+      const b = el("button", "proj-btn"); b.type = "button";
+      b.setAttribute("aria-pressed", String(key === group && !across));
+      b.append(projectRow({ name, ...mine(key) }, { numbers: false }));
       b.addEventListener("click", () => { group = key; if (show === "approved") show = "open"; $("sprints-search").value = ""; draw(); });
-      chips.append(b);
+      projects.append(b);
+    }
+    const t = mine(group);
+    for (const [k, name, why] of PILES) {
+      const b = el("button", "pile"); b.type = "button"; b.title = why;
+      b.setAttribute("aria-pressed", String(show === k && !query));
+      b.append(el("b", "", t[k]), el("i", `key p-${k}`), el("span", "", name));
+      b.addEventListener("click", () => { show = show === k ? "open" : k; $("sprints-search").value = ""; draw(); });
+      piles.append(b);
     }
     for (const b of $("sprints-show").querySelectorAll("button")) b.setAttribute("aria-pressed", String(b.dataset.show === show && !query));
     const sections = pickSprints(data, { group, show, query });
     const n = sections.reduce((t, x) => t + x.sprints.length, 0);
     for (const { section, sprints } of sections) {
       const sec = el("details", "glass sp-sec"), sum = el("summary");
-      sum.append(el("span", "", section), el("span", "sp-count", sprints.length));
+      const all = across ? sprints : data.sprints.filter((s) => s.group === group && s.section === section), t2 = tallyOf(all, data.states);
+      const top = el("span", "sec-top"); top.append(el("span", "sec-name", section.replace(/^[A-Z] · /, "")), el("span", "sp-count", t2.total ? `${t2.done + t2.built} of ${t2.total} built` : "set aside"));
+      sum.append(top, bar(t2, section));
       sec.append(sum);
       const key = `${group}|${section}`;
       const fill = () => { if (sec.open && sec.childElementCount === 1) sec.append(...sprints.map(row)); }; // rows are made only when opened
@@ -124,7 +172,7 @@ export function createSprints({ api, apex, $ }) {
       if (opened.has(key) || n <= 25) { sec.open = true; fill(); }
       list.append(sec);
     }
-    $("sprints-status").textContent = `${n ? `${n} sprint${n === 1 ? "" : "s"}` : show === "approved" && !query ? "Nothing approved yet." : "Nothing matches."}${n ? ` of ${data.sprints.length}. Plans as of ${data.asOf}.` : ""}`;
+    $("sprints-status").textContent = `${n ? `${n} sprint${n === 1 ? "" : "s"}` : show === "approved" && !query ? "Nothing approved yet." : "Nothing matches."}${n ? ` shown of ${data.sprints.length}. ${data.at ? freshness({ at: data.at, github: data.builds !== null && data.pulls !== null }) : `Plans as of ${data.asOf}`}.` : ""}`.replace("..", ".");
   }
 
   async function act(id, action) {
@@ -136,14 +184,15 @@ export function createSprints({ api, apex, $ }) {
     const body = await res.json().catch(() => ({}));
     if (res.status === 401) return { ok: false, text: "Signed out. Sign in through Rowboat, then come back." };
     if (!res.ok || body.ok !== true) return { ok: false, text: String(body.text ?? body.error ?? `Refused (HTTP ${res.status}).`) };
+    if (action === "seen" || action === "unseen") { await load(true); buzz(15); toast(body.text || "Saved."); return { ok: true, text: body.text }; } // the server's count is the record
     data.approved = { ...data.approved };
     if (action === "approve" && body.approval) data.approved[id] = body.approval; else delete data.approved[id];
-    const y = scrollY; draw(); scrollTo(0, y);
+    const y = scrollY; draw(); refresh(); scrollTo(0, y); buzz(15); toast(body.text || "Saved.");
     return { ok: true, text: body.text };
   }
 
-  async function load() {
-    if (loading) return;
+  async function load(again) {
+    if (loading && !again) return;
     loading = true;
     if (!data) $("sprints-status").textContent = "Loading…";
     try {
@@ -153,13 +202,16 @@ export function createSprints({ api, apex, $ }) {
       if (res.status === 401) { $("sprints-status").textContent = "Signed out. Sign in through Rowboat, then come back."; return; }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       data = await res.json();
-      const y = scrollY; draw(); scrollTo(0, y);
+      const y = scrollY; draw(); refresh(); scrollTo(0, y);
     } catch {
       if (!data) $("sprints-status").textContent = "Harbor can't read the sprint list right now. Try again in a moment.";
     } finally { loading = false; }
   }
 
   return {
+    get data() { return data; },
+    ready: () => load(),
+    show: show1,
     init() {
       $("sprints-search").addEventListener("input", draw);
       $("sprints-show").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) { show = b.dataset.show; $("sprints-search").value = ""; draw(); } });

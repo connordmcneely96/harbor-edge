@@ -5,9 +5,11 @@ import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import worker from "../src/worker.ts";
 import { IntakeBrain } from "../src/intake.ts";
-import { approvedLine, buildsByRunway, parseSprintList, stillWaiting, whyNotApprovable } from "../src/sprint-list.ts";
+import { approvedLine, buildsByRunway, mergesByWeek, parseSprintList, pullsByRunway, stateNow, stillWaiting, tally, whyNotApprovable } from "../src/sprint-list.ts";
 // @ts-expect-error plain JS module
-import { pickSprints, stateOf } from "../harbor-app/sprints.js";
+import { pickSprints, stateOf, tallyOf } from "../harbor-app/sprints.js";
+// @ts-expect-error plain JS module
+import { percent } from "../harbor-app/progress.js";
 
 const sp = (id: string, o: object = {}) => ({ id, title: "Sprint " + id, group: "harbor", section: "K", status: "todo", ...o });
 const LIST = { asOf: "2026-12-28", groups: [["harbor", "Harbor MVP"], ["master", "Master plan"]], sprints: [sp("264", { todo: ["One read-only call"] }), sp("268", { atlas: 1 }), sp("29p", { status: "done" }), sp("P9", { group: "master", section: "Phase 2", status: "skip" })] };
@@ -167,5 +169,62 @@ describe("Sprints screen", () => {
     assert.equal((read("index.html").match(/data-tab="/g) || []).length, 5);
     assert.doesNotMatch(read("sprints.js"), /innerHTML|insertAdjacentHTML/);
     assert.throws(() => readFileSync(new URL("../plans/sprint-list.json", import.meta.url)));
+  });
+});
+
+describe("the map follows GitHub (294)", () => {
+  const s = (status: string, id = "268") => ({ id, title: "t", group: "harbor", section: "K", status });
+  const pr = (title: string, o: object = {}) => ({ number: 1, title, state: "closed", merged_at: "2026-12-29T18:00:00Z", html_url: "https://github.com/o/r/pull/1", ...o });
+  const at = (status: string, prs: object[], o: object = {}) => stateNow(s(status), { seenAt: "2026-12-29T16:30:00Z", pulls: pullsByRunway("o/r", prs)["268"], ...o });
+  test("a merge moves a sprint, never to done; an older merge is already in the plan", () => {
+    assert.equal(at("todo", [pr("x (runway 268)")]), "built");
+    assert.equal(at("todo", [pr("x (runway 268, part 1)")]), "part");
+    assert.equal(at("todo", [pr("x (runway 268)", { merged_at: "2026-12-29T16:00:00Z" })]), "todo");
+    assert.equal(at("todo", [pr("x (runway 268)", { merged_at: null })]), "todo", "closed without a merge");
+    assert.equal(at("built", [pr("fix, part 2 (runway 268)")]), "built", "never backwards");
+    assert.equal(at("todo", [pr("x (runway 268)")], { seenAt: undefined }), "todo");
+    assert.equal(at("skip", [pr("x (runway 268)", { state: "open", merged_at: null })]), "skip");
+  });
+  test("open work shows; a person's word wins", () => {
+    assert.equal(at("part", [pr("x (runway 268)", { state: "open", merged_at: null })]), "review");
+    assert.equal(at("todo", [], { builds: [{ number: 1, url: "", state: "building", at: "" }] }), "building");
+    assert.equal(at("todo", [], { builds: [{ number: 1, url: "", state: "waiting", at: "" }] }), "todo");
+    assert.equal(at("built", [pr("x (runway 268)", { state: "open", merged_at: null })], { confirmed: true }), "done");
+  });
+  test("the piles add up, set-aside work is in none, and weeks start on Monday", () => {
+    const t = tally(["done", "built", "part", "review", "building", "todo", "hold", "skip"]);
+    assert.deepEqual(t, { done: 1, built: 1, doing: 3, left: 2, total: 7 });
+    const w = mergesByWeek([pr("a"), pr("b", { merged_at: "2026-12-27T23:59:00Z" }), pr("c", { merged_at: null }), pr("d", { merged_at: "2020-01-01T00:00:00Z" })], Date.parse("2026-12-29T20:00:00Z"), 3);
+    assert.deepEqual(w, [{ start: "2026-12-14", merged: 0 }, { start: "2026-12-21", merged: 1 }, { start: "2026-12-28", merged: 1 }]);
+    assert.equal(percent({ done: 1, built: 1, total: 8 }), "25%");
+    assert.equal(percent({ done: 0, built: 1, total: 265 }), "0.4%");
+    assert.equal(percent({ done: 0, built: 0, total: 0 }), "0%");
+  });
+  test("the screen counts the same way the server does", () => {
+    const all = ["done", "built", "part", "review", "building", "todo", "hold", "skip"];
+    assert.deepEqual(tallyOf(all.map((x, i) => s(x, String(i))), null), tally(all as never));
+  });
+  test("I saw it work: built only, by a person, can be taken back, and survives a restart", async () => {
+    const { w, mk } = world({ HARBOR_ADMINS: "Connor" });
+    w.issues = [];
+    const d = JSON.parse(w.text!); d.seenAt = "2026-12-29T16:30:00Z"; d.sprints[0].status = "built"; w.text = JSON.stringify(d);
+    const id = d.sprints[0].id, b = mk();
+    assert.equal((await b.confirmSprint(id, true, "m9", "Pat")).status, 403);
+    assert.equal((await b.confirmSprint(d.sprints[1].id, true, "m1", "Connor")).status, 409);
+    assert.equal((await b.confirmSprint(id, true, "m1", "Connor")).ok, true);
+    assert.equal((await mk().sprintList()).states[id], "done");
+    assert.match(await mk().statusLine(), /Seen working, plan to update: /);
+    assert.equal((await b.confirmSprint(id, false, "m1", "Connor")).ok, true);
+    assert.equal((await b.sprintList()).states[id], "built");
+    assert.equal((await b.confirmSprint("29p", false, "m1", "Connor")).status, 409, "the plan's own done stays");
+  });
+  test("progress carries counts and no sprint text; unreadable pull requests are said, not guessed", async () => {
+    const { w, mk } = world();
+    const p = await mk().sprintProgress();
+    assert.equal(p.github, true);
+    assert.doesNotMatch(JSON.stringify(p), /Sprint 264/);
+    w.issues = null;
+    const q = await mk().sprintProgress();
+    assert.deepEqual([q.github, q.weeks], [false, null]);
   });
 });

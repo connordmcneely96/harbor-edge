@@ -263,7 +263,7 @@ const worker = {
       return bridgeRoute(request, env, url);
     }
     // 293 (649K): every sprint in the plans, and a person's approval of one. Signed-in people only; no agent key.
-    if ((url.pathname === "/api/v1/sprints" || url.pathname === APPROVE_PATH) && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
+    if ((url.pathname === "/api/v1/sprints" || url.pathname === PROGRESS_PATH || url.pathname === APPROVE_PATH) && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return url.pathname === APPROVE_PATH ? sprintApproveRoute(request, env, url) : sprintsRoute(request, env, url);
     }
     // 255 (647Y): the tool catalog, same sign-in and same allowed origin as the bridge. Read-only.
@@ -444,6 +444,8 @@ async function catalogRoute(request: Request, env: Env, url: URL): Promise<Respo
 }
 
 const APPROVE_PATH = "/api/v1/sprints/approve";
+/** Counts for the Bridge's progress card (294). Same door as the list, a fraction of its size. */
+const PROGRESS_PATH = "/api/v1/sprints/progress";
 
 /** GET /api/v1/sprints (293): the plans' sprint list, with each one's builds and approval. It holds private plans, so people only. */
 async function sprintsRoute(request: Request, env: Env, url: URL): Promise<Response> {
@@ -453,17 +455,22 @@ async function sprintsRoute(request: Request, env: Env, url: URL): Promise<Respo
   const member = await memberOf(request, env, url);
   if (!member) return signedOut(env, cors);
   if (isAgent(member)) return Response.json({ error: "the plans are for people; an agent is refused" }, { status: 403, headers: { ...cors, "Cache-Control": "no-store" } });
-  const data = await (async () => intakeOf(env).sprintList())().catch(() => null);
+  const data = await (async (): Promise<Record<string, unknown>> => (url.pathname === PROGRESS_PATH ? intakeOf(env).sprintProgress() : intakeOf(env).sprintList()))().catch(() => null);
   if (!data) return Response.json({ error: "Harbor can't read the sprint list right now." }, { status: 502, headers: { ...cors, "Cache-Control": "no-store" } });
   return Response.json(data, { headers: { ...cors, "Cache-Control": "private, no-store" } });
 }
 
-/** POST /api/v1/sprints/approve (293): a person approves a sprint, or takes it back. A record only: nothing starts here. */
+const SPRINT_ACTIONS = ["approve", "undo", "seen", "unseen"];
+/** POST /api/v1/sprints/approve (293, 294): a person approves a sprint or says they saw it work, or takes either back. Records only: nothing starts here. */
 async function sprintApproveRoute(request: Request, env: Env, url: URL): Promise<Response> {
   const p = await personPost(request, env, url);
   if (p instanceof Response) return p;
   const { say, member, body } = p;
-  if (!body || typeof body.id !== "string" || !body.id || body.id.length > 40 || (body.action !== "approve" && body.action !== "undo")) return say(400, { error: "send {id, action: approve|undo}" });
+  if (!body || typeof body.id !== "string" || !body.id || body.id.length > 40 || !SPRINT_ACTIONS.includes(body.action as string)) return say(400, { error: "send {id, action: approve|undo|seen|unseen}" });
+  if (body.action === "seen" || body.action === "unseen") {
+    const r = await (async () => intakeOf(env).confirmSprint(body.id as string, body.action === "seen", member.id!, member.displayName ?? ""))().catch(() => null);
+    return r ? say(r.status, { ok: r.ok, text: r.text }) : say(502, { error: "Harbor couldn't finish that. Nothing changed. Try again in a moment." });
+  }
   const answer = await (async () => intakeOf(env).approveSprint(body.id as string, body.action as "approve" | "undo", member.id!, member.displayName ?? ""))().catch(() => null);
   if (!answer) return say(502, { error: "Harbor couldn't finish that. Nothing changed. Try again in a moment." });
   return say(answer.status, { ok: answer.ok, text: answer.text, approval: answer.approval ?? null });

@@ -14,7 +14,7 @@ describe("Harbor app install", () => {
     const dist = mkdtempSync(join(tmpdir(), "dist-"));
     const msg = installApp(dist, { APEX_DOMAIN: "spaces.example.com", AGENT_ORG: "lld-team" });
     assert.match(msg, /installed at \/harbor\//);
-    for (const f of ["index.html", "app.js", "chat.js", "files.js", "station.js", "catalog.js", "sprints.js", "session.js", "app.css", "manifest.webmanifest", "config.js"]) assert.ok(existsSync(join(dist, "harbor", f)), f);
+    for (const f of ["index.html", "app.js", "chat.js", "files.js", "station.js", "catalog.js", "sprints.js", "progress.js", "session.js", "app.css", "manifest.webmanifest", "config.js"]) assert.ok(existsSync(join(dist, "harbor", f)), f);
     assert.equal(readFileSync(join(dist, "harbor", "config.js"), "utf8"), 'window.HARBOR = {"api":"https://lld-team.spaces.example.com","apex":"https://spaces.example.com","org":"lld-team"};\n');
   });
   test("refuses odd config values", () => {
@@ -569,7 +569,7 @@ describe("Station-lite map (T14, runway 34)", () => {
         builds: { onDeck: [], building: [{ id: "H-9", lane: "engine" }], review: [], shipped: [{ id: "H-8", lane: "engine" }, { id: "H-7", lane: "engine" }] },
         seats: { seats: [{ id: "grok", ok: true, line: "Grok: nothing asked yet." }] },
       }, { stale: false });
-      assert.equal(byId.get("station-state").textContent, "PAUSED");
+      assert.equal(byId.get("station-state").textContent, "Paused");
       const svg = byId.get("station-map").children[0];
       assert.equal(svg.tag, "svg");
       assert.equal(svg.ns, "http://www.w3.org/2000/svg");
@@ -584,7 +584,7 @@ describe("Station-lite map (T14, runway 34)", () => {
       assert.equal(byId.get("station-note").hidden, true);
 
       renderStation({ builds: { onDeck: [], building: [], review: [], shipped: [] } }, { stale: true });
-      assert.equal(byId.get("station-state").textContent, "OFFLINE");
+      assert.equal(byId.get("station-state").textContent, "Offline");
     } finally {
       globalThis.document = prev;
     }
@@ -632,5 +632,130 @@ describe("Tool catalog screen (255)", () => {
     assert.match(js, /e\.kind === "mcp" && e\.switch/);
     assert.match(js, /on\.hidden = !shown/);
     assert.match(js, /off\.hidden = !e\.on/);
+  });
+});
+
+describe("DESIGN.md holds on every screen (295)", () => {
+  const css = readFileSync(new URL("../harbor-app/app.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  test("no HTML text under 12px, and fields are 16px so the phone doesn't zoom", () => {
+    const small = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(([, sel, body]) => !/^\s*\.st-/.test(sel) && [...body.matchAll(/(?:font|font-size):[^;]*?(\d+(?:\.\d+)?)px/g)].some((m) => Number(m[1]) < 12)).map((m) => m[1].trim());
+    assert.deepEqual(small, []);
+    for (const sel of [".dock input", ".chat-form textarea", ".catalog-search"]) assert.match(css, new RegExp(`${sel.replace(".", "\\.")}\\{[^}]*16px`), sel);
+  });
+  test("hover only where there is a mouse; no coloured bar down one side; blur on the tab bar alone", () => {
+    const touch = css.replace(/@media \(hover:hover\) and \(pointer:fine\)\{(?:[^{}]*\{[^{}]*\})*\}/g, "");
+    assert.doesNotMatch(touch, /:hover/);
+    assert.doesNotMatch(css, /border-left(-color|-width)?:/);
+    assert.deepEqual([...css.matchAll(/([^{}]+)\{[^{}]*[^-]backdrop-filter/g)].map((m) => m[1].trim()), [".tabs"]);
+  });
+});
+
+// Runway 296: the installed app.
+import { mkdirSync as mk296, writeFileSync as wf296, readdirSync as rd296 } from "node:fs";
+import { serviceWorker } from "../web-theme/apply.mjs";
+import { direction } from "../harbor-app/app.js";
+import { closesOn } from "../harbor-app/sheet.js";
+import { findAll } from "../harbor-app/find.js";
+import { mayReload } from "../harbor-app/pwa.js";
+
+describe("the installed app (runway 296)", () => {
+  const read = (p) => readFileSync(new URL(`../harbor-app/${p}`, import.meta.url), "utf8");
+  const files = (sw) => JSON.parse(sw.match(/const FILES = (\[.*\]);/)[1]);
+
+  test("the offline set is every file the page needs, and each one is really there", () => {
+    const dist = mkdtempSync(join(tmpdir(), "sw-"));
+    installApp(dist, { APEX_DOMAIN: "spaces.example.com", AGENT_ORG: "lld-team" });
+    const list = files(readFileSync(join(dist, "harbor", "sw.js"), "utf8"));
+    for (const f of rd296(join(dist, "harbor")).filter((f) => /\.(js|css|woff2)$/.test(f) && f !== "sw.js")) assert.ok(list.includes(`/harbor/${f}`), f);
+    for (const f of list.filter((f) => f.startsWith("/harbor/") && f !== "/harbor/")) assert.ok(existsSync(join(dist, f)), f);
+    assert.ok(list.includes("/harbor/"));
+  });
+  test("the build name changes with the files and only then; a worker without its lines fails loudly", () => {
+    const dir = mkdtempSync(join(tmpdir(), "sw-")); mk296(dir, { recursive: true });
+    wf296(join(dir, "index.html"), "a"); wf296(join(dir, "app.js"), "1");
+    const name = () => serviceWorker(dir, read("sw.js")).match(/BUILD = "(\w+)"/)[1];
+    const one = name(); assert.equal(name(), one);
+    wf296(join(dir, "app.js"), "2"); assert.notEqual(name(), one);
+    assert.throws(() => serviceWorker(dir, "nothing here"), /build lines/);
+  });
+  test("team data never enters the worker's store: own origin and listed files only", () => {
+    const sw = read("sw.js");
+    assert.match(sw, /url\.origin !== self\.location\.origin\) return/);
+    assert.match(sw, /if \(!FILES\.includes\(path\)\) return/);
+    assert.doesNotMatch(sw, /\.put\(/, "nothing is stored outside install");
+  });
+  test("manifest: Android's icons exist, and each shortcut opens a screen the app has", () => {
+    const m = JSON.parse(read("manifest.webmanifest"));
+    assert.equal(m.id, "/harbor/");
+    for (const want of ["192x192", "512x512"]) assert.ok(m.icons.some((i) => i.sizes === want && i.purpose === "any"), want);
+    assert.ok(m.icons.some((i) => i.purpose === "maskable"));
+    for (const i of [...m.icons, ...m.shortcuts.flatMap((s) => s.icons)].filter((i) => i.src.startsWith("/harbor/"))) assert.ok(existsSync(new URL(`../harbor-app/${i.src.slice(8)}`, import.meta.url)), i.src);
+    const html = read("index.html");
+    for (const s of m.shortcuts) assert.ok(html.includes(`href="${s.url.replace("/harbor/", "")}"`), s.url);
+  });
+  test("no request to another company for fonts or code", () => {
+    for (const t of [read("app.css"), read("index.html"), readFileSync(new URL("../web-theme/harbor-theme.css", import.meta.url), "utf8")]) assert.doesNotMatch(t, /googleapis|gstatic|cdn/);
+    assert.match(read("fonts-license.txt"), /SIL Open Font License/i);
+  });
+  test("a new version never reloads under someone's hands", () => {
+    const calm = { sinceOpen: 2000, sheetOpen: false, typed: false, touched: false };
+    assert.equal(mayReload(calm), true);
+    for (const x of [{ sinceOpen: 9000 }, { sheetOpen: true }, { typed: true }, { touched: true }]) assert.equal(mayReload({ ...calm, ...x }), false);
+  });
+  test("screens slide the way you go", () => {
+    assert.equal(direction("#/bridge", "#/builds"), "forward");
+    assert.equal(direction("#/sprints", "#/builds"), "back");
+    assert.equal(direction("", "#/bridge"), null);
+    assert.equal(direction("#/spaces", "#/r/lld-team/x"), null);
+  });
+  test("the sheet closes on a long pull or a flick, not on a nudge", () => {
+    assert.equal(closesOn(20, 30, 600), false); assert.equal(closesOn(60, 900, 600), false);
+    assert.equal(closesOn(60, 60, 600), true); assert.equal(closesOn(170, 2000, 600), true); assert.equal(closesOn(-80, 40, 600), false);
+  });
+  test("find: a bare number is that sprint first, every word must match, and only safe links come out", () => {
+    const sprints = { groups: [["harbor", "Harbor MVP"], ["master", "Master plan"]], sprints: [{ id: "129", group: "master", title: "x", section: "" }, { id: "29", group: "harbor", title: "Orbit map", section: "Go live" }] };
+    const bridge = { apps: [{ name: "Orbit", url: "https://o.example" }, { name: "Orbit bad", url: "javascript:1" }], decide: [{ id: "H-1", title: "Orbit card", kind: "spec", link: "/lld-team/s/1" }] };
+    assert.deepEqual(findAll("29", { sprints }).map((r) => [r.id, r.kind]), [["29", "Harbor MVP"], ["129", "Master plan"]]);
+    assert.deepEqual(findAll("orbit", { bridge, sprints }).map((r) => r.title), ["Orbit", "Orbit card", "Orbit map"]);
+    assert.equal(findAll("orbit nothing", { bridge, sprints }).length, 0);
+    assert.ok(findAll("").every((r) => r.kind === "Screen"));
+    assert.ok(findAll("e", { sprints: { groups: [], sprints: Array.from({ length: 900 }, (_, i) => ({ id: `${i}`, title: "e", section: "" })) } }).length <= 30);
+  });
+});
+
+// Runway 297: the harbor picture says only what the numbers say.
+import { heroWords, horizon, needsYou, sceneState, waterline } from "../harbor-app/scene.js";
+
+describe("the harbor at the top of the Bridge (runway 297)", () => {
+  const d = (x = {}) => ({ queue: { cards: 0, specs: 0 }, builds: { failed: 0, blocked: 0 }, building: [], ...x });
+  const words = (x) => { const w = heroWords(d(x)); return [w.head, w.sub, w.go?.to ?? null]; };
+
+  test("the headline counts what waits on a person, and its button goes there", () => {
+    assert.deepEqual(words({ queue: { cards: 7, specs: 1 }, builds: { failed: 0, blocked: 1 } }), ["9 need you", "1 build stopped, 1 spec to approve, 7 cards to decide.", "decide"]);
+    assert.deepEqual(words({ builds: { failed: 1, blocked: 0 } }), ["1 needs you", "1 build failed.", "#/builds"]);
+    assert.deepEqual(words({ building: [{}] }), ["All clear", "Nothing needs you. 1 build under way.", null]);
+    assert.deepEqual(words({ paused: true }), ["Paused", "Nothing new starts until someone resumes Harbor.", null]);
+    assert.match(words({ paused: true, queue: { cards: 2, specs: 0 } })[1], /Harbor is paused/);
+  });
+  test("unknown is never all clear", () => {
+    assert.equal(heroWords(null).head, "Harbor");
+    assert.equal(heroWords({ builds: {} }).head, "Can’t see the queue");
+  });
+  test("the beacon, the boats and the water follow the numbers", () => {
+    const p = { groups: [{ key: "harbor", done: 3, built: 1, total: 8 }] };
+    assert.deepEqual(sceneState(d({ queue: { cards: 1, specs: 0 }, building: [{}, { failed: {} }, { blocked: {} }] }), p), { tide: 0.5, lit: true, boats: 1 });
+    assert.deepEqual(sceneState(d(), null), { tide: null, lit: false, boats: 0 });
+    assert.equal(sceneState(d({ building: Array(9).fill({}) }), p).boats, 3);
+    assert.equal(needsYou(null).total, 0);
+    assert.ok(waterline(0) < waterline(0.5) && waterline(1) === waterline(2));
+  });
+  test("the horizon has a light for every minute of the day, with no jump at midnight", () => {
+    for (let h = 0; h < 24; h += 0.25) for (const v of horizon(h)) assert.ok(v >= 0 && v <= 0.7, `${h}`);
+    assert.deepEqual(horizon(0), horizon(23.999).map((v) => Math.round(v * 1e6) / 1e6));
+  });
+  test("it rests, stops off screen, and is hidden from screen readers because the words say it", () => {
+    const js = readFileSync(new URL("../harbor-app/scene.js", import.meta.url), "utf8"), html = readFileSync(new URL("../harbor-app/index.html", import.meta.url), "utf8");
+    assert.match(js, /IntersectionObserver/); assert.match(js, /LIVE_MS/); assert.match(js, /if \(still\) return draw\(\)/);
+    assert.match(html, /<canvas[^>]*aria-hidden="true"/);
   });
 });

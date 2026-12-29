@@ -96,3 +96,60 @@ The 9 Nov audit of shipped links found both sources are skill packs. In Nexus, #
 | `scrapling` | Scrapes pages with HTTP, stealth browsers, JS rendering and spiders; adaptive parsing | Fetching pages the plain fetch can't read; RAG source collection |
 
 Both skills run tools outside this repo (`npx -y api-anything`; Python `scrapling`). They are instructions only: the builder's allowed commands still decide what may run here, and api-anything's shared catalog is a third-party service.
+
+---
+
+# Vendored skills: the design pack from the Link Atlas (runway 295)
+
+The design skills and repos named in the Atlas were opened at their source on 29 Dec 2026 and read for licence, size and what they run. These six are instructions only. They are copied byte for byte, with their licence in each folder.
+
+| Skill | Source, pinned commit, licence | Use in Harbor |
+|---|---|---|
+| `frontend-design` | anthropics/skills `719bc4d`, Apache-2.0 | Choosing a direction for a new screen |
+| `emil-design-eng` | emilkowalski/skill `3ee2f06`, MIT | Deciding whether something should move, and how |
+| `mobile-native` | same | Making the app feel native on a phone |
+| `break-ui` | same | Trying long names, zeros and huge counts before a pull request |
+| `fix-layout-shift` | same | Screens that jump while they load |
+| `make-interfaces-feel-better` | jakubkrehel/make-interfaces-feel-better `9aa32c0`, MIT | The last pass on states, spacing and icons |
+
+Read, and not copied in:
+
+| Source | Licence | Why not |
+|---|---|---|
+| superdesigndev/superdesign-skill | MIT | Works on an outside canvas service |
+| cathrynlavery/diagram-design, wheresryan22/anatomy | MIT; see repo | For diagrams and figures, not app screens |
+| google-labs-code/design.md | Apache-2.0 | A file format, not a skill. `DESIGN.md` follows it |
+
+**Do not edit these folders.** `DESIGN.md` holds Harbor's own rules and wins over all of them.
+
+---
+
+# Vendored skills: the wider design survey (runway 296)
+
+Beyond the Atlas links: Claude's own catalog, skills.sh, three ranked lists on GitHub and about fifteen searches, on 29 Dec 2026. Copied unchanged, licence in each folder.
+
+| Skill | Source, pinned commit, licence | Use in Harbor |
+|---|---|---|
+| `gestures` | emilkowalski/skills `3ee2f06`, MIT | Dragging, flicking and letting go |
+| `improve-animations` | same | Reviewing motion that exists, including what to remove |
+| `accessibility` | addyosmani/web-quality-skills `afa8da9`, MIT | Reach, contrast, screen readers |
+| `pwa-review` | NexFabric/pwa-review-skill `ec6b9ef`, MIT. Its tests and examples are left out | Checking the installed app. `scripts/collect.py` reads the address you give it and saves what it finds; nothing in Harbor runs it |
+
+Google's modern-web-guidance and Vercel's web-interface-guidelines are in `skills/harbor-ui/`, because the first tells agents to run an unpinned `npx` package and the second is a rule list, not a skill.
+
+Read, and not copied in: `dashboard-design` (abdiraimov-otabek, MIT: it ends replies with adverts for its author's products), `unslop-anything` (MIT, 58 MB), `ui-craft` (MIT, 20 MB), `web-design-guidelines` (vercel-labs/agent-skills: no licence file at its root; the rules it uses are the ones above).
+
+---
+
+# Vendored skills: the rest of the Atlas design packs (runway 297)
+
+Connor asked for the well-known design packs the Atlas links name to be installed, not only read. Files copied are unchanged; what was left out is named.
+
+| Skill | Source, pinned commit, licence | Left out, and why |
+|---|---|---|
+| `impeccable` | pbakaus/impeccable `98b3a9d`, Apache-2.0 | `scripts/`: its launcher downloads a program and runs it. The skill's own fallback covers this: read `PRODUCT.md` and `DESIGN.md` directly and use the written method |
+| `ui-ux-pro-max` | nextlevelbuilder/ui-ux-pro-max-skill `c5bf3c9`, MIT | Its tests. `scripts/search.py` searches the local tables only |
+| `hallmark` | Nutlope/hallmark `04977e1`, MIT | Scripts, pictures and its edit hook. For a new page, never an existing screen |
+| `taste-brand-mark`, `taste-data-picture`, `taste-style-operations`, `taste-style-type` | Leonxlnx/taste-skill `033b4aa`, MIT | The main skill: 122 MB, and it runs a command each time an agent stops. These are its four guides that fit an app |
+
+`diagram-design` and `anatomy` stay out: they draw diagrams and figures, not screens.

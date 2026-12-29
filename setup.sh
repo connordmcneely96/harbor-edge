@@ -607,7 +607,7 @@ const worker = {
       return bridgeRoute(request, env, url);
     }
     // 293 (649K): every sprint in the plans, and a person's approval of one. Signed-in people only; no agent key.
-    if ((url.pathname === "/api/v1/sprints" || url.pathname === APPROVE_PATH) && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
+    if ((url.pathname === "/api/v1/sprints" || url.pathname === PROGRESS_PATH || url.pathname === APPROVE_PATH) && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return url.pathname === APPROVE_PATH ? sprintApproveRoute(request, env, url) : sprintsRoute(request, env, url);
     }
     // 255 (647Y): the tool catalog, same sign-in and same allowed origin as the bridge. Read-only.
@@ -788,6 +788,8 @@ async function catalogRoute(request: Request, env: Env, url: URL): Promise<Respo
 }
 
 const APPROVE_PATH = "/api/v1/sprints/approve";
+/** Counts for the Bridge's progress card (294). Same door as the list, a fraction of its size. */
+const PROGRESS_PATH = "/api/v1/sprints/progress";
 
 /** GET /api/v1/sprints (293): the plans' sprint list, with each one's builds and approval. It holds private plans, so people only. */
 async function sprintsRoute(request: Request, env: Env, url: URL): Promise<Response> {
@@ -797,17 +799,22 @@ async function sprintsRoute(request: Request, env: Env, url: URL): Promise<Respo
   const member = await memberOf(request, env, url);
   if (!member) return signedOut(env, cors);
   if (isAgent(member)) return Response.json({ error: "the plans are for people; an agent is refused" }, { status: 403, headers: { ...cors, "Cache-Control": "no-store" } });
-  const data = await (async () => intakeOf(env).sprintList())().catch(() => null);
+  const data = await (async (): Promise<Record<string, unknown>> => (url.pathname === PROGRESS_PATH ? intakeOf(env).sprintProgress() : intakeOf(env).sprintList()))().catch(() => null);
   if (!data) return Response.json({ error: "Harbor can't read the sprint list right now." }, { status: 502, headers: { ...cors, "Cache-Control": "no-store" } });
   return Response.json(data, { headers: { ...cors, "Cache-Control": "private, no-store" } });
 }
 
-/** POST /api/v1/sprints/approve (293): a person approves a sprint, or takes it back. A record only: nothing starts here. */
+const SPRINT_ACTIONS = ["approve", "undo", "seen", "unseen"];
+/** POST /api/v1/sprints/approve (293, 294): a person approves a sprint or says they saw it work, or takes either back. Records only: nothing starts here. */
 async function sprintApproveRoute(request: Request, env: Env, url: URL): Promise<Response> {
   const p = await personPost(request, env, url);
   if (p instanceof Response) return p;
   const { say, member, body } = p;
-  if (!body || typeof body.id !== "string" || !body.id || body.id.length > 40 || (body.action !== "approve" && body.action !== "undo")) return say(400, { error: "send {id, action: approve|undo}" });
+  if (!body || typeof body.id !== "string" || !body.id || body.id.length > 40 || !SPRINT_ACTIONS.includes(body.action as string)) return say(400, { error: "send {id, action: approve|undo|seen|unseen}" });
+  if (body.action === "seen" || body.action === "unseen") {
+    const r = await (async () => intakeOf(env).confirmSprint(body.id as string, body.action === "seen", member.id!, member.displayName ?? ""))().catch(() => null);
+    return r ? say(r.status, { ok: r.ok, text: r.text }) : say(502, { error: "Harbor couldn't finish that. Nothing changed. Try again in a moment." });
+  }
   const answer = await (async () => intakeOf(env).approveSprint(body.id as string, body.action as "approve" | "undo", member.id!, member.displayName ?? ""))().catch(() => null);
   if (!answer) return say(502, { error: "Harbor couldn't finish that. Nothing changed. Try again in a moment." });
   return say(answer.status, { ok: answer.ok, text: answer.text, approval: answer.approval ?? null });
@@ -3397,7 +3404,7 @@ import { promptHasNote, reuseKey, sqlReuseStore, withReuse, type ReuseStore } fr
 import { failureSignature, judge, loadThread, loopStatusLine, noteDone, noteFailure, stopLine, type LoopEvent, type LoopRole, type ThreadLoop } from "./loop-guard";
 import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
 import { craftRoute, scrapeRoute } from "./craft-anything";
-import { SPRINT_LIST_PATH, SPRINT_LIST_TTL, approvedLine, buildsByRunway, parseSprintList, stillWaiting, whyNotApprovable, type SprintApproval, type SprintBuild, type SprintList } from "./sprint-list";
+import { SPRINT_LIST_PATH, SPRINT_LIST_TTL, approvedLine, buildsByRunway, confirmedLine, mergesByWeek, parseSprintList, progressOf, pullsByRunway, stateNow, stillWaiting, whyNotApprovable, type SprintApproval, type SprintBuild, type SprintList, type SprintProgress, type SprintSource, type SprintState } from "./sprint-list";
 import { grokTemplatesRoute } from "./grok-bot-templates";
 import { grokbotFeedRoute } from "./fetch-grokbot-templates";
 import { nemotronRoutingRoute } from "./nemo-nemotron-routing";
@@ -6057,10 +6064,10 @@ export class IntakeBrain extends DurableObject<Env> {
 
   // ── the sprint list: every plan's sprints, opened and approved in Harbor (runway 293) ──
 
-  private sprintFile: { at: number; list: SprintList; builds: Record<string, SprintBuild[]> | null } | null = null;
+  private sprintFile: SprintSource | null = null;
 
   /** The list from the private repo and the train's issues. Kept a few minutes; a failed read keeps the last good list. */
-  private async sprintSource(): Promise<{ at: number; list: SprintList; builds: Record<string, SprintBuild[]> | null }> {
+  private async sprintSource(): Promise<SprintSource> {
     if (this.sprintFile && Date.now() - this.sprintFile.at < SPRINT_LIST_TTL) return this.sprintFile;
     try {
       const f = (await this.gh("GET", `/repos/${this.repo()}/contents/${SPRINT_LIST_PATH}`)) as { content?: string };
@@ -6071,11 +6078,46 @@ export class IntakeBrain extends DurableObject<Env> {
         if (!Array.isArray(got)) { builds = null; break; } // unknown is shown as unknown, never as "no builds"
         for (const [n, b] of Object.entries(buildsByRunway(got))) (builds[n] ??= []).push(...b);
       }
-      this.sprintFile = { at: Date.now(), list, builds };
+      const got = await this.recentPulls(12);
+      const pulls: SprintSource["pulls"] = got && {};
+      for (const [repo, rows] of got ?? []) for (const [n, p] of Object.entries(pullsByRunway(repo, rows))) (pulls![n] ??= []).push(...p);
+      this.sprintFile = { at: Date.now(), list, builds, pulls, weeks: got && mergesByWeek(got.flatMap(([, rows]) => rows), Date.now()) };
     } catch (err) {
       if (!this.sprintFile) throw err;
     }
     return this.sprintFile!;
+  }
+
+  /** Pull requests touched in the last weeks, per build repo. Null when a repo can't be read: a graph with a hole would lie. */
+  private async recentPulls(weeks: number): Promise<[string, unknown[]][] | null> {
+    const since = Date.now() - weeks * 7 * 86_400_000, out: [string, unknown[]][] = [];
+    for (const repo of this.buildRepos()) {
+      const rows: { updated_at?: string }[] = [];
+      for (let page = 1; page <= 10; page++) {
+        const got = (await this.gh("GET", `/repos/${repo}/pulls?state=all&sort=updated&direction=desc&per_page=100&page=${page}`).catch(() => null)) as { updated_at?: string }[] | null;
+        if (!Array.isArray(got)) return null;
+        rows.push(...got);
+        if (got.length < 100 || Date.parse(got[got.length - 1]!.updated_at ?? "") < since) break;
+      }
+      out.push([repo, rows]);
+    }
+    return out;
+  }
+
+  private async confirmedSprints(): Promise<Record<string, SprintApproval>> {
+    return (await this.ctx.storage.get<Record<string, SprintApproval>>("sprints:confirmed")) ?? {};
+  }
+
+  private async sprintStates(): Promise<{ states: Record<string, SprintState>; src: SprintSource; confirmed: Record<string, SprintApproval> }> {
+    const src = await this.sprintSource(), confirmed = await this.confirmedSprints();
+    const states = Object.fromEntries(src.list.sprints.map((s) => [s.id, stateNow(s, { seenAt: src.list.seenAt, builds: src.builds?.[s.id], pulls: src.pulls?.[s.id], confirmed: !!confirmed[s.id] })]));
+    return { states, src, confirmed };
+  }
+
+  /** For the progress card on the Bridge (294): counts only, no sprint text. */
+  async sprintProgress(): Promise<Record<string, unknown>> {
+    const { states, src } = await this.sprintStates();
+    return { at: new Date(src.at).toISOString(), github: src.builds !== null && src.pulls !== null, ...progressOf(src.list, states, src.weeks) };
   }
 
   private async approvedSprints(): Promise<Record<string, SprintApproval>> {
@@ -6083,15 +6125,38 @@ export class IntakeBrain extends DurableObject<Env> {
   }
 
   private async approvedSprintsLine(): Promise<string> {
-    const all = await this.approvedSprints();
-    if (!Object.keys(all).length) return approvedLine({});
-    return approvedLine(stillWaiting(all, (await this.sprintSource().catch(() => null))?.builds ?? null));
+    const all = await this.approvedSprints(), seen = await this.confirmedSprints();
+    if (!Object.keys(all).length && !Object.keys(seen).length) return approvedLine({});
+    const src = await this.sprintSource().catch(() => null);
+    return [approvedLine(stillWaiting(all, src?.builds ?? null)), confirmedLine(seen, src?.list ?? null)].filter(Boolean).join("\n");
   }
 
   /** For the Sprints screen. Null builds means GitHub's issues could not be read. */
   async sprintList(): Promise<Record<string, unknown>> {
-    const { list, builds } = await this.sprintSource();
-    return { ...list, builds, approved: stillWaiting(await this.approvedSprints(), builds) };
+    const { states, src, confirmed } = await this.sprintStates();
+    return {
+      ...src.list, states, builds: src.builds, pulls: src.pulls, confirmed, approved: stillWaiting(await this.approvedSprints(), src.builds),
+      at: new Date(src.at).toISOString(), progress: progressOf(src.list, states, src.weeks),
+    };
+  }
+
+  /** A person saw a built sprint work, or takes that back (294). This is the only way a sprint becomes done outside the plan. */
+  async confirmSprint(id: string, seen: boolean, memberId: string, name: string): Promise<{ status: number; ok: boolean; text: string }> {
+    const admins = this.env.HARBOR_ADMINS;
+    if (admins?.trim() && !isAdmin(admins, memberId, name)) return { status: 403, ok: false, text: `Only ${admins} can mark a sprint done.` };
+    const { states, src, confirmed } = await this.sprintStates();
+    const s = src.list.sprints.find((x) => x.id === id);
+    if (!s) return { status: 404, ok: false, text: "That sprint isn't in the list any more. Reload the page." };
+    if (seen) {
+      if (states[id] === "done") return { status: 200, ok: true, text: "It's marked done already." };
+      if (states[id] !== "built") return { status: 409, ok: false, text: "Only a sprint that is built can be marked done." };
+      confirmed[id] = { by: name || "someone", at: new Date().toISOString(), title: s.title.slice(0, 160) };
+    } else {
+      if (!confirmed[id]) return { status: 409, ok: false, text: "The plan itself says this one is done." };
+      delete confirmed[id];
+    }
+    await this.ctx.storage.put("sprints:confirmed", confirmed);
+    return { status: 200, ok: true, text: seen ? "Marked done." : "Taken back. It shows as built again." };
   }
 
   /** A person's yes to a sprint, or taking it back. Kept with who and when. It files and starts nothing. */
@@ -6108,7 +6173,7 @@ export class IntakeBrain extends DurableObject<Env> {
       return { status: 200, ok: true, text: "Taken back. It isn't approved now." };
     }
     if (stillWaiting(all, builds)[id]) return { status: 200, ok: true, text: `Already approved by ${all[id]!.by}.`, approval: all[id] };
-    const no = whyNotApprovable(s, builds?.[id]);
+    const no = whyNotApprovable({ ...s, status: (await this.sprintStates()).states[id] ?? s.status }, builds?.[id]);
     if (no) return { status: 409, ok: false, text: no };
     const approval = { by: name || "someone", at: new Date().toISOString(), title: s.title.slice(0, 160) };
     all[id] = approval;
@@ -12803,7 +12868,7 @@ export const SPRINT_LIST_PATH = "plans/sprint-list.json";
 export const SPRINT_LIST_TTL = 5 * 60_000;
 
 export interface SprintEntry { id: string; title: string; group: string; section: string; status: string; [k: string]: unknown }
-export interface SprintList { asOf: string; groups: [string, string][]; sprints: SprintEntry[] }
+export interface SprintList { asOf: string; seenAt?: string; groups: [string, string][]; sprints: SprintEntry[] }
 export interface SprintBuild { number: number; url: string; state: "ready" | "building" | "waiting" | "merged" | "closed"; at: string }
 export interface SprintApproval { by: string; at: string; title: string }
 
@@ -12818,7 +12883,7 @@ export function parseSprintList(text: string): SprintList {
     if (seen.has(s.id)) throw new Error(`two sprints share the ID ${s.id}`);
     seen.add(s.id);
   }
-  return { asOf: String(d.asOf ?? ""), groups: d.groups, sprints: d.sprints };
+  return { asOf: String(d.asOf ?? ""), ...(typeof d.seenAt === "string" && Number.isFinite(Date.parse(d.seenAt)) ? { seenAt: d.seenAt } : {}), groups: d.groups, sprints: d.sprints };
 }
 
 type Issue = { number?: number; title?: string; html_url?: string; state?: string; state_reason?: string | null; created_at?: string; labels?: ({ name?: string } | string)[]; pull_request?: unknown };
@@ -12843,6 +12908,7 @@ export function buildsByRunway(issues: unknown): Record<string, SprintBuild[]> {
 /** Done, set aside, or already open as a build: nothing to approve. */
 export function whyNotApprovable(s: SprintEntry, builds: SprintBuild[] | undefined): string | null {
   if (s.status === "done") return "It's done already.";
+  if (s.status === "built") return "It's built already. If it doesn't work, say so in #team.";
   if (s.status === "skip") return "The plan set this one aside. Ask Claude to bring it back first.";
   const open = (builds ?? []).find((b) => b.state === "building" || b.state === "ready" || b.state === "waiting");
   return open ? `Build #${open.number} is already open for it.` : null;
@@ -12859,6 +12925,91 @@ export function approvedLine(approved: Record<string, SprintApproval>): string {
   if (!all.length) return "Sprints approved in Harbor: none waiting.";
   const some = all.slice(0, 10).map(([id, a]) => `${id} (${a.by}, ${a.at.slice(0, 10)})`).join(", ");
   return `✅ Sprints approved in Harbor, waiting for a build: ${some}${all.length > 10 ? ` and ${all.length - 10} more` : ""}.`;
+}
+
+// ── the map follows GitHub (runway 294 / 649L) ──────────────────────────────
+
+/** Where a sprint stands. done = a person saw it work. built = merged, not yet seen working. left = nothing merged. */
+export type SprintState = "done" | "built" | "part" | "review" | "building" | "todo" | "hold" | "skip";
+export interface SprintPull { number: number; url: string; state: "open" | "merged"; at: string; part: boolean; repo: string }
+type Pull = { number?: number; title?: string; html_url?: string; state?: string; draft?: boolean; merged_at?: string | null; created_at?: string };
+
+/** Pull requests by sprint number, from titles such as "Loop limit (runway 268, part 1)". A closed, unmerged one says nothing. */
+export function pullsByRunway(repo: string, pulls: unknown): Record<string, SprintPull[]> {
+  const out: Record<string, SprintPull[]> = {};
+  for (const p of (Array.isArray(pulls) ? pulls : []) as Pull[]) {
+    if (!p || typeof p.number !== "number" || (p.state !== "open" && !p.merged_at)) continue;
+    const m = String(p.title ?? "").match(/\(runway ([^)]*)\)/i);
+    if (!m) continue;
+    const part = /\bpart \d|\bslice\b/i.test(String(p.title));
+    for (const n of new Set(m[1]!.replace(/part \d+/gi, "").match(/\b\d+[a-z]?\b/g) ?? []))
+      (out[n] ??= []).push({ number: p.number, url: String(p.html_url ?? ""), state: p.merged_at ? "merged" : "open", at: String(p.merged_at ?? p.created_at ?? ""), part, repo });
+  }
+  return out;
+}
+
+/**
+ * The state now: a person's own "I saw it work" first, then what GitHub shows, then the plan. A merge counts only when it is
+ * newer than the plan's last check (`seenAt`), and never makes a sprint "done": only a person does that.
+ */
+export function stateNow(s: SprintEntry, now: { seenAt?: string; builds?: SprintBuild[]; pulls?: SprintPull[]; confirmed?: boolean }): SprintState {
+  const plan = s.status as SprintState;
+  if (now.confirmed || plan === "done") return "done";
+  if (plan === "skip") return "skip";
+  if ((now.pulls ?? []).some((p) => p.state === "open")) return "review";
+  if ((now.builds ?? []).some((b) => b.state === "building" || b.state === "ready")) return "building";
+  const since = Date.parse(now.seenAt ?? "");
+  const merged = Number.isFinite(since) ? (now.pulls ?? []).filter((p) => p.state === "merged" && Date.parse(p.at) > since) : [];
+  if (merged.length && plan !== "built") return merged.every((p) => p.part) ? "part" : "built";
+  return plan;
+}
+
+export interface Tally { done: number; built: number; doing: number; left: number; total: number }
+/** Four piles a person can read at a glance. Work the plan set aside is in none of them, and not in the total. */
+export function tally(states: SprintState[]): Tally {
+  const t: Tally = { done: 0, built: 0, doing: 0, left: 0, total: 0 };
+  for (const s of states) {
+    if (s === "skip") continue;
+    t.total++;
+    if (s === "done") t.done++;
+    else if (s === "built") t.built++;
+    else if (s === "part" || s === "review" || s === "building") t.doing++;
+    else t.left++;
+  }
+  return t;
+}
+
+/** Merges a week, oldest first, Monday to Sunday (UTC); the last one is this week so far. */
+export function mergesByWeek(pulls: unknown[], now: number, weeks = 12): { start: string; merged: number }[] {
+  const DAY = 86_400_000, d = new Date(now);
+  const monday = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) - ((d.getUTCDay() + 6) % 7) * DAY;
+  const first = monday - (weeks - 1) * 7 * DAY;
+  const out = Array.from({ length: weeks }, (_, i) => ({ start: new Date(first + i * 7 * DAY).toISOString().slice(0, 10), merged: 0 }));
+  for (const p of pulls as Pull[]) {
+    const at = Date.parse(p?.merged_at ?? "");
+    const i = Math.floor((at - first) / (7 * DAY));
+    if (at >= first && at <= now && out[i]) out[i]!.merged++;
+  }
+  return out;
+}
+
+/** What Harbor last read: the list, and GitHub's side of it. Null means GitHub could not be read. */
+export interface SprintSource { at: number; list: SprintList; builds: Record<string, SprintBuild[]> | null; pulls: Record<string, SprintPull[]> | null; weeks: SprintProgress["weeks"] }
+export interface SprintProgress { groups: (Tally & { key: string; name: string; sections: (Tally & { name: string })[] })[]; weeks: { start: string; merged: number }[] | null }
+export function progressOf(list: SprintList, states: Record<string, SprintState>, weeks: SprintProgress["weeks"]): SprintProgress {
+  return {
+    groups: list.groups.map(([key, name]) => {
+      const mine = list.sprints.filter((s) => s.group === key), at = (x: SprintEntry[]) => tally(x.map((s) => states[s.id] ?? "todo"));
+      return { key, name, ...at(mine), sections: [...new Set(mine.map((s) => s.section))].map((sec) => ({ name: sec, ...at(mine.filter((s) => s.section === sec)) })) };
+    }),
+    weeks,
+  };
+}
+
+/** For status and the agents' room: what people saw working, so the plan can be brought up to date. */
+export function confirmedLine(confirmed: Record<string, SprintApproval>, list: SprintList | null): string {
+  const open = Object.entries(confirmed).filter(([id]) => list?.sprints.find((s) => s.id === id)?.status !== "done");
+  return open.length ? `Seen working, plan to update: ${open.slice(0, 20).map(([id, a]) => `${id} (${a.by}, ${a.at.slice(0, 10)})`).join(", ")}${open.length > 20 ? ` and ${open.length - 20} more` : ""}.` : "";
 }
 HARBOR_EOF
 
@@ -15048,12 +15199,31 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false
   },
   {
+    "id": "harbor-ui",
+    "name": "harbor-ui",
+    "kind": "harbor",
+    "path": "skills/harbor-ui/SKILL.md",
+    "description": "Change how Harbor looks or behaves on the phone. Use before editing harbor-app/ or web-theme/, for any screen, sheet, gesture, animation, graph, offline or install work.",
+    "onRequestOnly": false
+  },
+  {
     "id": "mcp-allowlist",
     "name": "mcp-allowlist",
     "kind": "harbor",
     "path": "skills/mcp-allowlist/SKILL.md",
     "description": "Harbor MCP allowlist (632E). Use when listing or calling MCP tools for agents — only MCP_SERVERS entries, https only, read-only tools, no secrets in config or chat.",
     "onRequestOnly": false
+  },
+  {
+    "id": "accessibility",
+    "name": "accessibility",
+    "kind": "vendored",
+    "path": ".claude/skills/accessibility/SKILL.md",
+    "description": "Audit and improve web accessibility following WCAG 2.2 guidelines. Use when asked to \"improve accessibility\", \"a11y audit\", \"WCAG compliance\", \"screen reader support\", \"keyboard navigation\", or \"make accessible\".",
+    "onRequestOnly": false,
+    "source": "https://github.com/addyosmani/web-quality-skills",
+    "pin": "afa8da942115f2961fdbfa80807ea0b232ff6c00",
+    "license": "MIT"
   },
   {
     "id": "api-anything",
@@ -15075,6 +15245,17 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/StewdioAI/blank-page",
     "pin": "cd42b37fa7cd0a5550e51f45cc8f82f63377b98c",
+    "license": "MIT"
+  },
+  {
+    "id": "break-ui",
+    "name": "break-ui",
+    "kind": "vendored",
+    "path": ".claude/skills/break-ui/SKILL.md",
+    "description": "Try to break a piece of UI by feeding it worst-case data — long names, unbreakable emails, one-letter names, missing fields, huge counts, zero items, long labels, non-Latin text, emoji, extreme numbers — then render it behind a \"Demo data / Worst case\" toggle and report everything that broke, with the fix for each. Use when the user asks to stress-test, break, or find edge cases in a component or screen, or to \"try the worst case\". For visual design critique use emil-design-eng; for motion use improve-animations.",
+    "onRequestOnly": false,
+    "source": "https://github.com/emilkowalski/skill",
+    "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
     "license": "MIT"
   },
   {
@@ -15122,6 +15303,17 @@ export const SKILLS: SkillEntry[] = [
     "license": "MIT"
   },
   {
+    "id": "emil-design-eng",
+    "name": "emil-design-eng",
+    "kind": "vendored",
+    "path": ".claude/skills/emil-design-eng/SKILL.md",
+    "description": "Build and polish UI motion and the invisible details that make an interface feel great. Decides whether something should animate, then picks the tool, properties, easing, duration, and exit, and writes it. Use when adding or changing an animation, transition, hover or press state, when polishing a popover, dropdown, tooltip, modal, toast, button, or card, or when asked what would make a component or page feel better. For React Native use animate-expo.",
+    "onRequestOnly": false,
+    "source": "https://github.com/emilkowalski/skill",
+    "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
+    "license": "MIT"
+  },
+  {
     "id": "everyapp",
     "name": "everyapp",
     "kind": "vendored",
@@ -15130,6 +15322,39 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/every-app/every-app",
     "pin": "5f19f30b20dd138c46f15fdf492834f8145e8025",
+    "license": "MIT"
+  },
+  {
+    "id": "fix-layout-shift",
+    "name": "fix-layout-shift",
+    "kind": "vendored",
+    "path": ".claude/skills/fix-layout-shift/SKILL.md",
+    "description": "Fix interfaces that move when they shouldn't, in one component or across a whole app — content that jumps when fonts, images, or data arrive, buttons that move right before you click them, text that jitters when a number updates, a label change that pushes its neighbors. Use for any layout shift, CLS, or jumpy content, even in a small snippet, and for flicker on load. For a whole app, it loads every page on a slow connection at mobile and desktop widths, records each shift with the elements that moved, fixes the cause instead of the symptom, and records a before/after video. For motion that feels wrong or drops frames use improve-animations.",
+    "onRequestOnly": false,
+    "source": "https://github.com/emilkowalski/skill",
+    "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
+    "license": "MIT"
+  },
+  {
+    "id": "frontend-design",
+    "name": "frontend-design",
+    "kind": "vendored",
+    "path": ".claude/skills/frontend-design/SKILL.md",
+    "description": "Guidance for distinctive, intentional visual design when building new UI or reshaping an existing one. Helps with aesthetic direction, typography, and making choices that don't read as templated defaults.",
+    "onRequestOnly": false,
+    "source": "https://github.com/anthropics/skills",
+    "pin": "719bc4d770751e89b8937629f83a2f87bcdef070",
+    "license": "Apache-2.0"
+  },
+  {
+    "id": "gestures",
+    "name": "gestures",
+    "kind": "vendored",
+    "path": ".claude/skills/gestures/SKILL.md",
+    "description": "Build drag, swipe, and sheet interactions that track the finger 1:1 and stay interruptible. Use when building or fixing anything the user drags, swipes, flings, holds, or dismisses with a gesture — drawers, sheets, swipe-to-dismiss toasts and cards, drag-to-reorder, pull-to-refresh, hold-to-confirm — or when a gesture feels laggy, disconnected from the finger, jumps on release, or can't be caught mid-animation. Triggers on — gesture, drag, swipe, fling, sheet, snap points, Base UI Drawer, Vaul, Motion drag props, rubber-band, pull to refresh, hold to delete, touch-action, \"doesn't follow my finger\", \"jumps when I let go\", \"can't grab it mid-animation\".",
+    "onRequestOnly": false,
+    "source": "https://github.com/emilkowalski/skill",
+    "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
     "license": "MIT"
   },
   {
@@ -15144,6 +15369,28 @@ export const SKILLS: SkillEntry[] = [
     "license": "MIT"
   },
   {
+    "id": "hallmark",
+    "name": "hallmark",
+    "kind": "vendored",
+    "path": ".claude/skills/hallmark/SKILL.md",
+    "description": "Design skill for websites and new pages that look designed, not generated. Use when the user asks to build or design something new, or names Hallmark. Never use it on an existing design unless the user names Hallmark, as in `/hallmark redesign <path>`.",
+    "onRequestOnly": false,
+    "source": "https://github.com/Nutlope/hallmark",
+    "pin": "04977e15f3dfd6ee4b74c887dac3eb52665d6c92",
+    "license": "MIT"
+  },
+  {
+    "id": "impeccable",
+    "name": "impeccable",
+    "kind": "vendored",
+    "path": ".claude/skills/impeccable/SKILL.md",
+    "description": "Use to design, redesign, critique, audit, polish or animate a frontend: websites, landing pages, dashboards, app UI, components, native iOS/Android screens, or a design system (DESIGN.md).",
+    "onRequestOnly": false,
+    "source": "https://github.com/pbakaus/impeccable",
+    "pin": "98b3a9d307d5e2477bac5fba66b557c8728bf3ad",
+    "license": "Apache-2.0"
+  },
+  {
     "id": "implement-spec",
     "name": "implement-spec",
     "kind": "vendored",
@@ -15152,6 +15399,39 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": true,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
+    "license": "MIT"
+  },
+  {
+    "id": "improve-animations",
+    "name": "improve-animations",
+    "kind": "vendored",
+    "path": ".claude/skills/improve-animations/SKILL.md",
+    "description": "Review, audit, and fix motion that already exists, in a diff, a component, or a whole app. Use when asked to review or improve animations, when one is janky, choppy, or drops frames, when asked why it's slow or whether `will-change` helps, when motion jumps, restarts, or ignores clicks if interrupted, when there's too much animation, or to find what should animate and doesn't. For building one new animation use emil-design-eng.",
+    "onRequestOnly": false,
+    "source": "https://github.com/emilkowalski/skill",
+    "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
+    "license": "MIT"
+  },
+  {
+    "id": "make-interfaces-feel-better",
+    "name": "make-interfaces-feel-better",
+    "kind": "vendored",
+    "path": ".claude/skills/make-interfaces-feel-better/SKILL.md",
+    "description": "Polish an existing interface or component when it feels off, jumps between states, looks uneven or responds awkwardly. Use for visual details, interaction feedback, typography, icons, surfaces and motion, or a quick or full UI polish review.",
+    "onRequestOnly": false,
+    "source": "https://github.com/jakubkrehel/make-interfaces-feel-better",
+    "pin": "9aa32c09fcc396e1bbcab01ab43eb25a7434f12d",
+    "license": "MIT"
+  },
+  {
+    "id": "mobile-native",
+    "name": "mobile-native",
+    "kind": "vendored",
+    "path": ".claude/skills/mobile-native/SKILL.md",
+    "description": "Make a web app feel native on a phone — the small CSS and meta-tag fixes that separate \"a website in a browser\" from something that feels installed. Covers sticky hover states, tap highlight flashes, the 100vh bug, inputs that zoom the page, laggy taps, pull-to-refresh hijacking scroll, content under the notch, long-press selecting button text, carousels that scroll the wrong way, mismatched status bars, and the rule that you test on real hardware. Use when a web app is being built for or reviewed on mobile, when something \"works in Chrome but feels wrong on my phone\", when building a PWA, a bottom sheet, a carousel, a full-screen layout, or any touch interaction. For motion itself use emil-design-eng; for React Native use animate-expo.",
+    "onRequestOnly": false,
+    "source": "https://github.com/emilkowalski/skill",
+    "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
     "license": "MIT"
   },
   {
@@ -15166,6 +15446,17 @@ export const SKILLS: SkillEntry[] = [
     "license": "MIT"
   },
   {
+    "id": "pwa-review",
+    "name": "pwa-review",
+    "kind": "vendored",
+    "path": ".claude/skills/pwa-review/SKILL.md",
+    "description": "Evidence-based 209-point PWA audit beyond Lighthouse — manifest, service worker, offline, install, security headers, performance, iOS/Safari, real-time resilience. Audits a live URL, a local source tree, or both.",
+    "onRequestOnly": false,
+    "source": "https://github.com/NexFabric/pwa-review-skill",
+    "pin": "ec6b9ef9dc19cc6cc6c4d9520e4fac31fa52a794",
+    "license": "MIT"
+  },
+  {
     "id": "scrapling",
     "name": "scrapling-official",
     "kind": "vendored",
@@ -15175,6 +15466,50 @@ export const SKILLS: SkillEntry[] = [
     "source": "https://github.com/D4Vinci/Scrapling",
     "pin": "30cadb56a407fd631391441709ab792ebca52b08",
     "license": "BSD-3-Clause"
+  },
+  {
+    "id": "taste-brand-mark",
+    "name": "taste-brand-mark",
+    "kind": "vendored",
+    "path": ".claude/skills/taste-brand-mark/SKILL.md",
+    "description": "Construct a one-colour logo, wordmark, lockups and favicon for a client whose page has no existing identity.",
+    "onRequestOnly": false,
+    "source": "https://github.com/Leonxlnx/taste-skill",
+    "pin": "033b4aa63209158a6a8dd90c8a20bc2e782efbca",
+    "license": "MIT"
+  },
+  {
+    "id": "taste-data-picture",
+    "name": "taste-data-picture",
+    "kind": "vendored",
+    "path": ".claude/skills/taste-data-picture/SKILL.md",
+    "description": "Make a page claim visible as a time trace, comparison, range, schedule or meter. Use it when the reader needs to see a relationship between quantities or events.",
+    "onRequestOnly": false,
+    "source": "https://github.com/Leonxlnx/taste-skill",
+    "pin": "033b4aa63209158a6a8dd90c8a20bc2e782efbca",
+    "license": "MIT"
+  },
+  {
+    "id": "taste-style-operations",
+    "name": "taste-style-operations",
+    "kind": "vendored",
+    "path": ".claude/skills/taste-style-operations/SKILL.md",
+    "description": "Use with Taste Skill operations directions for scheduling, reconciliation, allocation, monitoring or review.",
+    "onRequestOnly": false,
+    "source": "https://github.com/Leonxlnx/taste-skill",
+    "pin": "033b4aa63209158a6a8dd90c8a20bc2e782efbca",
+    "license": "MIT"
+  },
+  {
+    "id": "taste-style-type",
+    "name": "taste-style-type",
+    "kind": "vendored",
+    "path": ".claude/skills/taste-style-type/SKILL.md",
+    "description": "Use for type directions in Taste Skill and pages led by lettering.",
+    "onRequestOnly": false,
+    "source": "https://github.com/Leonxlnx/taste-skill",
+    "pin": "033b4aa63209158a6a8dd90c8a20bc2e782efbca",
+    "license": "MIT"
   },
   {
     "id": "tdd",
@@ -15218,6 +15553,17 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": true,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
+    "license": "MIT"
+  },
+  {
+    "id": "ui-ux-pro-max",
+    "name": "ui-ux-pro-max",
+    "kind": "vendored",
+    "path": ".claude/skills/ui-ux-pro-max/SKILL.md",
+    "description": "UI/UX design intelligence for web, mobile, and desktop. This skill should be used when designing, building, reviewing, or fixing interfaces, including pages, components, design systems, accessibility, interaction, responsive layout, typography, color, charts, and stack-specific UI implementation. Searchable local data: 80 searchable styles (51 active), 194 product palettes and reasoning profiles, 74 font pairings, 141 UX guidelines, 105 icons, 20 GSAP presets, 25 chart types, and 23 stacks.",
+    "onRequestOnly": false,
+    "source": "https://github.com/nextlevelbuilder/ui-ux-pro-max-skill",
+    "pin": "c5bf3c9af7498dd38ffc0cf74b3c244208d42ea6",
     "license": "MIT"
   },
   {

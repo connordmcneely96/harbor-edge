@@ -1,0 +1,84 @@
+// Progress (runway 294 / 649L): bars for each project and area, and merges a week. The counts come from GET
+// <org host>/api/v1/sprints/progress, which reads the plan and GitHub; nothing is estimated here.
+// Colours carry no meaning alone: every bar has its numbers as text and as its accessible name.
+
+export const PILES = [["done", "Done", "A person saw it work"], ["built", "Built", "Merged, not checked yet"], ["doing", "In progress", "Part built, building or in review"], ["left", "Left", "Nothing merged yet"]];
+
+/** "24%": what is built or done, of everything planned. One decimal under 10%, so early progress still shows. */
+export function percent(t) {
+  if (!t?.total) return "0%";
+  const n = (100 * (t.done + t.built)) / t.total;
+  if (n > 0 && n < 0.1) return "<0.1%";
+  return `${n > 0 && n < 10 ? n.toFixed(1).replace(/\.0$/, "") : Math.floor(n)}%`;
+}
+export const words = (t) => PILES.map(([k, name]) => `${t[k]} ${name.toLowerCase()}`).join(", ");
+
+export function el(tag, cls, text) { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = String(text); return n; }
+
+/** One bar, split into the four piles. An empty pile draws nothing. */
+export function bar(t, name) {
+  const b = el("div", "pbar"); b.setAttribute("role", "img"); b.setAttribute("aria-label", `${name}: ${words(t)}, of ${t.total}`);
+  for (const [k] of PILES) if (t[k] > 0) { const s = el("i", `p-${k}`); s.style.flexGrow = String(t[k]); b.append(s); }
+  return b;
+}
+
+/** "1 Dec" from "2026-12-01". */
+export function weekName(start) {
+  const d = new Date(`${start}T00:00:00Z`);
+  return `${d.getUTCDate()} ${["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][d.getUTCMonth()]}`;
+}
+
+/** Merged pull requests a week, as columns. Tap one to read it; the last is this week so far. */
+export function weekChart(weeks) {
+  const fig = el("figure", "weeks"), max = Math.max(1, ...weeks.map((w) => w.merged)), last = weeks.length - 1;
+  const head = el("figcaption"), title = el("span", "", "Pull requests merged each week"), read = el("b"); read.setAttribute("role", "status");
+  head.append(title, read);
+  const plot = el("div", "weeks-plot"), axis = el("div", "weeks-axis");
+  const pick = (i) => {
+    read.textContent = `${weeks[i].merged} ${i === last ? "this week so far" : `in the week of ${weekName(weeks[i].start)}`}`;
+    [...plot.children].forEach((c, j) => c.setAttribute("aria-pressed", String(i === j)));
+  };
+  weeks.forEach((w, i) => {
+    const b = el("button", "week"); b.type = "button";
+    b.setAttribute("aria-label", `${w.merged} merged, week of ${weekName(w.start)}`);
+    const c = el("i"); c.style.height = `${(100 * w.merged) / max}%`; b.append(c);
+    b.addEventListener("click", () => pick(i));
+    plot.append(b);
+  });
+  axis.append(el("span", "", weekName(weeks[0].start)), el("span", "", "This week"));
+  axis.setAttribute("aria-hidden", "true");
+  fig.append(head, plot, axis); pick(last);
+  return fig;
+}
+
+/** A project's line: name, share built, bar, and the four numbers. */
+export function projectRow(g, { numbers = true } = {}) {
+  const box = el("div", "proj"), top = el("div", "proj-top");
+  top.append(el("span", "proj-name", g.name), el("b", "proj-pct", percent(g)), el("span", "proj-of", "built"));
+  box.append(top, bar(g, g.name));
+  if (numbers) {
+    const l = el("ul", "piles");
+    for (const [k, name] of PILES) { const li = el("li"); li.append(el("i", `key p-${k}`), el("b", "", g[k]), el("span", "", name)); l.append(li); }
+    box.append(l);
+  }
+  return box;
+}
+
+export function freshness(p, now = Date.now()) {
+  const m = Math.max(0, Math.round((now - Date.parse(p.at)) / 60000));
+  const when = m < 1 ? "just now" : m < 60 ? `${m} min ago` : m < 2880 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} days ago`;
+  return p.github === false ? `GitHub could not be read. Plan as of ${when}.` : `Read from GitHub ${when}`;
+}
+
+/** The Bridge's card (both MVPs and the weeks) and the Builds tab's one-line version. */
+export function renderProgress(p, { card, line, stale = false }) {
+  const mvps = (p?.groups ?? []).filter((g) => g.key === "harbor" || g.key === "nexus");
+  if (card) {
+    const kids = mvps.map((g) => projectRow(g));
+    if (p?.weeks?.length) kids.push(weekChart(p.weeks));
+    else if (p) kids.push(el("p", "hint", "Merges a week: unknown. GitHub could not be read."));
+    kids.push(el("p", "fresh", p ? `${stale ? "Offline. " : ""}${freshness(p)}` : "Can't read the sprint list right now."));
+    card.replaceChildren(...kids);
+  }
+  if (line) line.replaceChildren(...(mvps[0] ? [projectRow(mvps[0], { numbers: false })] : []));
+}

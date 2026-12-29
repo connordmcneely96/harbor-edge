@@ -3,9 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0b1822">
+<meta name="theme-color" content="#08141d">
 <title>Harbor</title>
 <link rel="icon" type="image/svg+xml" href="/harbor-mark.svg">
+<link rel="apple-touch-icon" href="/harbor/icon-apple.png">
+<link rel="preload" href="/harbor/instrument-sans.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/harbor/big-shoulders.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="manifest" href="/harbor/manifest.webmanifest">
 <link rel="stylesheet" href="/harbor/app.css">
 <script src="/harbor/config.js"></script>
@@ -13,67 +16,62 @@
 </head>
 <body>
 <main class="screen" id="app" aria-busy="true">
-  <section class="glass tele" aria-label="Telemetry">
+  <section class="hero" aria-labelledby="hero-line">
+    <canvas class="hero-sea" id="sea" aria-hidden="true"></canvas>
     <div class="tele-row">
-      <div class="brandline"><svg class="mark" viewBox="0 0 64 64" aria-hidden="true"><rect x="8" y="10" width="11" height="44" rx="3" fill="#5fc4ae"/><rect x="31" y="10" width="11" height="44" rx="3" fill="#5fc4ae"/><rect x="19" y="27" width="12" height="10" fill="#f7c948"/><polygon points="45,28.5 60,21 60,43 45,35.5" fill="#f7c948"/></svg>HARBOR <span class="g">BRIDGE</span></div>
-      <div class="online" id="online"><i></i><span>CONNECTING</span></div>
+      <div class="brandline"><svg class="mark" viewBox="0 0 64 64" aria-hidden="true"><rect x="8" y="10" width="11" height="44" rx="3" fill="#5fc4ae"/><rect x="31" y="10" width="11" height="44" rx="3" fill="#5fc4ae"/><rect x="19" y="27" width="12" height="10" fill="#f7c948"/><polygon points="45,28.5 60,21 60,43 45,35.5" fill="#f7c948"/></svg>Harbor</div>
+      <div class="tele-end"><div class="online" id="online"><i></i><span>Connecting</span></div><button class="icon-btn" type="button" data-find aria-label="Find a sprint, a build or a screen"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg></button></div>
     </div>
-    <div class="meters">
-      <div class="m"><span>DEPLOY</span><b id="m-deploy">—</b><small id="m-deploy-s">&nbsp;</small></div>
-      <div class="m"><span>RUNS</span><b id="m-runs">—</b><small id="m-runs-s">&nbsp;</small></div>
-      <div class="m"><span>SPEND</span><b id="m-spend">—</b><div class="bar"><span id="m-spend-bar" style="width:0"></span></div></div>
-      <div class="m"><span>REVIEW</span><b id="m-review">—</b><small id="m-review-s">&nbsp;</small></div>
+    <div class="hero-words">
+      <h1 id="hero-line">Harbor</h1>
+      <p id="hero-sub">Reading the harbor…</p>
+      <button class="btn-signal hero-go" id="hero-go" type="button" hidden></button>
     </div>
+    <p class="tide" id="tide" hidden></p>
   </section>
 
-  <section class="clock" aria-label="Clock and next event">
-    <div class="t" id="clk">--:--</div>
-    <div class="n" id="next">&nbsp;</div>
+  <section class="glass install" id="install" aria-label="Install Harbor" hidden>
+    <p><b>Put Harbor on your home screen.</b> It opens full screen, and it opens with no signal.</p>
+    <div class="install-row"><button class="btn-ghost" id="install-no" type="button">Not now</button><button class="btn-signal" id="install-yes" type="button">Install</button></div>
   </section>
-
-  <section class="core" aria-label="Command center">
-    <a class="glass node" id="n-cal" href="#decide"><span class="lbl">Calendar</span><span class="val" id="n-cal-v">—</span><span class="sub" id="n-cal-s">&nbsp;</span></a>
-    <a class="glass node" id="n-task" href="#decide"><span class="lbl">Task Engine</span><span class="val" id="n-task-v">—</span><span class="sub" id="n-task-s">&nbsp;</span></a>
-    <a class="glass node" id="n-ana" href="#spend"><span class="lbl">Analytics</span><span class="val" id="n-ana-v">—</span><span class="sub" id="n-ana-s">&nbsp;</span></a>
-    <a class="glass node" id="n-flow" href="#building"><span class="lbl">Workflows</span><span class="val" id="n-flow-v">—</span><span class="sub" id="n-flow-s">&nbsp;</span></a>
-    <div class="orb-wrap">
-      <div class="ring"></div><div class="ring r2"></div>
-      <button class="orb" id="orb" type="button" aria-label="Voice: coming with runway step 24" aria-describedby="orbstate">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
-      </button>
-      <div class="orb-state" id="orbstate">VOICE · SOON</div>
-    </div>
-  </section>
-
-  <section class="grid3" aria-label="Status">
-    <div class="glass gcell"><div class="lbl">Queue</div><div class="val" id="g-queue">—</div></div>
-    <div class="glass gcell"><div class="lbl">Lanes</div><div class="val" id="g-lanes">—</div></div>
-    <div class="glass gcell"><div class="lbl">Alerts</div><div class="val" id="g-alerts">—</div></div>
-  </section>
-
-  <nav class="grid3" id="apps" aria-label="Apps" hidden></nav>
-
-  <form class="glass dock" id="dock">
-    <label for="cmd" class="sr">Ask Harbor</label>
-    <input id="cmd" placeholder="Ask Harbor… (coming with 29b)" autocomplete="off" disabled>
-    <a class="btn-signal" id="open-rowboat" href="#/spaces">OPEN SPACES</a>
-  </form>
 
   <section class="list" id="decide" aria-labelledby="h-decide">
     <h2 id="h-decide">Decide</h2>
-    <p class="hint">Cards and specs waiting on you. Decisions happen in the thread: ✅, ✏️ or ✗.</p>
+    <p class="hint">Open one, then answer in its thread.</p>
     <ol class="rows" id="decide-rows"></ol>
+    <button class="more" id="decide-more" type="button" hidden></button>
+  </section>
+
+  <section class="list progress" aria-labelledby="h-progress">
+    <header class="card-head"><h2 id="h-progress">Progress</h2><a href="#/sprints">All sprints</a></header>
+    <div class="glass" id="progress-card" aria-live="off"><p class="hint">Reading the plan and GitHub…</p></div>
   </section>
 
   <section class="list" id="building" aria-labelledby="h-building">
     <h2 id="h-building">Building</h2>
     <ol class="rows" id="building-rows"></ol>
-    <h3>Recent PRs</h3>
+    <h3>Recent pull requests</h3>
     <ol class="rows" id="pull-rows"></ol>
   </section>
 
-  <section class="list" id="spend" aria-labelledby="h-spend">
-    <h2 id="h-spend">Spend this week</h2>
+  <section class="list" id="apps-wrap" aria-labelledby="h-apps" hidden>
+    <h2 id="h-apps">Your apps</h2>
+    <nav class="rows" id="apps" aria-labelledby="h-apps"></nav>
+  </section>
+
+  <section class="list" id="spend" aria-labelledby="h-status">
+    <h2 id="h-status">Status</h2>
+    <dl class="facts">
+      <div><dt>Next</dt><dd id="next">—</dd></div>
+      <div><dt>Last deploy</dt><dd id="m-deploy">—</dd></div>
+      <div><dt>Builders</dt><dd id="g-lanes">—</dd></div>
+      <div><dt>Queued</dt><dd id="g-queue">—</dd></div>
+      <div><dt>Reviews</dt><dd id="m-review">—</dd></div>
+      <div><dt>Alerts go to</dt><dd id="g-alerts">—</dd></div>
+      <div><dt>AI spend this week</dt><dd id="m-spend">—</dd><span class="bar"><span id="m-spend-bar"></span></span></div>
+      <div><dt>Voice</dt><dd>Coming, step 24</dd></div>
+    </dl>
+    <h3>Spend by agent</h3>
     <ol class="rows" id="spend-rows"></ol>
     <p class="hint" id="deploy-line"></p>
     <p class="hint" id="github-line"></p>
@@ -88,10 +86,10 @@
 </main>
 
 <main class="screen" id="builds" hidden aria-labelledby="h-builds">
-  <section class="glass tele" aria-label="Builds this week">
+  <section class="tele" aria-label="Builds this week">
     <div class="tele-row">
-      <h1 class="brandline" id="h-builds"><svg class="mark" viewBox="0 0 64 64" aria-hidden="true"><rect x="8" y="10" width="11" height="44" rx="3" fill="#5fc4ae"/><rect x="31" y="10" width="11" height="44" rx="3" fill="#5fc4ae"/><rect x="19" y="27" width="12" height="10" fill="#f7c948"/><polygon points="45,28.5 60,21 60,43 45,35.5" fill="#f7c948"/></svg>HARBOR <span class="g">BUILDS</span></h1>
-      <div class="online" id="b-online"><i></i><span>CONNECTING</span></div>
+      <h1 class="brandline" id="h-builds">Builds</h1>
+      <div class="tele-end"><div class="online" id="b-online"><i></i><span>Connecting</span></div><button class="icon-btn" type="button" data-find aria-label="Find a sprint, a build or a screen"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg></button></div>
     </div>
     <div class="streak">
       <div class="streak-n" id="b-week">—</div>
@@ -99,6 +97,11 @@
       <ol class="anchors" id="b-anchors" aria-hidden="true"></ol>
     </div>
   </section>
+
+  <a class="glass sprint-door" id="sprints-link" href="#/sprints">
+    <span class="door-top"><b>All sprints</b><span>What is done, what is left, and what to approve next</span></span>
+    <span id="progress-line"></span>
+  </a>
 
   <p class="glass failbar" id="b-alert" role="status" hidden></p>
   <details class="glass station" id="station">
@@ -129,7 +132,7 @@
 
 <main class="screen" id="chat" hidden aria-labelledby="h-chat">
   <header class="glass chat-head">
-    <a class="btn-ghost" href="#/bridge">Back</a>
+    <a class="icon-btn" href="#/bridge" aria-label="Back to the Bridge"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></a>
     <h1 id="h-chat">Thread</h1>
     <div class="chat-actions">
       <a class="btn-ghost" id="chat-files" href="#/spaces">Files</a>
@@ -152,13 +155,13 @@
   <form class="glass dock chat-form" id="chat-form">
     <label for="chat-input" class="sr">Reply</label>
     <textarea id="chat-input" rows="2" placeholder="Reply in the thread…" maxlength="60000"></textarea>
-    <button class="btn-signal" id="chat-send" type="submit">SEND</button>
+    <button class="btn-signal" id="chat-send" type="submit">Send</button>
   </form>
 </main>
 
 <main class="screen" id="files" hidden aria-labelledby="h-files">
   <header class="glass chat-head">
-    <a class="btn-ghost" id="files-back" href="#/bridge">Back</a>
+    <a class="icon-btn" id="files-back" href="#/bridge" aria-label="Back"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></a>
     <h1 id="h-files">Files</h1>
     <a class="btn-ghost" id="files-rowboat" href="#/spaces">Open in Rowboat</a>
   </header>
@@ -186,7 +189,7 @@
 
 <main class="screen" id="catalog" hidden aria-labelledby="h-catalog">
   <header class="glass chat-head">
-    <a class="btn-ghost" href="#/agents">Back</a>
+    <a class="icon-btn" href="#/agents" aria-label="Back to Agents"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></a>
     <h1 id="h-catalog">Tool catalog</h1>
   </header>
   <p class="hint">Every tool Harbor has today. Tool servers can be checked, turned on (admins only) and turned off here.</p>
@@ -198,16 +201,17 @@
 
 <main class="screen" id="sprints" hidden aria-labelledby="h-sprints">
   <header class="glass chat-head">
-    <a class="btn-ghost" href="#/builds">Back</a>
+    <a class="icon-btn" href="#/builds" aria-label="Back to Builds"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></a>
     <h1 id="h-sprints">Sprints</h1>
   </header>
-  <p class="hint">Every sprint in the plans. Tap one to see what it does. Approve puts it next for Claude, who files the build. Nothing starts by itself.</p>
-  <div class="chips" id="sprints-groups" role="group" aria-label="Which plan"></div>
+  <p class="hint">Pick a project, then a number to see those sprints. Tap a sprint for its action items. Approve puts it next for Claude; nothing starts by itself.</p>
+  <div class="projects" id="sprints-groups" role="group" aria-label="Which project"></div>
+  <div class="pile-row" id="sprints-piles" role="group" aria-label="Which sprints, by state"></div>
   <label class="sr" for="sprints-search">Search sprints</label>
   <input class="catalog-search" id="sprints-search" type="search" placeholder="Search by number or words" autocomplete="off">
-  <div class="chips" id="sprints-show" role="group" aria-label="Which sprints">
-    <button class="chip" type="button" data-show="open" aria-pressed="true">To do</button>
-    <button class="chip" type="button" data-show="atlas" aria-pressed="false">From the Atlas</button>
+  <div class="chips" id="sprints-show" role="group" aria-label="More filters">
+    <button class="chip" type="button" data-show="open" aria-pressed="true">Not done</button>
+    <button class="chip" type="button" data-show="atlas" aria-pressed="false">Atlas</button>
     <button class="chip" type="button" data-show="approved" aria-pressed="false">Next up</button>
     <button class="chip" type="button" data-show="all" aria-pressed="false">All</button>
   </div>
@@ -215,16 +219,21 @@
   <div id="sprints-list"></div>
 </main>
 
-<a class="catalog-link" id="sprints-link" href="#/sprints" hidden>All sprints</a>
 <a class="catalog-link" id="catalog-link" href="#/catalog" hidden>Tool catalog</a>
 
 <div class="gate" id="gate" hidden>
   <div class="glass gate-card">
     <h2>Sign in through Rowboat</h2>
     <p>Harbor uses your Rowboat sign-in. Sign in once and you’ll come straight back here.</p>
-    <a class="btn-signal" href="/?classic">SIGN IN WITH ROWBOAT</a>
+    <a class="btn-signal" href="/?classic">Sign in with Rowboat</a>
   </div>
 </div>
+
+<dialog class="sheet" id="sheet" closedby="any" aria-labelledby="sheet-title">
+  <header class="sheet-head"><h2 class="sheet-title" id="sheet-title"></h2><button class="icon-btn sheet-close" type="button" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></header>
+  <div class="sheet-body"></div>
+</dialog>
+<div class="toast" id="toast" popover="manual" role="status"></div>
 
 <div class="loadbar" id="loadbar" hidden></div>
 <iframe id="frame" class="frame" title="Rowboat" hidden></iframe>

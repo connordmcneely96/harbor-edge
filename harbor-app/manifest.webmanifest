@@ -1,10 +1,26 @@
 {
+  "id": "/harbor/",
   "name": "Harbor",
   "short_name": "Harbor",
+  "description": "Where our ideas are captured, decided and shipped.",
+  "lang": "en",
   "start_url": "/harbor/",
   "scope": "/harbor/",
   "display": "standalone",
-  "background_color": "#0b1822",
-  "theme_color": "#0b1822",
-  "icons": [{ "src": "/harbor-mark.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
+  "orientation": "any",
+  "background_color": "#08141d",
+  "theme_color": "#08141d",
+  "categories": ["productivity", "business"],
+  "launch_handler": { "client_mode": ["navigate-existing", "auto"] },
+  "icons": [
+    { "src": "/harbor/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/harbor/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/harbor/icon-maskable.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
+    { "src": "/harbor-mark.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ],
+  "shortcuts": [
+    { "name": "All sprints", "short_name": "Sprints", "url": "/harbor/#/sprints", "icons": [{ "src": "/harbor/icon-96.png", "sizes": "96x96", "type": "image/png" }] },
+    { "name": "Builds", "url": "/harbor/#/builds", "icons": [{ "src": "/harbor/icon-96.png", "sizes": "96x96", "type": "image/png" }] },
+    { "name": "Team space", "short_name": "Team", "url": "/harbor/#/spaces", "icons": [{ "src": "/harbor/icon-96.png", "sizes": "96x96", "type": "image/png" }] }
+  ]
 }

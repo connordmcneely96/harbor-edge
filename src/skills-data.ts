@@ -32,12 +32,31 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false
   },
   {
+    "id": "harbor-ui",
+    "name": "harbor-ui",
+    "kind": "harbor",
+    "path": "skills/harbor-ui/SKILL.md",
+    "description": "Change how Harbor looks or behaves on the phone. Use before editing harbor-app/ or web-theme/, for any screen, sheet, gesture, animation, graph, offline or install work.",
+    "onRequestOnly": false
+  },
+  {
     "id": "mcp-allowlist",
     "name": "mcp-allowlist",
     "kind": "harbor",
     "path": "skills/mcp-allowlist/SKILL.md",
     "description": "Harbor MCP allowlist (632E). Use when listing or calling MCP tools for agents — only MCP_SERVERS entries, https only, read-only tools, no secrets in config or chat.",
     "onRequestOnly": false
+  },
+  {
+    "id": "accessibility",
+    "name": "accessibility",
+    "kind": "vendored",
+    "path": ".claude/skills/accessibility/SKILL.md",
+    "description": "Audit and improve web accessibility following WCAG 2.2 guidelines. Use when asked to \"improve accessibility\", \"a11y audit\", \"WCAG compliance\", \"screen reader support\", \"keyboard navigation\", or \"make accessible\".",
+    "onRequestOnly": false,
+    "source": "https://github.com/addyosmani/web-quality-skills",
+    "pin": "afa8da942115f2961fdbfa80807ea0b232ff6c00",
+    "license": "MIT"
   },
   {
     "id": "api-anything",
@@ -59,6 +78,17 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/StewdioAI/blank-page",
     "pin": "cd42b37fa7cd0a5550e51f45cc8f82f63377b98c",
+    "license": "MIT"
+  },
+  {
+    "id": "break-ui",
+    "name": "break-ui",
+    "kind": "vendored",
+    "path": ".claude/skills/break-ui/SKILL.md",
+    "description": "Try to break a piece of UI by feeding it worst-case data — long names, unbreakable emails, one-letter names, missing fields, huge counts, zero items, long labels, non-Latin text, emoji, extreme numbers — then render it behind a \"Demo data / Worst case\" toggle and report everything that broke, with the fix for each. Use when the user asks to stress-test, break, or find edge cases in a component or screen, or to \"try the worst case\". For visual design critique use emil-design-eng; for motion use improve-animations.",
+    "onRequestOnly": false,
+    "source": "https://github.com/emilkowalski/skill",
+    "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
     "license": "MIT"
   },
   {
@@ -106,6 +136,17 @@ export const SKILLS: SkillEntry[] = [
     "license": "MIT"
   },
   {
+    "id": "emil-design-eng",
+    "name": "emil-design-eng",
+    "kind": "vendored",
+    "path": ".claude/skills/emil-design-eng/SKILL.md",
+    "description": "Build and polish UI motion and the invisible details that make an interface feel great. Decides whether something should animate, then picks the tool, properties, easing, duration, and exit, and writes it. Use when adding or changing an animation, transition, hover or press state, when polishing a popover, dropdown, tooltip, modal, toast, button, or card, or when asked what would make a component or page feel better. For React Native use animate-expo.",
+    "onRequestOnly": false,
+    "source": "https://github.com/emilkowalski/skill",
+    "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
+    "license": "MIT"
+  },
+  {
     "id": "everyapp",
     "name": "everyapp",
     "kind": "vendored",
@@ -114,6 +155,39 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/every-app/every-app",
     "pin": "5f19f30b20dd138c46f15fdf492834f8145e8025",
+    "license": "MIT"
+  },
+  {
+    "id": "fix-layout-shift",
+    "name": "fix-layout-shift",
+    "kind": "vendored",
+    "path": ".claude/skills/fix-layout-shift/SKILL.md",
+    "description": "Fix interfaces that move when they shouldn't, in one component or across a whole app — content that jumps when fonts, images, or data arrive, buttons that move right before you click them, text that jitters when a number updates, a label change that pushes its neighbors. Use for any layout shift, CLS, or jumpy content, even in a small snippet, and for flicker on load. For a whole app, it loads every page on a slow connection at mobile and desktop widths, records each shift with the elements that moved, fixes the cause instead of the symptom, and records a before/after video. For motion that feels wrong or drops frames use improve-animations.",
+    "onRequestOnly": false,
+    "source": "https://github.com/emilkowalski/skill",
+    "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
+    "license": "MIT"
+  },
+  {
+    "id": "frontend-design",
+    "name": "frontend-design",
+    "kind": "vendored",
+    "path": ".claude/skills/frontend-design/SKILL.md",
+    "description": "Guidance for distinctive, intentional visual design when building new UI or reshaping an existing one. Helps with aesthetic direction, typography, and making choices that don't read as templated defaults.",
+    "onRequestOnly": false,
+    "source": "https://github.com/anthropics/skills",
+    "pin": "719bc4d770751e89b8937629f83a2f87bcdef070",
+    "license": "Apache-2.0"
+  },
+  {
+    "id": "gestures",
+    "name": "gestures",
+    "kind": "vendored",
+    "path": ".claude/skills/gestures/SKILL.md",
+    "description": "Build drag, swipe, and sheet interactions that track the finger 1:1 and stay interruptible. Use when building or fixing anything the user drags, swipes, flings, holds, or dismisses with a gesture — drawers, sheets, swipe-to-dismiss toasts and cards, drag-to-reorder, pull-to-refresh, hold-to-confirm — or when a gesture feels laggy, disconnected from the finger, jumps on release, or can't be caught mid-animation. Triggers on — gesture, drag, swipe, fling, sheet, snap points, Base UI Drawer, Vaul, Motion drag props, rubber-band, pull to refresh, hold to delete, touch-action, \"doesn't follow my finger\", \"jumps when I let go\", \"can't grab it mid-animation\".",
+    "onRequestOnly": false,
+    "source": "https://github.com/emilkowalski/skill",
+    "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
     "license": "MIT"
   },
   {
@@ -128,6 +202,28 @@ export const SKILLS: SkillEntry[] = [
     "license": "MIT"
   },
   {
+    "id": "hallmark",
+    "name": "hallmark",
+    "kind": "vendored",
+    "path": ".claude/skills/hallmark/SKILL.md",
+    "description": "Design skill for websites and new pages that look designed, not generated. Use when the user asks to build or design something new, or names Hallmark. Never use it on an existing design unless the user names Hallmark, as in `/hallmark redesign <path>`.",
+    "onRequestOnly": false,
+    "source": "https://github.com/Nutlope/hallmark",
+    "pin": "04977e15f3dfd6ee4b74c887dac3eb52665d6c92",
+    "license": "MIT"
+  },
+  {
+    "id": "impeccable",
+    "name": "impeccable",
+    "kind": "vendored",
+    "path": ".claude/skills/impeccable/SKILL.md",
+    "description": "Use to design, redesign, critique, audit, polish or animate a frontend: websites, landing pages, dashboards, app UI, components, native iOS/Android screens, or a design system (DESIGN.md).",
+    "onRequestOnly": false,
+    "source": "https://github.com/pbakaus/impeccable",
+    "pin": "98b3a9d307d5e2477bac5fba66b557c8728bf3ad",
+    "license": "Apache-2.0"
+  },
+  {
     "id": "implement-spec",
     "name": "implement-spec",
     "kind": "vendored",
@@ -136,6 +232,39 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": true,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
+    "license": "MIT"
+  },
+  {
+    "id": "improve-animations",
+    "name": "improve-animations",
+    "kind": "vendored",
+    "path": ".claude/skills/improve-animations/SKILL.md",
+    "description": "Review, audit, and fix motion that already exists, in a diff, a component, or a whole app. Use when asked to review or improve animations, when one is janky, choppy, or drops frames, when asked why it's slow or whether `will-change` helps, when motion jumps, restarts, or ignores clicks if interrupted, when there's too much animation, or to find what should animate and doesn't. For building one new animation use emil-design-eng.",
+    "onRequestOnly": false,
+    "source": "https://github.com/emilkowalski/skill",
+    "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
+    "license": "MIT"
+  },
+  {
+    "id": "make-interfaces-feel-better",
+    "name": "make-interfaces-feel-better",
+    "kind": "vendored",
+    "path": ".claude/skills/make-interfaces-feel-better/SKILL.md",
+    "description": "Polish an existing interface or component when it feels off, jumps between states, looks uneven or responds awkwardly. Use for visual details, interaction feedback, typography, icons, surfaces and motion, or a quick or full UI polish review.",
+    "onRequestOnly": false,
+    "source": "https://github.com/jakubkrehel/make-interfaces-feel-better",
+    "pin": "9aa32c09fcc396e1bbcab01ab43eb25a7434f12d",
+    "license": "MIT"
+  },
+  {
+    "id": "mobile-native",
+    "name": "mobile-native",
+    "kind": "vendored",
+    "path": ".claude/skills/mobile-native/SKILL.md",
+    "description": "Make a web app feel native on a phone — the small CSS and meta-tag fixes that separate \"a website in a browser\" from something that feels installed. Covers sticky hover states, tap highlight flashes, the 100vh bug, inputs that zoom the page, laggy taps, pull-to-refresh hijacking scroll, content under the notch, long-press selecting button text, carousels that scroll the wrong way, mismatched status bars, and the rule that you test on real hardware. Use when a web app is being built for or reviewed on mobile, when something \"works in Chrome but feels wrong on my phone\", when building a PWA, a bottom sheet, a carousel, a full-screen layout, or any touch interaction. For motion itself use emil-design-eng; for React Native use animate-expo.",
+    "onRequestOnly": false,
+    "source": "https://github.com/emilkowalski/skill",
+    "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
     "license": "MIT"
   },
   {
@@ -150,6 +279,17 @@ export const SKILLS: SkillEntry[] = [
     "license": "MIT"
   },
   {
+    "id": "pwa-review",
+    "name": "pwa-review",
+    "kind": "vendored",
+    "path": ".claude/skills/pwa-review/SKILL.md",
+    "description": "Evidence-based 209-point PWA audit beyond Lighthouse — manifest, service worker, offline, install, security headers, performance, iOS/Safari, real-time resilience. Audits a live URL, a local source tree, or both.",
+    "onRequestOnly": false,
+    "source": "https://github.com/NexFabric/pwa-review-skill",
+    "pin": "ec6b9ef9dc19cc6cc6c4d9520e4fac31fa52a794",
+    "license": "MIT"
+  },
+  {
     "id": "scrapling",
     "name": "scrapling-official",
     "kind": "vendored",
@@ -159,6 +299,50 @@ export const SKILLS: SkillEntry[] = [
     "source": "https://github.com/D4Vinci/Scrapling",
     "pin": "30cadb56a407fd631391441709ab792ebca52b08",
     "license": "BSD-3-Clause"
+  },
+  {
+    "id": "taste-brand-mark",
+    "name": "taste-brand-mark",
+    "kind": "vendored",
+    "path": ".claude/skills/taste-brand-mark/SKILL.md",
+    "description": "Construct a one-colour logo, wordmark, lockups and favicon for a client whose page has no existing identity.",
+    "onRequestOnly": false,
+    "source": "https://github.com/Leonxlnx/taste-skill",
+    "pin": "033b4aa63209158a6a8dd90c8a20bc2e782efbca",
+    "license": "MIT"
+  },
+  {
+    "id": "taste-data-picture",
+    "name": "taste-data-picture",
+    "kind": "vendored",
+    "path": ".claude/skills/taste-data-picture/SKILL.md",
+    "description": "Make a page claim visible as a time trace, comparison, range, schedule or meter. Use it when the reader needs to see a relationship between quantities or events.",
+    "onRequestOnly": false,
+    "source": "https://github.com/Leonxlnx/taste-skill",
+    "pin": "033b4aa63209158a6a8dd90c8a20bc2e782efbca",
+    "license": "MIT"
+  },
+  {
+    "id": "taste-style-operations",
+    "name": "taste-style-operations",
+    "kind": "vendored",
+    "path": ".claude/skills/taste-style-operations/SKILL.md",
+    "description": "Use with Taste Skill operations directions for scheduling, reconciliation, allocation, monitoring or review.",
+    "onRequestOnly": false,
+    "source": "https://github.com/Leonxlnx/taste-skill",
+    "pin": "033b4aa63209158a6a8dd90c8a20bc2e782efbca",
+    "license": "MIT"
+  },
+  {
+    "id": "taste-style-type",
+    "name": "taste-style-type",
+    "kind": "vendored",
+    "path": ".claude/skills/taste-style-type/SKILL.md",
+    "description": "Use for type directions in Taste Skill and pages led by lettering.",
+    "onRequestOnly": false,
+    "source": "https://github.com/Leonxlnx/taste-skill",
+    "pin": "033b4aa63209158a6a8dd90c8a20bc2e782efbca",
+    "license": "MIT"
   },
   {
     "id": "tdd",
@@ -202,6 +386,17 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": true,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
+    "license": "MIT"
+  },
+  {
+    "id": "ui-ux-pro-max",
+    "name": "ui-ux-pro-max",
+    "kind": "vendored",
+    "path": ".claude/skills/ui-ux-pro-max/SKILL.md",
+    "description": "UI/UX design intelligence for web, mobile, and desktop. This skill should be used when designing, building, reviewing, or fixing interfaces, including pages, components, design systems, accessibility, interaction, responsive layout, typography, color, charts, and stack-specific UI implementation. Searchable local data: 80 searchable styles (51 active), 194 product palettes and reasoning profiles, 74 font pairings, 141 UX guidelines, 105 icons, 20 GSAP presets, 25 chart types, and 23 stacks.",
+    "onRequestOnly": false,
+    "source": "https://github.com/nextlevelbuilder/ui-ux-pro-max-skill",
+    "pin": "c5bf3c9af7498dd38ffc0cf74b3c244208d42ea6",
     "license": "MIT"
   },
   {

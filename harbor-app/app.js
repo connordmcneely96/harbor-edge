@@ -9,11 +9,17 @@ import { createFiles, parseFilesHash } from "./files.js";
 import { renderStation } from "./station.js";
 import { createCatalog } from "./catalog.js";
 import { createSprints } from "./sprints.js";
+import { percent, renderProgress } from "./progress.js";
+import { createSheet } from "./sheet.js";
+import { openFind } from "./find.js";
+import { startPwa } from "./pwa.js";
+import { createScene, heroWords, needsYou, sceneState } from "./scene.js";
 
 const CFG = (typeof window !== "undefined" && window.HARBOR) || {};
 const $ = (id) => document.getElementById(id);
 const STORE = "harbor-bridge-last";
-const READ = { video: "🎬 video", page: "📄 page", post: "𝕏 post", "note-only": "📝 note only", blocked: "📭 unread" };
+const PROGRESS = "harbor-progress-last";
+const READ = { video: "video read", page: "page read", post: "post read", "note-only": "your note only", blocked: "could not be read" };
 
 function set(id, text) { const el = $(id); if (el) { el.textContent = text; el.classList.remove("skel"); } }
 function hhmm(d) { return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; }
@@ -35,12 +41,16 @@ export function nextEvents(now = new Date()) {
 
 function tick() {
   const now = new Date();
-  set("clk", hhmm(now));
   const [first] = nextEvents(now);
   const days = Math.floor((first.at - now) / 86_400_000);
-  set("next", `NEXT · ${first.name.toUpperCase()} ${days >= 1 ? `IN ${days}D` : "AT " + hhmm(first.at)}`);
+  set("next", `${first.name} ${days >= 1 ? `in ${days} days` : "at " + hhmm(first.at)}`);
 }
 
+/** One stroke icon, drawn like the tab bar's. */
+function icon(d) {
+  const ns = "http://www.w3.org/2000/svg", s = document.createElementNS(ns, "svg"), p = document.createElementNS(ns, "path");
+  s.setAttribute("viewBox", "0 0 24 24"); s.setAttribute("aria-hidden", "true"); p.setAttribute("d", d); s.append(p); return s;
+}
 function row(list, { href, tag, tagClass, title, meta, chat }) {
   const li = document.createElement("li");
   const el = document.createElement(href ? "a" : "div");
@@ -51,65 +61,64 @@ function row(list, { href, tag, tagClass, title, meta, chat }) {
   const m = document.createElement("span"); m.className = "meta";
   for (const part of meta.filter(Boolean)) { const s = document.createElement("span"); s.textContent = part; m.append(s); }
   el.append(t, h, m); li.append(el);
-  if (chat) { const c = document.createElement("a"); c.className = "row-chat"; c.href = chat; c.textContent = "💬 Open thread"; li.append(c); }
+  if (chat) { const c = document.createElement("a"); c.className = "row-chat"; c.href = chat; c.setAttribute("aria-label", `Open the thread: ${title}`); c.append(icon("M4 5h16v11H9l-5 4z")); li.append(c); }
   list.append(li);
 }
 function empty(list, text) { const li = document.createElement("li"); li.className = "empty"; li.textContent = text; list.append(li); }
 
-/** The apps row: opens each app in its own window, since each keeps its own sign-in. https addresses only. */
+/** Your apps: each opens in its own window, since each keeps its own sign-in. https addresses only. */
 function renderApps(apps) {
   const nav = $("apps"); if (!nav) return;
   const ok = (Array.isArray(apps) ? apps : []).filter((a) => a?.name && /^https:\/\//.test(a.url || ""));
   nav.replaceChildren(...ok.map((a) => {
     const link = document.createElement("a");
-    link.className = "glass gcell app-link"; link.href = a.url; link.target = "_blank"; link.rel = "noopener";
-    const name = document.createElement("div"); name.className = "val"; name.textContent = a.name;
-    const what = document.createElement("div"); what.className = "app-what"; what.textContent = a.what || "";
-    link.append(name, what);
+    link.className = "app-link"; link.href = a.url; link.target = "_blank"; link.rel = "noopener";
+    const name = document.createElement("b"); name.textContent = a.name;
+    const what = document.createElement("span"); what.className = "app-what"; what.textContent = a.what || "";
+    link.append(name, what, icon("M7 17L17 7M9 7h8v8"));
     return link;
   }));
-  nav.hidden = !ok.length;
+  $("apps-wrap").hidden = !ok.length;
 }
 
-export function render(d, { stale = false } = {}) {
+let scene = null, progress = null, allDecide = false, shown = {};
+/** The top of the Bridge: what needs you, in words, and the harbor drawn from the same numbers. */
+function renderHero(d) {
+  const w = heroWords(d);
+  set("hero-line", w.head); set("hero-sub", w.sub);
+  const go = $("hero-go"); go.hidden = !w.go; if (w.go) { go.textContent = w.go.label; go.dataset.to = w.go.to; }
+  const s = sceneState(d, progress), t = $("tide");
+  scene?.set(s);
+  t.hidden = s.tide == null;
+  if (s.tide != null) t.textContent = `High water: ${percent(progress.groups.find((g) => g.key === "harbor"))} of the Harbor MVP built${s.boats ? `. ${s.boats === 1 ? "One boat" : `${s.boats} boats`} out: ${s.boats === 1 ? "a build" : "builds"} under way` : ""}`;
+}
+
+let bridge = null; // the last Bridge answer, for Find
+export function render(d, { stale = false, updating = false } = {}) {
+  bridge = d; shown = { stale, updating };
   for (const id of ["online", "b-online"]) {
     const online = $(id); if (!online) continue;
-    online.className = `online ${stale ? "off" : "on"}`;
-    online.querySelector("span").textContent = stale ? "OFFLINE" : d.paused ? "PAUSED" : "ONLINE";
+    online.className = `online ${updating ? "" : stale ? "off" : "on"}`;
+    online.querySelector("span").textContent = updating ? "Updating" : stale ? "Offline" : d.paused ? "Paused" : "Online";
   }
 
+  renderHero(d);
   const live = /^🟢/.test(d.deploy?.line || "");
   const notLive = /^📌/.test(d.deploy?.line || "") ? ((d.deploy.line.split(": ")[1] || "").split(". Run")[0].split(" · ").length) : 0;
-  set("m-deploy", d.deploy?.at ? hhmm(new Date(d.deploy.at)) : "—");
-  set("m-deploy-s", live ? "all live" : notLive ? `${notLive} not live` : d.deploy?.line ? "check" : " ");
+  set("m-deploy", d.deploy?.at ? `${hhmm(new Date(d.deploy.at))}${live ? ", all live" : notLive ? `, ${notLive} merged since` : ""}` : "—");
   const eng = d.lanes?.engine, ui = d.lanes?.ui;
-  const runs = eng == null && ui == null ? null : (eng || 0) + (ui || 0);
-  set("m-runs", runs == null ? "—" : String(runs));
-  set("m-runs-s", runs == null ? " " : "building");
-  set("m-spend", money(d.spend?.usd));
+  set("m-spend", d.spend ? `${money(d.spend.usd)} of ${money(d.spend.cap)}` : "—");
   $("m-spend-bar").style.width = d.spend?.cap ? `${Math.min(100, (100 * d.spend.usd) / d.spend.cap).toFixed(0)}%` : "0";
-  set("m-review", d.review?.open == null ? "—" : String(d.review.open)); // null = Harbor can't see open PRs (8 Nov)
-  set("m-review-s", d.review ? `${d.review.mergedToday} merged today` : " ");
+  set("m-review", d.review?.open == null ? "—" : `${d.review.open} open, ${d.review.mergedToday} merged today`); // null = Harbor can't see open PRs (8 Nov)
 
   renderApps(d.apps);
 
-  const [first, second] = nextEvents();
-  set("n-cal-v", first.name);
-  set("n-cal-s", `${hhmm(first.at)} · then ${second.name.toLowerCase()}`);
-  const toDecide = (d.queue?.cards || 0) + (d.queue?.specs || 0);
-  set("n-task-v", d.queue ? (toDecide ? `${toDecide} to decide` : "Queue clear ✅") : "—");
-  set("n-task-s", d.queue ? `${d.queue.queued} queued for a lane` : " ");
-  set("n-ana-v", d.spend ? `${money(d.spend.usd)} / ${money(d.spend.cap)}` : "—");
-  set("n-ana-s", "AI spend this week");
+  const toDecide = needsYou(d).decide;
   const b = d.building || [];
-  const fails = d.builds?.failed || 0, stuck = d.builds?.blocked || 0;
-  const working = b.filter((x) => !x.failed && !x.blocked).length;
-  set("n-flow-v", fails ? `⚠ ${fails} failed` : stuck ? `⏸ ${stuck} need${stuck === 1 ? "s" : ""} you` : working ? `🛠 ${working} in flight` : "Nothing building");
-  set("n-flow-s", b[0] ? `${b[0].id} · ${b[0].lane || "engine"}` : d.queue?.queued ? `${d.queue.queued} waiting` : " ");
 
-  set("g-queue", d.queue ? `${d.queue.cards + d.queue.specs} waiting` : "—");
-  set("g-lanes", d.lanes ? `E ${eng ?? "?"}/${d.lanes.limit} · U ${ui ?? "?"}/${d.lanes.limit}` : "—");
-  set("g-alerts", d.paused ? "⏸ Paused" : d.alerts?.channels?.length ? d.alerts.channels.join(" + ") : "Off");
+  set("g-queue", d.queue ? d.queue.queued ? `${d.queue.queued} waiting for a builder` : "None" : "—");
+  set("g-lanes", d.lanes ? `${eng ?? "?"} of ${d.lanes.limit} on engine, ${ui ?? "?"} of ${d.lanes.limit} on screens` : "—");
+  set("g-alerts", d.paused ? "Paused" : d.alerts?.channels?.length ? d.alerts.channels.join(" and ") : "Off");
 
   const dl = $("decide-rows"); dl.replaceChildren();
   for (const x of d.decide || []) {
@@ -118,21 +127,25 @@ export function render(d, { stale = false } = {}) {
       href: x.link ? `#/r${x.link}` : null,
       chat: chatHref(x.link),
       // Earlier work from the same link is shown as context, not as a reason to skip (Connor, 8 Nov: keep the Postman card).
-      tag: x.kind === "spec" ? "SPEC" : x.priority || "CARD",
+      tag: x.kind === "spec" ? "Spec" : x.priority || "Card",
       tagClass: x.kind === "spec" ? "spec" : x.priority,
       title: x.title || "(untitled)",
-      meta: [x.id, x.lane ? `${x.lane} lane` : "", x.session || "", x.shipped ? `↻ part built in ${x.shipped.repo} #${x.shipped.pr}` : READ[x.read] || "", waitedLine(x.since)],
+      meta: [x.id, x.lane ? `${x.lane} lane` : "", x.session || "", x.shipped ? `part built in ${x.shipped.repo} #${x.shipped.pr}` : READ[x.read] || "", waitedLine(x.since)],
     });
   }
-  if (!dl.children.length) empty(dl, "Queue clear ✅ Nothing waiting on you.");
+  if (!dl.children.length) empty(dl, "Queue clear. Nothing waiting on you.");
+
+  const KEEP = 4, extra = dl.children.length - KEEP, more = $("decide-more");
+  more.hidden = extra <= 0; more.textContent = allDecide ? "Show fewer" : `Show all ${dl.children.length}`;
+  [...dl.children].forEach((li, i) => { li.hidden = !allDecide && i >= KEEP && extra > 0; });
 
   const bl = $("building-rows"); bl.replaceChildren();
   for (const x of b) {
-    row(bl, { href: x.failed ? x.failed.job || x.issue : x.blocked ? x.issue || buildHref(x) : buildHref(x), tag: x.failed ? "⚠ FAILED" : x.blocked ? "⏸ NEEDS YOU" : x.pull ? "REVIEW" : "🛠", tagClass: x.failed ? "fail" : x.blocked ? "blocked" : x.pull ? "open" : "", title: x.title, meta: [x.id, x.lane ? `${x.lane} lane` : "", x.failed ? failLine(x.failed) : x.blocked ? blockedLine(x.blocked) : ""], chat: chatHref(x.link) });
+    row(bl, { href: x.failed ? x.failed.job || x.issue : x.blocked ? x.issue || buildHref(x) : buildHref(x), tag: x.failed ? "Failed" : x.blocked ? "Needs you" : x.pull ? "In review" : "Building", tagClass: x.failed ? "fail" : x.blocked ? "blocked" : x.pull ? "open" : "", title: x.title, meta: [x.id, x.lane ? `${x.lane} lane` : "", x.failed ? failLine(x.failed) : x.blocked ? blockedLine(x.blocked) : ""], chat: chatHref(x.link) });
   }
   if (!bl.children.length) empty(bl, d.queue?.queued ? `Nothing building. ${d.queue.queued} queued for a lane.` : "Nothing building.");
   const pl = $("pull-rows"); pl.replaceChildren();
-  for (const p of d.pulls || []) row(pl, { href: p.url, tag: p.state.toUpperCase(), tagClass: p.state, title: `${p.repo} #${p.pr}`, meta: [ago(p.at)] });
+  for (const p of d.pulls || []) row(pl, { href: p.url, tag: p.state[0].toUpperCase() + p.state.slice(1), tagClass: p.state, title: `${p.repo} #${p.pr}`, meta: [ago(p.at)] });
   if (!pl.children.length) empty(pl, "No pull requests yet.");
 
   const sl = $("spend-rows"); sl.replaceChildren();
@@ -140,12 +153,13 @@ export function render(d, { stale = false } = {}) {
     row(sl, { tag: `${Math.round(s.cap ? (100 * s.usd) / s.cap : 0)}%`, title: agent, meta: [`${money(s.usd)} of ${money(s.cap)}`, `${s.calls} calls`] });
   }
   if (!sl.children.length) empty(sl, "No AI spend recorded this week.");
-  set("deploy-line", d.deploy?.line || "");
+  set("deploy-line", live ? "" : d.deploy?.line || ""); // the Status list already says it is all live
   set("github-line", d.github?.line || "");
   set("sprints-line", d.sprints?.line || "");
-  set("asof", `${stale ? "Offline · " : ""}as of ${hhmm(new Date(d.at))}${d.you ? ` · ${d.you}` : ""}`);
+  set("asof", `${updating ? "Updating · " : stale ? "Offline · " : ""}as of ${hhmm(new Date(d.at))}${d.you ? ` · ${d.you}` : ""}`);
   $("app").setAttribute("aria-busy", "false");
   renderBuilds(d, { stale });
+  if (!stale) navigator.setAppBadge?.(toDecide).catch(() => {}); // the app icon, where the system shows a count
 }
 
 // ── Builds (638R): pre-approved work as a board. On a phone the columns swipe; the stage chips follow. ────────
@@ -210,7 +224,7 @@ function renderBuilds(d, { stale = false } = {}) {
   const empties = {
     onDeck: "Nothing on deck. ✅ a card in #team to line one up.",
     building: "No agent is building right now.",
-    review: "No PRs waiting on review. 🎉",
+    review: "No PRs waiting on review.",
     shipped: "Nothing merged this week yet. The first one lights an anchor.",
   };
   for (const col of COLS) {
@@ -220,7 +234,7 @@ function renderBuilds(d, { stale = false } = {}) {
     for (const x of items) {
       const f = col === "building" && x.failed;
       const bk = col === "building" && !f && x.blocked;
-      row(list, { href: f ? x.failed.job || x.issue || buildHref(x) : bk ? x.issue || buildHref(x) : buildHref(x), tag: f ? "⚠ FAILED" : bk ? "⏸ NEEDS YOU" : x.priority || "CARD", tagClass: f ? "fail" : bk ? "blocked" : col === "shipped" ? "merged" : x.priority, title: x.title || "(untitled)", meta: buildMeta(x, col), chat: chatHref(x.link) });
+      row(list, { href: f ? x.failed.job || x.issue || buildHref(x) : bk ? x.issue || buildHref(x) : buildHref(x), tag: f ? "Failed" : bk ? "Needs you" : x.priority || "Card", tagClass: f ? "fail" : bk ? "blocked" : col === "shipped" ? "merged" : x.priority, title: x.title || "(untitled)", meta: buildMeta(x, col), chat: chatHref(x.link) });
       list.lastElementChild.firstElementChild.classList.add(`s-${col}`);
     }
     // Without PR access Harbor can't see open PRs: say so instead of a cheerful "nothing waiting" (8 Nov).
@@ -230,7 +244,7 @@ function renderBuilds(d, { stale = false } = {}) {
   const week = b ? b.shippedWeek : null;
   set("b-week", week == null ? "—" : String(week));
   const anchors = $("b-anchors"); anchors.replaceChildren();
-  for (let i = 0; i < Math.min(week || 0, 10); i++) { const li = document.createElement("li"); li.textContent = "⚓"; anchors.append(li); }
+  for (let i = 0; i < Math.min(week || 0, 10); i++) { const li = document.createElement("li"); li.append(icon("M12 8v12M5 13c0 4 3 7 7 7s7-3 7-7M9 11h6M12 8a2.2 2.2 0 1 0 0-4.4A2.2 2.2 0 0 0 12 8")); anchors.append(li); }
   let seen = null;
   try { const v = localStorage.getItem(SEEN); seen = v == null ? null : Number(v); } catch { /* storage off */ }
   const fresh = week == null || stale ? "" : newSince(week, seen);
@@ -247,8 +261,8 @@ function renderBuilds(d, { stale = false } = {}) {
   const alertRow = $("b-alert");
   if (alertRow) {
     const lines = [
-      failed ? `⚠ ${failed} build${failed === 1 ? "" : "s"} failed. Tap a red card for the log; comment @claude on its issue to retry.` : "",
-      blocked ? `⏸ ${blocked} build${blocked === 1 ? "" : "s"} stopped and need${blocked === 1 ? "s" : ""} you. Tap the amber card, read the builder's note, then comment @claude to retry or close the issue.` : "",
+      failed ? `${failed} build${failed === 1 ? "" : "s"} failed. Tap a red card for the log; comment @claude on its issue to retry.` : "",
+      blocked ? `${blocked} build${blocked === 1 ? "" : "s"} stopped and need${blocked === 1 ? "s" : ""} you. Tap the amber card, read the builder's note, then comment @claude to retry or close the issue.` : "",
       d.github?.line || "",
     ].filter(Boolean);
     alertRow.hidden = !lines.length;
@@ -284,7 +298,7 @@ function wireBoard() {
 // ── Harbor shell (638O): Bridge is native; the other tabs show Rowboat's own screens in the frame. ──────────
 export const TABS = ["bridge", "builds", "spaces", "activity", "agents", "browse"];
 const NATIVE = { bridge: "app", builds: "builds", chat: "chat", files: "files", catalog: "catalog", sprints: "sprints" };
-let chat = null, files = null, catalog = null, sprints = null, lastChat = null;
+let chat = null, files = null, catalog = null, sprints = null, lastChat = null, sheet = null;
 
 /** "#/activity" → { tab, path }. Only paths inside this org are ever framed; anything else falls back to the Bridge. */
 export function resolveRoute(hash, org) {
@@ -305,6 +319,25 @@ export function resolveRoute(hash, org) {
   return { tab: "bridge", path: null };
 }
 
+/** Which way a screen change should move: deeper or to the right is forward. Same place: none. */
+export function direction(from, to) {
+  const at = (h) => { const p = (h || "#/bridge").replace(/^#\/?/, "").split("/")[0] || "bridge"; return { bridge: 0, builds: 10, sprints: 11, chat: 15, files: 16, spaces: 20, r: 20, activity: 30, agents: 40, catalog: 41 }[p] ?? 0; };
+  return from === to ? null : at(to) === at(from) ? null : at(to) > at(from) ? "forward" : "back";
+}
+
+let here = null; const scrolls = new Map();
+/** Changes screen with a short slide where the browser can (view transitions), at once where it can't or motion is off. */
+function go() {
+  if (here !== null && location.hash && !location.hash.startsWith("#/")) return; // a jump inside the page, not a screen
+  const to = location.hash || "#/bridge", way = here === null ? null : direction(here, to);
+  if (here !== null) scrolls.set(here, scrollY);
+  here = to; sheet?.close();
+  const swap = () => { route(); if (!/^#\/(chat|files)\//.test(to)) scrollTo(0, scrolls.get(to) ?? 0); };
+  if (!way || !document.startViewTransition || document.hidden || matchMedia("(prefers-reduced-motion: reduce)").matches) return swap();
+  document.documentElement.dataset.way = way;
+  document.startViewTransition(swap).finished.catch(() => {}).finally(() => { delete document.documentElement.dataset.way; });
+}
+
 function route() {
   const thread = parseChatHash(location.hash);
   const filesView = !thread ? parseFilesHash(location.hash) : null;
@@ -320,11 +353,10 @@ function route() {
       files.open(filesView.space, back);
     } else files.close();
   }
-  if (catalog) { if (catalogView) { scrollTo(0, 0); catalog.open(); } else catalog.close(); }
-  if (sprints) { if (sprintsView) { scrollTo(0, 0); sprints.open(); } else sprints.close(); }
+  if (catalog) { if (catalogView) { catalog.open(); } else catalog.close(); }
+  if (sprints) { if (sprintsView) { sprints.open(); } else sprints.close(); }
   const lit = tab === "catalog" ? "agents" : tab === "sprints" ? "builds" : tab; // opened from Agents and Builds: no tabs of their own
   $("catalog-link").hidden = tab !== "agents";
-  $("sprints-link").hidden = tab !== "builds";
   for (const a of document.querySelectorAll(".tabs a")) { if (a.dataset.tab === lit) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); }
   const frame = $("frame");
   for (const [t, id] of Object.entries(NATIVE)) $(id).hidden = t !== tab;
@@ -353,6 +385,37 @@ function retap(e) {
   if (path) { $("loadbar").hidden = false; frame.src = path; frame.dataset.path = path; }
 }
 
+/** Opens with the last numbers this browser saw, marked as updating, so the first screen is never blank. */
+function showLast() {
+  try {
+    const d = JSON.parse(localStorage.getItem(STORE) || "null"), p = JSON.parse(localStorage.getItem(PROGRESS) || "null");
+    if (Array.isArray(p?.groups)) progress = p;
+    if (d) render(d, { stale: true, updating: true });
+    if (Array.isArray(p?.groups)) renderProgress(p, { card: $("progress-card"), line: $("progress-line") });
+  } catch { /* nothing kept, or an old shape: the live read fills the page */ }
+}
+
+/** The progress graphs (294): their own small read, so a slow GitHub never holds up the Bridge. Last good copy when offline. */
+let progressAt = 0;
+async function loadProgress() {
+  if (!CFG.api || Date.now() - progressAt < 60_000) return;
+  progressAt = Date.now();
+  const show = (p, stale) => { progress = p; if (bridge) renderHero(bridge); renderProgress(p, { card: $("progress-card"), line: $("progress-line"), stale }); };
+  try {
+    const res = await fetch(`${CFG.api}/api/v1/sprints/progress`, { credentials: "include", headers: { accept: "application/json" } });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const p = await res.json();
+    if (!Array.isArray(p.groups)) throw new Error("not a progress answer");
+    try { localStorage.setItem(PROGRESS, JSON.stringify(p)); } catch { /* storage off: fine */ }
+    show(p, false);
+  } catch {
+    progressAt = 0; // try again on the next refresh
+    let last = null;
+    try { last = JSON.parse(localStorage.getItem(PROGRESS) || "null"); } catch { /* none */ }
+    show(last, !!last);
+  }
+}
+
 async function load() {
   if (!CFG.api) { set("asof", "Harbor app isn't configured (config.js)."); return; }
   try {
@@ -366,6 +429,7 @@ async function load() {
     $("gate").hidden = true;
     try { localStorage.setItem(STORE, JSON.stringify(d)); } catch { /* storage off: fine */ }
     render(d);
+    loadProgress(); // after the Bridge, so the sign-in is already sorted out
   } catch {
     let last = null;
     try { last = JSON.parse(localStorage.getItem(STORE) || "null"); } catch { /* none */ }
@@ -375,22 +439,30 @@ async function load() {
 }
 
 if (typeof document !== "undefined" && document.getElementById("app")) {
-  for (const id of ["m-deploy", "m-runs", "m-spend", "m-review", "n-cal-v", "n-task-v", "n-ana-v", "n-flow-v"]) $(id)?.classList.add("skel");
+  for (const id of ["m-deploy", "m-spend", "m-review", "g-lanes", "g-queue", "g-alerts"]) $(id)?.classList.add("skel");
   if (CFG.org) $("classic").href = `/${CFG.org}`;
-  $("dock").addEventListener("submit", (e) => e.preventDefault());
-  $("orb").addEventListener("click", () => { const o = $("orb"); o.classList.add("live"); setTimeout(() => o.classList.remove("live"), 3300); });
+  scene = createScene($("sea"), { still: matchMedia("(prefers-reduced-motion: reduce)").matches });
+  $("hero-go").addEventListener("click", (e) => { const to = e.currentTarget.dataset.to; if (to.startsWith("#/")) location.hash = to; else $(to).scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" }); });
+  $("decide-more").addEventListener("click", () => { allDecide = !allDecide; if (bridge) render(bridge, shown); });
   tick(); setInterval(tick, 15_000);
   try { tuckRailOnPhone(innerWidth, localStorage); } catch { /* storage off: the rail just starts docked */ }
   wireBoard();
+  sheet = createSheet($("sheet"));
+  showLast();
   if (CFG.api && CFG.apex && CFG.org) {
     chat = createChat({ api: CFG.api, apex: CFG.apex, org: CFG.org, $ }); chat.init();
     files = createFiles({ api: CFG.api, apex: CFG.apex, org: CFG.org, $ }); files.init();
     catalog = createCatalog({ api: CFG.api, apex: CFG.apex, $ }); catalog.init();
-    sprints = createSprints({ api: CFG.api, apex: CFG.apex, $ }); sprints.init();
+    sprints = createSprints({ api: CFG.api, apex: CFG.apex, $, sheet }); sprints.init();
   }
   document.querySelector(".tabs").addEventListener("click", retap);
+  for (const b of document.querySelectorAll("[data-find]")) b.addEventListener("click", () => {
+    const find = openFind({ sheet, bridge: () => bridge, sprints: () => sprints?.data ?? null, showSprint: (s) => sprints.show(s) });
+    if (sprints && !sprints.data) sprints.ready().then(() => find.draw());
+  });
+  startPwa();
   $("frame").addEventListener("load", () => { $("loadbar").hidden = true; });
-  addEventListener("hashchange", route);
-  route(); setInterval(() => { if (!$("app").hidden || !$("builds").hidden) load(); }, 30_000);
+  addEventListener("hashchange", go);
+  go(); setInterval(() => { if (!$("app").hidden || !$("builds").hidden) load(); }, 30_000);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });
 }

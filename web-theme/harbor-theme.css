@@ -5,8 +5,8 @@
  * so it overrides Rowboat's colour tokens without touching Rowboat's source (pinned by ROWBOAT_REF).
  * Every colour comes from the Harbor brand kit. Night is the default (harbor-night.js); Day follows the same tokens.
  *
- *   Night  ground #0b1822 · surface #12232f · raised #1a3040 · ink #eaf2f2 · muted #9db3bc
- *          line #2a4352 · line-strong #5a7686 · brand (Sea Glass) #5fc4ae · signal #ff7a45 · lamp #f7c948
+ *   Night  ground #08141d · surface #0f1e29 · raised #172b39 · ink #eaf2f2 · muted #9db3bc
+ *          line #223947 · line-strong #5a7686 · brand (Sea Glass) #5fc4ae · signal #ff7a45 · lamp #f7c948
  *          tide #5aa6db · danger #ff8a8a
  *   Day    ground #f2f6f7 · surface #ffffff · raised #e6eef0 · ink #0e1d27 · muted #4a6270
  *          line #c9d7dc · line-strong #7d929c · brand #0f7262 · signal #c24a16 · lamp #e0a100
@@ -16,7 +16,9 @@
  * Contrast (WCAG AA, checked in test/web-theme.test.mjs): ink, muted, brand, tide and signal are all at least
  * 4.5:1 on ground and surface in both themes; text on a brand fill uses ground.
  */
-@import url("https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@600;800&family=Instrument+Sans:wght@400;500;600&family=Azeret+Mono:wght@400;500&display=swap");
+@font-face{font-family:"Instrument Sans";src:url("/harbor/instrument-sans.woff2") format("woff2");font-weight:400 700;font-display:swap}
+@font-face{font-family:"Big Shoulders Display";src:url("/harbor/big-shoulders.woff2") format("woff2");font-weight:100 900;font-display:swap}
+@font-face{font-family:"Azeret Mono";src:url("/harbor/azeret-mono.woff2") format("woff2");font-weight:100 900;font-display:swap}
 
 html:root {
   --harbor-ground: #f2f6f7; --harbor-surface: #ffffff; --harbor-raised: #e6eef0; --harbor-ink: #0e1d27; --harbor-muted: #4a6270;
@@ -28,9 +30,9 @@ html:root {
   --font-mono: "Azeret Mono", ui-monospace, Menlo, monospace;
 }
 html.dark {
-  --harbor-ground: #0b1822; --harbor-surface: #12232f; --harbor-raised: #1a3040; --harbor-ink: #eaf2f2; --harbor-muted: #9db3bc;
-  --harbor-line: #2a4352; --harbor-line-strong: #5a7686; --harbor-brand: #5fc4ae; --harbor-signal: #ff7a45; --harbor-lamp: #f7c948;
-  --harbor-tide: #5aa6db; --harbor-danger: #ff8a8a; --harbor-panel: #08131b;
+  --harbor-ground: #08141d; --harbor-surface: #0f1e29; --harbor-raised: #172b39; --harbor-ink: #eaf2f2; --harbor-muted: #9db3bc;
+  --harbor-line: #223947; --harbor-line-strong: #5a7686; --harbor-brand: #5fc4ae; --harbor-signal: #ff7a45; --harbor-lamp: #f7c948;
+  --harbor-tide: #5aa6db; --harbor-danger: #ff8a8a; --harbor-panel: #060f16;
 }
 
 /* Rowboat's tokens, mapped onto Harbor's. Same names in both themes; the values above switch. */

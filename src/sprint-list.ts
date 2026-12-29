@@ -11,7 +11,7 @@ export const SPRINT_LIST_PATH = "plans/sprint-list.json";
 export const SPRINT_LIST_TTL = 5 * 60_000;
 
 export interface SprintEntry { id: string; title: string; group: string; section: string; status: string; [k: string]: unknown }
-export interface SprintList { asOf: string; groups: [string, string][]; sprints: SprintEntry[] }
+export interface SprintList { asOf: string; seenAt?: string; groups: [string, string][]; sprints: SprintEntry[] }
 export interface SprintBuild { number: number; url: string; state: "ready" | "building" | "waiting" | "merged" | "closed"; at: string }
 export interface SprintApproval { by: string; at: string; title: string }
 
@@ -26,7 +26,7 @@ export function parseSprintList(text: string): SprintList {
     if (seen.has(s.id)) throw new Error(`two sprints share the ID ${s.id}`);
     seen.add(s.id);
   }
-  return { asOf: String(d.asOf ?? ""), groups: d.groups, sprints: d.sprints };
+  return { asOf: String(d.asOf ?? ""), ...(typeof d.seenAt === "string" && Number.isFinite(Date.parse(d.seenAt)) ? { seenAt: d.seenAt } : {}), groups: d.groups, sprints: d.sprints };
 }
 
 type Issue = { number?: number; title?: string; html_url?: string; state?: string; state_reason?: string | null; created_at?: string; labels?: ({ name?: string } | string)[]; pull_request?: unknown };
@@ -51,6 +51,7 @@ export function buildsByRunway(issues: unknown): Record<string, SprintBuild[]> {
 /** Done, set aside, or already open as a build: nothing to approve. */
 export function whyNotApprovable(s: SprintEntry, builds: SprintBuild[] | undefined): string | null {
   if (s.status === "done") return "It's done already.";
+  if (s.status === "built") return "It's built already. If it doesn't work, say so in #team.";
   if (s.status === "skip") return "The plan set this one aside. Ask Claude to bring it back first.";
   const open = (builds ?? []).find((b) => b.state === "building" || b.state === "ready" || b.state === "waiting");
   return open ? `Build #${open.number} is already open for it.` : null;
@@ -67,4 +68,89 @@ export function approvedLine(approved: Record<string, SprintApproval>): string {
   if (!all.length) return "Sprints approved in Harbor: none waiting.";
   const some = all.slice(0, 10).map(([id, a]) => `${id} (${a.by}, ${a.at.slice(0, 10)})`).join(", ");
   return `✅ Sprints approved in Harbor, waiting for a build: ${some}${all.length > 10 ? ` and ${all.length - 10} more` : ""}.`;
+}
+
+// ── the map follows GitHub (runway 294 / 649L) ──────────────────────────────
+
+/** Where a sprint stands. done = a person saw it work. built = merged, not yet seen working. left = nothing merged. */
+export type SprintState = "done" | "built" | "part" | "review" | "building" | "todo" | "hold" | "skip";
+export interface SprintPull { number: number; url: string; state: "open" | "merged"; at: string; part: boolean; repo: string }
+type Pull = { number?: number; title?: string; html_url?: string; state?: string; draft?: boolean; merged_at?: string | null; created_at?: string };
+
+/** Pull requests by sprint number, from titles such as "Loop limit (runway 268, part 1)". A closed, unmerged one says nothing. */
+export function pullsByRunway(repo: string, pulls: unknown): Record<string, SprintPull[]> {
+  const out: Record<string, SprintPull[]> = {};
+  for (const p of (Array.isArray(pulls) ? pulls : []) as Pull[]) {
+    if (!p || typeof p.number !== "number" || (p.state !== "open" && !p.merged_at)) continue;
+    const m = String(p.title ?? "").match(/\(runway ([^)]*)\)/i);
+    if (!m) continue;
+    const part = /\bpart \d|\bslice\b/i.test(String(p.title));
+    for (const n of new Set(m[1]!.replace(/part \d+/gi, "").match(/\b\d+[a-z]?\b/g) ?? []))
+      (out[n] ??= []).push({ number: p.number, url: String(p.html_url ?? ""), state: p.merged_at ? "merged" : "open", at: String(p.merged_at ?? p.created_at ?? ""), part, repo });
+  }
+  return out;
+}
+
+/**
+ * The state now: a person's own "I saw it work" first, then what GitHub shows, then the plan. A merge counts only when it is
+ * newer than the plan's last check (`seenAt`), and never makes a sprint "done": only a person does that.
+ */
+export function stateNow(s: SprintEntry, now: { seenAt?: string; builds?: SprintBuild[]; pulls?: SprintPull[]; confirmed?: boolean }): SprintState {
+  const plan = s.status as SprintState;
+  if (now.confirmed || plan === "done") return "done";
+  if (plan === "skip") return "skip";
+  if ((now.pulls ?? []).some((p) => p.state === "open")) return "review";
+  if ((now.builds ?? []).some((b) => b.state === "building" || b.state === "ready")) return "building";
+  const since = Date.parse(now.seenAt ?? "");
+  const merged = Number.isFinite(since) ? (now.pulls ?? []).filter((p) => p.state === "merged" && Date.parse(p.at) > since) : [];
+  if (merged.length && plan !== "built") return merged.every((p) => p.part) ? "part" : "built";
+  return plan;
+}
+
+export interface Tally { done: number; built: number; doing: number; left: number; total: number }
+/** Four piles a person can read at a glance. Work the plan set aside is in none of them, and not in the total. */
+export function tally(states: SprintState[]): Tally {
+  const t: Tally = { done: 0, built: 0, doing: 0, left: 0, total: 0 };
+  for (const s of states) {
+    if (s === "skip") continue;
+    t.total++;
+    if (s === "done") t.done++;
+    else if (s === "built") t.built++;
+    else if (s === "part" || s === "review" || s === "building") t.doing++;
+    else t.left++;
+  }
+  return t;
+}
+
+/** Merges a week, oldest first, Monday to Sunday (UTC); the last one is this week so far. */
+export function mergesByWeek(pulls: unknown[], now: number, weeks = 12): { start: string; merged: number }[] {
+  const DAY = 86_400_000, d = new Date(now);
+  const monday = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) - ((d.getUTCDay() + 6) % 7) * DAY;
+  const first = monday - (weeks - 1) * 7 * DAY;
+  const out = Array.from({ length: weeks }, (_, i) => ({ start: new Date(first + i * 7 * DAY).toISOString().slice(0, 10), merged: 0 }));
+  for (const p of pulls as Pull[]) {
+    const at = Date.parse(p?.merged_at ?? "");
+    const i = Math.floor((at - first) / (7 * DAY));
+    if (at >= first && at <= now && out[i]) out[i]!.merged++;
+  }
+  return out;
+}
+
+/** What Harbor last read: the list, and GitHub's side of it. Null means GitHub could not be read. */
+export interface SprintSource { at: number; list: SprintList; builds: Record<string, SprintBuild[]> | null; pulls: Record<string, SprintPull[]> | null; weeks: SprintProgress["weeks"] }
+export interface SprintProgress { groups: (Tally & { key: string; name: string; sections: (Tally & { name: string })[] })[]; weeks: { start: string; merged: number }[] | null }
+export function progressOf(list: SprintList, states: Record<string, SprintState>, weeks: SprintProgress["weeks"]): SprintProgress {
+  return {
+    groups: list.groups.map(([key, name]) => {
+      const mine = list.sprints.filter((s) => s.group === key), at = (x: SprintEntry[]) => tally(x.map((s) => states[s.id] ?? "todo"));
+      return { key, name, ...at(mine), sections: [...new Set(mine.map((s) => s.section))].map((sec) => ({ name: sec, ...at(mine.filter((s) => s.section === sec)) })) };
+    }),
+    weeks,
+  };
+}
+
+/** For status and the agents' room: what people saw working, so the plan can be brought up to date. */
+export function confirmedLine(confirmed: Record<string, SprintApproval>, list: SprintList | null): string {
+  const open = Object.entries(confirmed).filter(([id]) => list?.sprints.find((s) => s.id === id)?.status !== "done");
+  return open.length ? `Seen working, plan to update: ${open.slice(0, 20).map(([id, a]) => `${id} (${a.by}, ${a.at.slice(0, 10)})`).join(", ")}${open.length > 20 ? ` and ${open.length - 20} more` : ""}.` : "";
 }
