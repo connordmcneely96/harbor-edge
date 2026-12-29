@@ -196,6 +196,26 @@
   <div id="catalog-list"></div>
 </main>
 
+<main class="screen" id="sprints" hidden aria-labelledby="h-sprints">
+  <header class="glass chat-head">
+    <a class="btn-ghost" href="#/builds">Back</a>
+    <h1 id="h-sprints">Sprints</h1>
+  </header>
+  <p class="hint">Every sprint in the plans. Tap one to see what it does. Approve puts it next for Claude, who files the build. Nothing starts by itself.</p>
+  <div class="chips" id="sprints-groups" role="group" aria-label="Which plan"></div>
+  <label class="sr" for="sprints-search">Search sprints</label>
+  <input class="catalog-search" id="sprints-search" type="search" placeholder="Search by number or words" autocomplete="off">
+  <div class="chips" id="sprints-show" role="group" aria-label="Which sprints">
+    <button class="chip" type="button" data-show="open" aria-pressed="true">To do</button>
+    <button class="chip" type="button" data-show="atlas" aria-pressed="false">From the Atlas</button>
+    <button class="chip" type="button" data-show="approved" aria-pressed="false">Next up</button>
+    <button class="chip" type="button" data-show="all" aria-pressed="false">All</button>
+  </div>
+  <p class="hint" id="sprints-status" role="status"></p>
+  <div id="sprints-list"></div>
+</main>
+
+<a class="catalog-link" id="sprints-link" href="#/sprints" hidden>All sprints</a>
 <a class="catalog-link" id="catalog-link" href="#/catalog" hidden>Tool catalog</a>
 
 <div class="gate" id="gate" hidden>
