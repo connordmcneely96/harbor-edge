@@ -1,0 +1,83 @@
+---
+version: alpha
+name: Harbor Night
+description: A phone-first control room for two people. Calm surfaces, plain words, colour only where it means something.
+colors:
+  ground: "#08141d"
+  surface: "#0f1e29"
+  raised: "#172b39"
+  ink: "#eaf2f2"
+  muted: "#9db3bc"
+  line: "#223947"
+  line-strong: "#5a7686"
+  signal: "#ff7a45"
+  on-signal: "#1a0e08"
+  brand: "#5fc4ae"
+  lamp: "#f7c948"
+  danger: "#ff8a8a"
+  graph-done: "#2ba58c"
+  graph-built: "#3987d5"
+  graph-doing: "#c98a12"
+  graph-left: "#2c4555"
+typography:
+  screen-title: { fontFamily: Big Shoulders Display, fontSize: 24px, fontWeight: 800 }
+  number: { fontFamily: Big Shoulders Display, fontSize: 30px, fontWeight: 800 }
+  heading: { fontFamily: Instrument Sans, fontSize: 20px, fontWeight: 600 }
+  body: { fontFamily: Instrument Sans, fontSize: 16px, fontWeight: 400 }
+  label: { fontFamily: Instrument Sans, fontSize: 13px, fontWeight: 500 }
+  id: { fontFamily: Azeret Mono, fontSize: 13px, fontWeight: 500 }
+rounded: { control: 10px, card: 16px }
+spacing: { gap: 12px, edge: 16px }
+motion:
+  press: { duration: 150ms, timingFunction: "cubic-bezier(.2,.8,.2,1)" }
+  graph: { duration: 500ms, timingFunction: "cubic-bezier(.2,.8,.2,1)" }
+---
+
+# Harbor's look
+
+For anyone, person or agent, who changes `harbor-app/`. The tokens live in `harbor-app/app.css`; keep the two in step. `AGENTS.md` wins over this file.
+
+## Overview
+
+Connor and Kurt open Harbor on a phone, often in the dark, to answer three questions: how far along are we, what needs me, what is moving. Each screen leads with one of them. The brand is a harbor at night: deep water, one orange signal light.
+
+## Colors
+
+- Three solid steps: `ground` behind, `surface` for cards, `raised` for what is selected. No blur, no glow. The bottom bar is the one exception, because content scrolls under it.
+- `signal` orange marks the one thing to tap. At most one per view.
+- Amber means waiting on a person. Red means failed. Teal means live.
+- Graph colours are for marks only. They pass a colour-blind check on `surface`. Text next to them stays `ink` or `muted`.
+
+## Typography
+
+- Big Shoulders Display for screen titles and headline numbers. Everything else is Instrument Sans.
+- Azeret Mono for sprint and tracker IDs only.
+- Sentence case. No all-caps labels. Nothing under 12px. Fields are 16px, or the phone zooms.
+- Numbers use tabular figures.
+
+## Layout
+
+- One column on a phone, 16px edges, 12px between cards. No card inside a card.
+- Five tabs, never six. A new screen opens from a tab that exists, with a full-width card people can see, not a floating button.
+
+## Graphs
+
+- Print the numbers with the bar. A colour never carries meaning alone.
+- Four piles, always in this order: Done, Built, In progress, Left. Done means a person saw it work.
+- Unknown is written as unknown. Never draw a guess, an estimate or a zero in its place.
+- Bars start at zero. Say how fresh the data is.
+
+## Motion
+
+- Press feedback is a 2% shrink. Graphs move when their numbers change. Nothing else moves by itself.
+- Everything stays still under reduced motion.
+
+## Do and don't
+
+- Do give every control 44px and an answer to the finger (`:active`). Put `:hover` behind `(hover:hover) and (pointer:fine)`.
+- Do write what happened and what to do next in an error.
+- Don't put a coloured bar down one side of a card. Tint the tag, or colour the whole border.
+- Don't use emoji as icons in new screens. Draw a 1.8 stroke SVG like the tab icons.
+- Don't cut off text people compare: numbers, names of apps, counts. Let it wrap.
+
+`npm test` checks the sizes, the hover rule, the side bars and the blur.

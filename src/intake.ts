@@ -66,7 +66,7 @@ import { promptHasNote, reuseKey, sqlReuseStore, withReuse, type ReuseStore } fr
 import { failureSignature, judge, loadThread, loopStatusLine, noteDone, noteFailure, stopLine, type LoopEvent, type LoopRole, type ThreadLoop } from "./loop-guard";
 import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
 import { craftRoute, scrapeRoute } from "./craft-anything";
-import { SPRINT_LIST_PATH, SPRINT_LIST_TTL, approvedLine, buildsByRunway, parseSprintList, stillWaiting, whyNotApprovable, type SprintApproval, type SprintBuild, type SprintList } from "./sprint-list";
+import { SPRINT_LIST_PATH, SPRINT_LIST_TTL, approvedLine, buildsByRunway, confirmedLine, mergesByWeek, parseSprintList, progressOf, pullsByRunway, stateNow, stillWaiting, whyNotApprovable, type SprintApproval, type SprintBuild, type SprintList, type SprintProgress, type SprintSource, type SprintState } from "./sprint-list";
 import { grokTemplatesRoute } from "./grok-bot-templates";
 import { grokbotFeedRoute } from "./fetch-grokbot-templates";
 import { nemotronRoutingRoute } from "./nemo-nemotron-routing";
@@ -2724,10 +2724,10 @@ export class IntakeBrain extends DurableObject<Env> {
 
   // ── the sprint list: every plan's sprints, opened and approved in Harbor (runway 293) ──
 
-  private sprintFile: { at: number; list: SprintList; builds: Record<string, SprintBuild[]> | null } | null = null;
+  private sprintFile: SprintSource | null = null;
 
   /** The list from the private repo and the train's issues. Kept a few minutes; a failed read keeps the last good list. */
-  private async sprintSource(): Promise<{ at: number; list: SprintList; builds: Record<string, SprintBuild[]> | null }> {
+  private async sprintSource(): Promise<SprintSource> {
     if (this.sprintFile && Date.now() - this.sprintFile.at < SPRINT_LIST_TTL) return this.sprintFile;
     try {
       const f = (await this.gh("GET", `/repos/${this.repo()}/contents/${SPRINT_LIST_PATH}`)) as { content?: string };
@@ -2738,11 +2738,46 @@ export class IntakeBrain extends DurableObject<Env> {
         if (!Array.isArray(got)) { builds = null; break; } // unknown is shown as unknown, never as "no builds"
         for (const [n, b] of Object.entries(buildsByRunway(got))) (builds[n] ??= []).push(...b);
       }
-      this.sprintFile = { at: Date.now(), list, builds };
+      const got = await this.recentPulls(12);
+      const pulls: SprintSource["pulls"] = got && {};
+      for (const [repo, rows] of got ?? []) for (const [n, p] of Object.entries(pullsByRunway(repo, rows))) (pulls![n] ??= []).push(...p);
+      this.sprintFile = { at: Date.now(), list, builds, pulls, weeks: got && mergesByWeek(got.flatMap(([, rows]) => rows), Date.now()) };
     } catch (err) {
       if (!this.sprintFile) throw err;
     }
     return this.sprintFile!;
+  }
+
+  /** Pull requests touched in the last weeks, per build repo. Null when a repo can't be read: a graph with a hole would lie. */
+  private async recentPulls(weeks: number): Promise<[string, unknown[]][] | null> {
+    const since = Date.now() - weeks * 7 * 86_400_000, out: [string, unknown[]][] = [];
+    for (const repo of this.buildRepos()) {
+      const rows: { updated_at?: string }[] = [];
+      for (let page = 1; page <= 10; page++) {
+        const got = (await this.gh("GET", `/repos/${repo}/pulls?state=all&sort=updated&direction=desc&per_page=100&page=${page}`).catch(() => null)) as { updated_at?: string }[] | null;
+        if (!Array.isArray(got)) return null;
+        rows.push(...got);
+        if (got.length < 100 || Date.parse(got[got.length - 1]!.updated_at ?? "") < since) break;
+      }
+      out.push([repo, rows]);
+    }
+    return out;
+  }
+
+  private async confirmedSprints(): Promise<Record<string, SprintApproval>> {
+    return (await this.ctx.storage.get<Record<string, SprintApproval>>("sprints:confirmed")) ?? {};
+  }
+
+  private async sprintStates(): Promise<{ states: Record<string, SprintState>; src: SprintSource; confirmed: Record<string, SprintApproval> }> {
+    const src = await this.sprintSource(), confirmed = await this.confirmedSprints();
+    const states = Object.fromEntries(src.list.sprints.map((s) => [s.id, stateNow(s, { seenAt: src.list.seenAt, builds: src.builds?.[s.id], pulls: src.pulls?.[s.id], confirmed: !!confirmed[s.id] })]));
+    return { states, src, confirmed };
+  }
+
+  /** For the progress card on the Bridge (294): counts only, no sprint text. */
+  async sprintProgress(): Promise<Record<string, unknown>> {
+    const { states, src } = await this.sprintStates();
+    return { at: new Date(src.at).toISOString(), github: src.builds !== null && src.pulls !== null, ...progressOf(src.list, states, src.weeks) };
   }
 
   private async approvedSprints(): Promise<Record<string, SprintApproval>> {
@@ -2750,15 +2785,38 @@ export class IntakeBrain extends DurableObject<Env> {
   }
 
   private async approvedSprintsLine(): Promise<string> {
-    const all = await this.approvedSprints();
-    if (!Object.keys(all).length) return approvedLine({});
-    return approvedLine(stillWaiting(all, (await this.sprintSource().catch(() => null))?.builds ?? null));
+    const all = await this.approvedSprints(), seen = await this.confirmedSprints();
+    if (!Object.keys(all).length && !Object.keys(seen).length) return approvedLine({});
+    const src = await this.sprintSource().catch(() => null);
+    return [approvedLine(stillWaiting(all, src?.builds ?? null)), confirmedLine(seen, src?.list ?? null)].filter(Boolean).join("\n");
   }
 
   /** For the Sprints screen. Null builds means GitHub's issues could not be read. */
   async sprintList(): Promise<Record<string, unknown>> {
-    const { list, builds } = await this.sprintSource();
-    return { ...list, builds, approved: stillWaiting(await this.approvedSprints(), builds) };
+    const { states, src, confirmed } = await this.sprintStates();
+    return {
+      ...src.list, states, builds: src.builds, pulls: src.pulls, confirmed, approved: stillWaiting(await this.approvedSprints(), src.builds),
+      at: new Date(src.at).toISOString(), progress: progressOf(src.list, states, src.weeks),
+    };
+  }
+
+  /** A person saw a built sprint work, or takes that back (294). This is the only way a sprint becomes done outside the plan. */
+  async confirmSprint(id: string, seen: boolean, memberId: string, name: string): Promise<{ status: number; ok: boolean; text: string }> {
+    const admins = this.env.HARBOR_ADMINS;
+    if (admins?.trim() && !isAdmin(admins, memberId, name)) return { status: 403, ok: false, text: `Only ${admins} can mark a sprint done.` };
+    const { states, src, confirmed } = await this.sprintStates();
+    const s = src.list.sprints.find((x) => x.id === id);
+    if (!s) return { status: 404, ok: false, text: "That sprint isn't in the list any more. Reload the page." };
+    if (seen) {
+      if (states[id] === "done") return { status: 200, ok: true, text: "It's marked done already." };
+      if (states[id] !== "built") return { status: 409, ok: false, text: "Only a sprint that is built can be marked done." };
+      confirmed[id] = { by: name || "someone", at: new Date().toISOString(), title: s.title.slice(0, 160) };
+    } else {
+      if (!confirmed[id]) return { status: 409, ok: false, text: "The plan itself says this one is done." };
+      delete confirmed[id];
+    }
+    await this.ctx.storage.put("sprints:confirmed", confirmed);
+    return { status: 200, ok: true, text: seen ? "Marked done." : "Taken back. It shows as built again." };
   }
 
   /** A person's yes to a sprint, or taking it back. Kept with who and when. It files and starts nothing. */
@@ -2775,7 +2833,7 @@ export class IntakeBrain extends DurableObject<Env> {
       return { status: 200, ok: true, text: "Taken back. It isn't approved now." };
     }
     if (stillWaiting(all, builds)[id]) return { status: 200, ok: true, text: `Already approved by ${all[id]!.by}.`, approval: all[id] };
-    const no = whyNotApprovable(s, builds?.[id]);
+    const no = whyNotApprovable({ ...s, status: (await this.sprintStates()).states[id] ?? s.status }, builds?.[id]);
     if (no) return { status: 409, ok: false, text: no };
     const approval = { by: name || "someone", at: new Date().toISOString(), title: s.title.slice(0, 160) };
     all[id] = approval;

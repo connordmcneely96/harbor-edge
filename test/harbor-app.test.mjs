@@ -14,7 +14,7 @@ describe("Harbor app install", () => {
     const dist = mkdtempSync(join(tmpdir(), "dist-"));
     const msg = installApp(dist, { APEX_DOMAIN: "spaces.example.com", AGENT_ORG: "lld-team" });
     assert.match(msg, /installed at \/harbor\//);
-    for (const f of ["index.html", "app.js", "chat.js", "files.js", "station.js", "catalog.js", "sprints.js", "session.js", "app.css", "manifest.webmanifest", "config.js"]) assert.ok(existsSync(join(dist, "harbor", f)), f);
+    for (const f of ["index.html", "app.js", "chat.js", "files.js", "station.js", "catalog.js", "sprints.js", "progress.js", "session.js", "app.css", "manifest.webmanifest", "config.js"]) assert.ok(existsSync(join(dist, "harbor", f)), f);
     assert.equal(readFileSync(join(dist, "harbor", "config.js"), "utf8"), 'window.HARBOR = {"api":"https://lld-team.spaces.example.com","apex":"https://spaces.example.com","org":"lld-team"};\n');
   });
   test("refuses odd config values", () => {
@@ -569,7 +569,7 @@ describe("Station-lite map (T14, runway 34)", () => {
         builds: { onDeck: [], building: [{ id: "H-9", lane: "engine" }], review: [], shipped: [{ id: "H-8", lane: "engine" }, { id: "H-7", lane: "engine" }] },
         seats: { seats: [{ id: "grok", ok: true, line: "Grok: nothing asked yet." }] },
       }, { stale: false });
-      assert.equal(byId.get("station-state").textContent, "PAUSED");
+      assert.equal(byId.get("station-state").textContent, "Paused");
       const svg = byId.get("station-map").children[0];
       assert.equal(svg.tag, "svg");
       assert.equal(svg.ns, "http://www.w3.org/2000/svg");
@@ -584,7 +584,7 @@ describe("Station-lite map (T14, runway 34)", () => {
       assert.equal(byId.get("station-note").hidden, true);
 
       renderStation({ builds: { onDeck: [], building: [], review: [], shipped: [] } }, { stale: true });
-      assert.equal(byId.get("station-state").textContent, "OFFLINE");
+      assert.equal(byId.get("station-state").textContent, "Offline");
     } finally {
       globalThis.document = prev;
     }
@@ -632,5 +632,20 @@ describe("Tool catalog screen (255)", () => {
     assert.match(js, /e\.kind === "mcp" && e\.switch/);
     assert.match(js, /on\.hidden = !shown/);
     assert.match(js, /off\.hidden = !e\.on/);
+  });
+});
+
+describe("DESIGN.md holds on every screen (295)", () => {
+  const css = readFileSync(new URL("../harbor-app/app.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  test("no HTML text under 12px, and fields are 16px so the phone doesn't zoom", () => {
+    const small = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(([, sel, body]) => !/^\s*\.st-/.test(sel) && [...body.matchAll(/(?:font|font-size):[^;]*?(\d+(?:\.\d+)?)px/g)].some((m) => Number(m[1]) < 12)).map((m) => m[1].trim());
+    assert.deepEqual(small, []);
+    for (const sel of [".dock input", ".chat-form textarea", ".catalog-search"]) assert.match(css, new RegExp(`${sel.replace(".", "\\.")}\\{[^}]*16px`), sel);
+  });
+  test("hover only where there is a mouse; no coloured bar down one side; blur on the tab bar alone", () => {
+    const touch = css.replace(/@media \(hover:hover\) and \(pointer:fine\)\{(?:[^{}]*\{[^{}]*\})*\}/g, "");
+    assert.doesNotMatch(touch, /:hover/);
+    assert.doesNotMatch(css, /border-left(-color|-width)?:/);
+    assert.deepEqual([...css.matchAll(/([^{}]+)\{[^{}]*[^-]backdrop-filter/g)].map((m) => m[1].trim()), [".tabs"]);
   });
 });

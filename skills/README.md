@@ -22,6 +22,7 @@ Pinned upstream skills under `.claude/skills/` (see that folder's README for pin
 | `implement-spec`, `tdd` | Builder method on an intake issue |
 | `code-review` | Advisory review only; never approve |
 | `pr` | PR body shape (pair with `harbor-ship` for this repo's checks) |
+| `frontend-design`, `emil-design-eng`, `mobile-native`, `break-ui`, `fix-layout-shift`, `make-interfaces-feel-better` | Any change to `harbor-app/`. Read `DESIGN.md` first; it wins |
 | `writing-for-agents` | Editing `AGENTS.md`, `CLAUDE.md`, or skills |
 
 ## MCP allowlist (same runway item)

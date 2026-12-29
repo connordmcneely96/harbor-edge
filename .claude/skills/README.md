@@ -96,3 +96,32 @@ The 9 Nov audit of shipped links found both sources are skill packs. In Nexus, #
 | `scrapling` | Scrapes pages with HTTP, stealth browsers, JS rendering and spiders; adaptive parsing | Fetching pages the plain fetch can't read; RAG source collection |
 
 Both skills run tools outside this repo (`npx -y api-anything`; Python `scrapling`). They are instructions only: the builder's allowed commands still decide what may run here, and api-anything's shared catalog is a third-party service.
+
+---
+
+# Vendored skills: the design pack from the Link Atlas (runway 295)
+
+The design skills and repos named in the Atlas were opened at their source on 29 Dec 2026 and read for licence, size and what they run. These six are instructions only. They are copied byte for byte, with their licence in each folder.
+
+| Skill | Source, pinned commit, licence | Use in Harbor |
+|---|---|---|
+| `frontend-design` | anthropics/skills `719bc4d`, Apache-2.0 | Choosing a direction for a new screen |
+| `emil-design-eng` | emilkowalski/skill `3ee2f06`, MIT | Deciding whether something should move, and how |
+| `mobile-native` | same | Making the app feel native on a phone |
+| `break-ui` | same | Trying long names, zeros and huge counts before a pull request |
+| `fix-layout-shift` | same | Screens that jump while they load |
+| `make-interfaces-feel-better` | jakubkrehel/make-interfaces-feel-better `9aa32c0`, MIT | The last pass on states, spacing and icons |
+
+Read, and not copied in:
+
+| Source | Licence | Why not |
+|---|---|---|
+| pbakaus/impeccable | Apache-2.0 | Its launcher downloads a program and runs it. Its written rules shaped `DESIGN.md` |
+| Nutlope/hallmark | MIT | 7 MB with scripts and an edit hook; made for marketing pages |
+| Leonxlnx/taste-skill | MIT | 122 MB. Its data-picture rules were used for the graphs |
+| nextlevelbuilder/ui-ux-pro-max-skill | MIT | 4 MB of style tables; overlaps with the six |
+| superdesigndev/superdesign-skill | MIT | Works on an outside canvas service |
+| cathrynlavery/diagram-design, wheresryan22/anatomy | MIT; see repo | For diagrams and figures, not app screens |
+| google-labs-code/design.md | Apache-2.0 | A file format, not a skill. `DESIGN.md` follows it |
+
+**Do not edit these folders.** `DESIGN.md` holds Harbor's own rules and wins over all of them.

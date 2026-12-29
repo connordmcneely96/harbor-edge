@@ -9,10 +9,12 @@ import { createFiles, parseFilesHash } from "./files.js";
 import { renderStation } from "./station.js";
 import { createCatalog } from "./catalog.js";
 import { createSprints } from "./sprints.js";
+import { renderProgress } from "./progress.js";
 
 const CFG = (typeof window !== "undefined" && window.HARBOR) || {};
 const $ = (id) => document.getElementById(id);
 const STORE = "harbor-bridge-last";
+const PROGRESS = "harbor-progress-last";
 const READ = { video: "🎬 video", page: "📄 page", post: "𝕏 post", "note-only": "📝 note only", blocked: "📭 unread" };
 
 function set(id, text) { const el = $(id); if (el) { el.textContent = text; el.classList.remove("skel"); } }
@@ -38,7 +40,7 @@ function tick() {
   set("clk", hhmm(now));
   const [first] = nextEvents(now);
   const days = Math.floor((first.at - now) / 86_400_000);
-  set("next", `NEXT · ${first.name.toUpperCase()} ${days >= 1 ? `IN ${days}D` : "AT " + hhmm(first.at)}`);
+  set("next", `${first.name} ${days >= 1 ? `in ${days} days` : "at " + hhmm(first.at)}`);
 }
 
 function row(list, { href, tag, tagClass, title, meta, chat }) {
@@ -51,7 +53,7 @@ function row(list, { href, tag, tagClass, title, meta, chat }) {
   const m = document.createElement("span"); m.className = "meta";
   for (const part of meta.filter(Boolean)) { const s = document.createElement("span"); s.textContent = part; m.append(s); }
   el.append(t, h, m); li.append(el);
-  if (chat) { const c = document.createElement("a"); c.className = "row-chat"; c.href = chat; c.textContent = "💬 Open thread"; li.append(c); }
+  if (chat) { const c = document.createElement("a"); c.className = "row-chat"; c.href = chat; c.textContent = "Open thread"; li.append(c); }
   list.append(li);
 }
 function empty(list, text) { const li = document.createElement("li"); li.className = "empty"; li.textContent = text; list.append(li); }
@@ -75,7 +77,7 @@ export function render(d, { stale = false } = {}) {
   for (const id of ["online", "b-online"]) {
     const online = $(id); if (!online) continue;
     online.className = `online ${stale ? "off" : "on"}`;
-    online.querySelector("span").textContent = stale ? "OFFLINE" : d.paused ? "PAUSED" : "ONLINE";
+    online.querySelector("span").textContent = stale ? "Offline" : d.paused ? "Paused" : "Online";
   }
 
   const live = /^🟢/.test(d.deploy?.line || "");
@@ -89,7 +91,7 @@ export function render(d, { stale = false } = {}) {
   set("m-spend", money(d.spend?.usd));
   $("m-spend-bar").style.width = d.spend?.cap ? `${Math.min(100, (100 * d.spend.usd) / d.spend.cap).toFixed(0)}%` : "0";
   set("m-review", d.review?.open == null ? "—" : String(d.review.open)); // null = Harbor can't see open PRs (8 Nov)
-  set("m-review-s", d.review ? `${d.review.mergedToday} merged today` : " ");
+  set("m-review-s", d.review ? `${d.review.mergedToday} in today` : " ");
 
   renderApps(d.apps);
 
@@ -97,19 +99,19 @@ export function render(d, { stale = false } = {}) {
   set("n-cal-v", first.name);
   set("n-cal-s", `${hhmm(first.at)} · then ${second.name.toLowerCase()}`);
   const toDecide = (d.queue?.cards || 0) + (d.queue?.specs || 0);
-  set("n-task-v", d.queue ? (toDecide ? `${toDecide} to decide` : "Queue clear ✅") : "—");
+  set("n-task-v", d.queue ? (toDecide ? `${toDecide} to decide` : "Queue clear") : "—");
   set("n-task-s", d.queue ? `${d.queue.queued} queued for a lane` : " ");
-  set("n-ana-v", d.spend ? `${money(d.spend.usd)} / ${money(d.spend.cap)}` : "—");
-  set("n-ana-s", "AI spend this week");
+  set("n-ana-v", d.spend ? money(d.spend.usd) : "—");
+  set("n-ana-s", d.spend ? `of ${money(d.spend.cap)} this week` : "this week");
   const b = d.building || [];
   const fails = d.builds?.failed || 0, stuck = d.builds?.blocked || 0;
   const working = b.filter((x) => !x.failed && !x.blocked).length;
-  set("n-flow-v", fails ? `⚠ ${fails} failed` : stuck ? `⏸ ${stuck} need${stuck === 1 ? "s" : ""} you` : working ? `🛠 ${working} in flight` : "Nothing building");
+  set("n-flow-v", fails ? `${fails} failed` : stuck ? `${stuck} need${stuck === 1 ? "s" : ""} you` : working ? `${working} in flight` : "Nothing building");
   set("n-flow-s", b[0] ? `${b[0].id} · ${b[0].lane || "engine"}` : d.queue?.queued ? `${d.queue.queued} waiting` : " ");
 
   set("g-queue", d.queue ? `${d.queue.cards + d.queue.specs} waiting` : "—");
-  set("g-lanes", d.lanes ? `E ${eng ?? "?"}/${d.lanes.limit} · U ${ui ?? "?"}/${d.lanes.limit}` : "—");
-  set("g-alerts", d.paused ? "⏸ Paused" : d.alerts?.channels?.length ? d.alerts.channels.join(" + ") : "Off");
+  set("g-lanes", d.lanes ? `Engine ${eng ?? "?"}/${d.lanes.limit}, UI ${ui ?? "?"}/${d.lanes.limit}` : "—");
+  set("g-alerts", d.paused ? "Paused" : d.alerts?.channels?.length ? d.alerts.channels.join(" + ") : "Off");
 
   const dl = $("decide-rows"); dl.replaceChildren();
   for (const x of d.decide || []) {
@@ -118,21 +120,21 @@ export function render(d, { stale = false } = {}) {
       href: x.link ? `#/r${x.link}` : null,
       chat: chatHref(x.link),
       // Earlier work from the same link is shown as context, not as a reason to skip (Connor, 8 Nov: keep the Postman card).
-      tag: x.kind === "spec" ? "SPEC" : x.priority || "CARD",
+      tag: x.kind === "spec" ? "Spec" : x.priority || "Card",
       tagClass: x.kind === "spec" ? "spec" : x.priority,
       title: x.title || "(untitled)",
       meta: [x.id, x.lane ? `${x.lane} lane` : "", x.session || "", x.shipped ? `↻ part built in ${x.shipped.repo} #${x.shipped.pr}` : READ[x.read] || "", waitedLine(x.since)],
     });
   }
-  if (!dl.children.length) empty(dl, "Queue clear ✅ Nothing waiting on you.");
+  if (!dl.children.length) empty(dl, "Queue clear. Nothing waiting on you.");
 
   const bl = $("building-rows"); bl.replaceChildren();
   for (const x of b) {
-    row(bl, { href: x.failed ? x.failed.job || x.issue : x.blocked ? x.issue || buildHref(x) : buildHref(x), tag: x.failed ? "⚠ FAILED" : x.blocked ? "⏸ NEEDS YOU" : x.pull ? "REVIEW" : "🛠", tagClass: x.failed ? "fail" : x.blocked ? "blocked" : x.pull ? "open" : "", title: x.title, meta: [x.id, x.lane ? `${x.lane} lane` : "", x.failed ? failLine(x.failed) : x.blocked ? blockedLine(x.blocked) : ""], chat: chatHref(x.link) });
+    row(bl, { href: x.failed ? x.failed.job || x.issue : x.blocked ? x.issue || buildHref(x) : buildHref(x), tag: x.failed ? "Failed" : x.blocked ? "Needs you" : x.pull ? "In review" : "Building", tagClass: x.failed ? "fail" : x.blocked ? "blocked" : x.pull ? "open" : "", title: x.title, meta: [x.id, x.lane ? `${x.lane} lane` : "", x.failed ? failLine(x.failed) : x.blocked ? blockedLine(x.blocked) : ""], chat: chatHref(x.link) });
   }
   if (!bl.children.length) empty(bl, d.queue?.queued ? `Nothing building. ${d.queue.queued} queued for a lane.` : "Nothing building.");
   const pl = $("pull-rows"); pl.replaceChildren();
-  for (const p of d.pulls || []) row(pl, { href: p.url, tag: p.state.toUpperCase(), tagClass: p.state, title: `${p.repo} #${p.pr}`, meta: [ago(p.at)] });
+  for (const p of d.pulls || []) row(pl, { href: p.url, tag: p.state[0].toUpperCase() + p.state.slice(1), tagClass: p.state, title: `${p.repo} #${p.pr}`, meta: [ago(p.at)] });
   if (!pl.children.length) empty(pl, "No pull requests yet.");
 
   const sl = $("spend-rows"); sl.replaceChildren();
@@ -210,7 +212,7 @@ function renderBuilds(d, { stale = false } = {}) {
   const empties = {
     onDeck: "Nothing on deck. ✅ a card in #team to line one up.",
     building: "No agent is building right now.",
-    review: "No PRs waiting on review. 🎉",
+    review: "No PRs waiting on review.",
     shipped: "Nothing merged this week yet. The first one lights an anchor.",
   };
   for (const col of COLS) {
@@ -220,7 +222,7 @@ function renderBuilds(d, { stale = false } = {}) {
     for (const x of items) {
       const f = col === "building" && x.failed;
       const bk = col === "building" && !f && x.blocked;
-      row(list, { href: f ? x.failed.job || x.issue || buildHref(x) : bk ? x.issue || buildHref(x) : buildHref(x), tag: f ? "⚠ FAILED" : bk ? "⏸ NEEDS YOU" : x.priority || "CARD", tagClass: f ? "fail" : bk ? "blocked" : col === "shipped" ? "merged" : x.priority, title: x.title || "(untitled)", meta: buildMeta(x, col), chat: chatHref(x.link) });
+      row(list, { href: f ? x.failed.job || x.issue || buildHref(x) : bk ? x.issue || buildHref(x) : buildHref(x), tag: f ? "Failed" : bk ? "Needs you" : x.priority || "Card", tagClass: f ? "fail" : bk ? "blocked" : col === "shipped" ? "merged" : x.priority, title: x.title || "(untitled)", meta: buildMeta(x, col), chat: chatHref(x.link) });
       list.lastElementChild.firstElementChild.classList.add(`s-${col}`);
     }
     // Without PR access Harbor can't see open PRs: say so instead of a cheerful "nothing waiting" (8 Nov).
@@ -247,8 +249,8 @@ function renderBuilds(d, { stale = false } = {}) {
   const alertRow = $("b-alert");
   if (alertRow) {
     const lines = [
-      failed ? `⚠ ${failed} build${failed === 1 ? "" : "s"} failed. Tap a red card for the log; comment @claude on its issue to retry.` : "",
-      blocked ? `⏸ ${blocked} build${blocked === 1 ? "" : "s"} stopped and need${blocked === 1 ? "s" : ""} you. Tap the amber card, read the builder's note, then comment @claude to retry or close the issue.` : "",
+      failed ? `${failed} build${failed === 1 ? "" : "s"} failed. Tap a red card for the log; comment @claude on its issue to retry.` : "",
+      blocked ? `${blocked} build${blocked === 1 ? "" : "s"} stopped and need${blocked === 1 ? "s" : ""} you. Tap the amber card, read the builder's note, then comment @claude to retry or close the issue.` : "",
       d.github?.line || "",
     ].filter(Boolean);
     alertRow.hidden = !lines.length;
@@ -324,7 +326,6 @@ function route() {
   if (sprints) { if (sprintsView) { scrollTo(0, 0); sprints.open(); } else sprints.close(); }
   const lit = tab === "catalog" ? "agents" : tab === "sprints" ? "builds" : tab; // opened from Agents and Builds: no tabs of their own
   $("catalog-link").hidden = tab !== "agents";
-  $("sprints-link").hidden = tab !== "builds";
   for (const a of document.querySelectorAll(".tabs a")) { if (a.dataset.tab === lit) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); }
   const frame = $("frame");
   for (const [t, id] of Object.entries(NATIVE)) $(id).hidden = t !== tab;
@@ -353,6 +354,27 @@ function retap(e) {
   if (path) { $("loadbar").hidden = false; frame.src = path; frame.dataset.path = path; }
 }
 
+/** The progress graphs (294): their own small read, so a slow GitHub never holds up the Bridge. Last good copy when offline. */
+let progressAt = 0;
+async function loadProgress() {
+  if (!CFG.api || Date.now() - progressAt < 60_000) return;
+  progressAt = Date.now();
+  const show = (p, stale) => renderProgress(p, { card: $("progress-card"), line: $("progress-line"), stale });
+  try {
+    const res = await fetch(`${CFG.api}/api/v1/sprints/progress`, { credentials: "include", headers: { accept: "application/json" } });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const p = await res.json();
+    if (!Array.isArray(p.groups)) throw new Error("not a progress answer");
+    try { localStorage.setItem(PROGRESS, JSON.stringify(p)); } catch { /* storage off: fine */ }
+    show(p, false);
+  } catch {
+    progressAt = 0; // try again on the next refresh
+    let last = null;
+    try { last = JSON.parse(localStorage.getItem(PROGRESS) || "null"); } catch { /* none */ }
+    show(last, !!last);
+  }
+}
+
 async function load() {
   if (!CFG.api) { set("asof", "Harbor app isn't configured (config.js)."); return; }
   try {
@@ -366,6 +388,7 @@ async function load() {
     $("gate").hidden = true;
     try { localStorage.setItem(STORE, JSON.stringify(d)); } catch { /* storage off: fine */ }
     render(d);
+    loadProgress(); // after the Bridge, so the sign-in is already sorted out
   } catch {
     let last = null;
     try { last = JSON.parse(localStorage.getItem(STORE) || "null"); } catch { /* none */ }

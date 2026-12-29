@@ -307,7 +307,7 @@ export function renderStation(d, { stale = false } = {}) {
 
   const state = document.getElementById("station-state");
   if (state) {
-    state.textContent = stale ? "OFFLINE" : model.paused ? "PAUSED" : model.hasBuilds ? `${model.total} ON BOARD` : "NO DATA";
+    state.textContent = stale ? "Offline" : model.paused ? "Paused" : model.hasBuilds ? `${model.total} on board` : "No data";
     state.className = `station-pill${stale ? " off" : model.paused ? " warn" : ""}`;
   }
 

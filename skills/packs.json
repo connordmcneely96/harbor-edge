@@ -30,6 +30,24 @@
       "pin": "5f19f30b20dd138c46f15fdf492834f8145e8025",
       "license": "MIT",
       "skills": ["everyapp", "build-every-app"]
+    },
+    {
+      "source": "https://github.com/anthropics/skills",
+      "pin": "719bc4d770751e89b8937629f83a2f87bcdef070",
+      "license": "Apache-2.0",
+      "skills": ["frontend-design"]
+    },
+    {
+      "source": "https://github.com/emilkowalski/skill",
+      "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
+      "license": "MIT",
+      "skills": ["emil-design-eng", "mobile-native", "break-ui", "fix-layout-shift"]
+    },
+    {
+      "source": "https://github.com/jakubkrehel/make-interfaces-feel-better",
+      "pin": "9aa32c09fcc396e1bbcab01ab43eb25a7434f12d",
+      "license": "MIT",
+      "skills": ["make-interfaces-feel-better"]
     }
   ]
 }

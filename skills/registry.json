@@ -48,6 +48,17 @@
       "license": "MIT"
     },
     {
+      "id": "break-ui",
+      "name": "break-ui",
+      "kind": "vendored",
+      "path": ".claude/skills/break-ui/SKILL.md",
+      "description": "Try to break a piece of UI by feeding it worst-case data — long names, unbreakable emails, one-letter names, missing fields, huge counts, zero items, long labels, non-Latin text, emoji, extreme numbers — then render it behind a \"Demo data / Worst case\" toggle and report everything that broke, with the fix for each. Use when the user asks to stress-test, break, or find edge cases in a component or screen, or to \"try the worst case\". For visual design critique use emil-design-eng; for motion use improve-animations.",
+      "onRequestOnly": false,
+      "source": "https://github.com/emilkowalski/skill",
+      "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
+      "license": "MIT"
+    },
+    {
       "id": "build-every-app",
       "name": "build-every-app",
       "kind": "vendored",
@@ -92,6 +103,17 @@
       "license": "MIT"
     },
     {
+      "id": "emil-design-eng",
+      "name": "emil-design-eng",
+      "kind": "vendored",
+      "path": ".claude/skills/emil-design-eng/SKILL.md",
+      "description": "Build and polish UI motion and the invisible details that make an interface feel great. Decides whether something should animate, then picks the tool, properties, easing, duration, and exit, and writes it. Use when adding or changing an animation, transition, hover or press state, when polishing a popover, dropdown, tooltip, modal, toast, button, or card, or when asked what would make a component or page feel better. For React Native use animate-expo.",
+      "onRequestOnly": false,
+      "source": "https://github.com/emilkowalski/skill",
+      "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
+      "license": "MIT"
+    },
+    {
       "id": "everyapp",
       "name": "everyapp",
       "kind": "vendored",
@@ -101,6 +123,28 @@
       "source": "https://github.com/every-app/every-app",
       "pin": "5f19f30b20dd138c46f15fdf492834f8145e8025",
       "license": "MIT"
+    },
+    {
+      "id": "fix-layout-shift",
+      "name": "fix-layout-shift",
+      "kind": "vendored",
+      "path": ".claude/skills/fix-layout-shift/SKILL.md",
+      "description": "Fix interfaces that move when they shouldn't, in one component or across a whole app — content that jumps when fonts, images, or data arrive, buttons that move right before you click them, text that jitters when a number updates, a label change that pushes its neighbors. Use for any layout shift, CLS, or jumpy content, even in a small snippet, and for flicker on load. For a whole app, it loads every page on a slow connection at mobile and desktop widths, records each shift with the elements that moved, fixes the cause instead of the symptom, and records a before/after video. For motion that feels wrong or drops frames use improve-animations.",
+      "onRequestOnly": false,
+      "source": "https://github.com/emilkowalski/skill",
+      "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
+      "license": "MIT"
+    },
+    {
+      "id": "frontend-design",
+      "name": "frontend-design",
+      "kind": "vendored",
+      "path": ".claude/skills/frontend-design/SKILL.md",
+      "description": "Guidance for distinctive, intentional visual design when building new UI or reshaping an existing one. Helps with aesthetic direction, typography, and making choices that don't read as templated defaults.",
+      "onRequestOnly": false,
+      "source": "https://github.com/anthropics/skills",
+      "pin": "719bc4d770751e89b8937629f83a2f87bcdef070",
+      "license": "Apache-2.0"
     },
     {
       "id": "grill-with-docs",
@@ -122,6 +166,28 @@
       "onRequestOnly": true,
       "source": "https://github.com/mattpocock/skills",
       "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
+      "license": "MIT"
+    },
+    {
+      "id": "make-interfaces-feel-better",
+      "name": "make-interfaces-feel-better",
+      "kind": "vendored",
+      "path": ".claude/skills/make-interfaces-feel-better/SKILL.md",
+      "description": "Polish an existing interface or component when it feels off, jumps between states, looks uneven or responds awkwardly. Use for visual details, interaction feedback, typography, icons, surfaces and motion, or a quick or full UI polish review.",
+      "onRequestOnly": false,
+      "source": "https://github.com/jakubkrehel/make-interfaces-feel-better",
+      "pin": "9aa32c09fcc396e1bbcab01ab43eb25a7434f12d",
+      "license": "MIT"
+    },
+    {
+      "id": "mobile-native",
+      "name": "mobile-native",
+      "kind": "vendored",
+      "path": ".claude/skills/mobile-native/SKILL.md",
+      "description": "Make a web app feel native on a phone — the small CSS and meta-tag fixes that separate \"a website in a browser\" from something that feels installed. Covers sticky hover states, tap highlight flashes, the 100vh bug, inputs that zoom the page, laggy taps, pull-to-refresh hijacking scroll, content under the notch, long-press selecting button text, carousels that scroll the wrong way, mismatched status bars, and the rule that you test on real hardware. Use when a web app is being built for or reviewed on mobile, when something \"works in Chrome but feels wrong on my phone\", when building a PWA, a bottom sheet, a carousel, a full-screen layout, or any touch interaction. For motion itself use emil-design-eng; for React Native use animate-expo.",
+      "onRequestOnly": false,
+      "source": "https://github.com/emilkowalski/skill",
+      "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
       "license": "MIT"
     },
     {
