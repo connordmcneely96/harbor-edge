@@ -472,7 +472,7 @@ html[data-way="forward"]{--from:28px;--to:-28px}html[data-way="back"]{--from:-28
 .patch .add{background:color-mix(in srgb,var(--brand) 17%,transparent)}.patch .del{background:color-mix(in srgb,var(--danger) 15%,transparent)}
 .patch .jump{margin:6px 0;color:var(--muted)}
 .set-row{display:flex;align-items:center;justify-content:space-between;gap:18px;padding:14px 0;border-bottom:1px solid var(--line)}
-.set-row>div:first-child{min-width:0}.set-row b{display:block;font:600 16px/1.35 var(--sans)}.set-row span{font:500 14px/1.4 var(--sans);color:var(--muted)}
+.set-row[hidden]{display:none}.set-row>div:first-child{min-width:0}.set-row b{display:block;font:600 16px/1.35 var(--sans)}.set-row span{font:500 14px/1.4 var(--sans);color:var(--muted)}
 .settings .rows{margin:16px 0;background:none;border-radius:0}.settings .find-row{border-top:0}
 .switch{flex:none;position:relative;width:56px;height:44px;border:0;background:none;cursor:pointer}
 .switch::before{content:"";position:absolute;inset:7px 2px;border-radius:15px;background:var(--p-left);transition:background-color .2s}

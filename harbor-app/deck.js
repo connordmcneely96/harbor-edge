@@ -50,12 +50,24 @@ export function createDeck({ api, apex, org, sheet, done }) {
     const r = t && (await call(`/v1/spaces/${encodeURIComponent(t.space)}/threads/${encodeURIComponent(t.root)}?limit=200`).catch(() => null));
     const thread = r?.ok ? await r.json().catch(() => null) : null;
     if (!thread) { text.replaceChildren(el("p", "hint", r ? `Can't read this thread (HTTP ${r.status}).` : "Can't reach the thread. Check the connection.")); if (t) foot.append(open); return; }
-    const all = [thread.root, ...(thread.messages ?? [])].filter(Boolean), poll = livePoll(all, item.polls), body = cardText(item, all, poll);
+    const all = [thread.root, ...(thread.messages ?? [])].filter(Boolean);
+    let poll = livePoll(all, item.polls);
+    const body = cardText(item, all, poll ?? all.findLast((m) => m?.poll && item.polls?.includes(m.id)) ?? null); // a spec's words sit just before its buttons, open or not
     text.replaceChildren(body ? rich(body) : el("p", "hint", "The card's text isn't in the last 200 messages. Open the thread to read it."));
-    if (!poll) { foot.append(el("p", "hint", "Its buttons have closed. Decide in the thread."), open); return; }
+    if (!poll) { // buttons run out after a few weeks: Harbor posts fresh ones in the same thread
+      const wait = el("p", "hint", "Its buttons ran out. Getting new ones…"); wait.setAttribute("role", "status"); foot.append(wait);
+      const got = await call("/api/v1/decide/buttons", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: item.id }) }).catch(() => null);
+      const j = got?.ok ? await got.json().catch(() => null) : null; poll = j?.message?.poll?.answers?.length ? j.message : null;
+      if (!poll) {
+        wait.textContent = got?.status === 404 ? "This one isn't waiting any more." : got ? "Harbor couldn't bring its buttons back." : "No connection, so its buttons can't come back yet.";
+        if (got?.status !== 404) { const again = el("button", "deck-btn plain", "Try again"); again.type = "button"; again.addEventListener("click", () => { text.remove(); foot.remove(); fill(box, item, next, back); }); foot.append(again); }
+        foot.append(open); return;
+      }
+      wait.remove();
+    }
     const mains = poll.poll.answers.filter((a) => toneOf(a.text) === "main").length;
     poll.poll.answers.forEach((a, i) => {
-      const tone = toneOf(a.text), b = el("button", `deck-btn ${tone}${tone === "main" && mains === 1 ? " only" : ""}`, a.text); // with two ways to build, neither is pushed b.type = "button";
+      const tone = toneOf(a.text), b = el("button", `deck-btn ${tone}${tone === "main" && mains === 1 ? " only" : ""}`, a.text); b.type = "button"; // with two ways to build, neither is pushed
       b.addEventListener("click", () => {
         flush();
         gone.add(item.id); buzz(12);
