@@ -354,6 +354,7 @@ a.station-detail{min-height:44px;color:var(--ink)}
 .toast{position:fixed;inset:auto 16px calc(84px + env(safe-area-inset-bottom));width:fit-content;max-width:min(480px,calc(100vw - 32px));margin:0 auto;padding:6px 8px 6px 16px;border:1px solid var(--line-strong);border-radius:14px;background:var(--raised);color:var(--ink);box-shadow:0 12px 28px -14px #000;font:500 15px/1.4 var(--sans);opacity:0;translate:0 12px;transition-property:opacity,translate,display,overlay;transition-duration:.22s;transition-timing-function:var(--ease);transition-behavior:allow-discrete}
 .toast:popover-open{display:flex;align-items:center;gap:10px;min-height:48px;opacity:1;translate:0 0}
 @starting-style{.toast:popover-open{opacity:0;translate:0 12px}}
+.sheet .toast{inset:max(12px,env(safe-area-inset-top)) 16px auto;translate:0 -12px}.sheet .toast:popover-open{translate:0 0}
 .toast button{flex:none;min-height:44px;padding:0 10px;border:0;background:none;color:var(--brand);font:600 15px var(--sans);cursor:pointer}
 .install{padding:14px 16px}
 .install[hidden]{display:none}
@@ -405,3 +406,85 @@ html[data-way="forward"]{--from:28px;--to:-28px}html[data-way="back"]{--from:-28
 .app-link b{font:500 16px/1.35 var(--sans)}
 .app-link .app-what{grid-row:2;font:500 14px/1.35 var(--sans);color:var(--muted)}
 .app-link svg{grid-column:2;grid-row:1/3;color:var(--muted)}
+
+/* Act where you are (298 to 301): the Decide deck, New, the pull request reader and Settings. */
+.hero-acts{display:flex;gap:10px;margin-top:20px}.hero-acts .hero-go{margin-top:0}
+.hero-new{min-height:48px;padding:0 20px;border-radius:12px;border-color:rgba(198,213,218,.45);background:rgba(8,20,29,.35);color:#eaf2f2;font-size:16px;cursor:pointer}
+.sheet.fit .sheet-body{display:flex;flex-direction:column;overflow:hidden;padding:0}
+.deck-box{flex:1;min-height:0;display:flex;flex-direction:column}
+.deck{flex:1;min-height:0;display:grid;grid-auto-flow:column;grid-auto-columns:100%;overflow-x:auto;overscroll-behavior-x:contain;scroll-snap-type:x mandatory;scrollbar-width:none}
+.deck::-webkit-scrollbar{display:none}
+.deck-card{scroll-snap-align:start;scroll-snap-stop:always;display:flex;flex-direction:column;min-width:0;min-height:0;padding:4px 18px 0}
+.deck-card h3{margin:0 0 4px;font:600 22px/1.25 var(--sans);letter-spacing:-.015em;text-wrap:pretty;overflow-wrap:anywhere}
+.deck-card>.hint{margin:0 0 4px}
+.deck-src{display:inline-flex;align-items:center;min-height:44px;font:500 14px var(--sans);overflow-wrap:anywhere}
+.deck-text{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:4px 0 16px;mask-image:linear-gradient(#000 calc(100% - 20px),transparent)}
+.deck-foot{flex:none;display:grid;gap:8px;padding:10px 0 4px;border-top:1px solid var(--line)}
+.deck-btn{min-height:50px;padding:6px 16px;border:0;border-radius:12px;background:var(--raised);color:var(--ink);font:600 16px/1.25 var(--sans);cursor:pointer;transition:transform .15s var(--ease)}
+.deck-btn.main.only{background:var(--signal);color:var(--on-signal)}
+.deck-btn.quiet{background:none;box-shadow:inset 0 0 0 1px var(--line-strong)}
+.deck-btn:active{transform:scale(.98)}
+.deck-link{display:inline-grid;place-items:center;min-height:44px;font:600 15px var(--sans);text-decoration:none}
+.deck-nav{flex:none;display:flex;align-items:center;justify-content:space-between;padding:4px 18px calc(12px + env(safe-area-inset-bottom))}
+.deck-nav .btn-ghost{min-width:76px;cursor:pointer}
+.deck-count{margin:0;font:500 14px var(--sans);font-variant-numeric:tabular-nums;color:var(--muted)}
+.rich{font-size:15px;line-height:1.5;overflow-wrap:anywhere}
+.rich p,.rich ul,.rich ol{margin:0 0 10px}.rich>:last-child{margin-bottom:0}
+.rich ul,.rich ol{padding-left:20px}.rich li{margin:0 0 4px}
+.rich h4{margin:14px 0 4px;font:600 15px var(--sans)}
+.rich code{padding:1px 5px;border-radius:5px;background:var(--raised);font:500 13px var(--mono)}
+.msg .txt{white-space:normal}
+.compose{display:grid;gap:12px;padding-top:4px}
+.compose textarea{width:100%;min-height:132px;padding:12px 14px;border:1px solid var(--line-strong);border-radius:12px;background:var(--ground);color:var(--ink);font:16px/1.5 var(--sans);resize:vertical}
+.compose textarea::placeholder{color:var(--muted)}
+.compose .chips,.compose .hint{margin:0}.compose .btn-signal{min-height:50px;font-size:16px;cursor:pointer}
+.compose .chip[aria-pressed="true"]{border-color:transparent;background:var(--raised);box-shadow:inset 0 0 0 1.5px var(--brand)}
+.btn-signal:disabled{opacity:.5}
+.facts.flat{padding:0;background:none}.facts .bad{color:var(--danger)}
+.pull-go{width:100%;min-height:50px;margin:14px 0 4px;font-size:16px}
+.pull-part{border-top:1px solid var(--line);margin-top:14px;padding-top:4px}
+.pull-part>summary{display:flex;align-items:center;justify-content:space-between;min-height:48px;font:600 17px var(--sans);cursor:pointer;list-style:none}
+.pull-part>summary::-webkit-details-marker,.file>summary::-webkit-details-marker{display:none}
+.file>summary,.file.flat{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:44px;list-style:none;font:500 14px/1.35 var(--sans)}
+.file>summary{cursor:pointer}.file+.file{border-top:1px solid var(--line)}
+.file-name{min-width:0;overflow-wrap:anywhere}.file-n{flex:none;display:flex;gap:8px;font:500 13px var(--sans);font-variant-numeric:tabular-nums}
+.file-n b{font-weight:500}.plus{color:var(--brand)}.minus{color:var(--danger)}
+.patch{margin:0 -18px 10px;padding:6px 0;overflow-x:auto;background:var(--ground);font:400 12.5px/1.55 var(--mono);tab-size:2}
+.patch .l{min-width:max-content;padding:0 18px;white-space:pre}
+.patch .add{background:color-mix(in srgb,var(--brand) 17%,transparent)}.patch .del{background:color-mix(in srgb,var(--danger) 15%,transparent)}
+.patch .jump{margin:6px 0;color:var(--muted)}
+.set-row{display:flex;align-items:center;justify-content:space-between;gap:18px;padding:14px 0;border-bottom:1px solid var(--line)}
+.set-row>div:first-child{min-width:0}.set-row b{display:block;font:600 16px/1.35 var(--sans)}.set-row span{font:500 14px/1.4 var(--sans);color:var(--muted)}
+.settings .rows{margin:16px 0;background:none;border-radius:0}.settings .find-row{border-top:0}
+.switch{flex:none;position:relative;width:56px;height:44px;border:0;background:none;cursor:pointer}
+.switch::before{content:"";position:absolute;inset:7px 2px;border-radius:15px;background:var(--p-left);transition:background-color .2s}
+.switch::after{content:"";position:absolute;left:5px;top:10px;width:24px;height:24px;border-radius:50%;background:#fff;transition:transform .2s var(--ease)}
+.switch[aria-checked="true"]::before{background:var(--p-done)}.switch[aria-checked="true"]::after{transform:translateX(22px)}
+.switch[aria-busy="true"]{opacity:.6}.switch:disabled{opacity:.4}
+.seg{flex:none;display:flex;padding:3px;border-radius:12px;background:var(--ground)}
+.seg button{min-height:44px;min-width:58px;padding:0 10px;border:0;border-radius:9px;background:none;color:var(--muted);font:600 14px var(--sans);cursor:pointer}
+.seg button[aria-pressed="true"]{background:var(--raised);color:var(--ink)}
+
+/* Day (301): the brand kit's own Day colours. The harbor picture keeps its night sky in both. */
+:root[data-theme="day"]{--ground:#f2f6f7;--surface:#fff;--raised:#dfe9ec;--ink:#0e1d27;--muted:#4a6270;--line:#d3dfe3;--line-strong:#7d929c;--brand:#0f7262;--signal:#c24a16;--on-signal:#fff;--lamp:#8a6200;--tide:#1f5f8b;--danger:#b3261e;--glow:#0a7f99;--p-done:#12806d;--p-built:#2a6fb8;--p-doing:#b27708;--p-left:#ccd9de;color-scheme:light}
+[data-theme="day"] .tabs{background:rgba(250,252,253,.94)}
+[data-theme="day"] .hero{color:#eaf2f2;background:linear-gradient(#08141d,#0a1721 45%,#132a37 80%,#0a1a24)}
+[data-theme="day"] .hero .online,[data-theme="day"] .hero .icon-btn,[data-theme="day"] .hero .brandline{color:#eaf2f2}
+[data-theme="day"] .hero .icon-btn:active{background:rgba(255,255,255,.14)}
+[data-theme="day"] .hero .btn-signal{background:#ff7a45;color:#1a0e08}
+[data-theme="day"] .switch::before{background:#8fa3ac}[data-theme="day"] .switch[aria-checked="true"]::before{background:var(--p-done)}
+[data-theme="day"] .stages{box-shadow:0 8px 20px -14px rgba(14,29,39,.5)}
+[data-theme="day"] .sheet::backdrop{background:rgba(14,29,39,0)}[data-theme="day"] .sheet[open]::backdrop{background:rgba(14,29,39,.42)}
+
+/* A laptop gets the same app in two columns: what needs you on the left, how it is going on the right. */
+@media (min-width:1000px){
+  #app.screen:not([hidden]){display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);grid-auto-rows:min-content;align-items:start;gap:8px 40px;max-width:1160px;padding-bottom:120px}
+  #app .hero,#app .install,#app .foot{grid-column:1/-1}
+  #app .hero{margin:0;padding:18px 28px 0;border-radius:0 0 24px 24px}
+  #app #decide{grid-row:3}#app #building{grid-row:4}#app #apps-wrap{grid-row:5}#app .install{grid-row:2}#app .progress{grid-column:2;grid-row:3/span 2}#app #spend{grid-column:2;grid-row:5/span 2}#app .foot{grid-row:7}
+  #chat.screen,#files.screen,#catalog.screen,#sprints.screen{max-width:760px}
+  .sheet{inset:0;margin:auto;height:fit-content;max-height:min(820px,88dvh);border-bottom:1px solid var(--line);border-radius:22px;translate:0 16px}
+  .sheet.tall{height:min(820px,88dvh)}.sheet-head{cursor:default}.sheet-head::before{display:none}
+  @starting-style{.sheet[open]{opacity:0;translate:0 16px}}
+}
+@media (prefers-reduced-motion:reduce){.station-live{animation:none}.switch::before,.switch::after,.deck-btn{transition:none}.deck-btn:active{transform:none}}

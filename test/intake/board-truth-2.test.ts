@@ -56,7 +56,7 @@ function brain(routes: Record<string, unknown>, envOver: Record<string, string> 
     blockConcurrencyWhile: (fn: () => unknown) => fn(),
     storage: {
       sql: { exec: (q: string, ...a: unknown[]) => { const st = db.prepare(q); if (/^\s*SELECT/i.test(q)) return { toArray: () => st.all(...(a as never[])) }; st.run(...(a as never[])); return { toArray: () => [] }; } },
-      get: async (k: string) => kv.get(k), put: async (k: string, v: unknown) => { kv.set(k, v); }, delete: async () => {}, setAlarm: async () => {},
+      list: async ({ prefix = "" }: { prefix?: string } = {}) => new Map([...kv].filter(([k]) => k.startsWith(prefix))), get: async (k: string) => kv.get(k), put: async (k: string, v: unknown) => { kv.set(k, v); }, delete: async () => {}, setAlarm: async () => {},
     },
   };
   globalThis.fetch = (async (input: RequestInfo | URL) => {

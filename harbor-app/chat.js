@@ -4,6 +4,7 @@
 // Text goes in through textContent only; images load via rowboatFetch + object URLs and clear when leaving the Space.
 
 import { rowboatFetch } from "./session.js";
+import { rich } from "./rich.js";
 import { apiHostOf, attachmentMarkdown, blobApiUrl, filesHref, formatBytes, parseMessageParts, uploadBlob } from "./files.js";
 
 const ID = /^[A-Za-z0-9_-]{1,80}$/;
@@ -218,13 +219,13 @@ export function createChat({ api: host, apex, org, $ }) {
       const mine = me && m.author?.memberId === me;
       const engine = engines.get(m.author?.memberId) || null;
       const li = el("li", `msg${mine ? " mine" : ""}${engine ? ` engine engine-${engine}` : ""}`);
-      li.append(el("span", "who", `${engine ? "🤖 " : ""}${names.get(m.author?.memberId) || "Someone"} · ${hhmm(m.postedAt)}`));
+      li.append(el("span", "who", `${names.get(m.author?.memberId) || "Someone"} · ${hhmm(m.postedAt)}`));
       for (const part of parseMessageParts(m.body, hostName)) {
         if (part.kind === "text") {
           const t = readable(part.text).trim();
-          if (t) li.append(el("p", "txt", t));
+          if (t) { const r = rich(t); r.classList.add("txt"); li.append(r); }
           for (const pr of pullLinks(t)) {
-            const a = el("a", "msg-pr", `🔀 ${pr.repo} #${pr.number}`);
+            const a = el("a", "msg-pr", `${pr.repo.split("/")[1]} #${pr.number}`);
             a.href = pr.url; a.target = "_blank"; a.rel = "noopener";
             li.append(a);
           }
@@ -243,7 +244,7 @@ export function createChat({ api: host, apex, org, $ }) {
           li.append(wrap);
           hydrateImage(img, note, part.spaceId, part.hash, mySeq);
         } else {
-          const a = el("a", "msg-file", `📎 ${part.name}`);
+          const a = el("a", "msg-file", part.name);
           a.href = blobApiUrl(host, part.spaceId, part.hash, { name: part.name, download: true }) || "#";
           a.target = "_blank"; a.rel = "noopener"; a.setAttribute("download", part.name);
           li.append(a);

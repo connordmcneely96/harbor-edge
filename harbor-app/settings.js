@@ -1,0 +1,66 @@
+// Settings (runway 300, 301): alerts for this device, Night or Day, and what this app is. One sheet, no tab.
+
+import { el } from "./progress.js";
+import { mintSession } from "./session.js";
+import { buzz } from "./pwa.js";
+
+const bytes = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+/** Can this browser take alerts, and what stands in the way in plain words. */
+export function pushBlock({ sw, push, permission }) {
+  if (!sw || !push) return "This browser can't take alerts from Harbor. Install Harbor from Chrome to get them.";
+  if (permission === "denied") return "Alerts are blocked for Harbor. Allow them in your phone's settings: Apps, Harbor, Notifications.";
+  return null;
+}
+
+export function createSettings({ api, apex, sheet, info }) {
+  const url = `${api}/api/v1/push`;
+  async function ask(init) {
+    const go = () => fetch(url, { credentials: "include", ...init, headers: { accept: "application/json", ...(init ? { "content-type": "application/json" } : {}) } });
+    let r = await go(); if (r.status === 401 && apex && (await mintSession(apex))) r = await go();
+    const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.error || (r.status === 401 ? "Signed out. Sign in through Rowboat, then come back." : `Refused (HTTP ${r.status}).`)); return j;
+  }
+  const post = (body) => ask({ method: "POST", body: JSON.stringify(body) });
+  const mine = async () => (await navigator.serviceWorker.ready).pushManager.getSubscription();
+
+  async function turnOn() {
+    if ((await Notification.requestPermission()) !== "granted") throw new Error("The phone said no. You can allow alerts in its settings and try again.");
+    const { key } = await ask(), reg = await navigator.serviceWorker.ready, had = await reg.pushManager.getSubscription();
+    if (had) await had.unsubscribe(); // a clean start: an old one may belong to an old key
+    const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: bytes(key) });
+    try { return (await post({ on: sub.toJSON() })).text; } catch (e) { await sub.unsubscribe().catch(() => {}); throw e; }
+  }
+  async function turnOff() { const sub = await mine(); if (!sub) return "Alerts are off for this device."; const { endpoint } = sub; await sub.unsubscribe(); return (await post({ off: endpoint })).text; }
+
+  return {
+    open() {
+      const box = el("div", "settings");
+      const row = (name, why, control) => { const r = el("div", "set-row"), t = el("div"); t.append(el("b", "", name), why); r.append(t, control); return r; };
+
+      const why = el("span", "", "Specs to approve, failed builds, and messages from the team."), sw = el("button", "switch"); sw.type = "button"; sw.setAttribute("role", "switch"); sw.setAttribute("aria-label", "Alerts on this device"); sw.setAttribute("aria-checked", "false");
+      const block = pushBlock({ sw: "serviceWorker" in navigator, push: "PushManager" in window && "Notification" in window, permission: globalThis.Notification?.permission });
+      if (block) { sw.disabled = true; why.textContent = block; } else mine().then((s) => sw.setAttribute("aria-checked", String(!!s && Notification.permission === "granted"))).catch(() => {});
+      sw.addEventListener("click", async () => {
+        if (sw.getAttribute("aria-busy") === "true") return;
+        const on = sw.getAttribute("aria-checked") !== "true"; sw.setAttribute("aria-busy", "true"); sw.setAttribute("aria-checked", String(on)); buzz(10);
+        try { why.textContent = await (on ? turnOn() : turnOff()); } catch (e) { sw.setAttribute("aria-checked", String(!on)); why.textContent = e instanceof TypeError ? "No connection. Nothing changed." : e.message; }
+        sw.setAttribute("aria-busy", "false");
+      });
+      box.append(row("Alerts on this device", why, sw));
+
+      const look = el("div", "seg"); look.setAttribute("role", "group"); look.setAttribute("aria-label", "Look");
+      for (const [v, n] of [["dark", "Night"], ["light", "Day"], ["system", "Auto"]]) {
+        const b = el("button", "", n); b.type = "button"; b.setAttribute("aria-pressed", String(window.HARBOR_THEME.read() === v));
+        b.addEventListener("click", () => { window.HARBOR_THEME.set(v); buzz(8); for (const x of look.children) x.setAttribute("aria-pressed", String(x === b)); info.themed?.(); });
+        look.append(b);
+      }
+      box.append(row("Look", el("span", "", "Auto follows your phone's setting."), look));
+
+      const links = el("div", "rows"), go = (text, href) => { const a = el("a", "find-row", text); a.href = href; a.addEventListener("click", () => sheet.close()); links.append(a); };
+      go("Tool catalog", "#/catalog"); go("Rowboat's own settings and members", `#/r/${info.org}`); go("Rowboat classic", `/${info.org}?classic`);
+      box.append(links);
+      const v = el("p", "hint", "Version: reading…"); box.append(v);
+      caches?.keys?.().then((k) => { const b = k.find((x) => x.startsWith("harbor-")); v.textContent = `${info.you() ? `Signed in as ${info.you()}. ` : ""}Version ${b ? b.slice(7) : "not kept on this phone yet"}.`; }).catch(() => { v.textContent = ""; });
+      sheet.open("Settings", box);
+    },
+  };
+}

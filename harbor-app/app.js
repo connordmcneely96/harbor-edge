@@ -13,6 +13,10 @@ import { percent, renderProgress } from "./progress.js";
 import { createSheet } from "./sheet.js";
 import { openFind } from "./find.js";
 import { startPwa } from "./pwa.js";
+import { createDeck } from "./deck.js";
+import { createCompose, sharedText } from "./compose.js";
+import { createPull, pullOf } from "./pull.js";
+import { createSettings } from "./settings.js";
 import { createScene, heroWords, needsYou, sceneState } from "./scene.js";
 
 const CFG = (typeof window !== "undefined" && window.HARBOR) || {};
@@ -51,7 +55,7 @@ function icon(d) {
   const ns = "http://www.w3.org/2000/svg", s = document.createElementNS(ns, "svg"), p = document.createElementNS(ns, "path");
   s.setAttribute("viewBox", "0 0 24 24"); s.setAttribute("aria-hidden", "true"); p.setAttribute("d", d); s.append(p); return s;
 }
-function row(list, { href, tag, tagClass, title, meta, chat }) {
+function row(list, { href, tag, tagClass, title, meta, chat, deck: item }) {
   const li = document.createElement("li");
   const el = document.createElement(href ? "a" : "div");
   el.className = "glass row";
@@ -60,6 +64,7 @@ function row(list, { href, tag, tagClass, title, meta, chat }) {
   const h = document.createElement("span"); h.className = "title"; h.textContent = title;
   const m = document.createElement("span"); m.className = "meta";
   for (const part of meta.filter(Boolean)) { const s = document.createElement("span"); s.textContent = part; m.append(s); }
+  if (item) el.dataset.item = item;
   el.append(t, h, m); li.append(el);
   if (chat) { const c = document.createElement("a"); c.className = "row-chat"; c.href = chat; c.setAttribute("aria-label", `Open the thread: ${title}`); c.append(icon("M4 5h16v11H9l-5 4z")); li.append(c); }
   list.append(li);
@@ -84,6 +89,8 @@ function renderApps(apps) {
 let scene = null, progress = null, allDecide = false, shown = {};
 /** The top of the Bridge: what needs you, in words, and the harbor drawn from the same numbers. */
 function renderHero(d) {
+  const kept = deck ? (d.decide?.length ?? 0) - deck.left(d.decide).length : 0; // just decided here, still on its way
+  if (kept && d.queue) d = { ...d, queue: { ...d.queue, cards: Math.max(0, d.queue.cards - kept) } };
   const w = heroWords(d);
   set("hero-line", w.head); set("hero-sub", w.sub);
   const go = $("hero-go"); go.hidden = !w.go; if (w.go) { go.textContent = w.go.label; go.dataset.to = w.go.to; }
@@ -121,10 +128,12 @@ export function render(d, { stale = false, updating = false } = {}) {
   set("g-alerts", d.paused ? "Paused" : d.alerts?.channels?.length ? d.alerts.channels.join(" and ") : "Off");
 
   const dl = $("decide-rows"); dl.replaceChildren();
-  for (const x of d.decide || []) {
+  deck?.settle(d.decide);
+  for (const x of deck ? deck.left(d.decide) : d.decide || []) {
     // 8 Nov: work that already merged is flagged so it can be skipped; every row says how long it has waited.
     row(dl, {
       href: x.link ? `#/r${x.link}` : null,
+      deck: x.id,
       chat: chatHref(x.link),
       // Earlier work from the same link is shown as context, not as a reason to skip (Connor, 8 Nov: keep the Postman card).
       tag: x.kind === "spec" ? "Spec" : x.priority || "Card",
@@ -298,7 +307,7 @@ function wireBoard() {
 // ── Harbor shell (638O): Bridge is native; the other tabs show Rowboat's own screens in the frame. ──────────
 export const TABS = ["bridge", "builds", "spaces", "activity", "agents", "browse"];
 const NATIVE = { bridge: "app", builds: "builds", chat: "chat", files: "files", catalog: "catalog", sprints: "sprints" };
-let chat = null, files = null, catalog = null, sprints = null, lastChat = null, sheet = null;
+let chat = null, files = null, catalog = null, sprints = null, lastChat = null, sheet = null, deck = null, compose = null;
 
 /** "#/activity" → { tab, path }. Only paths inside this org are ever framed; anything else falls back to the Bridge. */
 export function resolveRoute(hash, org) {
@@ -442,7 +451,7 @@ if (typeof document !== "undefined" && document.getElementById("app")) {
   for (const id of ["m-deploy", "m-spend", "m-review", "g-lanes", "g-queue", "g-alerts"]) $(id)?.classList.add("skel");
   if (CFG.org) $("classic").href = `/${CFG.org}`;
   scene = createScene($("sea"), { still: matchMedia("(prefers-reduced-motion: reduce)").matches });
-  $("hero-go").addEventListener("click", (e) => { const to = e.currentTarget.dataset.to; if (to.startsWith("#/")) location.hash = to; else $(to).scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" }); });
+  $("hero-go").addEventListener("click", (e) => { const to = e.currentTarget.dataset.to; if (to.startsWith("#/")) location.hash = to; else if (to !== "decide" || !deck?.open(bridge?.decide)) $(to).scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" }); });
   $("decide-more").addEventListener("click", () => { allDecide = !allDecide; if (bridge) render(bridge, shown); });
   tick(); setInterval(tick, 15_000);
   try { tuckRailOnPhone(innerWidth, localStorage); } catch { /* storage off: the rail just starts docked */ }
@@ -459,6 +468,31 @@ if (typeof document !== "undefined" && document.getElementById("app")) {
   for (const b of document.querySelectorAll("[data-find]")) b.addEventListener("click", () => {
     const find = openFind({ sheet, bridge: () => bridge, sprints: () => sprints?.data ?? null, showSprint: (s) => sprints.show(s) });
     if (sprints && !sprints.data) sprints.ready().then(() => find.draw());
+  });
+  if (CFG.api && CFG.apex && CFG.org) {
+    const door = { api: CFG.api, apex: CFG.apex, org: CFG.org, sheet };
+    deck = createDeck({ ...door, done: () => { if (bridge) render(bridge, shown); setTimeout(load, 1500); } });
+    compose = createCompose(door);
+    const settings = createSettings({ ...door, info: { org: CFG.org, you: () => bridge?.you, themed: () => scene?.wake() } }), pull = createPull(door);
+    $("settings-open").addEventListener("click", () => settings.open());
+    for (const b of document.querySelectorAll("[data-new]")) b.addEventListener("click", () => compose.open());
+    // A card opens in the deck; a pull request opens in the reader. Anything else, and any modified click, goes where it says.
+    document.addEventListener("click", (e) => {
+      const a = e.target.closest?.("a[href]"); if (!a || e.defaultPrevented || e.button || e.metaKey || e.ctrlKey || e.shiftKey || a.dataset.github) return;
+      if (a.dataset.item) { const list = deck.left(bridge?.decide).filter((x) => x.link), i = list.findIndex((x) => x.id === a.dataset.item); if (i >= 0 && deck.open(list, i)) e.preventDefault(); return; }
+      const p = pullOf(a.href); if (p) { e.preventDefault(); pull(p, a.href); }
+    });
+    const shared = sharedText(location.search); // from Android's share sheet, or the New shortcut
+    if (shared || new URLSearchParams(location.search).has("new")) { history.replaceState(null, "", location.pathname + location.hash); compose.open(shared); }
+  }
+  addEventListener("keydown", (e) => { // a keyboard's shortcuts, never while typing
+    const typing = e.target.closest?.("input,textarea,select,[contenteditable]");
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); document.querySelector("[data-find]").click(); }
+    else if (!typing && !sheet.isOpen && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      if (e.key === "/") { e.preventDefault(); document.querySelector("[data-find]").click(); }
+      else if (e.key === "n") { e.preventDefault(); compose?.open(); }
+      else if (e.key === "d" && deck?.open(bridge?.decide)) e.preventDefault();
+    }
   });
   startPwa();
   $("frame").addEventListener("load", () => { $("loadbar").hidden = true; });

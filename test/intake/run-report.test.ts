@@ -21,7 +21,7 @@ describe("intake run report", () => {
 
 describe("the start reply", () => {
   test("promises a report instead of claiming a result", async () => {
-    const ctx = { blockConcurrencyWhile: (fn: () => unknown) => fn(), storage: { sql: { exec: () => ({ toArray: () => [] }) }, get: async () => undefined, put: async () => {}, delete: async () => {}, setAlarm: async () => {} } };
+    const ctx = { blockConcurrencyWhile: (fn: () => unknown) => fn(), storage: { sql: { exec: () => ({ toArray: () => [] }) }, list: async () => new Map(), get: async () => undefined, put: async () => {}, delete: async () => {}, setAlarm: async () => {} } };
     const b = new IntakeBrain(ctx as never, { INBOX_SPACE: "inbox" } as never);
     const out = await b.runNow("Connor", "sp", "rt");
     assert.match(out, /^▶️ Intake run started by Connor: reading #inbox/);

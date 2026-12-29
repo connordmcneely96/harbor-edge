@@ -81,7 +81,7 @@ function brain(o: { isPrivate?: boolean; closed?: boolean; personal?: boolean } 
   const db = new DatabaseSync(":memory:"), kv = new Map<string, any>();
   let alarm: number | null = null;
   const sql = { exec: (q: string, ...b: unknown[]) => { const rows = db.prepare(q).all(...(b as never[])) as Record<string, unknown>[]; return { toArray: () => rows, one: () => rows[0]! }; } };
-  const storage = { sql, get: async (k: string) => kv.get(k), put: async (k: string, v: unknown) => void kv.set(k, v), delete: async (k: string) => kv.delete(k), getAlarm: async () => alarm, setAlarm: async (t: number) => void (alarm = t) };
+  const storage = { sql, list: async ({ prefix = "" }: { prefix?: string } = {}) => new Map([...kv].filter(([k]) => k.startsWith(prefix))), get: async (k: string) => kv.get(k), put: async (k: string, v: unknown) => void kv.set(k, v), delete: async (k: string) => kv.delete(k), getAlarm: async () => alarm, setAlarm: async (t: number) => void (alarm = t) };
   const env = { HUB_AGENT_KEY_CLAUDE: "claude-key", AGENT_ORG: "o", AGENT_KEY: "lld-key", INTAKE_GH_TOKEN: "t", INTAKE_GH_REPO: "o/r", APEX_DOMAIN: "x.test", ROOM_GH_REPO: "o/private" };
   const b = new (IntakeBrain as unknown as new (c: unknown, e: unknown) => Record<string, any>)({ storage, blockConcurrencyWhile: (f: () => unknown) => f() }, env);
   const posts: { path: string; body: any; key?: string }[] = [], writes: [string, string, any][] = [], reads: [string, string | undefined][] = [];

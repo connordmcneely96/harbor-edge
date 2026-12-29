@@ -10,7 +10,7 @@ function brain() {
   let alarm: number | null = null;
   const sql = { exec: (q: string, ...b: unknown[]) => { const rows = db.prepare(q).all(...(b as never[])) as Record<string, unknown>[]; return { toArray: () => rows, one: () => rows[0]! }; } };
   const storage = {
-    sql, get: async (k: string) => kv.get(k), put: async (k: string, v: unknown) => void kv.set(k, v), delete: async (k: string) => kv.delete(k),
+    sql, list: async ({ prefix = "" }: { prefix?: string } = {}) => new Map([...kv].filter(([k]) => k.startsWith(prefix))), get: async (k: string) => kv.get(k), put: async (k: string, v: unknown) => void kv.set(k, v), delete: async (k: string) => kv.delete(k),
     getAlarm: async () => alarm, setAlarm: async (t: number) => void (alarm = t),
   };
   const ctx = { storage, blockConcurrencyWhile: (f: () => Promise<unknown>) => f() };

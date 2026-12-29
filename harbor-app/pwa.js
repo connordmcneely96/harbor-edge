@@ -12,6 +12,9 @@ let toastTimer = 0, asking = false;
 /** One small message above the tabs. With an action it stays until tapped; a passing message never covers it. */
 export function toast(text, action) {
   const t = $("toast"); if (!t || (asking && !action)) return;
+  // Inside an open sheet the rest of the page can't be tapped, so the message sits in the sheet.
+  const home = document.querySelector("dialog[open]") ?? document.body;
+  if (t.parentNode !== home) { hideToast(); home.append(t); }
   asking = !!action;
   clearTimeout(toastTimer);
   t.replaceChildren(el("span", "", text));
@@ -21,7 +24,13 @@ export function toast(text, action) {
     t.append(b);
   }
   if (t.showPopover) { if (!t.matches(":popover-open")) t.showPopover(); } else t.hidden = false;
-  if (!action) toastTimer = setTimeout(hideToast, 4000);
+  if (!action || action.for) toastTimer = setTimeout(() => { asking = false; hideToast(); }, action?.for ?? 4000);
+}
+/** The sheet is closing: carry a message that is still up back to the page. */
+export function rehome(from) {
+  const t = $("toast"); if (!t || t.parentNode !== from) return;
+  const up = t.childElementCount && (asking || toastTimer) && t.matches(":popover-open");
+  document.body.append(t); if (up) t.showPopover?.();
 }
 function hideToast() { const t = $("toast"); if (t.hidePopover) { if (t.matches(":popover-open")) t.hidePopover(); } else t.hidden = true; }
 
@@ -33,6 +42,8 @@ export function startPwa({ version = "" } = {}) {
   let touched = false;
   addEventListener("pointerdown", () => { touched = true; }, { once: true, passive: true });
 
+  // A tapped alert opens its screen in the app that is already open.
+  navigator.serviceWorker?.addEventListener("message", (e) => { if (/^#\/[\w#/?=&.%-]*$/.test(e.data?.go ?? "")) location.hash = e.data.go; });
   addEventListener("offline", () => toast("No connection. Showing the last numbers Harbor read."));
   addEventListener("online", () => toast("Back online."));
 

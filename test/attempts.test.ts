@@ -92,7 +92,7 @@ function brain(gh: (path: string, method: string, body: string) => unknown) {
   const kv = new Map<string, unknown>();
   const ctx = {
     blockConcurrencyWhile: (fn: () => unknown) => fn(),
-    storage: { sql: wrap(db), get: async (k: string) => kv.get(k), put: async (k: string, v: unknown) => { kv.set(k, v); }, delete: async () => {}, setAlarm: async () => {}, getAlarm: async () => null },
+    storage: { sql: wrap(db), list: async ({ prefix = "" }: { prefix?: string } = {}) => new Map([...kv].filter(([k]) => k.startsWith(prefix))), get: async (k: string) => kv.get(k), put: async (k: string, v: unknown) => { kv.set(k, v); }, delete: async () => {}, setAlarm: async () => {}, getAlarm: async () => null },
   };
   const calls: { path: string; method: string; body: string }[] = [];
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -165,7 +165,7 @@ describe("the Worker's hooks", () => {
     assert.deepEqual(openFlags(sql).map((t) => [t.number, t.kinds]), [[20, ["quiet", "stuck"]]]);
     assert.deepEqual(attemptsFor(sql, "o/r", 21, Date.now()).map((r) => [r.agent, r.outcome]), [["grok", "failed"]]);
     assert.deepEqual(attemptsFor(sql, "o/r", 22, Date.now()).map((r) => r.outcome), ["worked"]);
-    const again = new IntakeBrain({ blockConcurrencyWhile: (fn: () => unknown) => fn(), storage: { sql, get: async (k: string) => kv.get(k), put: async (k: string, v: unknown) => { kv.set(k, v); }, delete: async () => {}, setAlarm: async () => {}, getAlarm: async () => null } } as never, { AGENT_KEY: "k", AGENT_ORG: "o", INTAKE_GH_TOKEN: "t", INTAKE_GH_REPO: "o/r", BUILD_REPOS: "o/r" } as never) as any;
+    const again = new IntakeBrain({ blockConcurrencyWhile: (fn: () => unknown) => fn(), storage: { sql, list: async ({ prefix = "" }: { prefix?: string } = {}) => new Map([...kv].filter(([k]) => k.startsWith(prefix))), get: async (k: string) => kv.get(k), put: async (k: string, v: unknown) => { kv.set(k, v); }, delete: async () => {}, setAlarm: async () => {}, getAlarm: async () => null } } as never, { AGENT_KEY: "k", AGENT_ORG: "o", INTAKE_GH_TOKEN: "t", INTAKE_GH_REPO: "o/r", BUILD_REPOS: "o/r" } as never) as any;
     await kv.set("stall:last", 0);
     await again.stallSweep();
     assert.equal(openFlags(sql).length, 1);

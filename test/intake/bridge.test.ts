@@ -13,7 +13,7 @@ function brainWith() {
     blockConcurrencyWhile: (fn: () => unknown) => fn(),
     storage: {
       sql: { exec: (q: string, ...a: unknown[]) => { const st = db.prepare(q); if (/^\s*SELECT/i.test(q)) return { toArray: () => st.all(...(a as never[])) }; writes.push(q.trim().split(/\s+/)[0]!); st.run(...(a as never[])); return { toArray: () => [] }; } },
-      get: async (k: string) => kv.get(k), put: async (k: string, v: unknown) => { writes.push(`put ${k}`); kv.set(k, v); }, delete: async () => {}, setAlarm: async () => {},
+      list: async ({ prefix = "" }: { prefix?: string } = {}) => new Map([...kv].filter(([k]) => k.startsWith(prefix))), get: async (k: string) => kv.get(k), put: async (k: string, v: unknown) => { writes.push(`put ${k}`); kv.set(k, v); }, delete: async () => {}, setAlarm: async () => {},
     },
   };
   const brain = new IntakeBrain(ctx as never, { AGENT_ORG: "lld-team", APEX_DOMAIN: "spaces.example.com", INTAKE_GH_TOKEN: "t", INTAKE_GH_REPO: "o/harbor-edge", BUILD_REPOS: "o/harbor-edge", AGENT_WEEKLY_USD: "intake=5,builder=3" } as never);
