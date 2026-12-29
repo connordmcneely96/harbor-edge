@@ -42,7 +42,7 @@ function makeBrain(routes: Record<string, unknown>, envOver: Record<string, stri
           return { toArray: () => [] };
         },
       },
-      get: async (k: string) => kv.get(k),
+      list: async ({ prefix = "" }: { prefix?: string } = {}) => new Map([...kv].filter(([k]) => k.startsWith(prefix))), get: async (k: string) => kv.get(k),
       put: async (k: string, v: unknown) => { kv.set(k, v); },
       delete: async (k: string) => { kv.delete(k); },
       setAlarm: async () => {},

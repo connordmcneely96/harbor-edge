@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { IntakeBrain } from "../../src/intake.ts";
 
 function brain() {
-  const ctx = { blockConcurrencyWhile: (fn: () => unknown) => fn(), storage: { sql: { exec: () => ({ toArray: () => [] }) }, get: async () => undefined, put: async () => {}, setAlarm: async () => {} } };
+  const ctx = { blockConcurrencyWhile: (fn: () => unknown) => fn(), storage: { sql: { exec: () => ({ toArray: () => [] }) }, list: async () => new Map(), get: async () => undefined, put: async () => {}, setAlarm: async () => {} } };
   return new IntakeBrain(ctx as never, { APEX_DOMAIN: "spaces.example.com" } as never) as unknown as { webText(u: string): Promise<{ title: string; text: string }> };
 }
 const page = "<html><head><title>A real page</title></head><body>" + "Useful words about building agents. ".repeat(10) + "</body></html>";

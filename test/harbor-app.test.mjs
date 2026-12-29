@@ -691,7 +691,7 @@ describe("the installed app (runway 296)", () => {
     assert.ok(m.icons.some((i) => i.purpose === "maskable"));
     for (const i of [...m.icons, ...m.shortcuts.flatMap((s) => s.icons)].filter((i) => i.src.startsWith("/harbor/"))) assert.ok(existsSync(new URL(`../harbor-app/${i.src.slice(8)}`, import.meta.url)), i.src);
     const html = read("index.html");
-    for (const s of m.shortcuts) assert.ok(html.includes(`href="${s.url.replace("/harbor/", "")}"`), s.url);
+    for (const s of m.shortcuts) assert.ok(s.url === "/harbor/?new=1" ? html.includes("data-new") : html.includes(`href="${s.url.replace("/harbor/", "")}"`), s.url);
   });
   test("no request to another company for fonts or code", () => {
     for (const t of [read("app.css"), read("index.html"), readFileSync(new URL("../web-theme/harbor-theme.css", import.meta.url), "utf8")]) assert.doesNotMatch(t, /googleapis|gstatic|cdn/);

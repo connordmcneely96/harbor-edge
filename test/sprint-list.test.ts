@@ -54,7 +54,7 @@ function world(env: object = {}) {
   const db = new DatabaseSync(":memory:");
   const exec = (q: string, ...a: unknown[]) => { const st = db.prepare(q); const rows = /^\s*(SELECT|WITH)\b/i.test(q) ? (st.all(...(a as never[])) as Record<string, unknown>[]) : (st.run(...(a as never[])), []); return { toArray: () => rows, one: () => rows[0]! }; };
   const kv = new Map<string, unknown>();
-  const storage = { sql: { exec }, get: async (k: string) => structuredClone(kv.get(k)), put: async (k: string, v: unknown) => void kv.set(k, structuredClone(v)), delete: async (k: string) => kv.delete(k), getAlarm: async () => null, setAlarm: async () => {}, list: async () => new Map(kv) };
+  const storage = { sql: { exec }, list: async ({ prefix = "" }: { prefix?: string } = {}) => new Map([...kv].filter(([k]) => k.startsWith(prefix))), get: async (k: string) => structuredClone(kv.get(k)), put: async (k: string, v: unknown) => void kv.set(k, structuredClone(v)), delete: async (k: string) => kv.delete(k), getAlarm: async () => null, setAlarm: async () => {}, list: async () => new Map(kv) };
   const w = { text: JSON.stringify(LIST) as string | null, issues: [] as unknown[] | null, asked: [] as string[] };
   const mk = () => {
     const b = new IntakeBrain({ blockConcurrencyWhile: (f: () => unknown) => f(), storage } as never, { INTAKE_GH_TOKEN: "t", INTAKE_GH_REPO: "o/private", BUILD_REPOS: "o/harbor-edge", ...env } as never) as any;

@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { IntakeBrain } from "../../src/intake.ts";
 
 function brain() {
-  const ctx = { blockConcurrencyWhile: (fn: () => unknown) => fn(), storage: { sql: { exec: () => ({ toArray: () => [] }) }, get: async () => undefined, put: async () => {}, delete: async () => {}, setAlarm: async () => {} } };
+  const ctx = { blockConcurrencyWhile: (fn: () => unknown) => fn(), storage: { sql: { exec: () => ({ toArray: () => [] }) }, list: async () => new Map(), get: async () => undefined, put: async () => {}, delete: async () => {}, setAlarm: async () => {} } };
   return new IntakeBrain(ctx as never, { INTAKE_GH_TOKEN: "t", INTAKE_GH_REPO: "o/harbor-edge", BUILD_REPOS: "o/harbor-edge" } as never) as unknown as {
     openInLane(l: string): Promise<number>; justFiled: Map<string, { lane: string; at: number }>;
   };

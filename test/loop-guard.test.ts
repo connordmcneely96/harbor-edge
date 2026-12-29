@@ -114,7 +114,7 @@ function world() {
   };
   const kv = new Map<string, unknown>();
   let alarm: number | null = null;
-  const storage = { sql: { exec }, get: async (k: string) => structuredClone(kv.get(k)), put: async (k: string, v: unknown) => void kv.set(k, structuredClone(v)), delete: async (k: string) => kv.delete(k), getAlarm: async () => alarm, setAlarm: async (t: number) => void (alarm = t), list: async () => new Map(kv) };
+  const storage = { sql: { exec }, list: async ({ prefix = "" }: { prefix?: string } = {}) => new Map([...kv].filter(([k]) => k.startsWith(prefix))), get: async (k: string) => structuredClone(kv.get(k)), put: async (k: string, v: unknown) => void kv.set(k, structuredClone(v)), delete: async (k: string) => kv.delete(k), getAlarm: async () => alarm, setAlarm: async (t: number) => void (alarm = t), list: async () => new Map(kv) };
   const ctx = { blockConcurrencyWhile: (fn: () => unknown) => fn(), storage };
   const env = { INTAKE_GH_TOKEN: "t", INTAKE_GH_REPO: "o/nexus", BUILD_REPOS: "o/harbor-edge", AGENT_ORG: "lld", APEX_DOMAIN: "x.dev", AGENT_KEY: "rbk_lld", HUB_AGENT_KEY_CLAUDE: "rbk_claude", HUB_CLAUDE_REPO: "o/harbor-edge", GEMINI_WAKE_EMAIL: "gem@x.test", WAKE_FROM: "harbor@x.test", WAKE_MAIL: { send: async () => ({}) }, GROK_WAKE_URL: "https://wake.test/r", GROK_WAKE_KEY: "k" };
   const members = [

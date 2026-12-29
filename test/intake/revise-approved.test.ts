@@ -10,7 +10,7 @@ function brain() {
     blockConcurrencyWhile: (fn: () => unknown) => fn(),
     storage: {
       sql: { exec: (q: string, ...a: unknown[]) => { const st = db.prepare(q); if (/^\s*SELECT/i.test(q)) return { toArray: () => st.all(...(a as never[])) }; st.run(...(a as never[])); return { toArray: () => [] }; } },
-      get: async () => undefined, put: async () => {}, delete: async () => {}, setAlarm: async () => {},
+      list: async () => new Map(), get: async () => undefined, put: async () => {}, delete: async () => {}, setAlarm: async () => {},
     },
   };
   globalThis.fetch = (async () => Response.json({})) as typeof fetch;

@@ -173,7 +173,7 @@ function setup(opts: { issues?: any; pulls?: any; paused?: boolean; items?: Reco
     return { toArray: () => rows, one: () => rows[0]! };
   };
   const kv = new Map<string, unknown>();
-  const storage = { sql: { exec }, get: async (k: string) => kv.get(k), put: async (k: string, v: unknown) => void kv.set(k, structuredClone(v)), delete: async (k: string) => kv.delete(k), setAlarm: async () => {} };
+  const storage = { sql: { exec }, list: async ({ prefix = "" }: { prefix?: string } = {}) => new Map([...kv].filter(([k]) => k.startsWith(prefix))), get: async (k: string) => kv.get(k), put: async (k: string, v: unknown) => void kv.set(k, structuredClone(v)), delete: async (k: string) => kv.delete(k), setAlarm: async () => {} };
   const ctx = { blockConcurrencyWhile: async (fn: () => unknown) => fn(), storage };
   const env = { INTAKE_GH_TOKEN: "t", INTAKE_GH_REPO: "o/harbor-edge", AGENT_ORG: "lld", APEX_DOMAIN: "x.dev", AGENT_KEY: "k" };
   const b = new IntakeBrain(ctx as never, env as never) as any;

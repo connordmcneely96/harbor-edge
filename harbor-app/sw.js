@@ -27,3 +27,24 @@ self.addEventListener("fetch", (e) => {
   if (!FILES.includes(path)) return;
   e.respondWith(caches.open(CACHE).then((c) => c.match(path)).then((hit) => hit || fetch(e.request)));
 });
+
+// Alerts (runway 300). The words come encrypted from Harbor's own Worker. A push must always show something.
+self.addEventListener("push", (e) => {
+  let d = {}; try { d = e.data?.json() ?? {}; } catch { /* an odd message still gets a plain alert */ }
+  e.waitUntil(self.registration.showNotification(d.title || "Harbor", {
+    body: d.body || "Something needs you.", icon: "/harbor/icon-192.png", badge: "/harbor/icon-badge.png",
+    tag: d.title || "harbor", renotify: true, requireInteraction: !!d.urgent, data: { url: d.url || null },
+  }));
+});
+self.addEventListener("notificationclick", (e) => {
+  e.notification.close();
+  let to = new URL("/harbor/", self.location.origin);
+  try { const u = new URL(e.notification.data?.url ?? ""); if (u.origin === self.location.origin) to = u; } catch { /* no address: the Bridge */ }
+  if (!to.pathname.startsWith("/harbor/")) to = new URL(`/harbor/#/r${to.pathname}`, self.location.origin); // a Rowboat page opens inside Harbor
+  if (to.hash === "#/r/") to.hash = "";
+  e.waitUntil((async () => {
+    const open = (await self.clients.matchAll({ type: "window", includeUncontrolled: true })).find((c) => new URL(c.url).pathname.startsWith("/harbor/"));
+    if (!open) return self.clients.openWindow(to.href);
+    await open.focus(); open.postMessage({ go: to.hash || "#/bridge" });
+  })());
+});

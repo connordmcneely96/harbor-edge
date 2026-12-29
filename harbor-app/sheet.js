@@ -1,7 +1,7 @@
 // One bottom sheet for the whole app (runway 296): a native dialog, so Back, Escape and a tap outside all close it and
 // the page behind can't be reached. Drag it down by its head to put it away; the Close button does the same.
 
-import { el } from "./progress.js";
+import { rehome } from "./pwa.js";
 
 /** Let go after this much of a pull, or a quick flick, and the sheet closes. */
 export function closesOn(dy, ms, height) { return dy > Math.min(160, height * 0.3) || (dy > 24 && dy / Math.max(1, ms) > 0.6); }
@@ -11,7 +11,7 @@ export function createSheet(dialog) {
   let start = null, onClose = null;
   const close = () => { if (dialog.open) dialog.close(); };
   dialog.querySelector(".sheet-close").addEventListener("click", close);
-  dialog.addEventListener("close", () => { dialog.style.removeProperty("--pull"); const f = onClose; onClose = null; f?.(); });
+  dialog.addEventListener("close", () => { rehome(dialog); dialog.style.removeProperty("--pull"); const f = onClose; onClose = null; f?.(); });
   if (!("closedBy" in HTMLDialogElement.prototype)) dialog.addEventListener("click", (e) => { if (e.target === dialog && e.clientY < dialog.getBoundingClientRect().top) close(); });
 
   head.addEventListener("pointerdown", (e) => {
@@ -28,9 +28,9 @@ export function createSheet(dialog) {
   head.addEventListener("pointerup", end); head.addEventListener("pointercancel", end);
 
   return {
-    open(name, content, { closed = null, wide = false } = {}) {
+    open(name, content, { closed = null, wide = false, fit = false } = {}) {
       title.textContent = name; body.replaceChildren(content); body.scrollTop = 0; onClose = closed;
-      dialog.classList.toggle("tall", wide);
+      dialog.classList.toggle("tall", wide); dialog.classList.toggle("fit", fit);
       if (!dialog.open) dialog.showModal();
     },
     fill(content) { body.replaceChildren(content); },
@@ -38,4 +38,3 @@ export function createSheet(dialog) {
     get isOpen() { return dialog.open; },
   };
 }
-export { el };

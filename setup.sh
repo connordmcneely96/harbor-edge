@@ -364,6 +364,7 @@ cat > src/worker.ts <<'HARBOR_EOF'
  * and X-Forwarded-Proto. Harbor trusts both (deployment.ts, origin.ts, ws.ts),
  * so org resolution and self-described URLs (MCP and OAuth metadata) stay correct.
  */
+import { readSub } from "./push";
 import { Container, getContainer } from "@cloudflare/containers";
 import { Client } from "pg";
 import { AgentBrain, audioDecisions, ownAppNotSetUp, withAppServers } from "./agent";
@@ -614,6 +615,9 @@ const worker = {
     if (url.pathname === "/api/v1/catalog" && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return catalogRoute(request, env, url);
     }
+    if ((url.pathname === PUSH_PATH || url.pathname === PULL_PATH) && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
+      return url.pathname === PULL_PATH ? pullRoute(request, env, url) : pushRoute(request, env, url);
+    }
     if (url.pathname === SWITCH_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return switchRoute(request, env, url);
     }
@@ -818,6 +822,47 @@ async function sprintApproveRoute(request: Request, env: Env, url: URL): Promise
   const answer = await (async () => intakeOf(env).approveSprint(body.id as string, body.action as "approve" | "undo", member.id!, member.displayName ?? ""))().catch(() => null);
   if (!answer) return say(502, { error: "Harbor couldn't finish that. Nothing changed. Try again in a moment." });
   return say(answer.status, { ok: answer.ok, text: answer.text, approval: answer.approval ?? null });
+}
+
+const PULL_PATH = "/api/v1/pull";
+const PUSH_PATH = "/api/v1/push";
+/** GET for a signed-in person, from the Harbor app only. */
+async function personGet(request: Request, env: Env, url: URL): Promise<Response | { member: Member; say: Say }> {
+  const cors = bridgeCors(env, request.headers.get("Origin"));
+  const say: Say = (status, body) => Response.json(body, { status, headers: { ...cors, "Cache-Control": "private, no-store" } });
+  if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...cors, "Access-Control-Allow-Methods": "GET", "Access-Control-Max-Age": "600" } });
+  if (request.method !== "GET") return Response.json({ error: "read-only" }, { status: 405, headers: { ...cors, Allow: "GET" } });
+  const member = await memberOf(request, env, url);
+  if (!member) return signedOut(env, cors);
+  if (isAgent(member)) return say(403, { error: "this is for people; an agent is refused" });
+  return { member, say };
+}
+
+/** GET /api/v1/pull?repo=owner/name&pr=12 (299): one pull request to read on a phone. Read-only; merging stays on GitHub. */
+async function pullRoute(request: Request, env: Env, url: URL): Promise<Response> {
+  const p = await personGet(request, env, url);
+  if (p instanceof Response) return p;
+  const repo = url.searchParams.get("repo") ?? "", pr = Number(url.searchParams.get("pr"));
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !Number.isInteger(pr) || pr < 1 || pr > 9_999_999) return p.say(400, { error: "send repo=owner/name and pr=number" });
+  const data = await (async (): Promise<Record<string, unknown> | null> => intakeOf(env).pullReview(repo, pr))().catch(() => undefined);
+  if (data === undefined) return p.say(502, { error: "Harbor can't read that pull request right now." });
+  return data ? p.say(200, data) : p.say(404, { error: "Harbor only opens pull requests from its own build repos." });
+}
+
+/** /api/v1/push (300): GET gives the key a browser subscribes with; POST {on: subscription} or {off: endpoint} for this device. */
+async function pushRoute(request: Request, env: Env, url: URL): Promise<Response> {
+  if (request.method === "GET") {
+    const g = await personGet(request, env, url);
+    if (g instanceof Response) return g;
+    const key = await (async () => intakeOf(env).pushKey())().catch(() => null);
+    return key ? g.say(200, { key }) : g.say(502, { error: "Harbor can't set up alerts right now." });
+  }
+  const p = await personPost(request, env, url);
+  if (p instanceof Response) return p;
+  const sub = p.body?.on ? readSub(p.body.on) : null, off = typeof p.body?.off === "string" ? p.body.off.slice(0, 1024) : null;
+  if (!sub && !off) return p.say(400, { error: "send {on: subscription} or {off: endpoint}" });
+  const r = await (async (): Promise<{ status: number; ok: boolean; text: string }> => (sub ? intakeOf(env).pushOn(sub, p.member.id!) : intakeOf(env).pushOff(off!, p.member.id!)))().catch(() => null);
+  return r ? p.say(r.status, { ok: r.ok, text: r.text }) : p.say(502, { error: "Harbor couldn't save that. Nothing changed." });
 }
 
 const SWITCH_PATH = "/api/v1/catalog/switch";
@@ -3398,6 +3443,8 @@ import { getContainer } from "@cloudflare/containers";
 import type { Env } from "./worker";
 import { BudgetError, ROUTER_VERSION, assertDataRule, dataRulesLine, extractJson, geminiPublic, route, weeklyCaps, workersAI, type Agent } from "./models";
 import { alertChannels, alertsLine, notify, telegramChats, telegramDiagnose, type Alert } from "./notify";
+import { newVapid, pushText, sendPush, type PushSub, type VapidKeys } from "./push";
+import { checksWord, layOut, type PullFile } from "./review";
 import { BREAKER_KEY, SPRINTS, alertFor, ask as breakerAskOne, breakerStatusLine, guarded, loadBreakers, modelName, report as breakerReportOne, retryAt, saveBreakers, type Verdict } from "./breaker-use";
 import type { Breakers } from "./breaker";
 import { promptHasNote, reuseKey, sqlReuseStore, withReuse, type ReuseStore } from "./answer-reuse";
@@ -5957,9 +6004,13 @@ export class IntakeBrain extends DurableObject<Env> {
       const k = decideKeys(r).find((x) => shippedBy.has(x));
       return { since: Number(r.created_at) || null, shipped: k ? shippedBy.get(k)! : null };
     };
+    // The buttons under each card or spec, so the app can show them and cast the person's own vote (298).
+    const polls = new Map<string, string[]>();
+    for (const prefix of ["poll:", "specpoll:"]) for (const [k, v] of await this.ctx.storage.list<{ itemId?: string }>({ prefix })) if (v?.itemId) polls.set(`${prefix}${v.itemId}`, [...(polls.get(`${prefix}${v.itemId}`) ?? []), k.slice(prefix.length)]);
+    const ask = (r: Record<string, unknown>, prefix: string) => ({ polls: (polls.get(`${prefix}${String(r.id)}`) ?? []).slice(-12), message: r.message_id ? String(r.message_id) : null, source: /^https?:/.test(String(r.url ?? "")) ? String(r.url) : null });
     const decide = [
-      ...q("SELECT * FROM items WHERE status = 'spec' ORDER BY created_at DESC LIMIT 8").map((r) => ({ kind: "spec", ...item(r), ...waiting(r) })),
-      ...q("SELECT * FROM items WHERE status = 'posted' ORDER BY wsjf DESC, created_at DESC LIMIT 12").map((r) => ({ kind: "card", ...item(r), ...waiting(r) })),
+      ...q("SELECT * FROM items WHERE status = 'spec' ORDER BY created_at DESC LIMIT 8").map((r) => ({ kind: "spec", ...item(r), ...waiting(r), ...ask(r, "specpoll:") })),
+      ...q("SELECT * FROM items WHERE status = 'posted' ORDER BY wsjf DESC, created_at DESC LIMIT 12").map((r) => ({ kind: "card", ...item(r), ...waiting(r), ...ask(r, "poll:") })),
     ];
     const builds = this.buildsBoard(q, item);
     // In flight = building or in review, failures first; merged and abandoned builds are not "building" (638V).
@@ -6283,7 +6334,7 @@ export class IntakeBrain extends DurableObject<Env> {
   }
 
   private async activityPing(ev: { kind: "message" | "reaction" | "vote"; spaceId: string; reply?: boolean; emoji?: string; authorId?: string }): Promise<string> {
-    if (!alertChannels(this.env).length) return "alerts off";
+    if (!alertChannels(this.env).length && !(await this.pushSubs()).length) return "alerts off";
     if (ev.authorId && ev.authorId === (await this.me().catch(() => ""))) return "Harbor itself";
     const { spaces } = (await this.cached("spaces", () => this.harbor("GET", "/v1/spaces"))) as { spaces: { id: string; name: string; kind: string }[] };
     const space = spaces.find((x) => x.id === ev.spaceId);
@@ -6303,7 +6354,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const more = last.pending ? ` (+${last.pending} more)` : "";
     // Normal, not quiet: ntfy's low-priority channel is silent and hidden on many Android phones (seen on
     // Connor's Motorola, 4 Nov), so a quiet ping looked like no ping. The 30s burst batching keeps it calm.
-    const sent = await this.alert({ level: "normal", title: `${who} ${what}${more}`, body: "Open Rowboat to see it.", url: this.webUrl() });
+    const sent = await this.alert({ level: "normal", title: `${who} ${what}${more}`, body: "Open Harbor to see it.", url: this.webUrl(), ...(ev.authorId ? { from: ev.authorId } : {}) });
     return sent.some((x) => x.endsWith("sent")) ? (sent.every((x) => x.endsWith("sent")) ? "sent" : sent.join(", ")) : sent.join(", ") || "not sent";
   }
 
@@ -6328,8 +6379,65 @@ export class IntakeBrain extends DurableObject<Env> {
   /** Send a phone alert (630T). Never throws; the caller has already posted in Rowboat. */
   private async alert(a: Alert): Promise<string[]> {
     const sent = await notify(this.env, a);
+    const pushed = await this.pushAll(a).catch(() => null); // Harbor's own alerts (300) go beside the channels
+    if (pushed) sent.push(pushed);
     if (sent.some((s) => s.includes("failed"))) console.error(JSON.stringify({ msg: "alert failed", sent }));
     return sent;
+  }
+
+  // ── alerts from the Harbor app itself (300) ────────────────────────────────
+  private async pushSubs(): Promise<PushSub[]> { return (await this.ctx.storage.get<PushSub[]>("push:subs")) ?? []; }
+  private async vapid(): Promise<VapidKeys> {
+    const had = await this.ctx.storage.get<VapidKeys>("push:vapid");
+    if (had) return had;
+    const made = await newVapid();
+    // Two first visits at once must end with one key, or one browser would be subscribed to a key Harbor doesn't have.
+    return this.ctx.blockConcurrencyWhile(async () => (await this.ctx.storage.get<VapidKeys>("push:vapid")) ?? (await this.ctx.storage.put("push:vapid", made), made));
+  }
+  private pushContact(): string { return `https://${this.env.WEB_DOMAIN || this.env.APEX_DOMAIN}`; }
+
+  /** The public half of the signing key: what a browser subscribes with. */
+  async pushKey(): Promise<string> { return (await this.vapid()).publicKey; }
+  async pushOn(sub: Pick<PushSub, "endpoint" | "p256dh" | "auth">, memberId: string): Promise<{ status: number; ok: boolean; text: string }> {
+    const all = (await this.pushSubs()).filter((s) => s.endpoint !== sub.endpoint);
+    const mine = all.filter((s) => s.memberId === memberId).slice(-4); // five devices a person: the oldest gives way
+    const row: PushSub = { endpoint: sub.endpoint, p256dh: sub.p256dh, auth: sub.auth, memberId, at: Date.now() };
+    await this.ctx.storage.put("push:subs", [...all.filter((s) => s.memberId !== memberId), ...mine, row].slice(-40));
+    const hello = pushText({ level: "normal", title: "Alerts are on", body: "Harbor will tell you here when something needs you.", url: `${this.pushContact()}/harbor/` })!;
+    const sent = await sendPush(row, hello, await this.vapid(), this.pushContact(), false);
+    return sent === "sent" ? { status: 200, ok: true, text: "Alerts are on for this device." } : { status: 200, ok: true, text: "Saved, but the first alert didn't go through. Try the switch again in a minute." };
+  }
+  async pushOff(endpoint: string, memberId: string): Promise<{ status: number; ok: boolean; text: string }> {
+    await this.ctx.storage.put("push:subs", (await this.pushSubs()).filter((s) => !(s.endpoint === endpoint && s.memberId === memberId)));
+    return { status: 200, ok: true, text: "Alerts are off for this device." };
+  }
+  private async pushAll(a: Alert): Promise<string | null> {
+    const text = pushText(a), subs = text ? (await this.pushSubs()).filter((s) => s.memberId !== a.from) : [];
+    if (!text || !subs.length) return null;
+    const keys = await this.vapid();
+    const got = await Promise.all(subs.map((s) => sendPush(s, text, keys, this.pushContact(), a.level !== "normal")));
+    const gone = new Set(subs.filter((_, i) => got[i] === "gone").map((s) => s.endpoint));
+    if (gone.size) await this.ctx.storage.put("push:subs", (await this.pushSubs()).filter((s) => !gone.has(s.endpoint)));
+    return got.includes("sent") ? "Harbor app sent" : got.every((g) => g === "gone") ? null : "Harbor app failed";
+  }
+
+  /** A pull request in a build repo, laid out for a phone (299). A private repo's code stays on GitHub: names and counts only. */
+  async pullReview(repo: string, pr: number): Promise<Record<string, unknown> | null> {
+    if (!this.buildRepos().includes(repo)) return null;
+    const p = (await this.gh("GET", `/repos/${repo}/pulls/${pr}`)) as { number: number; title: string; body?: string | null; state: string; draft?: boolean; merged?: boolean; mergeable?: boolean | null; html_url: string; user?: { login?: string }; additions: number; deletions: number; changed_files: number; created_at: string; head: { sha: string; ref: string }; base: { repo: { private: boolean } } };
+    const secret = p.base.repo.private !== false;
+    const [files, checks] = await Promise.all([
+      this.gh("GET", `/repos/${repo}/pulls/${pr}/files?per_page=100`) as Promise<PullFile[]>,
+      (this.gh("GET", `/repos/${repo}/commits/${p.head.sha}/check-runs?per_page=50`) as Promise<{ check_runs?: { name: string; status: string; conclusion: string | null; html_url: string }[] }>).catch(() => null),
+    ]);
+    const runs = checks?.check_runs ?? [];
+    return {
+      repo, pr: p.number, title: p.title, body: String(p.body ?? "").slice(0, 6000), by: p.user?.login ?? null, url: p.html_url, at: p.created_at, branch: p.head.ref,
+      state: p.merged ? "merged" : p.state === "closed" ? "closed" : p.draft ? "draft" : "open", conflicts: p.mergeable === false && !p.merged,
+      add: p.additions, del: p.deletions, files: p.changed_files, more: Math.max(0, p.changed_files - files.length), secret,
+      checks: { word: checks ? checksWord(runs) : "unknown", runs: runs.map((r) => ({ name: r.name, state: r.status !== "completed" ? "running" : r.conclusion, url: r.html_url })) },
+      chapters: layOut(files, { secret }),
+    };
   }
 
   /** Runway 259: the tool gate switched a tool server off. One phone alert; the agent calls this once per switch-off. */
@@ -9202,6 +9310,132 @@ export function renderStandup(
   return `\n🧭 **Standup:** ${openText} · ${mergedText}${queuedText}${gapText}.`;
 }
 HARBOR_EOF
+cat > src/push.ts <<'HARBOR_EOF'
+// Alerts on the phone from Harbor itself (runway 300 / 649R): the Web Push standard (RFC 8030, 8188, 8291, 8292), no
+// library and no outside account. The message is encrypted for one browser, so the push service in between can't read it.
+// Harbor makes its own signing key on first use and keeps it in the intake brain's storage; it is never shown or logged.
+import type { Alert } from "./notify";
+
+export type PushSub = { endpoint: string; p256dh: string; auth: string; memberId: string; at: number };
+export type VapidKeys = { publicKey: string; privateJwk: JsonWebKey };
+type Bytes = Uint8Array<ArrayBuffer>;
+
+const enc = new TextEncoder();
+export const b64u = (b: Uint8Array): string => btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+export const unb64u = (s: string): Bytes => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+const join = (...parts: Uint8Array[]): Bytes => { const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0)); let i = 0; for (const p of parts) { out.set(p, i); i += p.length; } return out; };
+
+/** Only the browsers' own push services, so a made-up address can't make Harbor call somewhere else. */
+export function pushHostOk(endpoint: string): boolean {
+  let u: URL; try { u = new URL(endpoint); } catch { return false; }
+  if (u.protocol !== "https:" || u.port || u.username || endpoint.length > 1024) return false;
+  return u.hostname === "fcm.googleapis.com" || u.hostname === "web.push.apple.com" || u.hostname.endsWith(".push.services.mozilla.com") || u.hostname.endsWith(".notify.windows.com");
+}
+
+/** A browser's subscription, checked: a known push service, a 65-byte key and a 16-byte secret. */
+export function readSub(v: unknown): Pick<PushSub, "endpoint" | "p256dh" | "auth"> | null {
+  const s = v as { endpoint?: unknown; keys?: { p256dh?: unknown; auth?: unknown } } | null;
+  if (!s || typeof s.endpoint !== "string" || !pushHostOk(s.endpoint) || typeof s.keys?.p256dh !== "string" || typeof s.keys.auth !== "string") return null;
+  try { const k = unb64u(s.keys.p256dh); if (k.length !== 65 || k[0] !== 4 || unb64u(s.keys.auth).length !== 16) return null; } catch { return null; }
+  return { endpoint: s.endpoint, p256dh: s.keys.p256dh, auth: s.keys.auth };
+}
+
+export async function newVapid(): Promise<VapidKeys> {
+  const k = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"])) as CryptoKeyPair;
+  return { publicKey: b64u(new Uint8Array((await crypto.subtle.exportKey("raw", k.publicKey)) as ArrayBuffer)), privateJwk: (await crypto.subtle.exportKey("jwk", k.privateKey)) as JsonWebKey };
+}
+
+async function hkdf(salt: Bytes, ikm: Bytes, info: Bytes, bytes: number): Promise<Bytes> {
+  const key = await crypto.subtle.importKey("raw", ikm, "HKDF", false, ["deriveBits"]);
+  return new Uint8Array(await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt, info }, key, bytes * 8));
+}
+
+/** RFC 8291: the text, encrypted for one browser (aes128gcm, one record). */
+export async function encryptFor(sub: Pick<PushSub, "p256dh" | "auth">, text: string): Promise<Bytes> {
+  const theirs = unb64u(sub.p256dh), salt = crypto.getRandomValues(new Uint8Array(16));
+  const pair = (await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"])) as CryptoKeyPair;
+  const mine = new Uint8Array((await crypto.subtle.exportKey("raw", pair.publicKey)) as ArrayBuffer);
+  const their = await crypto.subtle.importKey("raw", theirs, { name: "ECDH", namedCurve: "P-256" }, false, []);
+  const shared = new Uint8Array(await crypto.subtle.deriveBits({ name: "ECDH", public: their } as unknown as SubtleCryptoDeriveKeyAlgorithm, pair.privateKey, 256));
+  const ikm = await hkdf(unb64u(sub.auth), shared, join(enc.encode("WebPush: info\0"), theirs, mine), 32);
+  const cek = await hkdf(salt, ikm, enc.encode("Content-Encoding: aes128gcm\0") as Bytes, 16);
+  const nonce = await hkdf(salt, ikm, enc.encode("Content-Encoding: nonce\0") as Bytes, 12);
+  const key = await crypto.subtle.importKey("raw", cek, "AES-GCM", false, ["encrypt"]);
+  const body = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce }, key, join(enc.encode(text), new Uint8Array([2]))));
+  const head = new Uint8Array(21); head.set(salt); new DataView(head.buffer).setUint32(16, 4096); head[20] = mine.length;
+  return join(head, mine, body);
+}
+
+/** RFC 8292: a short-lived signed note that says who is sending. */
+export async function vapidHeader(endpoint: string, keys: VapidKeys, contact: string, now = Date.now()): Promise<string> {
+  const part = (o: object) => b64u(enc.encode(JSON.stringify(o)));
+  const body = `${part({ typ: "JWT", alg: "ES256" })}.${part({ aud: new URL(endpoint).origin, exp: Math.floor(now / 1000) + 12 * 3600, sub: contact })}`;
+  const key = await crypto.subtle.importKey("jwk", keys.privateJwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
+  const sig = new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, key, enc.encode(body)));
+  return `vapid t=${body}.${b64u(sig)}, k=${keys.publicKey}`;
+}
+
+/** What the phone shows. Quiet alerts don't buzz a phone; the rest carry their words and where they open. */
+export function pushText(a: Alert): string | null {
+  if (a.level === "quiet") return null;
+  return JSON.stringify({ title: a.title.slice(0, 120), body: a.body.slice(0, 400), url: a.url ?? null, urgent: a.level !== "normal" });
+}
+
+/** "sent", "gone" (the browser unsubscribed: forget it) or "failed". Never throws. */
+export async function sendPush(sub: PushSub, text: string, keys: VapidKeys, contact: string, urgent: boolean, send: (r: Request) => Promise<Response> = (r) => fetch(r)): Promise<"sent" | "gone" | "failed"> {
+  try {
+    const res = await send(new Request(sub.endpoint, {
+      method: "POST", redirect: "error",
+      headers: { authorization: await vapidHeader(sub.endpoint, keys, contact), "content-encoding": "aes128gcm", "content-type": "application/octet-stream", ttl: "43200", urgency: urgent ? "high" : "normal" },
+      body: await encryptFor(sub, text),
+    }));
+    return res.ok ? "sent" : res.status === 404 || res.status === 410 ? "gone" : "failed";
+  } catch { return "failed"; }
+}
+HARBOR_EOF
+
+cat > src/review.ts <<'HARBOR_EOF'
+// A pull request, laid out for a phone (runway 299 / 649Q). Plain code sorts the files into the order a person reads
+// them: the change itself, then its tests, the words, and last the files that machines write. It only reads.
+
+export type PullFile = { filename: string; status: string; additions: number; deletions: number; patch?: string; previous_filename?: string };
+export const CHAPTERS = [["code", "The change"], ["tests", "Its tests"], ["docs", "Words and rules"], ["setup", "Settings and workflows"], ["made", "Copied or generated"]] as const;
+export type Chapter = (typeof CHAPTERS)[number][0];
+
+/** Which part of the story a file belongs to. */
+export function chapterOf(path: string): Chapter {
+  if (/(^|\/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|setup\.sh|registry\.json|skills-data\.ts)$|^\.claude\/skills\/|\/web-guides\/|\.(png|jpe?g|webp|woff2?|ico|pdf)$|\.min\.js$/.test(path)) return "made";
+  if (/(^|\/)(test|tests|__tests__)\/|\.test\.[cm]?[jt]sx?$/.test(path)) return "tests";
+  if (/^\.github\/|(^|\/)(wrangler\.toml|package\.json|tsconfig\.json|[\w.-]+\.config\.\w+|harbor\.config\.env)$/.test(path)) return "setup";
+  if (/\.(md|txt)$/i.test(path)) return "docs";
+  return "code";
+}
+
+const FILE_LINES = 240, ALL_LINES = 2400;
+/** The files by chapter, biggest change first, with long ones cut and said to be cut. `secret`: names and counts only. */
+export function layOut(files: PullFile[], { secret = false } = {}) {
+  let left = ALL_LINES;
+  const out = CHAPTERS.map(([key, name]) => ({
+    key, name,
+    files: files.filter((f) => chapterOf(f.filename) === key).sort((a, b) => b.additions + b.deletions - a.additions - a.deletions).map((f) => {
+      const base = { path: f.filename, was: f.previous_filename ?? null, status: f.status, add: f.additions, del: f.deletions };
+      if (secret || key === "made" || !f.patch || left <= 0) return { ...base, patch: null, cut: 0 };
+      const lines = f.patch.split("\n"), take = Math.min(lines.length, FILE_LINES, left);
+      left -= take;
+      return { ...base, patch: lines.slice(0, take).join("\n"), cut: lines.length - take };
+    }),
+  })).filter((c) => c.files.length);
+  return out;
+}
+
+/** One word for the checks: red beats running beats green; none is said as none. */
+export function checksWord(runs: { status?: string; conclusion?: string | null }[]): "failed" | "running" | "passed" | "none" {
+  if (runs.some((r) => ["failure", "timed_out", "cancelled", "action_required", "startup_failure"].includes(String(r.conclusion)))) return "failed";
+  if (runs.some((r) => r.status !== "completed")) return "running";
+  return runs.length ? "passed" : "none";
+}
+HARBOR_EOF
+
 cat > src/standup.ts <<'HARBOR_EOF'
 // Morning standup from real records (runway 270, #250).
 //
@@ -12459,7 +12693,7 @@ cat > src/notify.ts <<'HARBOR_EOF'
 // Every alert also lands in a Rowboat thread from its caller, so the phone is never the only record.
 
 export type AlertLevel = "quiet" | "normal" | "high" | "emergency";
-export type Alert = { level: AlertLevel; title: string; body: string; url?: string };
+export type Alert = { level: AlertLevel; title: string; body: string; url?: string; /** the member who caused it: their own phone stays quiet */ from?: string };
 export type NotifyEnv = { NTFY_TOPIC?: string; NTFY_SERVER?: string; NTFY_TOKEN?: string; PUSHOVER_TOKEN?: string; PUSHOVER_USER?: string; TELEGRAM_BOT_TOKEN?: string; TELEGRAM_CHAT_ID?: string };
 
 const NTFY_PRIORITY: Record<AlertLevel, string> = { quiet: "2", normal: "3", high: "4", emergency: "5" };

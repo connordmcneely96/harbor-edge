@@ -57,7 +57,7 @@ function makeBrain() {
         st.run(...(args as never[]));
         return { toArray: () => [] };
       } },
-      get: async (k: string) => kv.get(k), put: async (k: string, v: unknown) => void kv.set(k, v),
+      list: async ({ prefix = "" }: { prefix?: string } = {}) => new Map([...kv].filter(([k]) => k.startsWith(prefix))), get: async (k: string) => kv.get(k), put: async (k: string, v: unknown) => void kv.set(k, v),
       delete: async (k: string) => void kv.delete(k), setAlarm: async () => {},
     },
   };

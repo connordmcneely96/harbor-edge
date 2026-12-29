@@ -15,7 +15,7 @@ function setup(opts: { invocations: any[]; pulls?: any[]; issue?: any; paused?: 
   };
   const kv = new Map<string, unknown>();
   let alarm: number | null = null;
-  const storage = { sql: { exec }, get: async (k: string) => kv.get(k), put: async (k: string, v: unknown) => void kv.set(k, v), delete: async (k: string) => kv.delete(k), getAlarm: async () => alarm, setAlarm: async (t: number) => void (alarm = t) };
+  const storage = { sql: { exec }, list: async ({ prefix = "" }: { prefix?: string } = {}) => new Map([...kv].filter(([k]) => k.startsWith(prefix))), get: async (k: string) => kv.get(k), put: async (k: string, v: unknown) => void kv.set(k, v), delete: async (k: string) => kv.delete(k), getAlarm: async () => alarm, setAlarm: async (t: number) => void (alarm = t) };
   const ctx = { blockConcurrencyWhile: (fn: () => unknown) => fn(), storage };
   const env = { INTAKE_GH_TOKEN: "t", INTAKE_GH_REPO: "o/nexus", BUILD_REPOS: "o/harbor-edge", AGENT_ORG: "lld", APEX_DOMAIN: "x.dev", AGENT_KEY: "rbk_lld", HUB_AGENT_KEY_CLAUDE: "rbk_claude", HUB_CLAUDE_REPO: "o/harbor-edge", HARBOR_ADMINS: opts.admins ?? "", HUB_CLAUDE_API_BILLING: opts.apiBilling ?? "" };
   const b = new IntakeBrain(ctx as never, env as never) as any;

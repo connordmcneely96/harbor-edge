@@ -20,6 +20,7 @@
  * and X-Forwarded-Proto. Harbor trusts both (deployment.ts, origin.ts, ws.ts),
  * so org resolution and self-described URLs (MCP and OAuth metadata) stay correct.
  */
+import { readSub } from "./push";
 import { Container, getContainer } from "@cloudflare/containers";
 import { Client } from "pg";
 import { AgentBrain, audioDecisions, ownAppNotSetUp, withAppServers } from "./agent";
@@ -270,6 +271,9 @@ const worker = {
     if (url.pathname === "/api/v1/catalog" && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return catalogRoute(request, env, url);
     }
+    if ((url.pathname === PUSH_PATH || url.pathname === PULL_PATH) && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
+      return url.pathname === PULL_PATH ? pullRoute(request, env, url) : pushRoute(request, env, url);
+    }
     if (url.pathname === SWITCH_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return switchRoute(request, env, url);
     }
@@ -474,6 +478,47 @@ async function sprintApproveRoute(request: Request, env: Env, url: URL): Promise
   const answer = await (async () => intakeOf(env).approveSprint(body.id as string, body.action as "approve" | "undo", member.id!, member.displayName ?? ""))().catch(() => null);
   if (!answer) return say(502, { error: "Harbor couldn't finish that. Nothing changed. Try again in a moment." });
   return say(answer.status, { ok: answer.ok, text: answer.text, approval: answer.approval ?? null });
+}
+
+const PULL_PATH = "/api/v1/pull";
+const PUSH_PATH = "/api/v1/push";
+/** GET for a signed-in person, from the Harbor app only. */
+async function personGet(request: Request, env: Env, url: URL): Promise<Response | { member: Member; say: Say }> {
+  const cors = bridgeCors(env, request.headers.get("Origin"));
+  const say: Say = (status, body) => Response.json(body, { status, headers: { ...cors, "Cache-Control": "private, no-store" } });
+  if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...cors, "Access-Control-Allow-Methods": "GET", "Access-Control-Max-Age": "600" } });
+  if (request.method !== "GET") return Response.json({ error: "read-only" }, { status: 405, headers: { ...cors, Allow: "GET" } });
+  const member = await memberOf(request, env, url);
+  if (!member) return signedOut(env, cors);
+  if (isAgent(member)) return say(403, { error: "this is for people; an agent is refused" });
+  return { member, say };
+}
+
+/** GET /api/v1/pull?repo=owner/name&pr=12 (299): one pull request to read on a phone. Read-only; merging stays on GitHub. */
+async function pullRoute(request: Request, env: Env, url: URL): Promise<Response> {
+  const p = await personGet(request, env, url);
+  if (p instanceof Response) return p;
+  const repo = url.searchParams.get("repo") ?? "", pr = Number(url.searchParams.get("pr"));
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !Number.isInteger(pr) || pr < 1 || pr > 9_999_999) return p.say(400, { error: "send repo=owner/name and pr=number" });
+  const data = await (async (): Promise<Record<string, unknown> | null> => intakeOf(env).pullReview(repo, pr))().catch(() => undefined);
+  if (data === undefined) return p.say(502, { error: "Harbor can't read that pull request right now." });
+  return data ? p.say(200, data) : p.say(404, { error: "Harbor only opens pull requests from its own build repos." });
+}
+
+/** /api/v1/push (300): GET gives the key a browser subscribes with; POST {on: subscription} or {off: endpoint} for this device. */
+async function pushRoute(request: Request, env: Env, url: URL): Promise<Response> {
+  if (request.method === "GET") {
+    const g = await personGet(request, env, url);
+    if (g instanceof Response) return g;
+    const key = await (async () => intakeOf(env).pushKey())().catch(() => null);
+    return key ? g.say(200, { key }) : g.say(502, { error: "Harbor can't set up alerts right now." });
+  }
+  const p = await personPost(request, env, url);
+  if (p instanceof Response) return p;
+  const sub = p.body?.on ? readSub(p.body.on) : null, off = typeof p.body?.off === "string" ? p.body.off.slice(0, 1024) : null;
+  if (!sub && !off) return p.say(400, { error: "send {on: subscription} or {off: endpoint}" });
+  const r = await (async (): Promise<{ status: number; ok: boolean; text: string }> => (sub ? intakeOf(env).pushOn(sub, p.member.id!) : intakeOf(env).pushOff(off!, p.member.id!)))().catch(() => null);
+  return r ? p.say(r.status, { ok: r.ok, text: r.text }) : p.say(502, { error: "Harbor couldn't save that. Nothing changed." });
 }
 
 const SWITCH_PATH = "/api/v1/catalog/switch";

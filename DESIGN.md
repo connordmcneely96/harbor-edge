@@ -95,6 +95,18 @@ The top of the Bridge is the brand drawn from live numbers (`scene.js`). It is t
 - Fonts, icons and code are served from Harbor. Nothing loads from another company's server.
 - Use what the browser has before writing code for it, and say what happens where it is missing.
 
+## Acting
+
+- A person decides where they are reading. The Decide deck shows a card's own words and its real buttons; the vote is theirs, through Rowboat.
+- A swipe moves; it never decides. A decision can be undone for five seconds before it is sent.
+- One orange button when there is one way forward. With two ways to build, neither is pushed.
+- Nothing typed is lost: a draft stays until it is sent, and a failure says so and keeps the text.
+- Merging stays on GitHub.
+
+## Day
+
+- Same shapes, the kit's Day colours. The harbor picture keeps its night sky in both looks, and its text stays light.
+
 ## Do and don't
 
 - Do give every control 44px and an answer to the finger (`:active`). Put `:hover` behind `(hover:hover) and (pointer:fine)`.
