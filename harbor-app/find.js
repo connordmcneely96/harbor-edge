@@ -2,6 +2,7 @@
 // app already has, and sends nothing anywhere.
 
 import { el } from "./progress.js";
+import { nativeHref } from "./chat.js";
 
 const SCREENS = [["Bridge", "#/bridge", "home progress spend"], ["Builds", "#/builds", "board shipped review"], ["All sprints", "#/sprints", "plan atlas mvp approve"], ["Spaces", "#/spaces", "team chat messages"], ["Activity", "#/activity", "mentions"], ["Agents", "#/agents", "claude grok gemini"], ["Tool catalog", "#/catalog", "mcp skills servers"]];
 const MAX = 30;
@@ -18,7 +19,7 @@ export function findAll(query, { bridge = null, sprints = null } = {}) {
   for (const x of [...(bridge?.decide ?? []), ...["building", "review", "onDeck", "shipped"].flatMap((c) => bridge?.builds?.[c] ?? [])]) {
     if (!x?.id || seen.has(x.id) || !hit(x.id, x.title)) continue;
     seen.add(x.id);
-    const href = x.link ? `#/r${x.link}` : x.pull?.url || x.issue;
+    const href = nativeHref(x.link) ?? (x.pull?.url || x.issue);
     if (href) out.push({ kind: x.kind ? "To decide" : "Build", title: x.title || x.id, href });
   }
   const plan = (s) => (sprints.groups ?? []).find((g) => g[0] === s.group)?.[1] ?? "Sprint"; // one number can be in two plans

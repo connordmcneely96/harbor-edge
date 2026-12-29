@@ -103,6 +103,13 @@ The top of the Bridge is the brand drawn from live numbers (`scene.js`). It is t
 - Nothing typed is lost: a draft stays until it is sent, and a failure says so and keeps the text.
 - Merge is offered only to people on the merge list, only when nothing blocks it, and takes two taps. The second button says what it will do. When it is blocked, say why and lead to GitHub.
 
+## Conversations
+
+- Flat messages, one per person run, a face with their initial. No bubbles.
+- A stray tap never decides a build. Build buttons open the Decide deck. The reactions offered are the ones Harbor's agent ignores; ✅ 👍 🚀 and any other are shown, never tappable.
+- Nothing is redrawn unless something changed, so a reader keeps their place, their selection and their half-typed text.
+- Read marks are Rowboat's: read in one place, read in both.
+
 ## Watching work
 
 - The Agents screen shows a run's own checklist, in its own words. No percentages, no guessed time left.

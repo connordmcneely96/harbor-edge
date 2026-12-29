@@ -4,7 +4,8 @@
 // No inline script (the page's CSP forbids it) and no innerHTML with data: text goes in through textContent.
 
 import { mintSession } from "./session.js";
-import { createChat, chatHref, parseChatHash } from "./chat.js";
+import { createChat, chatHref, nativeHref, parseChatHash, parseSpaceHash } from "./chat.js";
+import { createSpaces } from "./spaces.js";
 import { createFiles, parseFilesHash } from "./files.js";
 import { renderStation } from "./station.js";
 import { createCatalog } from "./catalog.js";
@@ -133,7 +134,7 @@ export function render(d, { stale = false, updating = false } = {}) {
   for (const x of deck ? deck.left(d.decide) : d.decide || []) {
     // 8 Nov: work that already merged is flagged so it can be skipped; every row says how long it has waited.
     row(dl, {
-      href: x.link ? `#/r${x.link}` : null,
+      href: nativeHref(x.link),
       deck: x.id,
       chat: chatHref(x.link),
       // Earlier work from the same link is shown as context, not as a reason to skip (Connor, 8 Nov: keep the Postman card).
@@ -181,7 +182,7 @@ const SEEN = "harbor-builds-seen";
 export function buildHref(x) {
   if (x.pull?.url) return x.pull.url;
   if (x.issue) return x.issue;
-  return x.link ? `#/r${x.link}` : null;
+  return nativeHref(x.link);
 }
 
 /** The meta line on a build card. Only what Harbor knows; nothing invented. */
@@ -307,14 +308,14 @@ function wireBoard() {
 
 // ── Harbor shell (638O): Bridge is native; the other tabs show Rowboat's own screens in the frame. ──────────
 export const TABS = ["bridge", "builds", "spaces", "activity", "agents", "browse"];
-const NATIVE = { bridge: "app", builds: "builds", chat: "chat", files: "files", catalog: "catalog", sprints: "sprints", agents: "agents" };
-let agents = null, chat = null, files = null, catalog = null, sprints = null, lastChat = null, sheet = null, deck = null, compose = null;
+const NATIVE = { bridge: "app", builds: "builds", chat: "chat", files: "files", catalog: "catalog", sprints: "sprints", agents: "agents", spaces: "spaces", activity: "activity" };
+let spaces = null, agents = null, chat = null, files = null, catalog = null, sprints = null, lastChat = null, sheet = null, deck = null, compose = null;
 
 /** "#/activity" → { tab, path }. Only paths inside this org are ever framed; anything else falls back to the Bridge. */
 export function resolveRoute(hash, org) {
   const h = (hash || "").replace(/^#/, "");
   const base = `/${org}`;
-  const tabPath = { spaces: base, activity: `${base}/activity`, browse: `${base}/browse` };
+  const tabPath = { browse: `${base}/browse` };
   const m = h.match(/^\/r(\/.*)$/);
   if (m && org) {
     const path = m[1];
@@ -324,42 +325,43 @@ export function resolveRoute(hash, org) {
     return { tab: "bridge", path: null };
   }
   const tab = h.replace(/^\//, "") || "bridge";
-  if (tab === "builds" || tab === "agents") return { tab, path: null }; // Rowboat's own agents page is #/r/<org>/agents
+  if (["builds", "agents", "spaces", "activity"].includes(tab)) return { tab, path: null }; // Rowboat's own pages are #/r/<org>/…
   if (tab !== "bridge" && TABS.includes(tab) && org) return { tab, path: tabPath[tab] };
   return { tab: "bridge", path: null };
 }
 
 /** Which way a screen change should move: deeper or to the right is forward. Same place: none. */
 export function direction(from, to) {
-  const at = (h) => { const p = (h || "#/bridge").replace(/^#\/?/, "").split("/")[0] || "bridge"; return { bridge: 0, builds: 10, sprints: 11, chat: 15, files: 16, spaces: 20, r: 20, activity: 30, agents: 40, catalog: 41 }[p] ?? 0; };
+  const at = (h) => { const p = (h || "#/bridge").replace(/^#\/?/, "").split("/")[0] || "bridge"; return { bridge: 0, builds: 10, sprints: 11, chat: 23, files: 24, spaces: 20, r: 22, space: 21, browse: 22, activity: 30, agents: 40, catalog: 41 }[p] ?? 0; };
   return from === to ? null : at(to) === at(from) ? null : at(to) > at(from) ? "forward" : "back";
 }
 
-let here = null; const scrolls = new Map();
+let here = null, came = null; const scrolls = new Map();
 /** Changes screen with a short slide where the browser can (view transitions), at once where it can't or motion is off. */
 function go() {
   if (here !== null && location.hash && !location.hash.startsWith("#/")) return; // a jump inside the page, not a screen
   const to = location.hash || "#/bridge", way = here === null ? null : direction(here, to);
   if (here !== null) scrolls.set(here, scrollY);
+  if (here !== null && here !== to && !/^#\/(chat|files|r)\//.test(here)) came = here; // where a thread's Back goes
   here = to; sheet?.close();
-  const swap = () => { route(); if (!/^#\/(chat|files)\//.test(to)) scrollTo(0, scrolls.get(to) ?? 0); };
+  const swap = () => { route(); if (!/^#\/(chat|space|files)\//.test(to)) scrollTo(0, scrolls.get(to) ?? 0); };
   if (!way || !document.startViewTransition || document.hidden || matchMedia("(prefers-reduced-motion: reduce)").matches) return swap();
   document.documentElement.dataset.way = way;
   document.startViewTransition(swap).finished.catch(() => {}).finally(() => { delete document.documentElement.dataset.way; });
 }
 
 function route() {
-  const thread = parseChatHash(location.hash);
+  const thread = parseChatHash(location.hash) ?? parseSpaceHash(location.hash);
   const filesView = !thread ? parseFilesHash(location.hash) : null;
   const catalogView = !thread && !filesView && location.hash === "#/catalog";
   const sprintsView = !thread && !filesView && location.hash === "#/sprints";
   const { tab, path } = sprintsView ? { tab: "sprints", path: null } : thread ? { tab: "chat", path: null } : filesView ? { tab: "files", path: null } : catalogView ? { tab: "catalog", path: null } : resolveRoute(location.hash, CFG.org);
   if (thread) lastChat = thread;
-  if (chat) { if (thread) { scrollTo(0, 0); chat.open(thread); } else chat.close(); }
+  if (chat) { if (thread) { scrollTo(0, 0); chat.open(thread, !thread.root ? "#/spaces" : came ?? `#/space/${thread.space}`); } else chat.close(); }
   if (files) {
     if (filesView) {
       scrollTo(0, 0);
-      const back = lastChat && lastChat.space === filesView.space ? `#/chat/${lastChat.space}/${lastChat.root}` : "#/bridge";
+      const back = lastChat && lastChat.space === filesView.space ? lastChat.root ? `#/chat/${lastChat.space}/${lastChat.root}` : `#/space/${lastChat.space}` : "#/spaces";
       files.open(filesView.space, back);
     } else files.close();
   }
@@ -367,7 +369,8 @@ function route() {
   if (sprints) { if (sprintsView) { sprints.open(); } else sprints.close(); }
   const own = NATIVE[tab] && !path; // a Rowboat page can share a tab with a screen of ours
   if (agents) { if (tab === "agents" && own) agents.open(); else agents.close(); }
-  const lit = tab === "catalog" ? "agents" : tab === "sprints" ? "builds" : tab; // opened from Agents and Builds: no tabs of their own
+  if (spaces) { if (own && (tab === "spaces" || tab === "activity")) spaces.open(tab); else spaces.close(); }
+  const lit = tab === "chat" || tab === "files" || tab === "browse" ? "spaces" : tab === "catalog" ? "agents" : tab === "sprints" ? "builds" : tab; // opened from Agents and Builds: no tabs of their own
   for (const a of document.querySelectorAll(".tabs a")) { if (a.dataset.tab === lit) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); }
   const frame = $("frame");
   for (const [t, id] of Object.entries(NATIVE)) $(id).hidden = t !== tab || !own;
@@ -391,7 +394,8 @@ function retap(e) {
   if (!a || a.getAttribute("aria-current") !== "page" || location.hash === "#/catalog" || location.hash === "#/sprints") return;
   e.preventDefault();
   const tab = a.dataset.tab;
-  if (tab === "agents" && location.hash !== "#/agents") { location.hash = "#/agents"; return; }
+  // in a thread, or on a Rowboat page
+  if (NATIVE[tab] && location.hash && location.hash !== `#/${tab}`) { location.hash = `#/${tab}`; return; }
   if (NATIVE[tab]) { scrollTo({ top: 0, behavior: "smooth" }); if (tab === "builds") $("board").scrollTo({ left: 0, behavior: "smooth" }); return; }
   const frame = $("frame"); const { path } = resolveRoute(`#/${tab}`, CFG.org);
   if (path) { $("loadbar").hidden = false; frame.src = path; frame.dataset.path = path; }
@@ -462,7 +466,8 @@ if (typeof document !== "undefined" && document.getElementById("app")) {
   sheet = createSheet($("sheet"));
   showLast();
   if (CFG.api && CFG.apex && CFG.org) {
-    chat = createChat({ api: CFG.api, apex: CFG.apex, org: CFG.org, $ }); chat.init();
+    spaces = createSpaces({ api: CFG.api, apex: CFG.apex, $, sheet }); spaces.init();
+    chat = createChat({ api: CFG.api, apex: CFG.apex, org: CFG.org, $, sheet, read: () => spaces.unread(), decide: async (id) => { await load(); const list = (deck?.left(bridge?.decide) ?? []).filter((x) => x.link), i = list.findIndex((x) => x.polls?.includes(id)); return i >= 0 && deck.open(list, i); } }); chat.init();
     files = createFiles({ api: CFG.api, apex: CFG.apex, org: CFG.org, $ }); files.init();
     catalog = createCatalog({ api: CFG.api, apex: CFG.apex, $ }); catalog.init();
     sprints = createSprints({ api: CFG.api, apex: CFG.apex, $, sheet }); sprints.init();

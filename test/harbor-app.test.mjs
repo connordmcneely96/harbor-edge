@@ -119,8 +119,10 @@ import { resolveRoute } from "../harbor-app/app.js";
 describe("Harbor shell routes (638O)", () => {
   test("tabs map to Rowboat's own screens in this org", () => {
     assert.deepEqual(resolveRoute("", "lld-team"), { tab: "bridge", path: null });
-    assert.deepEqual(resolveRoute("#/spaces", "lld-team"), { tab: "spaces", path: "/lld-team" });
-    assert.deepEqual(resolveRoute("#/activity", "lld-team"), { tab: "activity", path: "/lld-team/activity" });
+    assert.deepEqual(resolveRoute("#/spaces", "lld-team"), { tab: "spaces", path: null }, "our own screens since 303");
+    assert.deepEqual(resolveRoute("#/activity", "lld-team"), { tab: "activity", path: null });
+    assert.deepEqual(resolveRoute("#/r/lld-team/activity", "lld-team"), { tab: "activity", path: "/lld-team/activity" });
+    assert.deepEqual(resolveRoute("#/browse", "lld-team"), { tab: "browse", path: "/lld-team/browse" });
     assert.deepEqual(resolveRoute("#/agents", "lld-team"), { tab: "agents", path: null }, "our own screen since 302");
     assert.deepEqual(resolveRoute("#/r/lld-team/agents", "lld-team"), { tab: "agents", path: "/lld-team/agents" }, "Rowboat's page still opens");
   });
@@ -147,7 +149,7 @@ describe("Builds tab (638R)", () => {
   test("a card opens its PR, else its issue, else its thread inside Harbor", () => {
     assert.equal(buildHref({ pull: { url: "https://github.com/o/r/pull/9" }, issue: "https://github.com/o/r/issues/8", link: "/lld-team/s/a/t/b" }), "https://github.com/o/r/pull/9");
     assert.equal(buildHref({ issue: "https://github.com/o/r/issues/8", link: "/lld-team/s/a/t/b" }), "https://github.com/o/r/issues/8");
-    assert.equal(buildHref({ link: "/lld-team/s/a/t/b" }), "#/r/lld-team/s/a/t/b");
+    assert.equal(buildHref({ link: "/lld-team/s/a/t/b" }), "#/chat/a/b");
     assert.equal(buildHref({}), null);
   });
   test("the meta line says only what Harbor knows", () => {
@@ -708,7 +710,8 @@ describe("the installed app (runway 296)", () => {
     assert.equal(direction("#/bridge", "#/builds"), "forward");
     assert.equal(direction("#/sprints", "#/builds"), "back");
     assert.equal(direction("", "#/bridge"), null);
-    assert.equal(direction("#/spaces", "#/r/lld-team/x"), null);
+    assert.equal(direction("#/spaces", "#/r/lld-team/x"), "forward");
+    assert.equal(direction("#/spaces", "#/space/a"), "forward"); assert.equal(direction("#/chat/a/b", "#/space/a"), "back"); assert.equal(direction("#/chat/a/b", "#/chat/a/c"), null);
   });
   test("the sheet closes on a long pull or a flick, not on a nudge", () => {
     assert.equal(closesOn(20, 30, 600), false); assert.equal(closesOn(60, 900, 600), false);

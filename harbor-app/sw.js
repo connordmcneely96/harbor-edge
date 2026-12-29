@@ -40,6 +40,8 @@ self.addEventListener("notificationclick", (e) => {
   e.notification.close();
   let to = new URL("/harbor/", self.location.origin);
   try { const u = new URL(e.notification.data?.url ?? ""); if (u.origin === self.location.origin) to = u; } catch { /* no address: the Bridge */ }
+  const at = /^\/[^/]+\/s\/([\w-]{1,80})(?:\/t\/([\w-]{1,80}))?\/?$/.exec(to.pathname); // a Space or a thread has a screen of ours (303)
+  if (at) to = new URL(at[2] ? `/harbor/#/chat/${at[1]}/${at[2]}` : `/harbor/#/space/${at[1]}`, self.location.origin);
   if (!to.pathname.startsWith("/harbor/")) to = new URL(`/harbor/#/r${to.pathname}`, self.location.origin); // a Rowboat page opens inside Harbor
   if (to.hash === "#/r/") to.hash = "";
   e.waitUntil((async () => {
