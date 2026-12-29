@@ -649,3 +649,76 @@ describe("DESIGN.md holds on every screen (295)", () => {
     assert.deepEqual([...css.matchAll(/([^{}]+)\{[^{}]*[^-]backdrop-filter/g)].map((m) => m[1].trim()), [".tabs"]);
   });
 });
+
+// Runway 296: the installed app.
+import { mkdirSync as mk296, writeFileSync as wf296, readdirSync as rd296 } from "node:fs";
+import { serviceWorker } from "../web-theme/apply.mjs";
+import { direction } from "../harbor-app/app.js";
+import { closesOn } from "../harbor-app/sheet.js";
+import { findAll } from "../harbor-app/find.js";
+import { mayReload } from "../harbor-app/pwa.js";
+
+describe("the installed app (runway 296)", () => {
+  const read = (p) => readFileSync(new URL(`../harbor-app/${p}`, import.meta.url), "utf8");
+  const files = (sw) => JSON.parse(sw.match(/const FILES = (\[.*\]);/)[1]);
+
+  test("the offline set is every file the page needs, and each one is really there", () => {
+    const dist = mkdtempSync(join(tmpdir(), "sw-"));
+    installApp(dist, { APEX_DOMAIN: "spaces.example.com", AGENT_ORG: "lld-team" });
+    const list = files(readFileSync(join(dist, "harbor", "sw.js"), "utf8"));
+    for (const f of rd296(join(dist, "harbor")).filter((f) => /\.(js|css|woff2)$/.test(f) && f !== "sw.js")) assert.ok(list.includes(`/harbor/${f}`), f);
+    for (const f of list.filter((f) => f.startsWith("/harbor/") && f !== "/harbor/")) assert.ok(existsSync(join(dist, f)), f);
+    assert.ok(list.includes("/harbor/"));
+  });
+  test("the build name changes with the files and only then; a worker without its lines fails loudly", () => {
+    const dir = mkdtempSync(join(tmpdir(), "sw-")); mk296(dir, { recursive: true });
+    wf296(join(dir, "index.html"), "a"); wf296(join(dir, "app.js"), "1");
+    const name = () => serviceWorker(dir, read("sw.js")).match(/BUILD = "(\w+)"/)[1];
+    const one = name(); assert.equal(name(), one);
+    wf296(join(dir, "app.js"), "2"); assert.notEqual(name(), one);
+    assert.throws(() => serviceWorker(dir, "nothing here"), /build lines/);
+  });
+  test("team data never enters the worker's store: own origin and listed files only", () => {
+    const sw = read("sw.js");
+    assert.match(sw, /url\.origin !== self\.location\.origin\) return/);
+    assert.match(sw, /if \(!FILES\.includes\(path\)\) return/);
+    assert.doesNotMatch(sw, /\.put\(/, "nothing is stored outside install");
+  });
+  test("manifest: Android's icons exist, and each shortcut opens a screen the app has", () => {
+    const m = JSON.parse(read("manifest.webmanifest"));
+    assert.equal(m.id, "/harbor/");
+    for (const want of ["192x192", "512x512"]) assert.ok(m.icons.some((i) => i.sizes === want && i.purpose === "any"), want);
+    assert.ok(m.icons.some((i) => i.purpose === "maskable"));
+    for (const i of [...m.icons, ...m.shortcuts.flatMap((s) => s.icons)].filter((i) => i.src.startsWith("/harbor/"))) assert.ok(existsSync(new URL(`../harbor-app/${i.src.slice(8)}`, import.meta.url)), i.src);
+    const html = read("index.html");
+    for (const s of m.shortcuts) assert.ok(html.includes(`href="${s.url.replace("/harbor/", "")}"`), s.url);
+  });
+  test("no request to another company for fonts or code", () => {
+    for (const t of [read("app.css"), read("index.html"), readFileSync(new URL("../web-theme/harbor-theme.css", import.meta.url), "utf8")]) assert.doesNotMatch(t, /googleapis|gstatic|cdn/);
+    assert.match(read("fonts-license.txt"), /SIL Open Font License/i);
+  });
+  test("a new version never reloads under someone's hands", () => {
+    const calm = { sinceOpen: 2000, sheetOpen: false, typed: false, touched: false };
+    assert.equal(mayReload(calm), true);
+    for (const x of [{ sinceOpen: 9000 }, { sheetOpen: true }, { typed: true }, { touched: true }]) assert.equal(mayReload({ ...calm, ...x }), false);
+  });
+  test("screens slide the way you go", () => {
+    assert.equal(direction("#/bridge", "#/builds"), "forward");
+    assert.equal(direction("#/sprints", "#/builds"), "back");
+    assert.equal(direction("", "#/bridge"), null);
+    assert.equal(direction("#/spaces", "#/r/lld-team/x"), null);
+  });
+  test("the sheet closes on a long pull or a flick, not on a nudge", () => {
+    assert.equal(closesOn(20, 30, 600), false); assert.equal(closesOn(60, 900, 600), false);
+    assert.equal(closesOn(60, 60, 600), true); assert.equal(closesOn(170, 2000, 600), true); assert.equal(closesOn(-80, 40, 600), false);
+  });
+  test("find: a bare number is that sprint first, every word must match, and only safe links come out", () => {
+    const sprints = { groups: [["harbor", "Harbor MVP"], ["master", "Master plan"]], sprints: [{ id: "129", group: "master", title: "x", section: "" }, { id: "29", group: "harbor", title: "Orbit map", section: "Go live" }] };
+    const bridge = { apps: [{ name: "Orbit", url: "https://o.example" }, { name: "Orbit bad", url: "javascript:1" }], decide: [{ id: "H-1", title: "Orbit card", kind: "spec", link: "/lld-team/s/1" }] };
+    assert.deepEqual(findAll("29", { sprints }).map((r) => [r.id, r.kind]), [["29", "Harbor MVP"], ["129", "Master plan"]]);
+    assert.deepEqual(findAll("orbit", { bridge, sprints }).map((r) => r.title), ["Orbit", "Orbit card", "Orbit map"]);
+    assert.equal(findAll("orbit nothing", { bridge, sprints }).length, 0);
+    assert.ok(findAll("").every((r) => r.kind === "Screen"));
+    assert.ok(findAll("e", { sprints: { groups: [], sprints: Array.from({ length: 900 }, (_, i) => ({ id: `${i}`, title: "e", section: "" })) } }).length <= 30);
+  });
+});

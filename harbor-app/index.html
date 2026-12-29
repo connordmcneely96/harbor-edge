@@ -3,9 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0b1822">
+<meta name="theme-color" content="#08141d">
 <title>Harbor</title>
 <link rel="icon" type="image/svg+xml" href="/harbor-mark.svg">
+<link rel="apple-touch-icon" href="/harbor/icon-apple.png">
+<link rel="preload" href="/harbor/instrument-sans.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/harbor/big-shoulders.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="manifest" href="/harbor/manifest.webmanifest">
 <link rel="stylesheet" href="/harbor/app.css">
 <script src="/harbor/config.js"></script>
@@ -16,7 +19,7 @@
   <section class="glass tele" aria-label="Telemetry">
     <div class="tele-row">
       <div class="brandline"><svg class="mark" viewBox="0 0 64 64" aria-hidden="true"><rect x="8" y="10" width="11" height="44" rx="3" fill="#5fc4ae"/><rect x="31" y="10" width="11" height="44" rx="3" fill="#5fc4ae"/><rect x="19" y="27" width="12" height="10" fill="#f7c948"/><polygon points="45,28.5 60,21 60,43 45,35.5" fill="#f7c948"/></svg>Harbor <span class="g">Bridge</span></div>
-      <div class="online" id="online"><i></i><span>Connecting</span></div>
+      <div class="tele-end"><div class="online" id="online"><i></i><span>Connecting</span></div><button class="icon-btn" type="button" data-find aria-label="Find a sprint, a build or a screen"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg></button></div>
     </div>
     <div class="meters">
       <div class="m"><span>Deploy</span><b id="m-deploy">—</b><small id="m-deploy-s">&nbsp;</small></div>
@@ -24,6 +27,11 @@
       <div class="m"><span>Spend</span><b id="m-spend">—</b><div class="bar"><span id="m-spend-bar" style="width:0"></span></div></div>
       <div class="m"><span>Review</span><b id="m-review">—</b><small id="m-review-s">&nbsp;</small></div>
     </div>
+  </section>
+
+  <section class="glass install" id="install" aria-label="Install Harbor" hidden>
+    <p><b>Put Harbor on your home screen.</b> It opens full screen, and it opens with no signal.</p>
+    <div class="install-row"><button class="btn-ghost" id="install-no" type="button">Not now</button><button class="btn-signal" id="install-yes" type="button">Install</button></div>
   </section>
 
   <section class="clock" aria-label="Clock and next event">
@@ -59,8 +67,7 @@
   <nav class="grid3" id="apps" aria-label="Apps" hidden></nav>
 
   <form class="glass dock" id="dock">
-    <label for="cmd" class="sr">Ask Harbor</label>
-    <input id="cmd" placeholder="Ask Harbor, coming soon" autocomplete="off" disabled>
+    <button class="dock-find" type="button" data-find>Find a sprint or a build</button>
     <a class="btn-signal" id="open-rowboat" href="#/spaces">Open Spaces</a>
   </form>
 
@@ -96,7 +103,7 @@
   <section class="glass tele" aria-label="Builds this week">
     <div class="tele-row">
       <h1 class="brandline" id="h-builds"><svg class="mark" viewBox="0 0 64 64" aria-hidden="true"><rect x="8" y="10" width="11" height="44" rx="3" fill="#5fc4ae"/><rect x="31" y="10" width="11" height="44" rx="3" fill="#5fc4ae"/><rect x="19" y="27" width="12" height="10" fill="#f7c948"/><polygon points="45,28.5 60,21 60,43 45,35.5" fill="#f7c948"/></svg>Harbor <span class="g">Builds</span></h1>
-      <div class="online" id="b-online"><i></i><span>Connecting</span></div>
+      <div class="tele-end"><div class="online" id="b-online"><i></i><span>Connecting</span></div><button class="icon-btn" type="button" data-find aria-label="Find a sprint, a build or a screen"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg></button></div>
     </div>
     <div class="streak">
       <div class="streak-n" id="b-week">—</div>
@@ -235,6 +242,12 @@
     <a class="btn-signal" href="/?classic">Sign in with Rowboat</a>
   </div>
 </div>
+
+<dialog class="sheet" id="sheet" closedby="any" aria-labelledby="sheet-title">
+  <header class="sheet-head"><h2 class="sheet-title" id="sheet-title"></h2><button class="icon-btn sheet-close" type="button" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></header>
+  <div class="sheet-body"></div>
+</dialog>
+<div class="toast" id="toast" popover="manual" role="status"></div>
 
 <div class="loadbar" id="loadbar" hidden></div>
 <iframe id="frame" class="frame" title="Rowboat" hidden></iframe>

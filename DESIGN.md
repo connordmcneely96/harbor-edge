@@ -30,6 +30,8 @@ rounded: { control: 10px, card: 16px }
 spacing: { gap: 12px, edge: 16px }
 motion:
   press: { duration: 150ms, timingFunction: "cubic-bezier(.2,.8,.2,1)" }
+  screen: { duration: 240ms, timingFunction: "cubic-bezier(.2,.8,.2,1)" }
+  sheet: { duration: 320ms, timingFunction: "cubic-bezier(.2,.8,.2,1)" }
   graph: { duration: 500ms, timingFunction: "cubic-bezier(.2,.8,.2,1)" }
 ---
 
@@ -70,7 +72,16 @@ Connor and Kurt open Harbor on a phone, often in the dark, to answer three quest
 ## Motion
 
 - Press feedback is a 2% shrink. Graphs move when their numbers change. Nothing else moves by itself.
+- A screen change slides 28px the way you are going: deeper or to the right is forward. The bottom bar holds still.
+- Detail opens in the one bottom sheet (`sheet.js`): Back, a tap outside, a pull down and Close all put it away. Never a second sheet on top.
 - Everything stays still under reduced motion.
+
+## The installed app
+
+- It opens at once with the last numbers, marked "Updating". It opens with no signal, marked "Offline". An old number is never shown as live.
+- A new version waits until a person taps, or until nothing is under way.
+- Fonts, icons and code are served from Harbor. Nothing loads from another company's server.
+- Use what the browser has before writing code for it, and say what happens where it is missing.
 
 ## Do and don't
 

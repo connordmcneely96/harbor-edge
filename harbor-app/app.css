@@ -1,5 +1,8 @@
 /* Harbor Bridge (634D), from Kurt's J.A.R.V.I.S. home spec v2 (638A) on the Harbor kit, Night. */
-@import url("https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@600;800&family=Instrument+Sans:wght@400;500;600&family=Azeret+Mono:wght@400;500&display=swap");
+/* Our own copies (SIL Open Font License, fonts-license.txt): no outside request, and they load with no signal. */
+@font-face{font-family:"Instrument Sans";src:url("/harbor/instrument-sans.woff2") format("woff2");font-weight:400 700;font-display:swap}
+@font-face{font-family:"Big Shoulders Display";src:url("/harbor/big-shoulders.woff2") format("woff2");font-weight:100 900;font-display:swap}
+@font-face{font-family:"Azeret Mono";src:url("/harbor/azeret-mono.woff2") format("woff2");font-weight:100 900;font-display:swap}
 :root{
   /* Ground to raised: three solid steps, no blur. Colour is for state and the one thing to tap (DESIGN.md). */
   --ground:#08141d;--surface:#0f1e29;--raised:#172b39;--ink:#eaf2f2;--muted:#9db3bc;--line:#223947;--line-strong:#5a7686;
@@ -23,6 +26,7 @@ button,summary,.chip,.tabs a{user-select:none;-webkit-user-select:none}
 .screen{max-width:520px;margin:0 auto;padding:max(12px,env(safe-area-inset-top)) 16px calc(92px + env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:12px}
 .glass{background:var(--glass);border:1px solid var(--line);border-radius:var(--r-card);box-shadow:var(--lift)}
 .tele{padding:14px 16px}
+.tele-end{display:flex;align-items:center;gap:6px;margin:-8px -8px -8px 0}
 .tele-row{display:flex;justify-content:space-between;align-items:center;gap:8px}
 .brandline{display:flex;align-items:center;gap:9px;font:800 24px/1 var(--display);letter-spacing:.015em}
 .brandline .g{color:var(--muted);font-weight:600}
@@ -102,7 +106,8 @@ button,summary,.chip,.tabs a{user-select:none;-webkit-user-select:none}
 .dock{display:flex;gap:8px;padding:8px}
 .dock input{flex:1;min-width:0;background:transparent;border:1px solid var(--line-strong);border-radius:10px;color:var(--ink);font:inherit;font-size:16px;padding:10px 12px}
 .dock input::placeholder{color:var(--muted)}
-.dock input:disabled{opacity:.75}
+.dock-find{flex:1;min-width:0;min-height:44px;padding:0 12px;border:1px solid var(--line-strong);border-radius:10px;background:none;color:var(--muted);font:500 15px/1.25 var(--sans);text-align:left;cursor:pointer}
+.dock-find:active{background:var(--raised)}
 .btn-signal{display:inline-grid;place-items:center;background:var(--signal);color:var(--on-signal);border:0;border-radius:10px;font:600 15px var(--sans);padding:0 16px;min-height:44px;text-decoration:none;white-space:nowrap;transition:transform .15s var(--ease)}
 .list{margin-top:18px}
 .list h2{font:600 20px/1.25 var(--sans);letter-spacing:-.01em;margin:0 0 2px}
@@ -133,6 +138,8 @@ button,summary,.chip,.tabs a{user-select:none;-webkit-user-select:none}
 .tabs a{display:grid;justify-items:center;gap:2px;min-height:52px;padding:6px 2px;border-radius:12px;color:var(--muted);text-decoration:none;font:500 12px var(--sans)}
 .tabs a svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 .tabs a[aria-current="page"]{color:var(--ink);background:var(--raised)}
+/* The selected mark slides from tab to tab (anchor positioning); without it, the tab is simply lit. */
+@supports (left:anchor(--a left)){.tabs a[aria-current="page"]{anchor-name:--tab;background:none}.tabs::before{content:"";position:absolute;position-anchor:--tab;top:anchor(top);bottom:anchor(bottom);left:anchor(left);right:anchor(right);border-radius:12px;background:var(--raised);transition:left .28s var(--ease),right .28s var(--ease)}}
 .tabs a[aria-current="page"] svg{stroke:var(--brand)}
 .frame{position:fixed;left:0;right:0;top:0;bottom:calc(64px + env(safe-area-inset-bottom));width:100%;height:calc(100dvh - 64px - env(safe-area-inset-bottom));border:0;background:var(--ground);z-index:10}
 .frame[hidden],.screen[hidden]{display:none}
@@ -310,19 +317,24 @@ a.station-detail{min-height:44px;color:var(--ink)}
 .pile[aria-pressed="true"]{background:var(--raised);border-color:var(--line-strong)}
 .pile[aria-pressed="true"] span{color:var(--ink)}
 .sp-sec{margin:0 0 8px}
-.sp-sec>summary,.sp-row>summary{list-style:none;cursor:pointer;min-height:52px;display:flex;align-items:center;gap:10px;padding:10px 14px;overflow-wrap:anywhere}
-.sp-sec>summary::-webkit-details-marker,.sp-row>summary::-webkit-details-marker{display:none}
+.sp-sec>summary{list-style:none;cursor:pointer;min-height:52px;overflow-wrap:anywhere}
+.sp-sec>summary::-webkit-details-marker{display:none}
 .sp-sec>summary{display:grid;gap:8px;padding:13px 14px 15px}
 .sec-top{display:flex;align-items:baseline;justify-content:space-between;gap:12px}
 .sec-name{font:600 16px/1.3 var(--sans)}
 .sp-count{color:var(--muted);font:500 13px var(--sans);font-variant-numeric:tabular-nums;white-space:nowrap}
-.sp-row{border-top:1px solid var(--line)}
+/* Rows off screen cost nothing to draw until they are scrolled to. */
+.sp-row{display:flex;align-items:center;gap:10px;width:100%;min-height:52px;padding:10px 14px;text-align:left;font:inherit;color:var(--ink);background:none;border:0;border-top:1px solid var(--line);cursor:pointer;overflow-wrap:anywhere;content-visibility:auto;contain-intrinsic-size:auto 60px;transition:background-color .15s}
+.sp-row:active{background:var(--raised)}
+.sp-row:last-child{border-radius:0 0 15px 15px}
 .sp-id{flex:none;min-width:38px;color:var(--muted);font:500 13px var(--mono)}
 .sp-title{flex:1;min-width:0;font:500 15px/1.35 var(--sans)}
 .sp-state{--t:var(--line-strong);flex:none;padding:3px 8px;border-radius:7px;background:color-mix(in srgb,var(--t) 30%,var(--surface));font:600 12px/1.3 var(--sans);color:var(--ink)}
 .sp-state.done{--t:var(--p-done)}.sp-state.built{--t:var(--p-built)}.sp-state.part,.sp-state.review,.sp-state.building{--t:var(--p-doing)}.sp-state.approved{--t:var(--glow)}
 .sp-state.todo,.sp-state.hold,.sp-state.skip{background:none;color:var(--muted);font-weight:500}
-.sp-body{padding:0 14px 16px;font-size:15px;line-height:1.5;overflow-wrap:anywhere}
+.sp-top{display:grid;justify-items:start;gap:10px;margin-bottom:12px}
+.sp-name{margin:0;font:600 19px/1.35 var(--sans);letter-spacing:-.01em;text-wrap:pretty}
+.sp-body{font-size:15px;line-height:1.5;overflow-wrap:anywhere}
 .sp-body p{margin:0 0 8px}
 .sp-body h4{margin:14px 0 4px;font:600 14px var(--sans);color:var(--muted)}
 .sp-body ul,.sp-body ol{margin:0;padding-left:20px}
@@ -331,4 +343,51 @@ a.station-detail{min-height:44px;color:var(--ink)}
 
 /* Touch: every control answers the finger at once; hover only where there is a mouse. */
 .glass.row:active,.node:active,.sprint-door:active,.proj-btn:active,.pile:active,.app-link:active,.btn-signal:active,.btn-ghost:active,.chip:active,.catalog-btn:active{transform:scale(.98)}
-@media (hover:hover) and (pointer:fine){a.row:hover,.node:hover,.sprint-door:hover,.app-link:hover,.proj-btn:hover,.pile:hover{background:var(--raised)}.week:hover i{opacity:.85}}
+@media (hover:hover) and (pointer:fine){a.row:hover,.node:hover,.sprint-door:hover,.app-link:hover,.proj-btn:hover,.pile:hover,.sp-row:hover,.find-row:hover,.icon-btn:hover{background:var(--raised)}.week:hover i{opacity:.85}}
+
+/* The installed app (296). Icon buttons, the sheet, small messages and the install card. */
+.icon-btn{display:inline-grid;place-items:center;width:44px;height:44px;padding:0;border:0;border-radius:12px;background:none;color:var(--ink);cursor:pointer;transition:background-color .15s,transform .15s var(--ease)}
+.icon-btn svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.icon-btn:active{transform:scale(.94);background:var(--raised)}
+.sheet{--pull:0px;position:fixed;inset:auto 0 0;width:100%;max-width:640px;max-height:86dvh;margin:0 auto;padding:0;border:1px solid var(--line);border-bottom:0;border-radius:22px 22px 0 0;background:var(--surface);color:var(--ink);overflow:hidden;overscroll-behavior:contain;opacity:0;translate:0 100%;transition-property:translate,opacity,display,overlay;transition-duration:.32s;transition-timing-function:var(--ease);transition-behavior:allow-discrete}
+.sheet[open]{display:flex;flex-direction:column;opacity:1;translate:0 var(--pull)}
+@starting-style{.sheet[open]{opacity:0;translate:0 100%}}
+.sheet.pulled{transition:none}
+.sheet.tall{height:86dvh}
+.sheet::backdrop{background:rgba(4,10,15,0);overflow:hidden;overscroll-behavior:contain;transition-property:background-color,display,overlay;transition-duration:.32s;transition-behavior:allow-discrete}
+.sheet[open]::backdrop{background:rgba(4,10,15,.66)}
+@starting-style{.sheet[open]::backdrop{background:rgba(4,10,15,0)}}
+.sheet-head{position:relative;flex:none;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 8px 4px 18px;touch-action:none;cursor:grab}
+.sheet-head::before{content:"";position:absolute;left:50%;top:8px;width:36px;height:4px;margin-left:-18px;border-radius:2px;background:var(--line-strong)}
+.sheet-title{margin:0;font:600 14px var(--sans);color:var(--muted)}
+.sheet-body{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:4px 18px calc(24px + env(safe-area-inset-bottom))}
+.find-list{list-style:none;margin:8px 0 0;padding:0}
+.find-row{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;min-height:52px;padding:8px 2px;border:0;border-top:1px solid var(--line);background:none;color:var(--ink);font:500 15px/1.35 var(--sans);text-align:left;text-decoration:none;cursor:pointer}
+.find-list li:first-child .find-row{border-top:0}
+.find-title{min-width:0;overflow-wrap:anywhere}
+.find-kind{flex:none;max-width:34%;text-align:right;font:500 13px var(--sans);color:var(--muted)}
+.find .hint{margin:10px 0 0}.find .hint:empty{display:none}
+.toast{position:fixed;inset:auto 16px calc(84px + env(safe-area-inset-bottom));width:fit-content;max-width:min(480px,calc(100vw - 32px));margin:0 auto;padding:6px 8px 6px 16px;border:1px solid var(--line-strong);border-radius:14px;background:var(--raised);color:var(--ink);box-shadow:0 12px 28px -14px #000;font:500 15px/1.4 var(--sans);opacity:0;translate:0 12px;transition-property:opacity,translate,display,overlay;transition-duration:.22s;transition-timing-function:var(--ease);transition-behavior:allow-discrete}
+.toast:popover-open{display:flex;align-items:center;gap:10px;min-height:48px;opacity:1;translate:0 0}
+@starting-style{.toast:popover-open{opacity:0;translate:0 12px}}
+.toast button{flex:none;min-height:44px;padding:0 10px;border:0;background:none;color:var(--brand);font:600 15px var(--sans);cursor:pointer}
+.install{padding:14px 16px}
+.install[hidden]{display:none}
+.install p{margin:0;font-size:15px;color:var(--muted)}.install b{color:var(--ink);font-weight:600}
+.install-row{display:flex;justify-content:flex-end;gap:8px;margin-top:12px}
+/* A long list keeps its way back in reach. */
+#sprints .chat-head,#catalog .chat-head{position:sticky;top:max(8px,env(safe-area-inset-top));z-index:6}
+
+/* Screen changes (view transitions): a short slide the way you are going. The bottom bar holds still. */
+.tabs{view-transition-name:tabs}
+::view-transition-old(tabs){display:none}
+::view-transition-new(tabs){animation:none}
+::view-transition-old(root),::view-transition-new(root){animation-duration:.24s;animation-timing-function:var(--ease);animation-fill-mode:both}
+html[data-way]::view-transition-old(root){animation-name:screen-out}
+html[data-way]::view-transition-new(root){animation-name:screen-in}
+html[data-way="forward"]{--from:28px;--to:-28px}html[data-way="back"]{--from:-28px;--to:28px}
+@keyframes screen-out{to{opacity:0;transform:translateX(var(--to,0))}}
+@keyframes screen-in{from{opacity:0;transform:translateX(var(--from,0))}}
+
+@media (prefers-contrast:more){:root{--line:#5a7686;--line-strong:#9db3bc;--muted:#c4d3d9}}
+@media (prefers-reduced-motion:reduce){.station-live{animation:none}.sheet,.toast,.tabs::before,.sheet::backdrop{transition:none}.icon-btn:active{transform:none}}

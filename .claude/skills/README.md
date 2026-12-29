@@ -125,3 +125,20 @@ Read, and not copied in:
 | google-labs-code/design.md | Apache-2.0 | A file format, not a skill. `DESIGN.md` follows it |
 
 **Do not edit these folders.** `DESIGN.md` holds Harbor's own rules and wins over all of them.
+
+---
+
+# Vendored skills: the wider design survey (runway 296)
+
+Beyond the Atlas links: Claude's own catalog, skills.sh, three ranked lists on GitHub and about fifteen searches, on 29 Dec 2026. Copied unchanged, licence in each folder.
+
+| Skill | Source, pinned commit, licence | Use in Harbor |
+|---|---|---|
+| `gestures` | emilkowalski/skills `3ee2f06`, MIT | Dragging, flicking and letting go |
+| `improve-animations` | same | Reviewing motion that exists, including what to remove |
+| `accessibility` | addyosmani/web-quality-skills `afa8da9`, MIT | Reach, contrast, screen readers |
+| `pwa-review` | NexFabric/pwa-review-skill `ec6b9ef`, MIT. Its tests and examples are left out | Checking the installed app. `scripts/collect.py` reads the address you give it and saves what it finds; nothing in Harbor runs it |
+
+Google's modern-web-guidance and Vercel's web-interface-guidelines are in `skills/harbor-ui/`, because the first tells agents to run an unpinned `npx` package and the second is a rule list, not a skill.
+
+Read, and not copied in: `dashboard-design` (abdiraimov-otabek, MIT: it ends replies with adverts for its author's products), `unslop-anything` (MIT, 58 MB), `ui-craft` (MIT, 20 MB), `web-design-guidelines` (vercel-labs/agent-skills: no licence file at its root; the rules it uses are the ones above).

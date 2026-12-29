@@ -10,6 +10,7 @@ One folder every agent reads: Claude Code, Codex, Gemini, Jules, Cursor, and Har
 |---|---|
 | [`harbor-ship`](harbor-ship/SKILL.md) | Opening or finishing a PR in this repo: checks, embeds, handoff note, phone verify |
 | [`harbor-decide`](harbor-decide/SKILL.md) | Card → spec → approve → build: what a person taps vs what an agent may do |
+| [`harbor-ui`](harbor-ui/SKILL.md) | Changing `harbor-app/` or `web-theme/`: the steps, Google's web guides and the review rules |
 | [`mcp-allowlist`](mcp-allowlist/SKILL.md) | Calling tools through Harbor's MCP allowlist only (`MCP_SERVERS`, `src/mcp.ts`) |
 
 ## Vendored packs (Claude path)
@@ -22,7 +23,7 @@ Pinned upstream skills under `.claude/skills/` (see that folder's README for pin
 | `implement-spec`, `tdd` | Builder method on an intake issue |
 | `code-review` | Advisory review only; never approve |
 | `pr` | PR body shape (pair with `harbor-ship` for this repo's checks) |
-| `frontend-design`, `emil-design-eng`, `mobile-native`, `break-ui`, `fix-layout-shift`, `make-interfaces-feel-better` | Any change to `harbor-app/`. Read `DESIGN.md` first; it wins |
+| `frontend-design`, `emil-design-eng`, `mobile-native`, `break-ui`, `fix-layout-shift`, `make-interfaces-feel-better`, `gestures`, `improve-animations`, `accessibility`, `pwa-review` | Any change to `harbor-app/`. Start at `harbor-ui`; `DESIGN.md` wins |
 | `writing-for-agents` | Editing `AGENTS.md`, `CLAUDE.md`, or skills |
 
 ## MCP allowlist (same runway item)

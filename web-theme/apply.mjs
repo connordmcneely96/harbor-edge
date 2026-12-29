@@ -6,6 +6,7 @@
 //   - names the tab "Harbor" with the Harbor mark as its icon
 // Fails loudly if an entry doesn't look like Rowboat's web.html, so a Rowboat upgrade can't silently drop the look.
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -25,11 +26,23 @@ export function installApp(dist, env) {
   const src = join(HERE, "..", "harbor-app");
   const out = join(dist, "harbor");
   mkdirSync(out, { recursive: true });
-  const files = readdirSync(src).filter((f) => /\.(html|css|js|webmanifest)$/.test(f));
+  const files = readdirSync(src).filter((f) => /\.(html|css|js|webmanifest|woff2|png|txt)$/.test(f));
   for (const f of files) copyFileSync(join(src, f), join(out, f));
   writeFileSync(join(out, "config.js"), appConfig(env));
   if (!files.includes("index.html")) throw new Error("harbor-app has no index.html");
+  writeFileSync(join(out, "sw.js"), serviceWorker(out, readFileSync(join(src, "sw.js"), "utf8")));
   return `Harbor app installed at /harbor/ (${files.length + 1} files)`;
+}
+
+/** The service worker with this deploy's file list, and a build name that changes only when a file does (296). */
+export function serviceWorker(out, source) {
+  const names = readdirSync(out).filter((f) => !["sw.js", "index.html", "manifest.webmanifest", "fonts-license.txt"].includes(f) && !/^icon-/.test(f)).sort();
+  const hash = createHash("sha256").update(source);
+  for (const f of ["index.html", ...names]) hash.update(f).update(readFileSync(join(out, f)));
+  const files = ["/harbor/", ...names.map((f) => `/harbor/${f}`), "/harbor-mark.svg"];
+  const done = source.replace('const BUILD = "dev";', `const BUILD = "${hash.digest("hex").slice(0, 12)}";`).replace("const FILES = [];", `const FILES = ${JSON.stringify(files)};`);
+  if (!/BUILD = "[0-9a-f]{12}"/.test(done) || !/FILES = \["/.test(done)) throw new Error("sw.js: the build lines were not found");
+  return done;
 }
 
 export function applyToHtml(html) {
@@ -42,7 +55,7 @@ export function applyToHtml(html) {
     : out.replace(/<head>/i, `<head>${night}`);
   out = out.replace(/<title>[^<]*<\/title>/i, "<title>Harbor</title>");
   out = out.replace(/<link rel="icon"[^>]*>/i, "");
-  out = out.replace(/<\/head>/i, '<link rel="icon" type="image/svg+xml" href="/harbor-mark.svg"><meta name="theme-color" content="#0b1822"><link rel="stylesheet" href="/harbor-theme.css"></head>');
+  out = out.replace(/<\/head>/i, '<link rel="icon" type="image/svg+xml" href="/harbor-mark.svg"><meta name="theme-color" content="#08141d"><link rel="stylesheet" href="/harbor-theme.css"></head>');
   return out;
 }
 

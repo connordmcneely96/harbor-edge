@@ -10,6 +10,9 @@ import { renderStation } from "./station.js";
 import { createCatalog } from "./catalog.js";
 import { createSprints } from "./sprints.js";
 import { renderProgress } from "./progress.js";
+import { createSheet } from "./sheet.js";
+import { openFind } from "./find.js";
+import { startPwa } from "./pwa.js";
 
 const CFG = (typeof window !== "undefined" && window.HARBOR) || {};
 const $ = (id) => document.getElementById(id);
@@ -73,11 +76,13 @@ function renderApps(apps) {
   nav.hidden = !ok.length;
 }
 
-export function render(d, { stale = false } = {}) {
+let bridge = null; // the last Bridge answer, for Find
+export function render(d, { stale = false, updating = false } = {}) {
+  bridge = d;
   for (const id of ["online", "b-online"]) {
     const online = $(id); if (!online) continue;
-    online.className = `online ${stale ? "off" : "on"}`;
-    online.querySelector("span").textContent = stale ? "Offline" : d.paused ? "Paused" : "Online";
+    online.className = `online ${updating ? "" : stale ? "off" : "on"}`;
+    online.querySelector("span").textContent = updating ? "Updating" : stale ? "Offline" : d.paused ? "Paused" : "Online";
   }
 
   const live = /^🟢/.test(d.deploy?.line || "");
@@ -145,9 +150,10 @@ export function render(d, { stale = false } = {}) {
   set("deploy-line", d.deploy?.line || "");
   set("github-line", d.github?.line || "");
   set("sprints-line", d.sprints?.line || "");
-  set("asof", `${stale ? "Offline · " : ""}as of ${hhmm(new Date(d.at))}${d.you ? ` · ${d.you}` : ""}`);
+  set("asof", `${updating ? "Updating · " : stale ? "Offline · " : ""}as of ${hhmm(new Date(d.at))}${d.you ? ` · ${d.you}` : ""}`);
   $("app").setAttribute("aria-busy", "false");
   renderBuilds(d, { stale });
+  if (!stale) navigator.setAppBadge?.(toDecide).catch(() => {}); // the app icon, where the system shows a count
 }
 
 // ── Builds (638R): pre-approved work as a board. On a phone the columns swipe; the stage chips follow. ────────
@@ -286,7 +292,7 @@ function wireBoard() {
 // ── Harbor shell (638O): Bridge is native; the other tabs show Rowboat's own screens in the frame. ──────────
 export const TABS = ["bridge", "builds", "spaces", "activity", "agents", "browse"];
 const NATIVE = { bridge: "app", builds: "builds", chat: "chat", files: "files", catalog: "catalog", sprints: "sprints" };
-let chat = null, files = null, catalog = null, sprints = null, lastChat = null;
+let chat = null, files = null, catalog = null, sprints = null, lastChat = null, sheet = null;
 
 /** "#/activity" → { tab, path }. Only paths inside this org are ever framed; anything else falls back to the Bridge. */
 export function resolveRoute(hash, org) {
@@ -307,6 +313,24 @@ export function resolveRoute(hash, org) {
   return { tab: "bridge", path: null };
 }
 
+/** Which way a screen change should move: deeper or to the right is forward. Same place: none. */
+export function direction(from, to) {
+  const at = (h) => { const p = (h || "#/bridge").replace(/^#\/?/, "").split("/")[0] || "bridge"; return { bridge: 0, builds: 10, sprints: 11, chat: 15, files: 16, spaces: 20, r: 20, activity: 30, agents: 40, catalog: 41 }[p] ?? 0; };
+  return from === to ? null : at(to) === at(from) ? null : at(to) > at(from) ? "forward" : "back";
+}
+
+let here = null; const scrolls = new Map();
+/** Changes screen with a short slide where the browser can (view transitions), at once where it can't or motion is off. */
+function go() {
+  const to = location.hash || "#/bridge", way = here === null ? null : direction(here, to);
+  if (here !== null) scrolls.set(here, scrollY);
+  here = to; sheet?.close();
+  const swap = () => { route(); if (!/^#\/(chat|files)\//.test(to)) scrollTo(0, scrolls.get(to) ?? 0); };
+  if (!way || !document.startViewTransition || document.hidden || matchMedia("(prefers-reduced-motion: reduce)").matches) return swap();
+  document.documentElement.dataset.way = way;
+  document.startViewTransition(swap).finished.catch(() => {}).finally(() => { delete document.documentElement.dataset.way; });
+}
+
 function route() {
   const thread = parseChatHash(location.hash);
   const filesView = !thread ? parseFilesHash(location.hash) : null;
@@ -322,8 +346,8 @@ function route() {
       files.open(filesView.space, back);
     } else files.close();
   }
-  if (catalog) { if (catalogView) { scrollTo(0, 0); catalog.open(); } else catalog.close(); }
-  if (sprints) { if (sprintsView) { scrollTo(0, 0); sprints.open(); } else sprints.close(); }
+  if (catalog) { if (catalogView) { catalog.open(); } else catalog.close(); }
+  if (sprints) { if (sprintsView) { sprints.open(); } else sprints.close(); }
   const lit = tab === "catalog" ? "agents" : tab === "sprints" ? "builds" : tab; // opened from Agents and Builds: no tabs of their own
   $("catalog-link").hidden = tab !== "agents";
   for (const a of document.querySelectorAll(".tabs a")) { if (a.dataset.tab === lit) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); }
@@ -352,6 +376,15 @@ function retap(e) {
   if (NATIVE[tab]) { scrollTo({ top: 0, behavior: "smooth" }); if (tab === "builds") $("board").scrollTo({ left: 0, behavior: "smooth" }); return; }
   const frame = $("frame"); const { path } = resolveRoute(`#/${tab}`, CFG.org);
   if (path) { $("loadbar").hidden = false; frame.src = path; frame.dataset.path = path; }
+}
+
+/** Opens with the last numbers this browser saw, marked as updating, so the first screen is never blank. */
+function showLast() {
+  try {
+    const d = JSON.parse(localStorage.getItem(STORE) || "null"), p = JSON.parse(localStorage.getItem(PROGRESS) || "null");
+    if (d) render(d, { stale: true, updating: true });
+    if (Array.isArray(p?.groups)) renderProgress(p, { card: $("progress-card"), line: $("progress-line") });
+  } catch { /* nothing kept, or an old shape: the live read fills the page */ }
 }
 
 /** The progress graphs (294): their own small read, so a slow GitHub never holds up the Bridge. Last good copy when offline. */
@@ -405,15 +438,22 @@ if (typeof document !== "undefined" && document.getElementById("app")) {
   tick(); setInterval(tick, 15_000);
   try { tuckRailOnPhone(innerWidth, localStorage); } catch { /* storage off: the rail just starts docked */ }
   wireBoard();
+  sheet = createSheet($("sheet"));
+  showLast();
   if (CFG.api && CFG.apex && CFG.org) {
     chat = createChat({ api: CFG.api, apex: CFG.apex, org: CFG.org, $ }); chat.init();
     files = createFiles({ api: CFG.api, apex: CFG.apex, org: CFG.org, $ }); files.init();
     catalog = createCatalog({ api: CFG.api, apex: CFG.apex, $ }); catalog.init();
-    sprints = createSprints({ api: CFG.api, apex: CFG.apex, $ }); sprints.init();
+    sprints = createSprints({ api: CFG.api, apex: CFG.apex, $, sheet }); sprints.init();
   }
   document.querySelector(".tabs").addEventListener("click", retap);
+  for (const b of document.querySelectorAll("[data-find]")) b.addEventListener("click", () => {
+    const find = openFind({ sheet, bridge: () => bridge, sprints: () => sprints?.data ?? null, showSprint: (s) => sprints.show(s) });
+    if (sprints && !sprints.data) sprints.ready().then(() => find.draw());
+  });
+  startPwa();
   $("frame").addEventListener("load", () => { $("loadbar").hidden = true; });
-  addEventListener("hashchange", route);
-  route(); setInterval(() => { if (!$("app").hidden || !$("builds").hidden) load(); }, 30_000);
+  addEventListener("hashchange", go);
+  go(); setInterval(() => { if (!$("app").hidden || !$("builds").hidden) load(); }, 30_000);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });
 }

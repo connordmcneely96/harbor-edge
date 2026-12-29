@@ -14856,12 +14856,31 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false
   },
   {
+    "id": "harbor-ui",
+    "name": "harbor-ui",
+    "kind": "harbor",
+    "path": "skills/harbor-ui/SKILL.md",
+    "description": "Change how Harbor looks or behaves on the phone. Use before editing harbor-app/ or web-theme/, for any screen, sheet, gesture, animation, graph, offline or install work.",
+    "onRequestOnly": false
+  },
+  {
     "id": "mcp-allowlist",
     "name": "mcp-allowlist",
     "kind": "harbor",
     "path": "skills/mcp-allowlist/SKILL.md",
     "description": "Harbor MCP allowlist (632E). Use when listing or calling MCP tools for agents — only MCP_SERVERS entries, https only, read-only tools, no secrets in config or chat.",
     "onRequestOnly": false
+  },
+  {
+    "id": "accessibility",
+    "name": "accessibility",
+    "kind": "vendored",
+    "path": ".claude/skills/accessibility/SKILL.md",
+    "description": "Audit and improve web accessibility following WCAG 2.2 guidelines. Use when asked to \"improve accessibility\", \"a11y audit\", \"WCAG compliance\", \"screen reader support\", \"keyboard navigation\", or \"make accessible\".",
+    "onRequestOnly": false,
+    "source": "https://github.com/addyosmani/web-quality-skills",
+    "pin": "afa8da942115f2961fdbfa80807ea0b232ff6c00",
+    "license": "MIT"
   },
   {
     "id": "api-anything",
@@ -14985,6 +15004,17 @@ export const SKILLS: SkillEntry[] = [
     "license": "Apache-2.0"
   },
   {
+    "id": "gestures",
+    "name": "gestures",
+    "kind": "vendored",
+    "path": ".claude/skills/gestures/SKILL.md",
+    "description": "Build drag, swipe, and sheet interactions that track the finger 1:1 and stay interruptible. Use when building or fixing anything the user drags, swipes, flings, holds, or dismisses with a gesture — drawers, sheets, swipe-to-dismiss toasts and cards, drag-to-reorder, pull-to-refresh, hold-to-confirm — or when a gesture feels laggy, disconnected from the finger, jumps on release, or can't be caught mid-animation. Triggers on — gesture, drag, swipe, fling, sheet, snap points, Base UI Drawer, Vaul, Motion drag props, rubber-band, pull to refresh, hold to delete, touch-action, \"doesn't follow my finger\", \"jumps when I let go\", \"can't grab it mid-animation\".",
+    "onRequestOnly": false,
+    "source": "https://github.com/emilkowalski/skill",
+    "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
+    "license": "MIT"
+  },
+  {
     "id": "grill-with-docs",
     "name": "grill-with-docs",
     "kind": "vendored",
@@ -15004,6 +15034,17 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": true,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
+    "license": "MIT"
+  },
+  {
+    "id": "improve-animations",
+    "name": "improve-animations",
+    "kind": "vendored",
+    "path": ".claude/skills/improve-animations/SKILL.md",
+    "description": "Review, audit, and fix motion that already exists, in a diff, a component, or a whole app. Use when asked to review or improve animations, when one is janky, choppy, or drops frames, when asked why it's slow or whether `will-change` helps, when motion jumps, restarts, or ignores clicks if interrupted, when there's too much animation, or to find what should animate and doesn't. For building one new animation use emil-design-eng.",
+    "onRequestOnly": false,
+    "source": "https://github.com/emilkowalski/skill",
+    "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
     "license": "MIT"
   },
   {
@@ -15037,6 +15078,17 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
+    "license": "MIT"
+  },
+  {
+    "id": "pwa-review",
+    "name": "pwa-review",
+    "kind": "vendored",
+    "path": ".claude/skills/pwa-review/SKILL.md",
+    "description": "Evidence-based 209-point PWA audit beyond Lighthouse — manifest, service worker, offline, install, security headers, performance, iOS/Safari, real-time resilience. Audits a live URL, a local source tree, or both.",
+    "onRequestOnly": false,
+    "source": "https://github.com/NexFabric/pwa-review-skill",
+    "pin": "ec6b9ef9dc19cc6cc6c4d9520e4fac31fa52a794",
     "license": "MIT"
   },
   {

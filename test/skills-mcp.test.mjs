@@ -33,7 +33,7 @@ describe("shared skills folder (632E)", () => {
     const index = readFileSync(join(SKILLS, "README.md"), "utf8");
     assert.match(index, /632E|runway 22/);
     assert.match(index, /MCP_SERVERS/);
-    assert.deepEqual(skillDirs(), ["harbor-decide", "harbor-ship", "mcp-allowlist"]);
+    assert.deepEqual(skillDirs(), ["harbor-decide", "harbor-ship", "harbor-ui", "mcp-allowlist"]);
   });
 
   test("each skill has name + description frontmatter and is linked from the index", () => {

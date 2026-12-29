@@ -4,6 +4,7 @@
 
 import { mintSession } from "./session.js";
 import { PILES, bar, freshness, projectRow } from "./progress.js";
+import { buzz, toast } from "./pwa.js";
 
 const STATUS = { done: "Done", built: "Built", part: "Part built", review: "In review", building: "Building", todo: "To do", hold: "On hold", skip: "Set aside" };
 const BUILD = { ready: "Queued", building: "Building", waiting: "Filed", merged: "Merged", closed: "Closed" };
@@ -109,20 +110,31 @@ export function sprintBody(s, data, act) {
   return box;
 }
 
-export function createSprints({ api, apex, $ }) {
+export function createSprints({ api, apex, $, sheet }) {
   let data = null, loading = false, group = "harbor", show = "open";
-  const opened = new Set(), openRows = new Set();
+  const opened = new Set(); let showing = null;
 
   function row(s) {
-    const d = el("details", "sp-row"), sum = el("summary"), st = stateOf(s, data.builds, data.approved, data.states);
+    const b = el("button", "sp-row"), st = stateOf(s, data.builds, data.approved, data.states);
     const id = /^[0-9a-f]{8}$|^[a-z]+\w*-[a-z]+$/.test(s.id) ? "" : s.id; // the tracker's own keys say nothing to a person
-    sum.append(el("span", "sp-id", id), el("span", "sp-title", s.title), el("span", `sp-state ${st.code}`, st.label));
-    d.append(sum);
-    const fill = () => { if (d.open && d.childElementCount === 1) d.append(sprintBody(s, data, act)); };
-    d.addEventListener("toggle", () => { if (d.open) openRows.add(s.id); else openRows.delete(s.id); fill(); });
-    if (openRows.has(s.id)) { d.open = true; fill(); }
-    return d;
+    b.type = "button"; b.setAttribute("aria-haspopup", "dialog");
+    b.append(el("span", "sp-id", id), el("span", "sp-title", s.title), el("span", `sp-state ${st.code}`, st.label));
+    b.addEventListener("click", () => show1(s));
+    return b;
   }
+
+  /** One sprint, in the sheet: its state and title, then everything the plan holds about it. */
+  function content(s) {
+    const st = stateOf(s, data.builds, data.approved, data.states), top = el("div", "sp-top");
+    top.append(el("p", "sp-name", s.title), el("span", `sp-state ${st.code}`, st.label));
+    const box = el("div"); box.append(top, sprintBody(s, data, act)); return box;
+  }
+  function show1(s) {
+    if (!sheet) return;
+    showing = s;
+    sheet.open(/^\d/.test(s.id) && !/^[0-9a-f]{8}$/.test(s.id) ? `Sprint ${s.id}` : "Sprint", content(s), { closed: () => { showing = null; } });
+  }
+  const refresh = () => { if (showing && sheet.isOpen) sheet.fill(content(data.sprints.find((x) => x.id === showing.id && x.group === showing.group) ?? showing)); };
 
   function draw() {
     const list = $("sprints-list"); list.replaceChildren();
@@ -172,10 +184,10 @@ export function createSprints({ api, apex, $ }) {
     const body = await res.json().catch(() => ({}));
     if (res.status === 401) return { ok: false, text: "Signed out. Sign in through Rowboat, then come back." };
     if (!res.ok || body.ok !== true) return { ok: false, text: String(body.text ?? body.error ?? `Refused (HTTP ${res.status}).`) };
-    if (action === "seen" || action === "unseen") { await load(true); return { ok: true, text: body.text }; } // the server's count is the record
+    if (action === "seen" || action === "unseen") { await load(true); buzz(15); toast(body.text || "Saved."); return { ok: true, text: body.text }; } // the server's count is the record
     data.approved = { ...data.approved };
     if (action === "approve" && body.approval) data.approved[id] = body.approval; else delete data.approved[id];
-    const y = scrollY; draw(); scrollTo(0, y);
+    const y = scrollY; draw(); refresh(); scrollTo(0, y); buzz(15); toast(body.text || "Saved.");
     return { ok: true, text: body.text };
   }
 
@@ -190,13 +202,16 @@ export function createSprints({ api, apex, $ }) {
       if (res.status === 401) { $("sprints-status").textContent = "Signed out. Sign in through Rowboat, then come back."; return; }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       data = await res.json();
-      const y = scrollY; draw(); scrollTo(0, y);
+      const y = scrollY; draw(); refresh(); scrollTo(0, y);
     } catch {
       if (!data) $("sprints-status").textContent = "Harbor can't read the sprint list right now. Try again in a moment.";
     } finally { loading = false; }
   }
 
   return {
+    get data() { return data; },
+    ready: () => load(),
+    show: show1,
     init() {
       $("sprints-search").addEventListener("input", draw);
       $("sprints-show").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) { show = b.dataset.show; $("sprints-search").value = ""; draw(); } });
