@@ -20,7 +20,8 @@ colors:
   graph-doing: "#c98a12"
   graph-left: "#2c4555"
 typography:
-  screen-title: { fontFamily: Big Shoulders Display, fontSize: 24px, fontWeight: 800 }
+  screen-title: { fontFamily: Big Shoulders Display, fontSize: 32px, fontWeight: 800 }
+  headline: { fontFamily: Big Shoulders Display, fontSize: 72px, fontWeight: 800 }
   number: { fontFamily: Big Shoulders Display, fontSize: 30px, fontWeight: 800 }
   heading: { fontFamily: Instrument Sans, fontSize: 20px, fontWeight: 600 }
   body: { fontFamily: Instrument Sans, fontSize: 16px, fontWeight: 400 }
@@ -43,6 +44,16 @@ For anyone, person or agent, who changes `harbor-app/`. The tokens live in `harb
 
 Connor and Kurt open Harbor on a phone, often in the dark, to answer three questions: how far along are we, what needs me, what is moving. Each screen leads with one of them. The brand is a harbor at night: deep water, one orange signal light.
 
+## The harbor picture
+
+The top of the Bridge is the brand drawn from live numbers (`scene.js`). It is the only picture in the app.
+
+- The water is how much of the Harbor MVP is built. The beacon is lit only when something needs a person. A boat is a build under way, three at most. The light on the horizon follows the clock.
+- Every fact in the picture is also in words. If a number is unknown, the picture does not claim it.
+- The headline is the answer to "what needs me", in five words or fewer. One orange button does it.
+- It rests after twenty seconds, stops off screen, and is a still picture under reduced motion.
+- Never add an object that has no number behind it.
+
 ## Colors
 
 - Three solid steps: `ground` behind, `surface` for cards, `raised` for what is selected. No blur, no glow. The bottom bar is the one exception, because content scrolls under it.
@@ -59,7 +70,8 @@ Connor and Kurt open Harbor on a phone, often in the dark, to answer three quest
 
 ## Layout
 
-- One column on a phone, 16px edges, 12px between cards. No card inside a card.
+- One column on a phone, 16px edges. A list is one surface with hairlines between rows, never a stack of boxes. No outline around a surface; a step of tone does it. No card inside a card.
+- What needs a person comes before what is only good to know.
 - Five tabs, never six. A new screen opens from a tab that exists, with a full-width card people can see, not a floating button.
 
 ## Graphs
@@ -71,7 +83,7 @@ Connor and Kurt open Harbor on a phone, often in the dark, to answer three quest
 
 ## Motion
 
-- Press feedback is a 2% shrink. Graphs move when their numbers change. Nothing else moves by itself.
+- Press feedback is a 2% shrink. Graphs move when their numbers change. Nothing else moves by itself, except the harbor picture.
 - A screen change slides 28px the way you are going: deeper or to the right is forward. The bottom bar holds still.
 - Detail opens in the one bottom sheet (`sheet.js`): Back, a tap outside, a pull down and Close all put it away. Never a second sheet on top.
 - Everything stays still under reduced motion.

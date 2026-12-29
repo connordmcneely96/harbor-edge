@@ -116,10 +116,6 @@ Read, and not copied in:
 
 | Source | Licence | Why not |
 |---|---|---|
-| pbakaus/impeccable | Apache-2.0 | Its launcher downloads a program and runs it. Its written rules shaped `DESIGN.md` |
-| Nutlope/hallmark | MIT | 7 MB with scripts and an edit hook; made for marketing pages |
-| Leonxlnx/taste-skill | MIT | 122 MB. Its data-picture rules were used for the graphs |
-| nextlevelbuilder/ui-ux-pro-max-skill | MIT | 4 MB of style tables; overlaps with the six |
 | superdesigndev/superdesign-skill | MIT | Works on an outside canvas service |
 | cathrynlavery/diagram-design, wheresryan22/anatomy | MIT; see repo | For diagrams and figures, not app screens |
 | google-labs-code/design.md | Apache-2.0 | A file format, not a skill. `DESIGN.md` follows it |
@@ -142,3 +138,18 @@ Beyond the Atlas links: Claude's own catalog, skills.sh, three ranked lists on G
 Google's modern-web-guidance and Vercel's web-interface-guidelines are in `skills/harbor-ui/`, because the first tells agents to run an unpinned `npx` package and the second is a rule list, not a skill.
 
 Read, and not copied in: `dashboard-design` (abdiraimov-otabek, MIT: it ends replies with adverts for its author's products), `unslop-anything` (MIT, 58 MB), `ui-craft` (MIT, 20 MB), `web-design-guidelines` (vercel-labs/agent-skills: no licence file at its root; the rules it uses are the ones above).
+
+---
+
+# Vendored skills: the rest of the Atlas design packs (runway 297)
+
+Connor asked for the well-known design packs the Atlas links name to be installed, not only read. Files copied are unchanged; what was left out is named.
+
+| Skill | Source, pinned commit, licence | Left out, and why |
+|---|---|---|
+| `impeccable` | pbakaus/impeccable `98b3a9d`, Apache-2.0 | `scripts/`: its launcher downloads a program and runs it. The skill's own fallback covers this: read `PRODUCT.md` and `DESIGN.md` directly and use the written method |
+| `ui-ux-pro-max` | nextlevelbuilder/ui-ux-pro-max-skill `c5bf3c9`, MIT | Its tests. `scripts/search.py` searches the local tables only |
+| `hallmark` | Nutlope/hallmark `04977e1`, MIT | Scripts, pictures and its edit hook. For a new page, never an existing screen |
+| `taste-brand-mark`, `taste-data-picture`, `taste-style-operations`, `taste-style-type` | Leonxlnx/taste-skill `033b4aa`, MIT | The main skill: 122 MB, and it runs a command each time an agent stops. These are its four guides that fit an app |
+
+`diagram-design` and `anatomy` stay out: they draw diagrams and figures, not screens.

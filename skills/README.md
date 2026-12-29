@@ -23,7 +23,8 @@ Pinned upstream skills under `.claude/skills/` (see that folder's README for pin
 | `implement-spec`, `tdd` | Builder method on an intake issue |
 | `code-review` | Advisory review only; never approve |
 | `pr` | PR body shape (pair with `harbor-ship` for this repo's checks) |
-| `frontend-design`, `emil-design-eng`, `mobile-native`, `break-ui`, `fix-layout-shift`, `make-interfaces-feel-better`, `gestures`, `improve-animations`, `accessibility`, `pwa-review` | Any change to `harbor-app/`. Start at `harbor-ui`; `DESIGN.md` wins |
+| `frontend-design`, `emil-design-eng`, `mobile-native`, `break-ui`, `fix-layout-shift`, `make-interfaces-feel-better`, `gestures`, `improve-animations`, `accessibility`, `pwa-review`, `impeccable`, `ui-ux-pro-max`, `taste-brand-mark`, `taste-data-picture`, `taste-style-operations`, `taste-style-type` | Any change to `harbor-app/`. Start at `harbor-ui`; `DESIGN.md` wins |
+| `hallmark` | A brand new web page, never an existing screen |
 | `writing-for-agents` | Editing `AGENTS.md`, `CLAUDE.md`, or skills |
 
 ## MCP allowlist (same runway item)

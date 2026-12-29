@@ -722,3 +722,40 @@ describe("the installed app (runway 296)", () => {
     assert.ok(findAll("e", { sprints: { groups: [], sprints: Array.from({ length: 900 }, (_, i) => ({ id: `${i}`, title: "e", section: "" })) } }).length <= 30);
   });
 });
+
+// Runway 297: the harbor picture says only what the numbers say.
+import { heroWords, horizon, needsYou, sceneState, waterline } from "../harbor-app/scene.js";
+
+describe("the harbor at the top of the Bridge (runway 297)", () => {
+  const d = (x = {}) => ({ queue: { cards: 0, specs: 0 }, builds: { failed: 0, blocked: 0 }, building: [], ...x });
+  const words = (x) => { const w = heroWords(d(x)); return [w.head, w.sub, w.go?.to ?? null]; };
+
+  test("the headline counts what waits on a person, and its button goes there", () => {
+    assert.deepEqual(words({ queue: { cards: 7, specs: 1 }, builds: { failed: 0, blocked: 1 } }), ["9 need you", "1 build stopped, 1 spec to approve, 7 cards to decide.", "decide"]);
+    assert.deepEqual(words({ builds: { failed: 1, blocked: 0 } }), ["1 needs you", "1 build failed.", "#/builds"]);
+    assert.deepEqual(words({ building: [{}] }), ["All clear", "Nothing needs you. 1 build under way.", null]);
+    assert.deepEqual(words({ paused: true }), ["Paused", "Nothing new starts until someone resumes Harbor.", null]);
+    assert.match(words({ paused: true, queue: { cards: 2, specs: 0 } })[1], /Harbor is paused/);
+  });
+  test("unknown is never all clear", () => {
+    assert.equal(heroWords(null).head, "Harbor");
+    assert.equal(heroWords({ builds: {} }).head, "Can’t see the queue");
+  });
+  test("the beacon, the boats and the water follow the numbers", () => {
+    const p = { groups: [{ key: "harbor", done: 3, built: 1, total: 8 }] };
+    assert.deepEqual(sceneState(d({ queue: { cards: 1, specs: 0 }, building: [{}, { failed: {} }, { blocked: {} }] }), p), { tide: 0.5, lit: true, boats: 1 });
+    assert.deepEqual(sceneState(d(), null), { tide: null, lit: false, boats: 0 });
+    assert.equal(sceneState(d({ building: Array(9).fill({}) }), p).boats, 3);
+    assert.equal(needsYou(null).total, 0);
+    assert.ok(waterline(0) < waterline(0.5) && waterline(1) === waterline(2));
+  });
+  test("the horizon has a light for every minute of the day, with no jump at midnight", () => {
+    for (let h = 0; h < 24; h += 0.25) for (const v of horizon(h)) assert.ok(v >= 0 && v <= 0.7, `${h}`);
+    assert.deepEqual(horizon(0), horizon(23.999).map((v) => Math.round(v * 1e6) / 1e6));
+  });
+  test("it rests, stops off screen, and is hidden from screen readers because the words say it", () => {
+    const js = readFileSync(new URL("../harbor-app/scene.js", import.meta.url), "utf8"), html = readFileSync(new URL("../harbor-app/index.html", import.meta.url), "utf8");
+    assert.match(js, /IntersectionObserver/); assert.match(js, /LIVE_MS/); assert.match(js, /if \(still\) return draw\(\)/);
+    assert.match(html, /<canvas[^>]*aria-hidden="true"/);
+  });
+});

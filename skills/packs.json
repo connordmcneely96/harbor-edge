@@ -96,6 +96,41 @@
       "skills": [
         "pwa-review"
       ]
+    },
+    {
+      "source": "https://github.com/pbakaus/impeccable",
+      "pin": "98b3a9d307d5e2477bac5fba66b557c8728bf3ad",
+      "license": "Apache-2.0",
+      "skills": [
+        "impeccable"
+      ]
+    },
+    {
+      "source": "https://github.com/nextlevelbuilder/ui-ux-pro-max-skill",
+      "pin": "c5bf3c9af7498dd38ffc0cf74b3c244208d42ea6",
+      "license": "MIT",
+      "skills": [
+        "ui-ux-pro-max"
+      ]
+    },
+    {
+      "source": "https://github.com/Nutlope/hallmark",
+      "pin": "04977e15f3dfd6ee4b74c887dac3eb52665d6c92",
+      "license": "MIT",
+      "skills": [
+        "hallmark"
+      ]
+    },
+    {
+      "source": "https://github.com/Leonxlnx/taste-skill",
+      "pin": "033b4aa63209158a6a8dd90c8a20bc2e782efbca",
+      "license": "MIT",
+      "skills": [
+        "taste-brand-mark",
+        "taste-data-picture",
+        "taste-style-operations",
+        "taste-style-type"
+      ]
     }
   ]
 }

@@ -202,6 +202,28 @@ export const SKILLS: SkillEntry[] = [
     "license": "MIT"
   },
   {
+    "id": "hallmark",
+    "name": "hallmark",
+    "kind": "vendored",
+    "path": ".claude/skills/hallmark/SKILL.md",
+    "description": "Design skill for websites and new pages that look designed, not generated. Use when the user asks to build or design something new, or names Hallmark. Never use it on an existing design unless the user names Hallmark, as in `/hallmark redesign <path>`.",
+    "onRequestOnly": false,
+    "source": "https://github.com/Nutlope/hallmark",
+    "pin": "04977e15f3dfd6ee4b74c887dac3eb52665d6c92",
+    "license": "MIT"
+  },
+  {
+    "id": "impeccable",
+    "name": "impeccable",
+    "kind": "vendored",
+    "path": ".claude/skills/impeccable/SKILL.md",
+    "description": "Use to design, redesign, critique, audit, polish or animate a frontend: websites, landing pages, dashboards, app UI, components, native iOS/Android screens, or a design system (DESIGN.md).",
+    "onRequestOnly": false,
+    "source": "https://github.com/pbakaus/impeccable",
+    "pin": "98b3a9d307d5e2477bac5fba66b557c8728bf3ad",
+    "license": "Apache-2.0"
+  },
+  {
     "id": "implement-spec",
     "name": "implement-spec",
     "kind": "vendored",
@@ -279,6 +301,50 @@ export const SKILLS: SkillEntry[] = [
     "license": "BSD-3-Clause"
   },
   {
+    "id": "taste-brand-mark",
+    "name": "taste-brand-mark",
+    "kind": "vendored",
+    "path": ".claude/skills/taste-brand-mark/SKILL.md",
+    "description": "Construct a one-colour logo, wordmark, lockups and favicon for a client whose page has no existing identity.",
+    "onRequestOnly": false,
+    "source": "https://github.com/Leonxlnx/taste-skill",
+    "pin": "033b4aa63209158a6a8dd90c8a20bc2e782efbca",
+    "license": "MIT"
+  },
+  {
+    "id": "taste-data-picture",
+    "name": "taste-data-picture",
+    "kind": "vendored",
+    "path": ".claude/skills/taste-data-picture/SKILL.md",
+    "description": "Make a page claim visible as a time trace, comparison, range, schedule or meter. Use it when the reader needs to see a relationship between quantities or events.",
+    "onRequestOnly": false,
+    "source": "https://github.com/Leonxlnx/taste-skill",
+    "pin": "033b4aa63209158a6a8dd90c8a20bc2e782efbca",
+    "license": "MIT"
+  },
+  {
+    "id": "taste-style-operations",
+    "name": "taste-style-operations",
+    "kind": "vendored",
+    "path": ".claude/skills/taste-style-operations/SKILL.md",
+    "description": "Use with Taste Skill operations directions for scheduling, reconciliation, allocation, monitoring or review.",
+    "onRequestOnly": false,
+    "source": "https://github.com/Leonxlnx/taste-skill",
+    "pin": "033b4aa63209158a6a8dd90c8a20bc2e782efbca",
+    "license": "MIT"
+  },
+  {
+    "id": "taste-style-type",
+    "name": "taste-style-type",
+    "kind": "vendored",
+    "path": ".claude/skills/taste-style-type/SKILL.md",
+    "description": "Use for type directions in Taste Skill and pages led by lettering.",
+    "onRequestOnly": false,
+    "source": "https://github.com/Leonxlnx/taste-skill",
+    "pin": "033b4aa63209158a6a8dd90c8a20bc2e782efbca",
+    "license": "MIT"
+  },
+  {
     "id": "tdd",
     "name": "tdd",
     "kind": "vendored",
@@ -320,6 +386,17 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": true,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
+    "license": "MIT"
+  },
+  {
+    "id": "ui-ux-pro-max",
+    "name": "ui-ux-pro-max",
+    "kind": "vendored",
+    "path": ".claude/skills/ui-ux-pro-max/SKILL.md",
+    "description": "UI/UX design intelligence for web, mobile, and desktop. This skill should be used when designing, building, reviewing, or fixing interfaces, including pages, components, design systems, accessibility, interaction, responsive layout, typography, color, charts, and stack-specific UI implementation. Searchable local data: 80 searchable styles (51 active), 194 product palettes and reasoning profiles, 74 font pairings, 141 UX guidelines, 105 icons, 20 GSAP presets, 25 chart types, and 23 stacks.",
+    "onRequestOnly": false,
+    "source": "https://github.com/nextlevelbuilder/ui-ux-pro-max-skill",
+    "pin": "c5bf3c9af7498dd38ffc0cf74b3c244208d42ea6",
     "license": "MIT"
   },
   {
