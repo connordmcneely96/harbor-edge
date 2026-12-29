@@ -136,6 +136,14 @@ export function createAgents({ api, apex, $, sheet, ask }) {
     const x = shown && find(shown.key); if (x) shown.paint(x); // the steps move; a half-typed follow-up stays
   }
 
+  // The budget is beside the point of this screen: read apart, once a minute, so the live steps never wait for it.
+  let spentAt = 0;
+  function spend() {
+    if (Date.now() - spentAt < 60_000) return;
+    spentAt = Date.now();
+    fetch(`${api}/api/v1/bridge`, { credentials: "include", headers: { accept: "application/json" } }).then((r) => (r.ok ? r.json() : null)).then((j) => { if (j?.spend) { budget = j.spend; if (open) draw(); } }).catch(() => {});
+  }
+
   async function load() {
     clearTimeout(timer);
     if (busy) return;
@@ -145,9 +153,7 @@ export function createAgents({ api, apex, $, sheet, ask }) {
       let r = await get(); if (r.status === 401 && apex && (await mintSession(apex))) r = await get();
       if (r.status === 401) { $("gate").hidden = false; $("agents-status").textContent = "Signed out"; return; }
       const j = r.ok ? await r.json() : null; if (!Array.isArray(j?.runs)) throw new Error("no answer");
-      data = j;
-      try { const b = await fetch(`${api}/api/v1/bridge`, { credentials: "include", headers: { accept: "application/json" } }); if (b.ok) budget = (await b.json())?.spend ?? null; } catch { /* budget is optional */ }
-      draw();
+      data = j; draw(); spend();
     } catch { if (data) draw({ stale: true }); else $("agents-status").textContent = "Can't reach Harbor. Trying again."; }
     finally { busy = false; if (open && !document.hidden) timer = setTimeout(load, every(data)); }
   }
