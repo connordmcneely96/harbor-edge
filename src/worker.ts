@@ -279,6 +279,9 @@ const worker = {
     if ((url.pathname === AGENTS_PATH || url.pathname.startsWith(`${AGENTS_PATH}/`)) && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return agentsRoute(request, env, url);
     }
+    if (url.pathname === BUTTONS_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
+      return buttonsRoute(request, env, url);
+    }
     if (url.pathname === SWITCH_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return switchRoute(request, env, url);
     }
@@ -485,6 +488,18 @@ async function sprintApproveRoute(request: Request, env: Env, url: URL): Promise
   return say(answer.status, { ok: answer.ok, text: answer.text, approval: answer.approval ?? null });
 }
 
+const BUTTONS_PATH = "/api/v1/decide/buttons";
+/** POST /api/v1/decide/buttons {id: "H-XXXXXX"}: fresh buttons for a waiting card whose old ones ran out. People only; it decides nothing. */
+async function buttonsRoute(request: Request, env: Env, url: URL): Promise<Response> {
+  const p = await personPost(request, env, url);
+  if (p instanceof Response) return p;
+  const id = p.body?.id;
+  if (typeof id !== "string" || !/^H-[0-9A-Z]{4,12}$/.test(id)) return p.say(400, { error: "send {id}" });
+  const message = await (async () => (await intakeOf(env).reopenButtons(id)) as object | null)().catch(() => undefined);
+  if (message === undefined) return p.say(502, { error: "Harbor couldn't bring the buttons back." });
+  return message ? p.say(200, { message }) : p.say(404, { error: "It isn't waiting any more." });
+}
+
 const PULL_PATH = "/api/v1/pull";
 const PUSH_PATH = "/api/v1/push";
 /** GET for a signed-in person, from the Harbor app only. */
@@ -528,6 +543,10 @@ async function pushRoute(request: Request, env: Env, url: URL): Promise<Response
   }
   const p = await personPost(request, env, url);
   if (p instanceof Response) return p;
+  if (typeof p.body?.test === "string") { // Settings → Send a test
+    const t = await (async (): Promise<{ status: number; ok: boolean; text: string }> => intakeOf(env).pushTest((p.body!.test as string).slice(0, 1024), p.member.id!))().catch(() => null);
+    return t ? p.say(200, { ok: t.ok, text: t.text }) : p.say(502, { error: "Harbor can't send alerts right now." });
+  }
   const sub = p.body?.on ? readSub(p.body.on) : null, off = typeof p.body?.off === "string" ? p.body.off.slice(0, 1024) : null;
   if (!sub && !off) return p.say(400, { error: "send {on: subscription} or {off: endpoint}" });
   const r = await (async (): Promise<{ status: number; ok: boolean; text: string }> => (sub ? intakeOf(env).pushOn(sub, p.member.id!) : intakeOf(env).pushOff(off!, p.member.id!)))().catch(() => null);

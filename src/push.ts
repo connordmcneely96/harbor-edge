@@ -68,14 +68,18 @@ export function pushText(a: Alert): string | null {
   return JSON.stringify({ title: a.title.slice(0, 120), body: a.body.slice(0, 400), url: a.url ?? null, urgent: a.level !== "normal" });
 }
 
-/** "sent", "gone" (the browser unsubscribed: forget it) or "failed". Never throws. */
-export async function sendPush(sub: PushSub, text: string, keys: VapidKeys, contact: string, urgent: boolean, send: (r: Request) => Promise<Response> = (r) => fetch(r)): Promise<"sent" | "gone" | "failed"> {
+/**
+ * "sent", "gone" (the browser unsubscribed: forget it) or "failed: why". Never throws.
+ * redirect is "manual", never "error": Cloudflare refuses "error" when the request is made, though Node accepts it. That broke
+ * every alert on 29 Dec 2026. A redirect is not a 2xx, so it still counts as failed and is never followed.
+ */
+export async function sendPush(sub: PushSub, text: string, keys: VapidKeys, contact: string, urgent: boolean, send: (r: Request) => Promise<Response> = (r) => fetch(r)): Promise<"sent" | "gone" | `failed: ${string}`> {
   try {
     const res = await send(new Request(sub.endpoint, {
-      method: "POST", redirect: "error",
+      method: "POST", redirect: "manual",
       headers: { authorization: await vapidHeader(sub.endpoint, keys, contact), "content-encoding": "aes128gcm", "content-type": "application/octet-stream", ttl: "43200", urgency: urgent ? "high" : "normal" },
       body: await encryptFor(sub, text),
     }));
-    return res.ok ? "sent" : res.status === 404 || res.status === 410 ? "gone" : "failed";
-  } catch { return "failed"; }
+    return res.ok ? "sent" : res.status === 404 || res.status === 410 ? "gone" : `failed: HTTP ${res.status}`;
+  } catch (err) { return `failed: ${String((err as Error)?.message ?? err).slice(0, 80)}`; }
 }

@@ -154,6 +154,8 @@ type Spec = {
 type Msg = { id: string; author: { memberId: string }; body: string; offset: number; reactions?: { emoji: string; memberIds: string[] }[]; poll?: { votes?: { answerId: number; memberIds: string[] }[] } };
 /** A card's action poll: answer n (1-based) builds in answers[n-1], or skips the card. */
 type CardPoll = { itemId: string; answers: (string | "skip" | "all")[] };
+/** How long buttons stay open: the most Rowboat allows, 32 days. After that the Decide deck asks for fresh ones (reopenButtons). */
+const BUTTON_HOURS = 768;
 /** A spec draft's buttons (635A): approve (only when the gate allows), revise, drop. */
 type SpecPoll = { itemId: string; answers: ("approve" | "revise" | "drop")[] };
 type SpecDraft = { draft: Draft; gate: GateResult; repo: string; at: number };
@@ -3026,7 +3028,17 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.ctx.storage.put("push:subs", [...all.filter((s) => s.memberId !== memberId), ...mine, row].slice(-40));
     const hello = pushText({ level: "normal", title: "Alerts are on", body: "Harbor will tell you here when something needs you.", url: `${this.pushContact()}/harbor/` })!;
     const sent = await sendPush(row, hello, await this.vapid(), this.pushContact(), false);
-    return sent === "sent" ? { status: 200, ok: true, text: "Alerts are on for this device." } : { status: 200, ok: true, text: "Saved, but the first alert didn't go through. Try the switch again in a minute." };
+    if (sent !== "sent") console.error(JSON.stringify({ msg: "first push failed", why: sent }));
+    return sent === "sent" ? { status: 200, ok: true, text: "Alerts are on for this device." } : { status: 200, ok: true, text: `Saved, but the test alert didn't go through (${sent.replace(/^failed: /, "")}).` };
+  }
+  /** Settings → Send a test: one alert to this person's own device, and in words what the push service said. */
+  async pushTest(endpoint: string, memberId: string): Promise<{ status: number; ok: boolean; text: string }> {
+    const row = (await this.pushSubs()).find((s) => s.endpoint === endpoint && s.memberId === memberId);
+    if (!row) return { status: 404, ok: false, text: "This device isn't on Harbor's list. Turn the switch off and on." };
+    const text = pushText({ level: "normal", title: "Harbor test alert", body: "Alerts reach this device.", url: `${this.pushContact()}/harbor/` })!;
+    const got = await sendPush(row, text, await this.vapid(), this.pushContact(), true);
+    if (got !== "sent") console.error(JSON.stringify({ msg: "test push failed", why: got }));
+    return got === "sent" ? { status: 200, ok: true, text: "Sent. It should show within a few seconds." } : { status: 502, ok: false, text: got === "gone" ? "Your phone dropped this subscription. Turn the switch off and on." : `It didn't go through (${got.replace(/^failed: /, "")}).` };
   }
   async pushOff(endpoint: string, memberId: string): Promise<{ status: number; ok: boolean; text: string }> {
     await this.ctx.storage.put("push:subs", (await this.pushSubs()).filter((s) => !(s.endpoint === endpoint && s.memberId === memberId)));
@@ -3038,6 +3050,8 @@ export class IntakeBrain extends DurableObject<Env> {
     const keys = await this.vapid();
     const got = await Promise.all(subs.map((s) => sendPush(s, text, keys, this.pushContact(), a.level !== "normal")));
     const gone = new Set(subs.filter((_, i) => got[i] === "gone").map((s) => s.endpoint));
+    const bad = got.find((g) => g.startsWith("failed"));
+    if (bad) console.error(JSON.stringify({ msg: "push failed", why: bad }));
     if (gone.size) await this.ctx.storage.put("push:subs", (await this.pushSubs()).filter((s) => !gone.has(s.endpoint)));
     return got.includes("sent") ? "Harbor app sent" : got.every((g) => g === "gone") ? null : "Harbor app failed";
   }
@@ -4237,23 +4251,62 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       }
       const gate = gateSpec(draft, String(row.url), { facts: card.facts ?? null, repoPackages: await this.repoPackages(repo), requireValue: fromWriter });
       this.ctx.storage.sql.exec("UPDATE items SET draft = ? WHERE id = ?", JSON.stringify({ draft, gate, repo, at: Date.now() } satisfies SpecDraft), itemId);
-      const answers: SpecPoll["answers"] = gate.verdict === "fail" ? ["revise", "drop"] : ["approve", "revise", "drop"];
-      const labels = answers.map((a) => (a === "approve" ? (gate.verdict === "pass" ? `Approve spec → build in ${repo.split("/")[1]}` : "Approve (accept the notes)") : a === "revise" ? "Revise (re-draft)" : "Drop it").slice(0, 55));
       const body = renderSpec(draft, gate, repo, { url: String(row.url), title: String(row.title) }, cell) + note + (feedback ? `\n\n_Revised with: ${cell(feedback).slice(0, 300)}_` : "");
       await this.say(String(row.space_id), String(row.root_id), body);
-      const { message } = (await this.harbor("POST", `/v1/spaces/${row.space_id}/messages`, {
-        threadRoot: row.root_id,
-        body: `Spec for "${draft.title.slice(0, 120)}"?\n${labels.map((l, i) => `${i + 1}. ${l}`).join("\n")}`,
-        poll: { question: `Spec for "${draft.title.slice(0, 200)}"?`, answers: labels.map((text, i) => ({ text, emoji: answers[i] === "approve" ? "✅" : answers[i] === "revise" ? "✏️" : "🗑️" })), durationHours: 14 * 24 },
-        actingMode: "direct",
-      })) as { message: { id: string } };
-      await this.ctx.storage.put(`specpoll:${message.id}`, { itemId, answers } satisfies SpecPoll);
+      await this.postSpecPoll(row, draft.title, gate.verdict, repo);
       log.push(`spec ${itemId}: ${gate.verdict}`);
       if (!row.origin_space) await this.alert({ level: "high", title: gate.verdict === "fail" ? `Spec needs a revise: ${repo.split("/")[1]}` : `Spec waiting for you: ${repo.split("/")[1]}`, body: `${draft.title}. Approve, revise or drop it in the card's thread.`, url: this.webUrl() });
       await this.gardenUpdate(itemId, "spec");
     } finally {
       this.promoting.delete(`spec:${itemId}`);
     }
+  }
+
+  /** The buttons under a spec: approve only when the gate allows it. */
+  private async postSpecPoll(row: Record<string, unknown>, title: string, verdict: GateResult["verdict"], repo: string): Promise<Msg> {
+    const answers: SpecPoll["answers"] = verdict === "fail" ? ["revise", "drop"] : ["approve", "revise", "drop"];
+    const labels = answers.map((a) => (a === "approve" ? (verdict === "pass" ? `Approve spec → build in ${repo.split("/")[1]}` : "Approve (accept the notes)") : a === "revise" ? "Revise (re-draft)" : "Drop it").slice(0, 55));
+    const { message } = (await this.harbor("POST", `/v1/spaces/${row.space_id}/messages`, {
+      threadRoot: row.root_id,
+      body: `Spec for "${title.slice(0, 120)}"?\n${labels.map((l, i) => `${i + 1}. ${l}`).join("\n")}`,
+      poll: { question: `Spec for "${title.slice(0, 200)}"?`, answers: labels.map((text, i) => ({ text, emoji: answers[i] === "approve" ? "✅" : answers[i] === "revise" ? "✏️" : "🗑️" })), durationHours: BUTTON_HOURS },
+      actingMode: "direct",
+    })) as { message: Msg };
+    await this.ctx.storage.put(`specpoll:${message.id}`, { itemId: String(row.id), answers } satisfies SpecPoll);
+    return message;
+  }
+
+  private reopening = new Map<string, Promise<Msg | null>>();
+  /**
+   * Fresh buttons for a card or spec whose old ones ran out (29 Dec 2026: every waiting card's had). Posts them in the same thread,
+   * by the same code as the first time; decides nothing. If open buttons already exist it returns those, so asking twice posts once.
+   */
+  async reopenButtons(tracker: string): Promise<Msg | null> {
+    const itemId = this.ctx.storage.sql.exec("SELECT id FROM items WHERE status IN ('posted','spec')").toArray().map((r) => String(r.id)).find((id) => trackerId(id) === tracker);
+    if (!itemId) return null;
+    const busy = this.reopening.get(itemId);
+    if (busy) return busy;
+    const job = (async (): Promise<Msg | null> => {
+      const row = this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ? AND status IN ('posted','spec')", itemId).toArray()[0];
+      if (!row?.space_id || !row.root_id) return null;
+      const spec = row.status === "spec", prefix = spec ? "specpoll:" : "poll:";
+      const ids = [...(await this.ctx.storage.list<{ itemId?: string }>({ prefix }))].filter(([, v]) => v?.itemId === itemId).map(([k]) => k.slice(prefix.length)).sort();
+      const last = ids.at(-1);
+      if (last) {
+        // A thread Harbor can't read right now is not proof that the buttons are gone: only a missing message is.
+        const had = await this.harbor("GET", `/v1/spaces/${row.space_id}/messages/${last}`).then((r) => (r as { message: Msg & { deletedAt?: string } }).message, (err) => { if (/ → 404 /.test(String(err))) return null; throw err; });
+        const p = had?.poll as { endedAt?: string; expiresAt?: string } | undefined;
+        if (had && !had.deletedAt && p && !p.endedAt && Date.parse(p.expiresAt ?? "") > Date.now()) return had;
+      }
+      const made = spec ? await (async () => {
+        const d = JSON.parse(String(row.draft ?? "null")) as SpecDraft | null;
+        return d ? this.postSpecPoll(row, d.draft.title, d.gate.verdict, d.repo) : null;
+      })() : await this.postCardPoll(String(row.space_id), String(row.root_id), itemId, String((JSON.parse(String(row.card ?? "null")) as { proposal_title?: string } | null)?.proposal_title ?? row.title));
+      this.bridgeCache = null;
+      return made;
+    })().finally(() => this.reopening.delete(itemId));
+    this.reopening.set(itemId, job);
+    return job;
   }
 
   /** 638Y: the target repo's declared dependencies, so the gate knows which packages are already in use. */
@@ -4556,7 +4609,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   // ── one-tap actions (polls as buttons) ─────────────────────────────────────
 
   /** Under each card: one-tap buttons "🔨 Build in <repo>" per build repo, plus "⏭ Skip". */
-  private async postCardPoll(spaceId: string, rootId: string, itemId: string, title: string): Promise<void> {
+  private async postCardPoll(spaceId: string, rootId: string, itemId: string, title: string): Promise<Msg> {
     const repos = this.buildRepos().slice(0, 8);
     // 638F: one tap to build in every repo ("both" with two), each gets its own spec, issue and PR.
     const answers: CardPoll["answers"] = [...repos, ...(repos.length > 1 ? (["all"] as const) : []), "skip"];
@@ -4565,10 +4618,11 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const { message } = (await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, {
       threadRoot: rootId,
       body: `${question}\n${labels.map((l, i) => `${i + 1}. ${l}`).join("\n")}`,
-      poll: { question, answers: labels.map((text, i) => ({ text, emoji: answers[i] === "skip" ? "⏭️" : answers[i] === "all" ? "🛠️" : "🔨" })), durationHours: 21 * 24 },
+      poll: { question, answers: labels.map((text, i) => ({ text, emoji: answers[i] === "skip" ? "⏭️" : answers[i] === "all" ? "🛠️" : "🔨" })), durationHours: BUTTON_HOURS },
       actingMode: "direct",
-    })) as { message: { id: string } };
+    })) as { message: Msg };
     await this.ctx.storage.put(`poll:${message.id}`, { itemId, answers } satisfies CardPoll);
+    return message;
   }
 
   /** A vote went through the gateway: act on it if a person tapped a card's button. */

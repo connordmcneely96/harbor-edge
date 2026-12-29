@@ -49,8 +49,8 @@ describe("alerts from Harbor itself (300)", () => {
   });
   test("a browser that left is forgotten, a hiccup is not, and quiet alerts stay off the phone", async () => {
     const { sub } = phone(), k = await newVapid(), go = (status: number) => sendPush(sub, "x", k, "https://a.example", false, async () => new Response(null, { status }));
-    assert.deepEqual([await go(201), await go(410), await go(404), await go(500)], ["sent", "gone", "gone", "failed"]);
-    assert.equal(await sendPush(sub, "x", k, "https://a.example", false, async () => { throw new Error("down"); }), "failed");
+    assert.deepEqual([await go(201), await go(410), await go(404), await go(500)], ["sent", "gone", "gone", "failed: HTTP 500"]);
+    assert.equal(await sendPush(sub, "x", k, "https://a.example", false, async () => { throw new Error("down"); }), "failed: down");
     assert.equal(pushText({ level: "quiet", title: "a", body: "b" }), null);
     assert.equal(JSON.parse(pushText({ level: "high", title: "a", body: "b" })!).urgent, true);
   });

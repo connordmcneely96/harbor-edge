@@ -38,14 +38,21 @@ export function createSettings({ api, apex, sheet, info }) {
 
       const why = el("span", "", "Specs to approve, failed builds, and messages from the team."), sw = el("button", "switch"); sw.type = "button"; sw.setAttribute("role", "switch"); sw.setAttribute("aria-label", "Alerts on this device"); sw.setAttribute("aria-checked", "false");
       const block = pushBlock({ sw: "serviceWorker" in navigator, push: "PushManager" in window && "Notification" in window, permission: globalThis.Notification?.permission });
-      if (block) { sw.disabled = true; why.textContent = block; } else mine().then((s) => sw.setAttribute("aria-checked", String(!!s && Notification.permission === "granted"))).catch(() => {});
+      if (block) { sw.disabled = true; why.textContent = block; } else mine().then((s) => sw.setAttribute("aria-checked", String(!!s && Notification.permission === "granted"))).then(() => tryRow()).catch(() => {});
       sw.addEventListener("click", async () => {
         if (sw.getAttribute("aria-busy") === "true") return;
         const on = sw.getAttribute("aria-checked") !== "true"; sw.setAttribute("aria-busy", "true"); sw.setAttribute("aria-checked", String(on)); buzz(10);
         try { why.textContent = await (on ? turnOn() : turnOff()); } catch (e) { sw.setAttribute("aria-checked", String(!on)); why.textContent = e instanceof TypeError ? "No connection. Nothing changed." : e.message; }
-        sw.setAttribute("aria-busy", "false");
+        sw.setAttribute("aria-busy", "false"); tryRow();
       });
-      box.append(row("Alerts on this device", why, sw));
+      const test = el("button", "btn-ghost", "Send a test"), heard = el("span", "", "Should show on this phone within seconds."), testRow = row("Test alert", heard, test); test.type = "button"; heard.setAttribute("role", "status"); testRow.hidden = true;
+      const tryRow = () => { testRow.hidden = sw.getAttribute("aria-checked") !== "true"; };
+      test.addEventListener("click", async () => {
+        test.disabled = true; heard.textContent = "Sending…";
+        try { const sub = await mine(); heard.textContent = sub ? (await post({ test: sub.endpoint })).text : "This device isn't signed up. Turn the switch off and on."; } catch (e) { heard.textContent = e instanceof TypeError ? "No connection." : e.message; }
+        test.disabled = false;
+      });
+      box.append(row("Alerts on this device", why, sw), testRow);
 
       const look = el("div", "seg"); look.setAttribute("role", "group"); look.setAttribute("aria-label", "Look");
       for (const [v, n] of [["dark", "Night"], ["light", "Day"], ["system", "Auto"]]) {
