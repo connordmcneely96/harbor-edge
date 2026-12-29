@@ -1,5 +1,5 @@
 // Read a pull request on the phone (runway 299 / 649Q): what it says, whether its checks pass, and the change in the order a
-// person reads it. Merging stays on GitHub, where the rules for it live.
+// person reads it. A person on Harbor's merge list can merge it here (305); the server checks every rule again.
 
 import { el } from "./progress.js";
 import { rich } from "./rich.js";
@@ -15,7 +15,25 @@ export function patchLines(patch) {
 const STATE = { open: ["Open", "tide"], draft: ["Draft", "line-strong"], merged: ["Merged", "brand"], closed: ["Closed", "line-strong"] };
 const CHECKS = { passed: "Checks pass", failed: "A check failed", running: "Checks are running", none: "No checks ran", unknown: "Checks could not be read" };
 
-export function pullBody(d) {
+/** Two taps: the first says exactly what happens. `merge` posts and answers { ok, text }. */
+function mergeBox(d, merge, tag) {
+  const box = el("div", "merge"), go = el("button", "btn-signal pull-go", "Merge"), said = el("p", "hint", d.merge.block ?? ""); go.type = "button"; said.setAttribute("role", "status");
+  if (d.merge.block) { box.append(said); return box; }
+  let sure = 0, back = 0;
+  go.addEventListener("click", async () => {
+    if (!sure || Date.now() - sure < 600) { // the first tap, or a double tap by accident
+      if (!sure) { sure = Date.now(); go.textContent = `Yes, merge #${d.pr} into main`; said.textContent = "Every check passed. This doesn't deploy anything."; back = setTimeout(() => { sure = 0; go.textContent = "Merge"; said.textContent = ""; }, 8000); }
+      return;
+    }
+    clearTimeout(back); go.disabled = true; go.textContent = "Merging…"; said.textContent = "";
+    const a = await merge({ repo: d.repo, pr: d.pr, sha: d.merge.sha }).catch(() => ({ ok: false, text: "The connection dropped. Look on GitHub before you try again." }));
+    go.remove(); said.textContent = a.ok ? `${a.text} It goes live when you run Deploy Harbor.` : a.text;
+    if (a.ok) { tag.textContent = STATE.merged[0]; tag.style.setProperty("--t", `var(--${STATE.merged[1]})`); const run = el("a", "btn-ghost pull-go", "Open Deploy Harbor"); run.href = `https://github.com/${d.repo}/actions/workflows/deploy.yml`; run.target = "_blank"; run.rel = "noopener noreferrer"; box.append(run); }
+  });
+  box.append(go, said); return box;
+}
+
+export function pullBody(d, merge) {
   const box = el("div", "pull"), top = el("div", "sp-top"), tag = el("span", "sp-state", STATE[d.state]?.[0] ?? d.state);
   tag.style.setProperty("--t", `var(--${STATE[d.state]?.[1] ?? "line-strong"})`);
   top.append(el("p", "sp-name", d.title), tag); box.append(top);
@@ -27,7 +45,10 @@ export function pullBody(d) {
   fact("Size", `${d.files} file${d.files === 1 ? "" : "s"}, ${d.add} added, ${d.del} removed`);
   if (d.by) fact("By", d.by);
   box.append(facts);
-  const go = el("a", d.state === "open" ? "btn-signal pull-go" : "btn-ghost pull-go", d.state === "open" ? "Review and merge on GitHub" : "Open on GitHub"); go.href = d.url; go.target = "_blank"; go.rel = "noopener noreferrer"; go.dataset.github = "1";
+  const here = d.state === "open" && d.merge && merge; // only people on the merge list are sent `merge`
+  if (here) box.append(mergeBox(d, merge, tag));
+  const lead = d.state === "open" && (!here || d.merge.block);
+  const go = el("a", lead ? "btn-signal pull-go" : "btn-ghost pull-go", lead ? "Review and merge on GitHub" : "Open on GitHub"); go.href = d.url; go.target = "_blank"; go.rel = "noopener noreferrer"; go.dataset.github = "1";
   box.append(go);
   if (d.body.trim()) { const s = el("details", "pull-part"); s.open = true; s.append(el("summary", "", "What it says"), rich(d.body)); box.append(s); }
   if (d.secret) box.append(el("p", "hint", "This repo is private, so its code is shown only on GitHub."));
@@ -52,7 +73,13 @@ export function pullBody(d) {
   return box;
 }
 
-export function createPull({ api, apex, sheet }) {
+export function createPull({ api, apex, sheet, merged }) {
+  const merge = async (body) => {
+    const send = () => fetch(`${api}/api/v1/pull/merge`, { method: "POST", credentials: "include", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    let r = await send(); if (r.status === 401 && apex && (await mintSession(apex))) r = await send(); // a 401 means nothing was done
+    const j = await r.json().catch(() => null), ok = r.ok && j?.ok === true; if (ok) merged?.();
+    return { ok, text: j?.text ?? j?.error ?? "Harbor didn't answer. Look on GitHub before you try again." };
+  };
   let seq = 0;
   return async function open(p, href) {
     const mine = ++seq; sheet.open(`${p.repo.split("/")[1]} #${p.pr}`, el("p", "hint", "Reading the pull request…"), { wide: true });
@@ -61,7 +88,7 @@ export function createPull({ api, apex, sheet }) {
     if (r?.status === 401 && apex && (await mintSession(apex))) r = await get().catch(() => null);
     const d = r?.ok ? await r.json().catch(() => null) : null;
     if (mine !== seq || !sheet.isOpen) return;
-    if (d?.chapters) return sheet.fill(pullBody(d));
+    if (d?.chapters) return sheet.fill(pullBody(d, merge));
     const no = el("div"), a = el("a", "btn-ghost pull-go", "Open on GitHub"); a.href = href; a.target = "_blank"; a.rel = "noopener noreferrer"; a.dataset.github = "1";
     no.append(el("p", "hint", !r ? "No connection." : r.status === 404 ? "Harbor only opens pull requests from its own repos." : "Harbor can't read this one right now."), a); sheet.fill(no);
   };
