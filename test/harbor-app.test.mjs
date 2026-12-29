@@ -1,4 +1,12 @@
 // 634D: the Harbor app (Bridge home) — install into the web build, its config, schedule and the data route's CORS.
+import { budgetRows } from "../harbor-app/agents.js";
+
+test("budgetRows: per-agent weekly budget, bar capped at 100", () => {
+  const r = budgetRows({ perAgent: { a: { usd: 1, cap: 4, calls: 3 }, b: { usd: 5, cap: 4, calls: 1 }, c: { usd: 0, cap: 0 } } });
+  assert.deepEqual(r.map((x) => [x.name, x.pct, x.bar, x.level]), [["a", 25, 25, ""], ["b", 125, 100, "fail"], ["c", 0, 0, ""]]);
+  assert.equal(r[0].text, "$1.00 of $4.00");
+  assert.deepEqual(budgetRows(null), []);
+});
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, existsSync } from "node:fs";
