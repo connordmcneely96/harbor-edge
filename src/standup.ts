@@ -5,6 +5,8 @@
 // requests and Harbor's own items/pulls tables. No model call. Nothing here writes to GitHub.
 // IntakeBrain (src/intake.ts) reads the records, posts the message and keeps the once-a-day marks.
 
+import { KIND_WORDS, type FlagTask } from "./task-flags";
+
 export const STANDUP_MAX_LINES = 10;
 export const REVIEW_OLD_MS = 2 * 86_400_000; // in review this long goes first, with its age
 export const STALE_MS = 3 * 86_400_000; // in progress with no news this long is stale
@@ -75,6 +77,8 @@ export interface StandupInput {
   cards: StandupCard[];
   boardUrl: string;
   dateLabel: string;
+  /** #251: open task flags (quiet, stuck, finished with no record). Omitted = none. */
+  flags?: FlagTask[];
 }
 
 export interface StandupNote { key: string; spaceId: string; rootId: string; body: string }
@@ -246,13 +250,18 @@ export function buildStandup(input: StandupInput): StandupResult {
     .sort((a, b) => (b.mergedAt ?? 0) - (a.mergedAt ?? 0))
     .map((p) => ({ key: `pr:${p.repo}#${p.number}`, text: `- ${repoName(p.repo)} #${p.number} ${clean(p.title)} · ${p.url}` }));
 
+  // #251: one line per flagged task, kinds together. A private task shows its number only.
+  const flagged: Line[] = (input.flags ?? []).map((t) => ({
+    key: `${t.repo}#${t.number}:${[...t.kinds].sort().join("+")}`,
+    text: `- ${t.private ? `${repoName(t.repo)} #${t.number} (private card)` : `${repoName(t.repo)} #${t.number} ${clean(t.title)}`.trim()}: ${t.kinds.map((k) => KIND_WORDS[k]).join(", ")}`,
+  }));
   const fingerprint = JSON.stringify([
     waiting.map((w) => w.line.key + (w.old ? "!" : "")).sort(), blocked.map((b) => b.key).sort(), progress.map((p) => p.key).sort(), done.map((d) => d.key).sort(),
-    privateWaiting, pullsKnown, issuesKnown,
+    privateWaiting, pullsKnown, issuesKnown, ...(flagged.length ? [flagged.map((f) => f.key).sort()] : []),
   ]);
 
   const head = `🧭 **Morning standup — ${input.dateLabel}**`;
-  const nothing = !waiting.length && !privateWaiting && !blocked.length && !progress.length && !done.length;
+  const nothing = !waiting.length && !privateWaiting && !blocked.length && !progress.length && !done.length && !flagged.length;
   if (nothing && pullsKnown && issuesKnown) {
     return { text: `${head}: nothing changed since yesterday.`, notes: [], fingerprint, empty: true, waiting: 0 };
   }
@@ -264,6 +273,7 @@ export function buildStandup(input: StandupInput): StandupResult {
     { title: "Blocked", unknown: !known, lines: blocked.map((l) => l.text) },
     { title: "In progress", unknown: !issuesKnown, lines: progress.map((l) => l.text) },
     { title: "Done since the last standup", unknown: !pullsKnown, lines: done.map((l) => l.text) },
+    ...(flagged.length ? [{ title: "Flagged tasks", unknown: false, lines: flagged.map((l) => l.text) }] : []),
   ];
   const agentsLine = agents.length && issuesKnown ? 1 : 0;
   let room = STANDUP_MAX_LINES - 1 - sections.length - agentsLine;

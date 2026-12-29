@@ -51,6 +51,8 @@ import { ensurePullCounts, readPullCounts, recordMainMerges, recordPullList, rec
 import { buildStandup, centralDateLabel, centralDay, centralHour, inClaimOrder, type StandupCard, type StandupIssue, type StandupPull } from "./standup";
 import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
+import { agentOfPull, attemptsFor, ensureAttempts, handoffRecord, recordAttempt } from "./attempts";
+import { clearSilence, closeFlag, closeNoRecord, closeSilence, ensureFlags, flagsLine, fromTeam, hasRecord, isRecordComment, mayCloseFlag, openFlags, parseCloseCommand, raiseFlag, raiseSilence } from "./task-flags";
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
 import { mayPost, parseRoomPost, renderRoom, ROOM_TITLE, roomTarget, type RoomComment, type RoomMember, type RoomMessage } from "./room";
 import { anyWake, canWake, mailTarget, sendWake, sendWakeMail, WAKE_ENGINES, WAKE_NAME, wakeTarget, wakesFor, type Wake, type WakeEngine, type WakeInvocation, type WakeMember } from "./wake";
@@ -541,6 +543,7 @@ export class IntakeBrain extends DurableObject<Env> {
       // 640B: Claude's hub invocations and the build issue each became (src/hub.ts).
       ensureInbox(this.ctx.storage.sql); // T08: one inbox (src/inbox.ts)
       ensureTrace(this.ctx.storage.sql); // T11: one trace ID, end to end (src/trace.ts)
+      ensureAttempts(this.ctx.storage.sql); ensureFlags(this.ctx.storage.sql); // #251: attempt log and task flags
       ensurePullCounts(this.ctx.storage.sql); // 638V correction: count every PR, card or not (src/pull-counts.ts)
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS hub (id TEXT PRIMARY KEY, repo TEXT, issue INTEGER, issue_url TEXT, space_id TEXT, root_id TEXT, state TEXT, reported_at INTEGER)`);
     });
@@ -2667,6 +2670,7 @@ export class IntakeBrain extends DurableObject<Env> {
       engines: this.hubLines(),
       seats: await this.seatReport(),
       loopStopped,
+      flags: openFlags(this.ctx.storage.sql).map((t) => ({ repo: t.repo, issue: t.number, title: t.private ? null : t.title, kinds: t.kinds, since: t.since })),
     };
     this.bridgeCache = { at: Date.now(), data };
     return data;
@@ -2790,6 +2794,7 @@ export class IntakeBrain extends DurableObject<Env> {
     return [
       p ? `⏸ Paused by ${p.by} since ${p.at}.` : "▶️ Running.",
       this.standup().replace(/^\n?/, ""),
+      flagsLine(openFlags(this.ctx.storage.sql)),
       `Cards waiting for ✅: ${n("posted")} · specs waiting for approval: ${n("spec")} · queued for a lane: ${n("queued")}. Lane limit ${this.maxOpenPerLane()}, daily intake cap ${this.dailyCap()}.`,
       await this.deployLine(),
       alertsLine(this.env),
@@ -3093,7 +3098,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const prev = await this.ctx.storage.get<{ day: string; at: number; fingerprint?: string }>("standup:last");
     if (prev?.day === day) return;
     const label = centralDateLabel(now);
-    const result = buildStandup({ now, since: prev?.at ?? null, pulls, issues, cards, boardUrl: this.webUrl().replace(/\/$/, "") + "/harbor/", dateLabel: label });
+    const result = buildStandup({ now, since: prev?.at ?? null, pulls, issues, cards, flags: openFlags(sql), boardUrl: this.webUrl().replace(/\/$/, "") + "/harbor/", dateLabel: label });
     let text = result.text;
     if (!result.empty && prev?.fingerprint && prev.fingerprint === result.fingerprint)
       text = "🧭 **Morning standup — " + label + "**: nothing changed since yesterday." + (result.waiting ? " Still waiting for Connor: " + result.waiting + " · [board](" + this.webUrl().replace(/\/$/, "") + "/harbor/)" : "");
@@ -3229,6 +3234,7 @@ export class IntakeBrain extends DurableObject<Env> {
     if (event === "issue_comment" && payload.action === "created") {
       const issue = payload.issue as { number: number; html_url: string; pull_request?: unknown; labels?: unknown };
       const item = issue.pull_request ? undefined : byIssue(issue.number);
+      if (!issue.pull_request) this.commentFlags(repo, issue.number, payload.comment, payload.issue); // #251: record, person's note, builder stopped
       const v = item ? builderVerdict([payload.comment as BuilderComment]) : null;
       if (!item || !v) return "not a builder verdict";
       if (v.state === "failed" || v.state === "blocked") {
@@ -3248,11 +3254,13 @@ export class IntakeBrain extends DurableObject<Env> {
         await this.alert(needsHumanAlert(card)).catch(() => []);
         return "needs-human";
       }
+      await this.handoffNote(repo, payload).catch(() => {}); // #251: past tries, as a record
       return this.trainNote(repo, payload);
     }
 
     if (event === "issues" && payload.action === "closed") {
       const issue = payload.issue as { number: number; html_url: string; state_reason?: string | null };
+      await this.finishedCheck(repo, payload.issue).catch((err) => console.error(JSON.stringify({ msg: "record check failed", error: String(err).slice(0, 200) })));
       const item = byIssue(issue.number);
       if (item) this.ctx.storage.sql.exec("UPDATE items SET build = ? WHERE id = ? AND id NOT IN (SELECT item_id FROM pulls WHERE state IN ('merged','open') AND item_id IS NOT NULL)", JSON.stringify({ state: "closed", reason: issue.state_reason ?? null, at: new Date().toISOString() }), item.id);
       const viaPr = this.ctx.storage.sql.exec("SELECT 1 FROM pulls WHERE item_id = ? AND state = 'merged'", item?.id ?? "").toArray().length;
@@ -3296,6 +3304,7 @@ export class IntakeBrain extends DurableObject<Env> {
     for (const repo of this.buildRepos()) {
       // A list that can't be read is not an empty list: skip the repo rather than alert on a guess.
       const issues = (await this.gh("GET", `/repos/${repo}/issues?state=open&labels=building&per_page=50`).catch(() => null)) as Array<Record<string, any>> | null;
+      await this.taskSweep(repo, issues); // #251: attempt log + silence flags; reads its own pull list, never throws
       if (!issues?.length) continue;
       const pulls = (await this.gh("GET", `/repos/${repo}/pulls?state=open&per_page=100`).catch(() => null)) as Array<Record<string, any>> | null;
       if (!pulls) continue;
@@ -3307,6 +3316,76 @@ export class IntakeBrain extends DurableObject<Env> {
         await this.alert(stallAlert(i, Date.now())).catch(() => []);
       }
     }
+  }
+
+  /**
+   * #251: from one read of the repo's recent pull requests, log each settled try (merged = worked, closed = failed), close
+   * "no record" where a pull request now exists, and raise quiet/stuck for building issues. A list that can't be read is skipped.
+   */
+  private async taskSweep(repo: string, building: Array<Record<string, any>> | null): Promise<void> {
+    try {
+      const sql = this.ctx.storage.sql;
+      const all = (await this.gh("GET", `/repos/${repo}/pulls?state=all&sort=updated&direction=desc&per_page=100`).catch(() => null)) as Array<Record<string, any>> | null;
+      if (!Array.isArray(all)) return;
+      const labels = new Map<number, string[]>((building ?? []).map((i) => [i.number, (i.labels ?? []).map((l: any) => String(l?.name ?? l).toLowerCase())]));
+      for (const p of all) {
+        const m = [...String(p?.body ?? "").matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)/gi)].map((x) => Number(x[1]))[0] ?? Number(String(p?.head?.ref ?? "").match(/issue-(\d+)/)?.[1] ?? 0);
+        if (!m || typeof p.number !== "number" || p.state === "open") continue;
+        const merged = !!p.merged_at;
+        recordAttempt(sql, { key: `pr:${repo.toLowerCase()}#${p.number}`, repo, issue: m, agent: agentOfPull(p.head?.ref, labels.get(m)), at: Date.parse(String(merged ? p.merged_at : p.closed_at)), outcome: merged ? "worked" : "failed", why: merged ? `pull request ${p.number} merged` : `pull request ${p.number} closed without merging` });
+      }
+      const withPull = issuesWithPull(all);
+      for (const n of withPull) closeNoRecord(sql, repo, n, "its pull request exists");
+      const priv = (n: number) => sql.exec("SELECT 1 AS n FROM items WHERE issue = ? AND issue_repo = ? AND origin_space IS NOT NULL LIMIT 1", n, repo).toArray().length > 0;
+      if (!building) return; // unread is not empty
+      const inReview = issuesWithPull(all.filter((p) => p.state === "open"));
+      clearSilence(sql, repo, building, Date.now(), inReview);
+      raiseSilence(sql, repo, building, Date.now(), inReview, priv);
+    } catch (err) {
+      console.error(JSON.stringify({ msg: "task sweep failed", error: String(err).slice(0, 200) }));
+    }
+  }
+
+  /** #251: an issue closed as completed with no pull request and no comment saying what was done raises "no record" (once). */
+  private async finishedCheck(repo: string, issue: Record<string, any>): Promise<void> {
+    const sql = this.ctx.storage.sql;
+    if (!issue || typeof issue.number !== "number") return;
+    closeSilence(sql, repo, issue.number);
+    if (issue.state_reason && issue.state_reason !== "completed") return; // not planned is not finished
+    const [pulls, comments] = await Promise.all([
+      this.gh("GET", `/repos/${repo}/pulls?state=all&sort=updated&direction=desc&per_page=100`),
+      this.gh("GET", `/repos/${repo}/issues/${issue.number}/comments?per_page=100`),
+    ]) as [Array<Record<string, any>>, Array<Record<string, any>>];
+    if (!Array.isArray(pulls) || !Array.isArray(comments)) return; // unknown is not "none"
+    if (hasRecord(issue.number, issuesWithPull(pulls), comments)) return;
+    const priv = sql.exec("SELECT 1 AS n FROM items WHERE issue = ? AND issue_repo = ? AND origin_space IS NOT NULL LIMIT 1", issue.number, repo).toArray().length > 0;
+    raiseFlag(sql, repo, issue.number, "no_record", String(issue.title ?? ""), priv);
+  }
+
+  /** #251: one comment on a task. A record closes "no record"; a person's `/flag close` closes a flag with a note; a stopped builder is logged. */
+  private commentFlags(repo: string, n: number, c: Record<string, any> | undefined, issue: Record<string, any> | undefined): void {
+    const sql = this.ctx.storage.sql;
+    if (!c || !fromTeam(c)) return; // a stranger's comment on a public issue changes nothing
+    const cmd = parseCloseCommand(c.body);
+    if (cmd) { if (mayCloseFlag(c)) closeFlag(sql, repo, n, cmd.kind, cmd.note, String(c.user?.login ?? "a person")); return; }
+    if (isRecordComment(c)) closeNoRecord(sql, repo, n, "a comment says what was done");
+    const v = builderVerdict([c as BuilderComment]);
+    if (v && v.state !== "ok") {
+      const engine = ((issue?.labels ?? []) as any[]).map((l) => String(l?.name ?? l).toLowerCase()).find((l) => l.startsWith("engine:"));
+      recordAttempt(sql, { key: `comment:${repo.toLowerCase()}#${c.id ?? c.html_url ?? v.at}`, repo, issue: n, agent: engine ? engine.slice(7) : "claude", at: Date.parse(v.at), outcome: v.state === "failed" ? "failed" : "blocked", why: v.state === "failed" ? `builder stopped with an error${v.after ? ` after ${v.after}` : ""}` : `builder stopped: ${v.reason ?? "blocked"}` });
+    }
+  }
+
+  /** #251: when a task goes to `building` and has past tries, put them on the issue for the next agent, once per new row. Marked as a record. */
+  private async handoffNote(repo: string, payload: Record<string, any>): Promise<void> {
+    if (String(payload.label?.name ?? "").toLowerCase() !== "building" || !payload.issue || payload.issue.pull_request || !this.env.INTAKE_GH_TOKEN) return;
+    const n = Number(payload.issue.number);
+    const rows = attemptsFor(this.ctx.storage.sql, repo, n);
+    if (!rows.length) return;
+    const key = `attempts:handoff:${repo.toLowerCase()}#${n}:${rows[0]!.at}:${rows.length}`;
+    if (await this.ctx.storage.get(key)) return;
+    await this.ctx.storage.put(key, Date.now());
+    await this.gh("POST", `/repos/${repo}/issues/${n}/comments`, { body: handoffRecord(rows) });
   }
 
   /** T01 (src/train.ts): a train issue turned `building` with a grok/gemini engine label → one mention in the team Space. */
