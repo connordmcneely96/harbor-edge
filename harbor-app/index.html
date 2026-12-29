@@ -2,7 +2,7 @@
 <html lang="en" class="dark">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="theme-color" content="#08141d">
 <title>Harbor</title>
 <link rel="icon" type="image/svg+xml" href="/harbor-mark.svg">
@@ -131,33 +131,56 @@
   <footer class="foot"><span id="b-asof">&nbsp;</span><a href="#/bridge">Back to Bridge</a></footer>
 </main>
 
+<main class="screen" id="spaces" hidden aria-labelledby="h-spaces">
+  <header class="glass chat-head"><h1 id="h-spaces">Spaces</h1><button class="btn-ghost" type="button" id="spaces-write">Write to</button></header>
+  <p class="hint" id="spaces-status" role="status"></p>
+  <ol class="rows" id="space-rows"></ol>
+  <section class="list" id="dm-wrap" aria-labelledby="h-dm" hidden><h2 id="h-dm">Direct messages</h2><ol class="rows" id="dm-rows"></ol></section>
+  <nav class="rows agents-more" aria-label="More Spaces">
+    <a class="app-link" href="#/browse"><b>Find or make a Space</b><span class="app-what">Join, create and invite, in Rowboat</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg></a>
+  </nav>
+</main>
+
+<main class="screen" id="activity" hidden aria-labelledby="h-activity">
+  <header class="glass chat-head"><h1 id="h-activity">Activity</h1><button class="btn-ghost" type="button" id="act-read" hidden>Mark all read</button></header>
+  <div class="chips" id="act-kinds" role="group" aria-label="Show">
+    <button class="chip" type="button" data-kind="" aria-pressed="true">All</button><button class="chip" type="button" data-kind="mention,here,dm" aria-pressed="false">To you</button><button class="chip" type="button" data-kind="reply" aria-pressed="false">Replies</button><button class="chip" type="button" data-kind="reaction" aria-pressed="false">Reactions</button>
+  </div>
+  <p class="hint" id="act-status" role="status"></p>
+  <section class="list" id="act-new-wrap" aria-labelledby="h-new" hidden><h2 id="h-new">New</h2><ol class="rows" id="act-new"></ol></section>
+  <section class="list" id="act-old-wrap" aria-labelledby="h-old" hidden><h2 id="h-old">Earlier</h2><ol class="rows" id="act-old"></ol></section>
+  <button class="btn-ghost" type="button" id="act-more" hidden>Show more</button>
+</main>
+
 <main class="screen" id="chat" hidden aria-labelledby="h-chat">
   <header class="glass chat-head">
-    <a class="icon-btn" href="#/bridge" aria-label="Back to the Bridge"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></a>
-    <h1 id="h-chat">Thread</h1>
+    <a class="icon-btn" id="chat-back" href="#/spaces" aria-label="Back"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></a>
+    <div class="chat-title"><h1 id="h-chat">Thread</h1><span id="chat-where"></span></div>
     <div class="chat-actions">
-      <a class="btn-ghost" id="chat-files" href="#/spaces">Files</a>
-      <a class="btn-ghost" id="chat-rowboat" href="#/spaces">Decide in Rowboat</a>
+      <a class="icon-btn" id="chat-files" href="#/spaces" aria-label="Files in this Space"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h6l2 2h8v10H4z"/></svg></a>
+      <a class="icon-btn" id="chat-rowboat" href="#/spaces" aria-label="Open in Rowboat"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17L17 7M9 7h8v8"/></svg></a>
     </div>
   </header>
-  <p class="hint">Same conversation as Rowboat. Decisions happen with the reactions in the thread.</p>
   <p class="hint" id="chat-status" role="status"></p>
-  <ol class="msgs" id="chat-msgs" aria-live="polite"></ol>
-  <div class="chips" id="chat-agents" aria-label="Mention an agent"></div>
-  <div class="chips" id="chat-attachments" aria-label="Attachments"></div>
-  <div class="chips" aria-label="Attach from phone">
-    <label class="chip" for="chat-file-camera">Camera</label>
-    <label class="chip" for="chat-file-photo">Photos</label>
-    <label class="chip" for="chat-file-any">File</label>
-    <input class="sr" id="chat-file-camera" type="file" accept="image/*" capture="environment">
-    <input class="sr" id="chat-file-photo" type="file" accept="image/*" multiple>
-    <input class="sr" id="chat-file-any" type="file" multiple>
+  <ol class="msgs" id="chat-msgs" tabindex="0" aria-label="Messages"></ol>
+  <div class="chat-dock">
+    <div class="chips" id="chat-agents" aria-label="Who to mention"></div>
+    <div class="chips" id="chat-attachments" aria-label="Attachments"></div>
+    <div class="chips" id="chat-attach" aria-label="Attach from phone" hidden>
+      <label class="chip" for="chat-file-camera">Camera</label>
+      <label class="chip" for="chat-file-photo">Photos</label>
+      <label class="chip" for="chat-file-any">File</label>
+      <input class="sr" id="chat-file-camera" type="file" accept="image/*" capture="environment">
+      <input class="sr" id="chat-file-photo" type="file" accept="image/*" multiple>
+      <input class="sr" id="chat-file-any" type="file" multiple>
+    </div>
+    <form class="chat-form" id="chat-form">
+      <button class="icon-btn" id="chat-plus" type="button" aria-label="Attach" aria-expanded="false" aria-controls="chat-attach"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
+      <label for="chat-input" class="sr">Message</label>
+      <textarea id="chat-input" rows="1" placeholder="Message" maxlength="60000"></textarea>
+      <button class="btn-signal" id="chat-send" type="submit">Send</button>
+    </form>
   </div>
-  <form class="glass dock chat-form" id="chat-form">
-    <label for="chat-input" class="sr">Reply</label>
-    <textarea id="chat-input" rows="2" placeholder="Reply in the thread…" maxlength="60000"></textarea>
-    <button class="btn-signal" id="chat-send" type="submit">Send</button>
-  </form>
 </main>
 
 <main class="screen" id="files" hidden aria-labelledby="h-files">
@@ -255,8 +278,8 @@
 <nav class="tabs" aria-label="Harbor">
   <a href="#/bridge" data-tab="bridge"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/></svg><span>Bridge</span></a>
   <a href="#/builds" data-tab="builds"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18h18M6 18V9l6-4 6 4v9M10 18v-5h4v5"/></svg><span>Builds</span><i class="badge" id="tab-badge" hidden></i></a>
-  <a href="#/spaces" data-tab="spaces"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"/></svg><span>Spaces</span></a>
-  <a href="#/activity" data-tab="activity"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg><span>Activity</span></a>
+  <a href="#/spaces" data-tab="spaces"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"/></svg><span>Spaces</span><i class="badge dot" id="spaces-badge" aria-label="Something new" hidden></i></a>
+  <a href="#/activity" data-tab="activity"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg><span>Activity</span><i class="badge" id="activity-badge" hidden></i></a>
   <a href="#/agents" data-tab="agents"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="8" width="14" height="11" rx="3"/><path d="M12 4v4M9 13h.01M15 13h.01"/></svg><span>Agents</span></a>
 </nav>
 </body>

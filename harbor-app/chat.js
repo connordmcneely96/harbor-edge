@@ -1,10 +1,12 @@
-// Harbor chat pane (runway 29d/29e): read a Rowboat thread, reply, mention an agent, and attach files/camera/photos.
+// Harbor conversations (runway 29d, 29e, 303): a Space's stream or one thread. Read, reply, mention, react, vote, attach.
 // The messages and files are Rowboat's own, accessed through Rowboat's API with the Harbor session (session.js), so
-// both apps show one conversation and the same files. Decisions stay with reactions: this pane has no approve button.
+// both apps show one conversation and the same files. A build decision never happens here by a stray tap: its buttons open the
+// Decide deck, and only reactions that decide nothing are offered (src/intake.ts reads ✅ 👍 🚀 ✔️ as "build it").
 // Text goes in through textContent only; images load via rowboatFetch + object URLs and clear when leaving the Space.
 
 import { rowboatFetch } from "./session.js";
 import { rich } from "./rich.js";
+import { toast } from "./pwa.js";
 import { apiHostOf, attachmentMarkdown, blobApiUrl, filesHref, formatBytes, parseMessageParts, uploadBlob } from "./files.js";
 
 const ID = /^[A-Za-z0-9_-]{1,80}$/;
@@ -96,15 +98,54 @@ export function visible(thread) {
   return [thread?.root, ...(thread?.messages || [])].filter((m) => m && !m.deletedAt && m.body);
 }
 
+/** "#/space/<id>" → { space, root: null }, or null. */
+export function parseSpaceHash(hash) {
+  const m = /^#\/space\/([^/]+)$/.exec(hash || "");
+  return m && ID.test(m[1]) ? { space: m[1], root: null } : null;
+}
+/** Harbor's own screen for a Rowboat link: a thread, a Space, else Rowboat's page in the frame. */
+export function nativeHref(link) {
+  const s = /^\/[^/?#]+\/s\/([^/?#]+)\/?$/.exec(link || "");
+  return chatHref(link) ?? (s && ID.test(s[1]) ? `#/space/${s[1]}` : link ? `#/r${link}` : null);
+}
+/** Reactions a person can add here. None of them means anything to Harbor's agent. */
+export const SAFE = ["👀", "🎉", "❤️", "😂", "🙏"];
+/** A poll that decides a build: Harbor's agent asked it. It is answered in the Decide deck, with an undo, never in the stream. */
+export const isDecision = (m, author) => !!m?.poll && !!(author?.ownerId || author?.agentKind) && /^(Build|Spec for) "/.test(m.poll.question || "");
+export const pollOpen = (p, now = Date.now()) => !!p && !p.endedAt && !(Date.parse(p.expiresAt) <= now);
+/** Fresh page over what is on screen: earlier pages stay, the page's own stretch is replaced. A gap drops the older part. */
+export function mergePage(have, page) {
+  const list = [...(page || [])].sort((a, b) => a.offset - b.offset), first = list[0]?.offset, last = have.at(-1)?.offset ?? -1;
+  return !list.length ? [] : first > last ? list : [...have.filter((m) => m.offset < first), ...list];
+}
+/** One message follows another by the same author within five minutes: no need to name them again. */
+export const follows = (a, b) => !!a && !a.poll && a.author?.memberId === b.author?.memberId && Date.parse(b.postedAt) - Date.parse(a.postedAt) < 300_000;
+export function dayWord(iso, now = new Date()) {
+  const d = new Date(iso); if (Number.isNaN(+d)) return "";
+  const at = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime(), n = Math.round((at(now) - at(d)) / 86_400_000);
+  return n === 0 ? "Today" : n === 1 ? "Yesterday" : d.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short", ...(d.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }) });
+}
+/** The word being typed after an @, or null. */
+export const atWord = (text) => /(?:^|\s)@([\w .-]{0,30})$/.exec(text || "")?.[1]?.toLowerCase() ?? null;
+
+const LONG = 900;
 function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
 function hhmm(iso) { const d = new Date(iso); return Number.isNaN(+d) ? "" : `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; }
 
-export function createChat({ api: host, apex, org, $ }) {
-  let cur = null, names = new Map(), engines = new Map(), agents = [], timer = 0, me = null, sending = false;
+/** `decide(messageId)` opens the Decide deck on that poll's card and answers (as a promise) whether it did. `read()` is told when a mark moved. */
+export function createChat({ api: host, apex, org, $, sheet, decide = async () => false, read = () => {} }) {
+  let cur = null, members = new Map(), people = [], spaces = new Map(), timer = 0, me = null, sending = false;
   let attachments = [], attachSeq = 0, viewSeq = 0;
+  let msgs = [], rootMsg = null, more = false, drawn = "", newFrom = null, marked = 0, ready = false;
+  const opened = new Set(); // long messages someone unfolded
   const imgUrls = new Map();
   const hostName = apiHostOf(host);
   const api = (path, init) => rowboatFetch({ api: host, apex }, path, init);
+  const post = (path, body) => api(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).catch(() => null);
+  const enc = encodeURIComponent, base = () => `/v1/spaces/${enc(cur.space)}`;
+  const nameOf = (id) => members.get(id)?.displayName || "Someone";
+  const draftKey = () => `harbor-msg:${cur.space}/${cur.root ?? ""}`;
+  const keep = () => { try { const v = $("chat-input").value; if (v) sessionStorage.setItem(draftKey(), v); else sessionStorage.removeItem(draftKey()); } catch { /* storage off */ } };
 
   function clearImages() {
     for (const v of imgUrls.values()) { if (typeof v === "string" && v.startsWith("blob:")) URL.revokeObjectURL(v); }
@@ -113,50 +154,35 @@ export function createChat({ api: host, apex, org, $ }) {
 
   function renderAttachments() {
     const box = $("chat-attachments");
-    if (!box) return;
     box.replaceChildren();
     for (const a of attachments) {
-      const label = a.status === "uploading"
-        ? `Uploading ${a.name}…`
-        : a.status === "error"
-          ? `✕ ${a.name} (${a.error})`
-          : `✕ ${a.name}${a.size ? ` · ${formatBytes(a.size)}` : ""}`;
+      const label = a.status === "uploading" ? `Uploading ${a.name}…` : a.status === "error" ? `✕ ${a.name} (${a.error})` : `✕ ${a.name}${a.size ? `, ${formatBytes(a.size)}` : ""}`;
       const b = el("button", `chip attach-chip${a.status === "error" ? " attach-err" : ""}`, label);
       b.type = "button";
       b.setAttribute("aria-label", `Remove ${a.name}`);
-      b.addEventListener("click", () => {
-        attachments = attachments.filter((x) => x.id !== a.id);
-        renderAttachments();
-      });
+      b.addEventListener("click", () => { attachments = attachments.filter((x) => x.id !== a.id); renderAttachments(); });
       box.append(b);
     }
-    const uploading = attachments.some((a) => a.status === "uploading");
-    const sendBtn = $("chat-send");
-    if (sendBtn) sendBtn.disabled = sending || uploading;
+    $("chat-send").disabled = sending || attachments.some((a) => a.status === "uploading");
   }
 
   async function addFiles(e) {
     const files = [...(e.target.files || [])];
-    e.target.value = "";
+    e.target.value = ""; $("chat-attach").hidden = true; $("chat-plus").setAttribute("aria-expanded", "false");
     if (!files.length || !cur) return;
     const space = cur.space, mySeq = viewSeq;
     for (const file of files) {
-      const id = ++attachSeq;
-      const name = file.name || `photo-${Date.now()}.jpg`;
-      const entry = { id, name, size: file.size || 0, status: "uploading" };
+      const entry = { id: ++attachSeq, name: file.name || `photo-${Date.now()}.jpg`, size: file.size || 0, status: "uploading" };
       attachments.push(entry);
       renderAttachments();
       try {
         const bytes = new Uint8Array(await file.arrayBuffer());
         const blob = await uploadBlob(api, space, bytes, file.type || "application/octet-stream");
         if (mySeq !== viewSeq || cur?.space !== space) return;
-        entry.status = "done";
-        entry.blob = blob;
-        entry.size = blob.size ?? entry.size;
+        entry.status = "done"; entry.blob = blob; entry.size = blob.size ?? entry.size;
       } catch (err) {
         if (mySeq !== viewSeq || cur?.space !== space) return;
-        entry.status = "error";
-        entry.error = err?.message || "failed";
+        entry.status = "error"; entry.error = err?.message || "failed";
       }
       renderAttachments();
     }
@@ -174,11 +200,7 @@ export function createChat({ api: host, apex, org, $ }) {
     imgUrls.set(key, waiting);
     const r = await api(blobApiUrl("", spaceId, hash)).catch(() => null);
     if (mySeq !== viewSeq) { imgUrls.delete(key); return; }
-    if (!r?.ok) {
-      imgUrls.set(key, "failed");
-      show(null, r?.status === 403 ? "Private image." : "Image unavailable.");
-      return;
-    }
+    if (!r?.ok) { imgUrls.set(key, "failed"); show(null, r?.status === 403 ? "Private image." : "Image unavailable."); return; }
     const obj = await r.blob();
     if (mySeq !== viewSeq) { imgUrls.delete(key); return; }
     const url = URL.createObjectURL(obj);
@@ -187,132 +209,215 @@ export function createChat({ api: host, apex, org, $ }) {
   }
 
   async function loadMembers() {
-    if (agents.length) return;
-    const r = await api("/v1/members").catch(() => null);
-    if (!r?.ok) return;
-    const { members } = await r.json().catch(() => ({}));
-    names = new Map((members || []).map((m) => [m.id, m.displayName]));
-    engines = new Map((members || []).map((m) => [m.id, engineOf(m)]));
-    agents = agentsOf(members);
-    const box = $("chat-agents"); box.replaceChildren();
-    for (const a of agents) {
-      const b = el("button", "chip", `@${a.displayName}`); b.type = "button";
-      b.addEventListener("click", () => { const i = $("chat-input"); i.value = withMention(i.value, a.displayName); i.focus(); });
-      box.append(b);
-    }
+    if (members.size) return;
+    const [m, s] = await Promise.all([api("/v1/members").catch(() => null), api("/v1/spaces?includeDirect=true").catch(() => null)]);
+    const list = m?.ok ? (await m.json().catch(() => ({}))).members ?? [] : [];
+    members = new Map(list.map((x) => [x.id, x]));
+    people = list.filter((x) => x.displayName && !x.removedAt && x.id !== me);
+    if (s?.ok) spaces = new Map(((await s.json().catch(() => ({}))).spaces ?? []).map((x) => [x.id, x]));
+    drawn = ""; // names arrived: draw again
+  }
+  function spaceName() {
+    const s = spaces.get(cur.space); if (!s) return "";
+    return s.kind === "direct" ? nameOf((s.participants ?? []).find((id) => id !== me) ?? me) : s.name;
+  }
+  function heading() { const n = spaceName(); $("h-chat").textContent = cur.root ? "Thread" : n || "Space"; $("chat-where").textContent = cur.root && n ? `In ${n}` : ""; }
+
+  function suggest() {
+    const w = atWord($("chat-input").value.slice(0, $("chat-input").selectionStart ?? undefined)), box = $("chat-agents");
+    const hit = w == null ? [] : people.filter((p) => p.displayName.toLowerCase().includes(w.trim())).sort((a, b) => Number(!!engineOf(b)) - Number(!!engineOf(a))).slice(0, 8);
+    box.replaceChildren(...hit.map((p) => {
+      const b = el("button", "chip", `@${p.displayName}`); b.type = "button";
+      b.addEventListener("click", () => { const i = $("chat-input"), at = i.selectionStart ?? i.value.length; const before = i.value.slice(0, at).replace(/@[\w .-]*$/, ""); i.value = `${before}@${p.displayName} ${i.value.slice(at)}`; const c = before.length + p.displayName.length + 2; i.focus(); i.setSelectionRange(c, c); keep(); suggest(); });
+      return b;
+    }));
   }
 
+  // ── one message ──
+  function pollBox(m) {
+    const p = m.poll, box = el("div", "poll"), open = pollOpen(p), decision = isDecision(m, members.get(m.author?.memberId));
+    const by = (id) => (p.votes || []).find((v) => v.answerId === id)?.memberIds ?? [], total = new Set((p.votes || []).flatMap((v) => v.memberIds)).size;
+    box.append(el("b", "", p.question));
+    if (decision) {
+      const chosen = p.answers.find((a) => by(a.id).length);
+      if (chosen) box.append(el("span", "hint", `${nameOf(by(chosen.id)[0])} chose: ${chosen.text}`));
+      else { const b = el("button", "btn-ghost", "Decide"); b.type = "button"; b.addEventListener("click", async () => { b.disabled = true; const ok = await decide(m.id); b.disabled = false; if (!ok) toast("This one isn't waiting for a decision any more."); }); box.append(b); }
+      return box;
+    }
+    for (const a of p.answers) {
+      const n = by(a.id).length, mine = by(a.id).includes(me), b = el(open ? "button" : "div", `poll-a${mine ? " on" : ""}`);
+      b.append(el("span", "", `${a.emoji ? `${a.emoji} ` : ""}${a.text}`), el("span", "poll-n", String(n))); b.style.setProperty("--share", `${total ? Math.round((100 * n) / total) : 0}%`);
+      if (open) { b.type = "button"; b.setAttribute("aria-pressed", String(mine)); b.addEventListener("click", async () => { b.disabled = true; const r = await post(`${base()}/messages/${enc(m.id)}/poll/votes`, { answerId: a.id, action: mine ? "remove" : "add", actingMode: "direct" }); if (!r?.ok) toast("Vote not sent. Try again."); drawn = ""; refresh(); }); }
+      box.append(b);
+    }
+    if (!open) box.append(el("span", "hint", "Closed"));
+    return box;
+  }
+  async function react(m, emoji) {
+    const mine = (m.reactions || []).find((x) => x.emoji === emoji)?.memberIds?.includes(me);
+    const r = await post(`${base()}/messages/${enc(m.id)}/reactions`, { emoji, action: mine ? "remove" : "add", actingMode: "direct" });
+    if (!r?.ok) toast("Reaction not sent."); drawn = ""; refresh();
+  }
+  function actions(m) {
+    const box = el("div", "msg-acts"), row = el("div", "chips");
+    for (const e of SAFE) { const b = el("button", "chip", e); b.type = "button"; b.setAttribute("aria-label", `React ${e}`); b.addEventListener("click", () => { sheet.close(); react(m, e); }); row.append(b); }
+    box.append(row);
+    const act = (label, run) => { const b = el("button", "btn-ghost", label); b.type = "button"; b.addEventListener("click", run); box.append(b); };
+    if (!cur.root) act("Reply in a thread", () => { sheet.close(); location.hash = `#/chat/${cur.space}/${m.id}`; });
+    act("Copy the text", () => { navigator.clipboard?.writeText(readable(m.body)).then(() => toast("Copied."), () => toast("Copying isn't allowed here.")); sheet.close(); });
+    act("Open in Rowboat", () => { const to = `#/r/${org}/s/${cur.space}/t/${cur.root ?? m.id}`; sheet.close(); location.hash = to; }); // edit and delete live there
+    sheet.open(nameOf(m.author?.memberId), box, { fit: true });
+  }
+
+  function draw1(m, before, mySeq) {
+    const who = members.get(m.author?.memberId), engine = engineOf(who), cont = follows(before, m);
+    const li = el("li", `msg${cont ? " cont" : ""}${engine ? ` engine engine-${engine}` : ""}`), side = el("div", "msg-side"), body = el("div", "msg-body");
+    if (!cont) { const a = el("span", "face", (nameOf(m.author?.memberId)[0] || "?").toUpperCase()); a.setAttribute("aria-hidden", "true"); side.append(a); }
+    const top = el("div", "who"); top.append(el("b", cont ? "sr" : "", nameOf(m.author?.memberId)), el("time", cont ? "sr" : "", hhmm(m.postedAt))); if (m.editedAt) top.append(el("span", "", "edited")); body.append(top);
+    const dots = el("button", "msg-more"); dots.type = "button"; dots.setAttribute("aria-label", `More for this message from ${nameOf(m.author?.memberId)}`); dots.append(el("i"), el("i"), el("i")); dots.addEventListener("click", () => actions(m));
+    if (m.poll) body.append(pollBox(m));
+    else for (const part of parseMessageParts(m.body, hostName)) {
+      if (part.kind === "text") {
+        const t = readable(part.text).trim();
+        if (!t) continue;
+        const fold = t.length > LONG && !opened.has(m.id), r = rich(t); r.classList.add("txt"); if (fold) r.classList.add("fold"); body.append(r);
+        if (fold) { const b = el("button", "msg-link", "Show all of it"); b.type = "button"; b.addEventListener("click", () => { opened.add(m.id); r.classList.remove("fold"); b.remove(); }); body.append(b); }
+        for (const pr of pullLinks(t)) { const a = el("a", "msg-pr", `${pr.repo.split("/")[1]} #${pr.number}`); a.href = pr.url; a.target = "_blank"; a.rel = "noopener"; body.append(a); }
+      } else if (part.kind === "image") {
+        const wrap = el("div", "msg-media"), link = el("a", "msg-img-link"), img = el("img", "msg-img"), note = el("span", "hint", part.name);
+        link.href = blobApiUrl(host, part.spaceId, part.hash, { name: part.name }) || "#"; link.target = "_blank"; link.rel = "noopener";
+        img.alt = part.name; if (part.width && part.height) { img.width = part.width; img.height = part.height; } img.hidden = true;
+        link.append(img); wrap.append(link, note); body.append(wrap);
+        hydrateImage(img, note, part.spaceId, part.hash, mySeq);
+      } else {
+        const a = el("a", "msg-file", part.name);
+        a.href = blobApiUrl(host, part.spaceId, part.hash, { name: part.name, download: true }) || "#"; a.target = "_blank"; a.rel = "noopener"; a.setAttribute("download", part.name); body.append(a);
+      }
+    }
+    const rx = (m.reactions || []).filter((x) => x.memberIds?.length);
+    if (rx.length) {
+      const row = el("div", "rxs");
+      for (const x of rx) { // only a harmless one can be tapped; the rest are shown
+        const safe = SAFE.includes(x.emoji), b = el(safe ? "button" : "span", `rx${x.memberIds.includes(me) ? " on" : ""}`, `${x.emoji} ${x.memberIds.length}`);
+        b.title = x.memberIds.map(nameOf).join(", "); if (safe) { b.type = "button"; b.setAttribute("aria-pressed", String(x.memberIds.includes(me))); b.addEventListener("click", () => react(m, x.emoji)); }
+        row.append(b);
+      }
+      body.append(row);
+    }
+    if (!cur.root && m.replyCount) { const a = el("a", "msg-link", `${m.replyCount} ${m.replyCount === 1 ? "reply" : "replies"}${m.lastReplyAt ? `, last ${dayWord(m.lastReplyAt) === "Today" ? hhmm(m.lastReplyAt) : dayWord(m.lastReplyAt)}` : ""}`); a.href = `#/chat/${cur.space}/${m.id}`; body.append(a); }
+    li.append(side, body, dots); return li;
+  }
+
+  function paint() {
+    const list = $("chat-msgs"), all = (cur.root ? [rootMsg, ...msgs] : msgs).filter((m) => m && !m.deletedAt && (m.body || m.poll));
+    const sig = JSON.stringify([more, newFrom, members.size, all.map((m) => [m.id, m.editedAt, m.replyCount, m.reactions, m.poll?.votes, m.poll?.endedAt])]);
+    if (sig === drawn) return; // nothing moved: leave the reader's place, selection and half-finished tap alone
+    const first = !drawn || !list.children.length, stick = first || list.scrollHeight - list.scrollTop - list.clientHeight < 80, fromEnd = list.scrollHeight - list.scrollTop;
+    drawn = sig; list.replaceChildren();
+    if (more) { const li = el("li", "msg-day"), b = el("button", "btn-ghost", "Show earlier"); b.type = "button"; b.addEventListener("click", earlier); li.append(b); list.append(li); }
+    let before = null, day = "", line = null;
+    for (const m of all) {
+      const d = dayWord(m.postedAt); if (d !== day) { day = d; before = null; list.append(el("li", "msg-day", d)); }
+      if (newFrom != null && !line && m.offset > newFrom && m.author?.memberId !== me && m !== rootMsg) { line = el("li", "msg-day msg-new", "New"); before = null; list.append(line); }
+      list.append(draw1(m, before, viewSeq)); before = m;
+    }
+    if (!all.length) list.append(el("li", "empty", "No messages yet. Say something below."));
+    if (first && line) line.scrollIntoView({ block: "center" }); else if (stick) list.scrollTop = list.scrollHeight; else list.scrollTop = list.scrollHeight - fromEnd;
+    mark();
+  }
+  /** Read up to here, once the newest message is on screen and someone is looking. */
+  async function mark() {
+    const list = $("chat-msgs"), top = Math.max(0, ...msgs.map((m) => m.offset), ...msgs.flatMap((m) => (m.reactions || []).map((x) => x.lastOffset || 0)));
+    if (!cur || document.hidden || !top || top <= marked || list.scrollHeight - list.scrollTop - list.clientHeight > 80) return;
+    const was = marked; marked = top;
+    const r = await post(`${base()}/read`, { offset: top, ...(cur.root ? { threadRootId: cur.root } : {}) });
+    if (r?.ok) read(); else if (cur) marked = was;
+  }
+
+  const page = (q = "") => api(cur.root ? `${base()}/threads/${enc(cur.root)}?limit=${LIMIT}${q}` : `${base()}/stream?limit=50${q}`).catch(() => null);
   async function refresh() {
     if (!cur) return;
-    const mySeq = viewSeq;
-    const status = $("chat-status");
-    const r = await api(`/v1/spaces/${encodeURIComponent(cur.space)}/threads/${encodeURIComponent(cur.root)}?limit=${LIMIT}`).catch(() => null);
+    const mySeq = viewSeq, status = $("chat-status"), r = await page();
     if (mySeq !== viewSeq) return;
-    if (!r) { status.textContent = "Signed out. Open Rowboat once, then come back."; return; }
-    if (!r.ok) { status.textContent = `Can't read this thread (HTTP ${r.status}).`; return; }
-    const thread = await r.json().catch(() => null);
-    if (mySeq !== viewSeq) return;
+    if (!r) { status.textContent = msgs.length ? "No connection. Showing what was here." : "Can't reach the team. Check the connection, or sign in through Rowboat."; return; }
+    if (!r.ok) { status.textContent = r.status === 404 || r.status === 403 ? "This conversation isn't open to you, or it is gone." : `Can't read this (HTTP ${r.status}).`; return; }
+    const j = await r.json().catch(() => null);
+    if (mySeq !== viewSeq || !j) return;
     status.textContent = "";
-    const list = $("chat-msgs"), stick = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
-    list.replaceChildren();
-    for (const m of visible(thread)) {
-      const mine = me && m.author?.memberId === me;
-      const engine = engines.get(m.author?.memberId) || null;
-      const li = el("li", `msg${mine ? " mine" : ""}${engine ? ` engine engine-${engine}` : ""}`);
-      li.append(el("span", "who", `${names.get(m.author?.memberId) || "Someone"} · ${hhmm(m.postedAt)}`));
-      for (const part of parseMessageParts(m.body, hostName)) {
-        if (part.kind === "text") {
-          const t = readable(part.text).trim();
-          if (t) { const r = rich(t); r.classList.add("txt"); li.append(r); }
-          for (const pr of pullLinks(t)) {
-            const a = el("a", "msg-pr", `${pr.repo.split("/")[1]} #${pr.number}`);
-            a.href = pr.url; a.target = "_blank"; a.rel = "noopener";
-            li.append(a);
-          }
-        } else if (part.kind === "image") {
-          const wrap = el("div", "msg-media");
-          const link = el("a", "msg-img-link");
-          link.href = blobApiUrl(host, part.spaceId, part.hash, { name: part.name }) || "#";
-          link.target = "_blank"; link.rel = "noopener";
-          const img = el("img", "msg-img");
-          img.alt = part.name;
-          if (part.width && part.height) { img.width = part.width; img.height = part.height; }
-          img.hidden = true;
-          const note = el("span", "hint", part.name);
-          link.append(img);
-          wrap.append(link, note);
-          li.append(wrap);
-          hydrateImage(img, note, part.spaceId, part.hash, mySeq);
-        } else {
-          const a = el("a", "msg-file", part.name);
-          a.href = blobApiUrl(host, part.spaceId, part.hash, { name: part.name, download: true }) || "#";
-          a.target = "_blank"; a.rel = "noopener"; a.setAttribute("download", part.name);
-          li.append(a);
-        }
-      }
-      const rx = (m.reactions || []).filter((x) => x.memberIds?.length).map((x) => `${x.emoji} ${x.memberIds.length}`).join("  ");
-      if (rx) li.append(el("span", "rx", rx));
-      list.append(li);
-    }
-    if (!list.children.length) list.append(el("li", "empty", "No messages yet."));
-    if (stick) list.scrollTop = list.scrollHeight;
+    const had = msgs; msgs = mergePage(msgs, j.messages); rootMsg = j.root ?? null;
+    if (!ready) { ready = true; newFrom = j.readOffset ?? null; marked = j.readOffset ?? 0; }
+    if (!had.length || msgs[0] !== had[0]) if (msgs[0]?.offset === [...(j.messages ?? [])].sort((a, b) => a.offset - b.offset)[0]?.offset) more = !!j.hasMore;
+    paint();
+  }
+  async function earlier() {
+    const first = msgs[0]; if (!first) return;
+    const mySeq = viewSeq, r = await page(`&beforeOffset=${first.offset}`), j = r?.ok ? await r.json().catch(() => null) : null;
+    if (mySeq !== viewSeq) return;
+    if (!j) return toast("Can't load earlier messages right now.");
+    msgs = [...(j.messages ?? []).filter((m) => m.offset < first.offset).sort((a, b) => a.offset - b.offset), ...msgs]; more = !!j.hasMore; paint();
   }
 
   async function send(e) {
-    e.preventDefault();
+    e?.preventDefault();
     if (!cur || sending) return;
-    if (attachments.some((a) => a.status === "uploading")) { $("chat-status").textContent = "Wait for upload to finish."; return; }
-    const input = $("chat-input");
-    const body = composeMessage(input.value, agents, attachments, hostName, cur.space);
+    if (attachments.some((a) => a.status === "uploading")) { $("chat-status").textContent = "Wait for the upload to finish."; return; }
+    const input = $("chat-input"), mySeq = viewSeq;
+    const body = composeMessage(input.value, people, attachments, hostName, cur.space);
     if (!body) return;
     sending = true; $("chat-send").disabled = true;
-    const r = await api(`/v1/spaces/${encodeURIComponent(cur.space)}/messages`, {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ threadRoot: cur.root, body, actingMode: "direct" }),
-    }).catch(() => null);
+    const r = await post(`${base()}/messages`, { ...(cur.root ? { threadRoot: cur.root } : {}), body, actingMode: "direct" });
     sending = false;
+    if (mySeq !== viewSeq) return renderAttachments(); // moved on meanwhile: the draft there is not ours to clear
     if (r?.ok) {
-      input.value = "";
+      input.value = ""; keep(); grow(); suggest();
       attachments = attachments.filter((a) => a.status === "error");
-      renderAttachments();
-      $("chat-status").textContent = "";
+      $("chat-status").textContent = ""; newFrom = null;
+      $("chat-msgs").scrollTop = $("chat-msgs").scrollHeight;
       refresh();
-    } else {
-      renderAttachments();
-      $("chat-status").textContent = r ? `Not sent (HTTP ${r.status}). Your text is still here.` : "Not sent: signed out. Your text is still here.";
-    }
+    } else $("chat-status").textContent = r ? `Not sent (HTTP ${r.status}). Your text is still here.` : "Not sent: no connection. Your text is still here.";
+    renderAttachments();
   }
+  function grow() { const i = $("chat-input"); i.style.height = "auto"; i.style.height = `${Math.min(160, i.scrollHeight + 2)}px`; }
 
   return {
-    open(t) {
-      if (!cur || cur.space !== t.space || cur.root !== t.root) {
+    async open(t, back) {
+      const same = cur && cur.space === t.space && cur.root === t.root;
+      if (!same) {
         viewSeq++;
-        attachments = [];
-        renderAttachments();
+        attachments = []; msgs = []; rootMsg = null; more = false; drawn = ""; newFrom = null; marked = 0; ready = false; opened.clear();
+        $("chat-msgs").replaceChildren(el("li", "empty", "Reading…"));
         if (cur?.space !== t.space) clearImages();
       }
       cur = t;
-      $("chat-rowboat").href = `#/r/${org}/s/${t.space}/t/${t.root}`;
-      const filesLink = $("chat-files");
-      if (filesLink) filesLink.href = filesHref(t.space) || "#/bridge";
-      refresh(); loadMembers().then(refresh);
+      renderAttachments();
+      $("chat-back").href = back; $("chat-rowboat").href = `#/r/${org}/s/${t.space}${t.root ? `/t/${t.root}` : ""}`; $("chat-files").href = filesHref(t.space) || "#/spaces";
+      const input = $("chat-input"); try { input.value = sessionStorage.getItem(draftKey()) ?? ""; } catch { input.value = ""; } input.placeholder = t.root ? "Reply" : "Message"; grow(); suggest();
+      heading();
       clearInterval(timer);
       timer = setInterval(() => { if (!document.hidden) refresh(); }, 8000);
+      const mySeq = viewSeq;
+      if (!me) { const r = await api("/v1/me").catch(() => null); me = r?.ok ? (await r.json().catch(() => null))?.member?.id ?? null : null; }
+      refresh(); await loadMembers();
+      if (mySeq === viewSeq && cur) { heading(); if (ready) paint(); }
     },
     close() {
+      if (!cur) return;
       clearInterval(timer);
       viewSeq++;
-      cur = null;
-      attachments = [];
-      renderAttachments();
+      cur = null; attachments = []; msgs = []; drawn = "";
       clearImages();
     },
     init() {
+      const input = $("chat-input");
+      // A tap on a button in the dock must not take the keyboard away: the page would move under the finger and miss it.
+      document.querySelector(".chat-dock").addEventListener("mousedown", (e) => { if (e.target.closest("button")) e.preventDefault(); });
       $("chat-form").addEventListener("submit", send);
-      for (const id of ["chat-file-camera", "chat-file-photo", "chat-file-any"]) {
-        $(id)?.addEventListener("change", addFiles);
-      }
-      api("/v1/me").then((r) => r?.ok && r.json()).then((j) => { me = j?.member?.id ?? null; }).catch(() => {});
+      input.addEventListener("input", () => { keep(); grow(); suggest(); });
+      input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing && matchMedia("(hover:hover) and (pointer:fine)").matches) send(e); });
+      $("chat-plus").addEventListener("click", () => { const box = $("chat-attach"); box.hidden = !box.hidden; $("chat-plus").setAttribute("aria-expanded", String(!box.hidden)); });
+      $("chat-msgs").addEventListener("scroll", () => mark(), { passive: true });
+      document.addEventListener("visibilitychange", () => { if (!document.hidden && cur) refresh().then(mark); });
+      for (const id of ["chat-file-camera", "chat-file-photo", "chat-file-any"]) $(id)?.addEventListener("change", addFiles);
     },
   };
 }
