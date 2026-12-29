@@ -23,6 +23,14 @@ export function stepLine(r) {
 }
 /** How often to look again: quickly while someone works, slowly when nobody does. */
 export const every = (d) => (d?.runs?.some((r) => r.state === "working") ? 12_000 : 40_000);
+/** Budget per agent from the Bridge's spend block (this ISO week): name, percent used (bar capped at 100), words. */
+export function budgetRows(spend) {
+  const m = (n) => `$${Number(n ?? 0).toFixed(2)}`;
+  return Object.entries(spend?.perAgent ?? {}).map(([name, s]) => {
+    const pct = s.cap > 0 ? Math.round((100 * s.usd) / s.cap) : 0;
+    return { name, pct, bar: Math.min(100, pct), level: pct >= 100 ? "fail" : pct >= 80 ? "blocked" : "", text: `${m(s.usd)} of ${m(s.cap)}`, calls: `${s.calls ?? 0} calls` };
+  });
+}
 const title = (r) => r.title ?? "A private task";
 const place = (r) => `${r.repo.split("/")[1]} #${r.number}`;
 
@@ -50,7 +58,7 @@ function line(cls, { tag, tagClass, name, meta, run, href }) {
 }
 
 export function createAgents({ api, apex, $, sheet, ask }) {
-  let data = null, open = false, timer = 0, busy = false, shown = null; // shown: the run in the sheet
+  let data = null, budget = null, open = false, timer = 0, busy = false, shown = null; // shown: the run in the sheet
   const send = async (path, body) => {
     const go = () => fetch(`${api}/api/v1/agents/${path}`, { method: "POST", credentials: "include", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     let r = await go(); if (r.status === 401 && apex && (await mintSession(apex))) r = await go();
@@ -117,8 +125,23 @@ export function createAgents({ api, apex, $, sheet, ask }) {
     crew.replaceChildren(...d.crew.map((a) => line("", { tag: CREW[a.state][0], tagClass: CREW[a.state][1], name: NAME[a.id] ?? a.names[0], meta: [a.line, a.reach], run: () => ask(a.names[0]) })));
     tries.replaceChildren(...d.tries.map((t) => line("", { tag: TRY[t.outcome]?.[0] ?? t.outcome, tagClass: TRY[t.outcome]?.[1] ?? "", name: t.title ?? `#${t.issue}`, meta: [`${t.agent[0].toUpperCase()}${t.agent.slice(1)}, #${t.issue}`, t.outcome === "worked" ? "" : t.why, `${span(Date.now() - t.at)} ago`] })));
     $("agents-tries-wrap").hidden = !d.tries.length;
+    const rows = budgetRows(budget);
+    $("agents-budget").replaceChildren(...rows.map((b) => {
+      const li = line("", { tag: `${b.pct}%`, tagClass: b.level, name: b.name, meta: [b.text, b.calls] }), bar = el("div", "ticks budget");
+      bar.setAttribute("role", "img"); bar.setAttribute("aria-label", `${b.pct} percent of the weekly budget used`);
+      bar.style.setProperty("--used", `${b.bar}%`); li.firstChild.append(bar); return li;
+    }));
+    $("agents-budget-wrap").hidden = !rows.length;
     $("agents-status").textContent = stale ? "Offline. This is how it stood when last read." : d.blind.length ? `Harbor can't read ${d.blind.join(" and ")} right now, so work there may be missing.` : "";
     const x = shown && find(shown.key); if (x) shown.paint(x); // the steps move; a half-typed follow-up stays
+  }
+
+  // The budget is beside the point of this screen: read apart, once a minute, so the live steps never wait for it.
+  let spentAt = 0;
+  function spend() {
+    if (Date.now() - spentAt < 60_000) return;
+    spentAt = Date.now();
+    fetch(`${api}/api/v1/bridge`, { credentials: "include", headers: { accept: "application/json" } }).then((r) => (r.ok ? r.json() : null)).then((j) => { if (j?.spend) { budget = j.spend; if (open) draw(); } }).catch(() => {});
   }
 
   async function load() {
@@ -130,7 +153,7 @@ export function createAgents({ api, apex, $, sheet, ask }) {
       let r = await get(); if (r.status === 401 && apex && (await mintSession(apex))) r = await get();
       if (r.status === 401) { $("gate").hidden = false; $("agents-status").textContent = "Signed out"; return; }
       const j = r.ok ? await r.json() : null; if (!Array.isArray(j?.runs)) throw new Error("no answer");
-      data = j; draw();
+      data = j; draw(); spend();
     } catch { if (data) draw({ stale: true }); else $("agents-status").textContent = "Can't reach Harbor. Trying again."; }
     finally { busy = false; if (open && !document.hidden) timer = setTimeout(load, every(data)); }
   }
