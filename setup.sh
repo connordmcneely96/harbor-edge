@@ -3098,8 +3098,8 @@ export function judge(saved: unknown, e: LoopEvent, limit = loopLimit()): LoopDe
     if (a.from === b.to && a.to === b.from && a.from !== a.to && from === a.from && to === a.to) return done(stop(t, e, to, "two agents kept handing the task back and forth"));
   }
 
-  // The limit: the hand-off that would be number `limit` stops.
-  if (n + 1 >= lim) return done(stop(t, e, to, "too many agent hand-offs in a row"));
+  // The limit: this many hand-offs go through; the next one stops.
+  if (n >= lim) return done(stop(t, e, to, "too many agent hand-offs in a row"));
 
   if (to) t.hops = tail([...t.hops, { key: e.key, messageId: e.messageId, from, to, offset: e.offset, at: e.at }]);
   return done({ action: "go", reason: "ok", post: false, fresh: false });
@@ -3114,7 +3114,7 @@ export function noteFailure(saved: unknown, failureKey: string, signature: strin
   return t;
 }
 
-/** Record an agent that marked its turn done in the thread. */
+/** Record an agent that closed the task: it finished its turn and handed it to nobody. */
 export function noteDone(saved: unknown, agentId: string): ThreadLoop {
   const t = loadThread(saved);
   if (agentId && !t.done.includes(agentId)) t.done = tail([...t.done, agentId]);
@@ -6418,19 +6418,25 @@ export class IntakeBrain extends DurableObject<Env> {
     const invs = ((await this.harbor("GET", "/v1/spaces/" + encodeURIComponent(spaceId) + "/invocations?threadRootId=" + encodeURIComponent(rootId)).catch(() => ({ invocations: [] }))) as { invocations?: Inv[] }).invocations ?? [];
     const here = (Array.isArray(invs) ? invs : []).filter((i) => i && (!i.conversation?.threadRootId || i.conversation.threadRootId === rootId));
     const order = new Map(msgs.map((m, i) => [m.id, i]));
+    const roleOf = (m: Msg) => this.loopRole(m.author?.memberId ?? null, roles);
+    const agentsIn = (m: Msg) => (Array.isArray(m.mentions) ? m.mentions : []).filter((id) => !!roles?.agents.has(id));
+    let since = -1; // the newest person's message so far: only turns from there on count
     for (const [idx, m] of msgs.entries()) {
+      const isPerson = roleOf(m) === "person" || roleOf(m) === "unknown";
+      if (isPerson) since = idx;
       if (t.messages.includes("m:" + m.id)) continue;
       const offset = typeof m.offset === "number" ? m.offset : 0;
       const authorId = m.author?.memberId ?? null;
-      const role = this.loopRole(authorId, roles);
+      const role = roleOf(m);
       if (role === "unknown") console.log(JSON.stringify({ msg: "loop guard: author can't be read, treated as a person", messageId: m.id }));
-      const mentions = (Array.isArray(m.mentions) ? m.mentions : []).filter((id) => !!roles?.agents.has(id));
+      const mentions = agentsIn(m);
       // Failures and finished turns from earlier messages in the thread count against this one.
       for (const i of here) {
         const at = i.trigger?.messageId ? order.get(i.trigger.messageId) : undefined;
-        if (at !== undefined && at >= idx) continue;
+        if (isPerson || at === undefined || at >= idx || at < since) continue; // a person's message starts over
         if (i.state === "failed") t = noteFailure(t, i.id, failureSignature(i.error));
-        if (i.state === "done") t = noteDone(t, i.agentId);
+        // Rowboat's "done" only means the turn ended. An agent that passed the task on is still in it and may get it back.
+        if (i.state === "done" && !msgs.slice(at, idx + 1).some((x) => x.author?.memberId === i.agentId && agentsIn(x).some((id) => id !== i.agentId))) t = noteDone(t, i.agentId);
       }
       if (role === "agent" && !mentions.length) {
         t.messages.push("m:" + m.id);
@@ -6441,8 +6447,9 @@ export class IntakeBrain extends DurableObject<Env> {
       const d = judge(t, e);
       t = d.thread;
       if (d.action === "stop") for (const i of here) if (i.trigger?.messageId === m.id) held.add(i.id);
-      if (d.post) await this.loopPost(spaceId, rootId, t);
     }
+    // Posted only for where the thread stands now, so reading an old thread never posts about a stop a person already cleared.
+    if (t.stopped && !t.stopped.posted) await this.loopPost(spaceId, rootId, t);
     // A stopped thread holds every invocation its stopped message made, and any later agent hand-off.
     if (t.stopped) for (const i of here) {
       const at = i.trigger?.messageId ? order.get(i.trigger.messageId) : undefined;

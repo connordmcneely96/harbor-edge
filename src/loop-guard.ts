@@ -143,8 +143,8 @@ export function judge(saved: unknown, e: LoopEvent, limit = loopLimit()): LoopDe
     if (a.from === b.to && a.to === b.from && a.from !== a.to && from === a.from && to === a.to) return done(stop(t, e, to, "two agents kept handing the task back and forth"));
   }
 
-  // The limit: the hand-off that would be number `limit` stops.
-  if (n + 1 >= lim) return done(stop(t, e, to, "too many agent hand-offs in a row"));
+  // The limit: this many hand-offs go through; the next one stops.
+  if (n >= lim) return done(stop(t, e, to, "too many agent hand-offs in a row"));
 
   if (to) t.hops = tail([...t.hops, { key: e.key, messageId: e.messageId, from, to, offset: e.offset, at: e.at }]);
   return done({ action: "go", reason: "ok", post: false, fresh: false });
@@ -159,7 +159,7 @@ export function noteFailure(saved: unknown, failureKey: string, signature: strin
   return t;
 }
 
-/** Record an agent that marked its turn done in the thread. */
+/** Record an agent that closed the task: it finished its turn and handed it to nobody. */
 export function noteDone(saved: unknown, agentId: string): ThreadLoop {
   const t = loadThread(saved);
   if (agentId && !t.done.includes(agentId)) t.done = tail([...t.done, agentId]);
