@@ -94,6 +94,8 @@ export interface Env {
   ROOM_GH_REPO?: string;
   /** 640U: repos whose builder reads the billing label, so an admin may pick API key there (comma-separated). */
   HUB_CLAUDE_API_BILLING?: string;
+  /** 305: Rowboat member IDs that may merge from the app. IDs only. Empty = nobody. */
+  MERGE_MEMBERS?: string;
   AGENT_MODEL?: string;
   GEMINI_API_KEY?: string;
   GEMINI_MODEL?: string;
@@ -271,8 +273,8 @@ const worker = {
     if (url.pathname === "/api/v1/catalog" && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return catalogRoute(request, env, url);
     }
-    if ((url.pathname === PUSH_PATH || url.pathname === PULL_PATH) && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
-      return url.pathname === PULL_PATH ? pullRoute(request, env, url) : pushRoute(request, env, url);
+    if ((url.pathname === PUSH_PATH || url.pathname === PULL_PATH || url.pathname === `${PULL_PATH}/merge`) && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
+      return url.pathname !== PUSH_PATH ? pullRoute(request, env, url) : pushRoute(request, env, url);
     }
     if ((url.pathname === AGENTS_PATH || url.pathname.startsWith(`${AGENTS_PATH}/`)) && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return agentsRoute(request, env, url);
@@ -497,13 +499,21 @@ async function personGet(request: Request, env: Env, url: URL): Promise<Response
   return { member, say };
 }
 
-/** GET /api/v1/pull?repo=owner/name&pr=12 (299): one pull request to read on a phone. Read-only; merging stays on GitHub. */
+/** GET /api/v1/pull?repo=owner/name&pr=12 (299): one pull request to read on a phone. A GET changes nothing. */
 async function pullRoute(request: Request, env: Env, url: URL): Promise<Response> {
+  if (url.pathname.endsWith("/merge")) { // POST {repo, pr, sha}: a person on MERGE_MEMBERS merges what they were shown (305)
+    const m = await personPost(request, env, url);
+    if (m instanceof Response) return m;
+    const b = m.body;
+    if (typeof b?.repo !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(b.repo) || !Number.isInteger(b.pr) || (b.pr as number) < 1 || typeof b.sha !== "string" || !/^[0-9a-f]{40}$/.test(b.sha)) return m.say(400, { error: "send {repo, pr, sha}" });
+    const r = await (async (): Promise<{ status: number; ok: boolean; text: string }> => intakeOf(env).mergePull(b.repo as string, b.pr as number, b.sha as string, m.member.id ?? "", m.member.displayName ?? ""))().catch(() => null);
+    return r ? m.say(r.status, { ok: r.ok, text: r.text }) : m.say(502, { error: "Harbor lost the answer. Look on GitHub before you try again." });
+  }
   const p = await personGet(request, env, url);
   if (p instanceof Response) return p;
   const repo = url.searchParams.get("repo") ?? "", pr = Number(url.searchParams.get("pr"));
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !Number.isInteger(pr) || pr < 1 || pr > 9_999_999) return p.say(400, { error: "send repo=owner/name and pr=number" });
-  const data = await (async (): Promise<Record<string, unknown> | null> => intakeOf(env).pullReview(repo, pr))().catch(() => undefined);
+  const data = await (async (): Promise<Record<string, unknown> | null> => intakeOf(env).pullReview(repo, pr, p.member.id ?? null))().catch(() => undefined);
   if (data === undefined) return p.say(502, { error: "Harbor can't read that pull request right now." });
   return data ? p.say(200, data) : p.say(404, { error: "Harbor only opens pull requests from its own build repos." });
 }

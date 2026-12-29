@@ -101,7 +101,7 @@ The top of the Bridge is the brand drawn from live numbers (`scene.js`). It is t
 - A swipe moves; it never decides. A decision can be undone for five seconds before it is sent.
 - One orange button when there is one way forward. With two ways to build, neither is pushed.
 - Nothing typed is lost: a draft stays until it is sent, and a failure says so and keeps the text.
-- Merging stays on GitHub.
+- Merge is offered only to people on the merge list, only when nothing blocks it, and takes two taps. The second button says what it will do. When it is blocked, say why and lead to GitHub.
 
 ## Watching work
 

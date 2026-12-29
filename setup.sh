@@ -23,6 +23,7 @@
 #   YT_PLAYLISTS YT_CHANNELS INBOX_SPACE DIGEST_SPACE INTAKE_GH_REPO INTAKE_GH_TOKEN
 #   X_CLIENT_ID X_CLIENT_SECRET NOTEBOOK_DOC_ID GOOGLE_SA_JSON   knowledge intake (src/intake.ts)
 #   GITHUB_WEBHOOK_SECRET MAX_OPEN_PER_LANE INTAKE_DAILY_CAP HARBOR_ADMINS   H1 loop: status back, lane caps, resume
+#   MERGE_MEMBERS                                 305: member IDs that may merge from the app
 #   BUILD_REPOS                                   H1 repo gateway: repos builds may target
 #   HUB_AGENT_KEY_CLAUDE HUB_CLAUDE_REPO HUB_CLAUDE_API_BILLING   640B/640U: the engine hub's Claude seat (src/hub.ts)
 #   AI_GATEWAY SCORE_MODEL SPRINT_MODEL AGENT_WEEKLY_USD CF_AIG_TOKEN   model routing through AI Gateway (src/models.ts)
@@ -60,7 +61,7 @@ if [[ -n "${TERMUX_VERSION:-}" || "${PREFIX:-}" == *com.termux* ]] && [[ -z "${H
   for v in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID APEX_DOMAIN ZONE_NAME AUTH_ISSUER AUTH_PUBLISHABLE_KEY \
            NEON_POOLED_URL NEON_DIRECT_URL HYPERDRIVE_ID HARBOR_IMAGE HARBOR_INTERNAL_KEY HARBOR_INTEGRATION_KEY \
            HARBOR_WEB_ORIGINS HARBOR_WEB_APP_URL BLOBS_S3_BUCKET BLOBS_S3_ENDPOINT BLOBS_S3_ACCESS_KEY_ID \
-           BLOBS_S3_SECRET_ACCESS_KEY ACCESS_TEAM_DOMAIN ACCESS_AUD AGENT_ORG AGENT_KEY GEMINI_API_KEY YT_PLAYLISTS YT_CHANNELS INBOX_SPACE DIGEST_SPACE INTAKE_GH_REPO KNOWLEDGE_GH_REPO ENGINE_BUILDER UI_BUILDER INTAKE_GH_TOKEN X_CLIENT_ID X_CLIENT_SECRET NOTEBOOK_DOC_ID GOOGLE_SA_JSON GITHUB_WEBHOOK_SECRET MAX_OPEN_PER_LANE BUILD_REPOS INTAKE_DAILY_CAP HARBOR_ADMINS HUB_AGENT_KEY_CLAUDE GROK_WAKE_URL GROK_WAKE_KEY HUB_CLAUDE_REPO ROOM_GH_REPO HUB_CLAUDE_API_BILLING AI_GATEWAY SCORE_MODEL SPRINT_MODEL AGENT_WEEKLY_USD SPEC_GATE LANE_OWNERS NOTEBOOK_BRIDGE NOTEBOOK_TITLE PRIVATE_SPACES KNOWLEDGE_MCP_URL MCP_SERVERS ORBIT_MCP_URL OPEN_WEBUI_URL ORBIT_HOST OPEN_WEBUI_HOST ORBIT_APP_KEY ORBIT_DATABASE_URL OPEN_WEBUI_SECRET_KEY OPEN_WEBUI_DATABASE_URL MCP_TOKEN_ORBIT MCP_TOKEN_GROKBOT MCP_TOKEN_EVERYAPP WEB_DOMAIN CF_AIG_TOKEN NTFY_TOPIC NTFY_TOKEN TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID PUSHOVER_TOKEN PUSHOVER_USER WORK_DIR ROWBOAT_REF SKIP_DNS; do
+           BLOBS_S3_SECRET_ACCESS_KEY ACCESS_TEAM_DOMAIN ACCESS_AUD AGENT_ORG AGENT_KEY GEMINI_API_KEY YT_PLAYLISTS YT_CHANNELS INBOX_SPACE DIGEST_SPACE INTAKE_GH_REPO KNOWLEDGE_GH_REPO ENGINE_BUILDER UI_BUILDER INTAKE_GH_TOKEN X_CLIENT_ID X_CLIENT_SECRET NOTEBOOK_DOC_ID GOOGLE_SA_JSON GITHUB_WEBHOOK_SECRET MAX_OPEN_PER_LANE BUILD_REPOS INTAKE_DAILY_CAP HARBOR_ADMINS HUB_AGENT_KEY_CLAUDE GROK_WAKE_URL GROK_WAKE_KEY HUB_CLAUDE_REPO ROOM_GH_REPO HUB_CLAUDE_API_BILLING MERGE_MEMBERS AI_GATEWAY SCORE_MODEL SPRINT_MODEL AGENT_WEEKLY_USD SPEC_GATE LANE_OWNERS NOTEBOOK_BRIDGE NOTEBOOK_TITLE PRIVATE_SPACES KNOWLEDGE_MCP_URL MCP_SERVERS ORBIT_MCP_URL OPEN_WEBUI_URL ORBIT_HOST OPEN_WEBUI_HOST ORBIT_APP_KEY ORBIT_DATABASE_URL OPEN_WEBUI_SECRET_KEY OPEN_WEBUI_DATABASE_URL MCP_TOKEN_ORBIT MCP_TOKEN_GROKBOT MCP_TOKEN_EVERYAPP WEB_DOMAIN CF_AIG_TOKEN NTFY_TOPIC NTFY_TOKEN TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID PUSHOVER_TOKEN PUSHOVER_USER WORK_DIR ROWBOAT_REF SKIP_DNS; do
     [[ -n "${!v:-}" ]] && printf 'export %s=%q\n' "$v" "${!v}" >> "$ENV_FILE"
   done
   trap 'rm -f "$ENV_FILE"' EXIT
@@ -208,6 +209,8 @@ ROOM_GH_REPO = ""
 # Who the wake email comes from (src/wake.ts). The send_email binding is added by setup.sh when GEMINI_WAKE_EMAIL is set.
 WAKE_FROM = "harbor@__ZONE_NAME__"
 HUB_CLAUDE_API_BILLING = ""
+# 305: Rowboat member IDs that may merge a pull request from the app (src/merge.ts). Empty = nobody.
+MERGE_MEMBERS = ""
 # Model routing (src/models.ts): the AI Gateway every Workers AI call goes through ("off" to bypass),
 # optional model overrides, and weekly USD caps per agent. CF_ACCOUNT_ID lets Gemini go through
 # the gateway too once the CF_AIG_TOKEN secret is set.
@@ -438,6 +441,8 @@ export interface Env {
   ROOM_GH_REPO?: string;
   /** 640U: repos whose builder reads the billing label, so an admin may pick API key there (comma-separated). */
   HUB_CLAUDE_API_BILLING?: string;
+  /** 305: Rowboat member IDs that may merge from the app. IDs only. Empty = nobody. */
+  MERGE_MEMBERS?: string;
   AGENT_MODEL?: string;
   GEMINI_API_KEY?: string;
   GEMINI_MODEL?: string;
@@ -615,8 +620,8 @@ const worker = {
     if (url.pathname === "/api/v1/catalog" && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return catalogRoute(request, env, url);
     }
-    if ((url.pathname === PUSH_PATH || url.pathname === PULL_PATH) && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
-      return url.pathname === PULL_PATH ? pullRoute(request, env, url) : pushRoute(request, env, url);
+    if ((url.pathname === PUSH_PATH || url.pathname === PULL_PATH || url.pathname === `${PULL_PATH}/merge`) && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
+      return url.pathname !== PUSH_PATH ? pullRoute(request, env, url) : pushRoute(request, env, url);
     }
     if ((url.pathname === AGENTS_PATH || url.pathname.startsWith(`${AGENTS_PATH}/`)) && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return agentsRoute(request, env, url);
@@ -841,13 +846,21 @@ async function personGet(request: Request, env: Env, url: URL): Promise<Response
   return { member, say };
 }
 
-/** GET /api/v1/pull?repo=owner/name&pr=12 (299): one pull request to read on a phone. Read-only; merging stays on GitHub. */
+/** GET /api/v1/pull?repo=owner/name&pr=12 (299): one pull request to read on a phone. A GET changes nothing. */
 async function pullRoute(request: Request, env: Env, url: URL): Promise<Response> {
+  if (url.pathname.endsWith("/merge")) { // POST {repo, pr, sha}: a person on MERGE_MEMBERS merges what they were shown (305)
+    const m = await personPost(request, env, url);
+    if (m instanceof Response) return m;
+    const b = m.body;
+    if (typeof b?.repo !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(b.repo) || !Number.isInteger(b.pr) || (b.pr as number) < 1 || typeof b.sha !== "string" || !/^[0-9a-f]{40}$/.test(b.sha)) return m.say(400, { error: "send {repo, pr, sha}" });
+    const r = await (async (): Promise<{ status: number; ok: boolean; text: string }> => intakeOf(env).mergePull(b.repo as string, b.pr as number, b.sha as string, m.member.id ?? "", m.member.displayName ?? ""))().catch(() => null);
+    return r ? m.say(r.status, { ok: r.ok, text: r.text }) : m.say(502, { error: "Harbor lost the answer. Look on GitHub before you try again." });
+  }
   const p = await personGet(request, env, url);
   if (p instanceof Response) return p;
   const repo = url.searchParams.get("repo") ?? "", pr = Number(url.searchParams.get("pr"));
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !Number.isInteger(pr) || pr < 1 || pr > 9_999_999) return p.say(400, { error: "send repo=owner/name and pr=number" });
-  const data = await (async (): Promise<Record<string, unknown> | null> => intakeOf(env).pullReview(repo, pr))().catch(() => undefined);
+  const data = await (async (): Promise<Record<string, unknown> | null> => intakeOf(env).pullReview(repo, pr, p.member.id ?? null))().catch(() => undefined);
   if (data === undefined) return p.say(502, { error: "Harbor can't read that pull request right now." });
   return data ? p.say(200, data) : p.say(404, { error: "Harbor only opens pull requests from its own build repos." });
 }
@@ -3489,6 +3502,7 @@ import { factsBlock, githubFacts, githubTarget, pageFacts, type SourceFacts } fr
 import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId, randomToken, refreshTokens, sprintItem, sprintsBase, trackerId, type SprintStatus, type SprintsTokens } from "./sprints";
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 import { engineOf, extractPatch, refusePatch } from "./patch";
+import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
 import { crewOf, heldBy, newestRuns, pullFor, runOf, sayComment, sayProblem, type GhComment, type GhIssue, type Run } from "./live";
 import { HUB_LABEL, HUB_RECHECK_MS, apiBillingOn, decideBilling, heartbeatDue, answerComment, hubBridgeLine, hubCapabilities, hubIssue, hubProgress, needsYou, hubRepos, isAdmin, pickRepo, type HubInvocation } from "./hub";
 import {
@@ -6533,13 +6547,13 @@ export class IntakeBrain extends DurableObject<Env> {
   }
 
   /** A pull request in a build repo, laid out for a phone (299). A private repo's code stays on GitHub: names and counts only. */
-  async pullReview(repo: string, pr: number): Promise<Record<string, unknown> | null> {
+  async pullReview(repo: string, pr: number, memberId: string | null = null): Promise<Record<string, unknown> | null> {
     if (!this.buildRepos().includes(repo)) return null;
     const p = (await this.gh("GET", `/repos/${repo}/pulls/${pr}`)) as { number: number; title: string; body?: string | null; state: string; draft?: boolean; merged?: boolean; mergeable?: boolean | null; html_url: string; user?: { login?: string }; additions: number; deletions: number; changed_files: number; created_at: string; head: { sha: string; ref: string }; base: { repo: { private: boolean } } };
     const secret = p.base.repo.private !== false;
     const [files, checks] = await Promise.all([
       this.gh("GET", `/repos/${repo}/pulls/${pr}/files?per_page=100`) as Promise<PullFile[]>,
-      (this.gh("GET", `/repos/${repo}/commits/${p.head.sha}/check-runs?per_page=50`) as Promise<{ check_runs?: { name: string; status: string; conclusion: string | null; html_url: string }[] }>).catch(() => null),
+      (this.gh("GET", `/repos/${repo}/commits/${p.head.sha}/check-runs?per_page=100`) as Promise<{ check_runs?: (CheckRun & { html_url: string })[] }>).catch(() => null),
     ]);
     const runs = checks?.check_runs ?? [];
     return {
@@ -6548,7 +6562,41 @@ export class IntakeBrain extends DurableObject<Env> {
       add: p.additions, del: p.deletions, files: p.changed_files, more: Math.max(0, p.changed_files - files.length), secret,
       checks: { word: checks ? checksWord(runs) : "unknown", runs: runs.map((r) => ({ name: r.name, state: r.status !== "completed" ? "running" : r.conclusion, url: r.html_url })) },
       chapters: layOut(files, { secret }),
+      ...(mayMerge(this.env.MERGE_MEMBERS, memberId) && p.state === "open" ? { merge: { sha: p.head.sha, block: mergeBlock(repo, p as unknown as MergePull, files, checks ? runs : null) } } : {}),
     };
+  }
+
+  /**
+   * Merge one pull request (305), for a person on MERGE_MEMBERS. Everything is read again here, never taken from the page, and the
+   * merge is pinned to the commit the person was shown: GitHub refuses it if a newer one arrived. A lost answer is settled by asking.
+   */
+  async mergePull(repo: string, pr: number, sha: string, memberId: string, who: string): Promise<{ status: number; ok: boolean; text: string }> {
+    if (!mayMerge(this.env.MERGE_MEMBERS, memberId)) return { status: 403, ok: false, text: "Only the people named in Harbor's settings can merge from here." };
+    if (!this.buildRepos().includes(repo)) return { status: 404, ok: false, text: "Harbor only merges in its own build repos." };
+    const read = async () => (await this.gh("GET", `/repos/${repo}/pulls/${pr}`)) as MergePull;
+    let sent = false;
+    try {
+      const p = await read();
+      if (p.merged) return { status: 200, ok: true, text: "It was already merged." };
+      if (p.head.sha !== sha) return { status: 409, ok: false, text: "It changed since you opened it. Close this and open it again." };
+      const [files, checks] = await Promise.all([
+        this.gh("GET", `/repos/${repo}/pulls/${pr}/files?per_page=100`) as Promise<PullFile[]>,
+        this.gh("GET", `/repos/${repo}/commits/${sha}/check-runs?per_page=100`) as Promise<{ check_runs?: CheckRun[] }>,
+      ]);
+      const no = mergeBlock(repo, p, files, checks.check_runs ?? null);
+      if (no) return { status: 409, ok: false, text: no };
+      const name = who.replace(/[^\p{L}\p{N} .'-]/gu, "").trim().slice(0, 60) || "a teammate";
+      sent = true;
+      await this.gh("PUT", `/repos/${repo}/pulls/${pr}/merge`, { sha, merge_method: "merge", commit_message: `Merged from Harbor by ${name} (member ${memberId}).` });
+      return { status: 200, ok: true, text: "Merged." };
+    } catch (err) {
+      console.error(JSON.stringify({ msg: "merge from Harbor failed", repo, pr, error: String(err).slice(0, 200) }));
+      if (!sent) return { status: 502, ok: false, text: "GitHub didn't answer. Nothing was merged." };
+      const now = await read().catch(() => null);
+      if (now?.merged) return { status: 200, ok: true, text: "Merged." };
+      if (!now) return { status: 502, ok: false, text: "Harbor lost GitHub's answer. Look on GitHub before you try again." };
+      return / → 403 /.test(String(err)) ? { status: 403, ok: false, text: "Harbor's GitHub key isn't allowed to merge. Merge it on GitHub." } : { status: 409, ok: false, text: "GitHub refused the merge. Nothing was merged." };
+    }
   }
 
   /** Runway 259: the tool gate switched a tool server off. One phone alert; the agent calls this once per switch-off. */
@@ -9541,6 +9589,47 @@ export function sayComment(text: string, who: string, onPull: boolean): string {
 export function pullFor(issue: number, pulls: { number: number; body?: string | null; head?: { ref?: string } }[]): number | null {
   if (pulls.some((p) => p.number === issue)) return issue;
   return pulls.find((p) => new RegExp(`^claude/issue-${issue}-`).test(p.head?.ref ?? "") || new RegExp(`\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?) #${issue}\\b`, "i").test(p.body ?? ""))?.number ?? null;
+}
+HARBOR_EOF
+
+cat > src/merge.ts <<'HARBOR_EOF'
+/**
+ * Merge from Harbor (runway 305 / 649W). Connor's yes, 29 Dec 2026: a person named in MERGE_MEMBERS may merge a pull request
+ * from the app, when every check is green and it is still the commit they were shown. Harbor never merges by itself.
+ *
+ * This file holds the pure decisions; IntakeBrain (src/intake.ts) makes the calls.
+ */
+
+import { checksWord } from "./review";
+
+/** Rowboat member IDs only, comma-separated. A display name never counts: anyone can change theirs. Empty = nobody. */
+export function mayMerge(list: string | undefined, memberId: string | null | undefined): boolean {
+  return !!memberId && (list ?? "").split(",").map((s) => s.trim()).filter(Boolean).includes(memberId);
+}
+
+export interface MergePull { state: string; draft?: boolean; merged?: boolean; mergeable?: boolean | null; changed_files: number; head: { sha: string; repo?: { full_name?: string } | null }; base: { ref: string; repo: { full_name?: string; private: boolean; default_branch?: string } } }
+export interface CheckRun { name: string; status: string; conclusion: string | null; app?: { slug?: string } | null }
+
+/** Why this pull request can't be merged from here, in words for the screen, or null when it can. `files` = the paths it changes. */
+export function mergeBlock(repo: string, p: MergePull, files: { filename: string; previous_filename?: string }[], runs: CheckRun[] | null): string | null {
+  if (p.merged) return "It is already merged.";
+  if (p.state !== "open") return "It is closed.";
+  if (p.draft) return "It is still a draft.";
+  if (p.base.repo.private !== false) return "This repo is private. Harbor can't show you its code, so merge it on GitHub.";
+  if (p.base.ref !== (p.base.repo.default_branch ?? "main")) return `It goes into ${p.base.ref}, not main. Merge it on GitHub.`;
+  if (p.head.repo?.full_name?.toLowerCase() !== repo.toLowerCase()) return "It comes from outside this repo. Read it and merge it on GitHub.";
+  if (!runs) return "Its checks can't be read right now.";
+  const word = checksWord(runs);
+  if (word === "failed") return "A check failed.";
+  if (word === "running") return "Its checks are still running.";
+  // The one check the repo asks for (the main guard looks for the same name), run by GitHub Actions itself.
+  if (!runs.some((r) => r.name === "check" && r.conclusion === "success" && r.app?.slug === "github-actions")) return "The required check hasn't passed on this commit.";
+  if (p.mergeable === false) return "It has conflicts with main.";
+  if (p.mergeable !== true) return "GitHub is still working out whether it fits main. Open it again in a moment.";
+  // A change must not be waved through by a check it edits.
+  if (files.length < p.changed_files) return "It changes too many files to check here. Merge it on GitHub.";
+  if (files.some((f) => [f.filename, f.previous_filename ?? ""].some((n) => /^\.github\//i.test(n)))) return "It changes the workflows that check and deploy Harbor. Read those and merge it on GitHub.";
+  return null;
 }
 HARBOR_EOF
 
@@ -17085,6 +17174,7 @@ sed -i.bak \
   -e "s|^ROOM_GH_REPO = \"\"|ROOM_GH_REPO = \"$(esc "${ROOM_GH_REPO:-}")\"|" \
   -e "s|^HUB_CLAUDE_REPO = \"\"|HUB_CLAUDE_REPO = \"$(esc "${HUB_CLAUDE_REPO:-}")\"|" \
   -e "s|^HUB_CLAUDE_API_BILLING = \"\"|HUB_CLAUDE_API_BILLING = \"$(esc "${HUB_CLAUDE_API_BILLING:-}")\"|" \
+  -e "s|^MERGE_MEMBERS = \"\"|MERGE_MEMBERS = \"$(esc "${MERGE_MEMBERS:-}")\"|" \
   -e "s|^AI_GATEWAY = \"default\"|AI_GATEWAY = \"$(esc "${AI_GATEWAY:-default}")\"|" \
   -e "s|^SCORE_MODEL = \"\"|SCORE_MODEL = \"$(esc "${SCORE_MODEL:-}")\"|" \
   -e "s|^SPRINT_MODEL = \"\"|SPRINT_MODEL = \"$(esc "${SPRINT_MODEL:-}")\"|" \

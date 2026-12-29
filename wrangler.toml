@@ -77,6 +77,8 @@ ROOM_GH_REPO = ""
 # Who the wake email comes from (src/wake.ts). The send_email binding is added by setup.sh when GEMINI_WAKE_EMAIL is set.
 WAKE_FROM = "harbor@__ZONE_NAME__"
 HUB_CLAUDE_API_BILLING = ""
+# 305: Rowboat member IDs that may merge a pull request from the app (src/merge.ts). Empty = nobody.
+MERGE_MEMBERS = ""
 # Model routing (src/models.ts): the AI Gateway every Workers AI call goes through ("off" to bypass),
 # optional model overrides, and weekly USD caps per agent. CF_ACCOUNT_ID lets Gemini go through
 # the gateway too once the CF_AIG_TOKEN secret is set.

@@ -80,6 +80,7 @@ import { factsBlock, githubFacts, githubTarget, pageFacts, type SourceFacts } fr
 import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId, randomToken, refreshTokens, sprintItem, sprintsBase, trackerId, type SprintStatus, type SprintsTokens } from "./sprints";
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 import { engineOf, extractPatch, refusePatch } from "./patch";
+import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
 import { crewOf, heldBy, newestRuns, pullFor, runOf, sayComment, sayProblem, type GhComment, type GhIssue, type Run } from "./live";
 import { HUB_LABEL, HUB_RECHECK_MS, apiBillingOn, decideBilling, heartbeatDue, answerComment, hubBridgeLine, hubCapabilities, hubIssue, hubProgress, needsYou, hubRepos, isAdmin, pickRepo, type HubInvocation } from "./hub";
 import {
@@ -3124,13 +3125,13 @@ export class IntakeBrain extends DurableObject<Env> {
   }
 
   /** A pull request in a build repo, laid out for a phone (299). A private repo's code stays on GitHub: names and counts only. */
-  async pullReview(repo: string, pr: number): Promise<Record<string, unknown> | null> {
+  async pullReview(repo: string, pr: number, memberId: string | null = null): Promise<Record<string, unknown> | null> {
     if (!this.buildRepos().includes(repo)) return null;
     const p = (await this.gh("GET", `/repos/${repo}/pulls/${pr}`)) as { number: number; title: string; body?: string | null; state: string; draft?: boolean; merged?: boolean; mergeable?: boolean | null; html_url: string; user?: { login?: string }; additions: number; deletions: number; changed_files: number; created_at: string; head: { sha: string; ref: string }; base: { repo: { private: boolean } } };
     const secret = p.base.repo.private !== false;
     const [files, checks] = await Promise.all([
       this.gh("GET", `/repos/${repo}/pulls/${pr}/files?per_page=100`) as Promise<PullFile[]>,
-      (this.gh("GET", `/repos/${repo}/commits/${p.head.sha}/check-runs?per_page=50`) as Promise<{ check_runs?: { name: string; status: string; conclusion: string | null; html_url: string }[] }>).catch(() => null),
+      (this.gh("GET", `/repos/${repo}/commits/${p.head.sha}/check-runs?per_page=100`) as Promise<{ check_runs?: (CheckRun & { html_url: string })[] }>).catch(() => null),
     ]);
     const runs = checks?.check_runs ?? [];
     return {
@@ -3139,7 +3140,41 @@ export class IntakeBrain extends DurableObject<Env> {
       add: p.additions, del: p.deletions, files: p.changed_files, more: Math.max(0, p.changed_files - files.length), secret,
       checks: { word: checks ? checksWord(runs) : "unknown", runs: runs.map((r) => ({ name: r.name, state: r.status !== "completed" ? "running" : r.conclusion, url: r.html_url })) },
       chapters: layOut(files, { secret }),
+      ...(mayMerge(this.env.MERGE_MEMBERS, memberId) && p.state === "open" ? { merge: { sha: p.head.sha, block: mergeBlock(repo, p as unknown as MergePull, files, checks ? runs : null) } } : {}),
     };
+  }
+
+  /**
+   * Merge one pull request (305), for a person on MERGE_MEMBERS. Everything is read again here, never taken from the page, and the
+   * merge is pinned to the commit the person was shown: GitHub refuses it if a newer one arrived. A lost answer is settled by asking.
+   */
+  async mergePull(repo: string, pr: number, sha: string, memberId: string, who: string): Promise<{ status: number; ok: boolean; text: string }> {
+    if (!mayMerge(this.env.MERGE_MEMBERS, memberId)) return { status: 403, ok: false, text: "Only the people named in Harbor's settings can merge from here." };
+    if (!this.buildRepos().includes(repo)) return { status: 404, ok: false, text: "Harbor only merges in its own build repos." };
+    const read = async () => (await this.gh("GET", `/repos/${repo}/pulls/${pr}`)) as MergePull;
+    let sent = false;
+    try {
+      const p = await read();
+      if (p.merged) return { status: 200, ok: true, text: "It was already merged." };
+      if (p.head.sha !== sha) return { status: 409, ok: false, text: "It changed since you opened it. Close this and open it again." };
+      const [files, checks] = await Promise.all([
+        this.gh("GET", `/repos/${repo}/pulls/${pr}/files?per_page=100`) as Promise<PullFile[]>,
+        this.gh("GET", `/repos/${repo}/commits/${sha}/check-runs?per_page=100`) as Promise<{ check_runs?: CheckRun[] }>,
+      ]);
+      const no = mergeBlock(repo, p, files, checks.check_runs ?? null);
+      if (no) return { status: 409, ok: false, text: no };
+      const name = who.replace(/[^\p{L}\p{N} .'-]/gu, "").trim().slice(0, 60) || "a teammate";
+      sent = true;
+      await this.gh("PUT", `/repos/${repo}/pulls/${pr}/merge`, { sha, merge_method: "merge", commit_message: `Merged from Harbor by ${name} (member ${memberId}).` });
+      return { status: 200, ok: true, text: "Merged." };
+    } catch (err) {
+      console.error(JSON.stringify({ msg: "merge from Harbor failed", repo, pr, error: String(err).slice(0, 200) }));
+      if (!sent) return { status: 502, ok: false, text: "GitHub didn't answer. Nothing was merged." };
+      const now = await read().catch(() => null);
+      if (now?.merged) return { status: 200, ok: true, text: "Merged." };
+      if (!now) return { status: 502, ok: false, text: "Harbor lost GitHub's answer. Look on GitHub before you try again." };
+      return / → 403 /.test(String(err)) ? { status: 403, ok: false, text: "Harbor's GitHub key isn't allowed to merge. Merge it on GitHub." } : { status: 409, ok: false, text: "GitHub refused the merge. Nothing was merged." };
+    }
   }
 
   /** Runway 259: the tool gate switched a tool server off. One phone alert; the agent calls this once per switch-off. */
