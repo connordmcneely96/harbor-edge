@@ -3003,7 +3003,7 @@ cat > src/intake.ts <<'HARBOR_EOF'
  */
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
 import { ensurePullCounts, readPullCounts, recordMainMerges, recordPullList, recordPullWebhook, readPullGaps, renderStandup, savePullGaps } from "./pull-counts";
-import { buildStandup, centralDateLabel, centralDay, inClaimOrder, type StandupCard, type StandupIssue, type StandupPull } from "./standup";
+import { buildStandup, centralDateLabel, centralDay, centralHour, inClaimOrder, type StandupCard, type StandupIssue, type StandupPull } from "./standup";
 import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
@@ -3561,7 +3561,8 @@ export class IntakeBrain extends DurableObject<Env> {
       if (errors.length) await this.alert({ level: "high", title: `Harbor ${job} job had ${errors.length} error(s)`, body: errors.slice(0, 4).map((l) => `- ${l.slice(0, 200)}`).join("\n") });
       await this.ctx.storage.put(job === "weekly" ? "lastSprint" : "lastRun", { at: new Date(started).toISOString(), ms: Date.now() - started, log: log.slice(-40) });
       // #250: one morning standup in #team after the daily job, even when intake found no links.
-      if (job === "daily") await this.morningStandup().catch((err) => console.error(JSON.stringify({ msg: "morning standup failed", error: String(err).slice(0, 200) })));
+      // An intake started by hand in the middle of the night doesn't use up the day's standup.
+      if (job === "daily" && centralHour(Date.now()) >= 5) await this.morningStandup().catch((err) => console.error(JSON.stringify({ msg: "morning standup failed", error: String(err).slice(0, 200) })));
       // A run started from chat reports back in that thread, so "no cards" always comes with a reason.
       const reply = job === "daily" ? await this.ctx.storage.get<{ spaceId: string; rootId: string }>("runReply") : undefined;
       if (reply) {
@@ -5927,7 +5928,14 @@ export class IntakeBrain extends DurableObject<Env> {
         buildState: b?.state ?? null, buildReason: b?.reason ?? null,
       };
     });
-    const privateIssue = (repo: string, n: number | null) => n != null && cards.some((c) => c.private && c.issue === n && (c.repo ?? repo) === repo);
+    // Private work stays unnamed at every stage: finished cards too, and builds asked for by @mention in a private Space.
+    const privateKeys = new Set<string>();
+    for (const r of sql.exec("SELECT issue, issue_repo, target_repo FROM items WHERE origin_space IS NOT NULL AND issue IS NOT NULL").toArray()) privateKeys.add((r.issue_repo ?? r.target_repo ?? this.repo()) + "#" + r.issue);
+    const spaces = await this.harbor("GET", "/v1/spaces").then((x) => (x as { spaces?: { id: string; name: string; kind: string }[] }).spaces ?? null, () => null);
+    const shared = new Set((spaces ?? []).filter((x) => x.kind !== "direct" && !this.privateSpaceNames().includes(squash(x.name))).map((x) => x.id));
+    for (const r of sql.exec("SELECT repo, issue, space_id FROM hub WHERE issue IS NOT NULL").toArray()) if (!shared.has(String(r.space_id))) privateKeys.add(r.repo + "#" + r.issue);
+    const privatePulls = new Set(sql.exec("SELECT p.repo, p.pr FROM pulls p JOIN items i ON i.id = p.item_id WHERE i.origin_space IS NOT NULL").toArray().map((r) => r.repo + "#" + r.pr));
+    const privateIssue = (repo: string, n: number | null) => n != null && privateKeys.has(repo + "#" + n);
     const checksOf = new Map<string, string>();
     for (const p of sql.exec("SELECT repo, pr, checks FROM pulls").toArray()) {
       const w = String(p.checks ?? "").split(":").pop() ?? "";
@@ -5949,6 +5957,7 @@ export class IntakeBrain extends DurableObject<Env> {
         issues.push({
           repo, number: i.number, title: String(i.title ?? ""), url: String(i.html_url ?? ""), labels,
           createdAt: ms(i.created_at), updatedAt: ms(i.updated_at), dueAt: ms(i.milestone?.due_on), body: String(i.body ?? ""),
+          private: privateIssue(repo, i.number),
           assignees: (Array.isArray(i.assignees) ? i.assignees : []).map((a: { login?: unknown }) => String(a?.login ?? "")).filter(Boolean),
         });
       }
@@ -5956,16 +5965,14 @@ export class IntakeBrain extends DurableObject<Env> {
       if (!Array.isArray(prs)) pulls = null;
       else if (pulls) for (const p of prs) {
         if (!p || typeof p.number !== "number") continue;
-        let issue = linked.get(repo + "#" + p.number) ?? null;
-        if (issue == null) {
-          const m = String(p.body ?? "").match(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)/i) ?? String(p.head?.ref ?? "").match(/issue-(\d+)/);
-          if (m) issue = Number(m[1]);
-        }
+        // A pull request can close more than one issue (the train issue and the hub issue that carried the patch).
+        const closes = [...String(p.body ?? "").matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)/gi), ...String(p.head?.ref ?? "").matchAll(/issue-(\d+)/g)].map((m) => Number(m[1]));
+        const issue = linked.get(repo + "#" + p.number) ?? closes[0] ?? null;
         pulls.push({
           repo, number: p.number, title: String(p.title ?? ""), url: String(p.html_url ?? ""), draft: !!p.draft,
           state: p.merged_at ? "merged" : p.state === "open" ? "open" : "closed",
           createdAt: ms(p.created_at), mergedAt: ms(p.merged_at), checks: checksOf.get(repo + "#" + p.number) ?? null,
-          issue, private: privateIssue(repo, issue),
+          issue, private: privatePulls.has(repo + "#" + p.number) || [issue, ...closes].some((n) => privateIssue(repo, n)),
         });
       }
     }
@@ -5975,7 +5982,8 @@ export class IntakeBrain extends DurableObject<Env> {
     const label = centralDateLabel(now);
     const result = buildStandup({ now, since: prev?.at ?? null, pulls, issues, cards, boardUrl: this.webUrl().replace(/\/$/, "") + "/harbor/", dateLabel: label });
     let text = result.text;
-    if (!result.empty && prev?.fingerprint && prev.fingerprint === result.fingerprint) text = "🧭 **Morning standup — " + label + "**: nothing changed since yesterday.";
+    if (!result.empty && prev?.fingerprint && prev.fingerprint === result.fingerprint)
+      text = "🧭 **Morning standup — " + label + "**: nothing changed since yesterday." + (result.waiting ? " Still waiting for Connor: " + result.waiting + " · [board](" + this.webUrl().replace(/\/$/, "") + "/harbor/)" : "");
 
     // Claim the day before posting: two runs at once, or a restart after the post, never post a second.
     let claimed = false;
@@ -5986,8 +5994,14 @@ export class IntakeBrain extends DurableObject<Env> {
       claimed = true;
     }));
     if (!claimed) return;
-    const spaceId = await this.digestSpace();
-    await this.harbor("POST", "/v1/spaces/" + spaceId + "/messages", { body: text, actingMode: "direct" });
+    try {
+      const spaceId = await this.digestSpace();
+      await this.harbor("POST", "/v1/spaces/" + spaceId + "/messages", { body: text, actingMode: "direct" });
+    } catch (err) {
+      // Not said, so tomorrow's standup must still cover it. The day stays claimed: it may have gone through.
+      await this.ctx.storage.put("standup:last", { day, at: prev?.at ?? now - 86_400_000, fingerprint: prev?.fingerprint });
+      throw err;
+    }
 
     // Stale work: tell the owning task in its own thread, once per task a day, with no mention (so no extra wake).
     for (const n of result.notes) {
@@ -8462,6 +8476,8 @@ export interface StandupIssue {
   dueAt: number | null;
   body: string;
   assignees: string[];
+  /** Filed from a private Space: only its number may be shown. */
+  private?: boolean;
 }
 
 /** A Harbor card or spec. */
@@ -8498,12 +8514,17 @@ export interface StandupResult {
   notes: StandupNote[];
   fingerprint: string;
   empty: boolean;
+  /** How many things wait for Connor, private ones counted. Null when GitHub could not be read. */
+  waiting: number | null;
 }
 
 /** The Central calendar day, YYYY-MM-DD. One standup per such day, so a clock change never makes two. */
 export function centralDay(now: number): string {
   return new Intl.DateTimeFormat("en-CA", { timeZone: "America/Chicago", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(now));
 }
+
+/** The hour of the day in Central time, 0 to 23. */
+export const centralHour = (now: number): number => Number(new Intl.DateTimeFormat("en-US", { timeZone: "America/Chicago", hour: "2-digit", hourCycle: "h23" }).format(new Date(now)));
 
 export function centralDateLabel(now: number): string {
   return new Date(now).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric", timeZone: "America/Chicago" });
@@ -8533,10 +8554,12 @@ export function ownerOf(issue: StandupIssue): string {
   return "claude";
 }
 
-const NEXT_STEP = /(^|\n)\s*(?:[-*]\s*)?(?:\*\*)?next(?:\s+steps?)?(?:\*\*)?\s*[:\-–]/i;
+// A next step is written when the body says so, or still has an unticked box or a "What to build" part (every train issue and GOAL).
+const NEXT_STEP = /(^|\n)\s*(?:(?:[-*]\s*)?(?:\*\*)?next(?:\s+steps?)?(?:\*\*)?\s*[:\-–]|[-*]\s*\[ \]\s*\S|#+\s*(?:what to build|next steps?)\b)/i;
 const BLOCK_REASON = /(?:blocked(?:\s+by|\s+on)?|waiting\s+(?:for|on)|reason)\s*[:\-–]?\s*([^\n]{3,120})/i;
 
-function issueName(i: { repo: string; number: number; title: string }): string {
+function issueName(i: { repo: string; number: number; title: string; private?: boolean }): string {
+  if (i.private) return `${repoName(i.repo)} #${i.number} (private card)`;
   return `${repoName(i.repo)} #${i.number} ${clean(i.title)}`.trim();
 }
 
@@ -8549,8 +8572,9 @@ export function buildStandup(input: StandupInput): StandupResult {
   const pullsKnown = input.pulls !== null;
   const issuesKnown = input.issues !== null;
   const pulls = input.pulls ?? [];
-  const issues = input.issues ?? [];
   const cards = input.cards;
+  // A private card's issue is private wherever it shows: waiting, blocked or in progress.
+  const issues = (input.issues ?? []).map((i) => ({ ...i, private: !!i.private || cards.some((c) => c.private && c.issue === i.number && (c.repo ?? i.repo) === i.repo) }));
 
   const openPulls = pulls.filter((p) => p.state === "open" && !p.draft);
   const pullForIssue = (repo: string, n: number) => openPulls.find((p) => p.repo === repo && p.issue === n);
@@ -8559,10 +8583,10 @@ export function buildStandup(input: StandupInput): StandupResult {
   const waiting: { line: Line; old: boolean; ageMs: number }[] = [];
   for (const p of openPulls) {
     if (p.private) continue;
-    if (p.checks && p.checks !== "success") continue; // not green: blocked below
+    if (p.checks && p.checks !== "success" && p.checks !== "pending") continue; // not green: blocked below
     const ageMs = p.createdAt ? now - p.createdAt : 0;
     const old = !!p.createdAt && ageMs >= REVIEW_OLD_MS;
-    const green = p.checks === "success" ? "green, " : "";
+    const green = p.checks === "success" ? "green, " : p.checks === "pending" ? "checks running, " : "";
     waiting.push({
       old, ageMs,
       line: { key: `pr:${p.repo}#${p.number}`, text: `- PR ${repoName(p.repo)} #${p.number} ${clean(p.title)}: ${green}in review${p.createdAt ? ` ${age(ageMs)}` : ""}${old ? " (2 days or more)" : ""} · ${p.url}` },
@@ -8570,7 +8594,7 @@ export function buildStandup(input: StandupInput): StandupResult {
   }
   for (const i of issues) {
     if (!i.labels.includes("needs-human")) continue;
-    waiting.push({ old: false, ageMs: 0, line: { key: `nh:${i.repo}#${i.number}`, text: `- ${issueName(i)}: needs a person (needs-human) · ${i.url}` } });
+    waiting.push({ old: false, ageMs: 0, line: { key: `nh:${i.repo}#${i.number}`, text: `- ${issueName(i)}: needs a person (needs-human)${i.private ? "" : ` · ${i.url}`}` } });
   }
   let privateWaiting = 0;
   for (const c of cards) {
@@ -8594,7 +8618,7 @@ export function buildStandup(input: StandupInput): StandupResult {
     const k = c.repo && c.issue ? `${c.repo}#${c.issue}` : `card:${c.id}`;
     if (blockedKeys.has(k)) continue;
     blockedKeys.add(k);
-    const reason = c.buildReason ? clean(c.buildReason, 80) : "no reason written";
+    const reason = c.private ? "reason kept in its own thread" : c.buildReason ? clean(c.buildReason, 80) : "no reason written";
     const name = c.private ? "A private card's build" : c.issue ? `${repoName(c.repo ?? "")} #${c.issue} ${clean(c.title)}`.trim() : clean(c.title);
     blocked.push({ key: k, text: `- ${name}: builder ${c.buildState}, ${reason}` });
   }
@@ -8604,7 +8628,8 @@ export function buildStandup(input: StandupInput): StandupResult {
     if (blockedKeys.has(k)) continue;
     blockedKeys.add(k);
     const m = i.body.match(BLOCK_REASON);
-    blocked.push({ key: k, text: `- ${issueName(i)}: ${m ? clean(m[1], 80) : "no reason written"} · ${i.url}` });
+    const why = m ? clean(m[1], 80) : "no reason written";
+    blocked.push({ key: k, text: i.private ? `- ${issueName(i)}: reason kept in its own thread` : `- ${issueName(i)}: ${why} · ${i.url}` });
   }
 
   // 3. In progress, stale work, and each agent's state
@@ -8628,14 +8653,13 @@ export function buildStandup(input: StandupInput): StandupResult {
     if (blockedKeys.has(k) || pullForIssue(i.repo, i.number)) { bump(agent, "waiting"); continue; }
     bump(agent, "working");
     const card = cardFor(i.repo, i.number);
-    const isPrivate = !!card?.private;
     const missing: string[] = [];
     if (i.updatedAt && now - i.updatedAt >= STALE_MS) missing.push(`no news for ${age(now - i.updatedAt)}`);
     if (!NEXT_STEP.test(i.body)) missing.push("no next step written");
     if (i.dueAt && i.dueAt < now) missing.push(`past its date (${centralDay(i.dueAt)})`);
-    const name = isPrivate ? `${repoName(i.repo)} #${i.number} (private card)` : issueName(i);
+    const name = issueName(i);
     const howLong = i.createdAt ? `, open ${age(now - i.createdAt)}` : "";
-    progress.push({ key: k, text: `- ${agent}: ${name}${howLong}${missing.length ? ` · ⚠ ${missing.join(", ")}` : ""}` });
+    progress.push({ key: k + (missing.length ? "!" : ""), text: `- ${agent}: ${name}${howLong}${missing.length ? ` · ⚠ ${missing.join(", ")}` : ""}` });
     if (missing.length && card?.spaceId && card.rootId) {
       notes.push({
         key: k, spaceId: card.spaceId, rootId: card.rootId,
@@ -8653,39 +8677,40 @@ export function buildStandup(input: StandupInput): StandupResult {
     .map((p) => ({ key: `pr:${p.repo}#${p.number}`, text: `- ${repoName(p.repo)} #${p.number} ${clean(p.title)} · ${p.url}` }));
 
   const fingerprint = JSON.stringify([
-    waiting.map((w) => w.line.key).sort(), blocked.map((b) => b.key).sort(), progress.map((p) => p.key).sort(), done.map((d) => d.key).sort(),
+    waiting.map((w) => w.line.key + (w.old ? "!" : "")).sort(), blocked.map((b) => b.key).sort(), progress.map((p) => p.key).sort(), done.map((d) => d.key).sort(),
     privateWaiting, pullsKnown, issuesKnown,
   ]);
 
   const head = `🧭 **Morning standup — ${input.dateLabel}**`;
   const nothing = !waiting.length && !privateWaiting && !blocked.length && !progress.length && !done.length;
   if (nothing && pullsKnown && issuesKnown) {
-    return { text: `${head}: nothing changed since yesterday.`, notes: [], fingerprint, empty: true };
+    return { text: `${head}: nothing changed since yesterday.`, notes: [], fingerprint, empty: true, waiting: 0 };
   }
 
+  // Every section keeps its title and its count. The lines left over are shared out, the first sections first.
+  const known = pullsKnown && issuesKnown;
+  const sections: { title: string; lines: string[]; unknown: boolean }[] = [
+    { title: "Waiting for Connor", unknown: !known, lines: [...waiting.map((w) => w.line.text), ...(privateWaiting ? [`- ${privateWaiting} private card${privateWaiting === 1 ? "" : "s"} waiting (not named here)`] : [])] },
+    { title: "Blocked", unknown: !known, lines: blocked.map((l) => l.text) },
+    { title: "In progress", unknown: !issuesKnown, lines: progress.map((l) => l.text) },
+    { title: "Done since the last standup", unknown: !pullsKnown, lines: done.map((l) => l.text) },
+  ];
+  const agentsLine = agents.length && issuesKnown ? 1 : 0;
+  let room = STANDUP_MAX_LINES - 1 - sections.length - agentsLine;
+  const show = sections.map(() => 0);
+  for (let moved = true; moved && room > 0;) {
+    moved = false;
+    for (const [i, sec] of sections.entries()) if (room > 0 && !sec.unknown && show[i]! < sec.lines.length) { show[i]!++; room--; moved = true; }
+  }
   const body: string[] = [];
-  const section = (title: string, lines: Line[], unknown: boolean, extra: string[] = []) => {
-    if (unknown) { body.push(`**${title}:** unknown (GitHub could not be read)`); return; }
-    if (!lines.length && !extra.length) { body.push(`**${title}:** none`); return; }
-    body.push(`**${title}** (${lines.length + extra.length})`);
-    for (const l of lines) body.push(l.text);
-    body.push(...extra);
-  };
-  section("Waiting for Connor", waiting.map((w) => w.line), !pullsKnown || !issuesKnown,
-    privateWaiting ? [`- ${privateWaiting} private card${privateWaiting === 1 ? "" : "s"} waiting (not named here)`] : []);
-  section("Blocked", blocked, !pullsKnown);
-  section("In progress", progress, !issuesKnown, agents.length && issuesKnown ? [`- Agents: ${agents.join(" · ")}`] : []);
-  section("Done since the last standup", done, !pullsKnown);
-
-  const all = [head, ...body];
-  let text: string;
-  if (all.length <= STANDUP_MAX_LINES) text = all.join("\n");
-  else {
-    const kept = all.slice(0, STANDUP_MAX_LINES);
-    const dropped = all.length - STANDUP_MAX_LINES;
-    text = [...kept, `… and ${dropped} more · [board](${input.boardUrl})`].join("\n");
+  let hidden = 0;
+  for (const [i, sec] of sections.entries()) {
+    body.push(sec.unknown ? `**${sec.title}:** unknown (GitHub could not be read)` : sec.lines.length ? `**${sec.title}** (${sec.lines.length})` : `**${sec.title}:** none`);
+    if (!sec.unknown) { body.push(...sec.lines.slice(0, show[i])); hidden += sec.lines.length - show[i]!; }
   }
-  return { text, notes, fingerprint, empty: false };
+  if (agentsLine) body.push(`Agents: ${agents.join(" · ")}`);
+  const text = [head, ...body, ...(hidden ? [`… and ${hidden} more · [board](${input.boardUrl})`] : [])].join("\n");
+  return { text, notes, fingerprint, empty: false, waiting: known ? waiting.length + privateWaiting : null };
 }
 HARBOR_EOF
 cat > src/inbox.ts <<'HARBOR_EOF'

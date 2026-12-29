@@ -36,7 +36,8 @@ describe("standup message", () => {
     assert.ok(order.every((i) => i >= 0), t);
     assert.deepEqual([...order].sort((a, b) => a - b), order);
     assert.match(t, /PR harbor-edge #1/);
-    assert.match(t, /needs-human/);
+    assert.match(t, /Waiting for Connor\*\* \(2\)/);
+    assert.match(t, /and 1 more/);
     assert.match(t, /checks failure/);
     assert.match(t, /grok: harbor-edge #10/);
     assert.match(t, /Done since the last standup/);
@@ -120,6 +121,30 @@ describe("standup message", () => {
     const lines = buildStandup(input({ pulls })).text.split("\n");
     assert.equal(lines.length, 11);
     assert.match(lines[10]!, /^… and \d+ more · \[board\]\(https:\/\/x\.dev\/harbor\/\)$/);
+  });
+
+  test("a long waiting list never pushes out the other sections", () => {
+    const t = buildStandup(input({
+      pulls: [...Array.from({ length: 20 }, (_, i) => pull({ number: 100 + i })), pull({ number: 200, state: "merged", mergedAt: NOW - H })],
+      issues: [issue({ number: 10 }), issue({ number: 11, labels: ["blocked"] })],
+    })).text;
+    for (const want of [/Waiting for Connor\*\* \(20\)/, /Blocked\*\* \(1\)/, /#11/, /#10/, /Done since the last standup\*\* \(1\)/, /#200/]) assert.match(t, want);
+    assert.ok(t.split("\n").length <= 11);
+  });
+
+  test("a private card's issue is never named, whatever its label", () => {
+    const t = buildStandup(input({
+      issues: [issue({ number: 20, title: "Secret A", labels: ["needs-human"] }), issue({ number: 21, title: "Secret B", labels: ["blocked"], body: "blocked by: Secret C" }), issue({ number: 22, title: "Secret D", private: true })],
+      cards: [card({ id: "a", private: true, status: "promoted", issue: 20, repo: "o/harbor-edge" }), card({ id: "b", private: true, status: "promoted", issue: 21, repo: "o/harbor-edge", buildState: "blocked", buildReason: "Secret E" })],
+    })).text;
+    assert.doesNotMatch(t, /Secret/);
+    assert.match(t, /#20 \(private card\): needs a person/);
+  });
+
+  test("checks still running shows the pull request, and a GOAL's open boxes count as a next step", () => {
+    const t = buildStandup(input({ pulls: [pull({ number: 1, checks: "pending" })], issues: [issue({ number: 2, body: "## Acceptance\n- [ ] it works" })] })).text;
+    assert.match(t, /#1 .*checks running/);
+    assert.doesNotMatch(t, /no next step/);
   });
 
   test("odd characters in titles stay on one line and make no mention or link", () => {
@@ -236,11 +261,53 @@ describe("morning standup in intake", () => {
     assert.match(body, /#7 Old review: in review 49h/);
   });
 
+  test("finished private work and builds asked for in a private Space are not named under Done", async () => {
+    const merged = (number: number, body: string) => ({ number, title: "Hidden " + number, html_url: "https://github.com/o/harbor-edge/pull/" + number, state: "closed", merged_at: new Date(NOW - H).toISOString(), created_at: new Date(NOW - D).toISOString(), body });
+    const t = setup({ pulls: [merged(1, "Closes #30"), merged(2, "Closes #99 and closes #31"), merged(3, "Closes #32")], items: [{ id: "p", title: "x", status: "shipped", created_at: NOW, origin_space: "mine", issue: 30, issue_repo: "o/harbor-edge" }] });
+    t.exec("INSERT INTO hub (id, repo, issue, space_id) VALUES ('h1','o/harbor-edge',31,'mine')");
+    t.exec("INSERT INTO hub (id, repo, issue, space_id) VALUES ('h2','o/harbor-edge',32,'team')");
+    await t.b.morningStandup(NOW);
+    const body = t.posts()[0]!.body.body as string;
+    assert.doesNotMatch(body, /Hidden 1|Hidden 2/);
+    assert.match(body, /Hidden 3/);
+  });
+
+  test("a failed post is not repeated that day, and tomorrow still covers what was missed", async () => {
+    const t = setup({ pulls: [{ number: 4, title: "Merged early", html_url: "u", state: "closed", merged_at: new Date(NOW - H).toISOString(), created_at: new Date(NOW - D).toISOString() }] });
+    const ok = t.b.harbor;
+    t.b.harbor = async (m: string, p: string, b?: unknown) => { if (m === "POST") throw new Error("502"); return ok(m, p, b); };
+    await assert.rejects(t.b.morningStandup(NOW));
+    t.b.harbor = ok;
+    await t.b.morningStandup(NOW + H);
+    assert.equal(t.posts().length, 0);
+    await t.b.morningStandup(NOW + D);
+    assert.match(t.posts()[0]!.body.body, /Merged early/);
+  });
+
+  test("an intake run at night leaves the morning's standup alone", async () => {
+    const real = Date.now;
+    try {
+      const t = setup();
+      Date.now = () => Date.parse("2026-12-28T06:30:00Z"); // 0:30 Central
+      t.kv.set("jobs", ["daily"]);
+      await t.b.alarm();
+      assert.equal(t.posts().length, 0);
+      Date.now = () => NOW;
+      t.kv.set("jobs", ["daily"]);
+      await t.b.alarm();
+      assert.equal(t.posts().length, 1);
+    } finally { Date.now = real; }
+  });
+
   test("the daily job posts the standup even when intake found no links", async () => {
-    const t = setup();
-    await t.kv.set("jobs", ["daily"]);
-    await t.b.alarm();
-    assert.equal(t.posts().length, 1);
+    const real = Date.now;
+    Date.now = () => NOW;
+    try {
+      const t = setup();
+      t.kv.set("jobs", ["daily"]);
+      await t.b.alarm();
+      assert.equal(t.posts().length, 1);
+    } finally { Date.now = real; }
   });
 
   test("the same records the next day say nothing changed", async () => {
@@ -249,6 +316,9 @@ describe("morning standup in intake", () => {
     await t.b.morningStandup(NOW);
     await t.b.morningStandup(NOW + D);
     assert.equal(t.posts().length, 2);
-    assert.match(t.posts()[1]!.body.body, /nothing changed since yesterday/);
+    assert.match(t.posts()[1]!.body.body, /nothing changed since yesterday.*Still waiting for Connor: 1/);
+    // Two days in review is a change: it comes back by name, with its age.
+    await t.b.morningStandup(NOW + 2 * D);
+    assert.match(t.posts()[2]!.body.body, /#7 Review: .*2 days or more/);
   });
 });

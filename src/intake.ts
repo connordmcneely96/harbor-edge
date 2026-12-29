@@ -48,7 +48,7 @@
  */
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
 import { ensurePullCounts, readPullCounts, recordMainMerges, recordPullList, recordPullWebhook, readPullGaps, renderStandup, savePullGaps } from "./pull-counts";
-import { buildStandup, centralDateLabel, centralDay, inClaimOrder, type StandupCard, type StandupIssue, type StandupPull } from "./standup";
+import { buildStandup, centralDateLabel, centralDay, centralHour, inClaimOrder, type StandupCard, type StandupIssue, type StandupPull } from "./standup";
 import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
@@ -606,7 +606,8 @@ export class IntakeBrain extends DurableObject<Env> {
       if (errors.length) await this.alert({ level: "high", title: `Harbor ${job} job had ${errors.length} error(s)`, body: errors.slice(0, 4).map((l) => `- ${l.slice(0, 200)}`).join("\n") });
       await this.ctx.storage.put(job === "weekly" ? "lastSprint" : "lastRun", { at: new Date(started).toISOString(), ms: Date.now() - started, log: log.slice(-40) });
       // #250: one morning standup in #team after the daily job, even when intake found no links.
-      if (job === "daily") await this.morningStandup().catch((err) => console.error(JSON.stringify({ msg: "morning standup failed", error: String(err).slice(0, 200) })));
+      // An intake started by hand in the middle of the night doesn't use up the day's standup.
+      if (job === "daily" && centralHour(Date.now()) >= 5) await this.morningStandup().catch((err) => console.error(JSON.stringify({ msg: "morning standup failed", error: String(err).slice(0, 200) })));
       // A run started from chat reports back in that thread, so "no cards" always comes with a reason.
       const reply = job === "daily" ? await this.ctx.storage.get<{ spaceId: string; rootId: string }>("runReply") : undefined;
       if (reply) {
@@ -2972,7 +2973,14 @@ export class IntakeBrain extends DurableObject<Env> {
         buildState: b?.state ?? null, buildReason: b?.reason ?? null,
       };
     });
-    const privateIssue = (repo: string, n: number | null) => n != null && cards.some((c) => c.private && c.issue === n && (c.repo ?? repo) === repo);
+    // Private work stays unnamed at every stage: finished cards too, and builds asked for by @mention in a private Space.
+    const privateKeys = new Set<string>();
+    for (const r of sql.exec("SELECT issue, issue_repo, target_repo FROM items WHERE origin_space IS NOT NULL AND issue IS NOT NULL").toArray()) privateKeys.add((r.issue_repo ?? r.target_repo ?? this.repo()) + "#" + r.issue);
+    const spaces = await this.harbor("GET", "/v1/spaces").then((x) => (x as { spaces?: { id: string; name: string; kind: string }[] }).spaces ?? null, () => null);
+    const shared = new Set((spaces ?? []).filter((x) => x.kind !== "direct" && !this.privateSpaceNames().includes(squash(x.name))).map((x) => x.id));
+    for (const r of sql.exec("SELECT repo, issue, space_id FROM hub WHERE issue IS NOT NULL").toArray()) if (!shared.has(String(r.space_id))) privateKeys.add(r.repo + "#" + r.issue);
+    const privatePulls = new Set(sql.exec("SELECT p.repo, p.pr FROM pulls p JOIN items i ON i.id = p.item_id WHERE i.origin_space IS NOT NULL").toArray().map((r) => r.repo + "#" + r.pr));
+    const privateIssue = (repo: string, n: number | null) => n != null && privateKeys.has(repo + "#" + n);
     const checksOf = new Map<string, string>();
     for (const p of sql.exec("SELECT repo, pr, checks FROM pulls").toArray()) {
       const w = String(p.checks ?? "").split(":").pop() ?? "";
@@ -2994,6 +3002,7 @@ export class IntakeBrain extends DurableObject<Env> {
         issues.push({
           repo, number: i.number, title: String(i.title ?? ""), url: String(i.html_url ?? ""), labels,
           createdAt: ms(i.created_at), updatedAt: ms(i.updated_at), dueAt: ms(i.milestone?.due_on), body: String(i.body ?? ""),
+          private: privateIssue(repo, i.number),
           assignees: (Array.isArray(i.assignees) ? i.assignees : []).map((a: { login?: unknown }) => String(a?.login ?? "")).filter(Boolean),
         });
       }
@@ -3001,16 +3010,14 @@ export class IntakeBrain extends DurableObject<Env> {
       if (!Array.isArray(prs)) pulls = null;
       else if (pulls) for (const p of prs) {
         if (!p || typeof p.number !== "number") continue;
-        let issue = linked.get(repo + "#" + p.number) ?? null;
-        if (issue == null) {
-          const m = String(p.body ?? "").match(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)/i) ?? String(p.head?.ref ?? "").match(/issue-(\d+)/);
-          if (m) issue = Number(m[1]);
-        }
+        // A pull request can close more than one issue (the train issue and the hub issue that carried the patch).
+        const closes = [...String(p.body ?? "").matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)/gi), ...String(p.head?.ref ?? "").matchAll(/issue-(\d+)/g)].map((m) => Number(m[1]));
+        const issue = linked.get(repo + "#" + p.number) ?? closes[0] ?? null;
         pulls.push({
           repo, number: p.number, title: String(p.title ?? ""), url: String(p.html_url ?? ""), draft: !!p.draft,
           state: p.merged_at ? "merged" : p.state === "open" ? "open" : "closed",
           createdAt: ms(p.created_at), mergedAt: ms(p.merged_at), checks: checksOf.get(repo + "#" + p.number) ?? null,
-          issue, private: privateIssue(repo, issue),
+          issue, private: privatePulls.has(repo + "#" + p.number) || [issue, ...closes].some((n) => privateIssue(repo, n)),
         });
       }
     }
@@ -3020,7 +3027,8 @@ export class IntakeBrain extends DurableObject<Env> {
     const label = centralDateLabel(now);
     const result = buildStandup({ now, since: prev?.at ?? null, pulls, issues, cards, boardUrl: this.webUrl().replace(/\/$/, "") + "/harbor/", dateLabel: label });
     let text = result.text;
-    if (!result.empty && prev?.fingerprint && prev.fingerprint === result.fingerprint) text = "🧭 **Morning standup — " + label + "**: nothing changed since yesterday.";
+    if (!result.empty && prev?.fingerprint && prev.fingerprint === result.fingerprint)
+      text = "🧭 **Morning standup — " + label + "**: nothing changed since yesterday." + (result.waiting ? " Still waiting for Connor: " + result.waiting + " · [board](" + this.webUrl().replace(/\/$/, "") + "/harbor/)" : "");
 
     // Claim the day before posting: two runs at once, or a restart after the post, never post a second.
     let claimed = false;
@@ -3031,8 +3039,14 @@ export class IntakeBrain extends DurableObject<Env> {
       claimed = true;
     }));
     if (!claimed) return;
-    const spaceId = await this.digestSpace();
-    await this.harbor("POST", "/v1/spaces/" + spaceId + "/messages", { body: text, actingMode: "direct" });
+    try {
+      const spaceId = await this.digestSpace();
+      await this.harbor("POST", "/v1/spaces/" + spaceId + "/messages", { body: text, actingMode: "direct" });
+    } catch (err) {
+      // Not said, so tomorrow's standup must still cover it. The day stays claimed: it may have gone through.
+      await this.ctx.storage.put("standup:last", { day, at: prev?.at ?? now - 86_400_000, fingerprint: prev?.fingerprint });
+      throw err;
+    }
 
     // Stale work: tell the owning task in its own thread, once per task a day, with no mention (so no extra wake).
     for (const n of result.notes) {
