@@ -28,7 +28,7 @@ export function createCompose({ api, apex, sheet }) {
     return (known = { agents: agentsOf(m.members), spaces: s.spaces ?? [] });
   }
   return {
-    async open(text = "") {
+    async open(text = "", name = "") { // name: the agent to ask, when a person tapped one
       let draft = ""; try { draft = localStorage.getItem(DRAFT) ?? ""; } catch { /* storage off */ }
       const box = el("form", "compose"), area = el("textarea"), kinds = el("div", "chips"), say = el("p", "hint"), send = el("button", "btn-signal", "Save the idea");
       area.rows = 5; area.maxLength = 8000; area.placeholder = "An idea, a link, a question…"; area.setAttribute("aria-label", "What is it?"); area.value = text ? [draft, text].filter(Boolean).join("\n\n") : draft;
@@ -59,6 +59,7 @@ export function createCompose({ api, apex, sheet }) {
       box.append(area, kinds, say, send); draw();
       sheet.open("New", box); area.focus();
       info = await people(); if (!info) { say.textContent = "Can't read your team. Check the connection, or sign in through Rowboat."; return; }
+      if (name) { to = info.agents.find((a) => new RegExp(`\\b${name}\\b`, "i").test(a.displayName))?.id ?? null; draw(); if (!to) say.textContent = `${name} isn't a member of your team yet. Add it under Agents.`; return; }
       draw();
     },
   };

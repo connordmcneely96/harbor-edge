@@ -9,6 +9,7 @@ import { createFiles, parseFilesHash } from "./files.js";
 import { renderStation } from "./station.js";
 import { createCatalog } from "./catalog.js";
 import { createSprints } from "./sprints.js";
+import { createAgents } from "./agents.js";
 import { percent, renderProgress } from "./progress.js";
 import { createSheet } from "./sheet.js";
 import { openFind } from "./find.js";
@@ -306,14 +307,14 @@ function wireBoard() {
 
 // ── Harbor shell (638O): Bridge is native; the other tabs show Rowboat's own screens in the frame. ──────────
 export const TABS = ["bridge", "builds", "spaces", "activity", "agents", "browse"];
-const NATIVE = { bridge: "app", builds: "builds", chat: "chat", files: "files", catalog: "catalog", sprints: "sprints" };
-let chat = null, files = null, catalog = null, sprints = null, lastChat = null, sheet = null, deck = null, compose = null;
+const NATIVE = { bridge: "app", builds: "builds", chat: "chat", files: "files", catalog: "catalog", sprints: "sprints", agents: "agents" };
+let agents = null, chat = null, files = null, catalog = null, sprints = null, lastChat = null, sheet = null, deck = null, compose = null;
 
 /** "#/activity" → { tab, path }. Only paths inside this org are ever framed; anything else falls back to the Bridge. */
 export function resolveRoute(hash, org) {
   const h = (hash || "").replace(/^#/, "");
   const base = `/${org}`;
-  const tabPath = { spaces: base, activity: `${base}/activity`, agents: `${base}/agents`, browse: `${base}/browse` };
+  const tabPath = { spaces: base, activity: `${base}/activity`, browse: `${base}/browse` };
   const m = h.match(/^\/r(\/.*)$/);
   if (m && org) {
     const path = m[1];
@@ -323,7 +324,7 @@ export function resolveRoute(hash, org) {
     return { tab: "bridge", path: null };
   }
   const tab = h.replace(/^\//, "") || "bridge";
-  if (tab === "builds") return { tab, path: null };
+  if (tab === "builds" || tab === "agents") return { tab, path: null }; // Rowboat's own agents page is #/r/<org>/agents
   if (tab !== "bridge" && TABS.includes(tab) && org) return { tab, path: tabPath[tab] };
   return { tab: "bridge", path: null };
 }
@@ -364,12 +365,13 @@ function route() {
   }
   if (catalog) { if (catalogView) { catalog.open(); } else catalog.close(); }
   if (sprints) { if (sprintsView) { sprints.open(); } else sprints.close(); }
+  const own = NATIVE[tab] && !path; // a Rowboat page can share a tab with a screen of ours
+  if (agents) { if (tab === "agents" && own) agents.open(); else agents.close(); }
   const lit = tab === "catalog" ? "agents" : tab === "sprints" ? "builds" : tab; // opened from Agents and Builds: no tabs of their own
-  $("catalog-link").hidden = tab !== "agents";
   for (const a of document.querySelectorAll(".tabs a")) { if (a.dataset.tab === lit) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); }
   const frame = $("frame");
-  for (const [t, id] of Object.entries(NATIVE)) $(id).hidden = t !== tab;
-  if (NATIVE[tab]) { frame.hidden = true; if (tab !== "chat" && tab !== "files" && tab !== "catalog" && tab !== "sprints") load(); return; }
+  for (const [t, id] of Object.entries(NATIVE)) $(id).hidden = t !== tab || !own;
+  if (own) { frame.hidden = true; if (tab === "bridge" || tab === "builds") load(); return; }
   if (frame.dataset.path !== path) { $("loadbar").hidden = false; frame.src = path; frame.dataset.path = path; }
   frame.hidden = false;
 }
@@ -389,6 +391,7 @@ function retap(e) {
   if (!a || a.getAttribute("aria-current") !== "page" || location.hash === "#/catalog" || location.hash === "#/sprints") return;
   e.preventDefault();
   const tab = a.dataset.tab;
+  if (tab === "agents" && location.hash !== "#/agents") { location.hash = "#/agents"; return; }
   if (NATIVE[tab]) { scrollTo({ top: 0, behavior: "smooth" }); if (tab === "builds") $("board").scrollTo({ left: 0, behavior: "smooth" }); return; }
   const frame = $("frame"); const { path } = resolveRoute(`#/${tab}`, CFG.org);
   if (path) { $("loadbar").hidden = false; frame.src = path; frame.dataset.path = path; }
@@ -473,7 +476,8 @@ if (typeof document !== "undefined" && document.getElementById("app")) {
     const door = { api: CFG.api, apex: CFG.apex, org: CFG.org, sheet };
     deck = createDeck({ ...door, done: () => { if (bridge) render(bridge, shown); setTimeout(load, 1500); } });
     compose = createCompose(door);
-    const settings = createSettings({ ...door, info: { org: CFG.org, you: () => bridge?.you, themed: () => scene?.wake() } }), pull = createPull(door);
+    agents = createAgents({ ...door, $, ask: (name) => compose.open("", name) }); agents.init(); $("agents-manage").href = `#/r/${CFG.org}/agents`;
+    const settings = createSettings({ ...door, info: { org: CFG.org, you: () => bridge?.you, id: () => bridge?.youId, themed: () => scene?.wake() } }), pull = createPull(door);
     $("settings-open").addEventListener("click", () => settings.open());
     for (const b of document.querySelectorAll("[data-new]")) b.addEventListener("click", () => compose.open());
     // A card opens in the deck; a pull request opens in the reader. Anything else, and any modified click, goes where it says.

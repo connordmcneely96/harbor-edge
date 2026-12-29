@@ -103,6 +103,13 @@ The top of the Bridge is the brand drawn from live numbers (`scene.js`). It is t
 - Nothing typed is lost: a draft stays until it is sent, and a failure says so and keeps the text.
 - Merging stays on GitHub.
 
+## Watching work
+
+- The Agents screen shows a run's own checklist, in its own words. No percentages, no guessed time left.
+- An agent is working, asked, no answer, ready, or on its own (Harbor can't see it). "Ready" only means Harbor knows of nothing wrong.
+- When Harbor can't see something, it says which side it can't see.
+- Stopping a run takes two taps. Lists refresh by themselves; a half-typed message is never cleared by it.
+
 ## Day
 
 - Same shapes, the kit's Day colours. The harbor picture keeps its night sky in both looks, and its text stays light.

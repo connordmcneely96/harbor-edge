@@ -60,6 +60,11 @@ export function createSettings({ api, apex, sheet, info }) {
       box.append(links);
       const v = el("p", "hint", "Version: reading…"); box.append(v);
       caches?.keys?.().then((k) => { const b = k.find((x) => x.startsWith("harbor-")); v.textContent = `${info.you() ? `Signed in as ${info.you()}. ` : ""}Version ${b ? b.slice(7) : "not kept on this phone yet"}.`; }).catch(() => { v.textContent = ""; });
+      if (info.id?.()) { // names can be changed; this can't. It is an address, not a key.
+        const copy = el("button", "btn-ghost", "Copy"), id = el("span", "", info.id()); copy.type = "button";
+        copy.addEventListener("click", () => { navigator.clipboard?.writeText(info.id()).then(() => { copy.textContent = "Copied"; buzz(8); }).catch(() => { copy.textContent = "Press and hold the ID"; }); });
+        links.before(row("Your member ID", id, copy));
+      }
       sheet.open("Settings", box);
     },
   };

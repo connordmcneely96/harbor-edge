@@ -121,7 +121,8 @@ describe("Harbor shell routes (638O)", () => {
     assert.deepEqual(resolveRoute("", "lld-team"), { tab: "bridge", path: null });
     assert.deepEqual(resolveRoute("#/spaces", "lld-team"), { tab: "spaces", path: "/lld-team" });
     assert.deepEqual(resolveRoute("#/activity", "lld-team"), { tab: "activity", path: "/lld-team/activity" });
-    assert.deepEqual(resolveRoute("#/agents", "lld-team"), { tab: "agents", path: "/lld-team/agents" });
+    assert.deepEqual(resolveRoute("#/agents", "lld-team"), { tab: "agents", path: null }, "our own screen since 302");
+    assert.deepEqual(resolveRoute("#/r/lld-team/agents", "lld-team"), { tab: "agents", path: "/lld-team/agents" }, "Rowboat's page still opens");
   });
   test("a thread link opens inside Harbor under Spaces", () => {
     assert.deepEqual(resolveRoute("#/r/lld-team/s/sp/t/rt", "lld-team"), { tab: "spaces", path: "/lld-team/s/sp/t/rt" });
@@ -617,7 +618,8 @@ describe("Tool catalog screen (255)", () => {
     assert.equal((html.match(/data-tab="/g) || []).length, 5);
     assert.doesNotMatch(html, /data-tab="catalog"/);
     const css = readFileSync(new URL("../harbor-app/app.css", import.meta.url), "utf8");
-    assert.match(css, /\.catalog-link\{[^}]*min-height:44px/);
+    assert.match(html, /<a class="app-link" href="#\/catalog">/); // a row on the Agents screen since 302
+    assert.match(css, /\.app-link\{[^}]*min-height:60px/);
     assert.match(css, /\.catalog-search\{[^}]*min-height:44px/);
   });
   test("switches: big tap targets, a busy state, one send at a time, POST with JSON, MCP servers only", () => {
