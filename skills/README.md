@@ -13,6 +13,7 @@ One folder every agent reads: Claude Code, Codex, Gemini, Jules, Cursor, and Har
 | [`harbor-decide`](harbor-decide/SKILL.md) | Card → spec → approve → build: what a person taps vs what an agent may do |
 | [`harbor-ui`](harbor-ui/SKILL.md) | Changing `harbor-app/` or `web-theme/`: the steps, Google's web guides and the review rules |
 | [`mcp-allowlist`](mcp-allowlist/SKILL.md) | Calling tools through Harbor's MCP allowlist only (`MCP_SERVERS`, `src/mcp.ts`) |
+| [`spells`](spells/SKILL.md) | Writing a spec: borrow the wording of issues that merged clean, and name them (`scripts/spells.mjs`) |
 
 ## Vendored packs (Claude path)
 

@@ -2340,8 +2340,8 @@ export class IntakeBrain extends DurableObject<Env> {
       const repo = pickRepo(inv.options?.repo, repos);
       if (!repo) continue;
       // Same lane limit as intake builds; over it, the mention waits pending and is tried again.
-      const open = (await this.gh("GET", `/repos/${repo}/issues?state=open&labels=${HUB_LABEL}&per_page=50`).catch(() => [])) as { pull_request?: unknown }[];
-      if (open.filter((i) => !i.pull_request).length >= this.maxOpenPerLane()) { waiting = true; continue; }
+      // Only a build still being made holds a slot. Its issue stays open until the merge, and counting those held up every batch after two.
+      if (Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM hub WHERE repo = ? AND state = 'working'", repo).toArray()[0]?.n ?? 0) >= this.maxOpenPerLane()) { waiting = true; continue; }
       await call("POST", `/v1/agent/invocations/${inv.id}/ack`);
       const { spaceId, threadRootId } = inv.conversation;
       const say = (body: string) => call("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body, actingMode: "direct" });
