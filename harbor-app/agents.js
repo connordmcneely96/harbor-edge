@@ -57,6 +57,15 @@ function line(cls, { tag, tagClass, name, meta, run, href }) {
   x.append(el("span", `tag ${tagClass}`, tag), el("span", "title", name), m); li.append(x); return li;
 }
 
+/** Runs per agent this week (src/usage-week.ts): "7 runs, 5 merged" and "4 before". Nothing when there were none. */
+export function usageRows(usage) {
+  const n = (v, w) => `${v} ${w}${v === 1 ? "" : "s"}`;
+  return (Array.isArray(usage) ? usage : []).filter((u) => u && (u.runs > 0 || u.before > 0)).map((u) => ({
+    name: u.agent === "unknown" ? "Not on record" : `${u.agent[0].toUpperCase()}${u.agent.slice(1)}`,
+    text: `${n(u.runs, "run")}, ${u.merged} merged`, before: `${u.before} before`,
+  }));
+}
+
 export function createAgents({ api, apex, $, sheet, ask }) {
   let data = null, budget = null, open = false, timer = 0, busy = false, shown = null; // shown: the run in the sheet
   const send = async (path, body) => {
@@ -126,12 +135,15 @@ export function createAgents({ api, apex, $, sheet, ask }) {
     tries.replaceChildren(...d.tries.map((t) => line("", { tag: TRY[t.outcome]?.[0] ?? t.outcome, tagClass: TRY[t.outcome]?.[1] ?? "", name: t.title ?? `#${t.issue}`, meta: [`${t.agent[0].toUpperCase()}${t.agent.slice(1)}, #${t.issue}`, t.outcome === "worked" ? "" : t.why, `${span(Date.now() - t.at)} ago`] })));
     $("agents-tries-wrap").hidden = !d.tries.length;
     const rows = budgetRows(budget);
-    $("agents-budget").replaceChildren(...rows.map((b) => {
+    const budgetLis = rows.map((b) => {
       const li = line("", { tag: `${b.pct}%`, tagClass: b.level, name: b.name, meta: [b.text, b.calls] }), bar = el("div", "ticks budget");
       bar.setAttribute("role", "img"); bar.setAttribute("aria-label", `${b.pct} percent of the weekly budget used`);
       bar.style.setProperty("--used", `${b.bar}%`); li.firstChild.append(bar); return li;
-    }));
-    $("agents-budget-wrap").hidden = !rows.length;
+    });
+    const use = usageRows(d.usage);
+    const usageLis = use.map((u) => { const li = line("", { tag: "", tagClass: "", name: u.name, meta: [u.text] }); li.classList.add("usage"); li.firstChild.append(el("span", "usage-before", u.before)); return li; });
+    $("agents-budget").replaceChildren(...budgetLis, ...usageLis);
+    $("agents-budget-wrap").hidden = !rows.length && !use.length;
     $("agents-status").textContent = stale ? "Offline. This is how it stood when last read." : d.blind.length ? `Harbor can't read ${d.blind.join(" and ")} right now, so work there may be missing.` : "";
     const x = shown && find(shown.key); if (x) shown.paint(x); // the steps move; a half-typed follow-up stays
   }
