@@ -87,3 +87,9 @@ test("a restart replays the history to the same answer", () => {
   const h = [commit("abc1234"), dry, dry];
   assert.deepEqual(stop(h), stop(JSON.parse(JSON.stringify(h))));
 });
+
+test("a check failing now beats everything else on record", () => {
+  const run = (name: string, status: "pass" | "fail", at: number) => ({ kind: "run" as const, name, check: "test" as const, status, at });
+  const e = rankEvidence([run("a", "fail", 1), run("a", "pass", 2), run("b", "fail", 3), { kind: "review", reviewer: "grok", author: "claude", verdict: "approve" }]);
+  assert.equal(e.rank, "none"); assert.match(e.basis, /failing/);
+});

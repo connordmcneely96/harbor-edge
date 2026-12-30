@@ -62,21 +62,26 @@ export function rankEvidence(records: unknown, ctx: { allowed: readonly string[]
   for (const r of runs) latest.set(`${r.check}:${r.name}`, r);
   const label = (n: string) => plainWords(n).slice(0, RUN_NAME_MAX) || "a check";
 
+  const latestRuns = [...latest.values()];
+  const anyRed = latestRuns.some((r) => r.status === "fail");
+  if (anyRed) { // whatever else is on record, a result with a failing check is not proven
+    const red = latestRuns.find((r) => r.status === "fail")!;
+    return { rank: "none", basis: `"${label(red.name)}" is failing`, ref: red.ref };
+  }
+
   // 1. A test that failed before and passes now: a fail strictly earlier than the latest pass (equal times prove no order).
   for (const r of latest.values()) {
     if (r.check !== "test" || r.status !== "pass") continue;
     const red = runs.find((x) => x.check === "test" && x.name === r.name && x.status === "fail" && x.at < r.at);
     if (red) return { rank: "red-green", basis: `test "${label(r.name)}" failed, then passed`, ref: r.ref || red.ref };
   }
-  const latestRuns = [...latest.values()];
-  const anyRed = latestRuns.some((r) => r.status === "fail");
 
   // 2. Tests, types and a change inside the allowed files: all three, nothing failing now.
   const tests = latestRuns.filter((r) => r.check === "test"), types = latestRuns.filter((r) => r.check === "types");
   const diffs = records.filter((r): r is Extract<EvidenceRecord, { kind: "diff" }> => isObj(r) && r.kind === "diff");
   const allowed = Array.isArray(ctx?.allowed) ? ctx.allowed : [];
   const diff = diffs.find((d) => Array.isArray(d.files) && d.files.length > 0 && d.files.every((f) => inAllowed(f, allowed)));
-  if (!anyRed && tests.length && types.length && diff && diffs.every((d) => Array.isArray(d.files) && d.files.every((f) => inAllowed(f, allowed)))) {
+  if (tests.length && types.length && diff && diffs.every((d) => Array.isArray(d.files) && d.files.every((f) => inAllowed(f, allowed)))) {
     return { rank: "verified", basis: `tests and types pass, change inside the allowed files`, ref: tests[tests.length - 1]!.ref || safeLink(diff.ref) };
   }
 
@@ -89,7 +94,7 @@ export function rankEvidence(records: unknown, ctx: { allowed: readonly string[]
 
   // 4. No errors seen: a log with zero errors, and nothing failing.
   for (const r of records) {
-    if (isObj(r) && r.kind === "log" && r.errors === 0 && !anyRed) return { rank: "no-errors", basis: "no errors seen in the log", ref: safeLink(r.ref) };
+    if (isObj(r) && r.kind === "log" && r.errors === 0) return { rank: "no-errors", basis: "no errors seen in the log", ref: safeLink(r.ref) };
   }
   return none;
 }
