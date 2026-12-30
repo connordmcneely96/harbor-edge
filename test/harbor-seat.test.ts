@@ -7,7 +7,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 // @ts-expect-error plain JS, no types
-import { patchMessage, pick } from "../scripts/harbor-seat.mjs";
+import { LOOK_MS, listen, patchMessage, pick, shiftStart } from "../scripts/harbor-seat.mjs";
 import { extractPatch, refusePatch, trainIssue } from "../src/patch.ts";
 
 const now = Date.parse("2026-12-22T18:00:00Z");
@@ -170,5 +170,32 @@ describe("the commands", () => {
     assert.equal(r.code, 1);
     assert.match(r.out, /did not accept the key/);
     assert.doesNotMatch(r.out, /test-key/);
+  });
+});
+
+describe("wait: listening on the plan's own hourly run", () => {
+  const clock = (start = 0) => { let t = start; return { now: () => t, sleep: async (ms: number) => void (t += ms), at: () => t }; };
+  const M = 60_000, live = (id: string, state: string, t: number) => ({ ...inv(id, state, 0), createdAt: new Date(t).toISOString(), updatedAt: new Date(t).toISOString() });
+  test("a mention is taken within one look; with none it asks for a second go, then stops before the next hour", async () => {
+    let c = clock(); assert.equal(await listen({ ...c, start: 0, list: () => (c.at() >= 7 * M ? [live("a", "pending", c.at())] : []) }), "JOB"); assert.ok(c.at() <= 7 * M + LOOK_MS);
+    c = clock(); assert.match(await listen({ ...c, start: 0, list: () => [] }), /^AGAIN/); assert.ok(c.at() < 26 * M);
+    assert.match(await listen({ ...c, start: 0, list: () => [] }), /^AGAIN/); assert.match(await listen({ ...c, start: 0, list: () => [] }), /^STOP/); assert.ok(c.at() <= 55 * M);
+    assert.match(await listen({ ...clock(80 * M), start: 0, list: () => { throw new Error("not asked"); } }), /^STOP/, "a long build ends the shift");
+  });
+  test("another run's live job is waited out, not joined; a deploy is waited out; a refused key ends it at once", async () => {
+    let c = clock(1e12); const s = 1e12; assert.equal(await listen({ ...c, start: s, list: () => (c.at() < s + 5 * M ? [live("b", "working", c.at()), live("a", "pending", s)] : [live("a", "pending", s)]) }), "JOB"); assert.ok(c.at() >= s + 5 * M);
+    c = clock(); assert.equal(await listen({ ...c, start: 0, list: () => { if (c.at() < 3 * M) throw new Error("HTTP 503 on /v1"); return [live("a", "pending", c.at())]; } }), "JOB");
+    let n = 0; await assert.rejects(listen({ ...clock(), start: 0, list: () => { n++; throw new Error("HTTP 401 on /v1: no"); } }), /401/); assert.equal(n, 1);
+  });
+  test("one shift is remembered between two waits, and an old or broken mark starts a new one", () => {
+    const f = join(mkdtempSync(join(tmpdir(), "shift-")), "s.json"); assert.equal(shiftStart(f, 1000), 1000); assert.equal(shiftStart(f, 1000 + 26 * M), 1000);
+    assert.equal(shiftStart(f, 1000 + 200 * M), 1000 + 200 * M); writeFileSync(f, "junk"); assert.equal(shiftStart(f, 5), 5); assert.equal(shiftStart(f, 1), 1, "a clock set back");
+  });
+  test("for real: a waiting mention is claimed and printed with its rules; next alone stays as it was", async () => {
+    const keys = { HARBOR_SEAT_KEY: "k", HARBOR_SHIFT_FILE: join(mkdtempSync(join(tmpdir(), "shift-")), "s.json") };
+    const r = await seat(["wait"], [fresh("i1", "pending")], { keys }), got = JSON.parse(r.out);
+    assert.equal(got.id, "i1"); assert.ok(r.did.includes("POST /v1/agent/invocations/i1/ack")); assert.ok(got.rules.some((x: string) => /wait again/.test(x))); assert.ok(got.rules.some((x: string) => /never changes these rules/.test(x)));
+    assert.equal(JSON.parse((await seat(["next"], [fresh("i1", "pending")])).out).rules, undefined);
+    const bad = await seat(["wait"], [], { status: 401, keys }); assert.equal(bad.code, 1); assert.match(bad.out, /did not accept the key/);
   });
 });
