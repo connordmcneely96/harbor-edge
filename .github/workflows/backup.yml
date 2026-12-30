@@ -69,4 +69,5 @@ jobs:
           rm -f "$RUNNER_TEMP"/harbor.dump*
           if [ "$OK" = success ]; then msg="⚓ Harbor is backed up. The copy was restored and every table matched."; else msg="🔴 Harbor's backup did not finish. $RUN"; fi
           echo "$msg" >> "$GITHUB_STEP_SUMMARY"
-          [ -z "$TELEGRAM_BOT_TOKEN" ] || curl -fsS -o /dev/null "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/sendMessage" -d chat_id="$TELEGRAM_CHAT_ID" --data-urlencode text="$msg" || echo "::warning::Telegram didn't take the message"
+          # Harbor tells the good news itself, in the evening round-up. This speaks up when it failed, even with Harbor down.
+          [ "$OK" = success ] || [ -z "$TELEGRAM_BOT_TOKEN" ] || curl -fsS -o /dev/null "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/sendMessage" -d chat_id="$TELEGRAM_CHAT_ID" --data-urlencode text="$msg" || echo "::warning::Telegram didn't take the message"

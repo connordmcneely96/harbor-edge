@@ -7326,7 +7326,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const row: BackupDrill = { backupId: id, timestamp: Date.now(), status: ok ? "success" : "failure", details: ok ? "Restored into an empty database, every table matched" : "Did not finish" };
     await this.ctx.storage.put("backups", [row, ...list.filter((b) => b.backupId !== id)].slice(0, 24)); // a re-run replaces its own row
     await this.ctx.storage.delete("backup:late");
-    await this.alert({ level: ok ? "normal" : "high", title: ok ? "Harbor is backed up" : "Harbor's backup did not finish", body: ok ? "The copy was restored and every table matched." : "The last good copy is still there. Open the run to see where it stopped.", url: run.html_url ?? `https://github.com/${repo}/actions` }).catch(() => []);
+    await this.alert({ level: ok ? "normal" : "high", ...(ok ? { fyi: true as const } : {}), title: ok ? "Harbor is backed up" : "Harbor's backup did not finish", body: ok ? "The copy was restored and every table matched." : "The last good copy is still there. Open the run to see where it stopped.", url: run.html_url ?? `https://github.com/${repo}/actions` }).catch(() => []);
     return "ok";
   }
   private async backups(): Promise<BackupDrill[]> { return (await this.ctx.storage.get<BackupDrill[]>("backups")) ?? []; }
