@@ -75,6 +75,12 @@ export function createSettings({ api, apex, sheet, info }) {
         look.append(b);
       }
       box.append(row("Look", el("span", "", "Auto follows your phone's setting."), look));
+      const text = el("div", "seg"); text.setAttribute("role", "group"); text.setAttribute("aria-label", "Text size");
+      for (const [v, name] of [["", "Phone"], ["big", "Big"], ["biggest", "Biggest"]]) {
+        const b = el("button", "", name); b.type = "button"; b.setAttribute("aria-pressed", String((window.HARBOR_TEXT?.read() ?? "") === v));
+        b.addEventListener("click", () => { window.HARBOR_TEXT?.set(v); buzz(10); for (const x of text.children) x.setAttribute("aria-pressed", String(x === b)); }); text.append(b);
+      }
+      box.append(row("Text size", el("span", "", "Harbor follows your phone. Add to it here."), text));
 
       const links = el("div", "rows"), go = (text, href) => { const a = el("a", "find-row", text); a.href = href; a.addEventListener("click", () => sheet.close()); links.append(a); };
       go("Tool catalog", "#/catalog"); go("Rowboat's own settings and members", `#/r/${info.org}`); go("Rowboat classic", `/${info.org}?classic`);
