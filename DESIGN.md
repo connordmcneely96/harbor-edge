@@ -103,6 +103,11 @@ The top of the Bridge is the brand drawn from live numbers (`scene.js`). It is t
 - Nothing typed is lost: a draft stays until it is sent, and a failure says so and keeps the text.
 - Merge is offered only to people on the merge list, only when nothing blocks it, and takes two taps. The second button says what it will do. When it is blocked, say why and lead to GitHub.
 
+## Text size
+
+- Text sizes are in rem and the root size belongs to the phone. Never set a text size in pixels, or a fixed height on something that holds words.
+- Check a new screen at 200%: nothing cut off, nothing sideways. Labels in the tab bar stop growing at the width of a tab.
+
 ## Later
 
 - Putting a card off is one person's own. It decides nothing, hides it from nobody else, and leaves the count.
