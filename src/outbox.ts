@@ -24,6 +24,12 @@ export function outcomeOf(err: unknown): "refused" | "unknown" {
   const code = Number(/ → (\d{3})\b/.exec(String(err))?.[1]);
   return code >= 400 && code < 500 && code !== 408 ? "refused" : "unknown";
 }
+/**
+ * GitHub said the key may not do this (403), and it is not a limit that passes by itself. On a pull request that nearly always
+ * means the key can read pull requests but not write on them, so a label, a comment or a note sent back never arrives.
+ */
+export const keyRefused = (err: unknown): boolean => / → 403\b/.test(String(err)) && !/rate limit|abuse|secondary/i.test(String(err));
+export const KEY_FIX = "On GitHub: Settings, Developer settings, Fine-grained tokens, open Harbor's token, set Pull requests to Read and write, then Update. No deploy is needed.";
 export class EffectUnknown extends Error {}
 
 /**
@@ -79,5 +85,5 @@ export function unsettled(sql: OutboxSql, now = Date.now()): { key: string; kind
 export function outboxLine(sql: OutboxSql, now = Date.now()): string {
   const n = (q: string, ...a: unknown[]) => Number(sql.exec(q, ...a).toArray()[0]?.n ?? 0), day = now - 86_400_000;
   const all = n("SELECT COUNT(*) AS n FROM effects WHERE at > ?", day), no = n("SELECT COUNT(*) AS n FROM effects WHERE at > ? AND state = 'refused'", day), lost = n("SELECT COUNT(*) AS n FROM effects WHERE at > ? AND state = 'unknown'", day);
-  return `Writes to GitHub: ${all} in a day, ${no} refused, ${lost} with no answer.${unsettled(sql, now).length ? ` ⚠ Not settled: ${unsettled(sql, now).slice(0, 3).map((u) => `${u.kind} on ${u.target}`).join(", ")}.` : ""}`;
+  return `Writes to GitHub: ${all} in a day, ${no} refused, ${lost} with no answer.${no ? ` Refused: ${sql.exec("SELECT kind, target, COUNT(*) AS n FROM effects WHERE at > ? AND state = 'refused' GROUP BY kind, target ORDER BY n DESC, target LIMIT 3", day).toArray().map((r) => `${r.kind} on ${r.target}${Number(r.n) > 1 ? ` (${r.n} times)` : ""}`).join(", ")}.` : ""}${unsettled(sql, now).length ? ` ⚠ Not settled: ${unsettled(sql, now).slice(0, 3).map((u) => `${u.kind} on ${u.target}`).join(", ")}.` : ""}`;
 }
