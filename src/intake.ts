@@ -82,6 +82,7 @@ import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId,
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 import { engineOf, extractPatch, refusePatch } from "./patch";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet } from "./later";
+import { fixComment, lookFirst, notesProblem, type FixNote } from "./fix";
 import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
 import { crewOf, heldBy, newestRuns, pullFor, runOf, sayComment, sayProblem, type GhComment, type GhIssue, type Run } from "./live";
 import { HUB_LABEL, HUB_RECHECK_MS, apiBillingOn, decideBilling, heartbeatDue, answerComment, hubBridgeLine, hubCapabilities, hubIssue, hubProgress, needsYou, hubRepos, isAdmin, pickRepo, type HubInvocation } from "./hub";
@@ -535,6 +536,8 @@ export class IntakeBrain extends DurableObject<Env> {
       }
       // Later (306): one row per person and card. told = the return was announced.
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS snoozes (member TEXT, item TEXT, until INTEGER, told INTEGER DEFAULT 0, PRIMARY KEY (member, item))`);
+      // A fix sent back (304): the last one per pull request. told = its answer was announced.
+      this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS fixes (repo TEXT, pr INTEGER, sha TEXT, at INTEGER, who TEXT, member TEXT, n INTEGER, told INTEGER DEFAULT 0, PRIMARY KEY (repo, pr))`);
       this.ctx.storage.sql.exec(`CREATE INDEX IF NOT EXISTS items_msg ON items(message_id)`);
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS prs (pr INTEGER PRIMARY KEY, item_id TEXT, url TEXT, state TEXT, checks TEXT, head TEXT, updated_at INTEGER)`);
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, at INTEGER)`);
@@ -3249,7 +3252,7 @@ export class IntakeBrain extends DurableObject<Env> {
   /** A pull request in a build repo, laid out for a phone (299). A private repo's code stays on GitHub: names and counts only. */
   async pullReview(repo: string, pr: number, memberId: string | null = null): Promise<Record<string, unknown> | null> {
     if (!this.buildRepos().includes(repo)) return null;
-    const p = (await this.gh("GET", `/repos/${repo}/pulls/${pr}`)) as { number: number; title: string; body?: string | null; state: string; draft?: boolean; merged?: boolean; mergeable?: boolean | null; html_url: string; user?: { login?: string }; additions: number; deletions: number; changed_files: number; created_at: string; head: { sha: string; ref: string }; base: { repo: { private: boolean } } };
+    const p = (await this.gh("GET", `/repos/${repo}/pulls/${pr}`)) as { number: number; title: string; body?: string | null; state: string; draft?: boolean; merged?: boolean; mergeable?: boolean | null; html_url: string; user?: { login?: string }; additions: number; deletions: number; changed_files: number; created_at: string; head: { sha: string; ref: string; repo?: { full_name?: string } | null }; base: { repo: { private: boolean } } };
     const secret = p.base.repo.private !== false;
     const [files, checks] = await Promise.all([
       this.gh("GET", `/repos/${repo}/pulls/${pr}/files?per_page=100`) as Promise<PullFile[]>,
@@ -3261,9 +3264,55 @@ export class IntakeBrain extends DurableObject<Env> {
       state: p.merged ? "merged" : p.state === "closed" ? "closed" : p.draft ? "draft" : "open", conflicts: p.mergeable === false && !p.merged,
       add: p.additions, del: p.deletions, files: p.changed_files, more: Math.max(0, p.changed_files - files.length), secret,
       checks: { word: checks ? checksWord(runs) : "unknown", runs: runs.map((r) => ({ name: r.name, state: r.status !== "completed" ? "running" : r.conclusion, url: r.html_url })) },
-      chapters: layOut(files, { secret }),
+      chapters: layOut(files, { secret }), first: lookFirst(files), sha: p.head.sha,
+      // Notes go to the builder on this pull request's own branch, so it must be open and come from this repo.
+      fix: { open: p.state === "open" && p.head.repo?.full_name?.toLowerCase() === repo.toLowerCase(), ...this.lastFix(repo, pr, p.head.sha) },
       ...(mayMerge(this.env.MERGE_MEMBERS, memberId) && p.state === "open" ? { merge: { sha: p.head.sha, block: mergeBlock(repo, p as unknown as MergePull, files, checks ? runs : null) } } : {}),
     };
+  }
+
+  /** The last notes sent on a pull request, and whether a newer commit has come since. */
+  private lastFix(repo: string, pr: number, sha: string): { sent: { at: number; who: string; n: number; answered: boolean } | null } {
+    const r = this.ctx.storage.sql.exec("SELECT sha, at, who, n FROM fixes WHERE repo = ? AND pr = ?", repo.toLowerCase(), pr).toArray()[0];
+    return { sent: r ? { at: Number(r.at), who: String(r.who), n: Number(r.n), answered: String(r.sha) !== sha } : null };
+  }
+  private fixing = new Set<string>();
+  /** Send a person's notes back to the builder (304). It writes one comment; the builder pushes to the same pull request and a person reads it again. */
+  async sendFix(repo: string, pr: number, sha: string, notes: FixNote[], memberId: string, who: string): Promise<{ status: number; ok: boolean; text: string }> {
+    if (!this.buildRepos().includes(repo)) return { status: 404, ok: false, text: "Harbor only writes in its own build repos." };
+    const paused = await this.paused();
+    if (paused) return { status: 409, ok: false, text: `Harbor is paused by ${paused.by}. Resume it first.` };
+    const key = `${repo.toLowerCase()}#${pr}`;
+    if (this.fixing.has(key)) return { status: 409, ok: false, text: "Your notes are on their way already." };
+    this.fixing.add(key);
+    let sent = false;
+    try {
+      const p = (await this.gh("GET", `/repos/${repo}/pulls/${pr}`)) as MergePull;
+      if (p.state !== "open") return { status: 409, ok: false, text: "That pull request is closed." };
+      if (p.head.repo?.full_name?.toLowerCase() !== repo.toLowerCase()) return { status: 409, ok: false, text: "It comes from outside this repo. Answer it on GitHub." };
+      if (p.head.sha !== sha) return { status: 409, ok: false, text: "It changed since you opened it. Open it again: your notes are kept." };
+      const had = this.ctx.storage.sql.exec("SELECT at FROM fixes WHERE repo = ? AND pr = ? AND sha = ?", repo.toLowerCase(), pr, sha).toArray()[0];
+      if (had && Date.now() - Number(had.at) < 60_000) return { status: 200, ok: true, text: "Already sent." }; // a retry after a lost answer
+      const files = (await this.gh("GET", `/repos/${repo}/pulls/${pr}/files?per_page=100`)) as PullFile[];
+      const bad = notesProblem(notes, files);
+      if (bad) return { status: 400, ok: false, text: bad };
+      sent = true;
+      await this.gh("POST", `/repos/${repo}/issues/${pr}/comments`, { body: fixComment(notes, files, who, sha) });
+      this.ctx.storage.sql.exec("INSERT OR REPLACE INTO fixes (repo, pr, sha, at, who, member, n, told) VALUES (?, ?, ?, ?, ?, ?, ?, 0)", repo.toLowerCase(), pr, sha, Date.now(), who.slice(0, 60), memberId, notes.length);
+      this.liveCache = null;
+      return { status: 200, ok: true, text: "Sent. The builder works on this same pull request, and Harbor tells you when a new commit is in." };
+    } catch (err) {
+      console.error(JSON.stringify({ msg: "fix not sent", repo, pr, error: String(err).slice(0, 200) }));
+      return { status: 502, ok: false, text: sent ? "Harbor lost GitHub's answer. Look at the pull request on GitHub before you send it again." : "GitHub didn't answer. Nothing was sent, and your notes are kept." };
+    } finally { this.fixing.delete(key); }
+  }
+  /** A new commit landed on a pull request with notes out: tell the person who sent them, once. */
+  private async fixAnswered(repo: string, pr: number, sha: string): Promise<void> {
+    const r = this.ctx.storage.sql.exec("SELECT sha, member, n, told FROM fixes WHERE repo = ? AND pr = ?", repo.toLowerCase(), pr).toArray()[0];
+    if (!r || Number(r.told) || String(r.sha) === sha) return;
+    this.ctx.storage.sql.exec("UPDATE fixes SET told = 1 WHERE repo = ? AND pr = ?", repo.toLowerCase(), pr);
+    const n = Number(r.n), a: Alert = { level: "high", title: `New commit after your ${n === 1 ? "note" : `${n} notes`}: ${repo.split("/")[1]} #${pr}`, body: "Read it again before you merge.", url: `${this.pushContact()}/harbor/#/builds` };
+    await this.pushTo(a, (await this.pushSubs()).filter((s) => s.memberId === String(r.member))).catch(() => null);
   }
 
   /**
@@ -3527,6 +3576,7 @@ export class IntakeBrain extends DurableObject<Env> {
 
     if (event === "pull_request") {
       const pr = payload.pull_request as GhPull;
+      if (payload.action === "synchronize" && pr.head?.sha) await this.fixAnswered(repo, pr.number, pr.head.sha); // 304
       recordPullWebhook(this.ctx.storage.sql, repo, payload.action, pr);
       const known = this.ctx.storage.sql.exec("SELECT item_id FROM pulls WHERE repo = ? AND pr = ?", repo, pr.number).toArray()[0];
       const issueNo = Number((pr.body ?? "").match(PR_CLOSES)?.[1] ?? (pr.head?.ref ?? "").match(/issue-(\d+)/)?.[1] ?? 0);

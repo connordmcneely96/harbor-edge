@@ -367,6 +367,7 @@ cat > src/worker.ts <<'HARBOR_EOF'
  * and X-Forwarded-Proto. Harbor trusts both (deployment.ts, origin.ts, ws.ts),
  * so org resolution and self-described URLs (MCP and OAuth metadata) stay correct.
  */
+import { readNotes } from "./fix";
 import { readQuiet } from "./later";
 import { readSub } from "./push";
 import { Container, getContainer } from "@cloudflare/containers";
@@ -621,7 +622,7 @@ const worker = {
     if (url.pathname === "/api/v1/catalog" && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return catalogRoute(request, env, url);
     }
-    if ((url.pathname === PUSH_PATH || url.pathname === PULL_PATH || url.pathname === `${PULL_PATH}/merge`) && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
+    if ((url.pathname === PUSH_PATH || url.pathname === PULL_PATH || url.pathname === `${PULL_PATH}/merge` || url.pathname === `${PULL_PATH}/fix`) && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return url.pathname !== PUSH_PATH ? pullRoute(request, env, url) : pushRoute(request, env, url);
     }
     if ((url.pathname === AGENTS_PATH || url.pathname.startsWith(`${AGENTS_PATH}/`)) && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
@@ -891,6 +892,14 @@ async function pullRoute(request: Request, env: Env, url: URL): Promise<Response
     if (typeof b?.repo !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(b.repo) || !Number.isInteger(b.pr) || (b.pr as number) < 1 || typeof b.sha !== "string" || !/^[0-9a-f]{40}$/.test(b.sha)) return m.say(400, { error: "send {repo, pr, sha}" });
     const r = await (async (): Promise<{ status: number; ok: boolean; text: string }> => intakeOf(env).mergePull(b.repo as string, b.pr as number, b.sha as string, m.member.id ?? "", m.member.displayName ?? ""))().catch(() => null);
     return r ? m.say(r.status, { ok: r.ok, text: r.text }) : m.say(502, { error: "Harbor lost the answer. Look on GitHub before you try again." });
+  }
+  if (url.pathname.endsWith("/fix")) { // POST {repo, pr, sha, notes: [{path, line, text}]}: a person's review notes go back to the builder (304)
+    const m = await personPost(request, env, url);
+    if (m instanceof Response) return m;
+    const b = m.body, notes = readNotes(b?.notes);
+    if (typeof b?.repo !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(b.repo) || !Number.isInteger(b.pr) || (b.pr as number) < 1 || typeof b.sha !== "string" || !/^[0-9a-f]{40}$/.test(b.sha) || !notes) return m.say(400, { error: b ? "send {repo, pr, sha, notes}" : "That is too long to send at once. Shorten a note." });
+    const r = await (async (): Promise<{ status: number; ok: boolean; text: string }> => intakeOf(env).sendFix(b.repo as string, b.pr as number, b.sha as string, notes, m.member.id ?? "", m.member.displayName ?? ""))().catch(() => null);
+    return r ? m.say(r.status, { ok: r.ok, text: r.text }) : m.say(502, { error: "Harbor lost the answer. Look on GitHub before you send it again." });
   }
   const p = await personGet(request, env, url);
   if (p instanceof Response) return p;
@@ -3555,6 +3564,7 @@ import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId,
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 import { engineOf, extractPatch, refusePatch } from "./patch";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet } from "./later";
+import { fixComment, lookFirst, notesProblem, type FixNote } from "./fix";
 import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
 import { crewOf, heldBy, newestRuns, pullFor, runOf, sayComment, sayProblem, type GhComment, type GhIssue, type Run } from "./live";
 import { HUB_LABEL, HUB_RECHECK_MS, apiBillingOn, decideBilling, heartbeatDue, answerComment, hubBridgeLine, hubCapabilities, hubIssue, hubProgress, needsYou, hubRepos, isAdmin, pickRepo, type HubInvocation } from "./hub";
@@ -4008,6 +4018,8 @@ export class IntakeBrain extends DurableObject<Env> {
       }
       // Later (306): one row per person and card. told = the return was announced.
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS snoozes (member TEXT, item TEXT, until INTEGER, told INTEGER DEFAULT 0, PRIMARY KEY (member, item))`);
+      // A fix sent back (304): the last one per pull request. told = its answer was announced.
+      this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS fixes (repo TEXT, pr INTEGER, sha TEXT, at INTEGER, who TEXT, member TEXT, n INTEGER, told INTEGER DEFAULT 0, PRIMARY KEY (repo, pr))`);
       this.ctx.storage.sql.exec(`CREATE INDEX IF NOT EXISTS items_msg ON items(message_id)`);
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS prs (pr INTEGER PRIMARY KEY, item_id TEXT, url TEXT, state TEXT, checks TEXT, head TEXT, updated_at INTEGER)`);
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, at INTEGER)`);
@@ -6722,7 +6734,7 @@ export class IntakeBrain extends DurableObject<Env> {
   /** A pull request in a build repo, laid out for a phone (299). A private repo's code stays on GitHub: names and counts only. */
   async pullReview(repo: string, pr: number, memberId: string | null = null): Promise<Record<string, unknown> | null> {
     if (!this.buildRepos().includes(repo)) return null;
-    const p = (await this.gh("GET", `/repos/${repo}/pulls/${pr}`)) as { number: number; title: string; body?: string | null; state: string; draft?: boolean; merged?: boolean; mergeable?: boolean | null; html_url: string; user?: { login?: string }; additions: number; deletions: number; changed_files: number; created_at: string; head: { sha: string; ref: string }; base: { repo: { private: boolean } } };
+    const p = (await this.gh("GET", `/repos/${repo}/pulls/${pr}`)) as { number: number; title: string; body?: string | null; state: string; draft?: boolean; merged?: boolean; mergeable?: boolean | null; html_url: string; user?: { login?: string }; additions: number; deletions: number; changed_files: number; created_at: string; head: { sha: string; ref: string; repo?: { full_name?: string } | null }; base: { repo: { private: boolean } } };
     const secret = p.base.repo.private !== false;
     const [files, checks] = await Promise.all([
       this.gh("GET", `/repos/${repo}/pulls/${pr}/files?per_page=100`) as Promise<PullFile[]>,
@@ -6734,9 +6746,55 @@ export class IntakeBrain extends DurableObject<Env> {
       state: p.merged ? "merged" : p.state === "closed" ? "closed" : p.draft ? "draft" : "open", conflicts: p.mergeable === false && !p.merged,
       add: p.additions, del: p.deletions, files: p.changed_files, more: Math.max(0, p.changed_files - files.length), secret,
       checks: { word: checks ? checksWord(runs) : "unknown", runs: runs.map((r) => ({ name: r.name, state: r.status !== "completed" ? "running" : r.conclusion, url: r.html_url })) },
-      chapters: layOut(files, { secret }),
+      chapters: layOut(files, { secret }), first: lookFirst(files), sha: p.head.sha,
+      // Notes go to the builder on this pull request's own branch, so it must be open and come from this repo.
+      fix: { open: p.state === "open" && p.head.repo?.full_name?.toLowerCase() === repo.toLowerCase(), ...this.lastFix(repo, pr, p.head.sha) },
       ...(mayMerge(this.env.MERGE_MEMBERS, memberId) && p.state === "open" ? { merge: { sha: p.head.sha, block: mergeBlock(repo, p as unknown as MergePull, files, checks ? runs : null) } } : {}),
     };
+  }
+
+  /** The last notes sent on a pull request, and whether a newer commit has come since. */
+  private lastFix(repo: string, pr: number, sha: string): { sent: { at: number; who: string; n: number; answered: boolean } | null } {
+    const r = this.ctx.storage.sql.exec("SELECT sha, at, who, n FROM fixes WHERE repo = ? AND pr = ?", repo.toLowerCase(), pr).toArray()[0];
+    return { sent: r ? { at: Number(r.at), who: String(r.who), n: Number(r.n), answered: String(r.sha) !== sha } : null };
+  }
+  private fixing = new Set<string>();
+  /** Send a person's notes back to the builder (304). It writes one comment; the builder pushes to the same pull request and a person reads it again. */
+  async sendFix(repo: string, pr: number, sha: string, notes: FixNote[], memberId: string, who: string): Promise<{ status: number; ok: boolean; text: string }> {
+    if (!this.buildRepos().includes(repo)) return { status: 404, ok: false, text: "Harbor only writes in its own build repos." };
+    const paused = await this.paused();
+    if (paused) return { status: 409, ok: false, text: `Harbor is paused by ${paused.by}. Resume it first.` };
+    const key = `${repo.toLowerCase()}#${pr}`;
+    if (this.fixing.has(key)) return { status: 409, ok: false, text: "Your notes are on their way already." };
+    this.fixing.add(key);
+    let sent = false;
+    try {
+      const p = (await this.gh("GET", `/repos/${repo}/pulls/${pr}`)) as MergePull;
+      if (p.state !== "open") return { status: 409, ok: false, text: "That pull request is closed." };
+      if (p.head.repo?.full_name?.toLowerCase() !== repo.toLowerCase()) return { status: 409, ok: false, text: "It comes from outside this repo. Answer it on GitHub." };
+      if (p.head.sha !== sha) return { status: 409, ok: false, text: "It changed since you opened it. Open it again: your notes are kept." };
+      const had = this.ctx.storage.sql.exec("SELECT at FROM fixes WHERE repo = ? AND pr = ? AND sha = ?", repo.toLowerCase(), pr, sha).toArray()[0];
+      if (had && Date.now() - Number(had.at) < 60_000) return { status: 200, ok: true, text: "Already sent." }; // a retry after a lost answer
+      const files = (await this.gh("GET", `/repos/${repo}/pulls/${pr}/files?per_page=100`)) as PullFile[];
+      const bad = notesProblem(notes, files);
+      if (bad) return { status: 400, ok: false, text: bad };
+      sent = true;
+      await this.gh("POST", `/repos/${repo}/issues/${pr}/comments`, { body: fixComment(notes, files, who, sha) });
+      this.ctx.storage.sql.exec("INSERT OR REPLACE INTO fixes (repo, pr, sha, at, who, member, n, told) VALUES (?, ?, ?, ?, ?, ?, ?, 0)", repo.toLowerCase(), pr, sha, Date.now(), who.slice(0, 60), memberId, notes.length);
+      this.liveCache = null;
+      return { status: 200, ok: true, text: "Sent. The builder works on this same pull request, and Harbor tells you when a new commit is in." };
+    } catch (err) {
+      console.error(JSON.stringify({ msg: "fix not sent", repo, pr, error: String(err).slice(0, 200) }));
+      return { status: 502, ok: false, text: sent ? "Harbor lost GitHub's answer. Look at the pull request on GitHub before you send it again." : "GitHub didn't answer. Nothing was sent, and your notes are kept." };
+    } finally { this.fixing.delete(key); }
+  }
+  /** A new commit landed on a pull request with notes out: tell the person who sent them, once. */
+  private async fixAnswered(repo: string, pr: number, sha: string): Promise<void> {
+    const r = this.ctx.storage.sql.exec("SELECT sha, member, n, told FROM fixes WHERE repo = ? AND pr = ?", repo.toLowerCase(), pr).toArray()[0];
+    if (!r || Number(r.told) || String(r.sha) === sha) return;
+    this.ctx.storage.sql.exec("UPDATE fixes SET told = 1 WHERE repo = ? AND pr = ?", repo.toLowerCase(), pr);
+    const n = Number(r.n), a: Alert = { level: "high", title: `New commit after your ${n === 1 ? "note" : `${n} notes`}: ${repo.split("/")[1]} #${pr}`, body: "Read it again before you merge.", url: `${this.pushContact()}/harbor/#/builds` };
+    await this.pushTo(a, (await this.pushSubs()).filter((s) => s.memberId === String(r.member))).catch(() => null);
   }
 
   /**
@@ -7000,6 +7058,7 @@ export class IntakeBrain extends DurableObject<Env> {
 
     if (event === "pull_request") {
       const pr = payload.pull_request as GhPull;
+      if (payload.action === "synchronize" && pr.head?.sha) await this.fixAnswered(repo, pr.number, pr.head.sha); // 304
       recordPullWebhook(this.ctx.storage.sql, repo, payload.action, pr);
       const known = this.ctx.storage.sql.exec("SELECT item_id FROM pulls WHERE repo = ? AND pr = ?", repo, pr.number).toArray()[0];
       const issueNo = Number((pr.body ?? "").match(PR_CLOSES)?.[1] ?? (pr.head?.ref ?? "").match(/issue-(\d+)/)?.[1] ?? 0);
@@ -9846,6 +9905,84 @@ export function mergeBlock(repo: string, p: MergePull, files: { filename: string
   if (files.length < p.changed_files) return "It changes too many files to check here. Merge it on GitHub.";
   if (files.some((f) => [f.filename, f.previous_filename ?? ""].some((n) => /^\.github\//i.test(n)))) return "It changes the workflows that check and deploy Harbor. Read those and merge it on GitHub.";
   return null;
+}
+HARBOR_EOF
+
+cat > src/fix.ts <<'HARBOR_EOF'
+/**
+ * Guided review, and a fix sent back (runway 304 / 649V). A person reads a pull request in Harbor, leaves notes on lines, and
+ * sends them to the builder in one go. The builder pushes to the same pull request; a person reads it again and merges.
+ *
+ * This file holds the pure decisions; IntakeBrain (src/intake.ts) makes the calls.
+ */
+
+import { sayProblem } from "./live";
+import { chapterOf, type PullFile } from "./review";
+
+export interface FixNote { path: string; line: number | null; text: string }
+export const NOTES_MAX = 12, NOTE_LEN = 600, ALL_LEN = 4000;
+
+/** The notes as sent, checked: only files this pull request changes, only short plain text. Null when the shape is wrong. */
+export function readNotes(x: unknown): FixNote[] | null {
+  if (!Array.isArray(x) || !x.length || x.length > NOTES_MAX) return null;
+  const out: FixNote[] = [];
+  for (const n of x as Record<string, unknown>[]) {
+    const line = n?.line ?? null;
+    if (typeof n?.path !== "string" || n.path.length > 300 || typeof n.text !== "string" || (line !== null && (!Number.isInteger(line) || (line as number) < 1))) return null;
+    out.push({ path: n.path, line: line as number | null, text: n.text.trim() });
+  }
+  return out;
+}
+/** Why these notes can't go out, or null. "" as a path means the whole pull request. */
+export function notesProblem(notes: FixNote[], files: PullFile[]): string | null {
+  const paths = new Set(files.map((f) => f.filename));
+  let all = 0;
+  for (const n of notes) {
+    if (n.text.length > NOTE_LEN) return `Keep each note under ${NOTE_LEN} characters.`;
+    const bad = sayProblem(n.text);
+    if (bad) return bad;
+    if (n.path && !paths.has(n.path)) return "A note points at a file this pull request doesn't change. Close it and open it again.";
+    all += n.text.length;
+  }
+  return all > ALL_LEN ? "That is a lot at once. Send the most important notes first." : null;
+}
+/** What the new side of a file says on one line, read from its patch. Null when the patch doesn't show that line. */
+export function lineAt(patch: string | undefined, line: number): string | null {
+  let n = 0, hunk = false;
+  for (const l of (patch ?? "").split("\n")) {
+    const at = /^@@ -\d+(?:,\d+)? \+(\d+)/.exec(l);
+    if (at) { n = Number(at[1]); hunk = true; continue; }
+    if (!hunk || l.startsWith("-") || l.startsWith("\\")) continue;
+    if (n === line) return l.slice(1);
+    n++;
+  }
+  return null;
+}
+const bare = (s: string) => s.replace(/@(?=\w)/g, "").replace(/<!--|-->/g, "");
+/** One comment the builder acts on. The words are quoted; the code is quoted from GitHub, never from the page. */
+export function fixComment(notes: FixNote[], files: PullFile[], who: string, sha: string): string {
+  const by = new Map(files.map((f) => [f.filename, f]));
+  const name = bare(who).replace(/[\r\n[\]()<>*_`]/g, "").slice(0, 60) || "a teammate";
+  const items = notes.map((n, i) => {
+    const code = n.line ? lineAt(by.get(n.path)?.patch, n.line) : null, where = n.path ? `\`${n.path.replace(/`/g, "")}\`${n.line ? `, line ${n.line}` : ""}` : "The whole pull request";
+    return [`**${i + 1}. ${where}**`, ...(code?.trim() ? ["", `    ${bare(code).slice(0, 200)}`] : []), "", ...bare(n.text).split(/\r?\n/).map((l) => `> ${l}`)].join("\n");
+  });
+  return `@claude ${notes.length === 1 ? "one note" : `${notes.length} notes`} from ${name}'s review, sent from Harbor, written on commit ${sha.slice(0, 7)}. Fix each one on this pull request's own branch; do not open another.\n\n${items.join("\n\n")}\n\nFollow AGENTS.md. Change only what the notes ask for. If a note is wrong or unclear, say so and leave that part alone. When you finish, answer each number in one line: what you changed, or why not. Never deploy. A person reads it again and merges.`;
+}
+/** What a careful reader checks first, from the files alone. It sorts attention; it judges nothing. */
+export function lookFirst(files: PullFile[]): string[] {
+  const out: string[] = [], name = (f: PullFile) => f.filename.split("/").pop()!;
+  const code = files.filter((f) => chapterOf(f.filename) === "code"), tests = files.filter((f) => chapterOf(f.filename) === "tests");
+  const guards = files.filter((f) => /(^|\/)(merge|tool-gate|door|spec|provider-rules|tenant|command-gate|main-guard|ci|deploy|dispatch|check-embeds)\.[\w.]+$|^\.github\//.test(f.filename));
+  if (guards.length) out.push(`Touches the rules that guard Harbor: ${[...new Set(guards.map(name))].slice(0, 3).join(", ")}`);
+  const lost = tests.filter((f) => f.status === "removed" || f.deletions > f.additions);
+  if (lost.length) out.push(`Takes test lines away: ${lost.map(name).slice(0, 3).join(", ")}`);
+  if (code.length && !tests.length) out.push("Changes code, and no test with it");
+  const gone = files.filter((f) => f.status === "removed" && !lost.includes(f));
+  if (gone.length) out.push(`Deletes ${gone.length === 1 ? name(gone[0]!) : `${gone.length} files`}`);
+  const big = code.reduce((n, f) => n + f.additions + f.deletions, 0);
+  if (big > 400) out.push(`A big change: ${big} lines of code`);
+  return out;
 }
 HARBOR_EOF
 

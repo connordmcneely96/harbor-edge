@@ -103,6 +103,11 @@ The top of the Bridge is the brand drawn from live numbers (`scene.js`). It is t
 - Nothing typed is lost: a draft stays until it is sent, and a failure says so and keeps the text.
 - Merge is offered only to people on the merge list, only when nothing blocks it, and takes two taps. The second button says what it will do. When it is blocked, say why and lead to GitHub.
 
+## Reading a change
+
+- One order: what it says, what to look at first, the change, its tests, the rest. "Look at these first" lists facts read from the files; it never calls a change safe.
+- A note opens where it was tapped, and all notes are sent together. Notes stay on the device until they are sent.
+
 ## Later
 
 - Putting a card off is one person's own. It decides nothing, hides it from nobody else, and leaves the count.
