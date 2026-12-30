@@ -2628,7 +2628,7 @@ export class AgentBrain extends DurableObject<Env> {
         const who = this.names.get(inv.trigger.authorId) ?? "someone";
         const skip = action === "skip" || intent?.kind === "skip";
         const repo = (intent?.kind === "build" ? intent.repo : undefined) ?? pickedRepo;
-        return void (await say(await intake.approveInThread(threadRootId, repo, who, skip)));
+        return void (await say(await intake.approveInThread(threadRootId, repo, who, skip, inv.trigger.authorId)));
       }
       if (action !== "chat") {
         await this.loadNames();
@@ -3540,7 +3540,7 @@ cat > src/intake.ts <<'HARBOR_EOF'
  * that trains on prompts. Each agent has a weekly spend cap (AGENT_WEEKLY_USD).
  */
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
-import { SECOND_YES_MARK, admit, effortUsd, riskOf, waitingLine, type WaitKind } from "./admission";
+import { admit, effortUsd, riskOf, riskText, waitingLine, type RiskNote, type WaitKind } from "./admission";
 import { ensurePullCounts, readPullCounts, recordMainMerges, recordPullList, recordPullWebhook, readPullGaps, renderStandup, savePullGaps } from "./pull-counts";
 import { buildStandup, centralDateLabel, centralDay, centralHour, inClaimOrder, type StandupCard, type StandupIssue, type StandupPull } from "./standup";
 import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
@@ -5441,25 +5441,23 @@ export class IntakeBrain extends DurableObject<Env> {
       const api = builder === "claude" && apiBillingOn(this.env.HUB_CLAUDE_API_BILLING, repo);
       if (!before) {
         const capRaw = (this.env as unknown as Record<string, string | undefined>).BUILD_API_CAP_USD;
-        const first = String(row.approved_by ?? "").startsWith(SECOND_YES_MARK);
-        const noticed = !!(await this.ctx.storage.get(`risk:${itemId}`));
+        const key = await specDigest(riskText(spec)), kept = await this.ctx.storage.get<RiskNote>(`risk:${itemId}`), note = kept?.key === key ? kept : undefined;
         const review = readPullGaps(this.ctx.storage.sql).pullsFailed.length ? null : readPullCounts(this.ctx.storage.sql).review;
         const verdict = admit({
           money: { billing: api ? "api_key" : "subscription", effort: String(spec.effort), capUsd: capRaw?.trim() ? Number(capRaw) : null, usedUsd: Number(await this.ctx.storage.get(`apispend:${isoWeek()}`)) || 0 },
-          risk: { reasons: riskOf(spec), secondYes: noticed && !first && isAdmin(this.env.HARBOR_ADMINS, "", String(row.approved_by ?? "").replace(/ \(typed\)$/, "")) },
+          risk: { reasons: riskOf(spec), secondYes: !!note?.yes },
           queue: { review },
         });
         if (!verdict.go) {
-          if (verdict.kind === "risk" && !noticed) {
-            await this.ctx.storage.put(`risk:${itemId}`, Date.now());
-            this.ctx.storage.sql.exec("UPDATE items SET approved_by = ? WHERE id = ?", `${SECOND_YES_MARK}${String(row.approved_by ?? "") || "unknown"}`, itemId);
-          }
+          const asked = verdict.kind === "risk" && !note;
+          if (asked) await this.ctx.storage.put(`risk:${itemId}`, { key, at: Date.now() } satisfies RiskNote);
           this.ctx.storage.sql.exec("UPDATE items SET status = 'queued' WHERE id = ?", itemId); // kept approved; the retry of queued cards starts it when the reason is gone
           const prev = await this.ctx.storage.get<{ said?: WaitKind[] }>(`admit:${itemId}`);
-          const said = prev?.said ?? [];
+          const said = (prev?.said ?? []).filter((k) => !(asked && k === "risk")); // a revised spec is asked about again
+          const why = verdict.reason.replace("<ID>", trackerId(itemId));
           await this.ctx.storage.put(`admit:${itemId}`, { kind: verdict.kind, detail: verdict.kind === "queue" ? String(review) : undefined, item: itemId, said: said.includes(verdict.kind) ? said : [...said, verdict.kind] });
-          if (!said.includes(verdict.kind)) await this.say(String(row.space_id), String(row.root_id), `⏳ **${cell(spec.title)}** (ID \`${shortId(itemId)}\`) waits: ${verdict.reason}. Its ✅ is kept${verdict.kind === "risk" ? "" : "; it starts by itself when that clears"}.`);
-          return void log.push(`waiting ${itemId}: ${verdict.kind}`);
+          if (!said.includes(verdict.kind)) await this.say(String(row.space_id), String(row.root_id), `⏳ **${cell(spec.title)}** (ID \`${shortId(itemId)}\`) waits: ${why}. Its ✅ is kept${verdict.kind === "risk" ? "" : "; it starts by itself when that clears"}.`);
+          return void log.push(`waits: ${why}`);
         }
         if (verdict.note) log.push(`admitted ${itemId}: ${verdict.note}`);
       }
@@ -8262,6 +8260,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     for (const id of ids) {
       const status = this.statusOf(id);
       if (status === "posted" || status === "queued") {
+        const no = status === "queued" ? await this.secondYes(id, who, memberId) : "";
+        if (no) { lines.push(`⏸ ${this.repoOf(id)}: ${no} It keeps waiting.`); continue; }
         this.ctx.storage.sql.exec("UPDATE items SET approved_by = ? WHERE id = ?", memberId ? `${who} (typed)` : who, id);
         const log: string[] = [];
         await this.requestBuild(id, log);
@@ -8302,6 +8302,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const repo = this.repoOf(itemId);
     if (!r) return `${repo}: not found.`;
     if (r.status === "promoted") return `📌 ${repo}: filed as issue #${r.issue}. The builder opens a PR there; status comes back here.`;
+    const held = log.find((l) => l.startsWith("waits: "));
+    if (r.status === "queued" && held) return `⏳ ${repo}: approved. It ${held}.`;
     if (r.status === "queued") return `⏳ ${repo}: approved, waiting for a lane slot (lane limit ${this.maxOpenPerLane()}).`;
     if (r.status === "spec") {
       const gate = (JSON.parse(String(r.draft ?? "null")) as SpecDraft | null)?.gate;
@@ -8441,7 +8443,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   }
 
   /** "@LLD Agent build this in harbor-edge" (or the Build option) inside a digest thread: no ID needed. */
-  async approveInThread(rootId: string, repo: string | undefined, who: string, skip = false): Promise<string> {
+  async approveInThread(rootId: string, repo: string | undefined, who: string, skip = false, memberId?: string): Promise<string> {
     // Skip also reaches an approved spec that hasn't been filed yet (638W); approving still needs a posted/queued/spec card.
     const cards = this.ctx.storage.sql.exec(`SELECT * FROM items WHERE root_id = ? AND (status IN ('posted','queued','spec')${skip ? " OR (status IN ('approved','queued') AND issue IS NULL)" : ""})`, rootId).toArray();
     if (!cards.length) return "There's no waiting card in this thread. Open a 📥 Daily intake thread and ask there, or tap 🔨 under the card.";
@@ -8455,7 +8457,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const target = repo ? this.matchRepo(repo) : null;
     if (repo && !target) return `\`${repo}\` isn't a build repo. Choose: ${this.buildRepos().map((r) => r.split("/")[1]).join(", ")}.`;
     if (target) this.ctx.storage.sql.exec("UPDATE items SET target_repo = ? WHERE id = ?", target, item.id);
-    return this.approveById(String(item.id), who);
+    return this.approveById(String(item.id), who, memberId);
   }
 
   // ── repo gateway (635E) ────────────────────────────────────────────────────
@@ -8674,6 +8676,20 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     return this.reviseCard(String(item.id), notes, who);
   }
 
+  /**
+   * Runway 38: a yes said after the high-risk notice. Only a person counts, and only one in HARBOR_ADMINS when that is set
+   * (the same rule as every other admin command). It never starts anything itself; promote() reads it.
+   */
+  private async secondYes(itemId: string, who: string, memberId?: string): Promise<string> {
+    const note = await this.ctx.storage.get<RiskNote>(`risk:${itemId}`);
+    if (!note || note.yes) return "";
+    const admins = this.env.HARBOR_ADMINS;
+    if (admins?.trim() && !isAdmin(admins, memberId ?? "", who)) return `Only ${admins} can give the second yes.`;
+    if (!memberId || (await this.agentIds()).has(memberId)) return "Only a person can give the second yes.";
+    await this.ctx.storage.put(`risk:${itemId}`, { ...note, yes: { by: who, at: Date.now() } } satisfies RiskNote);
+    return "";
+  }
+
   async approveById(id: string, who: string, memberId?: string): Promise<string> {
     const item = this.findItem(id.trim());
     if (!item) return `I can't find a card with ID \`${id}\`. Copy the ID from the card's last line.`;
@@ -8689,6 +8705,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     }
     if (item.status !== "posted" && item.status !== "queued") return `That card is ${String(item.status)}, so it can't be dispatched.`;
     const log: string[] = [];
+    const no = item.status === "queued" ? await this.secondYes(String(item.id), who, memberId) : "";
+    if (no) return `⏸ ${no} **${cell(String(item.title))}** keeps waiting.`;
     this.ctx.storage.sql.exec("UPDATE items SET approved_by = ? WHERE id = ?", who, item.id);
     await this.requestBuild(String(item.id), log);
     const now = this.ctx.storage.sql.exec("SELECT status, issue, issue_repo FROM items WHERE id = ?", item.id).toArray()[0] as Record<string, unknown>;
@@ -10669,8 +10687,8 @@ cat > src/admission.ts <<'HARBOR_EOF'
 
 /** Open pull requests waiting for a person: above this, a new build waits. */
 export const QUEUE_LIMIT = 10;
-/** Most an API-key build of each effort may spend, in dollars (the builder's turn limit, priced). A subscription build has no dollar price. */
-export const EFFORT_USD: Record<string, number> = { S: 2, M: 5, L: 10 };
+/** Most an API-key build of each effort may spend, in dollars: the limits the build order itself states (goalBody). A subscription build has no dollar price. */
+export const EFFORT_USD: Record<string, number> = { S: 1, M: 3, L: 6 };
 
 export interface MoneyInput {
   billing: "subscription" | "api_key";
@@ -10683,7 +10701,7 @@ export interface MoneyInput {
 export interface RiskInput {
   /** Why the card is high risk (from `riskOf`); empty = ordinary. */
   reasons: string[];
-  /** An admin has said yes a second time, after the notice. */
+  /** A person who may has said yes a second time, after the notice, to this same spec. */
   secondYes: boolean;
 }
 export interface QueueInput {
@@ -10710,7 +10728,7 @@ export function checkMoney(m: MoneyInput): Admission {
 
 export function checkRisk(r: RiskInput): Admission {
   if (!r.reasons.length || r.secondYes) return { go: true };
-  return { go: false, kind: "risk", reason: `it touches ${r.reasons.join(", ")}; an admin must say \`@LLD Agent approve <ID>\` a second time` };
+  return { go: false, kind: "risk", reason: `it touches ${r.reasons.join(", ")}, so it needs a second yes: say \`@LLD Agent approve <ID>\` once more` };
 }
 
 export function checkQueue(q: QueueInput): Admission {
@@ -10741,8 +10759,17 @@ export function riskOf(spec: { title?: unknown; description?: unknown; acceptanc
   const list = (v: unknown) => (Array.isArray(v) ? v.map(String) : []);
   const description = String(s.description ?? "").split(/^\s*out of scope:?/im)[0]!;
   const text = [String(s.title ?? ""), description, ...list(s.acceptance), ...list(s.evidence), String(s.contracts ?? "")].join("\n");
-  return RISKS.filter(([, re]) => re.test(text)).map(([name]) => name);
+  // "No secrets in the log" is a promise not to touch them, so a word that is ruled out just before it doesn't count.
+  const lines = text.split(/\n|(?<=[.;!?])\s+/);
+  const touches = (re: RegExp) => lines.some((l) => [...l.matchAll(new RegExp(re.source, re.flags.replace("g", "") + "g"))].some((m) => !RULED_OUT.test(l.slice(Math.max(0, m.index - 50), m.index))));
+  return RISKS.filter(([, re]) => touches(re)).map(([name]) => name);
 }
+const RULED_OUT = /\b(?:no|not|never|without|nor|cannot|(?:do|does|is|are|must|should|ca|wo)n['’]t)\b[^,:]*$/i;
+
+/** What a second yes was given to. A revised spec is a new question, so its key differs. */
+export const riskText = (spec: { title?: unknown; description?: unknown; acceptance?: unknown; evidence?: unknown; contracts?: unknown }): string =>
+  JSON.stringify([spec.title, spec.description, spec.acceptance, spec.evidence, spec.contracts ?? ""]);
+export interface RiskNote { key: string; at: number; yes?: { by: string; at: number } }
 
 /** The status line, only while something waits; "" otherwise. */
 export function waitingLine(waits: { kind: WaitKind; detail?: string }[]): string {
@@ -10755,9 +10782,6 @@ export function waitingLine(waits: { kind: WaitKind; detail?: string }[]): strin
   ];
   return `Waiting to start: ${waits.length} (${parts.join(", ")})`;
 }
-
-/** The sentinel written into approved_by while a high-risk card waits: any later `approve` overwrites it. */
-export const SECOND_YES_MARK = "⏳ needs a second yes · first yes: ";
 HARBOR_EOF
 
 cat > src/outbox.ts <<'HARBOR_EOF'

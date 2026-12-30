@@ -3,8 +3,8 @@
 
 /** Open pull requests waiting for a person: above this, a new build waits. */
 export const QUEUE_LIMIT = 10;
-/** Most an API-key build of each effort may spend, in dollars (the builder's turn limit, priced). A subscription build has no dollar price. */
-export const EFFORT_USD: Record<string, number> = { S: 2, M: 5, L: 10 };
+/** Most an API-key build of each effort may spend, in dollars: the limits the build order itself states (goalBody). A subscription build has no dollar price. */
+export const EFFORT_USD: Record<string, number> = { S: 1, M: 3, L: 6 };
 
 export interface MoneyInput {
   billing: "subscription" | "api_key";
@@ -17,7 +17,7 @@ export interface MoneyInput {
 export interface RiskInput {
   /** Why the card is high risk (from `riskOf`); empty = ordinary. */
   reasons: string[];
-  /** An admin has said yes a second time, after the notice. */
+  /** A person who may has said yes a second time, after the notice, to this same spec. */
   secondYes: boolean;
 }
 export interface QueueInput {
@@ -44,7 +44,7 @@ export function checkMoney(m: MoneyInput): Admission {
 
 export function checkRisk(r: RiskInput): Admission {
   if (!r.reasons.length || r.secondYes) return { go: true };
-  return { go: false, kind: "risk", reason: `it touches ${r.reasons.join(", ")}; an admin must say \`@LLD Agent approve <ID>\` a second time` };
+  return { go: false, kind: "risk", reason: `it touches ${r.reasons.join(", ")}, so it needs a second yes: say \`@LLD Agent approve <ID>\` once more` };
 }
 
 export function checkQueue(q: QueueInput): Admission {
@@ -75,8 +75,17 @@ export function riskOf(spec: { title?: unknown; description?: unknown; acceptanc
   const list = (v: unknown) => (Array.isArray(v) ? v.map(String) : []);
   const description = String(s.description ?? "").split(/^\s*out of scope:?/im)[0]!;
   const text = [String(s.title ?? ""), description, ...list(s.acceptance), ...list(s.evidence), String(s.contracts ?? "")].join("\n");
-  return RISKS.filter(([, re]) => re.test(text)).map(([name]) => name);
+  // "No secrets in the log" is a promise not to touch them, so a word that is ruled out just before it doesn't count.
+  const lines = text.split(/\n|(?<=[.;!?])\s+/);
+  const touches = (re: RegExp) => lines.some((l) => [...l.matchAll(new RegExp(re.source, re.flags.replace("g", "") + "g"))].some((m) => !RULED_OUT.test(l.slice(Math.max(0, m.index - 50), m.index))));
+  return RISKS.filter(([, re]) => touches(re)).map(([name]) => name);
 }
+const RULED_OUT = /\b(?:no|not|never|without|nor|cannot|(?:do|does|is|are|must|should|ca|wo)n['’]t)\b[^,:]*$/i;
+
+/** What a second yes was given to. A revised spec is a new question, so its key differs. */
+export const riskText = (spec: { title?: unknown; description?: unknown; acceptance?: unknown; evidence?: unknown; contracts?: unknown }): string =>
+  JSON.stringify([spec.title, spec.description, spec.acceptance, spec.evidence, spec.contracts ?? ""]);
+export interface RiskNote { key: string; at: number; yes?: { by: string; at: number } }
 
 /** The status line, only while something waits; "" otherwise. */
 export function waitingLine(waits: { kind: WaitKind; detail?: string }[]): string {
@@ -89,6 +98,3 @@ export function waitingLine(waits: { kind: WaitKind; detail?: string }[]): strin
   ];
   return `Waiting to start: ${waits.length} (${parts.join(", ")})`;
 }
-
-/** The sentinel written into approved_by while a high-risk card waits: any later `approve` overwrites it. */
-export const SECOND_YES_MARK = "⏳ needs a second yes · first yes: ";
