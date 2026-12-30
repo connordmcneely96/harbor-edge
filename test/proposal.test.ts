@@ -94,3 +94,11 @@ describe("once a week", () => {
     assert.match(d.said[1]!, /pull requests could not be read/);
   });
 });
+
+test("a sprint built in several pull requests counts once, and work only a person can do is never proposed", () => {
+  const five = Array.from({ length: 5 }, (_, i) => ({ title: `Bit ${i} (runway 40, part ${i})`, merged_at: new Date(WEEK0 + 3 * WK + i * 60_000).toISOString() }));
+  assert.deepEqual(capacityOf([...rowsFor([2, 2, 2]), ...five], NOW).weeks, [2, 2, 2, 1]);
+  const L = list(sp("6", { who: "Connor" }), sp("7", { who: "Kurt" }), sp("20", { who: "Claude" }), sp("46", { who: "Claude + Connor" }), sp("70"));
+  const p = proposalOf(L as never, { 6: "todo", 7: "part", 20: "todo", 46: "todo", 70: "todo" } as never, {}, rowsFor([3, 3, 3, 3]), NOW);
+  assert.deepEqual(p.picked.map((x) => x.id), ["20", "46", "70"]); assert.deepEqual(p.waiting.map((x) => x.id), ["6", "7"]);
+});

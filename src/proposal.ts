@@ -16,7 +16,7 @@ function runwayOf(title: string | undefined): string[] {
 }
 
 export interface Capacity {
-  /** Sprint builds merged in each full week on record, oldest first (Monday to Sunday, UTC). */
+  /** Different sprints with a merged build in each full week on record, oldest first (Monday to Sunday, UTC). */
   weeks: number[];
   /** How many sprints fit, or null when fewer than two weeks are on record. */
   fit: number | null;
@@ -30,13 +30,14 @@ export interface Capacity {
  */
 export function capacityOf(rows: PullRow[], now: number): Capacity {
   const d = new Date(now), monday = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) - ((d.getUTCDay() + 6) % 7) * DAY;
-  const first = monday - PROPOSAL_WEEKS * WEEK, counts = Array<number>(PROPOSAL_WEEKS).fill(0);
+  // Different sprints, not pull requests: one sprint often takes several, and fixes come under the same number.
+  const first = monday - PROPOSAL_WEEKS * WEEK, done = Array.from({ length: PROPOSAL_WEEKS }, () => new Set<string>());
   for (const p of rows) {
     const t = at(p?.merged_at);
     if (!t || t < first || t >= monday || !runwayOf(p.title).length) continue;
-    counts[Math.floor((t - first) / WEEK)]!++;
+    for (const n of runwayOf(p.title)) done[Math.floor((t - first) / WEEK)]!.add(n);
   }
-  const start = counts.findIndex((n) => n > 0), weeks = start < 0 ? [] : counts.slice(start);
+  const counts = done.map((s) => s.size), start = counts.findIndex((n) => n > 0), weeks = start < 0 ? [] : counts.slice(start);
   const m = weeks.length >= 2 ? median(weeks) : null;
   return { weeks, fit: m === null ? null : Math.floor(m), middle: m };
 }
@@ -51,6 +52,8 @@ export function safeTitle(s: unknown): string {
 }
 const safeId = (s: unknown) => String(s ?? "").replace(/[^A-Za-z0-9._-]/g, "").slice(0, 12);
 
+/** Work only a person can do ("Connor", "Kurt"): no engine is named, so it can't be built, only done. */
+const byPerson = (s: SprintEntry) => !!String(s.who ?? "").trim() && !/claude|grok|gemini|antigravity/i.test(String(s.who));
 /**
  * Harbor MVP sprints to do or part done, in the plan's own order. Not on hold, not being built (the state says so), not
  * already approved, and not named when they belong to a private Space. One that only waits for a person (its build issue is
@@ -62,7 +65,7 @@ export function proposalOf(list: SprintList, states: Record<string, SprintState>
   for (const s of list.sprints) {
     if (!open(s)) continue;
     const mine = builds[s.id] ?? [];
-    if (mine.some((b) => b.state === "waiting")) { waiting.push({ id: safeId(s.id), title: safeTitle(s.title) }); continue; }
+    if (byPerson(s) || mine.some((b) => b.state === "waiting")) { waiting.push({ id: safeId(s.id), title: safeTitle(s.title) }); continue; }
     if (capacity.fit !== null && picked.length < capacity.fit) picked.push({ id: safeId(s.id), title: safeTitle(s.title) });
   }
   return { fit: capacity.fit, capacity, picked, waiting: waiting.slice(0, 3), moreWaiting: Math.max(0, waiting.length - 3) };
