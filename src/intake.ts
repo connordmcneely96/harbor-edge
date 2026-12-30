@@ -105,11 +105,12 @@ import {
   AUTOPILOT_VERSION, CLAIM_TTL_MS, CLAIM_WITHIN_LANES_VERSION, LOOP_CAP,
   PLANNING_ROUND_VERSION, SPLIT_AND_TAG_VERSION, TASK_TAGS,
   autopilotStatusLine, autopilotTick,
-  claimsHeldKey, claimsSnapshotFromRound, formatClaims, formatMergedPlan, formatTaggedTasks,
+  claimsHeldKey, claimsSnapshotFromRound, formatClaims, formatMergedPlan, formatTaggedTasks, hasFreeBuildSlot, nextReadySprint,
   readySprintsFromItems, reassignClaim, recordPullRequest,
   stoppedAtClaims, stoppedAtPlan, stoppedAtTaggedTasks, taggedSnapshotFromRound,
   type EngineId, type Lane as AutopilotLane, type MergedPlan, type PlanningRound,
 } from "./sprint-autopilot";
+import { firstAnswers, planningAskStep, seatsFrom, type AskIO, type AskState } from "./planning-ask";
 import { NO_QUESTION, PRIVATE_BLOCKED_LABEL, claimBlockedAlert, clipQuestion, extractBlockedQuestion, questionKey, readBoardStage, readStageRow, recordStageBlock, recordStageCheck, recordStageMerged, recordStageUnblock } from "./stage-store";
 
 const INSTANCE = "harbor-primary";
@@ -2116,7 +2117,19 @@ export class IntakeBrain extends DurableObject<Env> {
     // A finished or capped round clears so the next ready sprint can start on a later free slot.
     if (round && (round.phase === "done" || round.phase === "capped")) {
       await this.ctx.storage.delete("autopilot:round");
+      await this.ctx.storage.delete("autopilot:ask");
       round = null;
+    }
+    // Runway 60: with PLANNING_ASK=on the agents are asked for real first (never in a private Space, never twice).
+    if (!paused && !round && (hasFreeBuildSlot(openByLane, this.maxOpenPerLane()) || (await this.ctx.storage.get("autopilot:ask")))) {
+      const asked = (await this.ctx.storage.get<AskState>("autopilot:ask")) ?? null;
+      const sprint = readySprints.find((x) => x.id === asked?.sprintId) ?? nextReadySprint(readySprints, null);
+      if (sprint) {
+        const out = await planningAskStep(this.askIO(), { setting: (this.env as unknown as Record<string, string | undefined>).PLANNING_ASK, minutes: (this.env as unknown as Record<string, string | undefined>).PLANNING_ASK_MINUTES, sprint, now: Date.now() }).catch((err) => ({ kind: "waiting" as const, note: `ask failed: ${String(err).slice(0, 120)}` }));
+        if (out.kind === "waiting") { log.push(`autopilot: planning ask ${out.note}`); return `planning round: ${out.note}`; }
+        if (out.kind === "round") { round = out.round; await this.ctx.storage.put("autopilot:round", round); log.push(`autopilot: planning ask ${out.note}`); }
+        if (out.kind === "fixed") log.push(`autopilot: planning ask: ${out.note}`);
+      }
     }
     const action = autopilotTick({
       paused,
@@ -2165,6 +2178,27 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     await this.ctx.storage.put("autopilot:last", { at: new Date().toISOString(), outcome });
     return outcome;
+  }
+
+  /** Runway 60: the live planning ask's storage and project-thread calls. */
+  private askIo?: AskIO; // one per object, so two sweeps at once take turns
+  private askIO(): AskIO {
+    if (this.askIo) return this.askIo;
+    const say = async (body: string) => ((await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body, actingMode: "direct" })) as { message: { id: string } }).message.id;
+    return (this.askIo = {
+      load: async () => (await this.ctx.storage.get<AskState>("autopilot:ask")) ?? null,
+      save: async (st) => { if (st) await this.ctx.storage.put("autopilot:ask", st); else await this.ctx.storage.delete("autopilot:ask"); },
+      postQuestion: say,
+      postNote: async (body) => { await say(body); },
+      readAnswers: async (rootId) => {
+        const st = await this.ctx.storage.get<AskState>("autopilot:ask");
+        const page = (await this.harbor("GET", `/v1/spaces/${await this.digestSpace()}/threads/${encodeURIComponent(rootId)}?limit=200`)) as { messages?: { author?: { memberId?: string }; body?: unknown; deletedAt?: string; offset?: number }[] };
+        const msgs = [...(page.messages ?? [])].sort((a, b) => (a.offset ?? 0) - (b.offset ?? 0));
+        return firstAnswers(msgs.map((m) => ({ authorId: m.author?.memberId, body: m.body, deleted: !!m.deletedAt })), (st?.seats ?? []).map((x) => x.memberId));
+      },
+      seats: async () => seatsFrom(((await this.harbor("GET", "/v1/members")) as { members: { id: string; displayName?: string; kind?: string; ownerId?: string; agentKind?: string }[] }).members),
+      isPrivate: async () => this.isPrivateSpace(await this.digestSpace()).catch(() => true),
+    });
   }
 
   /** 640H: tagged tasks for the approved idea, visible in the project (#digest) chat. */
