@@ -80,7 +80,7 @@ import { factsBlock, githubFacts, githubTarget, pageFacts, type SourceFacts } fr
 import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId, randomToken, refreshTokens, sprintItem, sprintsBase, trackerId, type SprintStatus, type SprintsTokens } from "./sprints";
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 import { engineOf, extractPatch, refusePatch } from "./patch";
-import { plantedLine } from "./planted";
+import { PLANTED_LINE, plantedLine, plantedOrders } from "./planted";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet } from "./later";
 import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
 import { crewOf, heldBy, newestRuns, pullFor, runOf, sayComment, sayProblem, type GhComment, type GhIssue, type Run } from "./live";
@@ -114,7 +114,7 @@ type Source = "youtube" | "x" | "web";
 type Lane = "engine" | "ui";
 type Effort = "S" | "M" | "L";
 /** privateSpace: captured in someone's own space (PRIVATE_SPACES) — its card goes back there and nowhere shared (635B). */
-type Candidate = { id: string; source: Source; url: string; title: string; author: string; text: string; note?: string; privateSpace?: string; by?: string; facts?: SourceFacts | null };
+type Candidate = { id: string; source: Source; url: string; title: string; author: string; text: string; note?: string; /** the page hid an order to bots where people do not see it (95) */ hidden?: boolean; privateSpace?: string; by?: string; facts?: SourceFacts | null };
 type Session = { id: string; builds: string; proof: string; nodes: string[] };
 type Plan = { sessions: Session[]; landed: Set<string>; current: string | null; nodes: Map<string, string>; reuse: Map<string, string>; team: string };
 
@@ -1119,7 +1119,7 @@ export class IntakeBrain extends DurableObject<Env> {
       } else {
         const page = await this.webText(link);
         const clean = normalizeUrl(link);
-        add({ id: `url:${clean}`, source: "web", url: clean, title: page.title || clean, author: new URL(clean).hostname, text: page.text, ...more });
+        add({ id: `url:${clean}`, source: "web", url: clean, title: page.title || clean, author: new URL(clean).hostname, text: page.text, ...(page.hidden ? { hidden: true } : {}), ...more });
       }
       n++;
     }
@@ -1235,8 +1235,8 @@ export class IntakeBrain extends DurableObject<Env> {
     return pageFacts(c.title, c.text);
   }
 
-  private async webText(link: string): Promise<{ title: string; text: string }> {
-    const none = { title: "", text: "" };
+  private async webText(link: string): Promise<{ title: string; text: string; hidden: boolean }> {
+    const none = { title: "", text: "", hidden: false };
     try {
       // Rowboat's own links (uploads, messages) sit behind sign-in: there's nothing public to read (4 Nov: a 404 on
       // an uploaded video became a card, then a build nobody could do).
@@ -1252,7 +1252,9 @@ export class IntakeBrain extends DurableObject<Env> {
       const html = (await res.text()).slice(0, 400_000);
       const title = esc(html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1]?.trim() ?? "");
       const text = esc(html.replace(/<(script|style|noscript|svg)[\s\S]*?<\/\1>/gi, " ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ")).slice(0, 20_000);
-      return { title, text };
+      // Comments never reach the model or the card; an order hidden in one is still worth a warning.
+      const hidden = plantedOrders((html.match(/<!--[\s\S]*?(?:-->|$)/g) ?? []).join("\n")).planted;
+      return { title, text, hidden };
     } catch {
       return none;
     }
@@ -1270,6 +1272,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const inner = (c.text.match(/https?:\/\/[^\s)>\]]+/g) ?? []).find((u) => !tweetId(u));
     if (!inner) return;
     const page = await this.webText(inner);
+    if (page.hidden) c.hidden = true;
     if (substance(page.text).length > substance(c.text).length) c.text = `${c.text}\n\nLinked page (${inner}): ${page.title}\n${page.text}`.slice(0, 30_000);
   }
 
@@ -1485,7 +1488,7 @@ export class IntakeBrain extends DurableObject<Env> {
         `${ICON[c.source]} [${cell(c.title).slice(0, 90)}](${c.url})${c.author ? ` · ${cell(c.author)}` : ""}`,
         `WSJF ${sc.wsjf} · effort ${card.effort} · ${card.lane === "ui" ? "UI lane" : "Engine lane"} · ${sc.moscow}`,
         `Read: ${READ_LABEL[card.read ?? readLevel(c)]}`,
-        plantedLine(c.title, c.text, c.note), // #272: one line when the source gives orders to bots
+        plantedLine(c.title, c.text) || (c.hidden ? PLANTED_LINE : ""), // #272: one line when the source gives orders to bots
         "",
         card.summary,
         card.insights.length ? "\n" + card.insights.map((i) => `- ${i}`).join("\n") : "",

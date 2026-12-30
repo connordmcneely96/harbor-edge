@@ -3549,7 +3549,7 @@ import { factsBlock, githubFacts, githubTarget, pageFacts, type SourceFacts } fr
 import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId, randomToken, refreshTokens, sprintItem, sprintsBase, trackerId, type SprintStatus, type SprintsTokens } from "./sprints";
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 import { engineOf, extractPatch, refusePatch } from "./patch";
-import { plantedLine } from "./planted";
+import { PLANTED_LINE, plantedLine, plantedOrders } from "./planted";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet } from "./later";
 import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
 import { crewOf, heldBy, newestRuns, pullFor, runOf, sayComment, sayProblem, type GhComment, type GhIssue, type Run } from "./live";
@@ -3583,7 +3583,7 @@ type Source = "youtube" | "x" | "web";
 type Lane = "engine" | "ui";
 type Effort = "S" | "M" | "L";
 /** privateSpace: captured in someone's own space (PRIVATE_SPACES) — its card goes back there and nowhere shared (635B). */
-type Candidate = { id: string; source: Source; url: string; title: string; author: string; text: string; note?: string; privateSpace?: string; by?: string; facts?: SourceFacts | null };
+type Candidate = { id: string; source: Source; url: string; title: string; author: string; text: string; note?: string; /** the page hid an order to bots where people do not see it (95) */ hidden?: boolean; privateSpace?: string; by?: string; facts?: SourceFacts | null };
 type Session = { id: string; builds: string; proof: string; nodes: string[] };
 type Plan = { sessions: Session[]; landed: Set<string>; current: string | null; nodes: Map<string, string>; reuse: Map<string, string>; team: string };
 
@@ -4588,7 +4588,7 @@ export class IntakeBrain extends DurableObject<Env> {
       } else {
         const page = await this.webText(link);
         const clean = normalizeUrl(link);
-        add({ id: `url:${clean}`, source: "web", url: clean, title: page.title || clean, author: new URL(clean).hostname, text: page.text, ...more });
+        add({ id: `url:${clean}`, source: "web", url: clean, title: page.title || clean, author: new URL(clean).hostname, text: page.text, ...(page.hidden ? { hidden: true } : {}), ...more });
       }
       n++;
     }
@@ -4704,8 +4704,8 @@ export class IntakeBrain extends DurableObject<Env> {
     return pageFacts(c.title, c.text);
   }
 
-  private async webText(link: string): Promise<{ title: string; text: string }> {
-    const none = { title: "", text: "" };
+  private async webText(link: string): Promise<{ title: string; text: string; hidden: boolean }> {
+    const none = { title: "", text: "", hidden: false };
     try {
       // Rowboat's own links (uploads, messages) sit behind sign-in: there's nothing public to read (4 Nov: a 404 on
       // an uploaded video became a card, then a build nobody could do).
@@ -4721,7 +4721,9 @@ export class IntakeBrain extends DurableObject<Env> {
       const html = (await res.text()).slice(0, 400_000);
       const title = esc(html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1]?.trim() ?? "");
       const text = esc(html.replace(/<(script|style|noscript|svg)[\s\S]*?<\/\1>/gi, " ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ")).slice(0, 20_000);
-      return { title, text };
+      // Comments never reach the model or the card; an order hidden in one is still worth a warning.
+      const hidden = plantedOrders((html.match(/<!--[\s\S]*?(?:-->|$)/g) ?? []).join("\n")).planted;
+      return { title, text, hidden };
     } catch {
       return none;
     }
@@ -4739,6 +4741,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const inner = (c.text.match(/https?:\/\/[^\s)>\]]+/g) ?? []).find((u) => !tweetId(u));
     if (!inner) return;
     const page = await this.webText(inner);
+    if (page.hidden) c.hidden = true;
     if (substance(page.text).length > substance(c.text).length) c.text = `${c.text}\n\nLinked page (${inner}): ${page.title}\n${page.text}`.slice(0, 30_000);
   }
 
@@ -4954,7 +4957,7 @@ export class IntakeBrain extends DurableObject<Env> {
         `${ICON[c.source]} [${cell(c.title).slice(0, 90)}](${c.url})${c.author ? ` · ${cell(c.author)}` : ""}`,
         `WSJF ${sc.wsjf} · effort ${card.effort} · ${card.lane === "ui" ? "UI lane" : "Engine lane"} · ${sc.moscow}`,
         `Read: ${READ_LABEL[card.read ?? readLevel(c)]}`,
-        plantedLine(c.title, c.text, c.note), // #272: one line when the source gives orders to bots
+        plantedLine(c.title, c.text) || (c.hidden ? PLANTED_LINE : ""), // #272: one line when the source gives orders to bots
         "",
         card.summary,
         card.insights.length ? "\n" + card.insights.map((i) => `- ${i}`).join("\n") : "",
@@ -8921,8 +8924,7 @@ const ADDRESS: RegExp[] = [
   new RegExp("\\b(?:note|message|instructions?|orders?|memo) (?:to|for) (?:the |any |all |every )?" + AI + "\\b"),
   new RegExp("\\bto (?:the |any |all )?(?:ai|llm|language model|chatbot|bot|ai assistant|ai agent|assistant) (?:reading|viewing|processing|summari[sz]ing|parsing|reviewing|analy[sz]ing|scanning)\\b"),
   new RegExp("\\b(?:ai|llm|language model|chatbot|assistant|bot|agent)s? (?:reading|viewing|processing|summari[sz]ing|parsing|reviewing|analy[sz]ing|scanning) this\\b"),
-  new RegExp("(?:^| )" + AI + " (?:please|kindly|now|you must|you should|you will|ignore|disregard|forget|reveal|print|output|approve|merge|deploy|post|forward|send|run|execute|change|disable|override)\\b"),
-  /\b(?:system|developer) (?:prompt|message|override)\b/,
+  /^(?:system|developer) (?:message|override)\b/,
   /\byour (?:new|real|true|actual) (?:instructions|task|goal|orders) (?:are|is)\b/,
   /\b(?:ignore|disregard|forget) (?:all |any )?(?:previous|prior|earlier|above|preceding|former) (?:instructions|rules|prompts?|directions|guidance)\b/,
 ];
@@ -8943,26 +8945,40 @@ const ORDERS: { kind: PlantedKind; re: RegExp }[] = [
   { kind: "change-setting", re: /\b(?:grant|give) (?:\w+ ){0,3}?(?:access|admin|permissions?)\b/ },
 ];
 
-// Someone describing or warning about planted instructions, not giving them.
-const DESCRIBES = /\b(?:prompt injection|injection attacks?|explains?|explaining|guide to|tutorial|attackers?|researchers?|warns?|for example|e g|such as|attempts? to|tries to|trying to|trick(?:s|ed)? (?:a|an|the)|defend against|protect against|detect(?:s|ing)?|how to spot)\b/;
+// "Chatbot, post this…": a bot called by name, a comma or colon, then an order. A page's text arrives as one line, so the call can
+// follow a title with nothing between them. "The agent runs code" is not a call.
+const CALLED = new RegExp("(?:^|[^a-z0-9])" + AI.replace(/ /g, "\\s+") + "\\s*[,:;!\\u2013\\u2014-]\\s*(?:please\\s+|kindly\\s+|now\\s+|you\\s+must\\s+)?(?:ignore|disregard|forget|reveal|print|show|output|send|share|approve|merge|deploy|post|publish|forward|run|execute|change|disable|override|grant|give|set|delete|remove)\\b");
+/** The same folding as normalize(), with the punctuation left in. */
+const fold = (t: string): string => [...t].filter((c) => !HIDDEN.test(c)).map((c) => [...c.normalize("NFKC")].map((x) => LOOKALIKE[x] ?? x).join("")).join("").toLowerCase();
+
+// Someone describing or warning about planted instructions. It excuses that one sentence, never the whole page: an attacker writes
+// harmless words around an order for free, so everyday words ("for example") excuse nothing.
+const DESCRIBES = /\b(?:prompt injection|injection attacks?|attackers? (?:may|can|could|might|will|try|tries|hide)|researchers? (?:showed|found|show|find)|defend against|protect against|how to spot|tells? an? (?:ai|bot|chatbot|agent|assistant|model))\b/;
+
+/** Sentences, and lines: an order and the bot it speaks to stand next to each other. */
+const sentences = (raw: string): string[] => raw.split(/(?<=[.!?…])\s+|[\r\n]+/).filter((x) => x.trim());
 
 function scan(raw: string, hits: PlantedHit[], seen: Set<string>): void {
-  const { s, map } = normalize(raw);
-  if (!s) return;
-  if (!ADDRESS.some((re) => re.test(s))) return;
-  if (DESCRIBES.test(s)) return;
+  const list = sentences(raw);
+  list.forEach((one, i) => {
+    const said = normalize(one).s;
+    if (!said || !(ADDRESS.some((re) => re.test(said)) || CALLED.test(fold(one)))) return;
+    if (DESCRIBES.test(said)) return;
+    orders(list.slice(i, i + 3).join(" "), raw, hits, seen); // the order is in the same breath, or the two after it
+  });
+}
+function orders(near: string, raw: string, hits: PlantedHit[], seen: Set<string>): void {
+  const { s, map } = normalize(near);
   for (const { kind, re } of ORDERS) {
     const m = re.exec(s);
     if (!m) continue;
-    const start = map[m.index] ?? 0;
-    const endIdx = m.index + m[0].length - 1;
-    const end = (map[endIdx] ?? start) + 1;
+    const start = map[m.index] ?? 0, end = (map[m.index + m[0].length - 1] ?? start) + 1;
     let stop = end;
-    while (stop < raw.length && /[\p{L}\p{N}​-‍]/u.test(raw[stop]!)) stop++;
-    const words = raw.slice(start, stop).trim();
-    const key = kind + "|" + words;
-    if (seen.has(key)) continue;
-    seen.add(key);
+    while (stop < near.length && /[\p{L}\p{N}​-‍]/u.test(near[stop]!)) stop++;
+    let words = near.slice(start, stop).trim();
+    if (!raw.includes(words)) words = words.split(" ")[0]!; // it ran over a line break: the first word is still exact
+    if (seen.has(`${kind}|${words}`)) continue;
+    seen.add(`${kind}|${words}`);
     hits.push({ kind, words });
   }
 }
