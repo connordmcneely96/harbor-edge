@@ -27,6 +27,8 @@ export interface AgentRecord {
   work: string[] | null;
   /** The name of the secret it uses, e.g. GROK_WAKE_KEY. Never the value. */
   secret?: string;
+  /** What its key may do (src/seat-rights.ts): "read", "draft", "post". None or unknown means read. */
+  rights?: string[];
 }
 
 export const REACHES: Reach[] = ["builder", "webhook", "email", "api", "poll", "door"];
@@ -36,10 +38,10 @@ export const WAKE_REACHES: Reach[] = ["webhook", "email", "api"];
 
 // All four run on the owner's own plan, on their side: Harbor holds no plan sign-in (docs/multi-tenant.md, rule 6).
 export const AGENT_RECORDS: AgentRecord[] = [
-  { id: "claude", names: ["Claude"], engine: "claude", reach: "builder", pays: "own-runtime", harness: "claude-code-action", skills: null, mcp: null, work: ["code", "check"] },
-  { id: "grok-chief", names: ["Grok"], engine: "grok", reach: "webhook", pays: "own-runtime", harness: null, skills: null, mcp: null, work: ["scout", "digest", "spec"], secret: "GROK_WAKE_KEY" },
-  { id: "gemini-agent", names: ["Gemini"], engine: "gemini", reach: "email", pays: "own-runtime", harness: null, skills: null, mcp: null, work: ["research"], secret: "GEMINI_WAKE_EMAIL" },
-  { id: "antigravity", names: ["Antigravity"], engine: "gemini", reach: "api", pays: "own-runtime", harness: null, skills: null, mcp: null, work: ["code"], secret: "ANTIGRAVITY_API_KEY" },
+  { id: "claude", names: ["Claude"], engine: "claude", reach: "builder", pays: "own-runtime", harness: "claude-code-action", skills: null, mcp: null, work: ["code", "check"], rights: ["read", "draft", "post"] },
+  { id: "grok-chief", names: ["Grok"], engine: "grok", reach: "webhook", pays: "own-runtime", harness: null, skills: null, mcp: null, work: ["scout", "digest", "spec"], secret: "GROK_WAKE_KEY", rights: ["read", "draft", "post"] },
+  { id: "gemini-agent", names: ["Gemini"], engine: "gemini", reach: "email", pays: "own-runtime", harness: null, skills: null, mcp: null, work: ["research"], secret: "GEMINI_WAKE_EMAIL", rights: ["read", "draft", "post"] },
+  { id: "antigravity", names: ["Antigravity"], engine: "gemini", reach: "api", pays: "own-runtime", harness: null, skills: null, mcp: null, work: ["code"], secret: "ANTIGRAVITY_API_KEY", rights: ["read", "draft", "post"] },
 ];
 
 const SECRET_NAME = /^[A-Z][A-Z0-9_]{2,}$/;
