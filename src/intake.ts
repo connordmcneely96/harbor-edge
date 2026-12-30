@@ -46,6 +46,7 @@
  * proposal use Workers AI through AI Gateway, so our plan never reaches a free tier
  * that trains on prompts. Each agent has a weekly spend cap (AGENT_WEEKLY_USD).
  */
+import * as followupsApi from "./followups";
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
 import { admit, effortUsd, riskOf, riskText, waitingLine, type RiskNote, type WaitKind } from "./admission";
 import { ensurePullCounts, readPullCounts, recordMainMerges, recordPullList, recordPullWebhook, readPullGaps, renderStandup, savePullGaps } from "./pull-counts";
@@ -568,6 +569,7 @@ export class IntakeBrain extends DurableObject<Env> {
       ensureHealth(this.ctx.storage.sql); // 40a: how the app answers, version by version
       ensureAttempts(this.ctx.storage.sql); ensureFlags(this.ctx.storage.sql); ensureMisses(this.ctx.storage.sql); // #251: attempt log and task flags; runway 77: miss log
       ensurePullCounts(this.ctx.storage.sql); // 638V correction: count every PR, card or not (src/pull-counts.ts)
+      this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS followups (id INTEGER PRIMARY KEY AUTOINCREMENT, space_id TEXT NOT NULL, root_id TEXT NOT NULL, owner_id TEXT NOT NULL, owner_name TEXT NOT NULL, is_agent INTEGER NOT NULL DEFAULT 0, private INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL, due_at INTEGER NOT NULL, created_at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'open', tries INTEGER NOT NULL DEFAULT 0, alerted INTEGER NOT NULL DEFAULT 0, late INTEGER NOT NULL DEFAULT 0)`); // runway 105: dated follow-ups
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS hub (id TEXT PRIMARY KEY, repo TEXT, issue INTEGER, issue_url TEXT, space_id TEXT, root_id TEXT, state TEXT, reported_at INTEGER)`);
     });
   }
@@ -2673,6 +2675,25 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.logMiss(row, repo, "reworked", `revise:${itemId}:${h.toString(36)}`, `card ${trackerId(itemId)}`, "spec", words);
   }
 
+  /** "@LLD Agent check back <when>: <note>", "follow-ups" and "cancel follow-up <n>" (runway 105). */
+  async followupCommand(kind: "check" | "list" | "cancel", text: string, spaceId: string, rootId: string, who: { id: string; name: string; agent: boolean; admin: boolean }): Promise<string> {
+    const f = followupsApi;
+    return f.followupCommand({ sql: this.ctx.storage.sql, paused: () => this.paused(), seen: async () => false, post: async () => {}, alert: async () => null, isPrivate: (id) => this.isPrivateSpace(id) }, kind, text, spaceId, rootId, who);
+  }
+
+  /** Every five minutes: post the follow-ups whose time has come, each once, into its own thread (runway 105). */
+  async deliverFollowups(now = Date.now()): Promise<void> {
+    const f = followupsApi;
+    await f.deliverFollowups({
+      sql: this.ctx.storage.sql,
+      paused: () => this.paused(),
+      seen: async (spaceId, rootId, body) => ((await this.harbor("GET", `/v1/spaces/${spaceId}/threads/${rootId}?limit=200`)) as { messages?: Msg[] }).messages?.some((m) => m.body === body) ?? false,
+      post: async (spaceId, rootId, body) => { await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: rootId, body, actingMode: "direct" }); },
+      alert: (a) => this.alert(a),
+      isPrivate: (id) => this.isPrivateSpace(id),
+    }, now).catch((err) => console.error(JSON.stringify({ msg: "follow-ups failed", error: String(err).slice(0, 200) })));
+  }
+
   /** "@LLD Agent scoreboard" (runway 57, part 2): merged, reworked and dropped per engine, from stored records only. */
   async scoreboard(): Promise<string> {
     const { scoreboardText } = await import("./scoreboard");
@@ -2991,6 +3012,7 @@ export class IntakeBrain extends DurableObject<Env> {
       await this.deployLine(),
       waitingLine([...(await this.ctx.storage.list<{ kind: WaitKind; detail?: string; item: string }>({ prefix: "admit:" })).entries()].filter(([k, w]) => k.startsWith("admit:") && typeof w?.item === "string" && this.ctx.storage.sql.exec("SELECT 1 FROM items WHERE id = ? AND status = 'queued'", w.item).toArray().length).map(([, w]) => w)),
       outboxLine(this.ctx.storage.sql),
+      followupsApi.followupLine(this.ctx.storage.sql),
       alertsLine(this.env),
       dataRulesLine(this.env),
       await this.lastActivityLine(),
@@ -3256,6 +3278,7 @@ export class IntakeBrain extends DurableObject<Env> {
       if (!waiting.has(id)) this.ctx.storage.sql.exec("DELETE FROM snoozes WHERE member = ? AND item = ?", m, id); // decided meanwhile
       else if (Number(r.until) <= now && !Number(r.told)) { this.ctx.storage.sql.exec("UPDATE snoozes SET told = 1 WHERE member = ? AND item = ?", m, id); due.set(m, [...(due.get(m) ?? []), waiting.get(id)!]); }
     }
+    await this.deliverFollowups(now); // runway 105: dated follow-ups
     const subs = await this.pushSubs();
     for (const [m, titles] of due) await this.pushTo(backAlert(titles, home), subs.filter((s) => s.memberId === m)).catch(() => null);
     for (const [key, held] of await this.ctx.storage.list<Held[]>({ prefix: "push:held:" })) {
