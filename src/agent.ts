@@ -95,7 +95,7 @@ async function eachId(ids: string[], run: (id: string) => Promise<string>): Prom
   return out.join("\n");
 }
 
-export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "decisions" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | { kind: "reassign"; taskId: string; engine: "gemini" | "claude" | "grok" } | { kind: "miss"; text: string } | { kind: "misses" } | { kind: "followup"; op: "check" | "list" | "cancel"; text: string } | null {
+export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "decisions" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | { kind: "reassign"; taskId: string; engine: "gemini" | "claude" | "grok" } | { kind: "miss"; text: string } | { kind: "misses" } | { kind: "followup"; op: "check" | "list" | "cancel"; text: string } | { kind: "scoreboard" } | null {
   let text = withoutSelf(body, selfName);
   // Drop "harbor"/"please" only as whole words, so a repo named "harbor-edge" survives.
   text = text.replace(/`/g, " ").trim().replace(/^(?:(?:harbor|please)\s+)+/i, "").replace(/\s+please$/i, "").trim().replace(/\s+/g, " ");
@@ -110,6 +110,7 @@ export function repoCommand(body: string, selfName = ""): { kind: "target"; id: 
   if (/^follow-?ups[.!?]?$/i.test(text)) return { kind: "followup", op: "list", text: "" };
   const fc = text.match(/^cancel follow-?up\s+#?(\d+)[.!?]?$/i);
   if (fc) return { kind: "followup", op: "cancel", text: fc[1]! };
+  if (/^scoreboard[.!?]?$/i.test(text)) return { kind: "scoreboard" }; // runway 57, part 2
   const ms = text.match(/^miss\s*:\s*(.+)$/i);
   if (ms) return { kind: "miss", text: ms[1]! };
   if (/^connect (?:nexus )?sprints[.!?]?$/i.test(text)) return { kind: "connect" };
@@ -449,7 +450,7 @@ export class AgentBrain extends DurableObject<Env> {
         const who = this.names.get(inv.trigger.authorId) ?? "someone";
         const skip = action === "skip" || intent?.kind === "skip";
         const repo = (intent?.kind === "build" ? intent.repo : undefined) ?? pickedRepo;
-        return void (await say(await intake.approveInThread(threadRootId, repo, who, skip)));
+        return void (await say(await intake.approveInThread(threadRootId, repo, who, skip, inv.trigger.authorId)));
       }
       if (action !== "chat") {
         await this.loadNames();
@@ -469,6 +470,7 @@ export class AgentBrain extends DurableObject<Env> {
         const reply =
           rc.kind === "repos" ? await intake.reposLine()
           : rc.kind === "followup" ? await intake.followupCommand(rc.op, rc.text, spaceId, threadRootId, { id: inv.trigger.authorId, name: who, agent: this.agents.has(inv.trigger.authorId), admin: !!this.env.HARBOR_ADMINS && this.mayResume(inv.trigger.authorId, who) })
+          : rc.kind === "scoreboard" ? await intake.scoreboard()
           : rc.kind === "miss" || rc.kind === "misses" ? await intake.missCommand(rc.kind, rc.kind === "miss" ? rc.text : "", spaceId, threadRootId)
           : rc.kind === "decisions" ? renderDecisions(await intake.decisions(spaceId))
           : rc.kind === "trace" ? await intake.trace(rc.id)
