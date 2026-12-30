@@ -52,7 +52,7 @@ export function createReview(d, send) {
     go.disabled = false; said.textContent = a.text; if (a.ok) { r.notes = []; whole.hidden = true; } draw();
   });
   const s = d.fix.sent;
-  if (s) said.textContent = s.answered ? `A new commit came after ${s.who || "a teammate"}'s ${s.n === 1 ? "note" : `${s.n} notes`}. Read it again.` : `${s.who || "A teammate"} sent ${s.n === 1 ? "a note" : `${s.n} notes`}. No new commit yet.`;
+  if (s) said.textContent = s.answered ? `A new commit came after ${s.who || "a teammate"}'s ${s.n === 1 ? "note" : `${s.n} notes`}. ${s.note ?? "Read it again."}` : `${s.who || "A teammate"} sent ${s.n === 1 ? "a note" : `${s.n} notes`}. No new commit yet.`;
   bar.append(count, list, go, whole, said); draw();
   return {
     bar, edit, has: (path) => r.read.includes(path), total: (n) => { files = n; draw(); },

@@ -1,5 +1,7 @@
 // T16 · Property tests (runway 82): statements that must never fail, checked on generated inputs.
 // Small seeded generator (mulberry32), no package. Set PROP_SEED=<n> to replay a failure.
+import { DatabaseSync } from "node:sqlite";
+import { SETTLE_MS, ensureOutbox, once } from "../src/outbox.ts";
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -141,5 +143,35 @@ describe("properties (seed printed on failure)", () => {
         assert.equal(new Set(round.prUrls).size, round.prUrls.length);
       }
     });
+  });
+});
+
+// The third statement of runway 82, possible now that the outbox exists (39): an effect is recorded once, and happens at most once.
+describe("the outbox", () => {
+  test("an effect happens at most once, whatever GitHub answers and wherever Harbor stops", async () => {
+    for (let i = 0; i < RUNS; i++) {
+      const seed = (BASE_SEED + i) >>> 0, r = rng(seed), db = new DatabaseSync(":memory:");
+      let dead = false; // Harbor stopped: nothing after this moment is written
+      const sql = { exec: (q: string, ...a: unknown[]) => { if (dead) throw new Error("stopped"); const st = db.prepare(q); if (/^\s*SELECT/i.test(q)) return { toArray: () => st.all(...(a as never[])) as Record<string, unknown>[] }; st.run(...(a as never[])); return { toArray: () => [] }; } };
+      ensureOutbox(sql);
+      let now = 1e12; const made: number[] = [], lag = r.int(0, SETTLE_MS - 1), said = new Set<number>();
+      const send = async () => {
+        const how = r.pick(["ok", "lost-done", "lost-not", "refused", "stop-done", "stop-not"] as const);
+        if (how === "refused") throw new Error("GitHub POST /x → 422 no");
+        if (how === "ok" || how.endsWith("-done")) made.push(now);
+        if (how.startsWith("stop")) { dead = true; throw new Error("stopped"); }
+        if (how.startsWith("lost")) throw new Error("GitHub POST /x → 502 ");
+        return made.length;
+      };
+      // The list lags a little behind, and sometimes can't be read.
+      const find = async () => { if (r.next() < 0.2) throw new Error("GitHub GET → 503"); return made.length && now - made[0]! >= lag ? 1 : null; };
+      for (let step = 0, steps = r.int(2, 14); step < steps; step++) {
+        dead = false; now += r.int(0, SETTLE_MS * 2);
+        await once(sql, { key: "issue:o/r:1", kind: "build issue", target: "o/r" }, send, find, (n) => `#${n}`, () => now).then((x) => said.add(x.value)).catch(() => {});
+        assert.ok(made.length <= 1, `done ${made.length} times · seed ${seed} · replay with PROP_SEED=${seed}`);
+        assert.equal(db.prepare("SELECT COUNT(*) AS n FROM effects").get()!.n, 1, `one record · seed ${seed}`);
+      }
+      assert.ok(said.size <= 1); if (said.size) assert.equal(made.length, 1, `said done, was not · seed ${seed}`);
+    }
   });
 });

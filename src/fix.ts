@@ -58,6 +58,24 @@ export function fixComment(notes: FixNote[], files: PullFile[], who: string, sha
   });
   return `@claude ${notes.length === 1 ? "one note" : `${notes.length} notes`} from ${name}'s review, sent from Harbor, written on commit ${sha.slice(0, 7)}. Fix each one on this pull request's own branch; do not open another.\n\n${items.join("\n\n")}\n\nFollow AGENTS.md. Change only what the notes ask for. If a note is wrong or unclear, say so and leave that part alone. When you finish, answer each number in one line: what you changed, or why not. Never deploy. A person reads it again and merges.`;
 }
+/**
+ * Runway 93: a unit sent back comes back alone. Which files of this pull request the new commits touched that no note named.
+ * Tests and setup.sh (a copy of src/) follow the code, so they don't count; a note on the whole pull request covers everything.
+ * `changed` is what differs between the commit the notes were written on and the new one; files that only came in from main are
+ * not part of the pull request, so they are left out.
+ */
+export function strayed(noted: string[], changed: string[], inPull: string[]): string[] {
+  if (noted.includes("")) return [];
+  const named = new Set(noted), mine = new Set(inPull);
+  return [...new Set(changed)].filter((f) => mine.has(f) && !named.has(f) && f !== "setup.sh" && chapterOf(f) !== "tests").sort();
+}
+/** What the person who sent the notes reads. `stray` null: GitHub could not be read, which is not "nothing else changed". */
+export function answeredText(stray: string[] | null): string {
+  if (!stray) return "Harbor couldn't read which files changed. Read it again before you merge.";
+  if (!stray.length) return "It stayed in the files you noted. Read them again before you merge.";
+  const show = stray.slice(0, 3).map((f) => f.split("/").pop()).join(", ");
+  return `It also changed ${show}${stray.length > 3 ? ` and ${stray.length - 3} more` : ""}, which you didn't note. Read ${stray.length === 1 ? "that" : "those"} first.`;
+}
 /** What a careful reader checks first, from the files alone. It sorts attention; it judges nothing. */
 export function lookFirst(files: PullFile[]): string[] {
   const out: string[] = [], name = (f: PullFile) => f.filename.split("/").pop()!;
