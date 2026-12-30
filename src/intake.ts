@@ -46,6 +46,7 @@
  * proposal use Workers AI through AI Gateway, so our plan never reaches a free tier
  * that trains on prompts. Each agent has a weekly spend cap (AGENT_WEEKLY_USD).
  */
+import { LABEL as GUARD_LABEL, comment as guardComment, findings as guardFindings, type PullFile as GuardFile } from "./guard";
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
 import { ensurePullCounts, readPullCounts, recordMainMerges, recordPullList, recordPullWebhook, readPullGaps, renderStandup, savePullGaps } from "./pull-counts";
 import { buildStandup, centralDateLabel, centralDay, centralHour, inClaimOrder, type StandupCard, type StandupIssue, type StandupPull } from "./standup";
@@ -3644,6 +3645,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const pr = payload.pull_request as GhPull;
       if (payload.action === "synchronize" && pr.head?.sha) await this.fixAnswered(repo, pr.number, pr.head.sha); // 304
       recordPullWebhook(this.ctx.storage.sql, repo, payload.action, pr);
+      if (payload.action !== "closed") await this.guardPull(repo, pr);
       const known = this.ctx.storage.sql.exec("SELECT item_id FROM pulls WHERE repo = ? AND pr = ?", repo, pr.number).toArray()[0];
       const issueNo = Number((pr.body ?? "").match(PR_CLOSES)?.[1] ?? (pr.head?.ref ?? "").match(/issue-(\d+)/)?.[1] ?? 0);
       const item = known ? this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ?", known.item_id).toArray()[0] : issueNo ? byIssue(issueNo) : undefined;
@@ -3779,6 +3781,38 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.ctx.storage.put("watch:last", { at: new Date().toISOString(), outcome });
   }
 
+  /**
+   * Runway 73: label a pull request that changes what judges it, once per commit, and say which files to read first.
+   * The sweep calls it too, so a missed webhook only makes it late. It never throws: a guard that fails must not stop the rest.
+   */
+  private async guardPull(repo: string, pr: { number: number; state?: string; head?: { sha?: string } }): Promise<void> {
+    const head = pr.head?.sha, at = `guard:${repo.toLowerCase()}#${pr.number}`;
+    if (!head || !this.env.INTAKE_GH_TOKEN || this.guarding.has(at)) return;
+    this.guarding.add(at);
+    try {
+      const was = await this.ctx.storage.get<{ head: string; comment?: number; body?: string; hit?: boolean }>(at);
+      if (was?.head === head) return;
+      const files: GuardFile[] = [];
+      for (let page = 1; page <= 30; page++) {
+        const got = (await this.gh("GET", `/repos/${repo}/pulls/${pr.number}/files?per_page=100&page=${page}`)) as GuardFile[];
+        files.push(...got);
+        if (got.length < 100) break;
+      }
+      const cut = files.length >= 3000, list = guardFindings(files), hit = list.length > 0 || cut; // GitHub lists at most 3000 files
+      if (hit) await this.gh("POST", `/repos/${repo}/issues/${pr.number}/labels`, { labels: [GUARD_LABEL] });
+      else if (was?.hit) await this.gh("DELETE", `/repos/${repo}/issues/${pr.number}/labels/${GUARD_LABEL}`).catch((err) => { if (!String(err).includes("404")) throw err; });
+      const body = guardComment(list, cut);
+      let id = was?.comment;
+      if (id ? was?.body !== body : hit) {
+        const c = (await this.gh(id ? "PATCH" : "POST", id ? `/repos/${repo}/issues/comments/${id}` : `/repos/${repo}/issues/${pr.number}/comments`, { body })) as { id?: number };
+        id = c.id ?? id;
+      }
+      await this.ctx.storage.put(at, { head, hit, body, ...(id ? { comment: id } : {}) });
+    } catch (err) { console.error(JSON.stringify({ msg: "check guard failed", error: String(err).slice(0, 200) })); }
+    finally { this.guarding.delete(at); }
+  }
+  private guarding = new Set<string>();
+
   /** T13 (src/stall.ts): a `building` issue with no news and no open pull request raises one alert per stall, in every build repo. */
   private async stallSweep(): Promise<void> {
     if ((await this.paused()) || Date.now() - ((await this.ctx.storage.get<number>("stall:last")) ?? 0) < SWEEP_EVERY_MS) return;
@@ -3816,6 +3850,8 @@ export class IntakeBrain extends DurableObject<Env> {
         const merged = !!p.merged_at;
         recordAttempt(sql, { key: `pr:${repo.toLowerCase()}#${p.number}`, repo, issue: m, agent: agentOfPull(p.head?.ref, labels.get(m)), at: Date.parse(String(merged ? p.merged_at : p.closed_at)), outcome: merged ? "worked" : "failed", why: merged ? `pull request ${p.number} merged` : `pull request ${p.number} closed without merging` });
       }
+      for (const p of all.filter((x) => x.state === "open").slice(0, 20)) await this.guardPull(repo, p as { number: number; head?: { sha?: string } });
+      for (const p of all.filter((x) => x.state === "closed")) await this.ctx.storage.delete(`guard:${repo.toLowerCase()}#${p.number}`);
       const withPull = issuesWithPull(all);
       for (const n of withPull) closeNoRecord(sql, repo, n, "its pull request exists");
       const priv = (n: number) => sql.exec("SELECT 1 AS n FROM items WHERE issue = ? AND issue_repo = ? AND origin_space IS NOT NULL LIMIT 1", n, repo).toArray().length > 0;

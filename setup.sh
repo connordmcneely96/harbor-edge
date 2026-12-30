@@ -3539,6 +3539,7 @@ cat > src/intake.ts <<'HARBOR_EOF'
  * proposal use Workers AI through AI Gateway, so our plan never reaches a free tier
  * that trains on prompts. Each agent has a weekly spend cap (AGENT_WEEKLY_USD).
  */
+import { LABEL as GUARD_LABEL, comment as guardComment, findings as guardFindings, type PullFile as GuardFile } from "./guard";
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
 import { ensurePullCounts, readPullCounts, recordMainMerges, recordPullList, recordPullWebhook, readPullGaps, renderStandup, savePullGaps } from "./pull-counts";
 import { buildStandup, centralDateLabel, centralDay, centralHour, inClaimOrder, type StandupCard, type StandupIssue, type StandupPull } from "./standup";
@@ -7137,6 +7138,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const pr = payload.pull_request as GhPull;
       if (payload.action === "synchronize" && pr.head?.sha) await this.fixAnswered(repo, pr.number, pr.head.sha); // 304
       recordPullWebhook(this.ctx.storage.sql, repo, payload.action, pr);
+      if (payload.action !== "closed") await this.guardPull(repo, pr);
       const known = this.ctx.storage.sql.exec("SELECT item_id FROM pulls WHERE repo = ? AND pr = ?", repo, pr.number).toArray()[0];
       const issueNo = Number((pr.body ?? "").match(PR_CLOSES)?.[1] ?? (pr.head?.ref ?? "").match(/issue-(\d+)/)?.[1] ?? 0);
       const item = known ? this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ?", known.item_id).toArray()[0] : issueNo ? byIssue(issueNo) : undefined;
@@ -7272,6 +7274,38 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.ctx.storage.put("watch:last", { at: new Date().toISOString(), outcome });
   }
 
+  /**
+   * Runway 73: label a pull request that changes what judges it, once per commit, and say which files to read first.
+   * The sweep calls it too, so a missed webhook only makes it late. It never throws: a guard that fails must not stop the rest.
+   */
+  private async guardPull(repo: string, pr: { number: number; state?: string; head?: { sha?: string } }): Promise<void> {
+    const head = pr.head?.sha, at = `guard:${repo.toLowerCase()}#${pr.number}`;
+    if (!head || !this.env.INTAKE_GH_TOKEN || this.guarding.has(at)) return;
+    this.guarding.add(at);
+    try {
+      const was = await this.ctx.storage.get<{ head: string; comment?: number; body?: string; hit?: boolean }>(at);
+      if (was?.head === head) return;
+      const files: GuardFile[] = [];
+      for (let page = 1; page <= 30; page++) {
+        const got = (await this.gh("GET", `/repos/${repo}/pulls/${pr.number}/files?per_page=100&page=${page}`)) as GuardFile[];
+        files.push(...got);
+        if (got.length < 100) break;
+      }
+      const cut = files.length >= 3000, list = guardFindings(files), hit = list.length > 0 || cut; // GitHub lists at most 3000 files
+      if (hit) await this.gh("POST", `/repos/${repo}/issues/${pr.number}/labels`, { labels: [GUARD_LABEL] });
+      else if (was?.hit) await this.gh("DELETE", `/repos/${repo}/issues/${pr.number}/labels/${GUARD_LABEL}`).catch((err) => { if (!String(err).includes("404")) throw err; });
+      const body = guardComment(list, cut);
+      let id = was?.comment;
+      if (id ? was?.body !== body : hit) {
+        const c = (await this.gh(id ? "PATCH" : "POST", id ? `/repos/${repo}/issues/comments/${id}` : `/repos/${repo}/issues/${pr.number}/comments`, { body })) as { id?: number };
+        id = c.id ?? id;
+      }
+      await this.ctx.storage.put(at, { head, hit, body, ...(id ? { comment: id } : {}) });
+    } catch (err) { console.error(JSON.stringify({ msg: "check guard failed", error: String(err).slice(0, 200) })); }
+    finally { this.guarding.delete(at); }
+  }
+  private guarding = new Set<string>();
+
   /** T13 (src/stall.ts): a `building` issue with no news and no open pull request raises one alert per stall, in every build repo. */
   private async stallSweep(): Promise<void> {
     if ((await this.paused()) || Date.now() - ((await this.ctx.storage.get<number>("stall:last")) ?? 0) < SWEEP_EVERY_MS) return;
@@ -7309,6 +7343,8 @@ export class IntakeBrain extends DurableObject<Env> {
         const merged = !!p.merged_at;
         recordAttempt(sql, { key: `pr:${repo.toLowerCase()}#${p.number}`, repo, issue: m, agent: agentOfPull(p.head?.ref, labels.get(m)), at: Date.parse(String(merged ? p.merged_at : p.closed_at)), outcome: merged ? "worked" : "failed", why: merged ? `pull request ${p.number} merged` : `pull request ${p.number} closed without merging` });
       }
+      for (const p of all.filter((x) => x.state === "open").slice(0, 20)) await this.guardPull(repo, p as { number: number; head?: { sha?: string } });
+      for (const p of all.filter((x) => x.state === "closed")) await this.ctx.storage.delete(`guard:${repo.toLowerCase()}#${p.number}`);
       const withPull = issuesWithPull(all);
       for (const n of withPull) closeNoRecord(sql, repo, n, "its pull request exists");
       const priv = (n: number) => sql.exec("SELECT 1 AS n FROM items WHERE issue = ? AND issue_repo = ? AND origin_space IS NOT NULL LIMIT 1", n, repo).toArray().length > 0;
@@ -10762,6 +10798,62 @@ export function weekMessage(now: Quality | null, before: Quality | null, spend: 
     now.tasks ? `- Needed more than one try: ${now.reworked} of ${now.tasks} tasks.` : "- Tries per task: none on record this week.",
     `- Model spend Harbor can see: $${spend.usd.toFixed(2)} for ${spend.calls} calls. Builds run on subscriptions, so a price per merged change isn't known.`,
   ].join("\n");
+}
+HARBOR_EOF
+
+cat > src/guard.ts <<'HARBOR_EOF'
+// Check-file guard (runway 73 and 186): says when a pull request changes the checks that judge it.
+//
+// It runs in Harbor, from the deployed copy of main, so a pull request can't edit its judge. It started as a GitHub workflow on
+// `pull_request_target`, which GitHub now switches off for public repos; Harbor hears about every pull request anyway. It reads
+// the list of changed files and runs none of the code. It adds the label `touches-checks` and one comment. It blocks nothing
+// and approves nothing: a person reads those files first and merges.
+
+export interface PullFile { filename: string; previous_filename?: string; status?: string; changes?: number; patch?: string }
+export interface Finding { file: string; why: string }
+
+export const LABEL = "touches-checks";
+export const MARK = "<!-- harbor-check-guard -->";
+
+/** Files that decide what may pass, merge, deploy or be approved. First match wins; the words go in the comment. */
+export const GUARDED: [RegExp, string][] = [
+  [/^\.github\//, "workflows: they check, merge and deploy"],
+  [/^scripts\/(check-embeds|dispatch|risk-label)\.mjs$/, "scripts that judge a change"],
+  [/(^|\/)command-gate[\w.-]*\.(mjs|js|json)$|(^|\/)\.claude\/(settings[\w.-]*\.json$|hooks\/)/, "the command gate"],
+  [/^src\/(guard|admission|merge|spec|tool-gate|provider-rules|door|tenant|loop-guard|contract)\.ts$/, "rules in code for approving, merging and reaching tools"],
+  [/^harbor\.config\.env$/, "who may merge, approve and resume"],
+  [/(^|\/)(package\.json|tsconfig\.json)$/, "what `npm test` and the typecheck run"],
+];
+/** The rule files grow with most changes, so only a line taken out or reworded counts. */
+const RULES = /^(AGENTS|CLAUDE|DESIGN)\.md$/;
+const TEST = /(^|\/)(test|tests|__tests__)\/|\.test\.[cm]?[jt]sx?$/;
+const SKIP = /^[+]\s*(?:(?:test|it|describe)\.(?:skip|todo|only)\b|(?:xit|xtest|xdescribe)\b)|^\+.*\{\s*(?:skip|todo)\s*:/m;
+
+/** What a reader should look at first: guarded files, and tests that lost checks. New tests alone are never a finding. */
+export function findings(files: PullFile[] | null | undefined): Finding[] {
+  const out: Finding[] = [];
+  for (const f of files ?? []) {
+    const names = [f.filename, f.previous_filename].filter((n): n is string => !!n);
+    const hit = GUARDED.find(([re]) => names.some((n) => re.test(n)));
+    if (hit) { out.push({ file: f.filename, why: hit[1] }); continue; }
+    if (names.some((n) => RULES.test(n))) { const gone = (f.patch ?? "").match(/^-(?!--\s).*\S/gm)?.length ?? 0; if (gone || !f.patch) out.push({ file: f.filename, why: gone ? `${gone} rule ${gone === 1 ? "line" : "lines"} removed or reworded` : "too long to read here" }); continue; }
+    if (!names.some((n) => TEST.test(n))) continue;
+    const patch = f.patch ?? "";
+    const lost = (patch.match(/^-.*\bassert\b|^-.*\bexpect\(/gm) ?? []).length, won = (patch.match(/^\+.*\bassert\b|^\+.*\bexpect\(/gm) ?? []).length;
+    if (f.status === "removed") out.push({ file: f.filename, why: "a test file is deleted" });
+    else if (f.status === "renamed" && !TEST.test(f.filename)) out.push({ file: f.filename, why: "a test file no longer runs as a test" });
+    else if (SKIP.test(patch)) out.push({ file: f.filename, why: "a test is skipped, or only one is run" });
+    else if (lost > won) out.push({ file: f.filename, why: `${lost} checks removed, ${won} added` });
+    else if (lost > 0) out.push({ file: f.filename, why: `${lost} existing ${lost === 1 ? "check" : "checks"} changed` });
+    else if (!f.patch && (f.changes ?? 0) > 0) out.push({ file: f.filename, why: "too long to read here" });
+  }
+  return out;
+}
+const safe = (s: unknown) => String(s).replace(/[`\r\n<>@|]/g, "");
+export function comment(list: Finding[], cut = false): string {
+  if (!list.length && !cut) return `${MARK}\n✅ This pull request no longer changes any check, gate or existing test.`;
+  const rows = list.slice(0, 20).map((x) => `- \`${safe(x.file)}\`: ${x.why}`);
+  return [MARK, "🧭 **This change touches the checks that judge it.** Read these first:", "", ...rows, ...(list.length > 20 ? [`- and ${list.length - 20} more`] : []), ...(cut ? ["- it changes too many files to list them all here"] : []), "", "Nothing is blocked. A green check means less here, because the change can alter what is checked. A person decides."].join("\n");
 }
 HARBOR_EOF
 
