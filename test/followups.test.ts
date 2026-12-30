@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { IntakeBrain } from "../src/intake.ts";
 import { repoCommand } from "../src/agent.ts";
-import { AHEAD_MAX_MS, FORMS, central, centralText, deliverFollowups, followupCommand, fromCentral, parseWhen, plainNote, privateFollowupCount, type FollowHost, type Who } from "../src/followups.ts";
+import { AHEAD_MAX_MS, FORMS, central, centralText, deliverFollowups, followupCommand, fromCentral, parseWhen, plainNote, followupLine, type FollowHost, type Who } from "../src/followups.ts";
 import type { AttemptSql } from "../src/attempts.ts";
 
 const wrap = (d: DatabaseSync): AttemptSql => ({
@@ -25,7 +25,7 @@ function host(path = ":memory:") {
   const db = new DatabaseSync(path);
   const posts: { space: string; root: string; body: string; state: unknown }[] = [];
   const alerts: { title: string; body: string }[] = [];
-  const st = { paused: false, fail: false, priv: false };
+  const st = { paused: false, fail: false, priv: false, unread: false };
   const sql = wrap(db);
   const h: FollowHost = {
     sql,
@@ -35,6 +35,7 @@ function host(path = ":memory:") {
       if (st.fail) throw new Error("post failed");
       posts.push({ space, root, body, state });
     },
+    seen: async (_s, _r, body) => { if (st.unread) throw new Error("502"); return posts.some((p) => p.body === body); },
     alert: async (a) => { alerts.push(a); },
     isPrivate: async () => st.priv,
   };
@@ -187,7 +188,7 @@ describe("the thread", () => {
     const { h, st } = host();
     st.priv = true;
     await set(h, "tomorrow: private note", ct(2027, 1, 4, 10, 0));
-    assert.equal(privateFollowupCount(h.sql), 1);
+    assert.equal(followupLine(h.sql), "Follow-ups waiting: 1.");
   });
 });
 
@@ -211,16 +212,28 @@ describe("break tests", () => {
     assert.equal(posts.length, 1);
   });
 
-  test("a restart in the middle: marked sending before a crash is never posted again", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "followups-"));
-    const file = join(dir, "db.sqlite");
-    const a = host(file);
-    await set(a.h, "tomorrow: crash", ct(2027, 1, 4, 10, 0));
-    a.db.prepare("UPDATE followups SET state = 'sending', tries = 1").run(); // died after marking, before or during the post
-    a.db.close();
-    const b = host(file);
-    await deliverFollowups(b.h, ct(2027, 1, 5, 9, 0));
-    assert.equal(b.posts.length, 0);
+  test("a restart in the middle: the thread is read first, so it is posted once, never twice and never dropped", async () => {
+    const { h, db, posts, st } = host(), at = ct(2027, 1, 5, 9, 0);
+    await set(h, "tomorrow: crash", ct(2027, 1, 4, 10, 0));
+    const cut = () => db.prepare("UPDATE followups SET state = 'sending', tries = 1").run();
+    cut(); st.unread = true; await deliverFollowups(h, at); assert.equal(posts.length, 0, "can't look is not \"not there\"");
+    st.unread = false; await deliverFollowups(h, at); assert.equal(posts.length, 1, "it died before the post");
+    cut(); await deliverFollowups(h, at); await deliverFollowups(h, at + 300_000); assert.equal(posts.length, 1, "it died after the post");
+  });
+  test("a post that worked but whose answer was lost is not sent again", async () => {
+    const { h, posts } = host(), post = h.post;
+    h.post = async (...a) => { await post(...a); throw new Error("timeout"); };
+    await set(h, "tomorrow: once", ct(2027, 1, 4, 10, 0));
+    for (let i = 0; i < 4; i++) await deliverFollowups(h, ct(2027, 1, 5, 8, 0) + i * 300_000);
+    assert.equal(posts.length, 1);
+  });
+  test("the colon inside a time belongs to the time", async () => {
+    const { h } = host(), now = ct(2027, 1, 4, 10, 0);
+    assert.match(await set(h, "tomorrow at 9:30: call Sam", now), /09:30 CT: call Sam$/);
+    assert.match(await set(h, "Friday at 2:15 pm: ask: yes or no?", now), /Jan 8, 2027, 14:15 CT: ask: yes or no\?$/);
+    assert.match(await set(h, "tomorrow: look at 9:30: the call", now), /08:00 CT: look at 9:30: the call$/);
+    assert.match(await set(h, "tomorrow at 9: standup", now), /09:00 CT: standup$/);
+    assert.equal(followupLine(h.sql), "Follow-ups waiting: 4.");
   });
 
   test("a clock at a limit: due exactly now is sent; one ms later is not yet", async () => {
@@ -281,8 +294,9 @@ describe("wiring", () => {
       assert.ok(mine.some((p) => p.path === "/v1/spaces/p1/messages"));
       const status = await b.statusLine();
       assert.doesNotMatch(status, /zebra/);
-      // Private Spaces show only a count in status. Left failing: statusLine() is outside the allowed spots in intake.ts.
-      assert.match(status, /[Ff]ollow-ups[^\n]*1/);
+      assert.doesNotMatch(status, /Follow-ups waiting/, "both are sent");
+      await b.followupCommand("check", "in 2 days: private zebra again", "p1", "r9", connor);
+      const later = await b.statusLine(); assert.match(later, /Follow-ups waiting: 1\./); assert.doesNotMatch(later, /zebra/); // a count only
       void now;
     } finally { globalThis.fetch = realFetch; }
   });

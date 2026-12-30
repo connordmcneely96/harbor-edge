@@ -46,6 +46,7 @@
  * proposal use Workers AI through AI Gateway, so our plan never reaches a free tier
  * that trains on prompts. Each agent has a weekly spend cap (AGENT_WEEKLY_USD).
  */
+import * as followupsApi from "./followups";
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
 import { ensurePullCounts, readPullCounts, recordMainMerges, recordPullList, recordPullWebhook, readPullGaps, renderStandup, savePullGaps } from "./pull-counts";
 import { buildStandup, centralDateLabel, centralDay, centralHour, inClaimOrder, type StandupCard, type StandupIssue, type StandupPull } from "./standup";
@@ -2649,16 +2650,17 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /** "@LLD Agent check back <when>: <note>", "follow-ups" and "cancel follow-up <n>" (runway 105). */
   async followupCommand(kind: "check" | "list" | "cancel", text: string, spaceId: string, rootId: string, who: { id: string; name: string; agent: boolean; admin: boolean }): Promise<string> {
-    const f = await import("./followups");
-    return f.followupCommand({ sql: this.ctx.storage.sql, paused: () => this.paused(), post: async () => {}, alert: async () => null, isPrivate: (id) => this.isPrivateSpace(id) }, kind, text, spaceId, rootId, who);
+    const f = followupsApi;
+    return f.followupCommand({ sql: this.ctx.storage.sql, paused: () => this.paused(), seen: async () => false, post: async () => {}, alert: async () => null, isPrivate: (id) => this.isPrivateSpace(id) }, kind, text, spaceId, rootId, who);
   }
 
   /** Every five minutes: post the follow-ups whose time has come, each once, into its own thread (runway 105). */
   async deliverFollowups(now = Date.now()): Promise<void> {
-    const f = await import("./followups");
+    const f = followupsApi;
     await f.deliverFollowups({
       sql: this.ctx.storage.sql,
       paused: () => this.paused(),
+      seen: async (spaceId, rootId, body) => ((await this.harbor("GET", `/v1/spaces/${spaceId}/threads/${rootId}?limit=200`)) as { messages?: Msg[] }).messages?.some((m) => m.body === body) ?? false,
       post: async (spaceId, rootId, body) => { await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: rootId, body, actingMode: "direct" }); },
       alert: (a) => this.alert(a),
       isPrivate: (id) => this.isPrivateSpace(id),
@@ -2976,6 +2978,7 @@ export class IntakeBrain extends DurableObject<Env> {
       `Cards waiting for ✅: ${n("posted")} · specs waiting for approval: ${n("spec")} · queued for a lane: ${n("queued")}. Lane limit ${this.maxOpenPerLane()}, daily intake cap ${this.dailyCap()}.`,
       await this.deployLine(),
       outboxLine(this.ctx.storage.sql),
+      followupsApi.followupLine(this.ctx.storage.sql),
       alertsLine(this.env),
       dataRulesLine(this.env),
       await this.lastActivityLine(),

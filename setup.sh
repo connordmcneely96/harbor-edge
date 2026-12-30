@@ -3545,6 +3545,7 @@ cat > src/intake.ts <<'HARBOR_EOF'
  * proposal use Workers AI through AI Gateway, so our plan never reaches a free tier
  * that trains on prompts. Each agent has a weekly spend cap (AGENT_WEEKLY_USD).
  */
+import * as followupsApi from "./followups";
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
 import { ensurePullCounts, readPullCounts, recordMainMerges, recordPullList, recordPullWebhook, readPullGaps, renderStandup, savePullGaps } from "./pull-counts";
 import { buildStandup, centralDateLabel, centralDay, centralHour, inClaimOrder, type StandupCard, type StandupIssue, type StandupPull } from "./standup";
@@ -6148,16 +6149,17 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /** "@LLD Agent check back <when>: <note>", "follow-ups" and "cancel follow-up <n>" (runway 105). */
   async followupCommand(kind: "check" | "list" | "cancel", text: string, spaceId: string, rootId: string, who: { id: string; name: string; agent: boolean; admin: boolean }): Promise<string> {
-    const f = await import("./followups");
-    return f.followupCommand({ sql: this.ctx.storage.sql, paused: () => this.paused(), post: async () => {}, alert: async () => null, isPrivate: (id) => this.isPrivateSpace(id) }, kind, text, spaceId, rootId, who);
+    const f = followupsApi;
+    return f.followupCommand({ sql: this.ctx.storage.sql, paused: () => this.paused(), seen: async () => false, post: async () => {}, alert: async () => null, isPrivate: (id) => this.isPrivateSpace(id) }, kind, text, spaceId, rootId, who);
   }
 
   /** Every five minutes: post the follow-ups whose time has come, each once, into its own thread (runway 105). */
   async deliverFollowups(now = Date.now()): Promise<void> {
-    const f = await import("./followups");
+    const f = followupsApi;
     await f.deliverFollowups({
       sql: this.ctx.storage.sql,
       paused: () => this.paused(),
+      seen: async (spaceId, rootId, body) => ((await this.harbor("GET", `/v1/spaces/${spaceId}/threads/${rootId}?limit=200`)) as { messages?: Msg[] }).messages?.some((m) => m.body === body) ?? false,
       post: async (spaceId, rootId, body) => { await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: rootId, body, actingMode: "direct" }); },
       alert: (a) => this.alert(a),
       isPrivate: (id) => this.isPrivateSpace(id),
@@ -6475,6 +6477,7 @@ export class IntakeBrain extends DurableObject<Env> {
       `Cards waiting for ✅: ${n("posted")} · specs waiting for approval: ${n("spec")} · queued for a lane: ${n("queued")}. Lane limit ${this.maxOpenPerLane()}, daily intake cap ${this.dailyCap()}.`,
       await this.deployLine(),
       outboxLine(this.ctx.storage.sql),
+      followupsApi.followupLine(this.ctx.storage.sql),
       alertsLine(this.env),
       dataRulesLine(this.env),
       await this.lastActivityLine(),
@@ -10622,6 +10625,8 @@ export interface Who { id: string; name: string; agent: boolean; admin: boolean 
 export interface FollowHost {
   sql: AttemptSql;
   paused(): Promise<unknown>;
+  /** Is this exact message in the thread already? Must throw when the thread can't be read: "can't look" is not "not there". */
+  seen(spaceId: string, rootId: string, body: string): Promise<boolean>;
   /** Post into a thread. Must throw when the post fails. */
   post(spaceId: string, rootId: string, body: string): Promise<void>;
   alert(a: { level: "high"; title: string; body: string }): Promise<unknown>;
@@ -10648,7 +10653,8 @@ export async function followupCommand(host: FollowHost, kind: "check" | "list" |
     sql.exec("UPDATE followups SET state = 'cancelled' WHERE id = ? AND state IN ('open','sending')", r.id);
     return `Cancelled follow-up ${n}: ${String(r.note)}`;
   }
-  const m = String(text ?? "").match(/^\s*(.+?)\s*:\s*([\s\S]+)$/);
+  // The colon inside "at 9:30" belongs to the time, so a time is taken whole before the note's own colon is looked for.
+  const m = String(text ?? "").match(/^\s*(.+?(?:\s+at\s+\d{1,2}:\d{2}(?:\s*[ap]m)?)?)\s*:\s*([\s\S]+)$/i);
   if (!m) return `Say "check back <when>: <note>". ${FORMS}`;
   const due = parseWhen(m[1], now);
   if (due === null) return `I don't know the time "${plainNote(m[1]).slice(0, 60)}". ${FORMS}`;
@@ -10663,9 +10669,12 @@ export async function followupCommand(host: FollowHost, kind: "check" | "list" |
   return `⏰ I'll check back here ${centralText(due)}: ${note}`;
 }
 
-/** Follow-ups from private Spaces, as a count only. */
-export function privateFollowupCount(sql: AttemptSql): number {
-  try { return Number(rows(sql, "SELECT COUNT(*) AS n FROM followups WHERE private = 1 AND state IN ('open','sending')")[0]?.n ?? 0); } catch { return 0; }
+/** For `status`: how many wait and when the next one goes. A count only, so nothing from a private Space shows. */
+export function followupLine(sql: AttemptSql): string {
+  try {
+    const r = rows(sql, "SELECT COUNT(*) AS n FROM followups WHERE state IN ('open','sending')")[0];
+    return Number(r?.n) ? `Follow-ups waiting: ${Number(r!.n)}.` : "";
+  } catch { return ""; }
 }
 
 export function followupMessage(r: Record<string, unknown>): string {
@@ -10674,16 +10683,30 @@ export function followupMessage(r: Record<string, unknown>): string {
 }
 
 /**
- * Send every follow-up whose time has come. Marked 'sending' before the post, so a restart never posts twice.
+ * Send every follow-up whose time has come. Marked 'sending' before the post. One still marked when this starts was cut off
+ * by a restart, or its answer was lost: the thread is read before it goes again, so it is neither posted twice nor dropped.
  * While paused nothing is sent; afterwards it goes out marked late. Five failed tries, then one alert.
  */
 export async function deliverFollowups(host: FollowHost, now = Date.now()): Promise<void> {
+  if (busy.has(host.sql)) return; // one run at a time, or a post under way would look like one that was cut off
+  busy.add(host.sql);
+  try { await deliver(host, now); } finally { busy.delete(host.sql); }
+}
+const busy = new WeakSet<object>();
+
+async function deliver(host: FollowHost, now: number): Promise<void> {
   const sql = host.sql;
   try { ensureFollowups(sql); } catch { return; }
   if (await host.paused()) {
     try { sql.exec("UPDATE followups SET late = 1 WHERE state = 'open' AND due_at <= ?", now); } catch { /* none */ }
     return;
   }
+  try {
+    for (const r of rows(sql, "SELECT * FROM followups WHERE state = 'sending' LIMIT 50")) {
+      const there = await host.seen(String(r.space_id), String(r.root_id), followupMessage(r)).catch(() => null);
+      if (there !== null) sql.exec("UPDATE followups SET state = ? WHERE id = ?", there ? "sent" : "open", Number(r.id));
+    }
+  } catch { return; }
   let due: Array<Record<string, unknown>> = [];
   try { due = rows(sql, "SELECT * FROM followups WHERE state = 'open' AND due_at <= ? ORDER BY due_at, id LIMIT 50", now); } catch { return; }
   for (const r of due) {
@@ -10703,7 +10726,7 @@ export async function deliverFollowups(host: FollowHost, now = Date.now()): Prom
           const body = Number(r.private) ? "A follow-up in a private Space could not be posted after 5 tries." : `Follow-up ${id} could not be posted after 5 tries.`;
           await host.alert({ level: "high", title: "A follow-up could not be posted", body }).catch(() => null);
         }
-      } else sql.exec("UPDATE followups SET state = 'open' WHERE id = ?", id);
+      } // else it stays 'sending': the next tick reads the thread first, because a lost answer can hide a post that worked
     }
   }
 }
