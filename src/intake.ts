@@ -93,7 +93,7 @@ import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Qui
 import { qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
 import { KEY_FIX, ensureOutbox, keyRefused, logWrite, once, outboxLine, outcomeOf, unsettled } from "./outbox";
 import { claimLine, forJudging } from "./claims";
-import { fixComment, lookFirst, notesProblem, type FixNote } from "./fix";
+import { answeredText, fixComment, strayed, lookFirst, notesProblem, type FixNote } from "./fix";
 import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
 import { ensureHealth, KEEP_MS as HEALTH_KEEP_MS, lookDue, ROLLBACK_PATH, ROWS_MAX, verdict, type Hit } from "./health";
 import { crewOf, heldBy, newestRuns, pullFor, runOf, sayComment, sayProblem, type GhComment, type GhIssue, type Run } from "./live";
@@ -566,6 +566,8 @@ export class IntakeBrain extends DurableObject<Env> {
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS snoozes (member TEXT, item TEXT, until INTEGER, told INTEGER DEFAULT 0, PRIMARY KEY (member, item))`);
       // A fix sent back (304): the last one per pull request. told = its answer was announced.
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS fixes (repo TEXT, pr INTEGER, sha TEXT, at INTEGER, who TEXT, member TEXT, n INTEGER, told INTEGER DEFAULT 0, PRIMARY KEY (repo, pr))`);
+      // 93: which files the notes named, and which others the answer touched ("?" = could not be read).
+      for (const col of ["paths TEXT", "stray TEXT"]) try { this.ctx.storage.sql.exec(`ALTER TABLE fixes ADD COLUMN ${col}`); } catch { /* already there */ }
       this.ctx.storage.sql.exec(`CREATE INDEX IF NOT EXISTS items_msg ON items(message_id)`);
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS prs (pr INTEGER PRIMARY KEY, item_id TEXT, url TEXT, state TEXT, checks TEXT, head TEXT, updated_at INTEGER)`);
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, at INTEGER)`);
@@ -3505,9 +3507,9 @@ export class IntakeBrain extends DurableObject<Env> {
   }
 
   /** The last notes sent on a pull request, and whether a newer commit has come since. */
-  private lastFix(repo: string, pr: number, sha: string): { sent: { at: number; who: string; n: number; answered: boolean } | null } {
-    const r = this.ctx.storage.sql.exec("SELECT sha, at, who, n FROM fixes WHERE repo = ? AND pr = ?", repo.toLowerCase(), pr).toArray()[0];
-    return { sent: r ? { at: Number(r.at), who: String(r.who), n: Number(r.n), answered: String(r.sha) !== sha } : null };
+  private lastFix(repo: string, pr: number, sha: string): { sent: { at: number; who: string; n: number; answered: boolean; note?: string } | null } {
+    const r = this.ctx.storage.sql.exec("SELECT sha, at, who, n, stray FROM fixes WHERE repo = ? AND pr = ?", repo.toLowerCase(), pr).toArray()[0];
+    return { sent: r ? { at: Number(r.at), who: String(r.who), n: Number(r.n), answered: String(r.sha) !== sha, ...(r.stray && String(r.sha) !== sha ? { note: answeredText(r.stray === "?" ? null : JSON.parse(String(r.stray)) as string[]) } : {}) } : null };
   }
   private fixing = new Set<string>();
   /** Send a person's notes back to the builder (304). It writes one comment; the builder pushes to the same pull request and a person reads it again. */
@@ -3531,7 +3533,7 @@ export class IntakeBrain extends DurableObject<Env> {
       if (bad) return { status: 400, ok: false, text: bad };
       sent = true;
       await this.gh("POST", `/repos/${repo}/issues/${pr}/comments`, { body: fixComment(notes, files, who, sha) });
-      this.ctx.storage.sql.exec("INSERT OR REPLACE INTO fixes (repo, pr, sha, at, who, member, n, told) VALUES (?, ?, ?, ?, ?, ?, ?, 0)", repo.toLowerCase(), pr, sha, Date.now(), who.slice(0, 60), memberId, notes.length);
+      this.ctx.storage.sql.exec("INSERT OR REPLACE INTO fixes (repo, pr, sha, at, who, member, n, told, paths) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)", repo.toLowerCase(), pr, sha, Date.now(), who.slice(0, 60), memberId, notes.length, JSON.stringify([...new Set(notes.map((x) => x.path))]));
       this.liveCache = null;
       return { status: 200, ok: true, text: "Sent. The builder works on this same pull request, and Harbor tells you when a new commit is in." };
     } catch (err) {
@@ -3542,10 +3544,20 @@ export class IntakeBrain extends DurableObject<Env> {
   }
   /** A new commit landed on a pull request with notes out: tell the person who sent them, once. */
   private async fixAnswered(repo: string, pr: number, sha: string): Promise<void> {
-    const r = this.ctx.storage.sql.exec("SELECT sha, member, n, told FROM fixes WHERE repo = ? AND pr = ?", repo.toLowerCase(), pr).toArray()[0];
+    const r = this.ctx.storage.sql.exec("SELECT sha, member, n, told, paths FROM fixes WHERE repo = ? AND pr = ?", repo.toLowerCase(), pr).toArray()[0];
     if (!r || Number(r.told) || String(r.sha) === sha) return;
     this.ctx.storage.sql.exec("UPDATE fixes SET told = 1 WHERE repo = ? AND pr = ?", repo.toLowerCase(), pr);
-    const n = Number(r.n), a: Alert = { level: "high", title: `New commit after your ${n === 1 ? "note" : `${n} notes`}: ${repo.split("/")[1]} #${pr}`, body: "Read it again before you merge.", url: `${this.pushContact()}/harbor/#/builds` };
+    let stray: string[] | null = null;
+    if (r.paths) try { // notes sent before 93 named no files here: say nothing about them
+      const [cmp, files] = await Promise.all([
+        this.gh("GET", `/repos/${repo}/compare/${String(r.sha)}...${sha}`) as Promise<{ status?: string; files?: { filename: string }[] }>,
+        this.gh("GET", `/repos/${repo}/pulls/${pr}/files?per_page=100`) as Promise<PullFile[]>,
+      ]);
+      // A rewritten branch, or a list GitHub cuts at 300, can't show what changed since the notes.
+      if (cmp.status === "ahead" && Array.isArray(cmp.files) && cmp.files.length < 300 && files.length < 100) stray = strayed(JSON.parse(String(r.paths)) as string[], cmp.files.map((f) => f.filename), files.map((f) => f.filename));
+    } catch { /* unread stays null */ }
+    this.ctx.storage.sql.exec("UPDATE fixes SET stray = ? WHERE repo = ? AND pr = ?", stray ? JSON.stringify(stray) : "?", repo.toLowerCase(), pr);
+    const n = Number(r.n), a: Alert = { level: "high", title: `New commit after your ${n === 1 ? "note" : `${n} notes`}: ${repo.split("/")[1]} #${pr}`, body: answeredText(stray), url: `${this.pushContact()}/harbor/#/builds` };
     await this.pushTo(a, (await this.pushSubs()).filter((s) => s.memberId === String(r.member))).catch(() => null);
   }
 

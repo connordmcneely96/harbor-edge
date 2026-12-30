@@ -3,7 +3,7 @@ import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { IntakeBrain } from "../src/intake.ts";
-import { fixComment, lineAt, lookFirst, notesProblem, readNotes } from "../src/fix.ts";
+import { fixComment, lineAt, lookFirst, notesProblem, readNotes, answeredText, strayed } from "../src/fix.ts";
 import worker from "../src/worker.ts";
 // @ts-expect-error plain browser module
 import { patchLines } from "../harbor-app/pull.js";
@@ -63,5 +63,25 @@ describe("sending", () => {
     const env = { AGENT_ORG: "lld-team", APEX_DOMAIN: "spaces.example.com", WEB_DOMAIN: "app.example.com" } as never, origin = "https://app.example.com";
     const post = (h: Record<string, string>) => worker.fetch!(new Request("https://lld-team.spaces.example.com/api/v1/pull/fix", { method: "POST", headers: { "content-type": "application/json", ...h }, body: JSON.stringify({ repo: REPO, pr: 7, sha: SHA, notes: N }) }) as never, env, { waitUntil() {} } as never) as Promise<Response>;
     assert.equal((await post({})).status, 403); assert.equal((await post({ origin, authorization: "Bearer k" })).status, 403); assert.equal((await post({ origin })).status, 401);
+  });
+});
+
+describe("a unit sent back comes back alone (93)", () => {
+  test("what counts as straying", () => {
+    const pull = ["src/a.ts", "src/b.ts", "src/c.ts", "test/a.test.ts", "setup.sh", "docs/x.md"];
+    assert.deepEqual(strayed(["src/a.ts"], ["src/a.ts", "test/a.test.ts", "setup.sh", "src/from-main.ts"], pull), []);
+    assert.deepEqual(strayed(["src/a.ts"], ["src/a.ts", "src/b.ts", "docs/x.md", "src/b.ts"], pull), ["docs/x.md", "src/b.ts"]);
+    assert.deepEqual(strayed([""], ["src/b.ts"], pull), [], "a note on the whole pull request covers it");
+    assert.match(answeredText(["src/b.ts"]), /also changed b\.ts, which you didn't note\. Read that first/); assert.match(answeredText(["a", "b", "c", "d"]), /a, b, c and 1 more/); assert.match(answeredText([]), /stayed in the files/); assert.match(answeredText(null), /couldn't read/);
+  });
+  test("one docs note comes back: the code it touched is named, and an unread answer is not called clean", async () => {
+    const NEW = "b".repeat(40);
+    for (const [cmp, want] of [[{ status: "ahead", files: [{ filename: "src/a.ts" }] }, /stayed in the files/], [{ status: "ahead", files: [{ filename: "src/a.ts" }, { filename: "src/b.ts" }] }, /also changed b\.ts/], [{ status: "diverged", files: [] }, /couldn't read/], [null, /couldn't read/]] as [any, RegExp][]) {
+      const x = brain(), bodies: string[] = []; const inner = x.b.gh; await x.b.sendFix(REPO, 7, SHA, N, "me", "Connor");
+      x.b.gh = async (m: string, p: string, y: any) => { if (p.includes("/compare/")) { if (!cmp) throw new Error("GitHub → 502"); return cmp; } return p.includes("/files") ? [f("src/a.ts"), f("src/b.ts")] : inner(m, p, y); };
+      x.b.pushTo = async (a: any) => { bodies.push(a.body); return "sent"; };
+      await x.b.fixAnswered(REPO, 7, NEW); assert.match(bodies[0]!, want);
+      x.o.sha = NEW; assert.match((await x.b.pullReview(REPO, 7)).fix.sent.note, want);
+    }
   });
 });
