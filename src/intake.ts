@@ -63,6 +63,7 @@ import { ASK_TEXT, claimAsk, closingReason, ensureMisses, fillMiss, missIssueTex
 import { clearSilence, closeFlag, closeNoRecord, closeSilence, ensureFlags, flagsLine, KIND_WORDS, fromTeam, hasRecord, isRecordComment, mayCloseFlag, openFlags, parseCloseCommand, raiseFlag, raiseSilence } from "./task-flags";
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
 import { mayPost, parseRoomPost, renderRoom, ROOM_TITLE, roomTarget, type RoomComment, type RoomMember, type RoomMessage } from "./room";
+import { dailyRuns, starter, startAntigravity } from "./antigravity";
 import { anyWake, canWake, mailTarget, sendWake, sendWakeMail, WAKE_ENGINES, WAKE_NAME, wakeTarget, wakesFor, type Wake, type WakeEngine, type WakeInvocation, type WakeMember } from "./wake";
 import { engineMember, handoffBlock, mentionToken, trainEngine, trainKey, trainPost, type TrainMember } from "./train";
 import { DurableObject } from "cloudflare:workers";
@@ -4207,6 +4208,9 @@ export class IntakeBrain extends DurableObject<Env> {
         const target = mailTarget(this.env);
         if (!target) throw new Error("GEMINI_WAKE_EMAIL is missing");
         await sendWakeMail(target, wake, link);
+      } else if (wake.engine === "antigravity") {
+        await this.ctx.storage.put(this.wakeKey(wake.engine), { at: new Date().toISOString(), outcome: await this.startAntigravity() });
+        return;
       } else {
         const target = wakeTarget(this.env, "grok");
         if (!target) throw new Error("GROK_WAKE_URL or GROK_WAKE_KEY is missing");
@@ -4216,7 +4220,7 @@ export class IntakeBrain extends DurableObject<Env> {
     }, () => Date.now(), async (row, why) => {
       const wake = JSON.parse(row.payload) as Wake, name = WAKE_NAME[wake.engine];
       await this.ctx.storage.put(this.wakeKey(wake.engine), { at: new Date().toISOString(), outcome: `failed: ${why}`.slice(0, 160) });
-      await this.alert({ level: "high", title: `Harbor couldn't wake ${name}`, body: `A mention is waiting for ${name}: ${why}. Tell ${name} to check Harbor, then fix ${wake.engine === "gemini" ? "the wake email" : "the routine"}.`, url: this.threadLink(wake.spaceId, wake.threadRootId) });
+      await this.alert({ level: "high", title: `Harbor couldn't wake ${name}`, body: `A mention is waiting for ${name}: ${why}. ${wake.engine === "antigravity" ? "Its hourly run still picks this up." : `Tell ${name} to check Harbor, then fix ${wake.engine === "gemini" ? "the wake email" : "the routine"}.`}`, url: this.threadLink(wake.spaceId, wake.threadRootId) });
     });
     await drain(sql, "room", crypto.randomUUID(), (row: InboxRow) => this.roomPost(JSON.parse(row.payload) as { id: number; body: string }), () => Date.now(), async (row, why) => {
       await this.roomNote(`comment ${row.key}: not posted, ${why}`);
@@ -4539,6 +4543,21 @@ export class IntakeBrain extends DurableObject<Env> {
     return last ? `Claude room: ${last.at.slice(11, 16)}Z → ${last.outcome}.` : "Claude room: on, nothing copied yet.";
   }
 
+  /** One paid run for one mention, inside the day's number. Counted before the call: a lost answer may still have started one. */
+  private async startAntigravity(): Promise<string> {
+    const s = starter(this.env);
+    if (!s) throw new Error("ANTIGRAVITY_API_KEY or ANTIGRAVITY_SEAT_KEY is missing or not a key");
+    const day = new Date().toISOString().slice(0, 10), top = dailyRuns(this.env);
+    const was = await this.ctx.storage.get<{ day: string; n: number }>("antigravity:runs"), n = was?.day === day ? was.n : 0;
+    if (n >= top) return `${top} runs today, the most allowed: this one waits for the hourly run`;
+    await this.ctx.storage.put("antigravity:runs", { day, n: n + 1 });
+    try { await startAntigravity(s); } catch (err) {
+      if (/HTTP 4\d\d/.test(String(err))) await this.ctx.storage.put("antigravity:runs", { day, n }); // refused outright: nothing ran
+      throw err;
+    }
+    return `started Antigravity (${n + 1} of ${top} today)`;
+  }
+
   private wakeKey(engine: WakeEngine): string {
     return engine === "grok" ? "wake:last" : `wake:last:${engine}`;
   }
@@ -4547,7 +4566,7 @@ export class IntakeBrain extends DurableObject<Env> {
   private async wakeLine(): Promise<string> {
     const lines: string[] = [];
     for (const e of WAKE_ENGINES) {
-      if (!canWake(this.env, e)) { lines.push(`${WAKE_NAME[e]} wake: off (${e === "grok" ? "GROK_WAKE_URL and GROK_WAKE_KEY" : "GEMINI_WAKE_EMAIL"} not set).`); continue; }
+      if (!canWake(this.env, e)) { lines.push(`${WAKE_NAME[e]} wake: ${e === "antigravity" ? "off, it looks once an hour (ANTIGRAVITY_API_KEY and ANTIGRAVITY_SEAT_KEY not set)" : `off (${e === "grok" ? "GROK_WAKE_URL and GROK_WAKE_KEY" : "GEMINI_WAKE_EMAIL"} not set)`}.`); continue; }
       const last = await this.ctx.storage.get<{ at: string; outcome: string }>(this.wakeKey(e));
       lines.push(`${WAKE_NAME[e]} wake: on${last ? `, last ${last.at.slice(11, 16)}Z → ${last.outcome}` : ", nothing to wake yet"}.`);
     }
