@@ -1,0 +1,1 @@
+Researchers showed that a chatbot can be told to reveal a key. The fix is to treat outside text as data and keep a person in the loop.
