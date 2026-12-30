@@ -47,7 +47,7 @@ describe("once", () => {
 test("what is on record holds no words", () => {
   assert.equal(outcomeOf(no), "refused"); for (const e of [lost, new Error("fetch failed"), new Error("GitHub POST /x → 408 "), null]) assert.equal(outcomeOf(e), "unknown");
   assert.deepEqual(writeKind("POST", "/repos/o/r/issues/12/comments"), { kind: "POST issues/comments", target: "o/r#12" }); assert.deepEqual(writeKind("PUT", "/repos/o/r/contents/knowledge/private-plan.md"), { kind: "PUT file", target: "o/r" }); assert.deepEqual(writeKind("PUT", "/repos/o/r/pulls/7/merge"), { kind: "PUT pulls/merge", target: "o/r#7" });
-  const s = mem(), now = 1e12; logWrite(s, "POST", "/repos/o/r/issues", "confirmed", now); logWrite(s, "POST", "/repos/o/r/issues", "unknown", now); assert.match(outboxLine(s, now + 1), /2 in a day, 0 refused, 1 with no answer\.$/); assert.deepEqual(unsettled(s, now + 1e9), [], "plain writes are counted, not chased");
+  const s = mem(), now = 1e12; logWrite(s, "POST", "/repos/o/r/issues", "confirmed", now); logWrite(s, "POST", "/repos/o/r/issues", "unknown", now); assert.match(outboxLine(s, now + 1), /2 in a day, 0 refused, 1 with no answer\.$/); logWrite(s, "POST", "/repos/o/r/issues/5/labels", "refused", now); logWrite(s, "POST", "/repos/o/r/issues/5/labels", "refused", now); assert.match(outboxLine(s, now + 1), /2 refused, 1 with no answer\. Refused: POST issues\/labels on o\/r#5 \(2 times\)\./); assert.deepEqual(unsettled(s, now + 1e9), [], "plain writes are counted, not chased");
 });
 test("a card is not filed twice when GitHub's list can't be read, and gh() records every write", async () => {
   const db = new DatabaseSync(":memory:"), kv = new Map<string, any>();
