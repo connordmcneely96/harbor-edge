@@ -2249,6 +2249,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; kind?: string; ownerId?: string; agentKind?: string }[] };
       const author = members.find((m) => m.id === reply.authorId);
       if (!author || !(author.kind === "agent" || author.ownerId || author.agentKind)) { held.tapeHeld.delete(key); return ""; } // never under a person's message
+      if (extractPatch(reply.body)) { held.tapeHeld.delete(key); return ""; } // a patch is its own evidence: its checks run on every pull request
       const { tapeLine } = await import("./tape");
       const line = tapeLine(reply.body);
       if (!line) { held.tapeHeld.delete(key); return ""; }

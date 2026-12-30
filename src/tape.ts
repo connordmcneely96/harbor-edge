@@ -68,7 +68,23 @@ function maskNonClaims(u: string): string {
   return s;
 }
 
-const NUM = /(?:[$€£]\s?)?\d(?:[\d,]*\d)?(?:\.\d+)?(?:\s?(?:%|percent|ms|s|sec|secs|seconds?|min|mins|minutes?|h|hrs?|hours?|days?|kb|mb|gb|tb|bytes?|[kKmM]\b|x\b))?/gi;
+const NUM = /(?:[$€£]\s?)?\d(?:[\d,]*\d)?(?:\.\d+)?(?:\s?(?:%|percent|ms|s|sec|secs|seconds?|min|mins|minutes?|h|hrs?|hours?|days?|kb|mb|gb|tb|bytes?|[kKmM]\b|x\b)(?![A-Za-z]))?/gi;
+
+/**
+ * What makes a number worth asking about: a unit (money, %, time, size) or a counted thing ("34 users"). A bare number, a word that
+ * only names something ("runway 94", "step 2", "Node 22"), and the size of a patch (lines, files, tests) are not: the patch and its
+ * checks show those. 30 Dec: without this rule every one of 14 real agent replies got the line, for numbers like "+122".
+ */
+const NAMED = /\b(?:runways?|sprints?|items?|steps?|parts?|sections?|chapters?|phases?|rounds?|batch(?:es)?|tests?|hunks?|node|postgres|python|version|gpt|level|tier|rule|page|day|week|h[0-3]?|http|port|exit(?: code)?|code|status)\s*$/i;
+const UNIT = /[$€£%]|\b(?:percent|ms|secs?|seconds?|mins?|minutes?|hrs?|hours?|days?|kb|mb|gb|tb|bytes?)\b|\d\s?(?:s|h|k|m|x)$/i;
+const PATCHY = /^(?:lines?|files?|insertions?|deletions?|additions?|tests?|suites?|hunks?|chars?|characters?|parts?|steps?|subtests?|assertions?|conflicts?|errors?|warnings?|failures?|failed|failing|pass(?:ed|es|ing)?|skipped|cancelled|todo|packages?|cases?|proofs?|columns?|commits?|branches|tokens?)$/i;
+const NOT_A_THING = /^(?:and|or|of|to|in|on|at|by|for|from|with|the|an?|is|are|was|were|be|as|if|so|but|not|no|it|we|you|per|than|then|that|this|done|works?|new|more|allowed|total|times?|each|only|now|still|after|before|when|until)$/i;
+function matters(value: string, before: string, word: string, row: boolean): boolean {
+  if (/[+−–\-/]\s?$/.test(before) || NAMED.test(before)) return false;
+  if (UNIT.test(value)) return true;
+  if (PATCHY.test(word)) return false;
+  return row ? true : /^\p{Ll}[\p{L}-]{2,}$/u.test(word) && !NOT_A_THING.test(word);
+}
 
 /** Code marks: blank them, but remember if they hold a source (checked on the raw unit). */
 function maskCode(u: string): string {
@@ -91,6 +107,7 @@ export function readTape(text: unknown): TapeClaim[] {
       const before = u.slice(Math.max(0, start - 12), start), after = u.slice(end, end + 24);
       if (/[\w./#-]$/.test(before) && !/\s$/.test(before)) continue; // part of a word or path
       const word = (after.match(/^\s*([\p{L}%][\p{L}%/-]*)/u)?.[1] ?? "").replace(/[.,;:!?]+$/, "");
+      if (!matters(value, before, word, /^\|/.test(u))) continue;
       const shown = `${value}${word && !/%$/.test(value) ? ` ${word}` : ""}`.replace(/\s+/g, " ");
       out.push({ text: shown, value, sourced, unit: u });
     }

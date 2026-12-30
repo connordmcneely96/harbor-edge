@@ -697,7 +697,7 @@ const worker = {
     const mayMention =
       request.method === "POST" && (url.pathname === "/mcp" || /^\/v1\/spaces\/[^/]+\/messages$/.test(url.pathname));
     if (mayMention && env.AGENT_KEY && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
-      const posted = url.pathname !== "/mcp" ? ((await request.clone().json().catch(() => null)) as { threadRoot?: string } | null) : null;
+      const posted = url.pathname !== "/mcp" ? ((await request.clone().json().catch(() => null)) as { threadRoot?: string; body?: string } | null) : null;
       const wakes = anyWake(env);
       const mcpSpace = !posted ? mcpPostSpace(await request.clone().text().catch(() => "")) : null;
       const response = await proxyToHarbor(request, env, url);
@@ -710,9 +710,11 @@ const worker = {
       if (response.ok && wakes && mcpSpace) ctx.waitUntil(intakeOf(env).wakeSpace(mcpSpace).catch(() => {}));
       if (response.ok && posted) {
         const spaceId = url.pathname.split("/")[3]!;
-        const answer = (await response.clone().json().catch(() => null)) as { message?: { author?: { memberId?: string } }; invocations?: WakeInvocation[] } | null;
+        const answer = (await response.clone().json().catch(() => null)) as { message?: { id?: string; author?: { memberId?: string } }; invocations?: WakeInvocation[] } | null;
         const authorId = answer?.message?.author?.memberId;
         if (wakes && answer?.invocations?.length) ctx.waitUntil(intakeOf(env).wakeFor(answer.invocations).catch(() => {}));
+        // 94: an agent's answer through its Harbor seat is read for numbers without a source. Intake decides who counts as an agent.
+        if (posted.threadRoot && typeof posted.body === "string" && /\d/.test(posted.body) && answer?.message?.id && authorId) ctx.waitUntil((async () => intakeOf(env).showTape({ messageId: answer.message!.id!, authorId, body: posted.body!, spaceId, threadRootId: posted.threadRoot! }))().then(() => {}).catch(() => {}));
         ctx.waitUntil(activity(request, env, url, { kind: "message", spaceId, reply: !!posted.threadRoot, ...(authorId ? { authorId } : {}) }));
       }
       return response;
@@ -3617,7 +3619,23 @@ function maskNonClaims(u: string): string {
   return s;
 }
 
-const NUM = /(?:[$€£]\s?)?\d(?:[\d,]*\d)?(?:\.\d+)?(?:\s?(?:%|percent|ms|s|sec|secs|seconds?|min|mins|minutes?|h|hrs?|hours?|days?|kb|mb|gb|tb|bytes?|[kKmM]\b|x\b))?/gi;
+const NUM = /(?:[$€£]\s?)?\d(?:[\d,]*\d)?(?:\.\d+)?(?:\s?(?:%|percent|ms|s|sec|secs|seconds?|min|mins|minutes?|h|hrs?|hours?|days?|kb|mb|gb|tb|bytes?|[kKmM]\b|x\b)(?![A-Za-z]))?/gi;
+
+/**
+ * What makes a number worth asking about: a unit (money, %, time, size) or a counted thing ("34 users"). A bare number, a word that
+ * only names something ("runway 94", "step 2", "Node 22"), and the size of a patch (lines, files, tests) are not: the patch and its
+ * checks show those. 30 Dec: without this rule every one of 14 real agent replies got the line, for numbers like "+122".
+ */
+const NAMED = /\b(?:runways?|sprints?|items?|steps?|parts?|sections?|chapters?|phases?|rounds?|batch(?:es)?|tests?|hunks?|node|postgres|python|version|gpt|level|tier|rule|page|day|week|h[0-3]?|http|port|exit(?: code)?|code|status)\s*$/i;
+const UNIT = /[$€£%]|\b(?:percent|ms|secs?|seconds?|mins?|minutes?|hrs?|hours?|days?|kb|mb|gb|tb|bytes?)\b|\d\s?(?:s|h|k|m|x)$/i;
+const PATCHY = /^(?:lines?|files?|insertions?|deletions?|additions?|tests?|suites?|hunks?|chars?|characters?|parts?|steps?|subtests?|assertions?|conflicts?|errors?|warnings?|failures?|failed|failing|pass(?:ed|es|ing)?|skipped|cancelled|todo|packages?|cases?|proofs?|columns?|commits?|branches|tokens?)$/i;
+const NOT_A_THING = /^(?:and|or|of|to|in|on|at|by|for|from|with|the|an?|is|are|was|were|be|as|if|so|but|not|no|it|we|you|per|than|then|that|this|done|works?|new|more|allowed|total|times?|each|only|now|still|after|before|when|until)$/i;
+function matters(value: string, before: string, word: string, row: boolean): boolean {
+  if (/[+−–\-/]\s?$/.test(before) || NAMED.test(before)) return false;
+  if (UNIT.test(value)) return true;
+  if (PATCHY.test(word)) return false;
+  return row ? true : /^\p{Ll}[\p{L}-]{2,}$/u.test(word) && !NOT_A_THING.test(word);
+}
 
 /** Code marks: blank them, but remember if they hold a source (checked on the raw unit). */
 function maskCode(u: string): string {
@@ -3640,6 +3658,7 @@ export function readTape(text: unknown): TapeClaim[] {
       const before = u.slice(Math.max(0, start - 12), start), after = u.slice(end, end + 24);
       if (/[\w./#-]$/.test(before) && !/\s$/.test(before)) continue; // part of a word or path
       const word = (after.match(/^\s*([\p{L}%][\p{L}%/-]*)/u)?.[1] ?? "").replace(/[.,;:!?]+$/, "");
+      if (!matters(value, before, word, /^\|/.test(u))) continue;
       const shown = `${value}${word && !/%$/.test(value) ? ` ${word}` : ""}`.replace(/\s+/g, " ");
       out.push({ text: shown, value, sourced, unit: u });
     }
@@ -5922,6 +5941,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; kind?: string; ownerId?: string; agentKind?: string }[] };
       const author = members.find((m) => m.id === reply.authorId);
       if (!author || !(author.kind === "agent" || author.ownerId || author.agentKind)) { held.tapeHeld.delete(key); return ""; } // never under a person's message
+      if (extractPatch(reply.body)) { held.tapeHeld.delete(key); return ""; } // a patch is its own evidence: its checks run on every pull request
       const { tapeLine } = await import("./tape");
       const line = tapeLine(reply.body);
       if (!line) { held.tapeHeld.delete(key); return ""; }

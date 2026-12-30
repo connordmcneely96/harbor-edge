@@ -2,6 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
+import worker from "../src/worker.ts";
 import { IntakeBrain } from "../src/intake.ts";
 import { readTape, tapeLine } from "../src/tape.ts";
 
@@ -234,4 +235,20 @@ test("break: odd characters", async () => {
   assert.doesNotMatch(line, /[@*]/);
   const { b } = brain();
   await assert.doesNotReject(() => b.showTape(reply({ body: odd, spaceId: "s/../x?y" })));
+});
+
+test("quiet on real agent reports: patch sizes, test counts, names with numbers, plain talk", () => {
+  for (const t of ["Files: `src/explain.ts` (new, +167), test (new, +222), intake (+7)", "npm test went from 1265/1265 to 1279/1279, with 14 new tests", "5 files changed, 885 insertions", "Runway 94 is done", "Step 2 of 5 done", "See section 3.", "Node 22 works", "In 2026 we ship", "clips at 200 characters", "3 allowed parts", "HTTP 503", "sprint 36 is next"]) assert.equal(tapeLine(t), "", t);
+  for (const [t, w] of [["34 users signed up", /34 users/], ["It costs $5 a run", /\$5/], ["Load fell by 12%", /12%/], ["It took 40 minutes", /40 minutes/], ["We reached 120 customers", /120 customers/]] as const) assert.match(tapeLine(t), w);
+});
+
+test("an answer through an agent's seat reaches the check, a patch and a person's top-level post don't", async () => {
+  const run = async (body: object) => {
+    const calls: any[] = [], waits: Promise<unknown>[] = [];
+    const stub = { idFromName: () => "x", get: () => new Proxy({}, { get: (_t, k) => async (a: unknown) => { calls.push([String(k), a]); return ""; } }) };
+    await worker.fetch!(new Request("https://team.x.test/v1/spaces/s1/messages", { method: "POST", body: JSON.stringify(body) }) as never, { AGENT_ORG: "team", APEX_DOMAIN: "x.test", AGENT_KEY: "a", INTAKE: stub, AGENT_BRAIN: stub, HARBOR: { testFetch: async () => Response.json({ message: { id: "m9", author: { memberId: "g" } } }) } } as never, { waitUntil: (p: Promise<unknown>) => void waits.push(p) } as never);
+    await Promise.all(waits); return calls.filter((c) => c[0] === "showTape").map((c) => c[1]);
+  };
+  assert.deepEqual(await run({ threadRoot: "r1", body: "34 users signed up" }), [{ messageId: "m9", authorId: "g", body: "34 users signed up", spaceId: "s1", threadRootId: "r1" }]);
+  assert.deepEqual(await run({ body: "34 users signed up" }), []); assert.deepEqual(await run({ threadRoot: "r1", body: "no numbers" }), []);
 });
