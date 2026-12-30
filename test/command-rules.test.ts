@@ -230,3 +230,10 @@ describe("command rules: break cases", () => {
     assert.ok(p.parts.some((x) => x.text.includes("curl")));
   });
 });
+
+test("after a key was read, code and clients that can send it out wait for a person; plain local commands go on", () => {
+  const read = [{ command: "cat .env", exitCode: 0 }];
+  for (const c of ["gh api /user -f x=1", "python3 -c 'import urllib.request'", "node -e 'fetch(1)'", "ls && node send.mjs"]) assert.equal(judge(read, c).verdict, "ask", c);
+  for (const c of ["git status", "ls -la", "npm run typecheck", "node --version"]) assert.equal(judge(read, c).verdict, "allow", c);
+  assert.equal(judge([], "gh api /user").verdict, "allow");
+});

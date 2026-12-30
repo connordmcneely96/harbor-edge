@@ -2290,6 +2290,15 @@ const NETWORK = new Set([
   "http", "https", "httpie",
 ]);
 
+const INTERPRETERS = /^(?:node|nodejs|deno|bun|python[\d.]*|ruby|perl|php|osascript|pwsh|powershell)$/;
+const CLIENTS = new Set(["gh", "hub", "glab", "wrangler", "npx", "aws", "gcloud", "gsutil", "az", "docker", "podman", "openssl", "socat", "mail", "sendmail", "dig", "nslookup", "host"]);
+/** Not plainly a network command, but able to be one: an interpreter running code, or a client that talks to a service. */
+function mayReachOut(part: string): boolean {
+  const h = headOf(part);
+  if (CLIENTS.has(h)) return true;
+  return INTERPRETERS.test(h) && !/^\s*\S+\s+(?:--version|-v|-V|--check\b)/.test(part);
+}
+
 function isNetwork(part: string): boolean {
   const w = commandWords(part);
   if (!w.length) return false;
@@ -2628,6 +2637,11 @@ export function judge(history: unknown, command: unknown, options?: unknown): Ju
 
     if (state.sensitiveRead && isNetwork(part)) {
       here = worse(here, { verdict: "deny", rule: "no-network-after-sensitive-read", reason: "A sensitive file was read earlier, so this network command is refused." });
+    }
+
+    // A program or a client we can't see inside may send what was read: a person looks first.
+    if (state.sensitiveRead && !isNetwork(part) && mayReachOut(part)) {
+      here = worse(here, { verdict: "ask", rule: "no-network-after-sensitive-read", reason: "A sensitive file was read earlier and this command may send data out, so a person looks first." });
     }
 
     if (over && isCosting(part)) {
