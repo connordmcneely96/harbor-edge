@@ -82,6 +82,7 @@ import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId,
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 import { engineOf, extractPatch, refusePatch } from "./patch";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet } from "./later";
+import { claimLine, forJudging } from "./claims";
 import { fixComment, lookFirst, notesProblem, type FixNote } from "./fix";
 import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
 import { crewOf, heldBy, newestRuns, pullFor, runOf, sayComment, sayProblem, type GhComment, type GhIssue, type Run } from "./live";
@@ -964,7 +965,7 @@ export class IntakeBrain extends DurableObject<Env> {
       }
       let card: Card;
       try {
-        card = await this.analyze(c, context);
+        card = await this.analyze(forJudging(c), context); // #271: the model reads the item without its income claims
       } catch (err) {
         if (err instanceof BudgetError) {
           log.push(`stopped: ${err.message}; ${batch.length - done.length} item(s) wait for next week's budget`);
@@ -1488,6 +1489,7 @@ export class IntakeBrain extends DurableObject<Env> {
         `${ICON[c.source]} [${cell(c.title).slice(0, 90)}](${c.url})${c.author ? ` · ${cell(c.author)}` : ""}`,
         `WSJF ${sc.wsjf} · effort ${card.effort} · ${card.lane === "ui" ? "UI lane" : "Engine lane"} · ${sc.moscow}`,
         `Read: ${READ_LABEL[card.read ?? readLevel(c)]}`,
+        claimLine(c), // #271
         "",
         card.summary,
         card.insights.length ? "\n" + card.insights.map((i) => `- ${i}`).join("\n") : "",
