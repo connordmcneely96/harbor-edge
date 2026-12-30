@@ -3956,6 +3956,8 @@ export function ideaTitle(text: string): string {
   return l.length <= 90 ? l : `${l.slice(0, 88).replace(/\s+\S*$/, "")} …`;
 }
 const localDay = () => new Date().toLocaleDateString("en-CA", { timeZone: "America/Chicago" });
+/** GitHub writes comment times in whole seconds, so the last comment waits until the parts are safely older. */
+export const PATCH_GAP_MS = 2_500;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const cell = (s: string) => s.replace(/\|/g, "\\|").replace(/\s*\n\s*/g, " ").trim();
 const list = (v?: string) => (v ?? "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -5857,7 +5859,13 @@ export class IntakeBrain extends DurableObject<Env> {
         const bill = decideBilling(inv.options?.billing, isAdmin(this.env.HARBOR_ADMINS, inv.trigger.authorId, who), apiBillingOn(this.env.HUB_CLAUDE_API_BILLING, repo));
         const { comments, ...draft } = hubIssue(inv, { repo, billing: bill.billing, threadUrl: this.threadLink(spaceId, threadRootId), who });
         const { value: issue } = await once<FiledIssue>(this.ctx.storage.sql, { key: `hub:${repo}:${inv.id}`, kind: "build issue", target: repo, who }, () => this.gh("POST", `/repos/${repo}/issues`, draft) as Promise<FiledIssue>, () => this.findIssue(repo, `<!-- hub-invocation:${inv.id} -->`), (i) => `#${i.number}`);
-        try { for (const body of comments ?? []) await this.gh("POST", `/repos/${repo}/issues/${issue.number}/comments`, { body }); }
+        try {
+          for (const [i, body] of (comments ?? []).entries()) {
+            // The builder reads only comments made before the second its own word was posted. 30 Dec: part 2 went out in that same second and was lost.
+            if (i && i === comments!.length - 1) await sleep(PATCH_GAP_MS);
+            await this.gh("POST", `/repos/${repo}/issues/${issue.number}/comments`, { body });
+          }
+        }
         catch (err) { // half a patch must not be built
           await this.gh("PATCH", `/repos/${repo}/issues/${issue.number}`, { state: "closed" }).catch(() => {});
           throw err;

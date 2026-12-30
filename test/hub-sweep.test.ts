@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { IntakeBrain } from "../src/intake.ts";
+import { IntakeBrain, PATCH_GAP_MS } from "../src/intake.ts";
 
 function brain() {
   const db = new DatabaseSync(":memory:");
@@ -174,4 +174,14 @@ test("a long patch: the issue first, then its parts, then the start; if a part f
     if (fail) { assert.deepEqual(patched, [["/repos/o/r/issues/99", { state: "closed" }]]); assert.ok(!said.some((x) => x.startsWith("@claude"))); }
     else { assert.ok(said.length >= 3 && said.at(-1)!.startsWith("@claude")); assert.equal(patched.length, 0); }
   }
+});
+
+test("the builder's word goes out well after the last part of a long patch, or GitHub's whole seconds hide that part from it", async () => {
+  const { b, world } = brain(), at: [string, number][] = [];
+  b.gh = async (m: string, p: string, body?: any) => { if (m === "POST" && p.endsWith("/comments")) at.push([body.body.slice(0, 8), Date.now()]); return m === "POST" ? { number: 99, html_url: "https://gh/99" } : /\/issues\/\d+$/.test(p) ? { state: "open" } : []; };
+  const patch = `diff --git a/src/x.ts b/src/x.ts\n--- a/src/x.ts\n+++ b/src/x.ts\n@@ -0,0 +1,2000 @@\n${Array.from({ length: 2_000 }, (_, i) => `+line ${i} ${"y".repeat(30)}\n`).join("")}`;
+  b.isPrivateSpace = async () => false;
+  world.invocations = [{ id: "inv9", state: "pending", trigger: { id: "m9", authorId: "u1", body: `Do this\n\n\`\`\`diff\n${patch}\`\`\`` }, conversation: { spaceId: "s", threadRootId: "root" }, where: { spaceKind: "shared" } }];
+  await b.hubSweepOnce();
+  assert.ok(at.length >= 3, `sent ${at.length}`); assert.equal(at.at(-1)![0], "@claude "); assert.ok(at.at(-1)![1] - at.at(-2)![1] >= PATCH_GAP_MS - 20); assert.ok(PATCH_GAP_MS > 2_000);
 });
