@@ -43,3 +43,10 @@ export default { async test() {
 test("no source file asks for a redirect mode Cloudflare refuses", () => {
   for (const f of readdirSync(new URL("../src/", import.meta.url))) if (f.endsWith(".ts")) assert.doesNotMatch(readFileSync(new URL(`../src/${f}`, import.meta.url), "utf8"), /redirect:\s*["']error["']/, f);
 });
+
+test("seat rights classify a call in Cloudflare's own runtime", () => inWorkerd(`import assert from "node:assert/strict";
+import { check } from "./src/seat-rights.ts";
+export default { async test() {
+  assert.equal(check({ who: "Grok", method: "POST", path: "//V1/spaces/s/messages", body: '{"body":"x"}' }).ok, true);
+  assert.equal(check({ who: "Grok", method: "POST", path: "/v1/spaces/s/MERGE", body: "{}" }).ok, false);
+} };`));
