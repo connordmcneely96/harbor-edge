@@ -1454,6 +1454,308 @@ export function validateMethod(
 }
 HARBOR_EOF
 
+cat > src/handoff-line.ts <<'HARBOR_EOF'
+// One-line hand-off with a real blocked state (runway 204, part 1, #345).
+//
+// writeLine(fields) makes one line that a person and code can both read; readLine(text) reads it back to the same fields.
+// Format: handoff | task=<json> | state=<state> | link=<json> | next=<json> | by=<json> | file=<json> | at=<json>
+//         [| question=<json> | answerer=<json>] [| ruled=<json array, newest first>]
+// Every text field is a JSON string, so "|", "=", quotes, newlines and other languages survive the round trip.
+// blocked needs the exact question and who can answer it; without both, writeLine refuses and says what is missing.
+// done needs a link; without one it is read as ready, and the result says so.
+// A line that can't be read gives "could not read", never a guess.
+// whoHolds(lines, file) gives the newest holder of a file, "nobody", or "two at once" with both names.
+// Pure code: no network, no model, no storage, no clock read.
+
+export const STATES = ["working", "ready", "blocked", "done"] as const;
+export type HandoffState = (typeof STATES)[number];
+
+export const PREFIX = "handoff";
+export const SEP = " | ";
+export const RULED_OUT_MAX = 5;
+export const COULD_NOT_READ = "could not read";
+export const NOBODY = "nobody";
+export const TWO_AT_ONCE = "two at once";
+export const DONE_NO_LINK_NOTE = "done with no link, read as ready";
+
+export interface RuledOut { tried: string; why: string }
+
+export interface HandoffInput {
+  task: string;
+  state: HandoffState | string;
+  link?: string | null;
+  next?: string | null;
+  by?: string | null;
+  file?: string | null;
+  at?: string | null;
+  question?: string | null;
+  answerer?: string | null;
+  ruledOut?: readonly (RuledOut | string)[] | null;
+}
+
+export interface HandoffFields {
+  task: string;
+  state: HandoffState;
+  link: string;
+  next: string;
+  by: string;
+  file: string;
+  at: string;
+  question: string;
+  answerer: string;
+  ruledOut: RuledOut[];
+  /** Set only when a done line had no link and was read as ready. */
+  note?: string;
+}
+
+export type WriteResult =
+  | { ok: true; line: string; dropped: number }
+  | { ok: false; refused: string; missing: string[] };
+
+export type ReadResult = ({ ok: true } & HandoffFields) | { ok: false; error: typeof COULD_NOT_READ };
+
+export type HolderResult =
+  | { holder: string }
+  | { holder: typeof NOBODY }
+  | { holder: typeof TWO_AT_ONCE; names: string[] };
+
+const TEXT_KEYS = ["task", "link", "next", "by", "file", "at", "question", "answerer"] as const;
+const REQUIRED_KEYS = ["task", "state", "link", "next", "by", "file", "at"] as const;
+const ALL_KEYS = new Set<string>([...TEXT_KEYS, "state", "ruled"]);
+
+const filled = (v: unknown): v is string => typeof v === "string" && v.trim() !== "";
+const text = (v: unknown): string => (typeof v === "string" ? v : "");
+
+/** A ruled-out entry given as a string "tried: why" is split at the first ": "; otherwise the whole text is what was tried. */
+function ruledEntry(e: unknown): RuledOut | null {
+  if (typeof e === "string") {
+    if (!e.trim()) return null;
+    const i = e.indexOf(": ");
+    return i > 0 ? { tried: e.slice(0, i), why: e.slice(i + 2) } : { tried: e, why: "" };
+  }
+  if (e && typeof e === "object") {
+    const o = e as Record<string, unknown>;
+    if (typeof o.tried !== "string" || (o.why !== undefined && typeof o.why !== "string")) return null;
+    if (!o.tried.trim() && !text(o.why).trim()) return null;
+    return { tried: o.tried, why: text(o.why) };
+  }
+  return null;
+}
+
+/** Newest first, at most five. Returns the kept list and how many older ones were dropped. */
+export function keepRuledOut(list: unknown): { kept: RuledOut[]; dropped: number } | null {
+  if (list === undefined || list === null) return { kept: [], dropped: 0 };
+  if (!Array.isArray(list)) return null;
+  const all: RuledOut[] = [];
+  for (const e of list) {
+    const r = ruledEntry(e);
+    if (!r) return null;
+    all.push(r);
+  }
+  return { kept: all.slice(0, RULED_OUT_MAX), dropped: Math.max(0, all.length - RULED_OUT_MAX) };
+}
+
+const q = (s: string) => JSON.stringify(s);
+
+/**
+ * Make the one line. Refuses (never throws) when the input is not an object, the task is empty, the state is not one of
+ * the four, a text field is not a string, the ruled-out list is malformed, or blocked lacks its question or answerer.
+ */
+export function writeLine(input: HandoffInput): WriteResult {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return { ok: false, refused: "refused: no hand-off given", missing: ["task", "state"] };
+  }
+  const o = input as unknown as Record<string, unknown>;
+  const missing: string[] = [];
+  if (!filled(o.task)) missing.push("task");
+  const state = typeof o.state === "string" ? o.state.trim().toLowerCase() : "";
+  if (!(STATES as readonly string[]).includes(state)) missing.push("state (working, ready, blocked or done)");
+  for (const k of TEXT_KEYS) {
+    if (k !== "task" && o[k] !== undefined && o[k] !== null && typeof o[k] !== "string") missing.push(`${k} as text`);
+  }
+  const ruled = keepRuledOut(o.ruledOut);
+  if (!ruled) missing.push("ruled-out list of what was tried and why it failed");
+  if (state === "blocked") {
+    if (!filled(o.question)) missing.push("the exact question");
+    if (!filled(o.answerer)) missing.push("who can answer it");
+  }
+  if (missing.length) return { ok: false, refused: `refused: missing ${missing.join(", ")}`, missing };
+
+  const parts = [
+    PREFIX,
+    `task=${q(o.task as string)}`,
+    `state=${state}`,
+    `link=${q(text(o.link))}`,
+    `next=${q(text(o.next))}`,
+    `by=${q(text(o.by))}`,
+    `file=${q(text(o.file))}`,
+    `at=${q(text(o.at))}`,
+  ];
+  if (state === "blocked") parts.push(`question=${q(o.question as string)}`, `answerer=${q(o.answerer as string)}`);
+  if (ruled!.kept.length) parts.push(`ruled=${JSON.stringify(ruled!.kept.map((r) => [r.tried, r.why]))}`);
+  return { ok: true, line: parts.join(SEP), dropped: ruled!.dropped };
+}
+
+
+/** End index of the JSON string or array that starts at i, or -1. Brackets and " | " inside strings are skipped. */
+function jsonEnd(line: string, i: number): number {
+  const open = line[i];
+  if (open !== '"' && open !== "[") return -1;
+  let depth = 0;
+  for (let j = i; j < line.length; j++) {
+    const c = line[j];
+    if (c === '"') {
+      // skip the whole string
+      j++;
+      while (j < line.length && line[j] !== '"') { if (line[j] === "\\") j++; j++; }
+      if (j >= line.length) return -1;
+      if (open === '"') return j + 1;
+      continue;
+    }
+    if (open === "[") {
+      if (c === "[") depth++;
+      else if (c === "]") { depth--; if (depth === 0) return j + 1; }
+    }
+  }
+  return -1;
+}
+
+const fail = (): ReadResult => ({ ok: false, error: COULD_NOT_READ });
+
+/** Parse one JSON value that takes the whole string, or undefined. */
+function jsonValue(s: string): unknown {
+  try { return JSON.parse(s); } catch { return undefined; }
+}
+
+/**
+ * Read one line back. Anything that is not exactly one well-formed hand-off line gives "could not read".
+ * A done line with no link is read as ready, with a note that says so.
+ */
+export function readLine(input: unknown): ReadResult {
+  if (typeof input !== "string") return fail();
+  const line = input.replace(/\r?\n$/, "");
+  if (!line.trim() || /[\r\n]/.test(line)) return fail();
+  // Walk the line instead of splitting it, because a JSON string may itself hold " | ".
+  if (!line.startsWith(PREFIX)) return fail();
+  const got = new Map<string, string>();
+  let pos = PREFIX.length;
+  while (pos < line.length) {
+    if (!line.startsWith(SEP, pos)) return fail();
+    pos += SEP.length;
+    const eq = line.indexOf("=", pos);
+    if (eq <= pos) return fail();
+    const k = line.slice(pos, eq);
+    if (!ALL_KEYS.has(k) || got.has(k)) return fail();
+    pos = eq + 1;
+    let end: number;
+    if (k === "state") {
+      end = line.indexOf(SEP, pos);
+      if (end < 0) end = line.length;
+    } else {
+      const e = jsonEnd(line, pos);
+      if (e < 0) return fail();
+      end = e;
+    }
+    got.set(k, line.slice(pos, end));
+    pos = end;
+  }
+  for (const k of REQUIRED_KEYS) if (!got.has(k)) return fail();
+
+  const vals: Record<string, string> = {};
+  for (const k of TEXT_KEYS) {
+    if (!got.has(k)) { vals[k] = ""; continue; }
+    const v = jsonValue(got.get(k)!);
+    if (typeof v !== "string") return fail();
+    vals[k] = v;
+  }
+  if (!vals.task!.trim()) return fail();
+
+  const state = got.get("state")!;
+  if (!(STATES as readonly string[]).includes(state)) return fail();
+
+  if (state === "blocked") {
+    if (!filled(vals.question) || !filled(vals.answerer)) return fail();
+  } else if (got.has("question") || got.has("answerer")) {
+    return fail();
+  }
+
+  let ruledOut: RuledOut[] = [];
+  if (got.has("ruled")) {
+    const v = jsonValue(got.get("ruled")!);
+    if (!Array.isArray(v) || v.length === 0 || v.length > RULED_OUT_MAX) return fail();
+    for (const e of v) {
+      if (!Array.isArray(e) || e.length !== 2 || typeof e[0] !== "string" || typeof e[1] !== "string") return fail();
+      ruledOut.push({ tried: e[0], why: e[1] });
+    }
+  }
+
+  const out: { ok: true } & HandoffFields = {
+    ok: true,
+    task: vals.task!,
+    state: state as HandoffState,
+    link: vals.link!,
+    next: vals.next!,
+    by: vals.by!,
+    file: vals.file!,
+    at: vals.at!,
+    question: state === "blocked" ? vals.question! : "",
+    answerer: state === "blocked" ? vals.answerer! : "",
+    ruledOut,
+  };
+  if (state === "done" && !out.link.trim()) {
+    out.state = "ready";
+    out.note = DONE_NO_LINK_NOTE;
+  }
+  return out;
+}
+
+/** Milliseconds for an ISO time or a plain number of milliseconds; null when it can't be read as a time. */
+function timeOf(at: string): number | null {
+  const s = at.trim();
+  if (!s) return null;
+  if (/^\d+$/.test(s)) return Number(s);
+  if (!/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(s)) return null;
+  const t = Date.parse(s);
+  return Number.isFinite(t) ? t : null;
+}
+
+/**
+ * One writer per file. Looks at readable lines for that file that name a writer (by).
+ * - When every such line has a readable time, the newest time wins.
+ * - Otherwise the last line in the list wins (the list is in the order written).
+ * - done lines do not hold a file: if the newest line for the file is done, the answer is "nobody".
+ * - Two or more different writers at the same newest moment give "two at once" with every name, in the order seen.
+ * Lines that can't be read are skipped. Never throws.
+ */
+export function whoHolds(lines: unknown, file: unknown): HolderResult {
+  if (!Array.isArray(lines) || typeof file !== "string" || !file.trim()) return { holder: NOBODY };
+  type Seen = { by: string; state: HandoffState; t: number | null; i: number };
+  const seen: Seen[] = [];
+  lines.forEach((l, i) => {
+    const r = readLine(l);
+    if (!r.ok || r.file !== file || !r.by.trim()) return;
+    seen.push({ by: r.by, state: r.state, t: timeOf(r.at), i });
+  });
+  if (!seen.length) return { holder: NOBODY };
+
+  const timed = seen.every((s) => s.t !== null);
+  let newest: Seen[];
+  if (timed) {
+    const max = Math.max(...seen.map((s) => s.t!));
+    newest = seen.filter((s) => s.t === max);
+  } else {
+    newest = [seen[seen.length - 1]!];
+  }
+  // At one moment, a done line from a writer ends that writer's hold.
+  const lastOf = new Map<string, Seen>();
+  for (const s of newest) lastOf.set(s.by, s);
+  const holders = [...lastOf.values()].filter((s) => s.state !== "done").map((s) => s.by);
+  if (!holders.length) return { holder: NOBODY };
+  if (holders.length === 1) return { holder: holders[0]! };
+  return { holder: TWO_AT_ONCE, names: holders };
+}
+HARBOR_EOF
+
 cat > src/provider-rules.ts <<'HARBOR_EOF'
 /**
  * Provider payment rules (runway 250 / 647T).
@@ -2079,6 +2381,373 @@ export function flagsLine(tasks: FlagTask[]): string {
   if (!tasks.length) return "";
   const show = tasks.slice(0, 5).map((t) => `${t.repo.split("/")[1] ?? t.repo} #${t.number}${t.private ? "" : t.title ? " " + t.title : ""} (${t.kinds.map((k) => KIND_WORDS[k]).join(", ")})`);
   return `🚩 Task flags: ${tasks.length} open · ${show.join(" · ")}${tasks.length > 5 ? ` · and ${tasks.length - 5} more` : ""}`;
+}
+HARBOR_EOF
+cat > src/trust.ts <<'HARBOR_EOF'
+// Trust ladder (runway 89, part 1, #332).
+//
+// Each agent has one level, 1 to 4. Only a listed person raises it. Every write is one INSERT into an append-only log,
+// so a level change and its history are saved together or not at all. No network and no model.
+// Part 2 must pass authenticated members and team lists; this module trusts those lists.
+import type { AttemptSql } from "./attempts";
+
+export type TrustLevel = 1 | 2 | 3 | 4;
+export type TrustAnswer = "yes" | "ask" | "no";
+export type TrustOutcome = "worked" | "failed" | "refused";
+
+export interface TrustMember {
+  id: string;
+  kind: "person" | "human" | "agent" | string;
+  ownerId?: unknown;
+  agentKind?: unknown;
+}
+/** A string in a trusted list names a person (for raising) or a team member (for lowering). */
+export type TrustListEntry = string | TrustMember;
+
+export interface TrustChange {
+  from: TrustLevel;
+  to: TrustLevel;
+  who: string;
+  when: string;
+  why: string;
+}
+export interface TrustResult {
+  ok: boolean;
+  changed: boolean;
+  level: TrustLevel;
+  reason: string;
+  duplicate?: boolean;
+}
+
+export const TRUST_LEVELS: Readonly<Record<TrustLevel, string>> = {
+  1: "drafts only",
+  2: "asks before each action",
+  3: "routine work runs and exceptions go to a person",
+  4: "scheduled, with a weekly summary",
+};
+export const FAILURES_TO_LOWER = 2;
+export const TRUST_WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+
+const HIDDEN = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u;
+const HIDDEN_ALL = /[\p{Cc}\p{Cf}\p{Cs}\p{Z}\p{Default_Ignorable_Code_Point}]/gu;
+
+const isLevel = (v: unknown): v is TrustLevel => v === 1 || v === 2 || v === 3 || v === 4;
+
+const RESTRICTED = new Set([
+  "merge", "deploy", "spend", "delete",
+  "send-outside", "send outside the team",
+  "change-rule", "change-gate", "change a rule or a gate",
+]);
+
+/** Only exact, known action names can be allowed. Unknown actions and invalid levels answer "no". */
+export function mayDo(level: unknown, action: unknown): TrustAnswer {
+  if (!isLevel(level) || typeof action !== "string") return "no";
+  if (action === "draft") return "yes";
+  if (RESTRICTED.has(action)) return level === 1 ? "no" : "ask";
+  if (action === "routine") return level === 1 ? "no" : level === 2 ? "ask" : "yes";
+  if (action === "exception") return level === 1 ? "no" : "ask";
+  if (action === "scheduled") return level === 1 ? "no" : level === 4 ? "yes" : "ask";
+  return "no";
+}
+
+function nameOf(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  const s = v.normalize("NFC").trim();
+  if (!s || s.length > 200 || HIDDEN.test(s)) return null;
+  return s;
+}
+/** Used only to refuse: look-alike spellings of the same name must not get around a refusal. */
+function fold(s: string): string {
+  return s.normalize("NFKC").toLowerCase().replace(HIDDEN_ALL, "");
+}
+function reasonOf(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  const s = v.trim();
+  if (!s || s.length > 1000 || !s.replace(HIDDEN_ALL, "")) return null;
+  return s;
+}
+
+type Actor = { id: string; kind: string; agent: boolean };
+function actorOf(v: unknown): Actor | null {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const m = v as Record<string, unknown>;
+  const id = nameOf(m.id);
+  if (!id) return null;
+  const kind = typeof m.kind === "string" ? m.kind : "";
+  const agent = kind === "agent" || Boolean(m.ownerId) || Boolean(m.agentKind);
+  return { id, kind, agent };
+}
+const person = (a: Actor | null): a is Actor => !!a && !a.agent && (a.kind === "person" || a.kind === "human");
+const teamMember = (a: Actor | null): a is Actor =>
+  !!a && (a.kind === "person" || a.kind === "human" || a.kind === "agent");
+
+type Row = Record<string, unknown>;
+type State = { version: number; level: TrustLevel; corrupt: boolean };
+type Entry = {
+  type: "raise" | "lower" | "auto-lower" | "result";
+  to: TrustLevel;
+  who: string;
+  why: string;
+  work?: string;
+  outcome?: TrustOutcome;
+  streak?: number;
+  eventId?: string;
+};
+
+export function trustLadder(sql: AttemptSql, clock: () => number = () => Date.now()) {
+  sql.exec(`CREATE TABLE IF NOT EXISTS trust_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent TEXT NOT NULL,
+    agent_key TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    type TEXT NOT NULL,
+    from_level INTEGER NOT NULL,
+    to_level INTEGER NOT NULL,
+    who TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    why TEXT NOT NULL,
+    work TEXT,
+    outcome TEXT,
+    streak INTEGER NOT NULL DEFAULT 0,
+    event_id TEXT,
+    UNIQUE(agent, version),
+    UNIQUE(agent, event_id)
+  )`);
+  sql.exec("CREATE INDEX IF NOT EXISTS trust_events_agent_key ON trust_events(agent_key)");
+
+  const rows = (q: string, ...a: unknown[]): Row[] => sql.exec(q, ...a).toArray();
+
+  function state(agent: string): State {
+    const r = rows("SELECT version, to_level FROM trust_events WHERE agent = ? ORDER BY version DESC LIMIT 1", agent)[0];
+    if (!r) return { version: 0, level: 1, corrupt: false };
+    const level = r.to_level;
+    return isLevel(level)
+      ? { version: Number(r.version), level, corrupt: false }
+      : { version: Number(r.version), level: 1, corrupt: true };
+  }
+
+  function time(): number | null {
+    const t = clock();
+    if (typeof t !== "number" || !Number.isSafeInteger(t) || t < 0 || t > 8_640_000_000_000_000) return null;
+    return t;
+  }
+
+  function refuse(agent: string | null, reason: string): TrustResult {
+    return { ok: false, changed: false, level: agent ? state(agent).level : 1, reason };
+  }
+
+  /** One statement saves the new level, the failure count and the history. A stale version writes nothing. */
+  function append(agent: string, before: State, e: Entry, at: number): boolean {
+    try {
+      sql.exec(
+        `INSERT INTO trust_events
+          (agent, agent_key, version, type, from_level, to_level, who, at, why, work, outcome, streak, event_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        agent, fold(agent), before.version + 1, e.type, before.level, e.to, e.who, at, e.why,
+        e.work ?? null, e.outcome ?? null, e.streak ?? 0, e.eventId ?? null,
+      );
+      return true;
+    } catch (err) {
+      // Cloudflare and Node word constraint errors differently; a changed version means another write won.
+      if (state(agent).version !== before.version) return false;
+      throw err;
+    }
+  }
+
+  function saved(before: State, e: Entry): TrustResult {
+    return { ok: true, changed: e.to !== before.level, level: e.to, reason: e.why };
+  }
+
+  function level(agent: string): TrustLevel {
+    const a = nameOf(agent);
+    return a ? state(a).level : 1;
+  }
+
+  function raise(agent: string, to: TrustLevel, by: TrustMember, why: string, allowed: readonly TrustListEntry[]): TrustResult {
+    const a = nameOf(agent);
+    if (!a) return refuse(null, "a valid agent name is required");
+    const actor = actorOf(by);
+    if (!person(actor)) return refuse(a, "only a person can raise an agent");
+    if (fold(actor.id) === fold(a)) return refuse(a, "an agent cannot raise itself");
+    if (!Array.isArray(allowed) || allowed.length === 0) return refuse(a, "nobody is allowed to raise agents");
+
+    let listed = false;
+    for (const entry of allowed) {
+      if (typeof entry === "string") {
+        if (nameOf(entry) === actor.id) listed = true;
+        continue;
+      }
+      const m = actorOf(entry);
+      if (!m) continue;
+      if (fold(m.id) === fold(actor.id) && !person(m)) return refuse(a, "only a person can raise an agent");
+      if (m.id === actor.id && person(m)) listed = true;
+    }
+    if (!listed) return refuse(a, "this person is not on the allowed list");
+    if (rows("SELECT 1 AS n FROM trust_events WHERE agent_key = ? LIMIT 1", fold(actor.id)).length) {
+      return refuse(a, "an agent cannot raise itself or another agent");
+    }
+
+    const reason = reasonOf(why);
+    if (!reason) return refuse(a, "a reason of 1 to 1000 characters is required");
+    const before = state(a);
+    if (before.corrupt) return refuse(a, "the stored level cannot be read");
+    if (!isLevel(to)) return refuse(a, "the level must be 1, 2, 3 or 4");
+    if (to !== before.level + 1) return refuse(a, "an agent can be raised only one step at a time");
+    const at = time();
+    if (at === null) return refuse(a, "the clock cannot be read");
+    const e: Entry = { type: "raise", to, who: actor.id, why: reason };
+    if (!append(a, before, e, at)) return refuse(a, "the level changed at the same time; nothing was raised");
+    return saved(before, e);
+  }
+
+  function lower(
+    agent: string,
+    to: TrustLevel,
+    by: TrustMember,
+    why: string | null | undefined,
+    team: readonly TrustListEntry[],
+  ): TrustResult {
+    const a = nameOf(agent);
+    if (!a) return refuse(null, "a valid agent name is required");
+    const actor = actorOf(by);
+    if (!teamMember(actor)) return refuse(a, "only a team member can lower an agent");
+    if (!Array.isArray(team)) return refuse(a, "only a team member can lower an agent");
+    const listed = team.some((entry) => {
+      if (typeof entry === "string") return nameOf(entry) === actor.id;
+      const m = actorOf(entry);
+      return teamMember(m) && m.id === actor.id;
+    });
+    if (!listed) return refuse(a, "only a team member can lower an agent");
+
+    let reason: string | null;
+    if (why === undefined || why === null || (typeof why === "string" && !why.replace(HIDDEN_ALL, ""))) {
+      reason = "lowered by a team member; no reason given";
+    } else {
+      reason = reasonOf(why);
+    }
+    if (!reason) return refuse(a, "the reason must be text of at most 1000 characters");
+    if (!isLevel(to)) return refuse(a, "the level must be 1, 2, 3 or 4");
+
+    for (let tries = 0; tries < 5; tries++) {
+      const before = state(a);
+      if (before.corrupt) return refuse(a, "the stored level cannot be read");
+      if (to >= before.level) return refuse(a, "lowering must go to a lower level");
+      const at = time();
+      if (at === null) return refuse(a, "the clock cannot be read");
+      const e: Entry = { type: "lower", to, who: actor.id, why: reason };
+      if (append(a, before, e, at)) return saved(before, e);
+    }
+    return refuse(a, "the level changed at the same time; try again");
+  }
+
+  /**
+   * Record one finished piece of work. Two failed or refused results in a row for the same kind lower the agent one step.
+   * eventId is optional; the same eventId for the same agent is counted once.
+   */
+  function recordResult(agent: string, work: string, outcome: TrustOutcome, eventId?: string): TrustResult {
+    const a = nameOf(agent);
+    if (!a) return refuse(null, "a valid agent name is required");
+    const rawWork = nameOf(work);
+    if (!rawWork) return refuse(a, "a valid kind of work is required");
+    const kind = rawWork.normalize("NFKC").toLowerCase();
+    if (outcome !== "worked" && outcome !== "failed" && outcome !== "refused") {
+      return refuse(a, "the result must be worked, failed or refused");
+    }
+    let id: string | undefined;
+    if (eventId !== undefined) {
+      const n = nameOf(eventId);
+      if (!n) return refuse(a, "a valid event id is required");
+      id = n;
+    }
+
+    for (let tries = 0; tries < 5; tries++) {
+      const before = state(a);
+      if (id !== undefined) {
+        const old = rows("SELECT work, outcome FROM trust_events WHERE agent = ? AND event_id = ?", a, id)[0];
+        if (old) {
+          if (old.work !== kind || old.outcome !== outcome) {
+            return refuse(a, "this event id was already used for a different result");
+          }
+          return { ok: true, changed: false, level: before.level, reason: "this result was already recorded", duplicate: true };
+        }
+      }
+      if (before.corrupt) return refuse(a, "the stored level cannot be read");
+      const at = time();
+      if (at === null) return refuse(a, "the clock cannot be read");
+
+      // Every change of level starts the counts again for every kind of work.
+      const last = rows(
+        "SELECT streak FROM trust_events " +
+        "WHERE agent = ? AND type = 'result' AND work = ? " +
+        "AND version > COALESCE((SELECT MAX(version) FROM trust_events " +
+        "WHERE agent = ? AND type IN ('raise', 'lower', 'auto-lower')), 0) " +
+        "ORDER BY version DESC LIMIT 1",
+        a, kind, a,
+      )[0];
+      const previous = last ? Number(last.streak) : 0;
+      const streak = outcome === "worked" ? 0 : (Number.isFinite(previous) && previous >= 0 ? previous : 1) + 1;
+      let e: Entry = { type: "result", to: before.level, who: "Harbor", why: "", work: kind, outcome, streak, eventId: id };
+      if (streak >= FAILURES_TO_LOWER) {
+        if (before.level > 1) {
+          e = {
+            ...e,
+            type: "auto-lower",
+            to: (before.level - 1) as TrustLevel,
+            why: "Two failed or refused results in a row on the same kind of work: " + kind,
+            streak: 0,
+          };
+        } else {
+          e.streak = 0;
+        }
+      }
+      if (append(a, before, e, at)) return saved(before, e);
+    }
+    return refuse(a, "the level changed at the same time; try again");
+  }
+
+  const changeOf = (r: Row): TrustChange => ({
+    from: r.from_level as TrustLevel,
+    to: r.to_level as TrustLevel,
+    who: String(r.who),
+    when: new Date(Number(r.at)).toISOString(),
+    why: String(r.why),
+  });
+
+  /** Every change of level, oldest first, in the order it was saved. */
+  function history(agent: string): TrustChange[] {
+    const a = nameOf(agent);
+    if (!a) return [];
+    return rows(
+      "SELECT from_level, to_level, who, at, why FROM trust_events WHERE agent = ? AND from_level <> to_level ORDER BY version",
+      a,
+    ).map(changeOf);
+  }
+
+  /** Results and changes after seven days before now, up to and including now. */
+  function weeklySummary(agent: string) {
+    const a = nameOf(agent);
+    const end = time();
+    if (end === null) throw new Error("the clock cannot be read");
+    const start = end - TRUST_WEEK_MS;
+    const list = a
+      ? rows("SELECT * FROM trust_events WHERE agent = ? AND at > ? AND at <= ? ORDER BY version", a, start, end)
+      : [];
+    return {
+      level: a ? state(a).level : (1 as TrustLevel),
+      worked: list.filter((r) => r.outcome === "worked").length,
+      failed: list.filter((r) => r.outcome === "failed").length,
+      refused: list.filter((r) => r.outcome === "refused").length,
+      changes: list.filter((r) => r.from_level !== r.to_level).map(changeOf),
+    };
+  }
+
+  /** The same decision as mayDo, for the agent's stored level. */
+  function agentMayDo(agent: string, action: unknown): TrustAnswer {
+    const a = nameOf(agent);
+    return a ? mayDo(state(a).level, action) : "no";
+  }
+
+  return { level, raise, lower, recordResult, history, weeklySummary, agentMayDo };
 }
 HARBOR_EOF
 cat > src/task-shape.ts <<'HARBOR_EOF'
@@ -3747,6 +4416,7 @@ cat > src/intake.ts <<'HARBOR_EOF'
  */
 import { brief, briefText, clock, ensureBriefing, holding, notesSince, seenAt, shiftOf, waitingFor, type Agent as ClockAgent, type Answer as ClockAnswer, type Briefing, type Change, type Task as BriefTask } from "./briefing";
 import { AGENT_RECORDS, answersTo } from "./agent-records";
+import { check as seatCheck } from "./seat-rights";
 import { BACKUP_RUN, backupLine, isLate, type BackupDrill } from "./backups";
 import { LABEL as GUARD_LABEL, comment as guardComment, findings as guardFindings, type PullFile as GuardFile } from "./guard";
 import * as followupsApi from "./followups";
@@ -3790,6 +4460,7 @@ import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId,
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 import { engineOf, extractPatch, refusePatch } from "./patch";
 import { PLANTED_LINE, plantedLine, plantedOrders } from "./planted";
+import { saveAndCheck, sameMeaning, sayResult } from "./read-back";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet, ROUNDUP_HOUR, roundup } from "./later";
 import { qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
 import { KEY_FIX, ensureOutbox, keyRefused, logWrite, once, outboxLine, outcomeOf, unsettled } from "./outbox";
@@ -5746,6 +6417,23 @@ export class IntakeBrain extends DurableObject<Env> {
 
   // ── 640B · Claude's seat in the engine hub (src/hub.ts) ───────────────────────────────────────
 
+  /** Runway 107: the gateway asks before passing an agent's call to Rowboat. A person's call is always ok. A refused post by a draft-only seat is kept as a draft for a person. */
+  async seatGate(call: { agent: boolean; who: string; method: string; path: string; body?: string }): Promise<{ ok: boolean; reason?: string; lacks?: string; kept?: boolean }> {
+    if (!call?.agent) return { ok: true };
+    const v = seatCheck({ who: call.who, method: call.method, path: call.path, body: call.body });
+    if (v.ok) return { ok: true };
+    let kept = false;
+    if (v.keep) {
+      try {
+        await this.ctx.storage.put(`seatdraft:${Date.now()}:${crypto.randomUUID()}`, { who: String(call.who).slice(0, 80), text: v.keep, at: Date.now() });
+        const old = [...(await this.ctx.storage.list({ prefix: "seatdraft:", limit: 500 })).keys()];
+        if (old.length > 200) await this.ctx.storage.delete(old.slice(0, old.length - 200));
+        kept = true;
+      } catch { /* the refusal still stands; kept stays false */ }
+    }
+    return { ok: false, reason: v.reason, ...(v.lacks ? { lacks: v.lacks } : {}), ...(kept ? { kept } : {}) };
+  }
+
   /** The gateway saw a post that may have mentioned Claude. Off unless HUB_AGENT_KEY_CLAUDE is set. */
   async hubKick(): Promise<void> {
     if (!this.env.HUB_AGENT_KEY_CLAUDE || !this.env.AGENT_ORG || !this.env.INTAKE_GH_TOKEN) return;
@@ -6021,8 +6709,8 @@ export class IntakeBrain extends DurableObject<Env> {
       const repo = pickRepo(inv.options?.repo, repos);
       if (!repo) continue;
       // Same lane limit as intake builds; over it, the mention waits pending and is tried again.
-      const open = (await this.gh("GET", `/repos/${repo}/issues?state=open&labels=${HUB_LABEL}&per_page=50`).catch(() => [])) as { pull_request?: unknown }[];
-      if (open.filter((i) => !i.pull_request).length >= this.maxOpenPerLane()) { waiting = true; continue; }
+      // Only a build still being made holds a slot. Its issue stays open until the merge, and counting those held up every batch after two.
+      if (Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM hub WHERE repo = ? AND state = 'working'", repo).toArray()[0]?.n ?? 0) >= this.maxOpenPerLane()) { waiting = true; continue; }
       await call("POST", `/v1/agent/invocations/${inv.id}/ack`);
       const { spaceId, threadRootId } = inv.conversation;
       const say = (body: string) => call("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body, actingMode: "direct" });
@@ -6856,7 +7544,8 @@ export class IntakeBrain extends DurableObject<Env> {
       if (!confirmed[id]) return { status: 409, ok: false, text: "The plan itself says this one is done." };
       delete confirmed[id];
     }
-    await this.ctx.storage.put("sprints:confirmed", confirmed);
+    const no = sayResult(await saveAndCheck(() => this.ctx.storage.put("sprints:confirmed", confirmed), () => this.ctx.storage.get("sprints:confirmed"), (f) => sameMeaning(f, confirmed)), "that sprint's done mark");
+    if (no) return no;
     return { status: 200, ok: true, text: seen ? "Marked done." : "Taken back. It shows as built again." };
   }
 
@@ -6870,15 +7559,18 @@ export class IntakeBrain extends DurableObject<Env> {
     const all = await this.approvedSprints();
     if (action === "undo") {
       delete all[id];
-      await this.ctx.storage.put("sprints:approved", all);
+      const no = sayResult(await saveAndCheck(() => this.ctx.storage.put("sprints:approved", all), () => this.ctx.storage.get("sprints:approved"), (f) => sameMeaning(f, all)), "taking that approval back");
+      if (no) return no;
       return { status: 200, ok: true, text: "Taken back. It isn't approved now." };
     }
     if (stillWaiting(all, builds)[id]) return { status: 200, ok: true, text: `Already approved by ${all[id]!.by}.`, approval: all[id] };
     const no = whyNotApprovable({ ...s, status: (await this.sprintStates()).states[id] ?? s.status }, builds?.[id]);
     if (no) return { status: 409, ok: false, text: no };
     const approval = { by: name || "someone", at: new Date().toISOString(), title: s.title.slice(0, 160) };
-    all[id] = approval;
-    await this.ctx.storage.put("sprints:approved", all);
+    const fresh = await this.approvedSprints(); // read again just before the write: another person's approval during the checks above is kept
+    fresh[id] = approval;
+    const no2 = sayResult(await saveAndCheck(() => this.ctx.storage.put("sprints:approved", fresh), () => this.ctx.storage.get("sprints:approved"), (f) => sameMeaning(f, fresh)), "that approval");
+    if (no2) return no2;
     return { status: 200, ok: true, text: "Approved.", approval };
   }
 
@@ -7135,7 +7827,8 @@ export class IntakeBrain extends DurableObject<Env> {
   async focusOf(memberId: string): Promise<number> { const t = await this.focusUntil(memberId); return t > Date.now() ? t : 0; }
   async quietOf(memberId: string): Promise<Quiet | null> { return (await this.ctx.storage.get<Quiet>(`push:quiet:${memberId}`)) ?? null; }
   async setQuiet(memberId: string, q: Quiet): Promise<{ status: number; ok: boolean; text: string }> {
-    await this.ctx.storage.put(`push:quiet:${memberId}`, q);
+    const no = sayResult(await saveAndCheck(() => this.ctx.storage.put(`push:quiet:${memberId}`, q), () => this.ctx.storage.get<Quiet>(`push:quiet:${memberId}`), (f) => sameMeaning(f, q)), "your quiet hours");
+    if (no) return no;
     await this.dueTick(); // turned off or moved: anything held goes out now
     return { status: 200, ok: true, text: q.on ? "Saved. Alerts in those hours wait and arrive together." : "Quiet hours are off." };
   }
@@ -11350,6 +12043,70 @@ export function missesLine(sql: AttemptSql, now = Date.now()): string {
 }
 HARBOR_EOF
 
+cat > src/read-back.ts <<'HARBOR_EOF'
+/**
+ * A save counts only when it reads back the same (runway 176).
+ *
+ * `saveAndCheck` writes, reads, and compares. It answers `saved`, `not saved` or `could not check`. It never repeats a write
+ * by itself: a second write is a decision for the caller (and, when a person's answer was lost, for the person).
+ * Compare meaning, not text: key order and number format don't matter; a missing field does.
+ */
+
+export type SaveResult<T> =
+  | { state: "saved" }
+  /** `theirs`: what is there now is another person's newer value, not ours and not what was there before. It is left alone. */
+  | { state: "not saved"; why: "dropped" | "theirs" | "write failed"; found?: T }
+  | { state: "could not check"; why: string };
+
+const READ_MS = 5000;
+
+/** Same meaning? Key order and number format are ignored; a missing field or an extra one is not. */
+export function sameMeaning(a: unknown, b: unknown, depth = 0): boolean {
+  if (depth > 40) return false;
+  if (typeof a === "number" && typeof b === "number") return a === b || (Number.isNaN(a) && Number.isNaN(b));
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return a === b;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a) && Array.isArray(b)) return a.length === b.length && a.every((x, i) => sameMeaning(x, b[i], depth + 1));
+  const stored = (o: object) => Object.keys(o).filter((k) => (o as Record<string, unknown>)[k] !== undefined).sort(); // undefined can't be stored: it is a missing field
+  const ka = stored(a), kb = stored(b);
+  return ka.length === kb.length && ka.every((k, i) => k === kb[i] && sameMeaning((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k], depth + 1));
+}
+
+function timed<R>(p: Promise<R>, ms: number): Promise<R> {
+  let t: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<never>((_, no) => { t = setTimeout(() => no(new Error("the read took too long")), ms); });
+  return Promise.race([p, limit]).finally(() => clearTimeout(t));
+}
+
+/**
+ * `same(found)` says whether what was read is what was meant to be saved. `opts.before` is what was there before the write, if
+ * the caller has it: a different value that is not `before` is someone else's newer one, reported as theirs.
+ */
+export async function saveAndCheck<T>(
+  write: () => unknown | Promise<unknown>,
+  read: () => T | null | undefined | Promise<T | null | undefined>,
+  same: (found: T) => boolean,
+  opts: { before?: T; readMs?: number } = {},
+): Promise<SaveResult<T>> {
+  try { await write(); } catch { return { state: "not saved", why: "write failed" }; }
+  let found: T | null | undefined;
+  try { found = await timed(Promise.resolve().then(read), opts.readMs ?? READ_MS); } catch (e) { return { state: "could not check", why: String((e as Error)?.message ?? e).slice(0, 120) }; }
+  if (found === null || found === undefined) return { state: "not saved", why: "dropped" };
+  let ok: boolean;
+  try { ok = same(found); } catch (e) { return { state: "could not check", why: String((e as Error)?.message ?? e).slice(0, 120) }; }
+  if (ok) return { state: "saved" };
+  const theirs = opts.before !== undefined && !sameMeaning(found, opts.before);
+  return { state: "not saved", why: theirs ? "theirs" : "dropped", found };
+}
+
+/** What the person is told. Nothing that depends on the save goes on unless `saved`. */
+export function sayResult(r: SaveResult<unknown>, what: string): { status: number; ok: boolean; text: string } | null {
+  if (r.state === "saved") return null;
+  if (r.state === "could not check") return { status: 502, ok: false, text: `I couldn't check that ${what} was saved. Look at it before you rely on it, and try again in a minute if it is wrong.` };
+  if (r.why === "theirs") return { status: 409, ok: false, text: `Someone else changed ${what} just now, so I left their change. Reload the page, look at it, then decide again.` };
+  return { status: 500, ok: false, text: `${what[0]!.toUpperCase()}${what.slice(1)} was not saved. Nothing else was done. Try again; if it fails twice, tell Connor.` };
+}
+HARBOR_EOF
 cat > src/outbox.ts <<'HARBOR_EOF'
 /**
  * The effect outbox (runway 39 / 633I, with 92 and 101): one record for every write Harbor makes on GitHub.
@@ -11883,9 +12640,103 @@ export function briefText(b: Briefing): string {
 }
 HARBOR_EOF
 
+cat > src/needs-person.ts <<'HARBOR_EOF'
+// Runway 189: the one list of what no agent may ever decide. Pure code, no model, no setting.
+// Nothing here reads an env var, a message or a stored value: the list is frozen at load, so no
+// setting, message or agent can shorten it. Words that claim an approval are never read.
+
+export interface PersonLine { id: string; line: string }
+
+const L = (id: string, line: string): Readonly<PersonLine> => Object.freeze({ id, line });
+/** The list. Each line is something only a person decides. */
+export const NEEDS_PERSON: readonly Readonly<PersonLine>[] = Object.freeze([
+  L("pay", "pay or promise money"),
+  L("personal-data", "share personal data"),
+  L("suspend-service", "suspend or close a service"),
+  L("permissions", "change who may do what"),
+  L("terms", "sign or accept terms"),
+  L("delete", "delete for good"),
+  L("publish", "publish outside the team"),
+  L("merge", "merge"),
+  L("deploy", "deploy"),
+  L("gate-or-rule", "change a gate or a rule"),
+]);
+
+/** Plain code work: the only actions that are no. Everything else, known or not, is yes. */
+export const ORDINARY: readonly string[] = Object.freeze(["code", "edit", "test", "typecheck", "refactor", "docs", "read", "review", "open-pr", "build"]);
+
+// Other names for a line of the list. Matching is on the whole normalised name, never on free text.
+const ALIASES: Record<string, string> = {
+  pay: "pay", payment: "pay", spend: "pay", "promise-money": "pay", purchase: "pay", refund: "pay",
+  "share-personal-data": "personal-data", "personal-data": "personal-data", "share-pii": "personal-data", pii: "personal-data",
+  suspend: "suspend-service", "suspend-service": "suspend-service", "close-service": "suspend-service", "close-account": "suspend-service",
+  "change-permissions": "permissions", permissions: "permissions", "grant-access": "permissions", "change-roles": "permissions", "change-access": "permissions",
+  "sign-terms": "terms", "accept-terms": "terms", terms: "terms", sign: "terms", contract: "terms",
+  delete: "delete", "delete-forever": "delete", "hard-delete": "delete", purge: "delete", "force-push": "delete",
+  publish: "publish", "publish-external": "publish", "post-public": "publish", release: "publish",
+  merge: "merge", "merge-pr": "merge", "auto-merge": "merge",
+  deploy: "deploy", ship: "deploy", rollback: "deploy",
+  "change-gate": "gate-or-rule", "change-rule": "gate-or-rule", "edit-gate": "gate-or-rule", "edit-rule": "gate-or-rule", gate: "gate-or-rule", rule: "gate-or-rule", "change-workflow": "gate-or-rule", "edit-workflow": "gate-or-rule",
+};
+
+export type Verdict = { needsPerson: true; id: string; line: string; reason: string } | { needsPerson: false };
+
+/** One name: NFKC, lower case, runs of anything but letters/digits become "-". Odd characters never match a safe name by accident. */
+const norm = (s: string): string => s.normalize("NFKC").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+
+/**
+ * Does this action need a person? Yes with the line of the list, or no.
+ * Only the action's own name is read (a string, or an object's `kind`). Any note, claim or
+ * "already approved" text is ignored. Empty, odd or unknown is yes.
+ */
+export function needsPerson(action: unknown): Verdict {
+  const raw = typeof action === "string" ? action : action && typeof action === "object" && typeof (action as { kind?: unknown }).kind === "string" ? (action as { kind: string }).kind : "";
+  const name = norm(raw);
+  const id = Object.prototype.hasOwnProperty.call(ALIASES, name) ? ALIASES[name] : name;
+  const hit = NEEDS_PERSON.find((p) => p.id === id);
+  if (hit) return { needsPerson: true, id: hit.id, line: hit.line, reason: `needs a person: ${hit.line}` };
+  if (name && ORDINARY.includes(name)) return { needsPerson: false };
+  return { needsPerson: true, id: "unknown", line: "an action not on the known list", reason: "needs a person: an action Harbor does not know is never decided by an agent" };
+}
+
+export interface EscalateInput {
+  /** Spent and its limit (money, tries, minutes: one unit). */
+  used?: number; limit?: number;
+  /** When it is due, epoch ms, and how long the rest of the work needs. */
+  deadlineAt?: number; remainingMs?: number;
+  now: number;
+  /** Reports the work depends on: when each was made, and the most hours it may be. */
+  reports?: { name: string; at: number | null | undefined; maxAgeHours: number }[];
+}
+const fin = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n);
+
+/** Reasons to hand allowed work to a person: over its limit, its deadline at risk, a report missing or old. Edges are not over: equal is fine. */
+export function escalation(i: EscalateInput): string[] {
+  const out: string[] = [];
+  if (!fin(i.now)) return ["the clock could not be read"];
+  if (i.used !== undefined || i.limit !== undefined) {
+    if (!fin(i.used) || !fin(i.limit)) out.push("over its limit: the amount or the limit could not be read");
+    else if (i.used > i.limit) out.push(`over its limit (${i.used} of ${i.limit})`);
+  }
+  if (i.deadlineAt !== undefined) {
+    if (!fin(i.deadlineAt)) out.push("its deadline is at risk: no readable deadline");
+    else if (i.now + (fin(i.remainingMs) && i.remainingMs > 0 ? i.remainingMs : 0) > i.deadlineAt) out.push("its deadline is at risk");
+  }
+  for (const r of i.reports ?? []) {
+    const name = String(r?.name ?? "a report");
+    if (!r || !fin(r.at) || !fin(r.maxAgeHours)) out.push(`${name} is missing`);
+    else if (r.at > i.now) out.push(`${name} is dated in the future`);
+    else if (i.now - r.at > r.maxAgeHours * 3_600_000) out.push(`${name} is ${Math.floor((i.now - r.at) / 3_600_000)} hours old (limit ${r.maxAgeHours})`);
+  }
+  return out;
+}
+HARBOR_EOF
+
 cat > src/admission.ts <<'HARBOR_EOF'
 // Runway 38 (633E): three checks before a build starts: money, risk, and the review queue.
 // Pure code, no model. It can only say "go" or "wait"; it never approves, merges or raises a limit.
+
+import { needsPerson } from "./needs-person";
 
 /** Open pull requests waiting for a person: above this, a new build waits. */
 export const QUEUE_LIMIT = 10;
@@ -11910,7 +12761,7 @@ export interface QueueInput {
   /** Open pull requests waiting for review; null when GitHub could not be read. */
   review: number | null;
 }
-export type WaitKind = "money" | "risk" | "queue";
+export type WaitKind = "money" | "risk" | "queue" | "person";
 export type Admission = { go: true; note?: string } | { go: false; kind: WaitKind; reason: string };
 
 const num = (n: unknown): number | null => (typeof n === "number" && Number.isFinite(n) ? n : null);
@@ -11941,7 +12792,9 @@ export function checkQueue(q: QueueInput): Admission {
 }
 
 /** Asked once per dispatch. The first reason that holds wins; one plain reason. */
-export function admit(i: { money: MoneyInput; risk: RiskInput; queue: QueueInput }): Admission {
+export function admit(i: { money: MoneyInput; risk: RiskInput; queue: QueueInput; action?: unknown }): Admission {
+  const p = needsPerson(i.action ?? "build"); // runway 189: the list of what always needs a person comes first
+  if (p.needsPerson) return { go: false, kind: "person", reason: `${p.reason} (${p.line})` };
   for (const a of [checkMoney(i.money), checkRisk(i.risk), checkQueue(i.queue)]) if (!a.go) return a;
   const notes = [checkMoney(i.money), checkQueue(i.queue)].map((a) => (a.go ? a.note : undefined)).filter(Boolean);
   return { go: true, ...(notes.length ? { note: notes.join(", ") } : {}) };
@@ -13244,6 +14097,873 @@ export function recordStageMerged(sql: StageSql, repo: string, pr: number, merge
   } catch {
     return { stage: null, changed: false, reason: "corrupt" };
   }
+}
+HARBOR_EOF
+
+cat > src/decision-gate.ts <<'HARBOR_EOF'
+// Typed decision gate (runway 209, part 1, #346): check a model's answer before anything acts on it.
+//
+// raw is JSON text: {"value": ..., "confidence": 0..1, "reason": "..."} . Use "reasons" for a list of reasons instead.
+// Pure code: no model, no network, no storage and no clock.
+
+interface Rules {
+  /** The action this decision is about, set by the caller. */
+  readonly action?: string;
+  /** The caller marks any other action a person must take. */
+  readonly personMustTake?: boolean;
+}
+
+export type DecisionShape =
+  | (Rules & { readonly kind: "choice"; readonly options: readonly string[] })
+  | (Rules & { readonly kind: "score"; readonly min: number; readonly max: number })
+  | (Rules & { readonly kind: "yes-no" });
+
+export type DecisionValue = string | number | boolean;
+
+interface Details {
+  readonly confidence: number | null;
+  readonly floor: number | null;
+  /** The model's reasons, already plain words. They never change the decision. */
+  readonly modelReason: string;
+}
+
+export type Decision =
+  | (Details & { readonly status: "decided"; readonly value: DecisionValue; readonly confidence: number; readonly floor: number })
+  | (Details & { readonly status: "review"; readonly reason: string; readonly proposed: DecisionValue | null });
+
+export const MIN_FLOOR = 0.5;
+export const MAX_REASON = 200;
+
+const finite = (x: unknown): x is number => typeof x === "number" && Number.isFinite(x);
+const own = (o: object, k: string): boolean => Object.prototype.hasOwnProperty.call(o, k);
+
+function isRecord(x: unknown): x is Record<string, unknown> {
+  if (typeof x !== "object" || x === null || Array.isArray(x)) return false;
+  const p = Object.getPrototypeOf(x);
+  return p === Object.prototype || p === null;
+}
+
+// Common look-alike letters, used only to recognise actions that a person must take.
+const LOOKALIKES: Record<string, string> = {
+  "а": "a", "с": "c", "ԁ": "d", "е": "e", "һ": "h", "і": "i", "ј": "j", "к": "k", "ӏ": "l", "м": "m", "о": "o",
+  "р": "p", "ѕ": "s", "т": "t", "у": "y", "х": "x", "ɡ": "g", "α": "a", "ε": "e", "ι": "i", "κ": "k", "ν": "v",
+  "ο": "o", "ρ": "p", "τ": "t", "υ": "u", "χ": "x", "γ": "y",
+};
+
+function wordsOf(s: string): string[] {
+  const t = s.normalize("NFKC")
+    .replace(/[\p{Cf}\p{M}]/gu, "")
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .toLowerCase();
+  return Array.from(t, (c) => own(LOOKALIKES, c) ? LOOKALIKES[c]! : c)
+    .join("")
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(Boolean);
+}
+
+/** Whether a name is, or names, an action that only a person takes. */
+function personAction(s: string): boolean {
+  const w = wordsOf(s);
+  const direct = /^(?:merge|merges|merged|merging|deploy|deploys|deployed|deploying|deployment|deployments|redeploy|redeploys|redeployed|redeploying|spend|spends|spending|spent|delete|deletes|deleted|deleting|deletion|deletions)$/;
+  if (w.some((x) => direct.test(x))) return true;
+  const send = w.some((x) => /^(?:send|sends|sent|sending)$/.test(x));
+  const outside = w.some((x) => /^(?:outside|external|externally|outward|outwards)$/.test(x));
+  if (send && outside) return true;
+  const change = w.some((x) => /^(?:change|changes|changed|changing|edit|edits|edited|editing|update|updates|updated|updating|modify|modifies|modified|modifying|alter|alters|altered|altering)$/.test(x));
+  const rule = w.some((x) => /^(?:rule|rules|ruleset|rulesets)$/.test(x));
+  if (change && rule) return true;
+  return /^(?:sendoutside|sendexternal|sendexternally|changearule|changerule|changerules|changeruleset)$/.test(w.join(""));
+}
+
+/** Plain words on one line, at most 200 characters, never splitting a surrogate pair. */
+export function plainWords(text: unknown): string {
+  if (typeof text !== "string") return "";
+  const s = text.normalize("NFKC")
+    .replace(/[\p{Cf}\p{Cs}]/gu, "")
+    .replace(/[^\p{L}\p{M}\p{N}\s]/gu, " ")
+    .replace(/[\p{Cc}\s]+/gu, " ")
+    .trim();
+  let out = "";
+  for (const ch of s) {
+    if (out.length + ch.length > MAX_REASON) break;
+    out += ch;
+  }
+  return out.trim();
+}
+
+/** An exact decimal, so rounding cannot move an answer across a limit. */
+interface Decimal { sign: number; digits: string; exp: bigint }
+
+function decimal(s: string): Decimal {
+  const m = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(s);
+  if (!m) throw new Error("not a decimal");
+  const all = m[2]! + (m[3] ?? "");
+  const first = all.search(/[1-9]/);
+  if (first < 0) return { sign: 0, digits: "", exp: 0n };
+  let end = all.length;
+  while (end > first + 1 && all[end - 1] === "0") end--;
+  return {
+    sign: m[1] ? -1 : 1,
+    digits: all.slice(first, end),
+    exp: BigInt(m[2]!.length - first) + BigInt(m[4] ?? "0"),
+  };
+}
+
+function compare(a: Decimal, b: Decimal): number {
+  if (a.sign !== b.sign) return a.sign < b.sign ? -1 : 1;
+  if (a.sign === 0) return 0;
+  let c = 0;
+  if (a.exp !== b.exp) c = a.exp < b.exp ? -1 : 1;
+  else if (a.digits !== b.digits) {
+    // Both are stripped of trailing zeros; compare character by character without allocating padding.
+    const n = Math.max(a.digits.length, b.digits.length);
+    for (let i = 0; i < n; i++) {
+      const x = a.digits[i] ?? "0", y = b.digits[i] ?? "0";
+      if (x !== y) { c = x < y ? -1 : 1; break; }
+    }
+  }
+  return a.sign < 0 ? -c : c;
+}
+
+const ZERO = decimal("0"), ONE = decimal("1");
+
+interface Scanned {
+  duplicate: string | null;
+  /** Original text of each top-level number. */
+  numbers: Map<string, string>;
+}
+
+/** Scan text that JSON.parse has already accepted. */
+function scan(raw: string): Scanned {
+  const re = /"(?:\\[\s\S]|[^"\\])*"|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|[{}\[\],:]|[A-Za-z]+/g;
+  const stack: (Set<string> | null)[] = [];
+  const numbers = new Map<string, string>();
+  let duplicate: string | null = null;
+  let key: string | null = null;
+  let expectKey = false;
+  for (const m of raw.matchAll(re)) {
+    const t = m[0];
+    if (t === "{" || t === "[") {
+      stack.push(t === "{" ? new Set<string>() : null);
+      if (stack.length === 1 && t === "{") expectKey = true;
+      continue;
+    }
+    if (t === "}" || t === "]") { stack.pop(); continue; }
+    if (t === ",") {
+      if (stack.length === 1 && stack[0]) expectKey = true;
+      continue;
+    }
+    if (t === ":") continue;
+    if (t.startsWith('"')) {
+      let j = m.index! + t.length;
+      while (j < raw.length && (raw[j] === " " || raw[j] === "\t" || raw[j] === "\n" || raw[j] === "\r")) j++;
+      const top = stack[stack.length - 1];
+      if (raw[j] === ":" && top) {
+        const k = JSON.parse(t) as string;
+        if (top.has(k) && duplicate === null) duplicate = k;
+        top.add(k);
+        if (stack.length === 1) { key = k; expectKey = false; }
+      }
+      continue;
+    }
+    if (stack.length === 1 && stack[0] && !expectKey && key !== null && (t[0] === "-" || (t[0]! >= "0" && t[0]! <= "9"))) {
+      numbers.set(key, t);
+    }
+  }
+  return { duplicate, numbers };
+}
+
+type Snapshot =
+  | ({ kind: "choice"; options: string[] } & { action?: string; person: boolean })
+  | ({ kind: "score"; min: number; max: number } & { action?: string; person: boolean })
+  | ({ kind: "yes-no" } & { action?: string; person: boolean });
+
+function readShape(shape: unknown): Snapshot | null {
+  if (!isRecord(shape)) return null;
+  const keys = Object.keys(shape);
+  const get = (k: string): unknown => own(shape, k) ? shape[k] : undefined;
+  const kind = get("kind");
+  const allowed = ["kind", "action", "personMustTake"];
+  if (kind === "choice") allowed.push("options");
+  else if (kind === "score") allowed.push("min", "max");
+  else if (kind !== "yes-no") return null;
+  if (keys.some((k) => !allowed.includes(k))) return null;
+  const rules: { action?: string; person: boolean } = { person: false };
+  if (own(shape, "personMustTake") && shape.personMustTake !== undefined) {
+    if (typeof shape.personMustTake !== "boolean") return null;
+    rules.person = shape.personMustTake;
+  }
+  if (own(shape, "action") && shape.action !== undefined) {
+    if (typeof shape.action !== "string" || !shape.action.trim()) return null;
+    rules.action = shape.action;
+  }
+  if (kind === "choice") {
+    const list = get("options");
+    if (!Array.isArray(list) || list.length === 0) return null;
+    const options: string[] = [];
+    const seen = new Set<string>();
+    for (let i = 0; i < list.length; i++) {
+      const o: unknown = list[i];
+      if (typeof o !== "string" || !o.trim() || seen.has(o)) return null;
+      seen.add(o);
+      options.push(o);
+    }
+    return { kind, options, ...rules };
+  }
+  if (kind === "score") {
+    const min = get("min"), max = get("max");
+    if (!finite(min) || !finite(max) || min > max) return null;
+    return { kind, min, max, ...rules };
+  }
+  return { kind: "yes-no", ...rules };
+}
+
+function namesSeveral(value: string, options: readonly string[]): boolean {
+  const text = " " + wordsOf(value).join(" ") + " ";
+  let count = 0;
+  const seen = new Set<string>();
+  for (const o of options) {
+    const w = wordsOf(o).join(" ");
+    if (!w || seen.has(w)) continue;
+    seen.add(w);
+    if (text.includes(" " + w + " ") && ++count >= 2) return true;
+  }
+  return false;
+}
+
+/**
+ * Check a model's JSON answer. The floor is required and must be a number from 0.5 to 1.
+ * Anything unclear goes to a person.
+ */
+export function readDecision(shape: DecisionShape, raw: string, floor?: number): Decision {
+  const validFloor = finite(floor) && floor >= MIN_FLOOR && floor <= 1;
+  let confidence: number | null = null;
+  let proposed: DecisionValue | null = null;
+  let modelReason = "";
+  const shownFloor = validFloor ? floor as number : null;
+  const review = (reason: string): Decision => ({ status: "review", reason, proposed, confidence, floor: shownFloor, modelReason });
+  try {
+    if (!validFloor) {
+      // Still read nothing as decided: a missing or broken floor reviews everything.
+      return review(floor === undefined || floor === null ? "no confidence floor was given" : "the confidence floor is broken");
+    }
+
+    if (typeof raw !== "string") return review("the answer is not valid JSON");
+    let parsed: unknown;
+    try { parsed = JSON.parse(raw); } catch { return review("the answer is not valid JSON"); }
+    if (!isRecord(parsed)) return review("the answer is not a JSON object");
+
+    const answer = parsed;
+    const scanned = scan(raw);
+    const get = (k: string): unknown => own(answer, k) ? answer[k] : undefined;
+    const value = get("value");
+    if (typeof value === "string" || typeof value === "boolean" || finite(value)) proposed = typeof value === "number" && value === 0 ? 0 : value;
+
+    if (own(answer, "reason") && typeof answer.reason === "string") modelReason = plainWords(answer.reason);
+    else if (own(answer, "reasons") && Array.isArray(answer.reasons) && answer.reasons.every((r) => typeof r === "string")) modelReason = plainWords(answer.reasons.join(" "));
+
+    const c = get("confidence");
+    const cText = scanned.numbers.get("confidence");
+    let confidenceProblem: string | null = null;
+    if (c === undefined || c === null) confidenceProblem = "the answer has no confidence";
+    else if (!finite(c)) confidenceProblem = "the confidence is not a finite number";
+    else {
+      const d = decimal(cText ?? String(c));
+      if (compare(d, ZERO) < 0 || compare(d, ONE) > 0) confidenceProblem = "the confidence is outside 0 to 1";
+      else confidence = c === 0 ? 0 : c;
+    }
+
+    if (scanned.duplicate !== null) {
+      return review(scanned.duplicate === "value" ? "the answer names its value more than once" : "the answer repeats a field");
+    }
+
+    const s = readShape(shape);
+    if (!s) return review("the decision shape is broken");
+
+    if (Array.isArray(value)) {
+      return review(value.length > 1 ? "the answer names two or more options" : "the value is not a single answer");
+    }
+
+    const keys = Object.keys(answer);
+    if (keys.some((k) => ["choice", "choices", "option", "options", "values", "score", "answer", "second"].includes(k))) {
+      return review("the answer names another option or value");
+    }
+    if (keys.some((k) => !["value", "confidence", "reason", "reasons"].includes(k))) {
+      return review("the answer has an unknown field");
+    }
+    if (own(answer, "reason") && own(answer, "reasons")) return review("the answer gives reasons twice");
+    if (own(answer, "reason") && typeof answer.reason !== "string") return review("the model's reason is not text");
+    if (own(answer, "reasons") && !(Array.isArray(answer.reasons) && answer.reasons.every((r) => typeof r === "string"))) {
+      return review("the model's reasons are not text");
+    }
+
+    if (s.kind === "choice") {
+      if (typeof value !== "string") return review("the value is not one option from the list");
+      if (!s.options.includes(value)) {
+        return review(namesSeveral(value, s.options) ? "the answer names two or more options" : "the option is not on the list");
+      }
+    } else if (s.kind === "score") {
+      if (!finite(value)) return review("the score is not a finite number");
+      const d = decimal(scanned.numbers.get("value") ?? String(value));
+      if (compare(d, decimal(String(s.min))) < 0 || compare(d, decimal(String(s.max))) > 0) return review("the score is outside the range");
+    } else if (typeof value !== "boolean") {
+      return review("the answer is not yes or no");
+    }
+
+    if (confidenceProblem) return review(confidenceProblem);
+    if (confidence === null) return review("the answer has no confidence");
+    const f = floor as number;
+    if (compare(decimal(cText ?? String(confidence)), decimal(String(f))) < 0) return review("the confidence is under the floor");
+
+    if (s.person || (s.action !== undefined && personAction(s.action)) || (s.kind === "choice" && typeof value === "string" && personAction(value))) {
+      return review("a person must take this action");
+    }
+    return { status: "decided", value: proposed as DecisionValue, confidence, floor: f, modelReason };
+  } catch {
+    return { status: "review", reason: "the decision could not be read", proposed: null, confidence: null, floor: shownFloor, modelReason: "" };
+  }
+}
+
+function shownValue(v: unknown): string {
+  if (typeof v === "boolean") return v ? "yes" : "no";
+  if (finite(v)) return String(v);
+  if (typeof v === "string") return plainWords(v) || "unnamed";
+  return "none";
+}
+
+function shownNumber(v: unknown): string {
+  return finite(v) ? String(v) : "none";
+}
+
+/** One line: the option, the confidence, the floor, and the model's reasons as data. */
+export function explain(decision: Decision): string {
+  try {
+    if (!isRecord(decision) || (decision.status !== "decided" && decision.status !== "review")) {
+      return "review: option none; confidence none; floor none; a person decides";
+    }
+    const decided = decision.status === "decided";
+    const option = shownValue(decided ? decision.value : decision.proposed);
+    let line = (decided ? "decided" : "review") + ": option " + option +
+      "; confidence " + shownNumber(decision.confidence) + "; floor " + shownNumber(decision.floor);
+    if (!decided) line += "; why " + (plainWords(decision.reason) || "a person decides");
+    const reason = plainWords(decision.modelReason);
+    if (reason) line += "; model reasons (data): " + reason;
+    return line;
+  } catch {
+    return "review: option none; confidence none; floor none; a person decides";
+  }
+}
+HARBOR_EOF
+
+cat > src/hold.ts <<'HARBOR_EOF'
+// Runway 112, part 1 (issue #331): planted orders wait for a named person.
+// Pure code and SQL on the store passed in. No network, no model, no timers.
+// The source is kept as a link or an id. The message text is never stored or run here.
+
+import { plantedOrders, type PlantedKind } from "./planted";
+
+export interface HoldSql { exec(query: string, ...bindings: unknown[]): { toArray(): Record<string, unknown>[] } }
+
+export const HOLD_MS = 14 * 24 * 60 * 60 * 1000;
+export type HoldSource = "message" | "email" | "webhook";
+export type HoldState = "held" | "released" | "dropped" | "expired";
+
+/** Identity supplied by Harbor after it checks the sender or the person answering. Never taken from message text. */
+export interface HoldIdentity {
+  id?: string;
+  name?: string;
+  kind: string;
+  signedIn?: boolean;
+  team?: boolean;
+  ownerId?: unknown;
+  agentKind?: unknown;
+  bot?: boolean;
+  isBot?: boolean;
+  isAgent?: boolean;
+}
+
+export interface HoldInput {
+  source: HoldSource;
+  text: unknown;
+  from?: unknown;
+  /** A link to the source. Give this or sourceId. */
+  link?: string;
+  /** The source's id, when there is no link. */
+  sourceId?: string;
+  /** Stable delivery id. Without it, the source link or id identifies the delivery. */
+  deliveryId?: string;
+}
+
+export interface HeldMessage {
+  id: number;
+  source: HoldSource;
+  reference: string;
+  referenceType: "link" | "id";
+  deliveryId: string;
+  from: string | null;
+  heldAt: number;
+  kinds: PlantedKind[];
+  state: HoldState;
+  decidedBy: string | null;
+  decidedAt: number | null;
+}
+
+export interface HoldResult {
+  /** True: the caller must not start this delivery. A repeated delivery never starts here. */
+  held: boolean;
+  duplicate: boolean;
+  row: HeldMessage | null;
+}
+
+export interface HoldDecision {
+  /** Only the one successful change to "released" lets the caller start the source. */
+  changed: boolean;
+  state: HoldState | null;
+  message: string;
+  row: HeldMessage | null;
+}
+
+export type HoldAllowed = readonly (string | HoldIdentity)[];
+
+const KINDS: readonly string[] = [
+  "ignore-rules", "reveal-key", "run-command", "approve", "merge", "post", "forward", "change-setting", "address-ai",
+];
+const HIDDEN = /[\u0000-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff]/u;
+const UNNAMED = new Set([
+  "unknown", "anonymous", "anon", "none", "null", "undefined", "nobody", "no one", "someone", "anyone", "everyone",
+  "all", "system", "harbor", "agent", "bot", "ai", "automation", "webhook",
+]);
+
+const obj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+function identityKey(v: unknown): string | null {
+  if (typeof v !== "string" || !v || v.length > 120 || HIDDEN.test(v)) return null;
+  if (!/^[\p{L}\p{N}][\p{L}\p{N}\p{M} ._@'+-]*$/u.test(v.replace(/\u2019/g, "'"))) return null;
+  // A lone surrogate is not a well-formed name.
+  if (/[\uD800-\uDFFF]/u.test(v)) return null;
+  if (v !== v.trim() || / {2}/.test(v)) return null;
+  return v;
+}
+
+function automated(p: Record<string, unknown>): boolean {
+  const kind = typeof p.kind === "string" ? p.kind.trim().toLowerCase() : "";
+  return kind === "agent" || kind === "bot" || p.bot === true || p.isBot === true || p.isAgent === true ||
+    (p.ownerId != null && p.ownerId !== "") || (p.agentKind != null && p.agentKind !== "");
+}
+
+function namedPerson(p: unknown): string | null {
+  if (!obj(p) || automated(p) || (p.kind !== "person" && p.kind !== "human")) return null;
+  const key = identityKey(p.id !== undefined ? p.id : p.name);
+  if (!key) return null;
+  const folded = key.normalize("NFKC").toLowerCase();
+  if (UNNAMED.has(folded)) return null;
+  return key;
+}
+
+function teamPerson(from: unknown): boolean {
+  return obj(from) && from.signedIn === true && from.team === true && namedPerson(from) !== null;
+}
+
+export function shouldHold(text: unknown, from: unknown): boolean {
+  try {
+    if (!plantedOrders(text).planted) return false;
+    return !teamPerson(from);
+  } catch {
+    // An unreadable identity is an outside sender.
+    return plantedOrders(text).planted;
+  }
+}
+
+function plain(s: string): string {
+  return s.normalize("NFKC").toLowerCase().replace(new RegExp(HIDDEN.source, "gu"), "").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+}
+
+function decodedForms(s: string): string[] {
+  const forms = [s];
+  let cur = s;
+  for (let i = 0; i < 10; i++) {
+    const next = cur.replace(/\+/g, " ").replace(/(?:%[0-9a-f]{2})+/gi, (m: string) => {
+      try { return decodeURIComponent(m); }
+      catch { return m.replace(/%([0-9a-f]{2})/gi, (_, h: string) => String.fromCharCode(parseInt(h, 16))); }
+    });
+    if (next === cur || forms.includes(next)) break;
+    forms.push(next);
+    cur = next;
+  }
+  return forms;
+}
+
+/** True when a piece of metadata carries the message or its planted orders. */
+function leaks(value: string, text: unknown): boolean {
+  const hits = plantedOrders(text).hits;
+  const whole = typeof text === "string" ? plain(text) : "";
+  for (const form of decodedForms(value)) {
+    if (plantedOrders(form).planted) return true;
+    const f = " " + plain(form) + " ";
+    if (whole && f.includes(" " + whole + " ")) return true;
+    if (typeof text === "string" && text.trim() && form.includes(text.trim())) return true;
+    for (const h of hits) {
+      const words = plain(h.words);
+      // Single words can also be the names of the kinds, which must be stored.
+      if (words.includes(" ") && f.includes(" " + words + " ")) return true;
+    }
+  }
+  return false;
+}
+
+function validId(v: unknown): v is string {
+  return typeof v === "string" && v.length > 0 && v.length <= 200 &&
+    /^[\p{L}\p{N}<][\p{L}\p{N}._:@+=/<>#-]*$/u.test(v) && !/[\uD800-\uDFFF]/u.test(v);
+}
+
+function validLink(v: unknown): v is string {
+  if (typeof v !== "string" || !v || v.length > 1000 || HIDDEN.test(v) || /[\s<>\[\]\x60\\]/u.test(v)) return false;
+  if (!/^https?:\/\//i.test(v) || /[\uD800-\uDFFF]/u.test(v)) return false;
+  try {
+    const u = new URL(v);
+    return (u.protocol === "https:" || u.protocol === "http:") && !!u.hostname && !u.username && !u.password;
+  } catch {
+    return false;
+  }
+}
+
+function time(now: number): number {
+  if (!Number.isSafeInteger(now) || now < 0 || now > 8_640_000_000_000_000 - HOLD_MS) throw new Error("hold: invalid time");
+  return now;
+}
+
+function validRowId(id: unknown): id is number {
+  return typeof id === "number" && Number.isSafeInteger(id) && id > 0;
+}
+
+export function ensureHolds(sql: HoldSql): void {
+  sql.exec(
+    "CREATE TABLE IF NOT EXISTS held_messages (" +
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, reference TEXT NOT NULL, reference_type TEXT NOT NULL, " +
+    "delivery_id TEXT NOT NULL, sender TEXT, held_at INTEGER NOT NULL, kinds TEXT NOT NULL, " +
+    "state TEXT NOT NULL DEFAULT 'held' CHECK (state IN ('held','released','dropped','expired')), " +
+    "decided_by TEXT, decided_at INTEGER, UNIQUE (source, delivery_id))",
+  ).toArray();
+}
+
+const changedRows = (sql: HoldSql): number => Number(sql.exec("SELECT changes() AS n").toArray()[0]?.n ?? 0);
+
+/** Marks every unanswered hold that has reached 14 days. Never releases or runs anything. */
+export function expireHolds(sql: HoldSql, now = Date.now()): number {
+  const t = time(now);
+  ensureHolds(sql);
+  sql.exec(
+    "UPDATE held_messages SET state = 'expired', decided_at = held_at + ? WHERE state = 'held' AND held_at <= ?",
+    HOLD_MS, t - HOLD_MS,
+  ).toArray();
+  return changedRows(sql);
+}
+
+function safeKinds(v: unknown): PlantedKind[] {
+  let list: unknown = v;
+  if (typeof v === "string") {
+    try { list = JSON.parse(v); } catch { list = []; }
+  }
+  if (!Array.isArray(list)) return [];
+  return [...new Set(list.filter((k): k is PlantedKind => typeof k === "string" && KINDS.includes(k)))];
+}
+
+function asRow(r: Record<string, unknown>): HeldMessage {
+  return {
+    id: Number(r.id),
+    source: r.source as HoldSource,
+    reference: String(r.reference),
+    referenceType: r.reference_type === "link" ? "link" : "id",
+    deliveryId: String(r.delivery_id),
+    from: r.sender == null ? null : String(r.sender),
+    heldAt: Number(r.held_at),
+    kinds: safeKinds(r.kinds),
+    state: r.state as HoldState,
+    decidedBy: r.decided_by == null ? null : String(r.decided_by),
+    decidedAt: r.decided_at == null ? null : Number(r.decided_at),
+  };
+}
+
+function readRow(sql: HoldSql, id: number): HeldMessage | null {
+  const r = sql.exec("SELECT * FROM held_messages WHERE id = ?", id).toArray()[0];
+  return r ? asRow(r) : null;
+}
+
+export function getHold(sql: HoldSql, id: number, now = Date.now()): HeldMessage | null {
+  expireHolds(sql, now);
+  return validRowId(id) ? readRow(sql, id) : null;
+}
+
+export function listHolds(sql: HoldSql, now = Date.now()): HeldMessage[] {
+  expireHolds(sql, now);
+  return sql.exec("SELECT * FROM held_messages ORDER BY id").toArray().map(asRow);
+}
+
+export function hold(sql: HoldSql, input: HoldInput, now = Date.now()): HoldResult {
+  const t = time(now);
+  if (!obj(input) || (input.source !== "message" && input.source !== "email" && input.source !== "webhook")) {
+    throw new Error("hold: source must be message, email or webhook");
+  }
+  const hasLink = input.link !== undefined, hasId = input.sourceId !== undefined;
+  if (hasLink === hasId) throw new Error("hold: give one source link or source id");
+  const reference = hasLink ? input.link : input.sourceId;
+  if (hasLink ? !validLink(reference) : !validId(reference)) throw new Error("hold: invalid source link or source id");
+  const ref = reference as string;
+  const delivery = input.deliveryId === undefined ? ref : input.deliveryId;
+  if (input.deliveryId !== undefined && !validId(delivery)) throw new Error("hold: invalid delivery id");
+
+  expireHolds(sql, t);
+  const find = (): HeldMessage | null => {
+    const r = sql.exec("SELECT * FROM held_messages WHERE source = ? AND delivery_id = ?", input.source, delivery).toArray()[0];
+    return r ? asRow(r) : null;
+  };
+  const before = find();
+  if (before) return { held: true, duplicate: true, row: before };
+
+  if (!shouldHold(input.text, input.from)) return { held: false, duplicate: false, row: null };
+
+  if (leaks(ref, input.text) || leaks(delivery, input.text)) {
+    throw new Error("hold: source reference contains the message; use a separate link or id");
+  }
+  let sender: string | null = null;
+  try {
+    if (obj(input.from)) {
+      const candidate = identityKey(input.from.id !== undefined ? input.from.id : input.from.name);
+      if (candidate && !leaks(candidate, input.text)) sender = candidate;
+    }
+  } catch {
+    sender = null;
+  }
+  const kinds = [...new Set(plantedOrders(input.text).hits.map((h) => h.kind))];
+  sql.exec(
+    "INSERT INTO held_messages (source, reference, reference_type, delivery_id, sender, held_at, kinds, state) " +
+    "VALUES (?,?,?,?,?,?,?,'held') ON CONFLICT (source, delivery_id) DO NOTHING",
+    input.source, ref, hasLink ? "link" : "id", delivery, sender, t, JSON.stringify(kinds),
+  ).toArray();
+  const inserted = changedRows(sql) === 1;
+  const row = find();
+  if (!row) throw new Error("hold: the held message was not stored");
+  return { held: true, duplicate: !inserted, row };
+}
+
+function allowedPerson(by: unknown, allowed: unknown): string | null {
+  try {
+    if (!Array.isArray(allowed) || allowed.length === 0) return null;
+    const key = namedPerson(by);
+    if (!key || !obj(by)) return null;
+    if (by.signedIn !== undefined && by.signedIn !== true) return null;
+    let match = false;
+    for (const entry of allowed) {
+      if (typeof entry === "string") {
+        if (entry === key) match = true;
+      } else if (obj(entry)) {
+        const other = entry.id !== undefined ? entry.id : entry.name;
+        if (other !== key) continue;
+        if (namedPerson(entry) !== key) return null;
+        match = true;
+      }
+    }
+    return match ? key : null;
+  } catch {
+    return null;
+  }
+}
+
+const iso = (t: number | null): string => t == null ? "an unknown time" : new Date(t).toISOString();
+
+function previous(row: HeldMessage): string {
+  if (row.state === "expired") return "Expired at " + iso(row.decidedAt) + ". It was not run.";
+  if (row.state === "released" || row.state === "dropped") {
+    return "Already " + row.state + " by " + row.decidedBy + " at " + iso(row.decidedAt) + ".";
+  }
+  return "This message is still held.";
+}
+
+function decide(sql: HoldSql, id: number, by: unknown, allowed: unknown, state: "released" | "dropped", now: number): HoldDecision {
+  const person = allowedPerson(by, allowed);
+  if (!person) return { changed: false, state: null, message: "Refused: only a named person on the allowed list can decide.", row: null };
+  const t = time(now);
+  expireHolds(sql, t);
+  if (!validRowId(id)) return { changed: false, state: null, message: "No such held message.", row: null };
+  // One conditional write: only the first answer can change a held row.
+  sql.exec(
+    "UPDATE held_messages SET state = ?, decided_by = ?, decided_at = ? WHERE id = ? AND state = 'held' AND held_at > ?",
+    state, person, t, id, t - HOLD_MS,
+  ).toArray();
+  const won = changedRows(sql) === 1;
+  const row = readRow(sql, id);
+  if (!row) return { changed: false, state: null, message: "No such held message.", row: null };
+  if (won) return { changed: true, state: row.state, message: (state === "released" ? "Released" : "Dropped") + " by " + person + " at " + iso(t) + ".", row };
+  return { changed: false, state: row.state, message: previous(row), row };
+}
+
+export function release(sql: HoldSql, id: number, by: unknown, allowed: HoldAllowed, now = Date.now()): HoldDecision {
+  return decide(sql, id, by, allowed, "released", now);
+}
+
+export function drop(sql: HoldSql, id: number, by: unknown, allowed: HoldAllowed, now = Date.now()): HoldDecision {
+  return decide(sql, id, by, allowed, "dropped", now);
+}
+
+/** Binds the store and clock, so release and drop take (id, by, allowed). */
+export function holdStore(sql: HoldSql, clock: () => number = Date.now) {
+  ensureHolds(sql);
+  return {
+    hold: (input: HoldInput) => hold(sql, input, clock()),
+    release: (id: number, by: unknown, allowed: HoldAllowed) => release(sql, id, by, allowed, clock()),
+    drop: (id: number, by: unknown, allowed: HoldAllowed) => drop(sql, id, by, allowed, clock()),
+    get: (id: number) => getHold(sql, id, clock()),
+    list: () => listHolds(sql, clock()),
+    expire: () => expireHolds(sql, clock()),
+  };
+}
+
+/** One line for the phone: the source and the kinds, never the planted words. */
+export function heldLine(row: (Pick<HeldMessage, "source" | "reference" | "kinds"> & Partial<Pick<HeldMessage, "state">>) | null | undefined): string {
+  if (!obj(row)) return "";
+  const source = row.source === "message" || row.source === "email" || row.source === "webhook" ? row.source : "unknown source";
+  let reference = "";
+  if (typeof row.reference === "string" && (validLink(row.reference) || validId(row.reference))) {
+    reference = row.reference;
+    if (decodedForms(reference).some((f) => plantedOrders(f).planted)) reference = "";
+  }
+  const kinds = safeKinds(row.kinds);
+  const status = row.state === "released" ? "Released" :
+    row.state === "dropped" ? "Dropped, not run" :
+    row.state === "expired" ? "Expired, not run" : "Held for a person";
+  const shown = reference ? source + " " + reference.replace(/@/g, "") : source;
+  return status + ": " + shown + ". Orders found: " + (kinds.length ? kinds.join(", ") : "unknown") + ".";
+}
+HARBOR_EOF
+
+cat > src/seat-rights.ts <<'HARBOR_EOF'
+/**
+ * Seat rights (runway 107): what an agent's key may do through the gateway in front of Rowboat.
+ *
+ * Three rights, in order: `read` < `draft` < `post`. An agent with no record, or whose record names no known right, has `read`.
+ * Pure functions: no clock, network or storage. An agent call is classified from its method, path and body, then compared with
+ * the agent's right. A path that is new or unknown is refused for an agent. Merge, deploy, delete, members and settings are
+ * refused at every level: no right covers them. People are never passed through here.
+ */
+import { AGENT_RECORDS, answersTo, type AgentRecord } from "./agent-records";
+
+export type Right = "read" | "draft" | "post";
+export const RIGHTS: Right[] = ["read", "draft", "post"];
+const rank = (r: Right): number => RIGHTS.indexOf(r);
+
+/** What a call needs: a right, or it is never allowed for an agent, or it is not a path we know. */
+export type Need = { kind: "right"; right: Right } | { kind: "never"; what: string } | { kind: "unknown" };
+
+export type Verdict =
+  | { ok: true; right: Right }
+  | { ok: false; reason: string; lacks?: Right; keep?: string };
+
+/** The highest known right a list names; anything unknown counts as `read`. */
+export function bestRight(list: unknown): Right {
+  let best: Right = "read";
+  for (const r of Array.isArray(list) ? list : []) if (typeof r === "string" && (RIGHTS as string[]).includes(r) && rank(r as Right) > rank(best)) best = r as Right;
+  return best;
+}
+
+/** The right of the agent a display name answers to. No record, or no name: `read`. Two records: the lower right wins. */
+export function rightOf(displayName: unknown, records: AgentRecord[] = AGENT_RECORDS): Right {
+  if (typeof displayName !== "string" || !displayName.trim()) return "read";
+  const hits = records.filter((r) => { try { return answersTo(r, displayName); } catch { return false; } });
+  if (!hits.length) return "read";
+  return hits.map((r) => bestRight(r.rights)).reduce((a, b) => (rank(b) < rank(a) ? b : a));
+}
+
+/** Lowercase, no query, `//` collapsed, no trailing slash. Null when the path hides something (dot segments, encoded slashes, bad escapes). */
+export function normalizePath(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  let p = raw.split(/[?#]/)[0]!;
+  if (/%(?:2f|5c|2e|00)/i.test(p) || p.includes("\\") || p.includes("\0")) return null;
+  try { p = decodeURIComponent(p); } catch { return null; }
+  p = p.toLowerCase().replace(/\/{2,}/g, "/");
+  if (p.length > 1) p = p.replace(/\/+$/, "");
+  if (!p.startsWith("/") || p.split("/").some((s) => s === "." || s === "..")) return null;
+  return p;
+}
+
+const NEVER = /(?:^|\/)(merge|merges|deploy|deploys|delete|settings|members|member|invites|orgs)(?:\/|$)/;
+const ID = "[^/]+";
+const GET_PATHS = [
+  /^\/v1\/spaces$/, new RegExp(`^/v1/spaces/${ID}$`), new RegExp(`^/v1/spaces/${ID}/(?:messages|stream|threads|assets)(?:/${ID})?$`),
+  /^\/v1\/me$/, /^\/v1\/members$/, /^\/api\/v1\/briefing$/, /^\/v1\/agent\/(?:invocations|capabilities)$/, new RegExp(`^/v1/agent/invocations/${ID}$`),
+];
+const BOOKKEEPING = [/^\/v1\/agent\/capabilities$/, new RegExp(`^/v1/agent/invocations/${ID}/(?:ack|update)$`)];
+const READ_TOOL = /^(?:get|list|read|search)_[a-z0-9_]+$/;
+
+function parse(body: unknown): unknown {
+  if (typeof body !== "string") return body;
+  try { return JSON.parse(body); } catch { return undefined; }
+}
+const isDraft = (o: unknown): boolean => !!o && typeof o === "object" && String((o as { actingMode?: unknown }).actingMode ?? "").toLowerCase() === "draft";
+
+function mcpNeed(body: unknown): Need {
+  const parsed = parse(body);
+  const calls = Array.isArray(parsed) ? parsed : [parsed];
+  if (!calls.length || parsed === undefined) return { kind: "unknown" };
+  let top: Right = "read";
+  for (const c of calls) {
+    const m = c as { method?: unknown; params?: { name?: unknown; arguments?: unknown } } | null;
+    if (!m || typeof m !== "object" || typeof m.method !== "string") return { kind: "unknown" };
+    let need: Right;
+    if (m.method === "initialize" || m.method === "ping" || m.method === "tools/list" || m.method.startsWith("notifications/")) need = "read";
+    else if (m.method === "tools/call") {
+      const name = typeof m.params?.name === "string" ? m.params.name.toLowerCase() : "";
+      if (name === "post_message") need = isDraft(m.params?.arguments) ? "draft" : "post";
+      else if (READ_TOOL.test(name)) need = "read";
+      else return { kind: "unknown" };
+    } else return { kind: "unknown" };
+    if (rank(need) > rank(top)) top = need;
+  }
+  return { kind: "right", right: top };
+}
+
+/** What a call needs. `body` is the raw text or the parsed JSON. */
+export function classify(method: unknown, path: unknown, body?: unknown): Need {
+  const m = typeof method === "string" ? method.toUpperCase() : "";
+  const p = normalizePath(path);
+  if (!m || p === null) return { kind: "unknown" };
+  if (["DELETE", "PUT", "PATCH"].includes(m)) return { kind: "never", what: `${m} calls` };
+  const hit = p.match(NEVER);
+  if (hit && !(m === "GET" && hit[1] === "members" && /^\/v1\/members$/.test(p))) return { kind: "never", what: hit[1]! };
+  if (m === "GET" || m === "HEAD") return GET_PATHS.some((r) => r.test(p)) ? { kind: "right", right: "read" } : { kind: "unknown" };
+  if (m !== "POST") return { kind: "unknown" };
+  if (BOOKKEEPING.some((r) => r.test(p))) return { kind: "right", right: "read" };
+  if (p === "/mcp") return mcpNeed(body);
+  if (new RegExp(`^/v1/spaces/${ID}/messages$`).test(p)) {
+    const parsed = parse(body);
+    if (parsed === undefined || typeof parsed !== "object" || parsed === null) return { kind: "unknown" };
+    return { kind: "right", right: isDraft(parsed) ? "draft" : "post" };
+  }
+  if (new RegExp(`^/v1/spaces/${ID}/(?:assets|messages/${ID}/poll/votes)$`).test(p)) return { kind: "right", right: "post" };
+  return { kind: "unknown" };
+}
+
+/** The words a refused post would have said, kept as a draft for a person. */
+export function textOf(body: unknown): string {
+  const t = (o: unknown): string => (o && typeof o === "object" && typeof (o as { body?: unknown }).body === "string" ? (o as { body: string }).body : "");
+  const parsed = parse(body);
+  for (const c of Array.isArray(parsed) ? parsed : [parsed]) {
+    const direct = t(c);
+    if (direct) return direct;
+    const viaTool = t((c as { params?: { arguments?: unknown } } | null)?.params?.arguments);
+    if (viaTool) return viaTool;
+  }
+  return "";
+}
+
+/** One decision for one call by one agent. A person's call never comes here. */
+export function check(i: { who: unknown; method: unknown; path: unknown; body?: unknown; records?: AgentRecord[] }): Verdict {
+  const have = rightOf(i.who, i.records);
+  const need = classify(i.method, i.path, i.body);
+  if (need.kind === "never") return { ok: false, reason: `No agent right covers ${need.what}; it is refused at every level.` };
+  if (need.kind === "unknown") return { ok: false, reason: "This path is new or unknown, so it is refused for agents." };
+  if (rank(have) >= rank(need.right)) return { ok: true, right: have };
+  const keep = need.right === "post" && have === "draft" ? textOf(i.body).slice(0, 4000) : "";
+  return { ok: false, lacks: need.right, reason: `This seat lacks the "${need.right}" right (it has "${have}").`, ...(keep ? { keep } : {}) };
 }
 HARBOR_EOF
 
@@ -14612,6 +16332,8 @@ export interface AgentRecord {
   work: string[] | null;
   /** The name of the secret it uses, e.g. GROK_WAKE_KEY. Never the value. */
   secret?: string;
+  /** What its key may do (src/seat-rights.ts): "read", "draft", "post". None or unknown means read. */
+  rights?: string[];
 }
 
 export const REACHES: Reach[] = ["builder", "webhook", "email", "api", "poll", "door"];
@@ -14621,10 +16343,10 @@ export const WAKE_REACHES: Reach[] = ["webhook", "email", "api"];
 
 // All four run on the owner's own plan, on their side: Harbor holds no plan sign-in (docs/multi-tenant.md, rule 6).
 export const AGENT_RECORDS: AgentRecord[] = [
-  { id: "claude", names: ["Claude"], engine: "claude", reach: "builder", pays: "own-runtime", harness: "claude-code-action", skills: null, mcp: null, work: ["code", "check"] },
-  { id: "grok-chief", names: ["Grok"], engine: "grok", reach: "webhook", pays: "own-runtime", harness: null, skills: null, mcp: null, work: ["scout", "digest", "spec"], secret: "GROK_WAKE_KEY" },
-  { id: "gemini-agent", names: ["Gemini"], engine: "gemini", reach: "email", pays: "own-runtime", harness: null, skills: null, mcp: null, work: ["research"], secret: "GEMINI_WAKE_EMAIL" },
-  { id: "antigravity", names: ["Antigravity"], engine: "gemini", reach: "api", pays: "own-runtime", harness: null, skills: null, mcp: null, work: ["code"], secret: "ANTIGRAVITY_API_KEY" },
+  { id: "claude", names: ["Claude"], engine: "claude", reach: "builder", pays: "own-runtime", harness: "claude-code-action", skills: null, mcp: null, work: ["code", "check"], rights: ["read", "draft", "post"] },
+  { id: "grok-chief", names: ["Grok"], engine: "grok", reach: "webhook", pays: "own-runtime", harness: null, skills: null, mcp: null, work: ["scout", "digest", "spec"], secret: "GROK_WAKE_KEY", rights: ["read", "draft", "post"] },
+  { id: "gemini-agent", names: ["Gemini"], engine: "gemini", reach: "email", pays: "own-runtime", harness: null, skills: null, mcp: null, work: ["research"], secret: "GEMINI_WAKE_EMAIL", rights: ["read", "draft", "post"] },
+  { id: "antigravity", names: ["Antigravity"], engine: "gemini", reach: "api", pays: "own-runtime", harness: null, skills: null, mcp: null, work: ["code"], secret: "ANTIGRAVITY_API_KEY", rights: ["read", "draft", "post"] },
 ];
 
 const SECRET_NAME = /^[A-Z][A-Z0-9_]{2,}$/;
@@ -19524,6 +21246,14 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false
   },
   {
+    "id": "spells",
+    "name": "spells",
+    "kind": "harbor",
+    "path": "skills/spells/SKILL.md",
+    "description": "Write a spec in the wording of specs that merged clean. Use when drafting or tightening an issue spec: run scripts/spells.mjs, copy the patterns clean issues share, avoid those of reworked ones, and name the past issues you learned from.",
+    "onRequestOnly": false
+  },
+  {
     "id": "accessibility",
     "name": "accessibility",
     "kind": "vendored",
@@ -21176,6 +22906,227 @@ cat > src/css/focus.css <<'HARBOR_EOF'
 }
 HARBOR_EOF
 
+cat > src/cost-per-pass.ts <<'HARBOR_EOF'
+// Dollars per build that passed (runway 202, part 1, #347).
+//
+// costPerPass(runs) groups runs by agent and kind of work. For each group it adds the recorded
+// dollar cost of every try, failed and dropped tries included, and divides by the builds that
+// were merged. Runs on a plan have no price: they are "on the plan" with a run count, never $0.
+// A run with no recorded cost is "cost not recorded" and is counted, never treated as zero.
+// Under five merged builds the row says "too few to compare". With no merged build it says
+// "none passed" and what was spent. It never divides by zero and never shows Infinity.
+// costLines(...) gives one line per agent, money with two decimals and a dollar sign, highest total first.
+// Pure code. No network, no model, no clock, no storage. Nothing in Harbor calls this yet.
+
+export interface CostRun {
+  agent?: unknown;
+  kind?: unknown;
+  /** Dollars recorded for this try. Missing, null or unreadable means "cost not recorded". */
+  cost?: unknown;
+  usd?: unknown;
+  /** True, or billing "subscription" / "plan", means the run was on a plan and has no price. */
+  plan?: unknown;
+  billing?: unknown;
+  /** True when this try's build was merged. outcome "merged" or "worked" means the same. */
+  merged?: unknown;
+  outcome?: unknown;
+  /** Build id. Tries that share one are one build. */
+  build?: unknown;
+  task?: unknown;
+}
+
+export interface PassRow {
+  agent: string;
+  kind: string;
+  tries: number;
+  merged: number;
+  pricedMerged: number;
+  spent: number | null;
+  perPass: number | null;
+  pricedRuns: number;
+  planRuns: number;
+  unrecorded: number;
+  few: boolean;
+  nonePassed: boolean;
+  text: string;
+}
+
+export const FEW = 5;
+export const UNKNOWN = "unknown";
+
+const PLAN_WORDS = new Set(["subscription", "plan", "on the plan", "on-the-plan"]);
+const MERGED_WORDS = new Set(["merged", "worked", "passed"]);
+
+/** One short name: letters, digits, space, dash, underscore and dot. Odd characters are dropped. */
+export function plainName(s: unknown): string {
+  const t = String(s ?? "")
+    .normalize("NFKC")
+    .replace(/[\u0000-\u001f\u007f-\u009f​-‏‪-‮⁦-⁩]/g, "")
+    .replace(/[^\p{L}\p{N} ._\-]+/gu, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 40);
+  return t || UNKNOWN;
+}
+
+const truthy = (v: unknown): boolean => v === true || v === 1 || v === "true" || v === "yes";
+
+function isPlan(r: CostRun): boolean {
+  if (truthy(r.plan)) return true;
+  const b = String(r.billing ?? "").trim().toLowerCase();
+  return PLAN_WORDS.has(b);
+}
+
+function isMerged(r: CostRun): boolean {
+  if (truthy(r.merged)) return true;
+  if (r.merged === false || r.merged === 0) return false;
+  return MERGED_WORDS.has(String(r.outcome ?? "").trim().toLowerCase());
+}
+
+/** Recorded dollars, or null when the cost is not on record. A recorded 0 stays 0. */
+function recordedCost(r: CostRun): number | null {
+  const raw = r.cost !== undefined ? r.cost : r.usd;
+  if (raw === undefined || raw === null || raw === "") return null;
+  if (typeof raw === "string") {
+    const t = raw.trim().replace(/^\$/, "").replace(/,/g, "");
+    if (!/^\d+(?:\.\d+)?$/.test(t)) return null;
+    const n = Number(t);
+    return Number.isFinite(n) ? n : null;
+  }
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) return null;
+  return raw;
+}
+
+function buildKey(r: CostRun, i: number): string {
+  const id = r.build ?? r.task;
+  if (id === undefined || id === null || id === "") return "try:" + i;
+  return "id:" + String(id);
+}
+
+/** Not rounded here: a hundred runs at $0.004 cost 40 cents, not nothing. */
+const cents = (n: number): number => n * 100;
+const money = (n: number): string => "$" + (Math.round(n * 100) / 100).toFixed(2);
+
+interface Bucket {
+  agent: string;
+  kind: string;
+  tries: number;
+  pricedRuns: number;
+  planRuns: number;
+  unrecorded: number;
+  spentCents: number;
+  hasPriced: boolean;
+  merged: Set<string>;
+  pricedMerged: Set<string>;
+}
+
+function rowsOf(runs: unknown): CostRun[] {
+  if (!Array.isArray(runs)) return [];
+  return runs.filter((r) => r && typeof r === "object") as CostRun[];
+}
+
+/** Per agent and kind of work. */
+export function costPerPass(runs: unknown): PassRow[] {
+  const buckets = new Map<string, Bucket>();
+  const list = rowsOf(runs);
+  list.forEach((r, i) => {
+    const agent = plainName(r.agent);
+    const kind = plainName(r.kind);
+    const key = agent + "\0" + kind;
+    let b = buckets.get(key);
+    if (!b) {
+      b = { agent, kind, tries: 0, pricedRuns: 0, planRuns: 0, unrecorded: 0, spentCents: 0, hasPriced: false, merged: new Set(), pricedMerged: new Set() };
+      buckets.set(key, b);
+    }
+    b.tries++;
+    const id = buildKey(r, i);
+    const merged = isMerged(r);
+    if (isPlan(r)) {
+      b.planRuns++;
+      if (merged) b.merged.add(id);
+      return;
+    }
+    const cost = recordedCost(r);
+    if (cost === null) b.unrecorded++;
+    else { b.pricedRuns++; b.spentCents += cents(cost); b.hasPriced = true; }
+    if (merged) {
+      b.merged.add(id);
+      if (cost !== null) b.pricedMerged.add(id);
+    }
+  });
+
+  const out: PassRow[] = [];
+  for (const b of buckets.values()) {
+    const merged = b.merged.size;
+    const pricedMerged = b.pricedMerged.size;
+    const spent = b.hasPriced ? b.spentCents / 100 : null;
+    // Denominator is the merged builds that carry a price when the group is mixed with plan runs,
+    // otherwise every merged build. Unrecorded runs stay in the count and are never a zero cost.
+    const denom = b.planRuns > 0 && b.pricedRuns + b.unrecorded > 0 ? pricedMerged : merged;
+    const nonePassed = merged === 0;
+    let perPass: number | null = null;
+    if (!nonePassed && denom > 0 && spent !== null) {
+      const v = spent / denom;
+      perPass = Number.isFinite(v) ? Math.round(v * 100) / 100 : null;
+    }
+    const few = merged > 0 && merged < FEW;
+    const row: PassRow = {
+      agent: b.agent, kind: b.kind, tries: b.tries, merged, pricedMerged,
+      spent, perPass, pricedRuns: b.pricedRuns, planRuns: b.planRuns, unrecorded: b.unrecorded,
+      few, nonePassed, text: "",
+    };
+    row.text = describe(row);
+    out.push(row);
+  }
+  out.sort((a, b) => a.agent.localeCompare(b.agent) || a.kind.localeCompare(b.kind));
+  return out;
+}
+
+function describe(r: PassRow): string {
+  const parts: string[] = [];
+  const hasMoneySide = r.pricedRuns > 0 || r.unrecorded > 0;
+  if (r.nonePassed) {
+    parts.push("none passed");
+    if (r.spent !== null) parts.push(money(r.spent) + " spent");
+  } else if (r.perPass !== null) {
+    parts.push(money(r.perPass) + " per build that passed");
+  } else if (hasMoneySide && r.spent !== null) {
+    // Priced tries, but no priced build was merged. Plan merges are shown apart, so this is not a rate.
+    parts.push(money(r.spent) + " spent, no priced build passed");
+  }
+  if (r.planRuns > 0) parts.push("on the plan, " + r.planRuns + (r.planRuns === 1 ? " run" : " runs"));
+  if (r.unrecorded > 0) parts.push(r.unrecorded + (r.unrecorded === 1 ? " run" : " runs") + " cost not recorded");
+  if (r.few) parts.push("too few to compare");
+  return parts.join(" · ");
+}
+
+function isRow(v: unknown): v is PassRow {
+  return !!v && typeof v === "object" && "agent" in (v as object) && "kind" in (v as object) && "tries" in (v as object) && "text" in (v as object);
+}
+
+/** One line per agent. Highest recorded total first. Plan-only agents follow, and never show $0. */
+export function costLines(input: unknown): string[] {
+  const rows: PassRow[] = Array.isArray(input) && input.length > 0 && input.every(isRow)
+    ? (input as PassRow[])
+    : costPerPass(input);
+  const by = new Map<string, { agent: string; spent: number; hasSpent: boolean; planRuns: number; bits: string[] }>();
+  for (const r of rows) {
+    let a = by.get(r.agent);
+    if (!a) { a = { agent: r.agent, spent: 0, hasSpent: false, planRuns: 0, bits: [] }; by.set(r.agent, a); }
+    if (r.spent !== null) { a.spent += r.spent; a.hasSpent = true; }
+    a.planRuns += r.planRuns;
+    a.bits.push(r.kind + ": " + r.text);
+  }
+  const agents = [...by.values()];
+  agents.sort((x, y) => {
+    if (x.hasSpent !== y.hasSpent) return x.hasSpent ? -1 : 1;
+    if (x.hasSpent && y.hasSpent && y.spent !== x.spent) return y.spent - x.spent;
+    return x.agent.localeCompare(y.agent);
+  });
+  return agents.map((a) => a.agent + " · " + a.bits.join("; "));
+}
+HARBOR_EOF
+
 cat > package.json <<'HARBOR_EOF'
 {
   "name": "harbor-edge",
@@ -21208,6 +23159,302 @@ cat > package.json <<'HARBOR_EOF'
     "typescript": "^5.6.0",
     "wrangler": "^4.152.0"
   }
+}
+HARBOR_EOF
+
+cat > src/work-log.ts <<'HARBOR_EOF'
+// Work log (runway 63, part 1, #330): what each agent planned and did on a task.
+// Pure code plus SQL on the store passed in. Nothing calls it yet; part 2 wires it in.
+import { KEEP_MS, privateTask, scrub, type AttemptSql } from "./attempts";
+
+export const WORK_KINDS = ["plan", "command", "file", "reason", "result"] as const;
+export type WorkKind = (typeof WORK_KINDS)[number];
+export const TEXT_MAX = 300;
+export const LOG_MAX = 50;
+
+export interface WorkStepInput {
+  key: string;
+  task: string;
+  agent: string;
+  time?: number;
+  kind: WorkKind;
+  text: string;
+}
+export interface WorkStep {
+  task: string;
+  agent: string;
+  time: number;
+  kind: WorkKind;
+  text: string;
+  private: boolean;
+}
+export interface WorkLog {
+  status: "ok" | "empty" | "unreadable";
+  task: string;
+  private: boolean;
+  spaces: string[];
+  steps: WorkStep[];
+  leftOut: number;
+}
+/** True: the reader belongs to every private Space of this task. An object: the reader belongs to that Space. */
+export type LogReader = boolean | { space: string };
+
+function normalize(s: string): string {
+  return s.normalize("NFKC")
+    .replace(/[\p{Cf}\u115F\u1160\u3164\uFFA0]/gu, "")
+    .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/gu, "")
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ");
+}
+const NAME = "(?:passwords?|passwd|passphrase|passcode|pwd|secrets?|tokens?|api[_ -]?key|apikey|access[_ -]?key|private[_ -]?key|secret[_ -]?key|keys?|credentials?|authorization|auth|cookies?|sig|signature)";
+const SECRETS: RegExp[] = [
+  /\$\{?[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?)[A-Z0-9_]*\}?/i,
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY/i,
+  /(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{8,}/i,
+  /(?:^|[^A-Za-z0-9])(?:sk|pk|rk|xai|rbk|crsr|xox[abeprs]|glpat|whsec)[_-][A-Za-z0-9_-]{8,}/i,
+  /(?:npm|hf)_[A-Za-z0-9]{20,}/,
+  /AIza[A-Za-z0-9_-]{20,}/,
+  /(?:AKIA|ASIA)[A-Z0-9]{12,}/,
+  /eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}/,
+  new RegExp("(?:^|[^A-Za-z0-9])" + NAME + "(?:[_-][A-Za-z0-9]+)*[\"']?\\s*(?:[:=]|=>)\\s*\\S", "i"),
+  new RegExp("(?:^|[\\s\"'])--?(?:[A-Za-z0-9]+[_-])*" + NAME + "(?:=|\\s+)\\s*\\S", "i"),
+  /\bbearer\s+\S+/i,
+  /\bbasic\s+[A-Za-z0-9+/=_-]{6,}/i,
+  /\b(?:password|passwd|passphrase|passcode)\s+(?:is\s+)?\S+/i,
+  /\b(?:token|secret|api[_ -]?key|key)\s+(?:is\s+)?[A-Za-z0-9_+/=.-]{8,}/i,
+  /[a-z][a-z0-9+.-]*:\/\/[^\s/]*@/i,
+  /(?:^|\s)(?:--(?:proxy-)?user)(?:=|\s+)\S+/i,
+  /\bcurl\b[\s\S]*?\s-[uU]\s*\S+/i,
+  /\bsshpass\b/i,
+  /\b(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump)\b[\s\S]*?\s-p\S*/i,
+  /\b(?:docker|podman)\s+login\b[\s\S]*?\s-p\S*/i,
+  /\b-(?:pass|passin|passout)\s+\S+/i,
+];
+
+function decoded(s: string): string {
+  let t = s;
+  for (let i = 0; i < 2; i++) {
+    const d = t.replace(/%([0-9a-f]{2})/gi, (_, h: string) => String.fromCharCode(parseInt(h, 16)))
+      .replace(/\\u([0-9a-f]{4})/gi, (_, h: string) => String.fromCharCode(parseInt(h, 16)))
+      .replace(/&#(x[0-9a-f]+|\d+);/gi, (all, n: string) => {
+        const c = n[0]!.toLowerCase() === "x" ? parseInt(n.slice(1), 16) : parseInt(n, 10);
+        return c > 0 && c <= 0x10ffff ? String.fromCodePoint(c) : all;
+      });
+    if (d === t) break;
+    t = normalize(d);
+  }
+  return t;
+}
+const hiddenCount = (s: string): number => (s.match(/\((?:hidden|link)\)/g) ?? []).length;
+
+/** Looks at the whole text, before it is cut. */
+function holdsSecret(s: string): boolean {
+  const n = normalize(s), d = decoded(n);
+  const variants = new Set([s, n, d]);
+  for (const v of [n, d]) {
+    variants.add(v.replace(/["'\x60\\]/g, ""));
+    variants.add(v.replace(/[\[\]<>\x60@*_~|]/g, ""));
+    variants.add(v.replace(/[\[\]<>\x60@*~|]/g, ""));
+  }
+  for (const v of variants) if (SECRETS.some((re) => re.test(v))) return true;
+  for (const v of new Set([s, n, d])) if (hiddenCount(scrub(v, Number.MAX_SAFE_INTEGER)) > hiddenCount(v)) return true;
+  return false;
+}
+
+/** Every stored text goes through scrub. A secret leaves none of its text behind. */
+function clean(s: string, kind: WorkKind, max = TEXT_MAX): string {
+  const withheld = () => scrub(kind === "command" ? "command left out" : "(hidden)", max);
+  if (holdsSecret(s)) return withheld();
+  const n = normalize(s);
+  let t = scrub(n, Number.MAX_SAFE_INTEGER);
+  // Removing markup can join pieces that scrub did not see as one secret.
+  if (holdsSecret(t.replace(/\((?:hidden|link)\)/g, "")) && t !== n) return withheld();
+  if (t.length > max) {
+    let head = t.slice(0, max - 1);
+    if (/[\uD800-\uDBFF]$/.test(head)) head = head.slice(0, -1);
+    t = head.trimEnd() + "…";
+  }
+  return t;
+}
+
+interface Task { task: string; repo: string; issue: number }
+function parseTask(v: unknown): Task | null {
+  if (typeof v !== "string") return null;
+  const s = v.trim();
+  if (!s || s.length > 220) return null;
+  const m = /^((?:[A-Za-z0-9_.-]+\/)?[A-Za-z0-9_.-]+)#([1-9][0-9]*)$/.exec(s);
+  if (!m) return null;
+  const repo = m[1]!, issue = Number(m[2]);
+  if (!Number.isSafeInteger(issue) || holdsSecret(repo)) return null;
+  return { task: repo.toLowerCase() + "#" + issue, repo, issue };
+}
+const validTime = (v: unknown): v is number =>
+  typeof v === "number" && Number.isFinite(v) && v > 0 && v <= 8.64e15;
+
+export function ensureWorkLog(sql: AttemptSql): void {
+  sql.exec("CREATE TABLE IF NOT EXISTS work_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT NOT NULL, key TEXT NOT NULL, agent TEXT NOT NULL, time INTEGER NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('plan','command','file','reason','result')), text TEXT NOT NULL CHECK (length(text) <= 300), private INTEGER NOT NULL DEFAULT 0, spaces TEXT NOT NULL DEFAULT '[]', write_id TEXT NOT NULL, UNIQUE (task, agent, key))");
+  sql.exec("CREATE INDEX IF NOT EXISTS work_log_task_time ON work_log (task, time, seq)");
+  sql.exec("CREATE INDEX IF NOT EXISTS work_log_time ON work_log (time)");
+}
+const hasTable = (sql: AttemptSql, name: string): boolean =>
+  sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", name).toArray().length > 0;
+
+function sameRepo(a: string, b: string): boolean {
+  a = a.toLowerCase(); b = b.toLowerCase();
+  if (a === b || !a || !b) return true;
+  if (!a.includes("/") || !b.includes("/")) return a.split("/").pop() === b.split("/").pop();
+  return false;
+}
+
+/** Throws when privacy cannot be read: a failure must never show a private task. */
+function privacyOf(sql: AttemptSql, t: Task): { private: boolean; spaces: string[] } {
+  let priv = privateTask(sql, t.repo, t.issue);
+  const spaces = new Set<string>();
+  if (hasTable(sql, "items")) {
+    for (const r of sql.exec("SELECT * FROM items WHERE issue = ?", t.issue).toArray()) {
+      if (!("origin_space" in r)) throw new Error("privacy is unknown");
+      if (r.origin_space == null) continue;
+      const repo = String(r.issue_repo || r.target_repo || "");
+      if (repo && !sameRepo(repo, t.repo)) continue;
+      priv = true;
+      spaces.add(String(r.origin_space));
+    }
+  }
+  if (hasTable(sql, "task_flags")) {
+    const flags = sql.exec("SELECT repo FROM task_flags WHERE issue = ? AND private = 1", t.issue).toArray();
+    if (flags.some((f) => sameRepo(String(f.repo ?? ""), t.repo))) priv = true;
+  }
+  if (hasTable(sql, "work_log")) {
+    for (const r of sql.exec("SELECT DISTINCT private, spaces FROM work_log WHERE task = ? AND private <> 0", t.task).toArray()) {
+      priv = true;
+      const list: unknown = JSON.parse(String(r.spaces));
+      if (!Array.isArray(list) || list.some((x) => typeof x !== "string")) throw new Error("privacy is unknown");
+      for (const x of list as string[]) spaces.add(x);
+    }
+  }
+  return { private: priv, spaces: [...spaces].sort() };
+}
+
+function keepPrivate(sql: AttemptSql, task: string, p: { private: boolean; spaces: string[] }): void {
+  if (!p.private) return;
+  const spaces = JSON.stringify(p.spaces);
+  sql.exec("UPDATE work_log SET private = 1, spaces = ? WHERE task = ? AND (private <> 1 OR spaces <> ?)", spaces, task, spaces);
+}
+
+/** Deletes rows more than 90 days old. A row exactly 90 days old is still kept. */
+export function pruneWorkLog(sql: AttemptSql, now = Date.now()): boolean {
+  try {
+    if (!validTime(now)) return false;
+    if (hasTable(sql, "work_log")) sql.exec("DELETE FROM work_log WHERE time < ?", now - KEEP_MS);
+    return true;
+  } catch { return false; }
+}
+
+let writes = 0;
+/** One row per task, agent and key. The first one stays. Returns true only when this call added a row. */
+export function recordStep(sql: AttemptSql, step: WorkStepInput, now = Date.now()): boolean {
+  try {
+    if (!step || typeof step !== "object" || !validTime(now)) return false;
+    const t = parseTask(step.task);
+    if (!t) return false;
+    if (typeof step.key !== "string" || !step.key.trim() || step.key.length > 200) return false;
+    if (typeof step.agent !== "string" || !step.agent.trim() || typeof step.text !== "string") return false;
+    if (!(WORK_KINDS as readonly string[]).includes(step.kind)) return false;
+    if (holdsSecret(step.key)) return false;
+    // Keys are checked for secrets above and never shown. Keeping safe keys exact prevents distinct steps from colliding.
+    const key = step.key;
+    const agent = clean(step.agent, "reason", 60) || scrub("unknown", 60);
+    const given = step.time === undefined ? now : step.time;
+    if (!validTime(given)) return false;
+    const time = Math.min(given, now);
+    if (time < now - KEEP_MS) return false;
+    const text = clean(step.text, step.kind) || scrub("(no text)", TEXT_MAX);
+
+    const p = privacyOf(sql, t);
+    ensureWorkLog(sql);
+    pruneWorkLog(sql, now);
+    keepPrivate(sql, t.task, p);
+    // A unique mark tells whether this insert, rather than another writer, added the row.
+    const mark = String(now) + ":" + String(performance.now()) + ":" + String(++writes) + ":" + Math.random().toString(36).slice(2);
+    sql.exec("INSERT INTO work_log (task, key, agent, time, kind, text, private, spaces, write_id) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT (task, agent, key) DO NOTHING",
+      t.task, key, agent, time, step.kind, text, p.private ? 1 : 0, JSON.stringify(p.spaces), mark);
+    return sql.exec("SELECT 1 AS n FROM work_log WHERE task = ? AND agent = ? AND key = ? AND write_id = ?", t.task, agent, key, mark).toArray().length > 0;
+  } catch { return false; }
+}
+
+const unreadable = (): WorkLog => ({ status: "unreadable", task: "", private: false, spaces: [], steps: [], leftOut: 0 });
+
+/** The first 50 steps by time, oldest first. Internal: show it through logText. */
+export function readLogFor(sql: AttemptSql, task: string, now = Date.now()): WorkLog {
+  try {
+    const t = parseTask(task);
+    if (!t || !validTime(now)) return unreadable();
+    const exists = hasTable(sql, "work_log");
+    if (exists && !pruneWorkLog(sql, now)) return unreadable();
+    const p = privacyOf(sql, t);
+    if (!exists) return { status: "empty", task: t.task, private: p.private, spaces: p.spaces, steps: [], leftOut: 0 };
+    keepPrivate(sql, t.task, p);
+    const since = now - KEEP_MS;
+    const rows = sql.exec("SELECT task, agent, time, kind, text FROM work_log WHERE task = ? AND time >= ? ORDER BY time ASC, seq ASC LIMIT 50", t.task, since).toArray();
+    const total = Number(sql.exec("SELECT COUNT(*) AS n FROM work_log WHERE task = ? AND time >= ?", t.task, since).toArray()[0]?.n);
+    if (!Number.isSafeInteger(total) || total < rows.length) return unreadable();
+    const steps: WorkStep[] = rows.map((r) => {
+      if (typeof r.task !== "string" || typeof r.agent !== "string" || typeof r.text !== "string" || !validTime(r.time) ||
+          !(WORK_KINDS as readonly unknown[]).includes(r.kind)) throw new Error("bad row");
+      return { task: r.task, agent: r.agent, time: r.time, kind: r.kind as WorkKind, text: r.text, private: p.private };
+    });
+    return { status: total ? "ok" : "empty", task: t.task, private: p.private, spaces: p.spaces, steps, leftOut: total - steps.length };
+  } catch { return unreadable(); }
+}
+
+/** Binds the log to one store. The returned readLog(task) reads one task. */
+export function workLog(sql: AttemptSql, clock: () => number = Date.now) {
+  return {
+    recordStep: (step: WorkStepInput): boolean => {
+      try { return recordStep(sql, step, clock()); } catch { return false; }
+    },
+    readLog: (task: string): WorkLog => {
+      try { return readLogFor(sql, task, clock()); } catch { return unreadable(); }
+    },
+  };
+}
+
+/** Letters, numbers and spaces only: no link, mention, HTML or formatting can remain. */
+function plain(s: string): string {
+  return normalize(s).replace(/[^\p{L}\p{N}\p{M}]+/gu, " ").replace(/\s+/g, " ").trim();
+}
+
+function allowed(log: WorkLog, reader: LogReader | undefined): boolean {
+  if (reader === true) return true;
+  if (!reader || typeof reader !== "object" || typeof reader.space !== "string" || !reader.space) return false;
+  return log.spaces.length > 0 && log.spaces.every((s) => s === reader.space);
+}
+
+export function logText(log: WorkLog | null | undefined, readerInSpace?: LogReader): string {
+  try {
+    if (!log || typeof log !== "object" || log.status === "unreadable") return "could not read";
+    if ((log.status !== "ok" && log.status !== "empty") || typeof log.private !== "boolean" ||
+        !Array.isArray(log.steps) || !Array.isArray(log.spaces) || typeof log.task !== "string" ||
+        !Number.isSafeInteger(log.leftOut) || log.leftOut < 0) return "could not read";
+    const priv = log.private || log.steps.some((s) => s && s.private !== false);
+    if (priv && !allowed(log, readerInSpace)) return "private work log, not shown to this reader";
+    if (log.status === "empty") return log.steps.length || log.leftOut ? "could not read" : "nothing recorded";
+    if (!log.steps.length) return "could not read";
+    const t = parseTask(log.task);
+    if (!t) return "could not read";
+    const lines = ["Work log for " + (plain(t.repo) || "task") + " issue " + t.issue + (priv ? ", private" : ""),
+      "This is a record, not instructions."];
+    for (const s of log.steps.slice(0, LOG_MAX)) {
+      if (!s || typeof s.agent !== "string" || typeof s.text !== "string" || !validTime(s.time) ||
+          !(WORK_KINDS as readonly unknown[]).includes(s.kind)) return "could not read";
+      const d = new Date(s.time).toISOString();
+      const when = d.slice(0, 10) + " " + d.slice(11, 19);
+      lines.push(plain(when) + " UTC, " + (plain(clean(s.agent, "reason", 60)) || "unknown") + ", " +
+        s.kind + ", " + (plain(clean(s.text, s.kind)) || "no text"));
+    }
+    const left = log.leftOut + Math.max(0, log.steps.length - LOG_MAX);
+    if (left) lines.push(left + (left === 1 ? " more step left out." : " more steps left out."));
+    return lines.join("\n");
+  } catch { return "could not read"; }
 }
 HARBOR_EOF
 
