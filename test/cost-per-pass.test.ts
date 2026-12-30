@@ -174,3 +174,8 @@ describe("break cases", () => {
     assert.doesNotMatch(rows[0]!.text, /Infinity/);
   });
 });
+
+test("many tiny costs add up instead of rounding away", () => {
+  const runs = Array.from({ length: 100 }, (_, i) => ({ agent: "scout", kind: "digest", cost: 0.004, merged: i < 5, build: i }));
+  assert.equal(costPerPass(runs)[0]!.spent!.toFixed(2), "0.40");
+});

@@ -94,7 +94,8 @@ function buildKey(r: CostRun, i: number): string {
   return "id:" + String(id);
 }
 
-const cents = (n: number): number => Math.round(n * 100);
+/** Not rounded here: a hundred runs at $0.004 cost 40 cents, not nothing. */
+const cents = (n: number): number => n * 100;
 const money = (n: number): string => "$" + (Math.round(n * 100) / 100).toFixed(2);
 
 interface Bucket {
