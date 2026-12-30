@@ -10,7 +10,7 @@ const inv = (id: string, agentId: string) => ({ id, agentId, state: "pending", c
 
 describe("the records", () => {
   test("Harbor's four agents are there and valid", () => {
-    assert.deepEqual(AGENT_RECORDS.map((r) => [r.id, r.reach]), [["claude", "builder"], ["grok-chief", "webhook"], ["gemini-agent", "email"], ["antigravity", "poll"]]);
+    assert.deepEqual(AGENT_RECORDS.map((r) => [r.id, r.reach]), [["claude", "builder"], ["grok-chief", "webhook"], ["gemini-agent", "email"], ["antigravity", "api"]]);
     assert.deepEqual(recordProblems(AGENT_RECORDS), []);
   });
   test("no record holds a key: only secret names", () => {

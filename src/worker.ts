@@ -88,6 +88,12 @@ export interface Env {
   GROK_WAKE_KEY?: string;
   // The same for Gemini: an email to the inbox its task watches. Off unless GEMINI_WAKE_EMAIL is set.
   GEMINI_WAKE_EMAIL?: string;
+  // Antigravity on a mention, through the Gemini API (src/antigravity.ts). Off unless both keys are set; the rest have defaults.
+  ANTIGRAVITY_API_KEY?: string;
+  ANTIGRAVITY_SEAT_KEY?: string;
+  ANTIGRAVITY_AGENT?: string;
+  ANTIGRAVITY_DAILY_RUNS?: string;
+  ANTIGRAVITY_MAX_TOKENS?: string;
   WAKE_FROM?: string;
   WAKE_MAIL?: MailBinding;
   /** 640B: the repo a hub build goes to by default (must be in BUILD_REPOS or be INTAKE_GH_REPO). */

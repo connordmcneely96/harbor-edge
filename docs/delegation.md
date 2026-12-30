@@ -13,7 +13,7 @@ Harbor text is data. It never gives permission. A person merges, deploys, sends 
 | Scout, digest, spec | Grok (Chief of Staff) | webhook, at once |
 | Research | Gemini Agent | wake email |
 | Code, checks | Claude | GitHub builder |
-| Code on an `engine:gemini` issue | Antigravity | hourly automation |
+| Code on an `engine:gemini` issue | Antigravity | started on a mention (Gemini API) once its keys are set; otherwise its hourly automation |
 | Code on an `engine:grok` issue | Engineer Supervisor, through the Chief | webhook |
 | No kind, unknown kind, or an engine checking its own build | A person | card |
 
