@@ -48,9 +48,11 @@
  */
 import { brief, briefText, clock, ensureBriefing, holding, notesSince, seenAt, shiftOf, waitingFor, type Agent as ClockAgent, type Answer as ClockAnswer, type Briefing, type Change, type Task as BriefTask } from "./briefing";
 import { AGENT_RECORDS, answersTo } from "./agent-records";
+import { check as seatCheck } from "./seat-rights";
 import { BACKUP_RUN, backupLine, isLate, type BackupDrill } from "./backups";
 import { LABEL as GUARD_LABEL, comment as guardComment, findings as guardFindings, type PullFile as GuardFile } from "./guard";
 import * as followupsApi from "./followups";
+import { encodeRunModel } from "./run-model";
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
 import { admit, effortUsd, riskOf, riskText, waitingLine, type RiskNote, type WaitKind } from "./admission";
 import { ensurePullCounts, readPullCounts, recordMainMerges, recordPullList, recordPullWebhook, readPullGaps, renderStandup, savePullGaps } from "./pull-counts";
@@ -76,9 +78,11 @@ import { checksWord, layOut, type PullFile } from "./review";
 import { BREAKER_KEY, SPRINTS, alertFor, ask as breakerAskOne, breakerStatusLine, guarded, loadBreakers, modelName, report as breakerReportOne, retryAt, saveBreakers, type Verdict } from "./breaker-use";
 import type { Breakers } from "./breaker";
 import { promptHasNote, reuseKey, sqlReuseStore, withReuse, type ReuseStore } from "./answer-reuse";
+import { checkPull as checkRules, ruleStatusLine, KEY as RULES_KEY } from "./loop-rules";
 import { failureSignature, judge, loadThread, loopStatusLine, noteDone, noteFailure, stopLine, type LoopEvent, type LoopRole, type ThreadLoop } from "./loop-guard";
 import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
 import { craftRoute, scrapeRoute } from "./craft-anything";
+import { buildTask, isTaskRecord, type TaskOrigin, type TaskRecord } from "./task-shape";
 import { proposalMessage, proposalOf, proposalUnread } from "./proposal";
 import { SPRINT_LIST_PATH, SPRINT_LIST_TTL, approvedLine, buildsByRunway, confirmedLine, mergesByWeek, parseSprintList, progressOf, pullsByRunway, stateNow, stillWaiting, whyNotApprovable, type SprintApproval, type SprintBuild, type SprintList, type SprintProgress, type SprintSource, type SprintState } from "./sprint-list";
 import { grokTemplatesRoute } from "./grok-bot-templates";
@@ -91,6 +95,7 @@ import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId,
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 import { engineOf, extractPatch, refusePatch } from "./patch";
 import { PLANTED_LINE, plantedLine, plantedOrders } from "./planted";
+import { saveAndCheck, sameMeaning, sayResult } from "./read-back";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet, ROUNDUP_HOUR, roundup } from "./later";
 import { qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
 import { KEY_FIX, ensureOutbox, keyRefused, logWrite, once, outboxLine, outcomeOf, unsettled } from "./outbox";
@@ -133,7 +138,7 @@ type Effort = "S" | "M" | "L";
 /** privateSpace: captured in someone's own space (PRIVATE_SPACES) — its card goes back there and nowhere shared (635B). */
 type Candidate = {
   /** Times the model failed on it. */
-  tries?: number; id: string; source: Source; url: string; title: string; author: string; text: string; note?: string; /** the page hid an order to bots where people do not see it (95) */ hidden?: boolean; privateSpace?: string; by?: string; facts?: SourceFacts | null };
+  tries?: number; id: string; source: Source; url: string; title: string; author: string; text: string; note?: string; /** the page hid an order to bots where people do not see it (95) */ hidden?: boolean; privateSpace?: string; by?: string; /** who typed an idea (a plain name) */ who?: string; facts?: SourceFacts | null };
 type Session = { id: string; builds: string; proof: string; nodes: string[] };
 type Plan = { sessions: Session[]; landed: Set<string>; current: string | null; nodes: Map<string, string>; reuse: Map<string, string>; team: string };
 
@@ -411,6 +416,36 @@ export function ideaTitle(text: string): string {
   const l = text.split("\n").map((x) => x.trim()).find(Boolean) ?? "Idea";
   return l.length <= 90 ? l : `${l.slice(0, 88).replace(/\s+\S*$/, "")} …`;
 }
+/**
+ * Where a card came from (runway 55, part 2). One record per item, beside it, made by the one task shape.
+ * A refusal never stops the card: it is logged (reasons only, no words) and the card says "origin not recorded".
+ */
+export const ORIGIN_UNKNOWN = "From: origin not recorded";
+const plainName = (v: unknown): string => (typeof v === "string" ? v : "").normalize("NFKC").replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/[^\p{L}\p{N} .'’-]/gu, "").replace(/\s+/g, " ").trim().slice(0, 40);
+export function originRecord(origin: TaskOrigin, f: { title: string; ref: string; now: number; by?: string; lane?: string | null; repo?: string | null }): string | null {
+  let createdAt: string;
+  try { createdAt = new Date(f.now).toISOString(); } catch { createdAt = ""; }
+  const r = buildTask({ origin, title: f.title, originRef: f.ref, createdAt, lane: f.lane ?? undefined, targetRepo: f.repo ?? undefined });
+  if (!r.ok) {
+    console.error(JSON.stringify({ msg: "task shape refused", origin, reasons: r.reasons.map((x) => x.slice(0, 120)) }));
+    return null;
+  }
+  const by = plainName(f.by);
+  return JSON.stringify({ task: r.task, ...(by ? { by } : {}) });
+}
+/** The one line on a card. Never a link, never a mention; an item with no usable record reads "origin not recorded". */
+export function originLine(stored: unknown): string {
+  try {
+    const v = JSON.parse(String(stored)) as { task?: unknown; by?: unknown };
+    if (!isTaskRecord(v.task)) return ORIGIN_UNKNOWN;
+    const t = v.task as TaskRecord;
+    if (t.origin === "idea") { const by = plainName(v.by); return by ? `From: an idea by ${by}` : "From: an idea"; }
+    if (t.origin === "sprint") { const n = plainName(t.originRef.replace(/^S(?=\d)/i, "")); return n ? `From: sprint ${n}` : ORIGIN_UNKNOWN; }
+    let site = "";
+    try { site = new URL(t.originRef).hostname.replace(/^www\./, "").toLowerCase().replace(/[^a-z0-9.-]/g, ""); } catch { /* not a link */ }
+    return site ? `From: a source, ${site}` : "From: a source";
+  } catch { return ORIGIN_UNKNOWN; }
+}
 const localDay = () => new Date().toLocaleDateString("en-CA", { timeZone: "America/Chicago" });
 /** GitHub writes comment times in whole seconds, so the last comment waits until the parts are safely older. */
 export const PATCH_GAP_MS = 2_500;
@@ -563,7 +598,7 @@ export class IntakeBrain extends DurableObject<Env> {
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS items (
         id TEXT PRIMARY KEY, source TEXT, url TEXT, title TEXT, author TEXT, created_at INTEGER,
         status TEXT, priority TEXT, card TEXT, space_id TEXT, message_id TEXT, root_id TEXT, issue INTEGER)`);
-      for (const col of ["spec TEXT", "wsjf REAL", "milestone TEXT", "target_repo TEXT", "issue_repo TEXT", "draft TEXT", "note_path TEXT", "origin_space TEXT", "approved_by TEXT", "sibling_of TEXT", "sprints_id TEXT", "build TEXT"]) {
+      for (const col of ["spec TEXT", "wsjf REAL", "milestone TEXT", "target_repo TEXT", "issue_repo TEXT", "draft TEXT", "note_path TEXT", "origin_space TEXT", "approved_by TEXT", "sibling_of TEXT", "sprints_id TEXT", "build TEXT", "task TEXT"]) {
         try {
           this.ctx.storage.sql.exec(`ALTER TABLE items ADD COLUMN ${col}`);
         } catch {
@@ -1031,9 +1066,10 @@ export class IntakeBrain extends DurableObject<Env> {
       const sc = nothingToBuild ? { ...score(card, ids, plan.current), priority: "skip" as const, moscow: "Won't" as const } : score(card, ids, plan.current);
       done.push({ c, card, score: sc });
       this.ctx.storage.sql.exec(
-        "INSERT OR REPLACE INTO items (id, source, url, title, author, created_at, status, priority, card, spec, wsjf, milestone) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT OR REPLACE INTO items (id, source, url, title, author, created_at, status, priority, card, spec, wsjf, milestone, task) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
         c.id, c.source, c.url, c.title, c.author, Date.now(), "analyzed", sc.priority, JSON.stringify({ ...card, score: sc }),
         JSON.stringify(this.specFromCard(c, card, sc)), sc.wsjf, card.milestone,
+        originRecord(c.source === "idea" ? "idea" : "source", { title: card.proposal_title || c.title, ref: c.source === "idea" ? c.id : c.url, now: Date.now(), by: c.who, lane: card.lane }),
       );
       this.traceEvent(c.id, "card", `${c.source}/${card.proposal_kind}`);
       await sleep(3_000); // stay well inside Gemini's free-tier rate limit
@@ -1153,10 +1189,19 @@ export class IntakeBrain extends DurableObject<Env> {
       if (!agents) agents = await this.agentIds();
       const text = m.body.replace(/\[@([^\]]+)\]\(#member:[^)]+\)/g, "$1").trim();
       if (agents.has(m.author.memberId) || /https?:\/\//.test(text) || substance(text).length < IDEA_MIN) continue;
-      add({ id: `idea:${m.id}`, source: "idea", url: this.threadLink(inbox.id, m.id), title: ideaTitle(text), author: "", text: text.slice(0, 8000), note: "" });
+      add({ id: `idea:${m.id}`, source: "idea", url: this.threadLink(inbox.id, m.id), title: ideaTitle(text), author: "", text: text.slice(0, 8000), note: "", ...(await this.nameOf(m.author.memberId).then((n) => (n ? { who: n } : {}))) });
     }
     if (max > after) await this.ctx.storage.put(cursorKey, max);
     log.push(`inbox: read ${messages.length} message(s)`);
+  }
+
+  /** A member's plain name for an origin line, or "" when Harbor can't say (never guessed). */
+  private async nameOf(memberId: string): Promise<string> {
+    try {
+      const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; name?: string; displayName?: string }[] };
+      const m = members.find((x) => x.id === memberId);
+      return plainName(m?.displayName ?? m?.name);
+    } catch { return ""; }
   }
 
   /** Public post text without the paid API (X's oEmbed). */
@@ -1401,6 +1446,7 @@ export class IntakeBrain extends DurableObject<Env> {
     ].filter(Boolean).join("\n");
     const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You return strict JSON. /no_think" }, { role: "user", content: prompt }], 1500));
     this.spendRecord(r.agent, out.usd);
+    this.traceEvent(c.id, "model", `${r.task}/${r.agent}`, encodeRunModel({ asked: r.model }));
     const card = { ...extractJson<Partial<Card>>(out.text), summary: read.summary, insights: read.insights } as Card;
     card.title = String(card.title || c.title).slice(0, 200);
     card.relevance = String(card.relevance ?? "");
@@ -1448,12 +1494,14 @@ export class IntakeBrain extends DurableObject<Env> {
         call: async () => {
           try {
             const out = await this.geminiRead<{ summary: string; insights: string[] }>(parts, schema);
+            this.traceEvent(c.id, "model", `${r.task}/${r.agent}`, encodeRunModel({ asked: r.model }));
             const value = clean(out);
             return { value, text: JSON.stringify(value), good: value.summary.trim() !== "" };
           } catch (err) {
             if (c.source !== "youtube") throw err;
             // Private, too long, or over the daily video allowance: judge it on its title and description.
             const out = await this.geminiRead<{ summary: string; insights: string[] }>([{ text: prompt + "\n\n(The video itself couldn't be watched; work from the title and description, and say so in the summary.)" }], schema);
+            this.traceEvent(c.id, "model", `${r.task}/${r.agent}`, encodeRunModel({ asked: r.model }));
             return { value: clean(out), text: "", good: false }; // a fallback is never kept
           }
         },
@@ -1470,6 +1518,7 @@ export class IntakeBrain extends DurableObject<Env> {
         await this.spendCheck(r.agent);
         const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You return strict JSON. /no_think" }, { role: "user", content: user }], 700));
         this.spendRecord(r.agent, out.usd);
+        this.traceEvent(c.id, "model", `${r.task}/${r.agent}`, encodeRunModel({ asked: r.model }));
         const j = extractJson<{ summary?: string; insights?: string[] }>(out.text); // throws on a cut-off or non-JSON reply: not kept
         const value = { summary: String(j.summary ?? ""), insights: (j.insights ?? []).map(String).slice(0, 5) };
         return { value, text: JSON.stringify(value), good: value.summary.trim() !== "" };
@@ -1547,6 +1596,7 @@ export class IntakeBrain extends DurableObject<Env> {
         `${ICON[c.source]} [${cell(c.title).slice(0, 90)}](${c.url})${c.author ? ` · ${cell(c.author)}` : ""}`,
         `WSJF ${sc.wsjf} · effort ${card.effort} · ${card.lane === "ui" ? "UI lane" : "Engine lane"} · ${sc.moscow}`,
         `Read: ${READ_LABEL[card.read ?? readLevel(c)]}`,
+        originLine(this.ctx.storage.sql.exec("SELECT task FROM items WHERE id = ?", c.id).toArray()[0]?.task),
         plantedLine(c.title, c.text) || (c.hidden ? PLANTED_LINE : ""), // #272: one line when the source gives orders to bots
         claimLine(c), // #271
         "",
@@ -1821,10 +1871,11 @@ export class IntakeBrain extends DurableObject<Env> {
         s.node_ids.length ? `\nNodes: ${s.node_ids.join(", ")} · Reuse: ${s.reuse}` : `\nReuse: ${s.reuse}`,
         "\n✅ react to dispatch",
       ].join("\n");
-      const msg = ((await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: root.id, body, actingMode: "direct" })) as { message: { id: string } }).message;
+      const task = originRecord("sprint", { title: s.title, ref: session.id, now: Date.now(), lane: s.lane });
+      const msg = ((await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: root.id, body: body.replace("\n✅ react to dispatch", `\n${originLine(task)}\n✅ react to dispatch`), actingMode: "direct" })) as { message: { id: string } }).message;
       this.ctx.storage.sql.exec(
-        "INSERT OR REPLACE INTO items (id, source, url, title, author, created_at, status, priority, card, spec, wsjf, milestone, space_id, message_id, root_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        id, "sprint", file, s.title, "", Date.now(), "posted", spec.priority, "{}", JSON.stringify(spec), null, session.id, spaceId, msg.id, root.id,
+        "INSERT OR REPLACE INTO items (id, source, url, title, author, created_at, status, priority, card, spec, wsjf, milestone, space_id, message_id, root_id, task) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        id, "sprint", file, s.title, "", Date.now(), "posted", spec.priority, "{}", JSON.stringify(spec), null, session.id, spaceId, msg.id, root.id, task,
       );
     }
     if (this.env.GOOGLE_SA_JSON && this.env.NOTEBOOK_DOC_ID) await this.appendDoc(`\n\n===== Sprint proposal ${session.id} · ${week} =====\n${md}\n`).catch(() => {});
@@ -2048,6 +2099,23 @@ export class IntakeBrain extends DurableObject<Env> {
   // ── H1 loop: pause, caps, status back (630W, 630V, 630T, 630U) ─────────────
 
   // ── 640B · Claude's seat in the engine hub (src/hub.ts) ───────────────────────────────────────
+
+  /** Runway 107: the gateway asks before passing an agent's call to Rowboat. A person's call is always ok. A refused post by a draft-only seat is kept as a draft for a person. */
+  async seatGate(call: { agent: boolean; who: string; method: string; path: string; body?: string }): Promise<{ ok: boolean; reason?: string; lacks?: string; kept?: boolean }> {
+    if (!call?.agent) return { ok: true };
+    const v = seatCheck({ who: call.who, method: call.method, path: call.path, body: call.body });
+    if (v.ok) return { ok: true };
+    let kept = false;
+    if (v.keep) {
+      try {
+        await this.ctx.storage.put(`seatdraft:${Date.now()}:${crypto.randomUUID()}`, { who: String(call.who).slice(0, 80), text: v.keep, at: Date.now() });
+        const old = [...(await this.ctx.storage.list({ prefix: "seatdraft:", limit: 500 })).keys()];
+        if (old.length > 200) await this.ctx.storage.delete(old.slice(0, old.length - 200));
+        kept = true;
+      } catch { /* the refusal still stands; kept stays false */ }
+    }
+    return { ok: false, reason: v.reason, ...(v.lacks ? { lacks: v.lacks } : {}), ...(kept ? { kept } : {}) };
+  }
 
   /** The gateway saw a post that may have mentioned Claude. Off unless HUB_AGENT_KEY_CLAUDE is set. */
   async hubKick(): Promise<void> {
@@ -2324,8 +2392,8 @@ export class IntakeBrain extends DurableObject<Env> {
       const repo = pickRepo(inv.options?.repo, repos);
       if (!repo) continue;
       // Same lane limit as intake builds; over it, the mention waits pending and is tried again.
-      const open = (await this.gh("GET", `/repos/${repo}/issues?state=open&labels=${HUB_LABEL}&per_page=50`).catch(() => [])) as { pull_request?: unknown }[];
-      if (open.filter((i) => !i.pull_request).length >= this.maxOpenPerLane()) { waiting = true; continue; }
+      // Only a build still being made holds a slot. Its issue stays open until the merge, and counting those held up every batch after two.
+      if (Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM hub WHERE repo = ? AND state = 'working'", repo).toArray()[0]?.n ?? 0) >= this.maxOpenPerLane()) { waiting = true; continue; }
       await call("POST", `/v1/agent/invocations/${inv.id}/ack`);
       const { spaceId, threadRootId } = inv.conversation;
       const say = (body: string) => call("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body, actingMode: "direct" });
@@ -3164,7 +3232,8 @@ export class IntakeBrain extends DurableObject<Env> {
       if (!confirmed[id]) return { status: 409, ok: false, text: "The plan itself says this one is done." };
       delete confirmed[id];
     }
-    await this.ctx.storage.put("sprints:confirmed", confirmed);
+    const no = sayResult(await saveAndCheck(() => this.ctx.storage.put("sprints:confirmed", confirmed), () => this.ctx.storage.get("sprints:confirmed"), (f) => sameMeaning(f, confirmed)), "that sprint's done mark");
+    if (no) return no;
     return { status: 200, ok: true, text: seen ? "Marked done." : "Taken back. It shows as built again." };
   }
 
@@ -3178,15 +3247,18 @@ export class IntakeBrain extends DurableObject<Env> {
     const all = await this.approvedSprints();
     if (action === "undo") {
       delete all[id];
-      await this.ctx.storage.put("sprints:approved", all);
+      const no = sayResult(await saveAndCheck(() => this.ctx.storage.put("sprints:approved", all), () => this.ctx.storage.get("sprints:approved"), (f) => sameMeaning(f, all)), "taking that approval back");
+      if (no) return no;
       return { status: 200, ok: true, text: "Taken back. It isn't approved now." };
     }
     if (stillWaiting(all, builds)[id]) return { status: 200, ok: true, text: `Already approved by ${all[id]!.by}.`, approval: all[id] };
     const no = whyNotApprovable({ ...s, status: (await this.sprintStates()).states[id] ?? s.status }, builds?.[id]);
     if (no) return { status: 409, ok: false, text: no };
     const approval = { by: name || "someone", at: new Date().toISOString(), title: s.title.slice(0, 160) };
-    all[id] = approval;
-    await this.ctx.storage.put("sprints:approved", all);
+    const fresh = await this.approvedSprints(); // read again just before the write: another person's approval during the checks above is kept
+    fresh[id] = approval;
+    const no2 = sayResult(await saveAndCheck(() => this.ctx.storage.put("sprints:approved", fresh), () => this.ctx.storage.get("sprints:approved"), (f) => sameMeaning(f, fresh)), "that approval");
+    if (no2) return no2;
     return { status: 200, ok: true, text: "Approved.", approval };
   }
 
@@ -3220,6 +3292,7 @@ export class IntakeBrain extends DurableObject<Env> {
       await this.sprintsLine(),
       await this.breakerLine(),
       await this.loopLine(),
+      ruleStatusLine([...(await this.ctx.storage.list({ prefix: RULES_KEY })).values()] as never[]),
     ].filter(Boolean).join("\n");
   }
 
@@ -3443,7 +3516,8 @@ export class IntakeBrain extends DurableObject<Env> {
   async focusOf(memberId: string): Promise<number> { const t = await this.focusUntil(memberId); return t > Date.now() ? t : 0; }
   async quietOf(memberId: string): Promise<Quiet | null> { return (await this.ctx.storage.get<Quiet>(`push:quiet:${memberId}`)) ?? null; }
   async setQuiet(memberId: string, q: Quiet): Promise<{ status: number; ok: boolean; text: string }> {
-    await this.ctx.storage.put(`push:quiet:${memberId}`, q);
+    const no = sayResult(await saveAndCheck(() => this.ctx.storage.put(`push:quiet:${memberId}`, q), () => this.ctx.storage.get<Quiet>(`push:quiet:${memberId}`), (f) => sameMeaning(f, q)), "your quiet hours");
+    if (no) return no;
     await this.dueTick(); // turned off or moved: anything held goes out now
     return { status: 200, ok: true, text: q.on ? "Saved. Alerts in those hours wait and arrive together." : "Quiet hours are off." };
   }
@@ -4111,7 +4185,7 @@ export class IntakeBrain extends DurableObject<Env> {
    * Runway 73: label a pull request that changes what judges it, once per commit, and say which files to read first.
    * The sweep calls it too, so a missed webhook only makes it late. It never throws: a guard that fails must not stop the rest.
    */
-  private async guardPull(repo: string, pr: { number: number; state?: string; head?: { sha?: string } }): Promise<void> {
+  private async guardPull(repo: string, pr: { number: number; state?: string; body?: string | null; head?: { sha?: string; ref?: string } }): Promise<void> {
     const head = pr.head?.sha, at = `guard:${repo.toLowerCase()}#${pr.number}`;
     if (!head || !this.env.INTAKE_GH_TOKEN || this.guarding.has(at)) return;
     this.guarding.add(at);
@@ -4124,6 +4198,7 @@ export class IntakeBrain extends DurableObject<Env> {
         files.push(...got);
         if (got.length < 100) break;
       }
+      await checkRules({ gh: (m, p, b) => this.gh(m, p, b), get: (k) => this.ctx.storage.get(k), put: (k, v) => this.ctx.storage.put(k, v), priorTries: (r, n, p) => { try { return Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM attempts WHERE repo = ? AND issue = ? AND key != ?", r.toLowerCase(), n, `pr:${r.toLowerCase()}#${p}`).toArray()[0]?.n ?? 0); } catch { return 0; } } }, repo, pr, files).catch((err) => console.error(JSON.stringify({ msg: "loop rules failed", error: String(err).slice(0, 200) }))); // runway 130: report only
       const cut = files.length >= 3000, list = guardFindings(files), hit = list.length > 0 || cut; // GitHub lists at most 3000 files
       if (hit) await this.gh("POST", `/repos/${repo}/issues/${pr.number}/labels`, { labels: [GUARD_LABEL] });
       else if (was?.hit) await this.gh("DELETE", `/repos/${repo}/issues/${pr.number}/labels/${GUARD_LABEL}`).catch((err) => { if (!String(err).includes("404")) throw err; });
@@ -4191,7 +4266,7 @@ export class IntakeBrain extends DurableObject<Env> {
       }
       await this.rereadStages(repo, all);
       for (const p of all.filter((x) => x.state === "open").slice(0, 20)) await this.guardPull(repo, p as { number: number; head?: { sha?: string } });
-      for (const p of all.filter((x) => x.state === "closed")) await this.ctx.storage.delete(`guard:${repo.toLowerCase()}#${p.number}`);
+      for (const p of all.filter((x) => x.state === "closed")) { await this.ctx.storage.delete(`guard:${repo.toLowerCase()}#${p.number}`); await this.ctx.storage.delete(`${RULES_KEY}${repo.toLowerCase()}#${p.number}`); }
       await this.creditPulls(repo, all);
       const withPull = issuesWithPull(all);
       for (const n of withPull) closeNoRecord(sql, repo, n, "its pull request exists");
@@ -4969,7 +5044,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
         });
         const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You write bounded build specs and return strict JSON. /no_think" }, { role: "user", content: prompt }], 1400));
         this.spendRecord(r.agent, out.usd);
-        this.traceEvent(itemId, "model", `spec.write/${r.agent}`);
+        this.traceEvent(itemId, "model", `spec.write/${r.agent}`, encodeRunModel({ asked: r.model })); // Workers AI names no answering model: not recorded
         draft = normalizeDraft(extractJson<Record<string, unknown>>(out.text), spec.title ?? String(row.title));
       } catch (err) {
         // Writer unavailable (budget, model error): gate the card's own draft so the decision can still be made.
@@ -5024,12 +5099,13 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       const id = old ? `${itemId}-${Date.now().toString(36)}` : itemId, title = ideaTitle(words.replace(/https?:\/\/\S+/g, "").trim() || words), link = words.match(/https?:\/\/[^\s)>\]]+/)?.[0]?.replace(/[.,;!?]+$/, "");
       const source: Source = !link || this.ownLink(link) ? "idea" : youtubeId(link) ? "youtube" : tweetId(link) ? "x" : "web";
       const spaceId = await this.digestSpace(), lane: Lane = /\b(?:screen|button|colou?rs?|font|layout|page|tab|icon|look|design|ui|ux)\b/i.test(words) ? "ui" : "engine";
-      const { message } = (await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { body: `💡 **${cell(title)}**\nAn idea from ${cell(who)} for ${repo.split("/")[1]}. The spec comes in this thread; nothing is built before someone approves it.\n\n${words.replace(/@/g, "@\u200b").split("\n").map((l) => `> ${l}`).join("\n")}`, actingMode: "direct" })) as { message: { id: string } };
+      const task = originRecord(source === "idea" ? "idea" : "source", { title, ref: source === "idea" ? id : link!, now: Date.now(), by: source === "idea" ? who : undefined, lane, repo });
+      const { message } = (await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { body: `💡 **${cell(title)}**\n${originLine(task)}\nAn idea from ${cell(who)} for ${repo.split("/")[1]}. The spec comes in this thread; nothing is built before someone approves it.\n\n${words.replace(/@/g, "@\u200b").split("\n").map((l) => `> ${l}`).join("\n")}`, actingMode: "direct" })) as { message: { id: string } };
       const url = source === "idea" ? this.threadLink(spaceId, message.id) : link!;
       const spec: Spec = { title, kind: "story", lane, priority: "P1", session: "", node_ids: [], effort: "M", description: words, acceptance: [], evidence: [], reuse: "none", source: `idea from ${who}: ${url}` };
       this.ctx.storage.sql.exec(
-        "INSERT INTO items (id, source, url, title, author, created_at, status, priority, card, spec, wsjf, milestone, space_id, message_id, root_id, target_repo) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        id, source, url, title, who, Date.now(), "posted", "P1", JSON.stringify({ title, summary: words.slice(0, 1500), proposal_title: title, proposal_description: words, lane, ...(source === "web" ? {} : { facts: null }) }), JSON.stringify(spec), null, "later", spaceId, message.id, message.id, repo,
+        "INSERT INTO items (id, source, url, title, author, created_at, status, priority, card, spec, wsjf, milestone, space_id, message_id, root_id, target_repo, task) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        id, source, url, title, who, Date.now(), "posted", "P1", JSON.stringify({ title, summary: words.slice(0, 1500), proposal_title: title, proposal_description: words, lane, ...(source === "web" ? {} : { facts: null }) }), JSON.stringify(spec), null, "later", spaceId, message.id, message.id, repo, task,
       );
       this.traceEvent(id, "card", "idea/person");
       this.bridgeCache = null;
@@ -5203,8 +5279,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const id = `${String(base.id)}|${repo.split("/")[1]}`;
     if (!this.ctx.storage.sql.exec("SELECT 1 FROM items WHERE id = ?", id).toArray().length) {
       this.ctx.storage.sql.exec(
-        `INSERT INTO items (id, source, url, title, author, created_at, status, priority, card, spec, wsjf, milestone, space_id, root_id, target_repo, note_path, origin_space, sibling_of)
-         SELECT ?, source, url, title, author, ?, 'posted', priority, card, spec, wsjf, milestone, space_id, root_id, ?, note_path, origin_space, id FROM items WHERE id = ?`,
+        `INSERT INTO items (id, source, url, title, author, created_at, status, priority, card, spec, wsjf, milestone, space_id, root_id, target_repo, note_path, origin_space, sibling_of, task)
+         SELECT ?, source, url, title, author, ?, 'posted', priority, card, spec, wsjf, milestone, space_id, root_id, ?, note_path, origin_space, id, task FROM items WHERE id = ?`,
         id, Date.now(), repo, String(base.id),
       );
     }
@@ -5645,8 +5721,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   }
 
   /** T11: one event on a tracker ID (IDs, stages and times only). */
-  private traceEvent(itemId: string, stage: Parameters<typeof recordTrace>[2], ref = ""): void {
-    recordTrace(this.ctx.storage.sql, trackerId(itemId), stage, ref);
+  private traceEvent(itemId: string, stage: Parameters<typeof recordTrace>[2], ref = "", model = ""): void {
+    recordTrace(this.ctx.storage.sql, trackerId(itemId), stage, ref, Date.now(), model);
   }
 
   /** "@LLD Agent trace H-7K2Q9F": card → Sprints item → issue → PRs, from one ID. */
