@@ -73,6 +73,7 @@ export function heldBy(repo: string, issues: GhIssue[]): { repo: string; number:
 
 const REACH: Record<AgentRecord["reach"], string> = {
   builder: "Starts when you mention it", webhook: "Woken the moment you mention it", email: "Gets an email when you mention it",
+  api: "Looks once an hour, and starts on a mention once its key is set",
   poll: "Looks for work on its own schedule", door: "Comes in by itself",
 };
 export interface Crew { id: string; names: string[]; engine: string; reach: string; work: string[]; state: "working" | "asked" | "quiet" | "ready" | "unseen"; line: string }
@@ -87,7 +88,7 @@ export function crewOf(runs: Run[], held: { engine: string; number: number }[], 
     }
     // Gemini and Antigravity share an engine label; the label is Antigravity's (docs/delegation.md: code goes there).
     const has = r.work?.includes("code") || !records.some((o) => o !== r && o.engine === r.engine && o.work?.includes("code")) ? held.filter((h) => h.engine === r.engine) : [];
-    const seat = seats.find((s) => s.id === r.engine && !(r.reach === "poll"));
+    const seat = seats.find((s) => s.id === r.engine && r.reach !== "poll" && r.reach !== "api");
     const said = seat ? seat.line.replace(/^\w+: /, "").replace(/^./, (c) => c.toUpperCase()) : "Harbor can't see its side";
     if (seat && !seat.ok) return { ...base, state: "quiet", line: said };
     if (has.length) return { ...base, state: "asked", line: `Has ${has.map((h) => `#${h.number}`).join(", ")}. Harbor sees it when the patch comes back` };
