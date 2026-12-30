@@ -776,3 +776,42 @@ describe("the harbor at the top of the Bridge (runway 297)", () => {
     assert.match(html, /<canvas[^>]*aria-hidden="true"/);
   });
 });
+
+describe("Builds board stage labels and blocked questions (runway 90, part 2)", () => {
+  test("review cards show the real stage label as text beside the colour, and broken stages say stage unknown", () => {
+    const base = { id: "H-1", lane: "engine", repo: "o/harbor-edge", pull: { pr: 42, checks: "success" } };
+    for (const label of ["Working", "Watching 1/3", "Watching 2/3", "Ready for review"]) {
+      assert.ok(buildMeta({ ...base, stage: { kind: "watching", label } }, "review").includes(label));
+    }
+    const broken = buildMeta({ ...base, stage: { kind: "unknown", label: "stage unknown" } }, "review");
+    assert.ok(broken.includes("stage unknown"));
+    assert.ok(!broken.includes("Working"));
+    const unlabeled = buildMeta({ ...base, stage: { kind: "working" } }, "review");
+    assert.ok(unlabeled.includes("stage unknown"));
+    assert.ok(!unlabeled.includes("Working"));
+    const done = buildMeta({ ...base, stage: { kind: "done", label: "Done", mergedBy: "connor" } }, "shipped");
+    assert.ok(done.includes("merged by connor"));
+    // Missing stage falls back to what the board shows today.
+    assert.deepEqual(buildMeta(base, "review").filter(Boolean), ["H-1", "engine lane", "harbor-edge", "PR #42", "✓ checks"]);
+    const js = readFileSync(new URL("../harbor-app/app.js", import.meta.url), "utf8");
+    assert.match(js, /tag:\s*f \? "Failed" : bk \? "Needs you" : st \? st\.label : x\.priority \|\| "Card"/);
+    assert.match(js, /label: "stage unknown"/);
+  });
+
+  test("blocked cards show the builder's question (clipped to 200 chars), No question written, or private notice", () => {
+    const base = { id: "H-2", lane: "engine", repo: "o/harbor-edge" };
+    assert.ok(buildMeta({ ...base, blocked: { reason: "blocked", question: "Which repo?" } }, "building").includes("Which repo?"));
+    const longQ = "q".repeat(250);
+    const longMeta = buildMeta({ ...base, blocked: { reason: "blocked", question: longQ } }, "building").filter(Boolean);
+    assert.ok(longMeta.includes("q".repeat(200)));
+    assert.ok(!longMeta.some((p) => p.length > 200));
+    assert.ok(buildMeta({ ...base, blocked: { reason: "blocked", question: null } }, "building").includes("No question written"));
+    assert.ok(buildMeta({ ...base, blocked: { reason: "blocked", question: "   " } }, "building").includes("No question written"));
+    const privMeta = buildMeta({ ...base, blocked: { reason: "blocked", private: true, question: "should not appear" } }, "building");
+    assert.ok(privMeta.includes("builder stopped: blocked · open its Space"));
+    assert.ok(!privMeta.some((p) => p.includes("should not appear")));
+    const reviewBlocked = buildMeta({ ...base, pull: { pr: 7 }, stage: { kind: "blocked", label: "Blocked", question: null } }, "review");
+    assert.ok(reviewBlocked.includes("Blocked"));
+    assert.ok(reviewBlocked.includes("No question written"));
+  });
+});

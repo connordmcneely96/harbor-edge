@@ -110,6 +110,7 @@ import {
   stoppedAtClaims, stoppedAtPlan, stoppedAtTaggedTasks, taggedSnapshotFromRound,
   type EngineId, type Lane as AutopilotLane, type MergedPlan, type PlanningRound,
 } from "./sprint-autopilot";
+import { NO_QUESTION, PRIVATE_BLOCKED_LABEL, claimBlockedAlert, clipQuestion, extractBlockedQuestion, questionKey, readBoardStage, readStageRow, recordStageBlock, recordStageCheck, recordStageMerged, recordStageUnblock } from "./stage-store";
 
 const INSTANCE = "harbor-primary";
 const DEFAULT_GEMINI_MODEL = "gemini-3.8-flash";
@@ -2618,13 +2619,22 @@ export class IntakeBrain extends DurableObject<Env> {
         if (verdict?.state === "failed" || verdict?.state === "blocked") {
           if (verdict.state === "failed") tally.failed++;
           if (prev?.state === verdict.state && prev.at === verdict.at) continue;
+          if (verdict.state === "blocked") {
+            let fresh: { state?: string; at?: string } | null = null; // the webhook may have told it while the comments were read
+            try { fresh = JSON.parse(String(sql("SELECT build FROM items WHERE id = ?", r.id)[0]?.build ?? "null")) as { state?: string; at?: string } | null; } catch { /* unreadable: told again */ }
+            if ((fresh as { state?: string } | null)?.state === "blocked" && (fresh as { at?: string } | null)?.at === verdict.at) continue;
+            tally.fixed++;
+            freed = true; // a blocked build isn't running, so it no longer holds its lane (openInLane)
+            await this.builderBlocked(r, repo, verdict, String(issue.html_url ?? ""), Array.isArray(comments) ? comments : [], pr?.number);
+            continue;
+          }
           sql("UPDATE items SET build = ? WHERE id = ?", JSON.stringify({ state: verdict.state, at: verdict.at, job: verdict.job, after: verdict.after, reason: verdict.reason ?? null, issue: issue.html_url ?? null }), r.id);
           tally.fixed++;
           freed = true; // a failed or blocked build isn't running, so it no longer holds its lane (openInLane)
-          if (verdict.state === "failed") await this.builderFailed(r, repo, verdict, String(issue.html_url ?? ""));
-          else await this.builderBlocked(r, repo, verdict, String(issue.html_url ?? ""));
+          await this.builderFailed(r, repo, verdict, String(issue.html_url ?? ""));
         } else if (prev) {
           sql("UPDATE items SET build = NULL WHERE id = ?", r.id);
+          this.unblockStage(r.id, repo);
           tally.fixed++;
         }
       } catch (err) {
@@ -2692,11 +2702,18 @@ export class IntakeBrain extends DurableObject<Env> {
   }
 
   /** A builder that stopped as `blocked` (or finished without a PR): one thread line and one ping, then it waits for a person. */
-  private async builderBlocked(item: Record<string, unknown>, repo: string, v: NonNullable<BuilderVerdict>, issueUrl: string): Promise<void> {
-    const tid = shortId(String(item.id));
+  private async builderBlocked(item: Record<string, unknown>, repo: string, v: NonNullable<BuilderVerdict>, issueUrl: string, comments: BuilderComment[], pr?: number): Promise<void> {
+    const db = this.ctx.storage.sql, tid = shortId(String(item.id)), priv = !!item.origin_space, short = repo.split("/")[1];
+    // Runway 90: the builder's own question. A private card's is asked in its own Space and kept nowhere else.
+    const question = extractBlockedQuestion(comments, v.at), said = question || NO_QUESTION;
+    const first = claimBlockedAlert(db, String(item.id), question ? questionKey(question) : "none", Date.now());
+    db.exec("UPDATE items SET build = ? WHERE id = ?", JSON.stringify({ state: v.state, at: v.at, job: v.job, after: v.after, reason: v.reason ?? null, issue: issueUrl || null, question: priv ? null : question || null }), item.id);
+    const open = pr ?? (Number(db.exec("SELECT pr FROM pulls WHERE item_id = ? AND repo = ? AND state = 'open' ORDER BY updated_at DESC LIMIT 1", item.id, repo).toArray()[0]?.pr ?? 0) || null);
+    if (open) recordStageBlock(db, repo, open, priv ? PRIVATE_BLOCKED_LABEL : said, Date.now());
     const why = v.reason === "no_pr" ? "finished without opening a PR" : v.reason === "budget_exhausted" ? "stopped: budget used up" : "stopped as blocked";
-    if (item.space_id && item.root_id) await this.say(String(item.space_id), String(item.root_id), `⏸ The builder ${why} (${repo.split("/")[1]} [#${item.issue}](${issueUrl})). Its note says what it needs. Read it, then comment \`@claude\` on the issue to retry, or close the issue. · ID \`${tid}\``).catch(() => {});
-    await this.alert({ level: "high", title: `Build needs you: ${tid}`, body: `${String(item.title ?? "A Harbor build")} in ${repo.split("/")[1]}: the builder ${why}.`, url: issueUrl || v.job || undefined }).catch(() => []);
+    const here = !priv || String(item.space_id ?? "") === String(item.origin_space);
+    if (item.space_id && item.root_id) await this.say(String(item.space_id), String(item.root_id), `⏸ The builder ${why} (${short} [#${item.issue}](${issueUrl})).${here ? ` ${question ? `Question: ${cell(question)}` : `${NO_QUESTION}.`}` : ""} Read its note, then comment \`@claude\` on the issue to retry, or close the issue. · ID \`${tid}\``).catch(() => {});
+    if (first) await this.alert({ level: "high", title: `Build needs you: ${tid}`, body: priv ? `A private build in ${short}: the builder ${why}. Open its Space.` : `${String(item.title ?? "A Harbor build")} in ${short}: the builder ${why}. ${said}`, url: priv ? undefined : issueUrl || v.job || undefined }).catch(() => []);
   }
 
   /**
@@ -2953,18 +2970,25 @@ export class IntakeBrain extends DurableObject<Env> {
    */
   private buildsBoard(q: (sql: string, ...a: unknown[]) => Record<string, unknown>[], item: (r: Record<string, unknown>) => { id: string } & Record<string, unknown>) {
     const week = Date.now() - 7 * 86_400_000;
-    const pr = (id: unknown) => {
-      const p = q("SELECT pr, url, state, checks, repo, updated_at FROM pulls WHERE item_id = ? ORDER BY CASE state WHEN 'merged' THEN 0 WHEN 'open' THEN 1 ELSE 2 END, updated_at DESC LIMIT 1", id)[0];
-      return p ? { pr: Number(p.pr), url: String(p.url), state: String(p.state), checks: checkWord(String(p.checks || "")), at: Number(p.updated_at) || null } : null;
-    };
-    const build = (r: Record<string, unknown>) => { try { return r.build ? (JSON.parse(String(r.build)) as { state: string; job?: string | null; after?: string | null; at?: string; reason?: string | null; issue?: string | null }) : null; } catch { return null; } };
+    const prRow = (id: unknown) => q("SELECT pr, url, state, checks, repo, updated_at FROM pulls WHERE item_id = ? ORDER BY CASE state WHEN 'merged' THEN 0 WHEN 'open' THEN 1 ELSE 2 END, updated_at DESC LIMIT 1", id)[0];
+    const build = (r: Record<string, unknown>) => { try { return r.build ? (JSON.parse(String(r.build)) as { state: string; job?: string | null; after?: string | null; at?: string; reason?: string | null; issue?: string | null; question?: string | null }) : null; } catch { return null; } };
     const card = (r: Record<string, unknown>) => {
       const b = build(r);
+      const repo = String(r.issue_repo || r.target_repo || this.repo());
+      const p = prRow(r.id);
+      const pull = p ? { pr: Number(p.pr), url: String(p.url), state: String(p.state), checks: checkWord(String(p.checks || "")), at: Number(p.updated_at) || null } : null;
+      const isPrivate = Boolean(r.origin_space);
+      const stage = p ? readBoardStage(this.ctx.storage.sql, String(p.repo ?? repo), Number(p.pr), isPrivate) : null;
       return {
-        ...item(r), repo: String(r.issue_repo || r.target_repo || this.repo()), pull: pr(r.id),
+        ...item(r), repo, pull, stage,
         failed: b?.state === "failed" ? { job: b.job ?? null, after: b.after ?? null, at: b.at ?? null } : null,
         // 8 Nov: the builder stopped and needs a person (H-7D6VKE showed as building with nothing running).
-        blocked: b?.state === "blocked" ? { reason: b.reason ?? "blocked", job: b.job ?? null, at: b.at ?? null } : null,
+        blocked: b?.state === "blocked" ? {
+          reason: b.reason ?? "blocked",
+          job: b.job ?? null,
+          at: b.at ?? null,
+          ...(isPrivate ? { private: true, question: null } : { question: typeof b.question === "string" && b.question.trim() ? clipQuestion(b.question) : null }),
+        } : null,
         closed: b?.state === "closed",
       };
     };
@@ -3945,6 +3969,7 @@ export class IntakeBrain extends DurableObject<Env> {
         const state = pr.merged ? "merged" : "closed";
         this.ctx.storage.sql.exec("INSERT OR REPLACE INTO pulls (repo, pr, item_id, url, state, checks, head, updated_at) VALUES (?,?,?,?,?,COALESCE((SELECT checks FROM pulls WHERE repo = ? AND pr = ?), ''),?,?)", repo, pr.number, item.id, pr.html_url, state, repo, pr.number, pr.head?.sha ?? "", Date.now());
         this.traceEvent(String(item.id), pr.merged ? "merged" : "closed", `${repo}#${pr.number}`);
+        if (pr.merged) recordStageMerged(this.ctx.storage.sql, repo, pr.number, (payload.pull_request as { merged_by?: { login?: string } }).merged_by?.login ?? "", Date.now()); // 90: Done carries the person's name
         if (!pr.merged) await this.droppedMiss(item, repo, pr, payload.pull_request as { closed_at?: string }); // runway 77
         await tell(item, pr.merged ? `✅ ${link} merged.` : `✗ ${link} closed without merging.`);
         // A person merged it, and this webhook is the read-back: that is the evidence for "done".
@@ -3957,11 +3982,12 @@ export class IntakeBrain extends DurableObject<Env> {
     }
 
     if (event === "check_suite" && payload.action === "completed") {
-      const suite = payload.check_suite as { conclusion?: string; head_sha?: string; app?: { slug?: string }; pull_requests?: { number: number }[] };
+      const suite = payload.check_suite as { id?: number | string; conclusion?: string; head_sha?: string; app?: { slug?: string }; pull_requests?: { number: number }[] };
       if (suite.app?.slug !== "github-actions") return "other app";
       for (const ref of suite.pull_requests ?? []) {
         const row = this.ctx.storage.sql.exec("SELECT * FROM pulls WHERE repo = ? AND pr = ?", repo, ref.number).toArray()[0];
         if (!row) continue;
+        if (recordStageCheck(this.ctx.storage.sql, { repo, pr: ref.number, headSha: suite.head_sha ?? "", runId: suite.id ?? null, conclusion: suite.conclusion, now: Date.now() }).changed) this.bridgeCache = null; // 90
         const mark = `${suite.head_sha}:${suite.conclusion}`;
         if (row.checks === mark) continue; // one line per commit and result
         this.ctx.storage.sql.exec("UPDATE pulls SET checks = ?, head = ?, updated_at = ? WHERE repo = ? AND pr = ?", mark, suite.head_sha ?? "", Date.now(), repo, ref.number);
@@ -4003,11 +4029,12 @@ export class IntakeBrain extends DurableObject<Env> {
       if (!item || !v) return "not a builder verdict";
       if (v.state === "failed" || v.state === "blocked") {
         if (v.state === "failed" && await this.retryBuild(item, repo, v, issue.labels)) { this.bridgeCache = null; return "retried"; }
-        this.ctx.storage.sql.exec("UPDATE items SET build = ? WHERE id = ?", JSON.stringify({ state: v.state, at: v.at, job: v.job, after: v.after, reason: v.reason ?? null, issue: issue.html_url }), item.id);
-        if (v.state === "failed") await this.builderFailed(item, repo, v, issue.html_url);
-        else await this.builderBlocked(item, repo, v, issue.html_url);
+        if (v.state === "failed") {
+          this.ctx.storage.sql.exec("UPDATE items SET build = ? WHERE id = ?", JSON.stringify({ state: v.state, at: v.at, job: v.job, after: v.after, reason: v.reason ?? null, issue: issue.html_url }), item.id);
+          await this.builderFailed(item, repo, v, issue.html_url);
+        } else await this.builderBlocked(item, repo, v, issue.html_url, [payload.comment as BuilderComment]);
         await this.dispatchQueued([]); // it isn't running, so its lane slot is free
-      } else this.ctx.storage.sql.exec("UPDATE items SET build = NULL WHERE id = ?", item.id);
+      } else { this.ctx.storage.sql.exec("UPDATE items SET build = NULL WHERE id = ?", item.id); this.unblockStage(item.id, repo); }
       this.bridgeCache = null;
       return "ok";
     }
@@ -4148,6 +4175,7 @@ export class IntakeBrain extends DurableObject<Env> {
         const merged = !!p.merged_at;
         recordAttempt(sql, { key: `pr:${repo.toLowerCase()}#${p.number}`, repo, issue: m, agent: agentOfPull(p.head?.ref, labels.get(m)), at: Date.parse(String(merged ? p.merged_at : p.closed_at)), outcome: merged ? "worked" : "failed", why: merged ? `pull request ${p.number} merged` : `pull request ${p.number} closed without merging` });
       }
+      await this.rereadStages(repo, all);
       for (const p of all.filter((x) => x.state === "open").slice(0, 20)) await this.guardPull(repo, p as { number: number; head?: { sha?: string } });
       for (const p of all.filter((x) => x.state === "closed")) await this.ctx.storage.delete(`guard:${repo.toLowerCase()}#${p.number}`);
       await this.creditPulls(repo, all);
@@ -4161,6 +4189,26 @@ export class IntakeBrain extends DurableObject<Env> {
     } catch (err) {
       console.error(JSON.stringify({ msg: "task sweep failed", error: String(err).slice(0, 200) }));
     }
+  }
+
+  /**
+   * Runway 90: a card reaches "Ready for review" after three clean looks. CI runs once per commit, so the second and third are Harbor
+   * reading the same commit's checks again, at least ten minutes apart (src/stage-store.ts). Only cards being watched, ten a sweep.
+   */
+  private async rereadStages(repo: string, all: Array<Record<string, any>>): Promise<void> {
+    for (const p of all.filter((x) => x.state === "open" && x.head?.sha)) {
+      const row = readStageRow(this.ctx.storage.sql, repo.toLowerCase(), Number(p.number));
+      if (row.status !== "ok" || row.stage.kind !== "watching" || row.headSha !== p.head.sha) continue;
+      const got = (await this.gh("GET", `/repos/${repo}/commits/${p.head.sha}/check-runs?per_page=100`).catch(() => null)) as { check_runs?: { conclusion?: string | null; app?: { slug?: string } }[] } | null;
+      const runs = (got?.check_runs ?? []).filter((r) => r.app?.slug === "github-actions");
+      if (!runs.length || runs.some((r) => !r.conclusion)) continue; // unread, or still running: not a look
+      const clean = runs.every((r) => ["success", "skipped", "neutral"].includes(String(r.conclusion)));
+      if (recordStageCheck(this.ctx.storage.sql, { repo, pr: Number(p.number), headSha: p.head.sha, conclusion: clean ? "success" : "failure", source: "reread", now: Date.now() }).changed) this.bridgeCache = null;
+    }
+  }
+  /** The builder is at it again: its pull request, if it had one, starts over at Working. */
+  private unblockStage(itemId: unknown, repo: string): void {
+    for (const p of this.ctx.storage.sql.exec("SELECT pr FROM pulls WHERE item_id = ? AND repo = ? AND state = 'open'", itemId, repo).toArray()) recordStageUnblock(this.ctx.storage.sql, repo, Number(p.pr), Date.now());
   }
 
   /** #251: an issue closed as completed with no pull request and no comment saying what was done raises "no record" (once). */

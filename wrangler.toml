@@ -116,7 +116,7 @@ CF_ACCOUNT_ID = "__CF_ACCOUNT_ID__"
 #   GEMINI_API_KEY          use Gemini instead of Workers AI for the agent; required for intake
 #   GITHUB_WEBHOOK_SECRET   shared secret for the build repo's webhook to /_github/hook (status back to Rowboat)
 #   CF_AIG_TOKEN            AI Gateway token, so Gemini (public text only) also goes through the gateway (optional)
-#   INTAKE_GH_TOKEN         fine-grained GitHub token (contents + issues on the repo) for intake
+#   INTAKE_GH_TOKEN         fine-grained GitHub token (contents, issues + pull requests: read and write) for intake
 #   X_CLIENT_SECRET         X app's OAuth 2.0 client secret (only for a confidential X app)
 #   GOOGLE_SA_JSON          Google service account key JSON, to append to the NotebookLM Doc
 #   ORBIT_APP_KEY / ORBIT_DATABASE_URL       639F: Orbit's key (base64 of 32 random bytes) and its own Neon database
