@@ -3642,6 +3642,7 @@ import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Qui
 import { qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
 import { KEY_FIX, ensureOutbox, keyRefused, logWrite, once, outboxLine, outcomeOf, unsettled } from "./outbox";
 import { claimLine, forJudging } from "./claims";
+import { redText, whyRed, type Job, type Why } from "./red";
 import { answeredText, fixComment, strayed, lookFirst, notesProblem, type FixNote } from "./fix";
 import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
 import { ensureHealth, KEEP_MS as HEALTH_KEEP_MS, lookDue, ROLLBACK_PATH, ROWS_MAX, verdict, type Hit } from "./health";
@@ -5452,6 +5453,8 @@ export class IntakeBrain extends DurableObject<Env> {
       "- `continue` — not done, within limits",
       "- `blocked` — needs information or approval: Connor",
       "- `budget_exhausted` — a limit above was hit",
+      "- A tool, an install, the network or a service that is down is not a failed fix: end as `blocked`, name the step that stopped, and leave the code alone",
+      "- The criteria are requirements. Anything else here about how it works today is a working guess: check it first, and say so if it is wrong",
       "",
       "## Out of scope",
       ...(home
@@ -7091,6 +7094,17 @@ export class IntakeBrain extends DurableObject<Env> {
       return { status: 502, ok: false, text: sent ? "Harbor lost GitHub's answer. Look at the pull request on GitHub before you send it again." : "GitHub didn't answer. Nothing was sent, and your notes are kept." };
     } finally { this.fixing.delete(key); }
   }
+  /** Runway 91: the failed jobs on a commit, read from GitHub. Anything unreadable is "unread", never a guess. */
+  private async whyRed(repo: string, pr: number, sha: string): Promise<Why> {
+    try {
+      const runs = ((await this.gh("GET", `/repos/${repo}/commits/${sha}/check-runs?per_page=100`)) as { check_runs?: { id: number; conclusion?: string | null; app?: { slug?: string } }[] }).check_runs ?? [];
+      const bad = runs.filter((r) => r.app?.slug === "github-actions" && r.conclusion && !["success", "skipped", "neutral"].includes(r.conclusion)).slice(0, 6);
+      const jobs = await Promise.all(bad.map((r) => this.gh("GET", `/repos/${repo}/actions/jobs/${r.id}`) as Promise<Job>)); // a check run made by Actions has its job's number
+      const files = (await this.gh("GET", `/repos/${repo}/pulls/${pr}/files?per_page=100`).catch(() => null)) as PullFile[] | null;
+      return whyRed(jobs, files && files.length < 100 ? files.map((f) => f.filename) : null);
+    } catch { return { cause: "unread", where: "" }; }
+  }
+
   /** A new commit landed on a pull request with notes out: tell the person who sent them, once. */
   private async fixAnswered(repo: string, pr: number, sha: string): Promise<void> {
     const r = this.ctx.storage.sql.exec("SELECT sha, member, n, told, paths FROM fixes WHERE repo = ? AND pr = ?", repo.toLowerCase(), pr).toArray()[0];
@@ -7431,10 +7445,11 @@ export class IntakeBrain extends DurableObject<Env> {
         this.ctx.storage.sql.exec("UPDATE pulls SET checks = ?, head = ?, updated_at = ? WHERE repo = ? AND pr = ?", mark, suite.head_sha ?? "", Date.now(), repo, ref.number);
         const item = this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ?", row.item_id).toArray()[0];
         const ok = suite.conclusion === "success";
-        await tell(item, `${ok ? "🟢 Checks passed" : `🔴 Checks ${suite.conclusion ?? "failed"}`} on [PR #${ref.number}](${row.url})${ok ? " — ready for review." : " — the builder or a person needs to look."}`);
+        const why = ok ? null : await this.whyRed(repo, ref.number, String(suite.head_sha ?? ""));
+        await tell(item, `${ok ? "🟢 Checks passed" : `🔴 Checks ${suite.conclusion ?? "failed"}`} on [PR #${ref.number}](${row.url})${ok ? " — ready for review." : ` — ${redText(why!)}`}`);
         await this.alert(ok
           ? { level: "high", title: `PR #${ref.number} ready for review`, body: `${String(item?.title ?? "A Harbor build")} passed its checks in ${repo.split("/")[1]}.`, url: String(row.url) }
-          : { level: "high", title: `Build checks ${suite.conclusion ?? "failed"}: PR #${ref.number}`, body: `${String(item?.title ?? "A Harbor build")} in ${repo.split("/")[1]} needs a look.`, url: String(row.url) });
+          : { level: "high", title: why!.cause === "environment" ? `The check machine failed: PR #${ref.number}` : `Build checks ${suite.conclusion ?? "failed"}: PR #${ref.number}`, body: `${String(item?.title ?? "A Harbor build")} in ${repo.split("/")[1]}: ${redText(why!)}`, url: String(row.url) });
       }
       return "ok";
     }
@@ -11810,176 +11825,6 @@ export function comment(list: Finding[], cut = false): string {
 }
 HARBOR_EOF
 
-cat > src/explain.ts <<'HARBOR_EOF'
-// Failure drill (runway 103, #301): explain one card from Harbor's own records.
-//
-// explain(sql, ref) reads what Harbor already stores for one card or repo#number: the write log and effects
-// (src/outbox.ts), attempts (src/attempts.ts), the trace (src/trace.ts), the inbox (src/inbox.ts) and task flags
-// (src/task-flags.ts). It gives at most eight plain lines, oldest first: when, what was tried, how it ended.
-// "No answer" is never shown as "failed". What no record holds is "not on record". Only the short reason already
-// stored is shown, never a message, a note or an error body. Pure code plus read-only SQL: no model, no table, no write.
-
-import { trackerId, parseTrackerId } from "./sprints";
-import { scrub } from "./attempts";
-
-export interface ExplainSql { exec(query: string, ...bindings: unknown[]): { toArray(): Record<string, unknown>[] } }
-
-export const LINES_MAX = 8;
-export const NOT_ON_RECORD = "not on record";
-
-interface Line { at: number; text: string; open?: string }
-interface Card { id: string; tid: string; issue: number | null; repo: string | null; space: string | null; origin: string | null; private: boolean }
-
-const read = (sql: ExplainSql, q: string, ...b: unknown[]): Array<Record<string, unknown>> => { try { return sql.exec(q, ...b).toArray(); } catch { return []; } };
-const lc = (s: unknown) => String(s ?? "").toLowerCase();
-const when = (at: number) => { const d = new Date(at); return Number.isFinite(at) && at > 0 && !Number.isNaN(d.getTime()) ? `${d.toISOString().slice(0, 10)} ${d.toISOString().slice(11, 16)} UTC` : "time not on record"; };
-const plain = (s: unknown, max = 60) => scrub(s, max).replace(/\s+/g, " ").trim();
-
-function cardOf(r: Record<string, unknown>): Card {
-  const id = String(r.id);
-  const origin = r.origin_space ? String(r.origin_space) : null;
-  return { id, tid: trackerId(id), issue: r.issue == null ? null : Number(r.issue), repo: r.issue_repo ? lc(r.issue_repo) : r.target_repo ? lc(r.target_repo) : null, space: r.space_id ? String(r.space_id) : null, origin, private: !!origin };
-}
-
-/** Find the card or repo#number a ref names. */
-export function resolveRef(sql: ExplainSql, ref: unknown, defaultRepo = ""): { card: Card | null; repo: string | null; issue: number | null } {
-  const s = String(ref ?? "").replace(/`/g, "").trim();
-  if (!s) return { card: null, repo: null, issue: null };
-  const items = read(sql, "SELECT id, issue, issue_repo, target_repo, space_id, origin_space FROM items");
-  const tid = parseTrackerId(s);
-  if (tid) {
-    const hits = items.filter((r) => trackerId(String(r.id)) === tid);
-    if (hits.length === 1) { const c = cardOf(hits[0]!); return { card: c, repo: c.repo, issue: c.issue }; }
-    return { card: null, repo: null, issue: null };
-  }
-  const exact = items.find((r) => String(r.id) === s);
-  if (exact) { const c = cardOf(exact); return { card: c, repo: c.repo, issue: c.issue }; }
-  const rn = s.match(/^(?:([\w.-]+\/[\w.-]+))?#(\d+)$/);
-  if (rn) {
-    const repo = rn[1] ? lc(rn[1]) : null, n = Number(rn[2]);
-    const hits = items.filter((r) => Number(r.issue) === n && (!repo || lc(r.issue_repo ?? r.target_repo) === repo));
-    if (hits.length === 1) { const c = cardOf(hits[0]!); return { card: c, repo: c.repo ?? repo, issue: n }; }
-    if (hits.length > 1) return { card: null, repo: null, issue: null };
-    return { card: null, repo: repo ?? (defaultRepo ? lc(defaultRepo) : null), issue: n };
-  }
-  return { card: null, repo: null, issue: null };
-}
-
-const END: Record<string, string> = { confirmed: "worked", refused: "refused by GitHub", unknown: "no answer", submitted: "no answer yet" };
-
-/** The explanation lines for one ref, as text. `space` is the Space the question was asked in (for a private card). */
-export function explain(sql: ExplainSql, ref: unknown, opts: { space?: string | null; defaultRepo?: string } = {}): string {
-  const found = resolveRef(sql, ref, opts.defaultRepo ?? "");
-  const missing = `Nothing found for that ID. ${NOT_ON_RECORD}.`;
-  if (!found.card && found.issue == null) return missing;
-  const card = found.card;
-  // Fail closed: only the private Space the card came from may see it. A missing or unreadable Space is outside.
-  let asked: unknown = null;
-  try { asked = opts.space; } catch { return missing; }
-  const inside = (origin: unknown) => typeof asked === "string" && asked.trim() !== "" && asked === String(origin);
-  if (card?.private && !inside(card.origin)) return missing;
-  // If the cards can't be read, their privacy is unknown. The same issue may also belong to a private sibling.
-  let all: Array<Record<string, unknown>>;
-  try { all = sql.exec("SELECT issue, issue_repo, target_repo, origin_space FROM items").toArray(); }
-  catch {
-    const exists = read(sql, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'items'").length > 0;
-    if (exists || card) return missing;
-    all = [];
-  }
-  if (found.issue != null) {
-    for (const r of all) {
-      if (!r.origin_space || Number(r.issue) !== found.issue) continue;
-      const rr = lc(r.issue_repo ?? r.target_repo);
-      if ((!found.repo || !rr || rr === found.repo) && !inside(r.origin_space)) return missing;
-    }
-    // A private flag with no card to name its Space: nothing identifies the owner.
-    const flags = read(sql, "SELECT repo, private FROM task_flags WHERE issue = ? AND private = 1", found.issue);
-    for (const f of flags) {
-      if (found.repo && lc(f.repo) !== found.repo) continue;
-      const owners = all.filter((r) => r.origin_space && Number(r.issue) === found.issue && (!found.repo || !lc(r.issue_repo ?? r.target_repo) || lc(r.issue_repo ?? r.target_repo) === found.repo));
-      if (!owners.length || owners.some((r) => !inside(r.origin_space))) return missing;
-    }
-  }
-  const lines: Line[] = [];
-  const repo = found.repo, issue = found.issue;
-  const keys = new Set<string>();
-  if (card) { keys.add(`issue:${card.id}`); }
-  const targets = new Set<string>();
-  if (repo && issue) targets.add(`${repo}#${issue}`);
-
-  // Trace: card posted, issue filed, PR opened, merged, closed, deploy.
-  if (card) for (const t of read(sql, "SELECT stage, ref, at FROM trace_events WHERE tid = ?", card.tid)) {
-    const stage = String(t.stage);
-    const what = ({ card: "card posted", model: "model call", issue: "build issue filed", pr: "pull request opened", merged: "pull request merged", closed: "pull request closed", deploy: "deployed" } as Record<string, string>)[stage] ?? plain(stage, 30);
-    lines.push({ at: Number(t.at), text: `${what}: done` });
-    const m = lc(t.ref).match(/^([\w.-]+\/[\w.-]+)#(\d+)$/);
-    if (m && stage === "issue") targets.add(`${m[1]}#${m[2]}`);
-  }
-
-  // The trace says when the build issue was filed. A filing whose answer was lost, and that the trace later shows filed,
-  // turned out to have worked: promote() finds the issue already there and never updates the effect row.
-  const filedAt = card ? read(sql, "SELECT MIN(at) AS at FROM trace_events WHERE tid = ? AND stage = 'issue'", card.tid)[0]?.at : null;
-
-  // Effects: named writes (filing a build issue) and the plain write log.
-  for (const e of read(sql, "SELECT key, kind, target, state, ref, tries, at FROM effects")) {
-    const key = String(e.key), target = lc(e.target);
-    const mine = (card && [...keys].some((k) => key === k || key.endsWith(`:${card.id}`))) || [...targets].some((t) => target === t);
-    if (!mine) continue;
-    const state = String(e.state), tries = Number(e.tries) || 1;
-    const named = !key.startsWith("w:");
-    const what = named ? plain(e.kind, 40) : `write to GitHub (${plain(e.kind, 40)})`;
-    let end = END[state] ?? NOT_ON_RECORD;
-    if (named && state === "confirmed" && tries > 1) end = `worked on try ${tries}; an earlier try had no answer`;
-    const ref2 = named && e.ref ? ` (${plain(e.ref, 30)})` : "";
-    const lost = state === "unknown" || state === "submitted";
-    const laterFiled = named && lost && filedAt != null && Number(filedAt) >= Number(e.at);
-    if (laterFiled) end = "no answer at first; later found filed, so it worked";
-    const open = lost && !laterFiled ? `${what} has ${end}; still open` : state === "refused" ? `${what} was refused; still open` : undefined;
-    lines.push({ at: Number(e.at), text: `${what}: ${end}${ref2}`, open });
-  }
-
-  // Attempts on the build issue.
-  if (issue) for (const a of read(sql, "SELECT repo, agent, at, outcome, why FROM attempts WHERE issue = ?", issue)) {
-    if (repo && lc(a.repo) !== repo) continue;
-    const o = String(a.outcome);
-    const end = o === "worked" ? "worked" : o === "failed" ? "failed" : o === "blocked" ? "blocked" : NOT_ON_RECORD;
-    const why = plain(a.why, 80);
-    lines.push({ at: Number(a.at), text: `try by ${plain(a.agent, 24) || NOT_ON_RECORD}: ${end}${why ? ` (${why})` : ""}`, open: o === "failed" || o === "blocked" ? `a try by ${plain(a.agent, 24)} ended ${end}` : undefined });
-  }
-
-  // Inbox: the train hand-off for this issue.
-  if (issue) for (const r of read(sql, "SELECT kind, key, state, attempts, created_at, done_at FROM inbox")) {
-    const key = lc(r.key);
-    const m = key.match(/^train:([\w.-]+\/[\w.-]+)#(\d+)$/);
-    if (!m || Number(m[2]) !== issue || (repo && m[1] !== repo)) continue;
-    const state = String(r.state), n = Number(r.attempts) || 0;
-    lines.push({ at: Number(r.created_at), text: "hand-off filed in the inbox: queued" });
-    if (state === "done") lines.push({ at: Number(r.done_at) || Number(r.created_at), text: "hand-off posted: worked" });
-    else if (state === "failed") lines.push({ at: Number(r.done_at) || Number(r.created_at), text: `hand-off post: failed after ${n} ${n === 1 ? "try" : "tries"}`, open: "the hand-off was filed but not posted; still open" });
-    else lines.push({ at: Number(r.created_at), text: `hand-off post: not done yet${n ? ` (${n} ${n === 1 ? "try" : "tries"})` : ""}`, open: "the hand-off was filed but not posted yet; still open" });
-  }
-
-  // Task flags.
-  if (issue) for (const f of read(sql, "SELECT repo, kind, raised_at, closed_at FROM task_flags WHERE issue = ?", issue)) {
-    if (repo && lc(f.repo) !== repo) continue;
-    const kind = plain(String(f.kind).replace(/_/g, " "), 30);
-    lines.push({ at: Number(f.raised_at), text: `flag raised: ${kind}`, open: f.closed_at == null ? `the ${kind} flag is still open` : undefined });
-    if (f.closed_at != null) lines.push({ at: Number(f.closed_at), text: `flag closed: ${kind}` });
-  }
-
-  const head = card ? card.tid : `${repo ?? ""}#${issue}`;
-  if (!lines.length) return `${head}: ${NOT_ON_RECORD}. No records for this card.`;
-  lines.sort((a, b) => a.at - b.at);
-  const open = [...new Set(lines.map((l) => l.open).filter((x): x is string => !!x))];
-  // A later "worked" on the same thing closes it.
-  const stillOpen = open.filter((o) => !(o.includes("has no answer") && lines.some((l) => l.text.includes("worked on try"))));
-  const tail = stillOpen.length ? `Still open: ${stillOpen.join("; ")}.` : "Still open: nothing on record.";
-  const room = LINES_MAX - 2; // the head line and the "Still open" line
-  const kept = lines.length > room ? lines.slice(lines.length - room) : lines;
-  return [`${head}:`, ...kept.map((l) => `${when(l.at)} · ${l.text}`), tail].slice(0, LINES_MAX).join("\n");
-}
-HARBOR_EOF
-
 cat > src/scoreboard.ts <<'HARBOR_EOF'
 // Scoreboard (runway 57, part 2, #286): what each engine merged, reworked and dropped, from what Harbor already stores.
 //
@@ -12160,6 +12005,228 @@ export function scoreboardText(sql: AttemptSql, now = Date.now()): string {
 }
 HARBOR_EOF
 
+cat > src/explain.ts <<'HARBOR_EOF'
+// Failure drill (runway 103, #301): explain one card from Harbor's own records.
+//
+// explain(sql, ref) reads what Harbor already stores for one card or repo#number: the write log and effects
+// (src/outbox.ts), attempts (src/attempts.ts), the trace (src/trace.ts), the inbox (src/inbox.ts) and task flags
+// (src/task-flags.ts). It gives at most eight plain lines, oldest first: when, what was tried, how it ended.
+// "No answer" is never shown as "failed". What no record holds is "not on record". Only the short reason already
+// stored is shown, never a message, a note or an error body. Pure code plus read-only SQL: no model, no table, no write.
+
+import { trackerId, parseTrackerId } from "./sprints";
+import { scrub } from "./attempts";
+
+export interface ExplainSql { exec(query: string, ...bindings: unknown[]): { toArray(): Record<string, unknown>[] } }
+
+export const LINES_MAX = 8;
+export const NOT_ON_RECORD = "not on record";
+
+interface Line { at: number; text: string; open?: string }
+interface Card { id: string; tid: string; issue: number | null; repo: string | null; space: string | null; origin: string | null; private: boolean }
+
+const read = (sql: ExplainSql, q: string, ...b: unknown[]): Array<Record<string, unknown>> => { try { return sql.exec(q, ...b).toArray(); } catch { return []; } };
+const lc = (s: unknown) => String(s ?? "").toLowerCase();
+const when = (at: number) => { const d = new Date(at); return Number.isFinite(at) && at > 0 && !Number.isNaN(d.getTime()) ? `${d.toISOString().slice(0, 10)} ${d.toISOString().slice(11, 16)} UTC` : "time not on record"; };
+const plain = (s: unknown, max = 60) => scrub(s, max).replace(/\s+/g, " ").trim();
+
+function cardOf(r: Record<string, unknown>): Card {
+  const id = String(r.id);
+  const origin = r.origin_space ? String(r.origin_space) : null;
+  return { id, tid: trackerId(id), issue: r.issue == null ? null : Number(r.issue), repo: r.issue_repo ? lc(r.issue_repo) : r.target_repo ? lc(r.target_repo) : null, space: r.space_id ? String(r.space_id) : null, origin, private: !!origin };
+}
+
+/** Find the card or repo#number a ref names. */
+export function resolveRef(sql: ExplainSql, ref: unknown, defaultRepo = ""): { card: Card | null; repo: string | null; issue: number | null } {
+  const s = String(ref ?? "").replace(/`/g, "").trim();
+  if (!s) return { card: null, repo: null, issue: null };
+  const items = read(sql, "SELECT id, issue, issue_repo, target_repo, space_id, origin_space FROM items");
+  const tid = parseTrackerId(s);
+  if (tid) {
+    const hits = items.filter((r) => trackerId(String(r.id)) === tid);
+    if (hits.length === 1) { const c = cardOf(hits[0]!); return { card: c, repo: c.repo, issue: c.issue }; }
+    return { card: null, repo: null, issue: null };
+  }
+  const exact = items.find((r) => String(r.id) === s);
+  if (exact) { const c = cardOf(exact); return { card: c, repo: c.repo, issue: c.issue }; }
+  const rn = s.match(/^(?:([\w.-]+\/[\w.-]+))?#(\d+)$/);
+  if (rn) {
+    const repo = rn[1] ? lc(rn[1]) : null, n = Number(rn[2]);
+    const hits = items.filter((r) => Number(r.issue) === n && (!repo || lc(r.issue_repo ?? r.target_repo) === repo));
+    if (hits.length === 1) { const c = cardOf(hits[0]!); return { card: c, repo: c.repo ?? repo, issue: n }; }
+    if (hits.length > 1) return { card: null, repo: null, issue: null };
+    return { card: null, repo: repo ?? (defaultRepo ? lc(defaultRepo) : null), issue: n };
+  }
+  return { card: null, repo: null, issue: null };
+}
+
+const END: Record<string, string> = { confirmed: "worked", refused: "refused by GitHub", unknown: "no answer", submitted: "no answer yet" };
+
+/** The explanation lines for one ref, as text. `space` is the Space the question was asked in (for a private card). */
+export function explain(sql: ExplainSql, ref: unknown, opts: { space?: string | null; defaultRepo?: string } = {}): string {
+  const found = resolveRef(sql, ref, opts.defaultRepo ?? "");
+  const missing = `Nothing found for that ID. ${NOT_ON_RECORD}.`;
+  if (!found.card && found.issue == null) return missing;
+  const card = found.card;
+  // Fail closed: only the private Space the card came from may see it. A missing or unreadable Space is outside.
+  let asked: unknown = null;
+  try { asked = opts.space; } catch { return missing; }
+  const inside = (origin: unknown) => typeof asked === "string" && asked.trim() !== "" && asked === String(origin);
+  if (card?.private && !inside(card.origin)) return missing;
+  // If the cards can't be read, their privacy is unknown. The same issue may also belong to a private sibling.
+  let all: Array<Record<string, unknown>>;
+  try { all = sql.exec("SELECT issue, issue_repo, target_repo, origin_space FROM items").toArray(); }
+  catch {
+    const exists = read(sql, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'items'").length > 0;
+    if (exists || card) return missing;
+    all = [];
+  }
+  if (found.issue != null) {
+    for (const r of all) {
+      if (!r.origin_space || Number(r.issue) !== found.issue) continue;
+      const rr = lc(r.issue_repo ?? r.target_repo);
+      if ((!found.repo || !rr || rr === found.repo) && !inside(r.origin_space)) return missing;
+    }
+    // A private flag with no card to name its Space: nothing identifies the owner.
+    const flags = read(sql, "SELECT repo, private FROM task_flags WHERE issue = ? AND private = 1", found.issue);
+    for (const f of flags) {
+      if (found.repo && lc(f.repo) !== found.repo) continue;
+      const owners = all.filter((r) => r.origin_space && Number(r.issue) === found.issue && (!found.repo || !lc(r.issue_repo ?? r.target_repo) || lc(r.issue_repo ?? r.target_repo) === found.repo));
+      if (!owners.length || owners.some((r) => !inside(r.origin_space))) return missing;
+    }
+  }
+  const lines: Line[] = [];
+  const repo = found.repo, issue = found.issue;
+  const keys = new Set<string>();
+  if (card) { keys.add(`issue:${card.id}`); }
+  const targets = new Set<string>();
+  if (repo && issue) targets.add(`${repo}#${issue}`);
+
+  // Trace: card posted, issue filed, PR opened, merged, closed, deploy.
+  if (card) for (const t of read(sql, "SELECT stage, ref, at FROM trace_events WHERE tid = ?", card.tid)) {
+    const stage = String(t.stage);
+    const what = ({ card: "card posted", model: "model call", issue: "build issue filed", pr: "pull request opened", merged: "pull request merged", closed: "pull request closed", deploy: "deployed" } as Record<string, string>)[stage] ?? plain(stage, 30);
+    lines.push({ at: Number(t.at), text: `${what}: done` });
+    const m = lc(t.ref).match(/^([\w.-]+\/[\w.-]+)#(\d+)$/);
+    if (m && stage === "issue") targets.add(`${m[1]}#${m[2]}`);
+  }
+
+  // The trace says when the build issue was filed. A filing whose answer was lost, and that the trace later shows filed,
+  // turned out to have worked: promote() finds the issue already there and never updates the effect row.
+  const filedAt = card ? read(sql, "SELECT MIN(at) AS at FROM trace_events WHERE tid = ? AND stage = 'issue'", card.tid)[0]?.at : null;
+
+  // Effects: named writes (filing a build issue) and the plain write log.
+  for (const e of read(sql, "SELECT key, kind, target, state, ref, tries, at FROM effects")) {
+    const key = String(e.key), target = lc(e.target);
+    const mine = (card && [...keys].some((k) => key === k || key.endsWith(`:${card.id}`))) || [...targets].some((t) => target === t);
+    if (!mine) continue;
+    const state = String(e.state), tries = Number(e.tries) || 1;
+    const named = !key.startsWith("w:");
+    const what = named ? plain(e.kind, 40) : `write to GitHub (${plain(e.kind, 40)})`;
+    let end = END[state] ?? NOT_ON_RECORD;
+    if (named && state === "confirmed" && tries > 1) end = `worked on try ${tries}; an earlier try had no answer`;
+    const ref2 = named && e.ref ? ` (${plain(e.ref, 30)})` : "";
+    const lost = state === "unknown" || state === "submitted";
+    const laterFiled = named && lost && filedAt != null && Number(filedAt) >= Number(e.at);
+    if (laterFiled) end = "no answer at first; later found filed, so it worked";
+    const open = lost && !laterFiled ? `${what} has ${end}; still open` : state === "refused" ? `${what} was refused; still open` : undefined;
+    lines.push({ at: Number(e.at), text: `${what}: ${end}${ref2}`, open });
+  }
+
+  // Attempts on the build issue.
+  if (issue) for (const a of read(sql, "SELECT repo, agent, at, outcome, why FROM attempts WHERE issue = ?", issue)) {
+    if (repo && lc(a.repo) !== repo) continue;
+    const o = String(a.outcome);
+    const end = o === "worked" ? "worked" : o === "failed" ? "failed" : o === "blocked" ? "blocked" : NOT_ON_RECORD;
+    const why = plain(a.why, 80);
+    lines.push({ at: Number(a.at), text: `try by ${plain(a.agent, 24) || NOT_ON_RECORD}: ${end}${why ? ` (${why})` : ""}`, open: o === "failed" || o === "blocked" ? `a try by ${plain(a.agent, 24)} ended ${end}` : undefined });
+  }
+
+  // Inbox: the train hand-off for this issue.
+  if (issue) for (const r of read(sql, "SELECT kind, key, state, attempts, created_at, done_at FROM inbox")) {
+    const key = lc(r.key);
+    const m = key.match(/^train:([\w.-]+\/[\w.-]+)#(\d+)$/);
+    if (!m || Number(m[2]) !== issue || (repo && m[1] !== repo)) continue;
+    const state = String(r.state), n = Number(r.attempts) || 0;
+    lines.push({ at: Number(r.created_at), text: "hand-off filed in the inbox: queued" });
+    if (state === "done") lines.push({ at: Number(r.done_at) || Number(r.created_at), text: "hand-off posted: worked" });
+    else if (state === "failed") lines.push({ at: Number(r.done_at) || Number(r.created_at), text: `hand-off post: failed after ${n} ${n === 1 ? "try" : "tries"}`, open: "the hand-off was filed but not posted; still open" });
+    else lines.push({ at: Number(r.created_at), text: `hand-off post: not done yet${n ? ` (${n} ${n === 1 ? "try" : "tries"})` : ""}`, open: "the hand-off was filed but not posted yet; still open" });
+  }
+
+  // Task flags.
+  if (issue) for (const f of read(sql, "SELECT repo, kind, raised_at, closed_at FROM task_flags WHERE issue = ?", issue)) {
+    if (repo && lc(f.repo) !== repo) continue;
+    const kind = plain(String(f.kind).replace(/_/g, " "), 30);
+    lines.push({ at: Number(f.raised_at), text: `flag raised: ${kind}`, open: f.closed_at == null ? `the ${kind} flag is still open` : undefined });
+    if (f.closed_at != null) lines.push({ at: Number(f.closed_at), text: `flag closed: ${kind}` });
+  }
+
+  const head = card ? card.tid : `${repo ?? ""}#${issue}`;
+  if (!lines.length) return `${head}: ${NOT_ON_RECORD}. No records for this card.`;
+  lines.sort((a, b) => a.at - b.at);
+  const open = [...new Set(lines.map((l) => l.open).filter((x): x is string => !!x))];
+  // A later "worked" on the same thing closes it.
+  const stillOpen = open.filter((o) => !(o.includes("has no answer") && lines.some((l) => l.text.includes("worked on try"))));
+  const tail = stillOpen.length ? `Still open: ${stillOpen.join("; ")}.` : "Still open: nothing on record.";
+  const room = LINES_MAX - 2; // the head line and the "Still open" line
+  const kept = lines.length > room ? lines.slice(lines.length - room) : lines;
+  return [`${head}:`, ...kept.map((l) => `${when(l.at)} · ${l.text}`), tail].slice(0, LINES_MAX).join("\n");
+}
+HARBOR_EOF
+
+cat > src/usage-week.ts <<'HARBOR_EOF'
+// What each agent used this week (runway 76, part 1). Pure code, read-only SQL, no model.
+//
+// Per agent, for the last 7 days and the 7 before: runs started, runs that ended in a merged pull request ("worked"),
+// runs that ended with nothing ("failed" or "blocked"). The engine is the one in `attempts` (already corrected from the
+// issue's label), never a branch name. A run whose engine nobody recorded is counted as "unknown", never given to anyone.
+// A run seen in both `attempts` and `hub` counts once. Only counts leave this file: no title, no repo, no reason, so
+// private work is counted and never named. There is no dollar figure: work on a subscription has none on record.
+
+export interface UsageSql {
+  exec(query: string, ...bindings: unknown[]): { toArray(): Record<string, unknown>[] };
+}
+export interface UsageRow { agent: string; runs: number; merged: number; nothing: number; before: number }
+
+export const WEEK_MS = 7 * 86_400_000;
+export const UNKNOWN = "unknown";
+
+const rowsOf = (sql: UsageSql, q: string, ...b: unknown[]): Record<string, unknown>[] => { try { return sql.exec(q, ...b).toArray(); } catch { return []; } };
+const name = (s: unknown): string => String(s ?? "").toLowerCase().replace(/[^a-z0-9_-]+/g, "").slice(0, 24) || UNKNOWN;
+
+export function usageWeek(sql: UsageSql, now = Date.now()): UsageRow[] {
+  if (!Number.isFinite(now)) return [];
+  const from = now - 2 * WEEK_MS, edge = now - WEEK_MS;
+  const by = new Map<string, UsageRow>();
+  const get = (a: string) => { let r = by.get(a); if (!r) by.set(a, (r = { agent: a, runs: 0, merged: 0, nothing: 0, before: 0 })); return r; };
+  // The last 7 days are [now-7d, now]; the 7 before are [now-14d, now-7d). A time in the future is not a run yet.
+  const side = (at: number): "now" | "before" | null => (!Number.isFinite(at) || at > now || at < from ? null : at >= edge ? "now" : "before");
+
+  const covered = new Set<string>(); // repo#issue#side already counted from attempts
+  for (const r of rowsOf(sql, "SELECT repo, issue, agent, at, outcome FROM attempts WHERE at >= ? AND at <= ?", from, now)) {
+    const s = side(Number(r.at)); if (!s) continue;
+    covered.add(`${String(r.repo).toLowerCase()}#${Number(r.issue)}#${s}`);
+    const a = get(name(r.agent));
+    if (s === "before") { a.before++; continue; }
+    a.runs++;
+    if (r.outcome === "worked") a.merged++; else if (r.outcome === "failed" || r.outcome === "blocked") a.nothing++;
+  }
+  // A finished hub job is already in `attempts`, under the task its pull request closes first (a patch carried for #286 closes
+  // #286 and its own #290). Only a job still running is news here; counting both would show one build twice.
+  const seen = new Set<string>();
+  for (const r of rowsOf(sql, "SELECT repo, issue, reported_at AS at FROM hub WHERE reported_at >= ? AND reported_at <= ? AND (state IS NULL OR state NOT IN ('merged','closed'))", from, now)) {
+    const s = side(Number(r.at)); if (!s) continue;
+    const k = `${String(r.repo ?? "").toLowerCase()}#${Number(r.issue)}#${s}`;
+    if (covered.has(k) || seen.has(k)) continue;
+    seen.add(k);
+    const a = get(UNKNOWN); // the hub holds no engine, so nobody is credited
+    if (s === "before") a.before++; else a.runs++;
+  }
+  return [...by.values()].filter((r) => r.runs || r.before).sort((x, y) => (x.agent === UNKNOWN ? 1 : 0) - (y.agent === UNKNOWN ? 1 : 0) || y.runs - x.runs || y.before - x.before || x.agent.localeCompare(y.agent));
+}
+HARBOR_EOF
+
 cat > src/later.ts <<'HARBOR_EOF'
 /**
  * Later and quiet hours (runway 306 / 649X). A snooze is one person's own: it never hides a card from anyone else, and it decides
@@ -12303,6 +12370,50 @@ export async function sendPush(sub: PushSub, text: string, keys: VapidKeys, cont
     }));
     return res.ok ? "sent" : res.status === 404 || res.status === 410 ? "gone" : `failed: HTTP ${res.status}`;
   } catch (err) { return `failed: ${String((err as Error)?.message ?? err).slice(0, 80)}`; }
+}
+HARBOR_EOF
+
+cat > src/red.ts <<'HARBOR_EOF'
+/**
+ * Why a check went red (runway 91 / 641Q): the machine, or the change. A run that stops while it is being set up (checkout, Node,
+ * installing packages, a runner that never started) has not tested anything, so it says nothing about the code. Read from the job's
+ * own step list on GitHub: no model, no guess. When it can't be read, that is what it says.
+ */
+export interface Step { name?: string; conclusion?: string | null }
+export interface Job { name?: string; conclusion?: string | null; steps?: Step[] }
+export type Cause = "environment" | "change" | "unread";
+export interface Why { cause: Cause; where: string }
+
+const SETUP = /^(?:set ?up job|initiali[sz]e containers|(?:pre |run )?actions\/|run (?:npm (?:ci|install)|npx --yes|pip install|apt-get|corepack)\b|(?:install|set ?up)\s|post |complete job)/i;
+/** GitHub's own words for "the runner failed, not a step". */
+const NO_RUN = new Set(["startup_failure", "stale"]);
+/** A change to these can break the install itself, so a failed install is then the change's doing. */
+const INSTALLS = /(^|\/)(package(-lock)?\.json|npm-shrinkwrap\.json|requirements[\w.-]*\.txt|\.nvmrc|\.npmrc)$|^\.github\//;
+const words = (s: unknown) => String(s ?? "").replace(/[`*_<>[\]()@\r\n]/g, "").trim().slice(0, 60);
+
+/** One failed job: where it stopped, and which of the two that means. Null when it didn't fail. */
+export function whyJob(j: Job): Why | null {
+  if (!j.conclusion || ["success", "skipped", "neutral"].includes(j.conclusion)) return null;
+  if (NO_RUN.has(j.conclusion)) return { cause: "environment", where: words(j.name) || "the run" };
+  const step = (j.steps ?? []).find((s) => s.conclusion === "failure" || s.conclusion === "timed_out" || s.conclusion === "cancelled");
+  if (!step) return { cause: "unread", where: words(j.name) };
+  return { cause: SETUP.test(step.name ?? "") ? "environment" : "change", where: words(step.name) };
+}
+/** All failed jobs together. One real failure is enough to blame the change; the machine is only blamed when nothing else failed. */
+export function whyRed(jobs: Job[], files: string[] | null): Why {
+  const all = jobs.map(whyJob).filter((x): x is Why => !!x);
+  const change = all.find((x) => x.cause === "change");
+  if (change) return change;
+  const unread = all.find((x) => x.cause === "unread");
+  if (unread || !all.length) return unread ?? { cause: "unread", where: "" };
+  // The install failed and this change touches what gets installed, or we can't tell: don't call it the machine.
+  if (!files) return { cause: "unread", where: all[0]!.where };
+  return files.some((f) => INSTALLS.test(f)) ? { cause: "change", where: all[0]!.where } : all[0]!;
+}
+export function redText(w: Why): string {
+  if (w.cause === "environment") return `it stopped at "${w.where}", before any test ran. That is the machine, not the change. Run the checks again before anyone fixes code.`;
+  if (w.cause === "change") return `"${w.where}" failed. The builder or a person needs to look.`;
+  return "the builder or a person needs to look.";
 }
 HARBOR_EOF
 
@@ -13327,57 +13438,6 @@ export function stallAlert(i: StallIssue, now: number) {
 
 export function needsHumanAlert(i: StallIssue) {
   return { level: "high" as const, title: `Needs a person: #${i.number}`, body: `${oneLine(i.title)} left the queue. The reason is on the issue. Remove needs-human and add ready to try again.`, url: i.url };
-}
-HARBOR_EOF
-cat > src/usage-week.ts <<'HARBOR_EOF'
-// What each agent used this week (runway 76, part 1). Pure code, read-only SQL, no model.
-//
-// Per agent, for the last 7 days and the 7 before: runs started, runs that ended in a merged pull request ("worked"),
-// runs that ended with nothing ("failed" or "blocked"). The engine is the one in `attempts` (already corrected from the
-// issue's label), never a branch name. A run whose engine nobody recorded is counted as "unknown", never given to anyone.
-// A run seen in both `attempts` and `hub` counts once. Only counts leave this file: no title, no repo, no reason, so
-// private work is counted and never named. There is no dollar figure: work on a subscription has none on record.
-
-export interface UsageSql {
-  exec(query: string, ...bindings: unknown[]): { toArray(): Record<string, unknown>[] };
-}
-export interface UsageRow { agent: string; runs: number; merged: number; nothing: number; before: number }
-
-export const WEEK_MS = 7 * 86_400_000;
-export const UNKNOWN = "unknown";
-
-const rowsOf = (sql: UsageSql, q: string, ...b: unknown[]): Record<string, unknown>[] => { try { return sql.exec(q, ...b).toArray(); } catch { return []; } };
-const name = (s: unknown): string => String(s ?? "").toLowerCase().replace(/[^a-z0-9_-]+/g, "").slice(0, 24) || UNKNOWN;
-
-export function usageWeek(sql: UsageSql, now = Date.now()): UsageRow[] {
-  if (!Number.isFinite(now)) return [];
-  const from = now - 2 * WEEK_MS, edge = now - WEEK_MS;
-  const by = new Map<string, UsageRow>();
-  const get = (a: string) => { let r = by.get(a); if (!r) by.set(a, (r = { agent: a, runs: 0, merged: 0, nothing: 0, before: 0 })); return r; };
-  // The last 7 days are [now-7d, now]; the 7 before are [now-14d, now-7d). A time in the future is not a run yet.
-  const side = (at: number): "now" | "before" | null => (!Number.isFinite(at) || at > now || at < from ? null : at >= edge ? "now" : "before");
-
-  const covered = new Set<string>(); // repo#issue#side already counted from attempts
-  for (const r of rowsOf(sql, "SELECT repo, issue, agent, at, outcome FROM attempts WHERE at >= ? AND at <= ?", from, now)) {
-    const s = side(Number(r.at)); if (!s) continue;
-    covered.add(`${String(r.repo).toLowerCase()}#${Number(r.issue)}#${s}`);
-    const a = get(name(r.agent));
-    if (s === "before") { a.before++; continue; }
-    a.runs++;
-    if (r.outcome === "worked") a.merged++; else if (r.outcome === "failed" || r.outcome === "blocked") a.nothing++;
-  }
-  // A finished hub job is already in `attempts`, under the task its pull request closes first (a patch carried for #286 closes
-  // #286 and its own #290). Only a job still running is news here; counting both would show one build twice.
-  const seen = new Set<string>();
-  for (const r of rowsOf(sql, "SELECT repo, issue, reported_at AS at FROM hub WHERE reported_at >= ? AND reported_at <= ? AND (state IS NULL OR state NOT IN ('merged','closed'))", from, now)) {
-    const s = side(Number(r.at)); if (!s) continue;
-    const k = `${String(r.repo ?? "").toLowerCase()}#${Number(r.issue)}#${s}`;
-    if (covered.has(k) || seen.has(k)) continue;
-    seen.add(k);
-    const a = get(UNKNOWN); // the hub holds no engine, so nobody is credited
-    if (s === "before") a.before++; else a.runs++;
-  }
-  return [...by.values()].filter((r) => r.runs || r.before).sort((x, y) => (x.agent === UNKNOWN ? 1 : 0) - (y.agent === UNKNOWN ? 1 : 0) || y.runs - x.runs || y.before - x.before || x.agent.localeCompare(y.agent));
 }
 HARBOR_EOF
 cat > src/attempts.ts <<'HARBOR_EOF'
