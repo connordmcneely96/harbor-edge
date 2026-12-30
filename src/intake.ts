@@ -51,6 +51,7 @@ import { AGENT_RECORDS, answersTo } from "./agent-records";
 import { BACKUP_RUN, backupLine, isLate, type BackupDrill } from "./backups";
 import { LABEL as GUARD_LABEL, comment as guardComment, findings as guardFindings, type PullFile as GuardFile } from "./guard";
 import * as followupsApi from "./followups";
+import { encodeRunModel } from "./run-model";
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
 import { admit, effortUsd, riskOf, riskText, waitingLine, type RiskNote, type WaitKind } from "./admission";
 import { ensurePullCounts, readPullCounts, recordMainMerges, recordPullList, recordPullWebhook, readPullGaps, renderStandup, savePullGaps } from "./pull-counts";
@@ -4890,7 +4891,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
         });
         const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You write bounded build specs and return strict JSON. /no_think" }, { role: "user", content: prompt }], 1400));
         this.spendRecord(r.agent, out.usd);
-        this.traceEvent(itemId, "model", `spec.write/${r.agent}`);
+        this.traceEvent(itemId, "model", `spec.write/${r.agent}`, encodeRunModel({ asked: r.model })); // Workers AI names no answering model: not recorded
         draft = normalizeDraft(extractJson<Record<string, unknown>>(out.text), spec.title ?? String(row.title));
       } catch (err) {
         // Writer unavailable (budget, model error): gate the card's own draft so the decision can still be made.
@@ -5566,8 +5567,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   }
 
   /** T11: one event on a tracker ID (IDs, stages and times only). */
-  private traceEvent(itemId: string, stage: Parameters<typeof recordTrace>[2], ref = ""): void {
-    recordTrace(this.ctx.storage.sql, trackerId(itemId), stage, ref);
+  private traceEvent(itemId: string, stage: Parameters<typeof recordTrace>[2], ref = "", model = ""): void {
+    recordTrace(this.ctx.storage.sql, trackerId(itemId), stage, ref, Date.now(), model);
   }
 
   /** "@LLD Agent trace H-7K2Q9F": card → Sprints item → issue → PRs, from one ID. */
