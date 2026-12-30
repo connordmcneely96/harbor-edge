@@ -11154,17 +11154,32 @@ export const RULES = [
 export const RULES_VERSION = "r1";
 export const NOTE_DAYS = 30;
 const KEEP_MS = NOTE_DAYS * 86_400_000;
+/** Runway 108: a taken hand-over whose holder shows no sign of life for this long is offered again. */
+export const SILENT_MS = 6 * 3_600_000;
 
 export type Shift = "working" | "waiting" | "idle";
 export interface Agent { id: string; name: string; engine: string | null }
-export interface Note { id: number; task: string; from: string; to: string | null; done: string; next: string; why: string; needs: string; at: number }
+export interface Note { id: number; task: string; from: string; to: string | null; done: string; next: string; why: string; needs: string; at: number; mark?: string }
 export interface Task { task: string; title: string | null; url: string; quiet: boolean }
 export interface Change { at: number; what: string }
 
 export function ensureBriefing(sql: AttemptSql): void {
   sql.exec("CREATE TABLE IF NOT EXISTS shifts (agent TEXT PRIMARY KEY, name TEXT NOT NULL, state TEXT NOT NULL, task TEXT, seen INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL)");
   sql.exec("CREATE TABLE IF NOT EXISTS handovers (id INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT NOT NULL, from_id TEXT NOT NULL, from_name TEXT NOT NULL, to_id TEXT, to_name TEXT, done TEXT NOT NULL, next TEXT NOT NULL, why TEXT NOT NULL, needs TEXT NOT NULL, at INTEGER NOT NULL, taken_by TEXT, taken_at INTEGER, closed_at INTEGER)");
+  // Runway 108: who held it before it was taken again, and when that holder was last heard from.
+  for (const col of ["prev_by TEXT", "prev_name TEXT", "prev_since INTEGER"]) {
+    try { sql.exec(`ALTER TABLE handovers ADD COLUMN ${col}`); } catch { /* already there */ }
+  }
 }
+
+/** The holder's last sign of life: when it took the hand-over, or any later clock call of its own. */
+const lastSign = (sql: AttemptSql, r: Record<string, unknown>): number =>
+  Math.max(Number(r.taken_at) || 0, Number(rows(sql, "SELECT at FROM shifts WHERE agent = ?", String(r.taken_by))[0]?.at ?? 0));
+const silent = (sql: AttemptSql, r: Record<string, unknown>, now: number): boolean =>
+  !!r.taken_by && !r.closed_at && String(r.needs ?? "") === "" && now - lastSign(sql, r) >= SILENT_MS;
+const stamp = (at: number) => { const d = new Date(at); return Number.isNaN(d.getTime()) ? "not on record" : `${d.toISOString().slice(0, 10)} ${d.toISOString().slice(11, 16)} UTC`; };
+const markOf = (name: unknown, since: number) => `taken before by ${line(name, 60) || "an agent"}, no word since ${stamp(since)}`;
+const holderName = (sql: AttemptSql, id: unknown): string => String(rows(sql, "SELECT name FROM shifts WHERE agent = ?", String(id))[0]?.name ?? id ?? "");
 const rows = (sql: AttemptSql, q: string, ...b: unknown[]) => sql.exec(q, ...b).toArray();
 const line = (s: unknown, max: number) => scrub(s, max);
 
@@ -11177,8 +11192,15 @@ export function taskName(s: unknown): string {
 const note = (r: Record<string, unknown>): Note => ({ id: Number(r.id), task: String(r.task), from: String(r.from_name), to: r.to_name ? String(r.to_name) : null, done: String(r.done), next: String(r.next), why: String(r.why), needs: String(r.needs), at: Number(r.at) });
 
 /** Hand-overs this agent may take: addressed to it, or to nobody. Its own come back to it only when nobody else was named. */
-export const waitingFor = (sql: AttemptSql, me: Agent, now: number): Note[] =>
-  rows(sql, "SELECT * FROM handovers WHERE taken_by IS NULL AND closed_at IS NULL AND needs = '' AND (to_id = ? OR to_id IS NULL) AND at > ? ORDER BY (to_id IS NULL), at LIMIT 10", me.id, now - KEEP_MS).map(note);
+export const waitingFor = (sql: AttemptSql, me: Agent, now: number): Note[] => {
+  const free = rows(sql, "SELECT * FROM handovers WHERE taken_by IS NULL AND closed_at IS NULL AND needs = '' AND (to_id = ? OR to_id IS NULL) AND at > ? ORDER BY (to_id IS NULL), at LIMIT 10", me.id, now - KEEP_MS);
+  // Runway 108: a taken one whose holder has been silent for 6 hours is offered again, to anyone, marked.
+  const freed = rows(sql, "SELECT * FROM handovers WHERE taken_by IS NOT NULL AND closed_at IS NULL AND needs = '' AND at > ? ORDER BY at LIMIT 50", now - KEEP_MS)
+    .filter((r) => r.taken_by !== me.id && silent(sql, r, now)) // the holder sees it under "you hold"
+    .map((r) => ({ ...r, mark: markOf(holderName(sql, r.taken_by), lastSign(sql, r)), at: Number(r.at) }));
+  const marked = free.map((r) => (r.prev_by ? { ...r, mark: markOf(r.prev_name ?? r.prev_by, Number(r.prev_since)) } : r));
+  return [...marked, ...freed].sort((a, b) => Number(a.at) - Number(b.at)).slice(0, 10).map((r) => ({ ...note(r), ...(r.mark ? { mark: String(r.mark) } : {}) }));
+};
 /** What it took or left stuck and has not finished. */
 export const holding = (sql: AttemptSql, me: Agent, now: number): Note[] =>
   rows(sql, "SELECT * FROM handovers WHERE closed_at IS NULL AND at > ? AND (taken_by = ? OR (from_id = ? AND needs <> '' AND taken_by IS NULL)) ORDER BY at LIMIT 10", now - KEEP_MS, me.id, me.id).map(note);
@@ -11205,7 +11227,7 @@ export function clock(sql: AttemptSql, me: Agent, b: Record<string, unknown>, fi
     // Capped at now and never backward: a marker ahead of time would hide what happens next.
     const through = Math.min(now, Number(b.through) || 0);
     if (!(through > 0)) return no(400, "Say through which time, from the briefing's `at`.");
-    sql.exec("INSERT INTO shifts (agent, name, state, seen, at) VALUES (?,?,'idle',?,?) ON CONFLICT(agent) DO UPDATE SET seen = MAX(seen, excluded.seen)", me.id, line(me.name, 60), through, now);
+    sql.exec("INSERT INTO shifts (agent, name, state, seen, at) VALUES (?,?,'idle',?,?) ON CONFLICT(agent) DO UPDATE SET seen = MAX(seen, excluded.seen), at = excluded.at", me.id, line(me.name, 60), through, now);
     return { status: 200, ok: true, text: "Marked as read." };
   }
   if (b.do === "in") {
@@ -11213,8 +11235,17 @@ export function clock(sql: AttemptSql, me: Agent, b: Record<string, unknown>, fi
     if (n !== null) {
       const r = rows(sql, "SELECT * FROM handovers WHERE id = ?", Number.isInteger(n) ? n : -1)[0];
       if (!r || r.closed_at) return no(404, `There is no open hand-over ${String(b.take).slice(0, 12)}.`);
-      if (r.to_id && r.to_id !== me.id) return no(403, `Hand-over ${n} is for ${r.to_name}.`);
-      if (r.taken_by && r.taken_by !== me.id) return no(409, `Hand-over ${n} is taken. Pick another task.`);
+      if (r.to_id && r.to_id !== me.id && r.taken_by !== me.id && !silent(sql, r, now)) return no(403, `Hand-over ${n} is for ${r.to_name}.`);
+      if (String(r.needs ?? "") !== "") return no(409, `Hand-over ${n} is waiting for a person. It is not free to take.`);
+      if (r.taken_by && r.taken_by !== me.id) {
+        if (!silent(sql, r, now)) return no(409, `Hand-over ${n} is taken. Pick another task.`);
+        // Runway 108: silent for 6 hours. The first agent to take it again gets it; the guard makes a second one lose.
+        const since = lastSign(sql, r), prevName = holderName(sql, r.taken_by);
+        sql.exec("UPDATE handovers SET prev_by = taken_by, prev_name = ?, prev_since = ?, taken_by = ?, taken_at = ? WHERE id = ? AND taken_by = ? AND taken_at IS ? AND closed_at IS NULL", line(prevName, 60), since, me.id, now, n, r.taken_by, r.taken_at ?? null);
+        if (rows(sql, "SELECT taken_by FROM handovers WHERE id = ?", n)[0]?.taken_by !== me.id) return no(409, `Hand-over ${n} is taken. Pick another task.`);
+        setShift(sql, me, "working", String(r.task), now);
+        return { status: 200, ok: true, text: `Clocked in on ${r.task}. Next: ${r.next} (${markOf(prevName, since)})`, note: n };
+      }
       sql.exec("UPDATE handovers SET taken_by = ?, taken_at = ? WHERE id = ? AND taken_by IS NULL", me.id, now, n); // one Durable Object, one writer: the first call wins
       setShift(sql, me, "working", String(r.task), now);
       return { status: 200, ok: true, text: `Clocked in on ${r.task}. Next: ${r.next}`, note: n };
@@ -11225,9 +11256,14 @@ export function clock(sql: AttemptSql, me: Agent, b: Record<string, unknown>, fi
     return { status: 200, ok: true, text: `Clocked in on ${task}.` };
   }
   if (b.do === "finish") {
-    const held = rows(sql, "SELECT id FROM handovers WHERE id = ? AND closed_at IS NULL AND (taken_by = ? OR from_id = ?)", Number(b.note) || -1, me.id, me.id)[0];
+    const target = b.note !== undefined ? rows(sql, "SELECT id, taken_by, prev_by, closed_at FROM handovers WHERE id = ?", Number(b.note) || -1)[0] : undefined;
+    if (target?.closed_at) return no(409, "That hand-over is already finished. Nothing was closed twice.");
+    if (target && target.taken_by && target.taken_by !== me.id && (target.prev_by === me.id || rows(sql, "SELECT 1 AS n FROM handovers WHERE id = ? AND from_id = ?", target.id, me.id).length)) {
+      return no(409, `Someone else has it now: hand-over ${target.id} was taken by another agent. Nothing was closed.`);
+    }
+    const held = rows(sql, "SELECT id FROM handovers WHERE id = ? AND closed_at IS NULL AND (taken_by = ? OR (from_id = ? AND taken_by IS NULL))", Number(b.note) || -1, me.id, me.id)[0];
     if (b.note !== undefined && !held) return no(404, "You don't hold that hand-over.");
-    if (held) sql.exec("UPDATE handovers SET closed_at = ? WHERE id = ?", now, held.id);
+    if (held) sql.exec("UPDATE handovers SET closed_at = ? WHERE id = ? AND closed_at IS NULL", now, held.id);
     setShift(sql, me, "idle", null, now);
     return { status: 200, ok: true, text: "Finished. Clocked out." };
   }
@@ -11274,7 +11310,7 @@ export function brief(me: Agent, body: Required<Pick<Briefing, "shift" | "tasks"
 
 /** The same briefing as words, for an agent that asks in a thread ("@LLD Agent clock in"). */
 export function briefText(b: Briefing): string {
-  const n = (x: Note) => `- **${x.id}** ${x.task} from ${x.from}. Done: ${x.done || "–"} Next: ${x.next || "–"}${x.why ? ` Why: ${x.why}` : ""}${x.needs ? ` Needs: ${x.needs}` : ""}`;
+  const n = (x: Note) => `- **${x.id}** ${x.task} from ${x.from}.${x.mark ? ` (${x.mark})` : ""} Done: ${x.done || "–"} Next: ${x.next || "–"}${x.why ? ` Why: ${x.why}` : ""}${x.needs ? ` Needs: ${x.needs}` : ""}`;
   return [
     `**Briefing for ${b.you}**`,
     b.tasks === null ? "Open tasks: GitHub could not be read." : b.tasks?.length ? `Open tasks:\n${b.tasks.map((t) => `- ${t.task}${t.title ? ` ${t.title}` : ""}${t.quiet ? " (quiet)" : ""}`).join("\n")}` : "Open tasks: none.",
