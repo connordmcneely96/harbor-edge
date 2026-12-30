@@ -188,3 +188,12 @@ test("a failing timed row alerts once, naming the job", async () => {
   } finally { Date.now = real; }
   assert.deepEqual(t.posts.filter((p) => /ALERT/.test(p)), ["ALERT Timed job not done: standup for 2026-12-30"]);
 });
+
+test("the week's numbers: a refused post is tried again, one whose answer was lost is never posted twice", async () => {
+  const { IntakeBrain } = await import("../src/intake.ts");
+  for (const [err, left] of [["Harbor POST /x → 422 no", undefined], ["Harbor POST /x → 503 ", "2027-W01"], ["network lost", "2027-W01"]] as const) {
+    const kv = new Map<string, unknown>(), self = { ctx: { storage: { put: async (k: string, v: unknown) => void kv.set(k, v) } } };
+    await assert.rejects((IntakeBrain.prototype as any).maybeSaid.call(self, "quality:week", "2027-W01", new Error(err)), /./);
+    assert.equal(kv.get("quality:week"), left, err);
+  }
+});

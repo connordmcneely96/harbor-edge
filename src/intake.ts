@@ -3097,13 +3097,18 @@ export class IntakeBrain extends DurableObject<Env> {
       const got = await this.recentPulls(3), rows = got && (got.flatMap(([, r]) => r) as PullRow[]);
       // Sunday evening in Texas is already Monday, a new week, in UTC: the spend is the week that just ended.
       const s = this.ctx.storage.sql.exec("SELECT COALESCE(SUM(usd), 0) AS usd, COALESCE(SUM(calls), 0) AS calls FROM spend WHERE week = ?", isoWeek(new Date(Date.now() - 86_400_000))).toArray()[0], spent = { usd: Number(s?.usd ?? 0), calls: Number(s?.calls ?? 0) };
-      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: weekMessage(this.quality(rows, 7), this.quality(rows, 7, 7), spent), actingMode: "direct" });
+      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: weekMessage(this.quality(rows, 7), this.quality(rows, 7, 7), spent), actingMode: "direct" }).catch((err) => this.maybeSaid(key, week, err));
       await this.ctx.storage.put(key, week);
       log.push("weekly: posted the week in numbers");
     } finally { this.proposing.delete("n" + week); }
     if (proposal) await this.weekProposal(week, log);
   }
   private proposing = new Set<string>();
+  /** A refused post did not happen, so it may be tried again. When only the answer was lost it may be there already: the week stays claimed, so #team never gets it twice. */
+  private async maybeSaid(key: string, week: string, err: unknown): Promise<never> {
+    if (outcomeOf(err) === "unknown") await this.ctx.storage.put(key, week);
+    throw err;
+  }
   /** Right after the numbers, once a week (36): what next week can hold. Proposes only; files, labels and approves nothing. */
   private async weekProposal(week: string, log: string[]): Promise<void> {
     const key = "proposal:week";
@@ -3118,7 +3123,7 @@ export class IntakeBrain extends DurableObject<Env> {
         else if (!src.builds) body = proposalUnread("GitHub's build issues");
         else body = proposalMessage(proposalOf(src.list, states, src.builds, src.rows, Date.now(), new Set(Object.keys(stillWaiting(await this.approvedSprints(), src.builds)))));
       } catch { body = proposalUnread("the sprint list"); }
-      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body, actingMode: "direct" });
+      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body, actingMode: "direct" }).catch((err) => this.maybeSaid(key, week, err));
       await this.ctx.storage.put(key, week);
       log.push("weekly: posted the sprint proposal");
     } finally { this.proposing.delete(week); }
@@ -4389,7 +4394,11 @@ export class IntakeBrain extends DurableObject<Env> {
     const link = `[PR #${p.pr}](${p.url})`;
     await step(sql, row, "trace", async () => this.traceEvent(p.itemId, "merged", `${p.repo}#${p.pr}`));
     await step(sql, row, "note", async () => {
-      if (item.space_id && item.root_id) await this.harbor("POST", `/v1/spaces/${String(item.space_id)}/messages`, { threadRoot: String(item.root_id), body: `✅ ${link} merged. · ID \`${shortId(String(item.id))}\``, actingMode: "direct" });
+      if (!item.space_id || !item.root_id) return;
+      const space = String(item.space_id), root = String(item.root_id), body = `✅ ${link} merged. · ID \`${shortId(String(item.id))}\``;
+      // A second try first looks whether the note is already there: the post may have gone through and only its answer was lost.
+      if (row.attempts > 1 && ((await this.harbor("GET", `/v1/spaces/${space}/threads/${root}?limit=200`)) as { messages?: Msg[] }).messages?.some((m) => m.body === body)) return;
+      await this.harbor("POST", `/v1/spaces/${space}/messages`, { threadRoot: root, body, actingMode: "direct" });
     });
     await step(sql, row, "sprints", () => this.sprintsNote(item, "done", `PR #${p.pr} merged by ${p.by || "a person"}: ${p.url}`));
     const level = "normal" as const; // as before: a merge is something to deploy, not only news
