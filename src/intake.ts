@@ -79,6 +79,7 @@ import { promptHasNote, reuseKey, sqlReuseStore, withReuse, type ReuseStore } fr
 import { failureSignature, judge, loadThread, loopStatusLine, noteDone, noteFailure, stopLine, type LoopEvent, type LoopRole, type ThreadLoop } from "./loop-guard";
 import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
 import { craftRoute, scrapeRoute } from "./craft-anything";
+import { proposalMessage, proposalOf, proposalUnread } from "./proposal";
 import { SPRINT_LIST_PATH, SPRINT_LIST_TTL, approvedLine, buildsByRunway, confirmedLine, mergesByWeek, parseSprintList, progressOf, pullsByRunway, stateNow, stillWaiting, whyNotApprovable, type SprintApproval, type SprintBuild, type SprintList, type SprintProgress, type SprintSource, type SprintState } from "./sprint-list";
 import { grokTemplatesRoute } from "./grok-bot-templates";
 import { grokbotFeedRoute } from "./fetch-grokbot-templates";
@@ -3027,13 +3028,40 @@ export class IntakeBrain extends DurableObject<Env> {
   /** Sunday evening in Texas, once a week (37): how the work went, for the team. Claimed first, so a retry never posts a second. */
   private async weekInNumbers(log: string[]): Promise<void> {
     const week = isoWeek(), key = "quality:week";
-    if (!this.env.AGENT_KEY || !this.env.AGENT_ORG || (await this.ctx.storage.get(key)) === week) return;
-    await this.ctx.storage.put(key, week);
-    const got = await this.recentPulls(3), rows = got && (got.flatMap(([, r]) => r) as PullRow[]);
-    // Sunday evening in Texas is already Monday, a new week, in UTC: the spend is the week that just ended.
-    const s = this.ctx.storage.sql.exec("SELECT COALESCE(SUM(usd), 0) AS usd, COALESCE(SUM(calls), 0) AS calls FROM spend WHERE week = ?", isoWeek(new Date(Date.now() - 86_400_000))).toArray()[0], spent = { usd: Number(s?.usd ?? 0), calls: Number(s?.calls ?? 0) };
-    await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: weekMessage(this.quality(rows, 7), this.quality(rows, 7, 7), spent), actingMode: "direct" });
-    log.push("weekly: posted the week in numbers");
+    if (!this.env.AGENT_KEY || !this.env.AGENT_ORG) return;
+    // 36: two runs at once: the first to get here claims the week before any await. Numbers already out: the proposal has its own claim.
+    if (this.proposing.has("n" + week)) return; // the other run is posting both
+    this.proposing.add("n" + week);
+    try {
+      if ((await this.ctx.storage.get(key)) === week) { this.proposing.delete("n" + week); return void (await this.weekProposal(week, log)); }
+      await this.ctx.storage.put(key, week);
+      const got = await this.recentPulls(3), rows = got && (got.flatMap(([, r]) => r) as PullRow[]);
+      // Sunday evening in Texas is already Monday, a new week, in UTC: the spend is the week that just ended.
+      const s = this.ctx.storage.sql.exec("SELECT COALESCE(SUM(usd), 0) AS usd, COALESCE(SUM(calls), 0) AS calls FROM spend WHERE week = ?", isoWeek(new Date(Date.now() - 86_400_000))).toArray()[0], spent = { usd: Number(s?.usd ?? 0), calls: Number(s?.calls ?? 0) };
+      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: weekMessage(this.quality(rows, 7), this.quality(rows, 7, 7), spent), actingMode: "direct" });
+      log.push("weekly: posted the week in numbers");
+    } finally { this.proposing.delete("n" + week); }
+    await this.weekProposal(week, log);
+  }
+  private proposing = new Set<string>();
+  /** Right after the numbers, once a week (36): what next week can hold. Proposes only; files, labels and approves nothing. */
+  private async weekProposal(week: string, log: string[]): Promise<void> {
+    const key = "proposal:week";
+    if (this.proposing.has(week)) return;
+    this.proposing.add(week);
+    try {
+      if ((await this.ctx.storage.get(key)) === week) return;
+      await this.ctx.storage.put(key, week);
+      let body: string;
+      try {
+        const { states, src } = await this.sprintStates();
+        if (!src.rows) body = proposalUnread("GitHub's pull requests");
+        else if (!src.builds) body = proposalUnread("GitHub's build issues");
+        else body = proposalMessage(proposalOf(src.list, states, src.builds, src.rows, Date.now(), new Set(Object.keys(stillWaiting(await this.approvedSprints(), src.builds)))));
+      } catch { body = proposalUnread("the sprint list"); }
+      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body, actingMode: "direct" });
+      log.push("weekly: posted the sprint proposal");
+    } finally { this.proposing.delete(week); }
   }
 
   private async approvedSprints(): Promise<Record<string, SprintApproval>> {
