@@ -3638,6 +3638,7 @@ import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Qui
 import { qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
 import { ensureOutbox, logWrite, once, outboxLine, outcomeOf, unsettled } from "./outbox";
 import { claimLine, forJudging } from "./claims";
+import { redText, whyRed, type Job, type Why } from "./red";
 import { fixComment, lookFirst, notesProblem, type FixNote } from "./fix";
 import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
 import { ensureHealth, KEEP_MS as HEALTH_KEEP_MS, lookDue, ROLLBACK_PATH, ROWS_MAX, verdict, type Hit } from "./health";
@@ -5443,6 +5444,8 @@ export class IntakeBrain extends DurableObject<Env> {
       "- `continue` — not done, within limits",
       "- `blocked` — needs information or approval: Connor",
       "- `budget_exhausted` — a limit above was hit",
+      "- A tool, an install, the network or a service that is down is not a failed fix: end as `blocked`, name the step that stopped, and leave the code alone",
+      "- The criteria are requirements. Anything else here about how it works today is a working guess: check it first, and say so if it is wrong",
       "",
       "## Out of scope",
       ...(home
@@ -7073,6 +7076,17 @@ export class IntakeBrain extends DurableObject<Env> {
       return { status: 502, ok: false, text: sent ? "Harbor lost GitHub's answer. Look at the pull request on GitHub before you send it again." : "GitHub didn't answer. Nothing was sent, and your notes are kept." };
     } finally { this.fixing.delete(key); }
   }
+  /** Runway 91: the failed jobs on a commit, read from GitHub. Anything unreadable is "unread", never a guess. */
+  private async whyRed(repo: string, pr: number, sha: string): Promise<Why> {
+    try {
+      const runs = ((await this.gh("GET", `/repos/${repo}/commits/${sha}/check-runs?per_page=100`)) as { check_runs?: { id: number; conclusion?: string | null; app?: { slug?: string } }[] }).check_runs ?? [];
+      const bad = runs.filter((r) => r.app?.slug === "github-actions" && r.conclusion && !["success", "skipped", "neutral"].includes(r.conclusion)).slice(0, 6);
+      const jobs = await Promise.all(bad.map((r) => this.gh("GET", `/repos/${repo}/actions/jobs/${r.id}`) as Promise<Job>)); // a check run made by Actions has its job's number
+      const files = (await this.gh("GET", `/repos/${repo}/pulls/${pr}/files?per_page=100`).catch(() => null)) as PullFile[] | null;
+      return whyRed(jobs, files && files.length < 100 ? files.map((f) => f.filename) : null);
+    } catch { return { cause: "unread", where: "" }; }
+  }
+
   /** A new commit landed on a pull request with notes out: tell the person who sent them, once. */
   private async fixAnswered(repo: string, pr: number, sha: string): Promise<void> {
     const r = this.ctx.storage.sql.exec("SELECT sha, member, n, told FROM fixes WHERE repo = ? AND pr = ?", repo.toLowerCase(), pr).toArray()[0];
@@ -7403,10 +7417,11 @@ export class IntakeBrain extends DurableObject<Env> {
         this.ctx.storage.sql.exec("UPDATE pulls SET checks = ?, head = ?, updated_at = ? WHERE repo = ? AND pr = ?", mark, suite.head_sha ?? "", Date.now(), repo, ref.number);
         const item = this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ?", row.item_id).toArray()[0];
         const ok = suite.conclusion === "success";
-        await tell(item, `${ok ? "🟢 Checks passed" : `🔴 Checks ${suite.conclusion ?? "failed"}`} on [PR #${ref.number}](${row.url})${ok ? " — ready for review." : " — the builder or a person needs to look."}`);
+        const why = ok ? null : await this.whyRed(repo, ref.number, String(suite.head_sha ?? ""));
+        await tell(item, `${ok ? "🟢 Checks passed" : `🔴 Checks ${suite.conclusion ?? "failed"}`} on [PR #${ref.number}](${row.url})${ok ? " — ready for review." : ` — ${redText(why!)}`}`);
         await this.alert(ok
           ? { level: "high", title: `PR #${ref.number} ready for review`, body: `${String(item?.title ?? "A Harbor build")} passed its checks in ${repo.split("/")[1]}.`, url: String(row.url) }
-          : { level: "high", title: `Build checks ${suite.conclusion ?? "failed"}: PR #${ref.number}`, body: `${String(item?.title ?? "A Harbor build")} in ${repo.split("/")[1]} needs a look.`, url: String(row.url) });
+          : { level: "high", title: why!.cause === "environment" ? `The check machine failed: PR #${ref.number}` : `Build checks ${suite.conclusion ?? "failed"}: PR #${ref.number}`, body: `${String(item?.title ?? "A Harbor build")} in ${repo.split("/")[1]}: ${redText(why!)}`, url: String(row.url) });
       }
       return "ok";
     }
@@ -12032,6 +12047,50 @@ export async function sendPush(sub: PushSub, text: string, keys: VapidKeys, cont
     }));
     return res.ok ? "sent" : res.status === 404 || res.status === 410 ? "gone" : `failed: HTTP ${res.status}`;
   } catch (err) { return `failed: ${String((err as Error)?.message ?? err).slice(0, 80)}`; }
+}
+HARBOR_EOF
+
+cat > src/red.ts <<'HARBOR_EOF'
+/**
+ * Why a check went red (runway 91 / 641Q): the machine, or the change. A run that stops while it is being set up (checkout, Node,
+ * installing packages, a runner that never started) has not tested anything, so it says nothing about the code. Read from the job's
+ * own step list on GitHub: no model, no guess. When it can't be read, that is what it says.
+ */
+export interface Step { name?: string; conclusion?: string | null }
+export interface Job { name?: string; conclusion?: string | null; steps?: Step[] }
+export type Cause = "environment" | "change" | "unread";
+export interface Why { cause: Cause; where: string }
+
+const SETUP = /^(?:set ?up job|initiali[sz]e containers|(?:pre |run )?actions\/|run (?:npm (?:ci|install)|npx --yes|pip install|apt-get|corepack)\b|(?:install|set ?up)\s|post |complete job)/i;
+/** GitHub's own words for "the runner failed, not a step". */
+const NO_RUN = new Set(["startup_failure", "stale"]);
+/** A change to these can break the install itself, so a failed install is then the change's doing. */
+const INSTALLS = /(^|\/)(package(-lock)?\.json|npm-shrinkwrap\.json|requirements[\w.-]*\.txt|\.nvmrc|\.npmrc)$|^\.github\//;
+const words = (s: unknown) => String(s ?? "").replace(/[`*_<>[\]()@\r\n]/g, "").trim().slice(0, 60);
+
+/** One failed job: where it stopped, and which of the two that means. Null when it didn't fail. */
+export function whyJob(j: Job): Why | null {
+  if (!j.conclusion || ["success", "skipped", "neutral"].includes(j.conclusion)) return null;
+  if (NO_RUN.has(j.conclusion)) return { cause: "environment", where: words(j.name) || "the run" };
+  const step = (j.steps ?? []).find((s) => s.conclusion === "failure" || s.conclusion === "timed_out" || s.conclusion === "cancelled");
+  if (!step) return { cause: "unread", where: words(j.name) };
+  return { cause: SETUP.test(step.name ?? "") ? "environment" : "change", where: words(step.name) };
+}
+/** All failed jobs together. One real failure is enough to blame the change; the machine is only blamed when nothing else failed. */
+export function whyRed(jobs: Job[], files: string[] | null): Why {
+  const all = jobs.map(whyJob).filter((x): x is Why => !!x);
+  const change = all.find((x) => x.cause === "change");
+  if (change) return change;
+  const unread = all.find((x) => x.cause === "unread");
+  if (unread || !all.length) return unread ?? { cause: "unread", where: "" };
+  // The install failed and this change touches what gets installed, or we can't tell: don't call it the machine.
+  if (!files) return { cause: "unread", where: all[0]!.where };
+  return files.some((f) => INSTALLS.test(f)) ? { cause: "change", where: all[0]!.where } : all[0]!;
+}
+export function redText(w: Why): string {
+  if (w.cause === "environment") return `it stopped at "${w.where}", before any test ran. That is the machine, not the change. Run the checks again before anyone fixes code.`;
+  if (w.cause === "change") return `"${w.where}" failed. The builder or a person needs to look.`;
+  return "the builder or a person needs to look.";
 }
 HARBOR_EOF
 
