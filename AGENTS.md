@@ -53,6 +53,10 @@ The deployment of Rowboat's Harbor (Spaces server) and Spaces web app to Cloudfl
 - **Only a person adds `ready`.** Kill switch: repository variable `DISPATCH=off`. It needs the `DISPATCH_TOKEN` secret (fine-grained, this repo only, Issues read and write); without it the run leaves a warning and does nothing.
 - It never merges, deploys or edits code. This is separate from the in-Worker sprint autopilot (`src/sprint-autopilot.ts`), which records planning rounds and claims but does not start a builder.
 
+## Outbox (39)
+
+- Every write on GitHub goes through `gh()`, which logs what kind, where and how it ended; never the words. Something that must happen once (a build issue) goes through `once()` in `src/outbox.ts` with a way to **find** it again. A lost answer is `unknown`: Harbor looks before it sends again, and "can't look" never means "not there". Don't write `.catch(() => [])` around a look-up that guards a write.
+
 ## Wake on mention (src/wake.ts)
 
 - A mention Rowboat accepts for an agent whose name contains "Grok" starts Grok Bot's webhook routine at once: a POST with the thread's IDs and link, never the words. The agent then reads the thread through its own Harbor seat.

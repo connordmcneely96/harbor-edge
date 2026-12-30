@@ -3550,6 +3550,7 @@ import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId,
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 import { engineOf, extractPatch, refusePatch } from "./patch";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet } from "./later";
+import { ensureOutbox, logWrite, once, outboxLine, outcomeOf, unsettled } from "./outbox";
 import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
 import { crewOf, heldBy, newestRuns, pullFor, runOf, sayComment, sayProblem, type GhComment, type GhIssue, type Run } from "./live";
 import { HUB_LABEL, HUB_RECHECK_MS, apiBillingOn, decideBilling, heartbeatDue, answerComment, hubBridgeLine, hubCapabilities, hubIssue, hubProgress, needsYou, hubRepos, isAdmin, pickRepo, type HubInvocation } from "./hub";
@@ -3979,6 +3980,8 @@ export function score(card: Pick<Card, "milestone" | "value" | "risk_reduction" 
   return { wsjf, priority, moscow, distance, version: SCORE_VERSION };
 }
 
+type FiledIssue = { number: number; html_url: string };
+
 export class IntakeBrain extends DurableObject<Env> {
   /** Per run: the threads that saved links, and which links couldn't be read. */
   private captureReports: { spaceId: string; rootId: string; ids: string[] }[] = [];
@@ -4019,6 +4022,7 @@ export class IntakeBrain extends DurableObject<Env> {
       this.ctx.storage.sql.exec(`UPDATE items SET issue_repo = ? WHERE issue IS NOT NULL AND issue_repo IS NULL`, this.repo());
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS spend (week TEXT, agent TEXT, usd REAL, calls INTEGER, PRIMARY KEY (week, agent))`);
       // 640B: Claude's hub invocations and the build issue each became (src/hub.ts).
+      ensureOutbox(this.ctx.storage.sql); // 39: every write on GitHub, once and on record
       ensureInbox(this.ctx.storage.sql); // T08: one inbox (src/inbox.ts)
       ensureTrace(this.ctx.storage.sql); // T11: one trace ID, end to end (src/trace.ts)
       ensureAttempts(this.ctx.storage.sql); ensureFlags(this.ctx.storage.sql); // #251: attempt log and task flags
@@ -5342,6 +5346,12 @@ export class IntakeBrain extends DurableObject<Env> {
     ].join("\n");
   }
 
+  /** The issue that carries a marker, among the newest hundred, or null. Throws when GitHub can't be read: "can't tell" is not "not there". */
+  private async findIssue(repo: string, mark: string): Promise<FiledIssue | null> {
+    const recent = (await this.gh("GET", `/repos/${repo}/issues?state=all&per_page=100&sort=created&direction=desc`)) as (FiledIssue & { body?: string | null })[];
+    if (!Array.isArray(recent)) throw new Error("GitHub's list of issues could not be read");
+    return recent.find((i) => (i.body ?? "").includes(mark)) ?? null;
+  }
   private async promote(itemId: string, log: string[]): Promise<void> {
     if (this.promoting.has(itemId) || !this.env.INTAKE_GH_TOKEN) return;
     this.promoting.add(itemId);
@@ -5384,14 +5394,14 @@ export class IntakeBrain extends DurableObject<Env> {
         return void log.push(`refused ${itemId}: ${refused.join("; ")}`);
       }
       const payload = { title: `${trackerId(itemId)} · ${spec.title}`, body: `${goal}\n\n${renderContract(contract)}\n`, labels };
-      // Idempotent: a crash between the POST and the UPDATE below must not file a second issue on retry.
-      const marker = `harbor-item:${itemId}`;
-      const recent = (await this.gh("GET", `/repos/${repo}/issues?state=all&per_page=50&sort=created&direction=desc`).catch(() => [])) as { number: number; html_url: string; body?: string | null }[];
-      const existing = Array.isArray(recent) ? recent.find((i) => (i.body ?? "").includes(marker)) : undefined;
-      const issue = existing ?? ((await this.gh("POST", `/repos/${repo}/issues`, payload).catch((err) => {
+      // Once per card and repo (39): a crash, a lost answer or a failed look-up must never file a second issue.
+      const find = () => this.findIssue(repo, `harbor-item:${itemId}`);
+      const before = await find(); // throws when GitHub can't be read: then nothing is filed, and the next run tries again
+      const filed = before ? { value: before, repeated: true } : await once<FiledIssue>(this.ctx.storage.sql, { key: `issue:${repo}:${itemId}`, kind: "build issue", target: repo, who: approver }, () => this.gh("POST", `/repos/${repo}/issues`, payload).catch((err) => {
         if (!String(err).includes("422")) throw err;
         return this.gh("POST", `/repos/${repo}/issues`, { title: payload.title, body: payload.body }); // labels refused: file it bare
-      })) as { number: number; html_url: string });
+      }) as Promise<FiledIssue>, find, (i) => `#${i.number}`);
+      const issue = filed.value, existing = filed.repeated;
       this.ctx.storage.sql.exec("UPDATE items SET status = 'promoted', issue = ?, issue_repo = ? WHERE id = ?", issue.number, repo, itemId);
       this.traceEvent(itemId, "issue", `${repo}#${issue.number}`);
       this.justFiled.set(`${repo}#${issue.number}`, { lane: spec.lane, at: Date.now() });
@@ -5683,7 +5693,7 @@ export class IntakeBrain extends DurableObject<Env> {
         }
         const bill = decideBilling(inv.options?.billing, isAdmin(this.env.HARBOR_ADMINS, inv.trigger.authorId, who), apiBillingOn(this.env.HUB_CLAUDE_API_BILLING, repo));
         const { comments, ...draft } = hubIssue(inv, { repo, billing: bill.billing, threadUrl: this.threadLink(spaceId, threadRootId), who });
-        const issue = (await this.gh("POST", `/repos/${repo}/issues`, draft)) as { number: number; html_url: string };
+        const { value: issue } = await once<FiledIssue>(this.ctx.storage.sql, { key: `hub:${repo}:${inv.id}`, kind: "build issue", target: repo, who }, () => this.gh("POST", `/repos/${repo}/issues`, draft) as Promise<FiledIssue>, () => this.findIssue(repo, `<!-- hub-invocation:${inv.id} -->`), (i) => `#${i.number}`);
         try { for (const body of comments ?? []) await this.gh("POST", `/repos/${repo}/issues/${issue.number}/comments`, { body }); }
         catch (err) { // half a patch must not be built
           await this.gh("PATCH", `/repos/${repo}/issues/${issue.number}`, { state: "closed" }).catch(() => {});
@@ -6337,6 +6347,7 @@ export class IntakeBrain extends DurableObject<Env> {
       flagsLine(openFlags(this.ctx.storage.sql)),
       `Cards waiting for ✅: ${n("posted")} · specs waiting for approval: ${n("spec")} · queued for a lane: ${n("queued")}. Lane limit ${this.maxOpenPerLane()}, daily intake cap ${this.dailyCap()}.`,
       await this.deployLine(),
+      outboxLine(this.ctx.storage.sql),
       alertsLine(this.env),
       dataRulesLine(this.env),
       await this.lastActivityLine(),
@@ -7059,6 +7070,10 @@ export class IntakeBrain extends DurableObject<Env> {
    */
   async watch(): Promise<void> {
     if (!this.env.INTAKE_GH_TOKEN || (await this.paused())) return;
+    for (const u of unsettled(this.ctx.storage.sql).filter((x) => !x.told)) { // 39: said once, by a person settled
+      this.ctx.storage.sql.exec("UPDATE effects SET told = 1 WHERE key = ?", u.key);
+      await this.alert({ level: "high", title: "Harbor lost an answer from GitHub", body: `It can't tell whether the ${u.kind} on ${u.target} was made. It won't make a second one before it has looked. Approve the card again to have it look now.`, url: `https://github.com/${u.target}/issues` }).catch(() => []);
+    }
     await this.stallSweep().catch((err) => console.error(JSON.stringify({ msg: "stall sweep failed", error: String(err).slice(0, 200) })));
     // Builds approved from a card are not train issues: this reads GitHub for them and tells the team once if one failed.
     await this.syncBuilds([], true).catch((err) => console.error(JSON.stringify({ msg: "build sync failed", error: String(err).slice(0, 200) })));
@@ -8637,6 +8652,11 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   }
 
   private async gh(method: string, path: string, body?: unknown): Promise<unknown> {
+    if (method === "GET") return this.ghCall(method, path, body);
+    try { const r = await this.ghCall(method, path, body); logWrite(this.ctx.storage.sql, method, path, "confirmed"); return r; }
+    catch (err) { logWrite(this.ctx.storage.sql, method, path, outcomeOf(err)); throw err; }
+  }
+  private async ghCall(method: string, path: string, body?: unknown): Promise<unknown> {
     const res = await fetch(`https://api.github.com${path}`, {
       method,
       headers: {
@@ -9791,6 +9811,92 @@ export function mergeBlock(repo: string, p: MergePull, files: { filename: string
   if (files.length < p.changed_files) return "It changes too many files to check here. Merge it on GitHub.";
   if (files.some((f) => [f.filename, f.previous_filename ?? ""].some((n) => /^\.github\//i.test(n)))) return "It changes the workflows that check and deploy Harbor. Read those and merge it on GitHub.";
   return null;
+}
+HARBOR_EOF
+
+cat > src/outbox.ts <<'HARBOR_EOF'
+/**
+ * The effect outbox (runway 39 / 633I, with 92 and 101): one record for every write Harbor makes on GitHub.
+ *
+ * An effect that must happen once (filing a build issue) has a name. It goes planned → submitted → confirmed, refused or
+ * unknown. "Unknown" means the answer was lost: Harbor asks GitHub whether it happened before it ever sends it again, and if
+ * it can't ask, it waits. Every other write is logged with its outcome. No text, title or key is stored, only what was
+ * written where, when, and for whom.
+ */
+
+export interface OutboxSql { exec(q: string, ...a: unknown[]): { toArray(): Record<string, unknown>[] } }
+export type EffectState = "submitted" | "confirmed" | "refused" | "unknown";
+export interface Effect { key: string; kind: string; target: string; who?: string }
+export const KEEP_MS = 90 * 86_400_000;
+/** GitHub's lists can lag a minute behind, so "not there" is only believed after this long. */
+export const SETTLE_MS = 3 * 60_000;
+export const TRIES_MAX = 5;
+
+export function ensureOutbox(sql: OutboxSql): void {
+  sql.exec("CREATE TABLE IF NOT EXISTS effects (key TEXT PRIMARY KEY, kind TEXT, target TEXT, who TEXT, state TEXT, ref TEXT, tries INTEGER DEFAULT 0, at INTEGER, told INTEGER DEFAULT 0)");
+  sql.exec("CREATE INDEX IF NOT EXISTS effects_at ON effects(at)");
+}
+/** GitHub said no (it did not happen), or the answer was lost (it may have). Harbor's own errors read "GitHub POST /x → 422 …". */
+export function outcomeOf(err: unknown): "refused" | "unknown" {
+  const code = Number(/ → (\d{3})\b/.exec(String(err))?.[1]);
+  return code >= 400 && code < 500 && code !== 408 ? "refused" : "unknown";
+}
+export class EffectUnknown extends Error {}
+
+/**
+ * Do something once. `send` does it; `find` asks whether it is already there and answers null when it isn't, or throws when it
+ * can't tell. Returns what `send` or `find` gave. Throws EffectUnknown while nobody knows, so the caller tries again later.
+ */
+export async function once<T>(sql: OutboxSql, e: Effect, send: () => Promise<T>, find: () => Promise<T | null>, refOf: (t: T) => string, now: () => number = Date.now): Promise<{ value: T; repeated: boolean }> {
+  const row = sql.exec("SELECT state, tries, at, ref FROM effects WHERE key = ?", e.key).toArray()[0];
+  const set = (state: EffectState, ref = "") => sql.exec("UPDATE effects SET state = ?, ref = CASE WHEN ? = '' THEN ref ELSE ? END WHERE key = ?", state, ref, ref, e.key);
+  if (row && row.state !== "refused") {
+    let there: T | null;
+    try { there = await find(); } catch (err) { throw new EffectUnknown(`${e.kind} on ${e.target}: can't tell yet whether it was done, so it is not sent again (${String(err).slice(0, 80)})`); }
+    if (there) { set("confirmed", refOf(there)); return { value: there, repeated: true }; }
+    if (row.state === "confirmed") throw new EffectUnknown(`${e.kind} on ${e.target}: it was made${row.ref ? ` (${row.ref})` : ""} but GitHub doesn't list it, so it is not made again`);
+    if (now() - Number(row.at) < SETTLE_MS) throw new EffectUnknown(`${e.kind} on ${e.target}: the last try has no answer yet; Harbor looks again in a few minutes`);
+    if (Number(row.tries) >= TRIES_MAX) throw new EffectUnknown(`${e.kind} on ${e.target}: tried ${row.tries} times without an answer. A person needs to look`);
+  }
+  // Written before it is sent: if Harbor stops here, the next run asks first.
+  sql.exec("INSERT INTO effects (key, kind, target, who, state, ref, tries, at) VALUES (?, ?, ?, ?, 'submitted', '', 1, ?) ON CONFLICT(key) DO UPDATE SET state = 'submitted', tries = tries + 1, at = excluded.at, told = 0", e.key, e.kind, e.target, (e.who ?? "").slice(0, 60), now());
+  try {
+    const value = await send();
+    set("confirmed", refOf(value));
+    return { value, repeated: false };
+  } catch (err) {
+    if (outcomeOf(err) === "refused") { set("refused"); throw err; }
+    const there = await find().catch(() => null); // often it did happen and only the answer was lost
+    if (there) { set("confirmed", refOf(there)); return { value: there, repeated: true }; }
+    set("unknown");
+    throw new EffectUnknown(`${e.kind} on ${e.target}: GitHub's answer was lost; Harbor asks before it tries again`);
+  }
+}
+
+/** "/repos/o/r/issues/12/comments" → "o/r issues/comments": what kind of thing, never which words. */
+export function writeKind(method: string, path: string): { kind: string; target: string } {
+  const m = /^\/repos\/([^/]+\/[^/]+)\/([^?]*)/.exec(path), rest = m?.[2] ?? path.split("?")[0]!.slice(1);
+  const num = /(?:issues|pulls|runs)\/(\d+)/.exec(rest)?.[1];
+  const kind = rest.startsWith("contents/") ? "file" : rest.replace(/\/\d+/g, "").slice(0, 40);
+  return { kind: `${method} ${kind}`, target: `${m?.[1] ?? "github"}${num ? `#${num}` : ""}` };
+}
+/** One plain write, after the fact. It never blocks the work it describes. */
+export function logWrite(sql: OutboxSql, method: string, path: string, state: EffectState, now = Date.now()): void {
+  try {
+    const { kind, target } = writeKind(method, path);
+    sql.exec("INSERT INTO effects (key, kind, target, who, state, ref, tries, at) VALUES (?, ?, ?, '', ?, '', 1, ?)", `w:${now}:${Math.random().toString(36).slice(2, 10)}`, kind, target, state, now);
+    if (Math.random() < 0.02) sql.exec("DELETE FROM effects WHERE at < ?", now - KEEP_MS);
+  } catch { /* the log is not the work */ }
+}
+/** Named effects nobody has settled, old enough to matter and not yet told. */
+export function unsettled(sql: OutboxSql, now = Date.now()): { key: string; kind: string; target: string; at: number; told: boolean }[] {
+  return sql.exec("SELECT key, kind, target, at, told FROM effects WHERE state IN ('submitted','unknown') AND key NOT LIKE 'w:%' AND at < ? ORDER BY at", now - SETTLE_MS).toArray().map((r) => ({ key: String(r.key), kind: String(r.kind), target: String(r.target), at: Number(r.at), told: !!Number(r.told) }));
+}
+/** The line in `status`: writes in the last day, and anything nobody can vouch for. */
+export function outboxLine(sql: OutboxSql, now = Date.now()): string {
+  const n = (q: string, ...a: unknown[]) => Number(sql.exec(q, ...a).toArray()[0]?.n ?? 0), day = now - 86_400_000;
+  const all = n("SELECT COUNT(*) AS n FROM effects WHERE at > ?", day), no = n("SELECT COUNT(*) AS n FROM effects WHERE at > ? AND state = 'refused'", day), lost = n("SELECT COUNT(*) AS n FROM effects WHERE at > ? AND state = 'unknown'", day);
+  return `Writes to GitHub: ${all} in a day, ${no} refused, ${lost} with no answer.${unsettled(sql, now).length ? ` ⚠ Not settled: ${unsettled(sql, now).slice(0, 3).map((u) => `${u.kind} on ${u.target}`).join(", ")}.` : ""}`;
 }
 HARBOR_EOF
 

@@ -81,6 +81,7 @@ import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId,
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 import { engineOf, extractPatch, refusePatch } from "./patch";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet } from "./later";
+import { ensureOutbox, logWrite, once, outboxLine, outcomeOf, unsettled } from "./outbox";
 import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
 import { crewOf, heldBy, newestRuns, pullFor, runOf, sayComment, sayProblem, type GhComment, type GhIssue, type Run } from "./live";
 import { HUB_LABEL, HUB_RECHECK_MS, apiBillingOn, decideBilling, heartbeatDue, answerComment, hubBridgeLine, hubCapabilities, hubIssue, hubProgress, needsYou, hubRepos, isAdmin, pickRepo, type HubInvocation } from "./hub";
@@ -510,6 +511,8 @@ export function score(card: Pick<Card, "milestone" | "value" | "risk_reduction" 
   return { wsjf, priority, moscow, distance, version: SCORE_VERSION };
 }
 
+type FiledIssue = { number: number; html_url: string };
+
 export class IntakeBrain extends DurableObject<Env> {
   /** Per run: the threads that saved links, and which links couldn't be read. */
   private captureReports: { spaceId: string; rootId: string; ids: string[] }[] = [];
@@ -550,6 +553,7 @@ export class IntakeBrain extends DurableObject<Env> {
       this.ctx.storage.sql.exec(`UPDATE items SET issue_repo = ? WHERE issue IS NOT NULL AND issue_repo IS NULL`, this.repo());
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS spend (week TEXT, agent TEXT, usd REAL, calls INTEGER, PRIMARY KEY (week, agent))`);
       // 640B: Claude's hub invocations and the build issue each became (src/hub.ts).
+      ensureOutbox(this.ctx.storage.sql); // 39: every write on GitHub, once and on record
       ensureInbox(this.ctx.storage.sql); // T08: one inbox (src/inbox.ts)
       ensureTrace(this.ctx.storage.sql); // T11: one trace ID, end to end (src/trace.ts)
       ensureAttempts(this.ctx.storage.sql); ensureFlags(this.ctx.storage.sql); // #251: attempt log and task flags
@@ -1873,6 +1877,12 @@ export class IntakeBrain extends DurableObject<Env> {
     ].join("\n");
   }
 
+  /** The issue that carries a marker, among the newest hundred, or null. Throws when GitHub can't be read: "can't tell" is not "not there". */
+  private async findIssue(repo: string, mark: string): Promise<FiledIssue | null> {
+    const recent = (await this.gh("GET", `/repos/${repo}/issues?state=all&per_page=100&sort=created&direction=desc`)) as (FiledIssue & { body?: string | null })[];
+    if (!Array.isArray(recent)) throw new Error("GitHub's list of issues could not be read");
+    return recent.find((i) => (i.body ?? "").includes(mark)) ?? null;
+  }
   private async promote(itemId: string, log: string[]): Promise<void> {
     if (this.promoting.has(itemId) || !this.env.INTAKE_GH_TOKEN) return;
     this.promoting.add(itemId);
@@ -1915,14 +1925,14 @@ export class IntakeBrain extends DurableObject<Env> {
         return void log.push(`refused ${itemId}: ${refused.join("; ")}`);
       }
       const payload = { title: `${trackerId(itemId)} · ${spec.title}`, body: `${goal}\n\n${renderContract(contract)}\n`, labels };
-      // Idempotent: a crash between the POST and the UPDATE below must not file a second issue on retry.
-      const marker = `harbor-item:${itemId}`;
-      const recent = (await this.gh("GET", `/repos/${repo}/issues?state=all&per_page=50&sort=created&direction=desc`).catch(() => [])) as { number: number; html_url: string; body?: string | null }[];
-      const existing = Array.isArray(recent) ? recent.find((i) => (i.body ?? "").includes(marker)) : undefined;
-      const issue = existing ?? ((await this.gh("POST", `/repos/${repo}/issues`, payload).catch((err) => {
+      // Once per card and repo (39): a crash, a lost answer or a failed look-up must never file a second issue.
+      const find = () => this.findIssue(repo, `harbor-item:${itemId}`);
+      const before = await find(); // throws when GitHub can't be read: then nothing is filed, and the next run tries again
+      const filed = before ? { value: before, repeated: true } : await once<FiledIssue>(this.ctx.storage.sql, { key: `issue:${repo}:${itemId}`, kind: "build issue", target: repo, who: approver }, () => this.gh("POST", `/repos/${repo}/issues`, payload).catch((err) => {
         if (!String(err).includes("422")) throw err;
         return this.gh("POST", `/repos/${repo}/issues`, { title: payload.title, body: payload.body }); // labels refused: file it bare
-      })) as { number: number; html_url: string });
+      }) as Promise<FiledIssue>, find, (i) => `#${i.number}`);
+      const issue = filed.value, existing = filed.repeated;
       this.ctx.storage.sql.exec("UPDATE items SET status = 'promoted', issue = ?, issue_repo = ? WHERE id = ?", issue.number, repo, itemId);
       this.traceEvent(itemId, "issue", `${repo}#${issue.number}`);
       this.justFiled.set(`${repo}#${issue.number}`, { lane: spec.lane, at: Date.now() });
@@ -2214,7 +2224,7 @@ export class IntakeBrain extends DurableObject<Env> {
         }
         const bill = decideBilling(inv.options?.billing, isAdmin(this.env.HARBOR_ADMINS, inv.trigger.authorId, who), apiBillingOn(this.env.HUB_CLAUDE_API_BILLING, repo));
         const { comments, ...draft } = hubIssue(inv, { repo, billing: bill.billing, threadUrl: this.threadLink(spaceId, threadRootId), who });
-        const issue = (await this.gh("POST", `/repos/${repo}/issues`, draft)) as { number: number; html_url: string };
+        const { value: issue } = await once<FiledIssue>(this.ctx.storage.sql, { key: `hub:${repo}:${inv.id}`, kind: "build issue", target: repo, who }, () => this.gh("POST", `/repos/${repo}/issues`, draft) as Promise<FiledIssue>, () => this.findIssue(repo, `<!-- hub-invocation:${inv.id} -->`), (i) => `#${i.number}`);
         try { for (const body of comments ?? []) await this.gh("POST", `/repos/${repo}/issues/${issue.number}/comments`, { body }); }
         catch (err) { // half a patch must not be built
           await this.gh("PATCH", `/repos/${repo}/issues/${issue.number}`, { state: "closed" }).catch(() => {});
@@ -2868,6 +2878,7 @@ export class IntakeBrain extends DurableObject<Env> {
       flagsLine(openFlags(this.ctx.storage.sql)),
       `Cards waiting for ✅: ${n("posted")} · specs waiting for approval: ${n("spec")} · queued for a lane: ${n("queued")}. Lane limit ${this.maxOpenPerLane()}, daily intake cap ${this.dailyCap()}.`,
       await this.deployLine(),
+      outboxLine(this.ctx.storage.sql),
       alertsLine(this.env),
       dataRulesLine(this.env),
       await this.lastActivityLine(),
@@ -3590,6 +3601,10 @@ export class IntakeBrain extends DurableObject<Env> {
    */
   async watch(): Promise<void> {
     if (!this.env.INTAKE_GH_TOKEN || (await this.paused())) return;
+    for (const u of unsettled(this.ctx.storage.sql).filter((x) => !x.told)) { // 39: said once, by a person settled
+      this.ctx.storage.sql.exec("UPDATE effects SET told = 1 WHERE key = ?", u.key);
+      await this.alert({ level: "high", title: "Harbor lost an answer from GitHub", body: `It can't tell whether the ${u.kind} on ${u.target} was made. It won't make a second one before it has looked. Approve the card again to have it look now.`, url: `https://github.com/${u.target}/issues` }).catch(() => []);
+    }
     await this.stallSweep().catch((err) => console.error(JSON.stringify({ msg: "stall sweep failed", error: String(err).slice(0, 200) })));
     // Builds approved from a card are not train issues: this reads GitHub for them and tells the team once if one failed.
     await this.syncBuilds([], true).catch((err) => console.error(JSON.stringify({ msg: "build sync failed", error: String(err).slice(0, 200) })));
@@ -5168,6 +5183,11 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   }
 
   private async gh(method: string, path: string, body?: unknown): Promise<unknown> {
+    if (method === "GET") return this.ghCall(method, path, body);
+    try { const r = await this.ghCall(method, path, body); logWrite(this.ctx.storage.sql, method, path, "confirmed"); return r; }
+    catch (err) { logWrite(this.ctx.storage.sql, method, path, outcomeOf(err)); throw err; }
+  }
+  private async ghCall(method: string, path: string, body?: unknown): Promise<unknown> {
     const res = await fetch(`https://api.github.com${path}`, {
       method,
       headers: {
