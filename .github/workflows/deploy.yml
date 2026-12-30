@@ -90,6 +90,9 @@ jobs:
           GROK_WAKE_KEY: ${{ secrets.GROK_WAKE_KEY }}
           # The inbox Gemini's task watches. A secret because the repo and its logs are public.
           GEMINI_WAKE_EMAIL: ${{ secrets.GEMINI_WAKE_EMAIL }}
+          # Starts Antigravity on a mention (src/antigravity.ts). Paid by use; Harbor doesn't start it without both.
+          ANTIGRAVITY_API_KEY: ${{ secrets.ANTIGRAVITY_API_KEY }}
+          ANTIGRAVITY_SEAT_KEY: ${{ secrets.ANTIGRAVITY_SEAT_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           INTAKE_GH_TOKEN: ${{ secrets.INTAKE_GH_TOKEN }}
           X_CLIENT_SECRET: ${{ secrets.X_CLIENT_SECRET }}

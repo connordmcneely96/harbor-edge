@@ -9,7 +9,7 @@
  */
 
 /** How Harbor gets work to the agent. */
-export type Reach = "builder" | "webhook" | "email" | "poll" | "door";
+export type Reach = "builder" | "webhook" | "email" | "api" | "poll" | "door";
 /** Who pays for the agent's work. */
 export type Payer = "own-runtime" | "own-key" | "free-pool";
 
@@ -29,17 +29,17 @@ export interface AgentRecord {
   secret?: string;
 }
 
-export const REACHES: Reach[] = ["builder", "webhook", "email", "poll", "door"];
+export const REACHES: Reach[] = ["builder", "webhook", "email", "api", "poll", "door"];
 export const PAYERS: Payer[] = ["own-runtime", "own-key", "free-pool"];
 /** Reaches that start an agent the moment it is mentioned (src/wake.ts). */
-export const WAKE_REACHES: Reach[] = ["webhook", "email"];
+export const WAKE_REACHES: Reach[] = ["webhook", "email", "api"];
 
 // All four run on the owner's own plan, on their side: Harbor holds no plan sign-in (docs/multi-tenant.md, rule 6).
 export const AGENT_RECORDS: AgentRecord[] = [
   { id: "claude", names: ["Claude"], engine: "claude", reach: "builder", pays: "own-runtime", harness: "claude-code-action", skills: null, mcp: null, work: ["code", "check"] },
   { id: "grok-chief", names: ["Grok"], engine: "grok", reach: "webhook", pays: "own-runtime", harness: null, skills: null, mcp: null, work: ["scout", "digest", "spec"], secret: "GROK_WAKE_KEY" },
   { id: "gemini-agent", names: ["Gemini"], engine: "gemini", reach: "email", pays: "own-runtime", harness: null, skills: null, mcp: null, work: ["research"], secret: "GEMINI_WAKE_EMAIL" },
-  { id: "antigravity", names: ["Antigravity"], engine: "gemini", reach: "poll", pays: "own-runtime", harness: null, skills: null, mcp: null, work: ["code"] },
+  { id: "antigravity", names: ["Antigravity"], engine: "gemini", reach: "api", pays: "own-runtime", harness: null, skills: null, mcp: null, work: ["code"], secret: "ANTIGRAVITY_API_KEY" },
 ];
 
 const SECRET_NAME = /^[A-Z][A-Z0-9_]{2,}$/;

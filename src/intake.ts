@@ -63,6 +63,7 @@ import { ASK_TEXT, claimAsk, closingReason, ensureMisses, fillMiss, missIssueTex
 import { clearSilence, closeFlag, closeNoRecord, closeSilence, ensureFlags, flagsLine, KIND_WORDS, fromTeam, hasRecord, isRecordComment, mayCloseFlag, openFlags, parseCloseCommand, raiseFlag, raiseSilence } from "./task-flags";
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
 import { mayPost, parseRoomPost, renderRoom, ROOM_TITLE, roomTarget, type RoomComment, type RoomMember, type RoomMessage } from "./room";
+import { dailyRuns, starter, startAntigravity } from "./antigravity";
 import { anyWake, canWake, mailTarget, sendWake, sendWakeMail, WAKE_ENGINES, WAKE_NAME, wakeTarget, wakesFor, type Wake, type WakeEngine, type WakeInvocation, type WakeMember } from "./wake";
 import { engineMember, handoffBlock, mentionToken, trainEngine, trainKey, trainPost, type TrainMember } from "./train";
 import { DurableObject } from "cloudflare:workers";
@@ -78,6 +79,7 @@ import { promptHasNote, reuseKey, sqlReuseStore, withReuse, type ReuseStore } fr
 import { failureSignature, judge, loadThread, loopStatusLine, noteDone, noteFailure, stopLine, type LoopEvent, type LoopRole, type ThreadLoop } from "./loop-guard";
 import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
 import { craftRoute, scrapeRoute } from "./craft-anything";
+import { proposalMessage, proposalOf, proposalUnread } from "./proposal";
 import { SPRINT_LIST_PATH, SPRINT_LIST_TTL, approvedLine, buildsByRunway, confirmedLine, mergesByWeek, parseSprintList, progressOf, pullsByRunway, stateNow, stillWaiting, whyNotApprovable, type SprintApproval, type SprintBuild, type SprintList, type SprintProgress, type SprintSource, type SprintState } from "./sprint-list";
 import { grokTemplatesRoute } from "./grok-bot-templates";
 import { grokbotFeedRoute } from "./fetch-grokbot-templates";
@@ -408,6 +410,8 @@ export function ideaTitle(text: string): string {
   return l.length <= 90 ? l : `${l.slice(0, 88).replace(/\s+\S*$/, "")} …`;
 }
 const localDay = () => new Date().toLocaleDateString("en-CA", { timeZone: "America/Chicago" });
+/** GitHub writes comment times in whole seconds, so the last comment waits until the parts are safely older. */
+export const PATCH_GAP_MS = 2_500;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const cell = (s: string) => s.replace(/\|/g, "\\|").replace(/\s*\n\s*/g, " ").trim();
 const list = (v?: string) => (v ?? "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -2237,6 +2241,39 @@ export class IntakeBrain extends DurableObject<Env> {
     });
   }
 
+  /** #314 (runway 94): show the tape. Under an agent's result in a train or hub thread, post once, in that same thread, the line naming numbers with no source. Blocks nothing, wakes nobody, never under a person's message or Harbor's own. */
+  async showTape(reply: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string }): Promise<string> {
+    try {
+      if (!reply?.messageId || !reply.spaceId || !reply.threadRootId || !reply.authorId || typeof reply.body !== "string") return "";
+      const key = `tape:${reply.messageId}`;
+      const held = this as unknown as { tapeHeld?: Set<string> };
+      held.tapeHeld ??= new Set<string>();
+      if (held.tapeHeld.has(key)) return ""; // two deliveries at once: the first one holds it
+      held.tapeHeld.add(key);
+      if (reply.authorId === (await this.me())) { held.tapeHeld.delete(key); return ""; } // never under Harbor's own message
+      const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; kind?: string; ownerId?: string; agentKind?: string }[] };
+      const author = members.find((m) => m.id === reply.authorId);
+      if (!author || !(author.kind === "agent" || author.ownerId || author.agentKind)) { held.tapeHeld.delete(key); return ""; } // never under a person's message
+      if (extractPatch(reply.body)) { held.tapeHeld.delete(key); return ""; } // a patch is its own evidence: its checks run on every pull request
+      const { tapeLine } = await import("./tape");
+      const line = tapeLine(reply.body);
+      if (!line) { held.tapeHeld.delete(key); return ""; }
+      if ((await this.ctx.storage.get(key)) !== undefined) { held.tapeHeld.delete(key); return ""; } // the same message delivered twice gets one line
+      await this.ctx.storage.put(key, Date.now());
+      try {
+        // Same Space and thread the reply was read in, so a private Space's reply stays in that Space. No wake.
+        await this.harbor("POST", `/v1/spaces/${encodeURIComponent(reply.spaceId)}/messages`, { threadRoot: reply.threadRootId, body: line, actingMode: "direct" });
+      } catch {
+        held.tapeHeld.delete(key);
+        await this.ctx.storage.delete(key).catch(() => {});
+        return "";
+      }
+      return line;
+    } catch {
+      return "";
+    }
+  }
+
   private async hubSweepOnce(): Promise<string> {
     // Trimmed: a key pasted from a phone can carry a newline, which no request header accepts.
     const key = this.env.HUB_AGENT_KEY_CLAUDE!.trim();
@@ -2294,6 +2331,7 @@ export class IntakeBrain extends DurableObject<Env> {
         const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; displayName: string }[] };
         const who = members.find((m) => m.id === inv.trigger.authorId)?.displayName ?? "someone";
         const found = extractPatch(inv.trigger.body);
+        await this.showTape({ messageId: inv.trigger.messageId, authorId: inv.trigger.authorId, body: inv.trigger.body, spaceId, threadRootId }); // #314
         const seat = engineOf(who, ""); // the author only: a person writing "Grok" is not Grok
         if (seat) await this.ctx.storage.put(`seat:${seat}:post`, { at: Date.now() }); // T12: the seat answered
         if (found) {
@@ -2309,7 +2347,13 @@ export class IntakeBrain extends DurableObject<Env> {
         const bill = decideBilling(inv.options?.billing, isAdmin(this.env.HARBOR_ADMINS, inv.trigger.authorId, who), apiBillingOn(this.env.HUB_CLAUDE_API_BILLING, repo));
         const { comments, ...draft } = hubIssue(inv, { repo, billing: bill.billing, threadUrl: this.threadLink(spaceId, threadRootId), who });
         const { value: issue } = await once<FiledIssue>(this.ctx.storage.sql, { key: `hub:${repo}:${inv.id}`, kind: "build issue", target: repo, who }, () => this.gh("POST", `/repos/${repo}/issues`, draft) as Promise<FiledIssue>, () => this.findIssue(repo, `<!-- hub-invocation:${inv.id} -->`), (i) => `#${i.number}`);
-        try { for (const body of comments ?? []) await this.gh("POST", `/repos/${repo}/issues/${issue.number}/comments`, { body }); }
+        try {
+          for (const [i, body] of (comments ?? []).entries()) {
+            // The builder reads only comments made before the second its own word was posted. 30 Dec: part 2 went out in that same second and was lost.
+            if (i && i === comments!.length - 1) await sleep(PATCH_GAP_MS);
+            await this.gh("POST", `/repos/${repo}/issues/${issue.number}/comments`, { body });
+          }
+        }
         catch (err) { // half a patch must not be built
           await this.gh("PATCH", `/repos/${repo}/issues/${issue.number}`, { state: "closed" }).catch(() => {});
           throw err;
@@ -3042,13 +3086,40 @@ export class IntakeBrain extends DurableObject<Env> {
   /** Sunday evening in Texas, once a week (37): how the work went, for the team. Claimed first, so a retry never posts a second. */
   private async weekInNumbers(log: string[]): Promise<void> {
     const week = isoWeek(), key = "quality:week";
-    if (!this.env.AGENT_KEY || !this.env.AGENT_ORG || (await this.ctx.storage.get(key)) === week) return;
-    await this.ctx.storage.put(key, week);
-    const got = await this.recentPulls(3), rows = got && (got.flatMap(([, r]) => r) as PullRow[]);
-    // Sunday evening in Texas is already Monday, a new week, in UTC: the spend is the week that just ended.
-    const s = this.ctx.storage.sql.exec("SELECT COALESCE(SUM(usd), 0) AS usd, COALESCE(SUM(calls), 0) AS calls FROM spend WHERE week = ?", isoWeek(new Date(Date.now() - 86_400_000))).toArray()[0], spent = { usd: Number(s?.usd ?? 0), calls: Number(s?.calls ?? 0) };
-    await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: weekMessage(this.quality(rows, 7), this.quality(rows, 7, 7), spent), actingMode: "direct" });
-    log.push("weekly: posted the week in numbers");
+    if (!this.env.AGENT_KEY || !this.env.AGENT_ORG) return;
+    // 36: two runs at once: the first to get here claims the week before any await. Numbers already out: the proposal has its own claim.
+    if (this.proposing.has("n" + week)) return; // the other run is posting both
+    this.proposing.add("n" + week);
+    try {
+      if ((await this.ctx.storage.get(key)) === week) { this.proposing.delete("n" + week); return void (await this.weekProposal(week, log)); }
+      await this.ctx.storage.put(key, week);
+      const got = await this.recentPulls(3), rows = got && (got.flatMap(([, r]) => r) as PullRow[]);
+      // Sunday evening in Texas is already Monday, a new week, in UTC: the spend is the week that just ended.
+      const s = this.ctx.storage.sql.exec("SELECT COALESCE(SUM(usd), 0) AS usd, COALESCE(SUM(calls), 0) AS calls FROM spend WHERE week = ?", isoWeek(new Date(Date.now() - 86_400_000))).toArray()[0], spent = { usd: Number(s?.usd ?? 0), calls: Number(s?.calls ?? 0) };
+      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: weekMessage(this.quality(rows, 7), this.quality(rows, 7, 7), spent), actingMode: "direct" });
+      log.push("weekly: posted the week in numbers");
+    } finally { this.proposing.delete("n" + week); }
+    await this.weekProposal(week, log);
+  }
+  private proposing = new Set<string>();
+  /** Right after the numbers, once a week (36): what next week can hold. Proposes only; files, labels and approves nothing. */
+  private async weekProposal(week: string, log: string[]): Promise<void> {
+    const key = "proposal:week";
+    if (this.proposing.has(week)) return;
+    this.proposing.add(week);
+    try {
+      if ((await this.ctx.storage.get(key)) === week) return;
+      await this.ctx.storage.put(key, week);
+      let body: string;
+      try {
+        const { states, src } = await this.sprintStates();
+        if (!src.rows) body = proposalUnread("GitHub's pull requests");
+        else if (!src.builds) body = proposalUnread("GitHub's build issues");
+        else body = proposalMessage(proposalOf(src.list, states, src.builds, src.rows, Date.now(), new Set(Object.keys(stillWaiting(await this.approvedSprints(), src.builds)))));
+      } catch { body = proposalUnread("the sprint list"); }
+      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body, actingMode: "direct" });
+      log.push("weekly: posted the sprint proposal");
+    } finally { this.proposing.delete(week); }
   }
 
   private async approvedSprints(): Promise<Record<string, SprintApproval>> {
@@ -4247,6 +4318,9 @@ export class IntakeBrain extends DurableObject<Env> {
         const target = mailTarget(this.env);
         if (!target) throw new Error("GEMINI_WAKE_EMAIL is missing");
         await sendWakeMail(target, wake, link);
+      } else if (wake.engine === "antigravity") {
+        await this.ctx.storage.put(this.wakeKey(wake.engine), { at: new Date().toISOString(), outcome: await this.startAntigravity() });
+        return;
       } else {
         const target = wakeTarget(this.env, "grok");
         if (!target) throw new Error("GROK_WAKE_URL or GROK_WAKE_KEY is missing");
@@ -4256,7 +4330,7 @@ export class IntakeBrain extends DurableObject<Env> {
     }, () => Date.now(), async (row, why) => {
       const wake = JSON.parse(row.payload) as Wake, name = WAKE_NAME[wake.engine];
       await this.ctx.storage.put(this.wakeKey(wake.engine), { at: new Date().toISOString(), outcome: `failed: ${why}`.slice(0, 160) });
-      await this.alert({ level: "high", title: `Harbor couldn't wake ${name}`, body: `A mention is waiting for ${name}: ${why}. Tell ${name} to check Harbor, then fix ${wake.engine === "gemini" ? "the wake email" : "the routine"}.`, url: this.threadLink(wake.spaceId, wake.threadRootId) });
+      await this.alert({ level: "high", title: `Harbor couldn't wake ${name}`, body: `A mention is waiting for ${name}: ${why}. ${wake.engine === "antigravity" ? "Its hourly run still picks this up." : `Tell ${name} to check Harbor, then fix ${wake.engine === "gemini" ? "the wake email" : "the routine"}.`}`, url: this.threadLink(wake.spaceId, wake.threadRootId) });
     });
     await drain(sql, "room", crypto.randomUUID(), (row: InboxRow) => this.roomPost(JSON.parse(row.payload) as { id: number; body: string }), () => Date.now(), async (row, why) => {
       await this.roomNote(`comment ${row.key}: not posted, ${why}`);
@@ -4579,6 +4653,21 @@ export class IntakeBrain extends DurableObject<Env> {
     return last ? `Claude room: ${last.at.slice(11, 16)}Z → ${last.outcome}.` : "Claude room: on, nothing copied yet.";
   }
 
+  /** One paid run for one mention, inside the day's number. Counted before the call: a lost answer may still have started one. */
+  private async startAntigravity(): Promise<string> {
+    const s = starter(this.env);
+    if (!s) throw new Error("ANTIGRAVITY_API_KEY or ANTIGRAVITY_SEAT_KEY is missing or not a key");
+    const day = new Date().toISOString().slice(0, 10), top = dailyRuns(this.env);
+    const was = await this.ctx.storage.get<{ day: string; n: number }>("antigravity:runs"), n = was?.day === day ? was.n : 0;
+    if (n >= top) return `${top} runs today, the most allowed: this one waits for the hourly run`;
+    await this.ctx.storage.put("antigravity:runs", { day, n: n + 1 });
+    try { await startAntigravity(s); } catch (err) {
+      if (/HTTP 4\d\d/.test(String(err))) await this.ctx.storage.put("antigravity:runs", { day, n }); // refused outright: nothing ran
+      throw err;
+    }
+    return `started Antigravity (${n + 1} of ${top} today)`;
+  }
+
   private wakeKey(engine: WakeEngine): string {
     return engine === "grok" ? "wake:last" : `wake:last:${engine}`;
   }
@@ -4587,7 +4676,7 @@ export class IntakeBrain extends DurableObject<Env> {
   private async wakeLine(): Promise<string> {
     const lines: string[] = [];
     for (const e of WAKE_ENGINES) {
-      if (!canWake(this.env, e)) { lines.push(`${WAKE_NAME[e]} wake: off (${e === "grok" ? "GROK_WAKE_URL and GROK_WAKE_KEY" : "GEMINI_WAKE_EMAIL"} not set).`); continue; }
+      if (!canWake(this.env, e)) { lines.push(`${WAKE_NAME[e]} wake: ${e === "antigravity" ? "off, it looks once an hour (ANTIGRAVITY_API_KEY and ANTIGRAVITY_SEAT_KEY not set)" : `off (${e === "grok" ? "GROK_WAKE_URL and GROK_WAKE_KEY" : "GEMINI_WAKE_EMAIL"} not set)`}.`); continue; }
       const last = await this.ctx.storage.get<{ at: string; outcome: string }>(this.wakeKey(e));
       lines.push(`${WAKE_NAME[e]} wake: on${last ? `, last ${last.at.slice(11, 16)}Z → ${last.outcome}` : ", nothing to wake yet"}.`);
     }

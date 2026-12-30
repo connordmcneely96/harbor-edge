@@ -88,6 +88,12 @@ export interface Env {
   GROK_WAKE_KEY?: string;
   // The same for Gemini: an email to the inbox its task watches. Off unless GEMINI_WAKE_EMAIL is set.
   GEMINI_WAKE_EMAIL?: string;
+  // Antigravity on a mention, through the Gemini API (src/antigravity.ts). Off unless both keys are set; the rest have defaults.
+  ANTIGRAVITY_API_KEY?: string;
+  ANTIGRAVITY_SEAT_KEY?: string;
+  ANTIGRAVITY_AGENT?: string;
+  ANTIGRAVITY_DAILY_RUNS?: string;
+  ANTIGRAVITY_MAX_TOKENS?: string;
   WAKE_FROM?: string;
   WAKE_MAIL?: MailBinding;
   /** 640B: the repo a hub build goes to by default (must be in BUILD_REPOS or be INTAKE_GH_REPO). */
@@ -350,7 +356,7 @@ const worker = {
     const mayMention =
       request.method === "POST" && (url.pathname === "/mcp" || /^\/v1\/spaces\/[^/]+\/messages$/.test(url.pathname));
     if (mayMention && env.AGENT_KEY && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
-      const posted = url.pathname !== "/mcp" ? ((await request.clone().json().catch(() => null)) as { threadRoot?: string } | null) : null;
+      const posted = url.pathname !== "/mcp" ? ((await request.clone().json().catch(() => null)) as { threadRoot?: string; body?: string } | null) : null;
       const wakes = anyWake(env);
       const mcpSpace = !posted ? mcpPostSpace(await request.clone().text().catch(() => "")) : null;
       const response = await proxyToHarbor(request, env, url);
@@ -363,9 +369,11 @@ const worker = {
       if (response.ok && wakes && mcpSpace) ctx.waitUntil(intakeOf(env).wakeSpace(mcpSpace).catch(() => {}));
       if (response.ok && posted) {
         const spaceId = url.pathname.split("/")[3]!;
-        const answer = (await response.clone().json().catch(() => null)) as { message?: { author?: { memberId?: string } }; invocations?: WakeInvocation[] } | null;
+        const answer = (await response.clone().json().catch(() => null)) as { message?: { id?: string; author?: { memberId?: string } }; invocations?: WakeInvocation[] } | null;
         const authorId = answer?.message?.author?.memberId;
         if (wakes && answer?.invocations?.length) ctx.waitUntil(intakeOf(env).wakeFor(answer.invocations).catch(() => {}));
+        // 94: an agent's answer through its Harbor seat is read for numbers without a source. Intake decides who counts as an agent.
+        if (posted.threadRoot && typeof posted.body === "string" && /\d/.test(posted.body) && answer?.message?.id && authorId) ctx.waitUntil((async () => intakeOf(env).showTape({ messageId: answer.message!.id!, authorId, body: posted.body!, spaceId, threadRootId: posted.threadRoot! }))().then(() => {}).catch(() => {}));
         ctx.waitUntil(activity(request, env, url, { kind: "message", spaceId, reply: !!posted.threadRoot, ...(authorId ? { authorId } : {}) }));
       }
       return response;

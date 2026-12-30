@@ -23,7 +23,7 @@ describe("the counts", () => {
 test("posted once a week, also after a retry, with the spend of the week that ended", async () => {
   const db = new DatabaseSync(":memory:"), kv = new Map<string, any>(), said: string[] = [];
   const ctx = { blockConcurrencyWhile: (fn: () => unknown) => fn(), storage: { sql: { exec: (q: string, ...a: unknown[]) => { const st = db.prepare(q); if (/^\s*SELECT/i.test(q)) return { toArray: () => st.all(...(a as never[])) }; st.run(...(a as never[])); return { toArray: () => [] }; } }, get: async (k: string) => kv.get(k), put: async (k: string, v: unknown) => void kv.set(k, v), delete: async () => {}, list: async () => new Map(), setAlarm: async () => {}, getAlarm: async () => null } };
-  const b = new IntakeBrain(ctx as never, { AGENT_KEY: "k", AGENT_ORG: "o", APEX_DOMAIN: "s.e.com" } as never) as any; b.digestSpace = async () => "team"; b.recentPulls = async () => [["o/r", []]]; b.harbor = async (_m: string, _p: string, x: any) => { said.push(x.body); return {}; };
+  const b = new IntakeBrain(ctx as never, { AGENT_KEY: "k", AGENT_ORG: "o", APEX_DOMAIN: "s.e.com" } as never) as any; b.weekProposal = async () => {}; /* the proposal (36) has its own test */ b.digestSpace = async () => "team"; b.recentPulls = async () => [["o/r", []]]; b.harbor = async (_m: string, _p: string, x: any) => { said.push(x.body); return {}; };
   await b.weekInNumbers([]); await b.weekInNumbers([]); assert.equal(said.length, 1); assert.match(said[0]!, /The week in numbers/);
   kv.clear(); b.recentPulls = async () => null; await b.weekInNumbers([]); assert.match(said[1]!, /could not be read/);
 });

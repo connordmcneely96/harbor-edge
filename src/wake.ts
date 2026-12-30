@@ -9,19 +9,22 @@
  * Gemini has no address to call. Its tasks can start when an email arrives that matches a Gmail filter, so for Gemini the
  * wake is a short email from Harbor's own domain to the inbox Gemini watches: the same IDs and link, never the words.
  *
+ * Antigravity's web app has only a schedule, so Harbor starts the same agent through the Gemini API (src/antigravity.ts).
+ *
  * Each is off until its Worker secrets are set (GROK_WAKE_URL and GROK_WAKE_KEY; GEMINI_WAKE_EMAIL). Pure decisions and one fetch; IntakeBrain keeps the
  * queue (src/inbox.ts, kind "mention"), so a failed wake waits, tries again, and ends in an alert.
  */
 
+import { starter, type AntigravityEnv } from "./antigravity";
 import { AGENT_RECORDS, WAKE_REACHES, answersTo, assertRecords, type AgentRecord, type Reach } from "./agent-records";
 
 /** An engine name from an agent record: "grok" and "gemini" today, any record's engine tomorrow. */
 export type WakeEngine = string;
 /** Cloudflare's send_email binding (setup.sh adds it only when GEMINI_WAKE_EMAIL is set). */
 export interface MailBinding { send(m: { from: { email: string; name: string }; to: string; subject: string; text: string }): Promise<unknown> }
-export interface WakeEnv { GROK_WAKE_URL?: string; GROK_WAKE_KEY?: string; GEMINI_WAKE_EMAIL?: string; WAKE_FROM?: string; WAKE_MAIL?: MailBinding }
-export const WAKE_ENGINES: WakeEngine[] = ["grok", "gemini"]; // the two Harbor has secrets for (status lines)
-export const WAKE_NAME: Record<WakeEngine, string> = { grok: "Grok", gemini: "Gemini" };
+export interface WakeEnv extends AntigravityEnv { GROK_WAKE_URL?: string; GROK_WAKE_KEY?: string; GEMINI_WAKE_EMAIL?: string; WAKE_FROM?: string; WAKE_MAIL?: MailBinding }
+export const WAKE_ENGINES: WakeEngine[] = ["grok", "gemini", "antigravity"]; // the three Harbor has secrets for (status lines)
+export const WAKE_NAME: Record<WakeEngine, string> = { grok: "Grok", gemini: "Gemini", antigravity: "Antigravity" };
 export const WAKE_SUBJECT = "Harbor wake: Gemini has a mention waiting";
 const ADDRESS = /^[^\s@<>,;"]+@[^\s@<>,;"]+\.[^\s@<>,;"]+$/;
 export interface WakeInvocation { id: string; agentId: string; state: string; conversation: { spaceId: string; threadRootId: string } }
@@ -46,7 +49,7 @@ export function mailTarget(env: WakeEnv): { mail: MailBinding; from: string; to:
   return env.WAKE_MAIL && ADDRESS.test(to) && ADDRESS.test(from) ? { mail: env.WAKE_MAIL, from, to } : null;
 }
 
-export const canWake = (env: WakeEnv, engine: WakeEngine): boolean => !!(engine === "grok" ? wakeTarget(env, "grok") : engine === "gemini" ? mailTarget(env) : null);
+export const canWake = (env: WakeEnv, engine: WakeEngine): boolean => !!(engine === "grok" ? wakeTarget(env, "grok") : engine === "gemini" ? mailTarget(env) : engine === "antigravity" ? starter(env) : null);
 export const anyWake = (env: WakeEnv): boolean => WAKE_ENGINES.some((e) => canWake(env, e));
 
 const isAgent = (m: WakeMember) => !!(m.ownerId || m.agentKind);
@@ -62,7 +65,7 @@ export function wakesFor(invocations: WakeInvocation[], members: WakeMember[], r
   }
   return (Array.isArray(invocations) ? invocations : [])
     .filter((i) => i?.state === "pending" && recordOf.has(i.agentId) && !!i.conversation?.spaceId)
-    .map((i) => { const r = recordOf.get(i.agentId)!; return { engine: r.engine, route: r.reach, id: i.id, spaceId: i.conversation.spaceId, threadRootId: i.conversation.threadRootId }; });
+    .map((i) => { const r = recordOf.get(i.agentId)!; return { engine: r.reach === "api" ? r.id : r.engine, route: r.reach, id: i.id, spaceId: i.conversation.spaceId, threadRootId: i.conversation.threadRootId }; });
 }
 
 /** The Space an MCP call posted in, or null when it isn't a post. The answer is a stream, so the call is what gets read. */
