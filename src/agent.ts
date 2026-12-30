@@ -95,7 +95,7 @@ async function eachId(ids: string[], run: (id: string) => Promise<string>): Prom
   return out.join("\n");
 }
 
-export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "decisions" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | { kind: "reassign"; taskId: string; engine: "gemini" | "claude" | "grok" } | null {
+export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "decisions" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | { kind: "reassign"; taskId: string; engine: "gemini" | "claude" | "grok" } | { kind: "miss"; text: string } | { kind: "misses" } | null {
   let text = withoutSelf(body, selfName);
   // Drop "harbor"/"please" only as whole words, so a repo named "harbor-edge" survives.
   text = text.replace(/`/g, " ").trim().replace(/^(?:(?:harbor|please)\s+)+/i, "").replace(/\s+please$/i, "").trim().replace(/\s+/g, " ");
@@ -104,6 +104,9 @@ export function repoCommand(body: string, selfName = ""): { kind: "target"; id: 
   // 630U: "trace H-7K2Q9F" walks card → Sprints → issue → PR; "connect sprints" signs Harbor in to Nexus Sprints.
   const t = text.match(/^(?:trace|where is) (\S+?)[.!?]?$/i);
   if (t) return { kind: "trace", id: t[1]! };
+  if (/^misses[.!?]?$/i.test(text)) return { kind: "misses" }; // runway 77
+  const ms = text.match(/^miss\s*:\s*(.+)$/i);
+  if (ms) return { kind: "miss", text: ms[1]! };
   if (/^connect (?:nexus )?sprints[.!?]?$/i.test(text)) return { kind: "connect" };
   // 640I: "reassign <taskId> <gemini|claude|grok>" — Connor moves a claim (admins). Task IDs hold a colon, so "give this to Grok" stays ordinary talk.
   const ra = text.match(/^(?:reassign|give|hand(?:\s+off)?) (\S+:\S+) (?:to |→ )?(gemini|claude|grok)[.!?]?$/i);
@@ -129,7 +132,7 @@ export function decides(action: string, body: string, selfName = ""): boolean {
   if (action !== "chat") return false;
   if (["run", "resume"].includes(command(body, selfName) ?? "")) return true;
   const rc = repoCommand(body, selfName);
-  if (rc) return ["approve", "skip", "target", "connect", "reassign"].includes(rc.kind);
+  if (rc) return ["approve", "skip", "target", "connect", "reassign", "miss"].includes(rc.kind);
   const ins = instructionIntent(body, selfName);
   if (ins) return ins.kind !== "revise";
   const card = cardIntent(body, selfName);
@@ -460,6 +463,7 @@ export class AgentBrain extends DurableObject<Env> {
         const who = this.names.get(inv.trigger.authorId) ?? "someone";
         const reply =
           rc.kind === "repos" ? await intake.reposLine()
+          : rc.kind === "miss" || rc.kind === "misses" ? await intake.missCommand(rc.kind, rc.kind === "miss" ? rc.text : "", spaceId, threadRootId)
           : rc.kind === "decisions" ? renderDecisions(await intake.decisions(spaceId))
           : rc.kind === "trace" ? await intake.trace(rc.id)
           : rc.kind === "connect" ? (this.mayResume(inv.trigger.authorId, who) ? await intake.sprintsConnectLink(who) : `Only ${this.env.HARBOR_ADMINS} can connect Nexus Sprints.`)

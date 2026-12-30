@@ -53,6 +53,17 @@ The deployment of Rowboat's Harbor (Spaces server) and Spaces web app to Cloudfl
 - **Only a person adds `ready`.** Kill switch: repository variable `DISPATCH=off`. It needs the `DISPATCH_TOKEN` secret (fine-grained, this repo only, Issues read and write); without it the run leaves a warning and does nothing.
 - It never merges, deploys or edits code. This is separate from the in-Worker sprint autopilot (`src/sprint-autopilot.ts`), which records planning rounds and claims but does not start a builder.
 
+## Outbox (39)
+
+- Every write on GitHub goes through `gh()`, which logs what kind, where and how it ended; never the words. Something that must happen once (a build issue) goes through `once()` in `src/outbox.ts` with a way to **find** it again. A lost answer is `unknown`: Harbor looks before it sends again, and "can't look" never means "not there". Don't write `.catch(() => [])` around a look-up that guards a write.
+## After a deploy (40a)
+
+- `src/health.ts` compares the new version with the last one: every five minutes for fifteen minutes, then after an hour and a day. It alerts once with the link to **Rollback Harbor**. Nothing reverts by itself.
+- `.github/workflows/rollback.yml` is started by a person. It calls `deploy.yml` with an earlier commit of main, so there is one way to deploy. A Durable Object migration can't be undone this way: say so in any pull request that adds one.
+## Check guard (73)
+
+- `.github/workflows/check-guard.yml` runs main's `scripts/check-guard.mjs` on every pull request. It labels `touches-checks` and lists the files when a change edits a workflow, a gate, a merge or approval rule, or takes checks out of a test. It blocks nothing. New files that judge a change go in `GUARDED`.
+
 ## Wake on mention (src/wake.ts)
 
 - A mention Rowboat accepts for an agent whose name contains "Grok" starts Grok Bot's webhook routine at once: a POST with the thread's IDs and link, never the words. The agent then reads the thread through its own Harbor seat.
@@ -100,6 +111,7 @@ The deployment of Rowboat's Harbor (Spaces server) and Spaces web app to Cloudfl
 - **Harbor app (634D, 638A, part of 638D):** our own phone-first front end at `https://<WEB_DOMAIN>/harbor/` (`harbor-app/`, plain HTML/CSS/JS, no build step), installed into the web build by `web-theme/apply.mjs`. Same site as Rowboat, so it reuses the Rowboat sign-in; Rowboat stays at `/` as the fallback. Home screen = the Bridge from Kurt's J.A.R.V.I.S. spec v2. It reads `GET https://<AGENT_ORG>.<APEX_DOMAIN>/api/v1/bridge` (worker.ts: members only via Rowboat `/v1/me`, CORS for WEB_DOMAIN only, GET only; data from `IntakeBrain.bridge()`, read-only, cached 30s). Decisions stay in Rowboat threads; voice and the command dock come with 24 and 29b. Harbor is the home page: `/` → `/harbor/` (`web-theme/harbor-home.js`; `/?classic` and `/<org>/…` stay Rowboat). **Shell (638O):** bottom tabs Bridge · Builds · Spaces · Activity · Agents (Browse still routes at `#/browse` and sits in Rowboat's sidebar); the non-Bridge tabs show Rowboat's own screens in a same-origin frame (CSP `frame-src`/`frame-ancestors 'self'`), so every Rowboat feature works inside Harbor while screens are rebuilt natively. Only paths inside AGENT_ORG are ever framed (`resolveRoute`).
 - **Sprint map and progress (293, 294):** the list is `plans/sprint-list.json` in the private default repo. `src/sprint-list.ts` works out each sprint's state now: a person's "I saw it work", then GitHub, then the plan. **Name the sprint in a pull request title, as in "Loop limit (runway 268, part 1)"**: that is how the map moves by itself. A merge makes a sprint "built", or "part built" when the title says part or slice. Only a person makes it "done".
 - **Quality (102, 37):** `src/quality.ts` counts how the work went: used, undone, tries, time to merge. It is shown apart from health, and a number nobody recorded is said to be missing. The team gets it every Sunday evening (`weekInNumbers`), once a week.
+- **Notes sent back (304):** `src/fix.ts` holds the rules. A person's notes become one comment for the builder on the pull request's own branch; the code in it is quoted from GitHub, never from the page. People only. A new commit after notes alerts the person who wrote them, once.
 - **Merge from the app (305):** `src/merge.ts` holds the rules. Only member IDs in `MERGE_MEMBERS` (harbor.config.env), only people, only a public build repo, only the commit they were shown, only with the `check` run green and nothing failed or running. Changes under `.github/`, forks and conflicts go to GitHub. No agent, job or model may call it, and none may edit `MERGE_MEMBERS`.
 - **Node is not Cloudflare:** `fetch` and `Request` options differ (`redirect: "error"` throws there). Anything that calls out, signs or encrypts gets a case in `test/runtime.test.ts`, which runs in workerd.
 - **Buttons run out:** Rowboat closes a poll after 32 days at most. The Decide deck asks `POST /api/v1/decide/buttons` for fresh ones (`reopenButtons`): same code, same thread, once.

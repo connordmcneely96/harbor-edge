@@ -1,0 +1,83 @@
+/**
+ * The effect outbox (runway 39 / 633I, with 92 and 101): one record for every write Harbor makes on GitHub.
+ *
+ * An effect that must happen once (filing a build issue) has a name. It goes planned → submitted → confirmed, refused or
+ * unknown. "Unknown" means the answer was lost: Harbor asks GitHub whether it happened before it ever sends it again, and if
+ * it can't ask, it waits. Every other write is logged with its outcome. No text, title or key is stored, only what was
+ * written where, when, and for whom.
+ */
+
+export interface OutboxSql { exec(q: string, ...a: unknown[]): { toArray(): Record<string, unknown>[] } }
+export type EffectState = "submitted" | "confirmed" | "refused" | "unknown";
+export interface Effect { key: string; kind: string; target: string; who?: string }
+export const KEEP_MS = 90 * 86_400_000;
+/** GitHub's lists can lag a minute behind, so "not there" is only believed after this long. */
+export const SETTLE_MS = 3 * 60_000;
+export const TRIES_MAX = 5;
+
+export function ensureOutbox(sql: OutboxSql): void {
+  sql.exec("CREATE TABLE IF NOT EXISTS effects (key TEXT PRIMARY KEY, kind TEXT, target TEXT, who TEXT, state TEXT, ref TEXT, tries INTEGER DEFAULT 0, at INTEGER, told INTEGER DEFAULT 0)");
+  sql.exec("CREATE INDEX IF NOT EXISTS effects_at ON effects(at)");
+}
+/** GitHub said no (it did not happen), or the answer was lost (it may have). Harbor's own errors read "GitHub POST /x → 422 …". */
+export function outcomeOf(err: unknown): "refused" | "unknown" {
+  const code = Number(/ → (\d{3})\b/.exec(String(err))?.[1]);
+  return code >= 400 && code < 500 && code !== 408 ? "refused" : "unknown";
+}
+export class EffectUnknown extends Error {}
+
+/**
+ * Do something once. `send` does it; `find` asks whether it is already there and answers null when it isn't, or throws when it
+ * can't tell. Returns what `send` or `find` gave. Throws EffectUnknown while nobody knows, so the caller tries again later.
+ */
+export async function once<T>(sql: OutboxSql, e: Effect, send: () => Promise<T>, find: () => Promise<T | null>, refOf: (t: T) => string, now: () => number = Date.now): Promise<{ value: T; repeated: boolean }> {
+  const row = sql.exec("SELECT state, tries, at, ref FROM effects WHERE key = ?", e.key).toArray()[0];
+  const set = (state: EffectState, ref = "") => sql.exec("UPDATE effects SET state = ?, ref = CASE WHEN ? = '' THEN ref ELSE ? END WHERE key = ?", state, ref, ref, e.key);
+  if (row && row.state !== "refused") {
+    let there: T | null;
+    try { there = await find(); } catch (err) { throw new EffectUnknown(`${e.kind} on ${e.target}: can't tell yet whether it was done, so it is not sent again (${String(err).slice(0, 80)})`); }
+    if (there) { set("confirmed", refOf(there)); return { value: there, repeated: true }; }
+    if (row.state === "confirmed") throw new EffectUnknown(`${e.kind} on ${e.target}: it was made${row.ref ? ` (${row.ref})` : ""} but GitHub doesn't list it, so it is not made again`);
+    if (now() - Number(row.at) < SETTLE_MS) throw new EffectUnknown(`${e.kind} on ${e.target}: the last try has no answer yet; Harbor looks again in a few minutes`);
+    if (Number(row.tries) >= TRIES_MAX) throw new EffectUnknown(`${e.kind} on ${e.target}: tried ${row.tries} times without an answer. A person needs to look`);
+  }
+  // Written before it is sent: if Harbor stops here, the next run asks first.
+  sql.exec("INSERT INTO effects (key, kind, target, who, state, ref, tries, at) VALUES (?, ?, ?, ?, 'submitted', '', 1, ?) ON CONFLICT(key) DO UPDATE SET state = 'submitted', tries = tries + 1, at = excluded.at, told = 0", e.key, e.kind, e.target, (e.who ?? "").slice(0, 60), now());
+  try {
+    const value = await send();
+    set("confirmed", refOf(value));
+    return { value, repeated: false };
+  } catch (err) {
+    if (outcomeOf(err) === "refused") { set("refused"); throw err; }
+    const there = await find().catch(() => null); // often it did happen and only the answer was lost
+    if (there) { set("confirmed", refOf(there)); return { value: there, repeated: true }; }
+    set("unknown");
+    throw new EffectUnknown(`${e.kind} on ${e.target}: GitHub's answer was lost; Harbor asks before it tries again`);
+  }
+}
+
+/** "/repos/o/r/issues/12/comments" → "o/r issues/comments": what kind of thing, never which words. */
+export function writeKind(method: string, path: string): { kind: string; target: string } {
+  const m = /^\/repos\/([^/]+\/[^/]+)\/([^?]*)/.exec(path), rest = m?.[2] ?? path.split("?")[0]!.slice(1);
+  const num = /(?:issues|pulls|runs)\/(\d+)/.exec(rest)?.[1];
+  const kind = rest.startsWith("contents/") ? "file" : rest.replace(/\/\d+/g, "").slice(0, 40);
+  return { kind: `${method} ${kind}`, target: `${m?.[1] ?? "github"}${num ? `#${num}` : ""}` };
+}
+/** One plain write, after the fact. It never blocks the work it describes. */
+export function logWrite(sql: OutboxSql, method: string, path: string, state: EffectState, now = Date.now()): void {
+  try {
+    const { kind, target } = writeKind(method, path);
+    sql.exec("INSERT INTO effects (key, kind, target, who, state, ref, tries, at) VALUES (?, ?, ?, '', ?, '', 1, ?)", `w:${now}:${Math.random().toString(36).slice(2, 10)}`, kind, target, state, now);
+    if (Math.random() < 0.02) sql.exec("DELETE FROM effects WHERE at < ?", now - KEEP_MS);
+  } catch { /* the log is not the work */ }
+}
+/** Named effects nobody has settled, old enough to matter and not yet told. */
+export function unsettled(sql: OutboxSql, now = Date.now()): { key: string; kind: string; target: string; at: number; told: boolean }[] {
+  return sql.exec("SELECT key, kind, target, at, told FROM effects WHERE state IN ('submitted','unknown') AND key NOT LIKE 'w:%' AND at < ? ORDER BY at", now - SETTLE_MS).toArray().map((r) => ({ key: String(r.key), kind: String(r.kind), target: String(r.target), at: Number(r.at), told: !!Number(r.told) }));
+}
+/** The line in `status`: writes in the last day, and anything nobody can vouch for. */
+export function outboxLine(sql: OutboxSql, now = Date.now()): string {
+  const n = (q: string, ...a: unknown[]) => Number(sql.exec(q, ...a).toArray()[0]?.n ?? 0), day = now - 86_400_000;
+  const all = n("SELECT COUNT(*) AS n FROM effects WHERE at > ?", day), no = n("SELECT COUNT(*) AS n FROM effects WHERE at > ? AND state = 'refused'", day), lost = n("SELECT COUNT(*) AS n FROM effects WHERE at > ? AND state = 'unknown'", day);
+  return `Writes to GitHub: ${all} in a day, ${no} refused, ${lost} with no answer.${unsettled(sql, now).length ? ` ⚠ Not settled: ${unsettled(sql, now).slice(0, 3).map((u) => `${u.kind} on ${u.target}`).join(", ")}.` : ""}`;
+}
