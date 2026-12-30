@@ -3726,7 +3726,7 @@ import { ensurePullCounts, readPullCounts, recordMainMerges, recordPullList, rec
 import { buildStandup, centralDateLabel, centralDay, centralHour, inClaimOrder, type StandupCard, type StandupIssue, type StandupPull } from "./standup";
 import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
-import { agentOfPull, attemptsFor, ensureAttempts, handoffRecord, recordAttempt } from "./attempts";
+import { agentOfPull, attemptsFor, closedIssues, creditAttempt, engineOfIssues, ensureAttempts, handoffRecord, recordAttempt } from "./attempts";
 import { ASK_TEXT, claimAsk, closingReason, ensureMisses, fillMiss, missIssueText, missText, missesLine, missesList, pickReason, recordMiss } from "./misses";
 import { clearSilence, closeFlag, closeNoRecord, closeSilence, ensureFlags, flagsLine, fromTeam, hasRecord, isRecordComment, mayCloseFlag, openFlags, parseCloseCommand, raiseFlag, raiseSilence } from "./task-flags";
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
@@ -7497,6 +7497,7 @@ export class IntakeBrain extends DurableObject<Env> {
         const merged = !!p.merged_at;
         recordAttempt(sql, { key: `pr:${repo.toLowerCase()}#${p.number}`, repo, issue: m, agent: agentOfPull(p.head?.ref, labels.get(m)), at: Date.parse(String(merged ? p.merged_at : p.closed_at)), outcome: merged ? "worked" : "failed", why: merged ? `pull request ${p.number} merged` : `pull request ${p.number} closed without merging` });
       }
+      await this.creditPulls(repo, all);
       const withPull = issuesWithPull(all);
       for (const n of withPull) closeNoRecord(sql, repo, n, "its pull request exists");
       const priv = (n: number) => sql.exec("SELECT 1 AS n FROM items WHERE issue = ? AND issue_repo = ? AND origin_space IS NOT NULL LIMIT 1", n, repo).toArray().length > 0;
@@ -7537,6 +7538,24 @@ export class IntakeBrain extends DurableObject<Env> {
       const engine = ((issue?.labels ?? []) as any[]).map((l) => String(l?.name ?? l).toLowerCase()).find((l) => l.startsWith("engine:"));
       recordAttempt(sql, { key: `comment:${repo.toLowerCase()}#${c.id ?? c.html_url ?? v.at}`, repo, issue: n, agent: engine ? engine.slice(7) : "claude", at: Date.parse(v.at), outcome: v.state === "failed" ? "failed" : "blocked", why: v.state === "failed" ? `builder stopped with an error${v.after ? ` after ${v.after}` : ""}` : `builder stopped: ${v.reason ?? "blocked"}` });
     }
+  }
+
+  /**
+   * Runway 57: name the engine that did the work on each settled pull request, once, from the labels of the issues it closes.
+   * Six a run, newest first, so the last few weeks correct themselves within the hour. An issue that can't be read is tried again.
+   */
+  private async creditPulls(repo: string, all: Array<Record<string, any>>): Promise<void> {
+    const at = `credited:${repo.toLowerCase()}`, done = new Set((await this.ctx.storage.get<number[]>(at)) ?? []);
+    const todo = all.filter((p) => typeof p.number === "number" && p.state !== "open" && !done.has(p.number) && closedIssues(p.body).length).slice(0, 6);
+    if (!todo.length) return;
+    for (const p of todo) {
+      try {
+        const engine = engineOfIssues(await Promise.all(closedIssues(p.body).map((n) => this.gh("GET", `/repos/${repo}/issues/${n}`) as Promise<{ labels?: unknown }>)));
+        if (engine) creditAttempt(this.ctx.storage.sql, `pr:${repo.toLowerCase()}#${p.number}`, engine);
+        done.add(p.number);
+      } catch { /* next run */ }
+    }
+    await this.ctx.storage.put(at, [...done].sort((a, b) => b - a).slice(0, 300));
   }
 
   /** #251: when a task goes to `building` and has past tries, put them on the issue for the next agent, once per new row. Marked as a record. */
@@ -12157,6 +12176,24 @@ export function agentOfPull(ref: unknown, labels: string[] = []): string {
   if (b) return b[1]!;
   const e = labels.map((l) => String(l).toLowerCase()).find((l) => l.startsWith("engine:"));
   return e ? agentName(e.slice(7)) : "claude";
+}
+
+/**
+ * Who really built it. Grok and Gemini hand in patches and Claude's builder opens the pull request, so the branch says
+ * "claude" for all three. The engine label on an issue the pull request closes is the record of who did the work.
+ */
+export function engineOfIssues(issues: Array<{ labels?: unknown } | null | undefined>): string | null {
+  for (const i of issues) {
+    const e = (Array.isArray(i?.labels) ? i.labels : []).map((l: any) => String(l?.name ?? l).toLowerCase()).find((l) => /^engine:[a-z]/.test(l));
+    if (e) return agentName(e.slice(7));
+  }
+  return null;
+}
+/** Every issue a pull request says it closes, in order, once each. */
+export const closedIssues = (body: unknown): number[] => [...new Set([...String(body ?? "").matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)/gi)].map((x) => Number(x[1])))].slice(0, 4);
+/** Put the right name on a try that is already logged. */
+export function creditAttempt(sql: AttemptSql, key: string, agent: string): void {
+  try { sql.exec("UPDATE attempts SET agent = ? WHERE key = ?", agentName(agent), key); } catch { /* the log is never worth an error */ }
 }
 
 export function ensureAttempts(sql: AttemptSql): void {

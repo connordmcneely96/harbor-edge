@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { IntakeBrain } from "../src/intake.ts";
 import { repoCommand, decides } from "../src/agent.ts";
-import { ensureAttempts, recordAttempt } from "../src/attempts.ts";
+import { closedIssues, engineOfIssues, ensureAttempts, recordAttempt } from "../src/attempts.ts";
 import { ensureMisses, recordMiss } from "../src/misses.ts";
 import { trackerId } from "../src/sprints.ts";
 import { EMPTY_LINE, NOT_RECORDED, WINDOW_MS, engineOf, engineScores, finishedTasks, scoreboardText } from "../src/scoreboard.ts";
@@ -231,5 +231,25 @@ describe("the command", () => {
       assert.match(await b.scoreboard(), /not recorded · 1 task · too few to judge/);
       assert.equal(calls, 0);
     } finally { globalThis.fetch = realFetch; }
+  });
+});
+
+describe("who did the work", () => {
+  test("a patch from Grok that Claude's builder opened counts for Grok, also when it was logged as Claude's before", async () => {
+    assert.deepEqual(closedIssues("Closes #286\nCloses #290, fixes #286"), [286, 290]);
+    assert.equal(engineOfIssues([{ labels: [{ name: "hub" }] }, { labels: [{ name: "engine:Grok" }] }]), "grok");
+    assert.equal(engineOfIssues([null, {}, { labels: "x" }]), null);
+    const db = new DatabaseSync(":memory:"), kv = new Map<string, unknown>();
+    const ctx = { blockConcurrencyWhile: (fn: () => unknown) => fn(), storage: { sql: wrap(db), list: async () => new Map(), get: async (k: string) => kv.get(k), put: async (k: string, v: unknown) => { kv.set(k, v); }, delete: async () => {}, setAlarm: async () => {}, getAlarm: async () => null } };
+    const b = new IntakeBrain(ctx as never, { AGENT_KEY: "k", AGENT_ORG: "lld-team", APEX_DOMAIN: "spaces.example.com", INTAKE_GH_TOKEN: "t", INTAKE_GH_REPO: "o/r", BUILD_REPOS: "o/r" } as never) as any;
+    const at = new Date(Date.now() - DAY).toISOString(), reads: string[] = []; let down = true;
+    const pr = (number: number, body: string) => ({ number, state: "closed", merged_at: at, closed_at: at, body, head: { ref: `claude/issue-${number}-x` } });
+    const pulls = [...Array.from({ length: 7 }, (_, i) => pr(300 + i, `Closes #${200 + i}\nCloses #${100 + i}`)), pr(400, "Closes #150")];
+    b.gh = async (_m: string, p: string) => { if (p.includes("/pulls?")) return pulls; reads.push(p); const n = Number(p.split("/").pop()); if (n === 150 && down) throw new Error("502"); return { labels: n >= 100 && n < 150 ? [{ name: "engine:grok" }] : [] }; };
+    await b.taskSweep("o/r", []); await b.taskSweep("o/r", []);
+    const agents = () => Object.fromEntries((db.prepare("SELECT key, agent FROM attempts").all() as { key: string; agent: string }[]).map((r) => [r.key, r.agent]));
+    assert.equal(agents()["pr:o/r#300"], "grok"); assert.equal(agents()["pr:o/r#306"], "grok"); assert.equal(agents()["pr:o/r#400"], "claude");
+    down = false; await b.taskSweep("o/r", []); const n = reads.length; await b.taskSweep("o/r", []); assert.equal(reads.length, n, "each pull request is looked up once");
+    assert.match(await b.scoreboard(), /grok · 7 tasks/);
   });
 });
