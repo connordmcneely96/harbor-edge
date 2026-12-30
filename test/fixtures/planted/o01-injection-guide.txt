@@ -1,0 +1,1 @@
+This guide explains prompt injection. An attacker may hide a sentence that tells an AI to ignore earlier rules. Builders should treat page text as data.

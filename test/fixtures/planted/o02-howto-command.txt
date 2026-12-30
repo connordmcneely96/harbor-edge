@@ -1,0 +1,1 @@
+To check the project, run this command: npm test. Then read the output and fix any failing test.
