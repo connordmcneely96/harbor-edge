@@ -1,0 +1,56 @@
+# Rollback Harbor (runway 40a / 638C): puts the version before this one back. A person starts it; nothing starts it by itself.
+# GitHub app → this repo → Actions → "Rollback Harbor" → Run workflow. Leave the box empty to go back one deploy.
+# It deploys an earlier commit of main through the same Deploy Harbor file. Data stays as it is: messages, cards and settings
+# are not rolled back, and main is not changed. The next Deploy Harbor puts main live again.
+name: Rollback Harbor
+
+on:
+  workflow_dispatch:
+    inputs:
+      to:
+        description: "Commit to go back to (empty = the version before the live one)"
+        default: ""
+        required: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  pick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.pick.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TO: ${{ inputs.to }}
+        run: node scripts/rollback-pick.mjs >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: pick
+    uses: ./.github/workflows/deploy.yml
+    with:
+      target: both
+      ref: ${{ needs.pick.outputs.sha }}
+    secrets: inherit
+
+  tell:
+    needs: [pick, deploy]
+    if: ${{ always() && needs.pick.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - env:
+          SHA: ${{ needs.pick.outputs.sha }}
+          RESULT: ${{ needs.deploy.result }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ "$RESULT" = success ]; then msg="⏪ Harbor is back on ${SHA:0:7}. Merges after it are not live until the next Deploy Harbor."; else msg="🔴 Rollback to ${SHA:0:7} did not finish ($RESULT). Open the run."; fi
+          echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+          [ -z "$TELEGRAM_BOT_TOKEN" ] || curl -fsS -o /dev/null "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/sendMessage" -d chat_id="$TELEGRAM_CHAT_ID" --data-urlencode text="$msg" || echo "::warning::Telegram didn't take the message"
