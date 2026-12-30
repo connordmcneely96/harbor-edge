@@ -51,6 +51,24 @@ export function weekChart(weeks) {
   return fig;
 }
 
+const share = (n, of) => (of ? `${Math.round((100 * n) / of)}%` : "–");
+const span = (h) => (h == null ? "–" : h < 1 ? `${Math.max(1, Math.round(h * 60))} min` : h < 48 ? `${h} h` : `${Math.round(h / 24)} days`);
+/** How good the work is (102), beside how much of it there is: four numbers for the last four weeks, each with the four before. */
+export function qualityRows(q, before) {
+  const was = (x) => (before?.settled ? `${x} before` : "");
+  return [
+    ["Used of what was finished", share(q.merged, q.settled), was(share(before?.merged, before?.settled))],
+    ["Opened to merged, half within", span(q.hours), was(span(before?.hours))],
+    ["Needed more than one try", q.tasks ? `${q.reworked} of ${q.tasks}` : "None on record", ""],
+    ["Undone after the merge", String(q.undone), was(String(before?.undone ?? 0))],
+  ];
+}
+export function qualityList(q, before) {
+  const box = el("div", "quality"), dl = el("dl", "facts flat"); box.append(el("p", "quality-h", "How the work went, last four weeks"));
+  for (const [k, v, w] of qualityRows(q, before)) { const r = el("div"), dd = el("dd", "", v); if (w) dd.append(el("span", "quality-was", w)); r.append(el("dt", "", k), dd); dl.append(r); }
+  box.append(dl); return box;
+}
+
 /** A project's line: name, share built, bar, and the four numbers. */
 export function projectRow(g, { numbers = true } = {}) {
   const box = el("div", "proj"), top = el("div", "proj-top");
@@ -77,6 +95,7 @@ export function renderProgress(p, { card, line, stale = false }) {
     const kids = mvps.map((g) => projectRow(g));
     if (p?.weeks?.length) kids.push(weekChart(p.weeks));
     else if (p) kids.push(el("p", "hint", "Merges a week: unknown. GitHub could not be read."));
+    if (p?.quality) kids.push(qualityList(p.quality, p.qualityBefore));
     kids.push(el("p", "fresh", p ? `${stale ? "Offline. " : ""}${freshness(p)}` : "Can't read the sprint list right now."));
     card.replaceChildren(...kids);
   }

@@ -53,6 +53,7 @@ button,summary,.chip,.tabs a{user-select:none;-webkit-user-select:none}
 .proj-of{font:500 13px var(--sans);color:var(--muted)}
 .pbar{display:flex;gap:2px;width:100%;height:12px;border-radius:6px;overflow:hidden}
 .pbar i{flex:0 1 0;min-width:3px;transition:flex-grow .5s var(--ease)}
+.quality{margin-top:20px;border-top:1px solid var(--line);padding-top:14px}.quality-h{margin:0 0 4px;font:500 .9375rem/1.3 var(--sans)}.quality-was{display:block;font:500 .8125rem/1.3 var(--sans);color:var(--muted)}
 .pbar:empty{background:var(--p-left)}
 .p-done{background:var(--p-done)}.p-built{background:var(--p-built)}.p-doing{background:var(--p-doing)}.p-left{background:var(--p-left)}
 .key{flex:none;display:inline-block;width:9px;height:9px;border-radius:3px}

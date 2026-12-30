@@ -81,6 +81,7 @@ import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId,
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 import { engineOf, extractPatch, refusePatch } from "./patch";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet } from "./later";
+import { qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
 import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
 import { crewOf, heldBy, newestRuns, pullFor, runOf, sayComment, sayProblem, type GhComment, type GhIssue, type Run } from "./live";
 import { HUB_LABEL, HUB_RECHECK_MS, apiBillingOn, decideBilling, heartbeatDue, answerComment, hubBridgeLine, hubCapabilities, hubIssue, hubProgress, needsYou, hubRepos, isAdmin, pickRepo, type HubInvocation } from "./hub";
@@ -604,7 +605,7 @@ export class IntakeBrain extends DurableObject<Env> {
       try {
         await this.checkApprovals(log);
         await this.syncBuilds(log, true).catch((err) => log.push(`build sync failed: ${String(err).slice(0, 120)}`));
-        if (job === "weekly") await this.weekly(log);
+        if (job === "weekly") { await this.weekInNumbers(log).catch((err) => void log.push(`weekly numbers failed: ${String(err).slice(0, 120)}`)); await this.weekly(log); }
         else {
           await this.run(log);
           await this.reportCaptures(started).catch((err) => log.push(`save reports failed: ${String(err).slice(0, 120)}`));
@@ -2758,7 +2759,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const got = await this.recentPulls(12);
       const pulls: SprintSource["pulls"] = got && {};
       for (const [repo, rows] of got ?? []) for (const [n, p] of Object.entries(pullsByRunway(repo, rows))) (pulls![n] ??= []).push(...p);
-      this.sprintFile = { at: Date.now(), list, builds, pulls, weeks: got && mergesByWeek(got.flatMap(([, rows]) => rows), Date.now()) };
+      this.sprintFile = { at: Date.now(), list, builds, pulls, weeks: got && mergesByWeek(got.flatMap(([, rows]) => rows), Date.now()), rows: got && (got.flatMap(([, rows]) => rows) as PullRow[]).map(({ title, created_at, merged_at, closed_at }) => ({ title, created_at, merged_at, closed_at })) };
     } catch (err) {
       if (!this.sprintFile) throw err;
     }
@@ -2794,7 +2795,24 @@ export class IntakeBrain extends DurableObject<Env> {
   /** For the progress card on the Bridge (294): counts only, no sprint text. */
   async sprintProgress(): Promise<Record<string, unknown>> {
     const { states, src } = await this.sprintStates();
-    return { at: new Date(src.at).toISOString(), github: src.builds !== null && src.pulls !== null, ...progressOf(src.list, states, src.weeks) };
+    return { at: new Date(src.at).toISOString(), github: src.builds !== null && src.pulls !== null, ...progressOf(src.list, states, src.weeks), quality: this.quality(src.rows, 28), qualityBefore: this.quality(src.rows, 28, 28) };
+  }
+  /** The last `days`, ending `ago` days back. Null when GitHub could not be read: unknown is not zero. */
+  private quality(rows: PullRow[] | null | undefined, days: number, ago = 0): Quality | null {
+    if (!rows) return null;
+    const tries = this.ctx.storage.sql.exec("SELECT repo, issue, at, outcome FROM attempts").toArray().map((t) => ({ repo: String(t.repo), issue: Number(t.issue), at: Number(t.at), outcome: String(t.outcome) }));
+    return qualityOf(rows, tries, Date.now() - ago * 86_400_000, days);
+  }
+  /** Sunday evening in Texas, once a week (37): how the work went, for the team. Claimed first, so a retry never posts a second. */
+  private async weekInNumbers(log: string[]): Promise<void> {
+    const week = isoWeek(), key = "quality:week";
+    if (!this.env.AGENT_KEY || !this.env.AGENT_ORG || (await this.ctx.storage.get(key)) === week) return;
+    await this.ctx.storage.put(key, week);
+    const got = await this.recentPulls(3), rows = got && (got.flatMap(([, r]) => r) as PullRow[]);
+    // Sunday evening in Texas is already Monday, a new week, in UTC: the spend is the week that just ended.
+    const s = this.ctx.storage.sql.exec("SELECT COALESCE(SUM(usd), 0) AS usd, COALESCE(SUM(calls), 0) AS calls FROM spend WHERE week = ?", isoWeek(new Date(Date.now() - 86_400_000))).toArray()[0], spent = { usd: Number(s?.usd ?? 0), calls: Number(s?.calls ?? 0) };
+    await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: weekMessage(this.quality(rows, 7), this.quality(rows, 7, 7), spent), actingMode: "direct" });
+    log.push("weekly: posted the week in numbers");
   }
 
   private async approvedSprints(): Promise<Record<string, SprintApproval>> {
