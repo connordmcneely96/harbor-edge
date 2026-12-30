@@ -2312,6 +2312,7 @@ export class IntakeBrain extends DurableObject<Env> {
       } catch (err) {
         const why = String(err).slice(0, 160);
         await say(`I couldn't file the build: ${why}`).catch(() => {});
+        await this.alert({ level: "high", title: "A build wasn't filed", body: `${why.replace(/^Error: /, "")} The work is still in the thread.`, url: this.threadLink(spaceId, threadRootId) }).catch(() => []); // 29 Dec: a finished patch sat here an hour and nobody knew
         await call("POST", `/v1/agent/invocations/${inv.id}/update`, { state: "failed", error: why }).catch(() => {});
       }
     }
