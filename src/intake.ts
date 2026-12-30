@@ -52,7 +52,7 @@ import { buildStandup, centralDateLabel, centralDay, centralHour, inClaimOrder, 
 import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
 import { agentOfPull, attemptsFor, ensureAttempts, handoffRecord, recordAttempt } from "./attempts";
-import { ASK_TEXT, claimAsk, closingReason, ensureMisses, fillMiss, missText, missesLine, missesList, pickReason, recordMiss } from "./misses";
+import { ASK_TEXT, claimAsk, closingReason, ensureMisses, fillMiss, missIssueText, missText, missesLine, missesList, pickReason, recordMiss } from "./misses";
 import { clearSilence, closeFlag, closeNoRecord, closeSilence, ensureFlags, flagsLine, fromTeam, hasRecord, isRecordComment, mayCloseFlag, openFlags, parseCloseCommand, raiseFlag, raiseSilence } from "./task-flags";
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
 import { mayPost, parseRoomPost, renderRoom, ROOM_TITLE, roomTarget, type RoomComment, type RoomMember, type RoomMessage } from "./room";
@@ -1904,7 +1904,7 @@ export class IntakeBrain extends DurableObject<Env> {
       }
       const labels = ["intake", spec.priority.toLowerCase(), spec.session.toLowerCase(), `lane:${spec.lane}`];
       // 633B: the contract block is built and checked by pinned code before anything is filed.
-      const goal = this.goalBody(spec, builder === "claude", itemId, repo, missText(this.ctx.storage.sql, repo, String(spec.lane ?? "engine"))); // runway 77: never any private-Space line
+      const goal = this.goalBody(spec, builder === "claude", itemId, repo, missIssueText(this.ctx.storage.sql, repo, String(spec.lane ?? "engine"))); // runway 77: never a private-Space line, never words said only in Rowboat
       const digest = await specDigest(goal);
       const approver = String(row.approved_by ?? "") || (row.source === "sprint" ? "Sunday sprint plan" : "card ✅ in Rowboat");
       const contract = buildContract({
