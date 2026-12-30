@@ -5858,6 +5858,7 @@ export class IntakeBrain extends DurableObject<Env> {
       } catch (err) {
         const why = String(err).slice(0, 160);
         await say(`I couldn't file the build: ${why}`).catch(() => {});
+        await this.alert({ level: "high", title: "A build wasn't filed", body: `${why.replace(/^Error: /, "")} The work is still in the thread.`, url: this.threadLink(spaceId, threadRootId) }).catch(() => []); // 29 Dec: a finished patch sat here an hour and nobody knew
         await call("POST", `/v1/agent/invocations/${inv.id}/update`, { state: "failed", error: why }).catch(() => {});
       }
     }
@@ -10138,9 +10139,13 @@ export function hubIssue(inv: HubInvocation, o: { repo: string; billing: Billing
   const labels = o.billing === "api_key" ? [HUB_LABEL, BILLING_LABEL] : [HUB_LABEL];
   if (found && !split && body.length > ISSUE_MAX) return hubIssue(inv, o, true);
   if (!found || !split) return { title, body, labels };
-  if (/@claude/i.test(found.patch)) throw new Error("this long patch holds the word that starts the builder, so a part of it would start a build; send it as two smaller patches");
-  const parts = patchParts(found.patch);
-  return { title, body, labels, comments: [...parts.map((p, i) => `**Patch, part ${i + 1} of ${parts.length}**\n\n${fenced(p)}`), `@claude build the request in this issue. The patch is in the ${parts.length} comments above.`] };
+  // GitHub wakes the builder on the bare word in any comment, so a part that holds it is sent with the word covered, and the
+  // last comment says how to uncover it. The cover grows until the patch itself doesn't contain it, so nothing is ambiguous.
+  let open = "[", shut = "]";
+  while (found.patch.toLowerCase().includes(`@${open}claude${shut}`)) { open += "["; shut += "]"; }
+  const covered = found.patch.replace(/@(claude)/gi, `@${open}$1${shut}`), cover = covered === found.patch ? "" : ` In them, \`@${open}claude${shut}\` stands for the at sign followed directly by claude: write it back that way, in the same letter case.`;
+  const parts = patchParts(covered);
+  return { title, body, labels, comments: [...parts.map((p, i) => `**Patch, part ${i + 1} of ${parts.length}**\n\n${fenced(p)}`), `@claude build the request in this issue. The patch is in the ${parts.length} comments above.${cover}`] };
 }
 
 /** The invocation id a hub issue was filed for, or null. */

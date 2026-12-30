@@ -96,9 +96,14 @@ describe("a patch too long for one GitHub issue (Antigravity's #164, 24 Dec)", (
     for (const c of i.comments!) assert.ok(c.length < 60_000);
     assert.ok(parts.every((c) => !c.includes("@claude")) && i.comments!.at(-1)!.startsWith("@claude "));
   });
-  test("a patch that fits is one issue, as before; one that would start the builder early is refused", () => {
+  test("a patch that fits is one issue, as before; one that holds the builder's word goes out covered, and uncovers to the same bytes", () => {
     assert.equal(hubIssue(inv(msg(PATCH)), o).comments, undefined);
-    assert.throws(() => hubIssue(inv(msg(big + "+@claude\n")), o), /two smaller patches/);
+    for (const [extra, open, shut] of [["+tell @claude, or @Claude, to retry\n", "[", "]"], ["+@claude and @[claude] and @[Claude]\n", "[[", "]]"]] as const) {
+      const all = hubIssue(inv(msg(big + extra)), o).comments!, last = all.at(-1)!, got = all.slice(0, -1).map((c) => extractInner(c)).join("");
+      assert.ok(all.slice(0, -1).every((c) => !/@claude/i.test(c))); assert.ok(last.includes(`\`@${open}claude${shut}\``), last);
+      assert.equal(got.replaceAll(`@${open}claude${shut}`, "@claude").replaceAll(`@${open}Claude${shut}`, "@Claude"), big + extra);
+    }
+    assert.doesNotMatch(hubIssue(inv(msg(big)), o).comments!.at(-1)!, /stands for/, "nothing to uncover, nothing said");
   });
   test("parts split only at line ends", () => {
     for (const p of patchParts(big, 500).slice(0, -1)) assert.ok(p.endsWith("\n") && p.length <= 500);
