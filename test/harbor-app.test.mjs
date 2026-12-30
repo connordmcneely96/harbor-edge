@@ -650,9 +650,13 @@ describe("Tool catalog screen (255)", () => {
 describe("DESIGN.md holds on every screen (295)", () => {
   const css = readFileSync(new URL("../harbor-app/app.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
   test("no HTML text under 12px, and fields are 16px so the phone doesn't zoom", () => {
-    const small = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(([, sel, body]) => !/^\s*\.st-/.test(sel) && [...body.matchAll(/(?:font|font-size):[^;]*?(\d+(?:\.\d+)?)px/g)].some((m) => Number(m[1]) < 12)).map((m) => m[1].trim());
+    const small = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(([, sel, body]) => !/^\s*\.st-/.test(sel) && [...body.matchAll(/(?<![\w-])(?:font|font-size):[^;]*?(\d*\.?\d+)rem/g)].some((m) => Number(m[1]) * 16 < 12)).map((m) => m[1].trim());
     assert.deepEqual(small, []);
-    for (const sel of [".dock input", ".chat-form textarea", ".catalog-search"]) assert.match(css, new RegExp(`${sel.replace(".", "\\.")}\\{[^}]*16px`), sel);
+    for (const sel of [".dock input", ".chat-form textarea", ".catalog-search"]) assert.match(css, new RegExp(`${sel.replace(".", "\\.")}\\{[^}]*(?:font|font-size):[^;}]*?(?<![.\\d])1rem`), sel);
+  });
+  test("text follows the phone's size setting (308): no text size in pixels, and nothing sets the root in pixels", () => {
+    const px = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(([, , body]) => /(?<![\w-])font(?:-size)?:[^;]*\dpx/.test(body)).map((m) => m[1].trim());
+    assert.deepEqual(px, []); assert.match(readFileSync(new URL("../harbor-app/index.html", import.meta.url), "utf8"), /<meta name="text-scale" content="scale">/);
   });
   test("hover only where there is a mouse; no coloured bar down one side; blur on the tab bar alone", () => {
     const touch = css.replace(/@media \(hover:hover\) and \(pointer:fine\)\{(?:[^{}]*\{[^{}]*\})*\}/g, "");
