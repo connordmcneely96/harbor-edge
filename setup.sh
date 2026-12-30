@@ -722,13 +722,24 @@ const worker = {
     if (event.cron === WATCH_CRON) return intakeOf(env).watch();
     if (event.cron === ROOM_CRON) {
       await (async () => intakeOf(env).dueTick())().catch((err) => console.error(JSON.stringify({ msg: "later tick failed", error: String(err).slice(0, 200) }))); // 306: the room's copy never waits on it
+      await (async () => intakeOf(env).healthTick())().catch((err) => console.error(JSON.stringify({ msg: "health tick failed", error: String(err).slice(0, 200) }))); // 40a
       return void (await intakeOf(env).roomRead());
     }
     await intakeOf(env).schedule(event.cron === WEEKLY_CRON ? "weekly" : "daily");
   },
 } satisfies ExportedHandler<Env>;
 
-export default worker;
+/** The app's own requests are counted (40a): the status and the time, never who asked or what for. */
+export default {
+  ...worker,
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const at = Date.now(), done = (status: number) => {
+      if (request.method === "OPTIONS" || !new URL(request.url).pathname.startsWith("/api/v1/") || !env.CF_VERSION_METADATA?.id) return;
+      ctx.waitUntil((async () => intakeOf(env).tally(env.CF_VERSION_METADATA!.id, status, Date.now() - at))().catch(() => {}));
+    };
+    try { const r = await worker.fetch(request, env, ctx); done(r.status); return r; } catch (err) { done(500); throw err; }
+  },
+} satisfies ExportedHandler<Env>;
 
 // ── Activity alerts (638H) ──────────────────────────────────────────────────
 // People's messages, replies, reactions and button taps pass through this Worker on their way to Rowboat.
@@ -3551,6 +3562,7 @@ import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yaml
 import { engineOf, extractPatch, refusePatch } from "./patch";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet } from "./later";
 import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
+import { ensureHealth, KEEP_MS as HEALTH_KEEP_MS, lookDue, ROLLBACK_PATH, ROWS_MAX, verdict, type Hit } from "./health";
 import { crewOf, heldBy, newestRuns, pullFor, runOf, sayComment, sayProblem, type GhComment, type GhIssue, type Run } from "./live";
 import { HUB_LABEL, HUB_RECHECK_MS, apiBillingOn, decideBilling, heartbeatDue, answerComment, hubBridgeLine, hubCapabilities, hubIssue, hubProgress, needsYou, hubRepos, isAdmin, pickRepo, type HubInvocation } from "./hub";
 import {
@@ -4022,6 +4034,7 @@ export class IntakeBrain extends DurableObject<Env> {
       ensureInbox(this.ctx.storage.sql); // T08: one inbox (src/inbox.ts)
       ensureTrace(this.ctx.storage.sql); // T11: one trace ID, end to end (src/trace.ts)
       ensureAttempts(this.ctx.storage.sql); ensureFlags(this.ctx.storage.sql); // #251: attempt log and task flags
+      ensureHealth(this.ctx.storage.sql); // 40a: how the app answers, version by version
       ensurePullCounts(this.ctx.storage.sql); // 638V correction: count every PR, card or not (src/pull-counts.ts)
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS hub (id TEXT PRIMARY KEY, repo TEXT, issue INTEGER, issue_url TEXT, space_id TEXT, root_id TEXT, state TEXT, reported_at INTEGER)`);
     });
@@ -6566,6 +6579,34 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.dueTick(); // turned off or moved: anything held goes out now
     return { status: 200, ok: true, text: q.on ? "Saved. Alerts in those hours wait and arrive together." : "Quiet hours are off." };
   }
+  // ── after a deploy (40a) ───────────────────────────────────────────────────
+  /** One answered app request. Kept three days, so a new version can be compared with the one before. */
+  tally(version: string, status: number, ms: number): void {
+    this.ctx.storage.sql.exec("INSERT INTO health (at, version, status, ms) VALUES (?, ?, ?, ?)", Date.now(), version, status, Math.round(ms));
+  }
+  /** Every five minutes, and only when a look is due. One alert per version; the way back is a workflow a person starts. */
+  async healthTick(now = Date.now()): Promise<string> {
+    const v = this.env.CF_VERSION_METADATA, at = Date.parse(v?.timestamp ?? "");
+    if (!v?.id || !Number.isFinite(at)) return "no version";
+    const sql = this.ctx.storage.sql, key = "health:looks";
+    const had = await this.ctx.storage.get<{ version: string; done: string[]; fails: Record<string, number>; told: boolean }>(key);
+    const st = had?.version === v.id ? had : { version: v.id, done: [] as string[], fails: {} as Record<string, number>, told: false };
+    const look = lookDue(at, now, st.done);
+    if (!look) return "not due";
+    sql.exec("DELETE FROM health WHERE at < ? OR rowid <= (SELECT COALESCE(MAX(rowid), 0) - ? FROM health)", now - HEALTH_KEEP_MS, ROWS_MAX);
+    const ask = async (name: string, fn: () => Promise<unknown>) => { const ok = await fn().then(() => true, () => false); st.fails[name] = ok ? 0 : (st.fails[name] ?? 0) + 1; };
+    if (this.env.AGENT_KEY && this.env.AGENT_ORG) await ask("Harbor's server", () => this.harbor("GET", "/v1/me"));
+    const read = (q: string, ...a: unknown[]) => sql.exec(q, ...a).toArray().map((r): Hit => ({ status: Number(r.status), ms: Number(r.ms) }));
+    // The same length of time before the deploy is too thin with two people, so everything kept from other versions is the yardstick.
+    const bad = verdict(read("SELECT status, ms FROM health WHERE version = ?", v.id), read("SELECT status, ms FROM health WHERE version <> ? AND at < ?", v.id, at), Object.entries(st.fails).map(([name, fails]) => ({ name, fails })));
+    if (look !== "15m") st.done.push(look);
+    const tell = !!bad && !st.told;
+    st.told ||= !!bad;
+    await this.ctx.storage.put(key, st); // marked before it is said, so a restart can't say it twice
+    if (tell) await this.alert({ level: "high", title: "The new Harbor looks worse than the last one", body: `${bad!.charAt(0).toUpperCase()}${bad!.slice(1)}. To go back, open this, tap Run workflow. Nothing was changed.`, url: `https://github.com/${this.knowledgeRepo()}/${ROLLBACK_PATH}` });
+    return bad ?? "ok";
+  }
+
   /** Every five minutes: cards whose time has come, and alerts whose quiet hours have ended. Marked first, so nothing is said twice. */
   async dueTick(now = Date.now()): Promise<void> {
     const waiting = this.waitingItems(), home = `${this.pushContact()}/harbor/`, due = new Map<string, string[]>();
@@ -9792,6 +9833,53 @@ export function mergeBlock(repo: string, p: MergePull, files: { filename: string
   if (files.some((f) => [f.filename, f.previous_filename ?? ""].some((n) => /^\.github\//i.test(n)))) return "It changes the workflows that check and deploy Harbor. Read those and merge it on GitHub.";
   return null;
 }
+HARBOR_EOF
+
+cat > src/health.ts <<'HARBOR_EOF'
+/**
+ * After a deploy (runway 40a / 638C): is the new version worse than the last one? Harbor counts its own app requests and asks
+ * its server one question. If the answers are bad it sends one alert with the way back. Nothing reverts by itself.
+ *
+ * This file holds the pure decisions; the Worker counts, IntakeBrain (src/intake.ts) keeps the numbers and speaks.
+ */
+
+export interface HealthSql { exec(q: string, ...a: unknown[]): { toArray(): Record<string, unknown>[] } }
+export interface Hit { status: number; ms: number }
+const MIN = 60_000;
+/** The first fifteen minutes on every tick, then once after an hour and once after a day. */
+export const LOOKS = [{ id: "15m", from: 0, to: 17 * MIN, every: true }, { id: "1h", from: 60 * MIN, to: 90 * MIN, every: false }, { id: "1d", from: 1440 * MIN, to: 1500 * MIN, every: false }] as const;
+export const KEEP_MS = 3 * 86_400_000, ROWS_MAX = 6000;
+
+export function ensureHealth(sql: HealthSql): void {
+  sql.exec("CREATE TABLE IF NOT EXISTS health (at INTEGER, version TEXT, status INTEGER, ms INTEGER)");
+  sql.exec("CREATE INDEX IF NOT EXISTS health_at ON health(at)");
+}
+/** Which look is due now, or null. `done` holds the one-time looks already made for this version. */
+export function lookDue(deployedAt: number, now: number, done: readonly string[]): (typeof LOOKS)[number]["id"] | null {
+  const age = now - deployedAt;
+  return LOOKS.find((l) => age >= l.from && age < l.to && (l.every || !done.includes(l.id)))?.id ?? null;
+}
+export function p95(hits: Hit[]): number | null {
+  if (!hits.length) return null;
+  const s = hits.map((h) => h.ms).sort((a, b) => a - b);
+  return s[Math.ceil(s.length * 0.95) - 1]!;
+}
+const FEW = 20;
+/**
+ * What is wrong, in plain words, or null. Two people make few requests, so one unlucky answer never counts: errors need two and
+ * more than 1.5%; slowness needs twenty requests, over half a second, and half as slow again as before.
+ */
+export function verdict(now: Hit[], before: Hit[], probes: { name: string; fails: number }[]): string | null {
+  const bad = now.filter((h) => h.status >= 500), out: string[] = [];
+  for (const p of probes) if (p.fails >= 2) out.push(`${p.name} didn't answer twice in a row`);
+  const was = before.length >= FEW ? before.filter((h) => h.status >= 500).length / before.length : 0;
+  const rate = now.length ? bad.length / now.length : 0;
+  if (bad.length >= 2 && rate > 0.015 && rate > was * 1.5) out.push(`${bad.length} of ${now.length} requests failed`);
+  const a = p95(now), b = p95(before);
+  if (now.length >= FEW && a !== null && a > 500 && (before.length >= FEW ? a > b! * 1.5 : a > 2000)) out.push(`slow: ${(a / 1000).toFixed(1)} s for the slowest requests${before.length >= FEW ? `, ${(b! / 1000).toFixed(1)} s before` : ""}`);
+  return out.length ? out.join("; ") : null;
+}
+export const ROLLBACK_PATH = "actions/workflows/rollback.yml";
 HARBOR_EOF
 
 cat > src/later.ts <<'HARBOR_EOF'

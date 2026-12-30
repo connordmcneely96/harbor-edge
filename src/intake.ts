@@ -82,6 +82,7 @@ import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yaml
 import { engineOf, extractPatch, refusePatch } from "./patch";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet } from "./later";
 import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
+import { ensureHealth, KEEP_MS as HEALTH_KEEP_MS, lookDue, ROLLBACK_PATH, ROWS_MAX, verdict, type Hit } from "./health";
 import { crewOf, heldBy, newestRuns, pullFor, runOf, sayComment, sayProblem, type GhComment, type GhIssue, type Run } from "./live";
 import { HUB_LABEL, HUB_RECHECK_MS, apiBillingOn, decideBilling, heartbeatDue, answerComment, hubBridgeLine, hubCapabilities, hubIssue, hubProgress, needsYou, hubRepos, isAdmin, pickRepo, type HubInvocation } from "./hub";
 import {
@@ -553,6 +554,7 @@ export class IntakeBrain extends DurableObject<Env> {
       ensureInbox(this.ctx.storage.sql); // T08: one inbox (src/inbox.ts)
       ensureTrace(this.ctx.storage.sql); // T11: one trace ID, end to end (src/trace.ts)
       ensureAttempts(this.ctx.storage.sql); ensureFlags(this.ctx.storage.sql); // #251: attempt log and task flags
+      ensureHealth(this.ctx.storage.sql); // 40a: how the app answers, version by version
       ensurePullCounts(this.ctx.storage.sql); // 638V correction: count every PR, card or not (src/pull-counts.ts)
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS hub (id TEXT PRIMARY KEY, repo TEXT, issue INTEGER, issue_url TEXT, space_id TEXT, root_id TEXT, state TEXT, reported_at INTEGER)`);
     });
@@ -3097,6 +3099,34 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.dueTick(); // turned off or moved: anything held goes out now
     return { status: 200, ok: true, text: q.on ? "Saved. Alerts in those hours wait and arrive together." : "Quiet hours are off." };
   }
+  // ── after a deploy (40a) ───────────────────────────────────────────────────
+  /** One answered app request. Kept three days, so a new version can be compared with the one before. */
+  tally(version: string, status: number, ms: number): void {
+    this.ctx.storage.sql.exec("INSERT INTO health (at, version, status, ms) VALUES (?, ?, ?, ?)", Date.now(), version, status, Math.round(ms));
+  }
+  /** Every five minutes, and only when a look is due. One alert per version; the way back is a workflow a person starts. */
+  async healthTick(now = Date.now()): Promise<string> {
+    const v = this.env.CF_VERSION_METADATA, at = Date.parse(v?.timestamp ?? "");
+    if (!v?.id || !Number.isFinite(at)) return "no version";
+    const sql = this.ctx.storage.sql, key = "health:looks";
+    const had = await this.ctx.storage.get<{ version: string; done: string[]; fails: Record<string, number>; told: boolean }>(key);
+    const st = had?.version === v.id ? had : { version: v.id, done: [] as string[], fails: {} as Record<string, number>, told: false };
+    const look = lookDue(at, now, st.done);
+    if (!look) return "not due";
+    sql.exec("DELETE FROM health WHERE at < ? OR rowid <= (SELECT COALESCE(MAX(rowid), 0) - ? FROM health)", now - HEALTH_KEEP_MS, ROWS_MAX);
+    const ask = async (name: string, fn: () => Promise<unknown>) => { const ok = await fn().then(() => true, () => false); st.fails[name] = ok ? 0 : (st.fails[name] ?? 0) + 1; };
+    if (this.env.AGENT_KEY && this.env.AGENT_ORG) await ask("Harbor's server", () => this.harbor("GET", "/v1/me"));
+    const read = (q: string, ...a: unknown[]) => sql.exec(q, ...a).toArray().map((r): Hit => ({ status: Number(r.status), ms: Number(r.ms) }));
+    // The same length of time before the deploy is too thin with two people, so everything kept from other versions is the yardstick.
+    const bad = verdict(read("SELECT status, ms FROM health WHERE version = ?", v.id), read("SELECT status, ms FROM health WHERE version <> ? AND at < ?", v.id, at), Object.entries(st.fails).map(([name, fails]) => ({ name, fails })));
+    if (look !== "15m") st.done.push(look);
+    const tell = !!bad && !st.told;
+    st.told ||= !!bad;
+    await this.ctx.storage.put(key, st); // marked before it is said, so a restart can't say it twice
+    if (tell) await this.alert({ level: "high", title: "The new Harbor looks worse than the last one", body: `${bad!.charAt(0).toUpperCase()}${bad!.slice(1)}. To go back, open this, tap Run workflow. Nothing was changed.`, url: `https://github.com/${this.knowledgeRepo()}/${ROLLBACK_PATH}` });
+    return bad ?? "ok";
+  }
+
   /** Every five minutes: cards whose time has come, and alerts whose quiet hours have ended. Marked first, so nothing is said twice. */
   async dueTick(now = Date.now()): Promise<void> {
     const waiting = this.waitingItems(), home = `${this.pushContact()}/harbor/`, due = new Map<string, string[]>();
