@@ -62,7 +62,7 @@ The deployment of Rowboat's Harbor (Spaces server) and Spaces web app to Cloudfl
 - `.github/workflows/rollback.yml` is started by a person. It calls `deploy.yml` with an earlier commit of main, so there is one way to deploy. A Durable Object migration can't be undone this way: say so in any pull request that adds one.
 ## Check guard (73)
 
-- `.github/workflows/check-guard.yml` runs main's `scripts/check-guard.mjs` on every pull request. It labels `touches-checks` and lists the files when a change edits a workflow, a gate, a merge or approval rule, or takes checks out of a test. It blocks nothing. New files that judge a change go in `GUARDED`.
+- `src/guard.ts` runs in Harbor (the deployed copy of main) for every pull request, from the webhook and again in the sweep. GitHub switches `pull_request_target` off on public repos, so it is not a workflow; don't loosen that policy. It labels `touches-checks` and lists the files when a change edits a workflow, a gate, a merge or approval rule, or takes checks out of a test. It blocks nothing. New files that judge a change go in `GUARDED`.
 
 ## Wake on mention (src/wake.ts)
 

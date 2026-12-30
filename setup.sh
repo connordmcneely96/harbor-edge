@@ -3547,6 +3547,7 @@ cat > src/intake.ts <<'HARBOR_EOF'
  * proposal use Workers AI through AI Gateway, so our plan never reaches a free tier
  * that trains on prompts. Each agent has a weekly spend cap (AGENT_WEEKLY_USD).
  */
+import { LABEL as GUARD_LABEL, comment as guardComment, findings as guardFindings, type PullFile as GuardFile } from "./guard";
 import * as followupsApi from "./followups";
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
 import { admit, effortUsd, riskOf, riskText, waitingLine, type RiskNote, type WaitKind } from "./admission";
@@ -7202,6 +7203,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const pr = payload.pull_request as GhPull;
       if (payload.action === "synchronize" && pr.head?.sha) await this.fixAnswered(repo, pr.number, pr.head.sha); // 304
       recordPullWebhook(this.ctx.storage.sql, repo, payload.action, pr);
+      if (payload.action !== "closed") await this.guardPull(repo, pr);
       const known = this.ctx.storage.sql.exec("SELECT item_id FROM pulls WHERE repo = ? AND pr = ?", repo, pr.number).toArray()[0];
       const issueNo = Number((pr.body ?? "").match(PR_CLOSES)?.[1] ?? (pr.head?.ref ?? "").match(/issue-(\d+)/)?.[1] ?? 0);
       const item = known ? this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ?", known.item_id).toArray()[0] : issueNo ? byIssue(issueNo) : undefined;
@@ -7337,6 +7339,38 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.ctx.storage.put("watch:last", { at: new Date().toISOString(), outcome });
   }
 
+  /**
+   * Runway 73: label a pull request that changes what judges it, once per commit, and say which files to read first.
+   * The sweep calls it too, so a missed webhook only makes it late. It never throws: a guard that fails must not stop the rest.
+   */
+  private async guardPull(repo: string, pr: { number: number; state?: string; head?: { sha?: string } }): Promise<void> {
+    const head = pr.head?.sha, at = `guard:${repo.toLowerCase()}#${pr.number}`;
+    if (!head || !this.env.INTAKE_GH_TOKEN || this.guarding.has(at)) return;
+    this.guarding.add(at);
+    try {
+      const was = await this.ctx.storage.get<{ head: string; comment?: number; body?: string; hit?: boolean }>(at);
+      if (was?.head === head) return;
+      const files: GuardFile[] = [];
+      for (let page = 1; page <= 30; page++) {
+        const got = (await this.gh("GET", `/repos/${repo}/pulls/${pr.number}/files?per_page=100&page=${page}`)) as GuardFile[];
+        files.push(...got);
+        if (got.length < 100) break;
+      }
+      const cut = files.length >= 3000, list = guardFindings(files), hit = list.length > 0 || cut; // GitHub lists at most 3000 files
+      if (hit) await this.gh("POST", `/repos/${repo}/issues/${pr.number}/labels`, { labels: [GUARD_LABEL] });
+      else if (was?.hit) await this.gh("DELETE", `/repos/${repo}/issues/${pr.number}/labels/${GUARD_LABEL}`).catch((err) => { if (!String(err).includes("404")) throw err; });
+      const body = guardComment(list, cut);
+      let id = was?.comment;
+      if (id ? was?.body !== body : hit) {
+        const c = (await this.gh(id ? "PATCH" : "POST", id ? `/repos/${repo}/issues/comments/${id}` : `/repos/${repo}/issues/${pr.number}/comments`, { body })) as { id?: number };
+        id = c.id ?? id;
+      }
+      await this.ctx.storage.put(at, { head, hit, body, ...(id ? { comment: id } : {}) });
+    } catch (err) { console.error(JSON.stringify({ msg: "check guard failed", error: String(err).slice(0, 200) })); }
+    finally { this.guarding.delete(at); }
+  }
+  private guarding = new Set<string>();
+
   /** T13 (src/stall.ts): a `building` issue with no news and no open pull request raises one alert per stall, in every build repo. */
   private async stallSweep(): Promise<void> {
     if ((await this.paused()) || Date.now() - ((await this.ctx.storage.get<number>("stall:last")) ?? 0) < SWEEP_EVERY_MS) return;
@@ -7374,6 +7408,8 @@ export class IntakeBrain extends DurableObject<Env> {
         const merged = !!p.merged_at;
         recordAttempt(sql, { key: `pr:${repo.toLowerCase()}#${p.number}`, repo, issue: m, agent: agentOfPull(p.head?.ref, labels.get(m)), at: Date.parse(String(merged ? p.merged_at : p.closed_at)), outcome: merged ? "worked" : "failed", why: merged ? `pull request ${p.number} merged` : `pull request ${p.number} closed without merging` });
       }
+      for (const p of all.filter((x) => x.state === "open").slice(0, 20)) await this.guardPull(repo, p as { number: number; head?: { sha?: string } });
+      for (const p of all.filter((x) => x.state === "closed")) await this.ctx.storage.delete(`guard:${repo.toLowerCase()}#${p.number}`);
       await this.creditPulls(repo, all);
       const withPull = issuesWithPull(all);
       for (const n of withPull) closeNoRecord(sql, repo, n, "its pull request exists");
@@ -10554,259 +10590,6 @@ export function verdict(now: Hit[], before: Hit[], probes: { name: string; fails
 export const ROLLBACK_PATH = "actions/workflows/rollback.yml";
 HARBOR_EOF
 
-cat > src/followups.ts <<'HARBOR_EOF'
-// Check back later (runway 105, #287): a dated follow-up in the same thread.
-//
-// "@LLD Agent check back <when>: <note>" stores one follow-up for that thread. At its time, one message goes back into
-// the same thread: the note, who asked, and when. It is marked before it is posted, so a restart never posts it twice.
-// Times are Central (America/Chicago), 08:00 when no time is given. Nothing is guessed: an unknown <when> is answered
-// with the forms it knows. Names and links in a note are broken so the message mentions and wakes nobody.
-// Pure rules plus SQL on the Durable Object's SQLite, so tests run it on node:sqlite. No model.
-
-import type { AttemptSql } from "./attempts";
-
-export const TZ = "America/Chicago";
-export const DEFAULT_HOUR = 8;
-export const OPEN_MAX = 20;
-export const AHEAD_MAX_MS = 90 * 86_400_000;
-export const TRIES_MAX = 5;
-export const NOTE_MAX = 500;
-const MIN = 60_000, DAY = 86_400_000;
-
-export const FORMS = 'I know: "in 3 hours", "in 2 days", "tomorrow", a weekday name, or "2027-01-08", each with an optional "at 9:30" (Central time, 08:00 when no time is given).';
-
-export function ensureFollowups(sql: AttemptSql): void {
-  sql.exec(`CREATE TABLE IF NOT EXISTS followups (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    space_id TEXT NOT NULL,
-    root_id TEXT NOT NULL,
-    owner_id TEXT NOT NULL,
-    owner_name TEXT NOT NULL,
-    is_agent INTEGER NOT NULL DEFAULT 0,
-    private INTEGER NOT NULL DEFAULT 0,
-    note TEXT NOT NULL,
-    due_at INTEGER NOT NULL,
-    created_at INTEGER NOT NULL,
-    state TEXT NOT NULL DEFAULT 'open',
-    tries INTEGER NOT NULL DEFAULT 0,
-    alerted INTEGER NOT NULL DEFAULT 0,
-    late INTEGER NOT NULL DEFAULT 0
-  )`);
-}
-
-// ── Central time ────────────────────────────────────────────────────────────
-
-interface Local { y: number; m: number; d: number; hh: number; mm: number; wd: number }
-const WD = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-
-export function central(ms: number): Local {
-  const p = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: TZ, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", weekday: "short", hourCycle: "h23" }).formatToParts(new Date(ms)).map((x) => [x.type, x.value]));
-  return { y: Number(p.year), m: Number(p.month), d: Number(p.day), hh: Number(p.hour) % 24, mm: Number(p.minute), wd: WD.indexOf(String(p.weekday)) };
-}
-
-/** The instant of a Central wall-clock time. A time the spring change skips moves forward by the gap; a repeated fall time takes the first. */
-export function fromCentral(y: number, m: number, d: number, hh: number, mm: number): number {
-  const want = Date.UTC(y, m - 1, d, hh, mm);
-  let t = want + 6 * 3_600_000;
-  for (let i = 0; i < 3; i++) {
-    const c = central(t);
-    const got = Date.UTC(c.y, c.m - 1, c.d, c.hh, c.mm);
-    if (got === want) break;
-    t += want - got;
-  }
-  const c = central(t);
-  if (Date.UTC(c.y, c.m - 1, c.d, c.hh, c.mm) !== want) {
-    // Skipped hour: step forward to the first real minute at or after it.
-    for (let k = 1; k <= 120; k++) { const u = t + k * MIN; const q = central(u); if (Date.UTC(q.y, q.m - 1, q.d, q.hh, q.mm) >= want) return u; }
-  }
-  // Fall back: the same wall time an hour earlier is the first occurrence.
-  const earlier = central(t - 3_600_000);
-  if (Date.UTC(earlier.y, earlier.m - 1, earlier.d, earlier.hh, earlier.mm) === want) return t - 3_600_000;
-  return t;
-}
-
-const addDays = (y: number, m: number, d: number, n: number) => { const t = new Date(Date.UTC(y, m - 1, d + n)); return { y: t.getUTCFullYear(), m: t.getUTCMonth() + 1, d: t.getUTCDate() }; };
-
-export function centralText(ms: number): string {
-  return new Intl.DateTimeFormat("en-US", { timeZone: TZ, weekday: "short", month: "short", day: "numeric", year: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(ms)) + " CT";
-}
-
-// ── <when> ──────────────────────────────────────────────────────────────────
-
-const DAYS: Record<string, number> = { sunday: 0, monday: 1, tuesday: 2, wednesday: 3, thursday: 4, friday: 5, saturday: 6 };
-
-/** Parse <when>. Returns the due instant, or null when it is not one of the known forms. */
-export function parseWhen(input: unknown, now: number): number | null {
-  let s = String(input ?? "").toLowerCase().replace(/\s+/g, " ").trim();
-  if (!s) return null;
-  let hh = DEFAULT_HOUR, mm = 0, timed = false;
-  const at = s.match(/ at (\d{1,2})(?::(\d{2}))? ?(am|pm)?$/);
-  if (at) {
-    hh = Number(at[1]); mm = Number(at[2] ?? 0);
-    if (at[3]) { if (hh < 1 || hh > 12) return null; hh = (hh % 12) + (at[3] === "pm" ? 12 : 0); }
-    if (at[2] === undefined && !at[3] && hh > 23) return null;
-    if (hh > 23 || mm > 59) return null;
-    timed = true;
-    s = s.slice(0, at.index).trim();
-  }
-  const c = central(now);
-  let rel = s.match(/^in (\d{1,4}) (minute|minutes|hour|hours|day|days)$/);
-  if (rel) {
-    if (timed) return null; // "in 3 hours at 9:30" is not a form
-    const n = Number(rel[1]);
-    if (n <= 0) return null;
-    const unit = rel[2]!.startsWith("minute") ? MIN : rel[2]!.startsWith("hour") ? 3_600_000 : DAY;
-    if (unit === DAY) { const t = addDays(c.y, c.m, c.d, n); return fromCentral(t.y, t.m, t.d, hh, mm); }
-    return now + n * unit;
-  }
-  let day: { y: number; m: number; d: number } | null = null;
-  if (s === "tomorrow") day = addDays(c.y, c.m, c.d, 1);
-  else if (s in DAYS) {
-    let ahead = (DAYS[s]! - c.wd + 7) % 7;
-    if (ahead === 0) ahead = 7; // a weekday named today means next week
-    day = addDays(c.y, c.m, c.d, ahead);
-  } else {
-    const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-    if (!iso) return null;
-    const y = Number(iso[1]), m = Number(iso[2]), d = Number(iso[3]);
-    const chk = new Date(Date.UTC(y, m - 1, d));
-    if (chk.getUTCFullYear() !== y || chk.getUTCMonth() + 1 !== m || chk.getUTCDate() !== d) return null;
-    day = { y, m, d };
-  }
-  return fromCentral(day.y, day.m, day.d, hh, mm);
-}
-
-// ── notes as plain words ────────────────────────────────────────────────────
-
-/** Plain words: no mention reaches anyone, links stay readable but wake nobody, no markup or line breaks. */
-export function plainNote(s: unknown): string {
-  return String(s ?? "")
-    .replace(/\[@([^\]]+)\]\(#member:[^)]+\)/g, "$1")
-    .replace(/\[([^\]]*)\]\((https?:[^)]+)\)/g, "$1 $2")
-    .replace(/@/g, "@​")
-    .replace(/https?:\/\//gi, (x) => x.replace("://", ":​//"))
-    .replace(/[\r\n\t]+/g, " ")
-    .replace(/[<>`]/g, "")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, NOTE_MAX);
-}
-
-const plainName = (s: unknown) => plainNote(s).slice(0, 60) || "someone";
-
-// ── commands ────────────────────────────────────────────────────────────────
-
-export interface Who { id: string; name: string; agent: boolean; admin: boolean }
-export interface FollowHost {
-  sql: AttemptSql;
-  paused(): Promise<unknown>;
-  /** Is this exact message in the thread already? Must throw when the thread can't be read: "can't look" is not "not there". */
-  seen(spaceId: string, rootId: string, body: string): Promise<boolean>;
-  /** Post into a thread. Must throw when the post fails. */
-  post(spaceId: string, rootId: string, body: string): Promise<void>;
-  alert(a: { level: "high"; title: string; body: string }): Promise<unknown>;
-  isPrivate(spaceId: string): Promise<boolean>;
-}
-
-const rows = (sql: AttemptSql, q: string, ...b: unknown[]) => sql.exec(q, ...b).toArray();
-
-export async function followupCommand(host: FollowHost, kind: "check" | "list" | "cancel", text: string, spaceId: string, rootId: string, who: Who, now = Date.now()): Promise<string> {
-  const sql = host.sql;
-  ensureFollowups(sql);
-  if (!spaceId || !rootId) return "A follow-up belongs to a thread. Say it in the thread it is about.";
-  if (kind === "list") {
-    const list = rows(sql, "SELECT id, note, due_at, owner_name, is_agent, state, tries FROM followups WHERE space_id = ? AND root_id = ? AND state IN ('open','sending') ORDER BY due_at, id", spaceId, rootId);
-    if (!list.length) return "No open follow-ups in this thread.";
-    return ["Open follow-ups in this thread:", ...list.map((r, i) => `${i + 1}. ${centralText(Number(r.due_at))} · ${plainName(r.owner_name)}${Number(r.is_agent) ? " (agent)" : ""}: ${String(r.note)}${Number(r.tries) ? ` (tried ${Number(r.tries)} times)` : ""}`)].join("\n");
-  }
-  if (kind === "cancel") {
-    const n = Number(String(text ?? "").trim());
-    const list = rows(sql, "SELECT id, owner_id, note FROM followups WHERE space_id = ? AND root_id = ? AND state IN ('open','sending') ORDER BY due_at, id", spaceId, rootId);
-    if (!Number.isInteger(n) || n < 1 || n > list.length) return `No follow-up ${plainNote(text)} in this thread. Say "follow-ups" to see the numbers.`;
-    const r = list[n - 1]!;
-    if (String(r.owner_id) !== who.id && !who.admin) return "Only the person or agent who set this follow-up, or an admin, can cancel it.";
-    sql.exec("UPDATE followups SET state = 'cancelled' WHERE id = ? AND state IN ('open','sending')", r.id);
-    return `Cancelled follow-up ${n}: ${String(r.note)}`;
-  }
-  // The colon inside "at 9:30" belongs to the time, so a time is taken whole before the note's own colon is looked for.
-  const m = String(text ?? "").match(/^\s*(.+?(?:\s+at\s+\d{1,2}:\d{2}(?:\s*[ap]m)?)?)\s*:\s*([\s\S]+)$/i);
-  if (!m) return `Say "check back <when>: <note>". ${FORMS}`;
-  const due = parseWhen(m[1], now);
-  if (due === null) return `I don't know the time "${plainNote(m[1]).slice(0, 60)}". ${FORMS}`;
-  const note = plainNote(m[2]);
-  if (!note) return `Say "check back <when>: <note>". ${FORMS}`;
-  if (due <= now) return `That time has passed (${centralText(due)}). ${FORMS}`;
-  if (due > now + AHEAD_MAX_MS) return `That is more than 90 days ahead (${centralText(due)}). Follow-ups go at most 90 days ahead.`;
-  const open = Number(rows(sql, "SELECT COUNT(*) AS n FROM followups WHERE owner_id = ? AND state IN ('open','sending')", who.id)[0]?.n ?? 0);
-  if (open >= OPEN_MAX) return `You already have ${OPEN_MAX} open follow-ups. Cancel one before adding another.`;
-  const priv = await host.isPrivate(spaceId).catch(() => true);
-  sql.exec("INSERT INTO followups (space_id, root_id, owner_id, owner_name, is_agent, private, note, due_at, created_at) VALUES (?,?,?,?,?,?,?,?,?)", spaceId, rootId, who.id, plainName(who.name), who.agent ? 1 : 0, priv ? 1 : 0, note, due, now);
-  return `⏰ I'll check back here ${centralText(due)}: ${note}`;
-}
-
-/** For `status`: how many wait and when the next one goes. A count only, so nothing from a private Space shows. */
-export function followupLine(sql: AttemptSql): string {
-  try {
-    const r = rows(sql, "SELECT COUNT(*) AS n FROM followups WHERE state IN ('open','sending')")[0];
-    return Number(r?.n) ? `Follow-ups waiting: ${Number(r!.n)}.` : "";
-  } catch { return ""; }
-}
-
-export function followupMessage(r: Record<string, unknown>): string {
-  const who = plainName(r.owner_name) + (Number(r.is_agent) ? " (agent)" : "");
-  return [`⏰ Check back: ${String(r.note)}`, `Set by ${who} for ${centralText(Number(r.due_at))}.${Number(r.late) ? " Sent late." : ""}`].join("\n");
-}
-
-/**
- * Send every follow-up whose time has come. Marked 'sending' before the post. One still marked when this starts was cut off
- * by a restart, or its answer was lost: the thread is read before it goes again, so it is neither posted twice nor dropped.
- * While paused nothing is sent; afterwards it goes out marked late. Five failed tries, then one alert.
- */
-export async function deliverFollowups(host: FollowHost, now = Date.now()): Promise<void> {
-  if (busy.has(host.sql)) return; // one run at a time, or a post under way would look like one that was cut off
-  busy.add(host.sql);
-  try { await deliver(host, now); } finally { busy.delete(host.sql); }
-}
-const busy = new WeakSet<object>();
-
-async function deliver(host: FollowHost, now: number): Promise<void> {
-  const sql = host.sql;
-  try { ensureFollowups(sql); } catch { return; }
-  if (await host.paused()) {
-    try { sql.exec("UPDATE followups SET late = 1 WHERE state = 'open' AND due_at <= ?", now); } catch { /* none */ }
-    return;
-  }
-  try {
-    for (const r of rows(sql, "SELECT * FROM followups WHERE state = 'sending' LIMIT 50")) {
-      const there = await host.seen(String(r.space_id), String(r.root_id), followupMessage(r)).catch(() => null);
-      if (there !== null) sql.exec("UPDATE followups SET state = ? WHERE id = ?", there ? "sent" : "open", Number(r.id));
-    }
-  } catch { return; }
-  let due: Array<Record<string, unknown>> = [];
-  try { due = rows(sql, "SELECT * FROM followups WHERE state = 'open' AND due_at <= ? ORDER BY due_at, id LIMIT 50", now); } catch { return; }
-  for (const r of due) {
-    const id = Number(r.id);
-    sql.exec("UPDATE followups SET state = 'sending', tries = tries + 1 WHERE id = ? AND state = 'open'", id);
-    const cur = rows(sql, "SELECT state, tries FROM followups WHERE id = ?", id)[0];
-    if (!cur || cur.state !== "sending") continue;
-    try {
-      await host.post(String(r.space_id), String(r.root_id), followupMessage(r));
-      sql.exec("UPDATE followups SET state = 'sent' WHERE id = ?", id);
-    } catch {
-      const tries = Number(cur.tries);
-      if (tries >= TRIES_MAX) {
-        sql.exec("UPDATE followups SET state = 'failed' WHERE id = ?", id);
-        if (!Number(rows(sql, "SELECT alerted FROM followups WHERE id = ?", id)[0]?.alerted)) {
-          sql.exec("UPDATE followups SET alerted = 1 WHERE id = ?", id);
-          const body = Number(r.private) ? "A follow-up in a private Space could not be posted after 5 tries." : `Follow-up ${id} could not be posted after 5 tries.`;
-          await host.alert({ level: "high", title: "A follow-up could not be posted", body }).catch(() => null);
-        }
-      } // else it stays 'sending': the next tick reads the thread first, because a lost answer can hide a post that worked
-    }
-  }
-}
-HARBOR_EOF
-
 cat > src/misses.ts <<'HARBOR_EOF'
 // Miss log (runway 77, #274).
 //
@@ -11122,6 +10905,62 @@ export function weekMessage(now: Quality | null, before: Quality | null, spend: 
 }
 HARBOR_EOF
 
+cat > src/guard.ts <<'HARBOR_EOF'
+// Check-file guard (runway 73 and 186): says when a pull request changes the checks that judge it.
+//
+// It runs in Harbor, from the deployed copy of main, so a pull request can't edit its judge. It started as a GitHub workflow on
+// `pull_request_target`, which GitHub now switches off for public repos; Harbor hears about every pull request anyway. It reads
+// the list of changed files and runs none of the code. It adds the label `touches-checks` and one comment. It blocks nothing
+// and approves nothing: a person reads those files first and merges.
+
+export interface PullFile { filename: string; previous_filename?: string; status?: string; changes?: number; patch?: string }
+export interface Finding { file: string; why: string }
+
+export const LABEL = "touches-checks";
+export const MARK = "<!-- harbor-check-guard -->";
+
+/** Files that decide what may pass, merge, deploy or be approved. First match wins; the words go in the comment. */
+export const GUARDED: [RegExp, string][] = [
+  [/^\.github\//, "workflows: they check, merge and deploy"],
+  [/^scripts\/(check-embeds|dispatch|risk-label)\.mjs$/, "scripts that judge a change"],
+  [/(^|\/)command-gate[\w.-]*\.(mjs|js|json)$|(^|\/)\.claude\/(settings[\w.-]*\.json$|hooks\/)/, "the command gate"],
+  [/^src\/(guard|admission|merge|spec|tool-gate|provider-rules|door|tenant|loop-guard|contract)\.ts$/, "rules in code for approving, merging and reaching tools"],
+  [/^harbor\.config\.env$/, "who may merge, approve and resume"],
+  [/(^|\/)(package\.json|tsconfig\.json)$/, "what `npm test` and the typecheck run"],
+];
+/** The rule files grow with most changes, so only a line taken out or reworded counts. */
+const RULES = /^(AGENTS|CLAUDE|DESIGN)\.md$/;
+const TEST = /(^|\/)(test|tests|__tests__)\/|\.test\.[cm]?[jt]sx?$/;
+const SKIP = /^[+]\s*(?:(?:test|it|describe)\.(?:skip|todo|only)\b|(?:xit|xtest|xdescribe)\b)|^\+.*\{\s*(?:skip|todo)\s*:/m;
+
+/** What a reader should look at first: guarded files, and tests that lost checks. New tests alone are never a finding. */
+export function findings(files: PullFile[] | null | undefined): Finding[] {
+  const out: Finding[] = [];
+  for (const f of files ?? []) {
+    const names = [f.filename, f.previous_filename].filter((n): n is string => !!n);
+    const hit = GUARDED.find(([re]) => names.some((n) => re.test(n)));
+    if (hit) { out.push({ file: f.filename, why: hit[1] }); continue; }
+    if (names.some((n) => RULES.test(n))) { const gone = (f.patch ?? "").match(/^-(?!--\s).*\S/gm)?.length ?? 0; if (gone || !f.patch) out.push({ file: f.filename, why: gone ? `${gone} rule ${gone === 1 ? "line" : "lines"} removed or reworded` : "too long to read here" }); continue; }
+    if (!names.some((n) => TEST.test(n))) continue;
+    const patch = f.patch ?? "";
+    const lost = (patch.match(/^-.*\bassert\b|^-.*\bexpect\(/gm) ?? []).length, won = (patch.match(/^\+.*\bassert\b|^\+.*\bexpect\(/gm) ?? []).length;
+    if (f.status === "removed") out.push({ file: f.filename, why: "a test file is deleted" });
+    else if (f.status === "renamed" && !TEST.test(f.filename)) out.push({ file: f.filename, why: "a test file no longer runs as a test" });
+    else if (SKIP.test(patch)) out.push({ file: f.filename, why: "a test is skipped, or only one is run" });
+    else if (lost > won) out.push({ file: f.filename, why: `${lost} checks removed, ${won} added` });
+    else if (lost > 0) out.push({ file: f.filename, why: `${lost} existing ${lost === 1 ? "check" : "checks"} changed` });
+    else if (!f.patch && (f.changes ?? 0) > 0) out.push({ file: f.filename, why: "too long to read here" });
+  }
+  return out;
+}
+const safe = (s: unknown) => String(s).replace(/[`\r\n<>@|]/g, "");
+export function comment(list: Finding[], cut = false): string {
+  if (!list.length && !cut) return `${MARK}\n✅ This pull request no longer changes any check, gate or existing test.`;
+  const rows = list.slice(0, 20).map((x) => `- \`${safe(x.file)}\`: ${x.why}`);
+  return [MARK, "🧭 **This change touches the checks that judge it.** Read these first:", "", ...rows, ...(list.length > 20 ? [`- and ${list.length - 20} more`] : []), ...(cut ? ["- it changes too many files to list them all here"] : []), "", "Nothing is blocked. A green check means less here, because the change can alter what is checked. A person decides."].join("\n");
+}
+HARBOR_EOF
+
 cat > src/admission.ts <<'HARBOR_EOF'
 // Runway 38 (633E): three checks before a build starts: money, risk, and the review queue.
 // Pure code, no model. It can only say "go" or "wait"; it never approves, merges or raises a limit.
@@ -11223,6 +11062,259 @@ export function waitingLine(waits: { kind: WaitKind; detail?: string }[]): strin
     ...(waits.some((w) => w.kind === "risk") ? [`${waits.filter((w) => w.kind === "risk").length} needs a second yes`] : []),
   ];
   return `Waiting to start: ${waits.length} (${parts.join(", ")})`;
+}
+HARBOR_EOF
+
+cat > src/followups.ts <<'HARBOR_EOF'
+// Check back later (runway 105, #287): a dated follow-up in the same thread.
+//
+// "@LLD Agent check back <when>: <note>" stores one follow-up for that thread. At its time, one message goes back into
+// the same thread: the note, who asked, and when. It is marked before it is posted, so a restart never posts it twice.
+// Times are Central (America/Chicago), 08:00 when no time is given. Nothing is guessed: an unknown <when> is answered
+// with the forms it knows. Names and links in a note are broken so the message mentions and wakes nobody.
+// Pure rules plus SQL on the Durable Object's SQLite, so tests run it on node:sqlite. No model.
+
+import type { AttemptSql } from "./attempts";
+
+export const TZ = "America/Chicago";
+export const DEFAULT_HOUR = 8;
+export const OPEN_MAX = 20;
+export const AHEAD_MAX_MS = 90 * 86_400_000;
+export const TRIES_MAX = 5;
+export const NOTE_MAX = 500;
+const MIN = 60_000, DAY = 86_400_000;
+
+export const FORMS = 'I know: "in 3 hours", "in 2 days", "tomorrow", a weekday name, or "2027-01-08", each with an optional "at 9:30" (Central time, 08:00 when no time is given).';
+
+export function ensureFollowups(sql: AttemptSql): void {
+  sql.exec(`CREATE TABLE IF NOT EXISTS followups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    space_id TEXT NOT NULL,
+    root_id TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    owner_name TEXT NOT NULL,
+    is_agent INTEGER NOT NULL DEFAULT 0,
+    private INTEGER NOT NULL DEFAULT 0,
+    note TEXT NOT NULL,
+    due_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'open',
+    tries INTEGER NOT NULL DEFAULT 0,
+    alerted INTEGER NOT NULL DEFAULT 0,
+    late INTEGER NOT NULL DEFAULT 0
+  )`);
+}
+
+// ── Central time ────────────────────────────────────────────────────────────
+
+interface Local { y: number; m: number; d: number; hh: number; mm: number; wd: number }
+const WD = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+export function central(ms: number): Local {
+  const p = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: TZ, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", weekday: "short", hourCycle: "h23" }).formatToParts(new Date(ms)).map((x) => [x.type, x.value]));
+  return { y: Number(p.year), m: Number(p.month), d: Number(p.day), hh: Number(p.hour) % 24, mm: Number(p.minute), wd: WD.indexOf(String(p.weekday)) };
+}
+
+/** The instant of a Central wall-clock time. A time the spring change skips moves forward by the gap; a repeated fall time takes the first. */
+export function fromCentral(y: number, m: number, d: number, hh: number, mm: number): number {
+  const want = Date.UTC(y, m - 1, d, hh, mm);
+  let t = want + 6 * 3_600_000;
+  for (let i = 0; i < 3; i++) {
+    const c = central(t);
+    const got = Date.UTC(c.y, c.m - 1, c.d, c.hh, c.mm);
+    if (got === want) break;
+    t += want - got;
+  }
+  const c = central(t);
+  if (Date.UTC(c.y, c.m - 1, c.d, c.hh, c.mm) !== want) {
+    // Skipped hour: step forward to the first real minute at or after it.
+    for (let k = 1; k <= 120; k++) { const u = t + k * MIN; const q = central(u); if (Date.UTC(q.y, q.m - 1, q.d, q.hh, q.mm) >= want) return u; }
+  }
+  // Fall back: the same wall time an hour earlier is the first occurrence.
+  const earlier = central(t - 3_600_000);
+  if (Date.UTC(earlier.y, earlier.m - 1, earlier.d, earlier.hh, earlier.mm) === want) return t - 3_600_000;
+  return t;
+}
+
+const addDays = (y: number, m: number, d: number, n: number) => { const t = new Date(Date.UTC(y, m - 1, d + n)); return { y: t.getUTCFullYear(), m: t.getUTCMonth() + 1, d: t.getUTCDate() }; };
+
+export function centralText(ms: number): string {
+  return new Intl.DateTimeFormat("en-US", { timeZone: TZ, weekday: "short", month: "short", day: "numeric", year: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(ms)) + " CT";
+}
+
+// ── <when> ──────────────────────────────────────────────────────────────────
+
+const DAYS: Record<string, number> = { sunday: 0, monday: 1, tuesday: 2, wednesday: 3, thursday: 4, friday: 5, saturday: 6 };
+
+/** Parse <when>. Returns the due instant, or null when it is not one of the known forms. */
+export function parseWhen(input: unknown, now: number): number | null {
+  let s = String(input ?? "").toLowerCase().replace(/\s+/g, " ").trim();
+  if (!s) return null;
+  let hh = DEFAULT_HOUR, mm = 0, timed = false;
+  const at = s.match(/ at (\d{1,2})(?::(\d{2}))? ?(am|pm)?$/);
+  if (at) {
+    hh = Number(at[1]); mm = Number(at[2] ?? 0);
+    if (at[3]) { if (hh < 1 || hh > 12) return null; hh = (hh % 12) + (at[3] === "pm" ? 12 : 0); }
+    if (at[2] === undefined && !at[3] && hh > 23) return null;
+    if (hh > 23 || mm > 59) return null;
+    timed = true;
+    s = s.slice(0, at.index).trim();
+  }
+  const c = central(now);
+  let rel = s.match(/^in (\d{1,4}) (minute|minutes|hour|hours|day|days)$/);
+  if (rel) {
+    if (timed) return null; // "in 3 hours at 9:30" is not a form
+    const n = Number(rel[1]);
+    if (n <= 0) return null;
+    const unit = rel[2]!.startsWith("minute") ? MIN : rel[2]!.startsWith("hour") ? 3_600_000 : DAY;
+    if (unit === DAY) { const t = addDays(c.y, c.m, c.d, n); return fromCentral(t.y, t.m, t.d, hh, mm); }
+    return now + n * unit;
+  }
+  let day: { y: number; m: number; d: number } | null = null;
+  if (s === "tomorrow") day = addDays(c.y, c.m, c.d, 1);
+  else if (s in DAYS) {
+    let ahead = (DAYS[s]! - c.wd + 7) % 7;
+    if (ahead === 0) ahead = 7; // a weekday named today means next week
+    day = addDays(c.y, c.m, c.d, ahead);
+  } else {
+    const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!iso) return null;
+    const y = Number(iso[1]), m = Number(iso[2]), d = Number(iso[3]);
+    const chk = new Date(Date.UTC(y, m - 1, d));
+    if (chk.getUTCFullYear() !== y || chk.getUTCMonth() + 1 !== m || chk.getUTCDate() !== d) return null;
+    day = { y, m, d };
+  }
+  return fromCentral(day.y, day.m, day.d, hh, mm);
+}
+
+// ── notes as plain words ────────────────────────────────────────────────────
+
+/** Plain words: no mention reaches anyone, links stay readable but wake nobody, no markup or line breaks. */
+export function plainNote(s: unknown): string {
+  return String(s ?? "")
+    .replace(/\[@([^\]]+)\]\(#member:[^)]+\)/g, "$1")
+    .replace(/\[([^\]]*)\]\((https?:[^)]+)\)/g, "$1 $2")
+    .replace(/@/g, "@​")
+    .replace(/https?:\/\//gi, (x) => x.replace("://", ":​//"))
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/[<>`]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, NOTE_MAX);
+}
+
+const plainName = (s: unknown) => plainNote(s).slice(0, 60) || "someone";
+
+// ── commands ────────────────────────────────────────────────────────────────
+
+export interface Who { id: string; name: string; agent: boolean; admin: boolean }
+export interface FollowHost {
+  sql: AttemptSql;
+  paused(): Promise<unknown>;
+  /** Is this exact message in the thread already? Must throw when the thread can't be read: "can't look" is not "not there". */
+  seen(spaceId: string, rootId: string, body: string): Promise<boolean>;
+  /** Post into a thread. Must throw when the post fails. */
+  post(spaceId: string, rootId: string, body: string): Promise<void>;
+  alert(a: { level: "high"; title: string; body: string }): Promise<unknown>;
+  isPrivate(spaceId: string): Promise<boolean>;
+}
+
+const rows = (sql: AttemptSql, q: string, ...b: unknown[]) => sql.exec(q, ...b).toArray();
+
+export async function followupCommand(host: FollowHost, kind: "check" | "list" | "cancel", text: string, spaceId: string, rootId: string, who: Who, now = Date.now()): Promise<string> {
+  const sql = host.sql;
+  ensureFollowups(sql);
+  if (!spaceId || !rootId) return "A follow-up belongs to a thread. Say it in the thread it is about.";
+  if (kind === "list") {
+    const list = rows(sql, "SELECT id, note, due_at, owner_name, is_agent, state, tries FROM followups WHERE space_id = ? AND root_id = ? AND state IN ('open','sending') ORDER BY due_at, id", spaceId, rootId);
+    if (!list.length) return "No open follow-ups in this thread.";
+    return ["Open follow-ups in this thread:", ...list.map((r, i) => `${i + 1}. ${centralText(Number(r.due_at))} · ${plainName(r.owner_name)}${Number(r.is_agent) ? " (agent)" : ""}: ${String(r.note)}${Number(r.tries) ? ` (tried ${Number(r.tries)} times)` : ""}`)].join("\n");
+  }
+  if (kind === "cancel") {
+    const n = Number(String(text ?? "").trim());
+    const list = rows(sql, "SELECT id, owner_id, note FROM followups WHERE space_id = ? AND root_id = ? AND state IN ('open','sending') ORDER BY due_at, id", spaceId, rootId);
+    if (!Number.isInteger(n) || n < 1 || n > list.length) return `No follow-up ${plainNote(text)} in this thread. Say "follow-ups" to see the numbers.`;
+    const r = list[n - 1]!;
+    if (String(r.owner_id) !== who.id && !who.admin) return "Only the person or agent who set this follow-up, or an admin, can cancel it.";
+    sql.exec("UPDATE followups SET state = 'cancelled' WHERE id = ? AND state IN ('open','sending')", r.id);
+    return `Cancelled follow-up ${n}: ${String(r.note)}`;
+  }
+  // The colon inside "at 9:30" belongs to the time, so a time is taken whole before the note's own colon is looked for.
+  const m = String(text ?? "").match(/^\s*(.+?(?:\s+at\s+\d{1,2}:\d{2}(?:\s*[ap]m)?)?)\s*:\s*([\s\S]+)$/i);
+  if (!m) return `Say "check back <when>: <note>". ${FORMS}`;
+  const due = parseWhen(m[1], now);
+  if (due === null) return `I don't know the time "${plainNote(m[1]).slice(0, 60)}". ${FORMS}`;
+  const note = plainNote(m[2]);
+  if (!note) return `Say "check back <when>: <note>". ${FORMS}`;
+  if (due <= now) return `That time has passed (${centralText(due)}). ${FORMS}`;
+  if (due > now + AHEAD_MAX_MS) return `That is more than 90 days ahead (${centralText(due)}). Follow-ups go at most 90 days ahead.`;
+  const open = Number(rows(sql, "SELECT COUNT(*) AS n FROM followups WHERE owner_id = ? AND state IN ('open','sending')", who.id)[0]?.n ?? 0);
+  if (open >= OPEN_MAX) return `You already have ${OPEN_MAX} open follow-ups. Cancel one before adding another.`;
+  const priv = await host.isPrivate(spaceId).catch(() => true);
+  sql.exec("INSERT INTO followups (space_id, root_id, owner_id, owner_name, is_agent, private, note, due_at, created_at) VALUES (?,?,?,?,?,?,?,?,?)", spaceId, rootId, who.id, plainName(who.name), who.agent ? 1 : 0, priv ? 1 : 0, note, due, now);
+  return `⏰ I'll check back here ${centralText(due)}: ${note}`;
+}
+
+/** For `status`: how many wait and when the next one goes. A count only, so nothing from a private Space shows. */
+export function followupLine(sql: AttemptSql): string {
+  try {
+    const r = rows(sql, "SELECT COUNT(*) AS n FROM followups WHERE state IN ('open','sending')")[0];
+    return Number(r?.n) ? `Follow-ups waiting: ${Number(r!.n)}.` : "";
+  } catch { return ""; }
+}
+
+export function followupMessage(r: Record<string, unknown>): string {
+  const who = plainName(r.owner_name) + (Number(r.is_agent) ? " (agent)" : "");
+  return [`⏰ Check back: ${String(r.note)}`, `Set by ${who} for ${centralText(Number(r.due_at))}.${Number(r.late) ? " Sent late." : ""}`].join("\n");
+}
+
+/**
+ * Send every follow-up whose time has come. Marked 'sending' before the post. One still marked when this starts was cut off
+ * by a restart, or its answer was lost: the thread is read before it goes again, so it is neither posted twice nor dropped.
+ * While paused nothing is sent; afterwards it goes out marked late. Five failed tries, then one alert.
+ */
+export async function deliverFollowups(host: FollowHost, now = Date.now()): Promise<void> {
+  if (busy.has(host.sql)) return; // one run at a time, or a post under way would look like one that was cut off
+  busy.add(host.sql);
+  try { await deliver(host, now); } finally { busy.delete(host.sql); }
+}
+const busy = new WeakSet<object>();
+
+async function deliver(host: FollowHost, now: number): Promise<void> {
+  const sql = host.sql;
+  try { ensureFollowups(sql); } catch { return; }
+  if (await host.paused()) {
+    try { sql.exec("UPDATE followups SET late = 1 WHERE state = 'open' AND due_at <= ?", now); } catch { /* none */ }
+    return;
+  }
+  try {
+    for (const r of rows(sql, "SELECT * FROM followups WHERE state = 'sending' LIMIT 50")) {
+      const there = await host.seen(String(r.space_id), String(r.root_id), followupMessage(r)).catch(() => null);
+      if (there !== null) sql.exec("UPDATE followups SET state = ? WHERE id = ?", there ? "sent" : "open", Number(r.id));
+    }
+  } catch { return; }
+  let due: Array<Record<string, unknown>> = [];
+  try { due = rows(sql, "SELECT * FROM followups WHERE state = 'open' AND due_at <= ? ORDER BY due_at, id LIMIT 50", now); } catch { return; }
+  for (const r of due) {
+    const id = Number(r.id);
+    sql.exec("UPDATE followups SET state = 'sending', tries = tries + 1 WHERE id = ? AND state = 'open'", id);
+    const cur = rows(sql, "SELECT state, tries FROM followups WHERE id = ?", id)[0];
+    if (!cur || cur.state !== "sending") continue;
+    try {
+      await host.post(String(r.space_id), String(r.root_id), followupMessage(r));
+      sql.exec("UPDATE followups SET state = 'sent' WHERE id = ?", id);
+    } catch {
+      const tries = Number(cur.tries);
+      if (tries >= TRIES_MAX) {
+        sql.exec("UPDATE followups SET state = 'failed' WHERE id = ?", id);
+        if (!Number(rows(sql, "SELECT alerted FROM followups WHERE id = ?", id)[0]?.alerted)) {
+          sql.exec("UPDATE followups SET alerted = 1 WHERE id = ?", id);
+          const body = Number(r.private) ? "A follow-up in a private Space could not be posted after 5 tries." : `Follow-up ${id} could not be posted after 5 tries.`;
+          await host.alert({ level: "high", title: "A follow-up could not be posted", body }).catch(() => null);
+        }
+      } // else it stays 'sending': the next tick reads the thread first, because a lost answer can hide a post that worked
+    }
+  }
 }
 HARBOR_EOF
 
