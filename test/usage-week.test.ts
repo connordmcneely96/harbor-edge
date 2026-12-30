@@ -44,6 +44,10 @@ describe("usage this week", () => {
     t.hub(10, NOW - H); t.hub(10, NOW - 2 * H); // two events on one hub-only run: once
     assert.deepEqual(usageWeek(t.sql, NOW), [{ agent: "grok", runs: 1, merged: 1, nothing: 0, before: 0 }, { agent: "unknown", runs: 1, merged: 0, nothing: 0, before: 0 }]);
   });
+  test("a finished patch job is not counted beside the pull request it became", () => {
+    const t = mk(); t.att("grok", NOW - H, "worked", 286); t.hub(290, NOW - 2 * H); t.sql.exec("UPDATE hub SET state = 'merged'"); t.hub(300, NOW - H); t.sql.exec("UPDATE hub SET state = 'working' WHERE issue = 300");
+    assert.deepEqual(usageWeek(t.sql, NOW).map((x) => [x.agent, x.runs]), [["grok", 1], ["unknown", 1]]);
+  });
   test("an unknown engine is counted as such, never given to anyone", () => {
     const t = mk();
     t.att("", NOW - H); t.att("???", NOW - H, "failed"); t.att("claude", NOW - H);

@@ -13096,8 +13096,10 @@ export function usageWeek(sql: UsageSql, now = Date.now()): UsageRow[] {
     a.runs++;
     if (r.outcome === "worked") a.merged++; else if (r.outcome === "failed" || r.outcome === "blocked") a.nothing++;
   }
+  // A finished hub job is already in `attempts`, under the task its pull request closes first (a patch carried for #286 closes
+  // #286 and its own #290). Only a job still running is news here; counting both would show one build twice.
   const seen = new Set<string>();
-  for (const r of rowsOf(sql, "SELECT repo, issue, reported_at AS at FROM hub WHERE reported_at >= ? AND reported_at <= ?", from, now)) {
+  for (const r of rowsOf(sql, "SELECT repo, issue, reported_at AS at FROM hub WHERE reported_at >= ? AND reported_at <= ? AND (state IS NULL OR state NOT IN ('merged','closed'))", from, now)) {
     const s = side(Number(r.at)); if (!s) continue;
     const k = `${String(r.repo ?? "").toLowerCase()}#${Number(r.issue)}#${s}`;
     if (covered.has(k) || seen.has(k)) continue;
