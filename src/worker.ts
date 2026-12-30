@@ -20,6 +20,7 @@
  * and X-Forwarded-Proto. Harbor trusts both (deployment.ts, origin.ts, ws.ts),
  * so org resolution and self-described URLs (MCP and OAuth metadata) stay correct.
  */
+import { readNotes } from "./fix";
 import { readQuiet } from "./later";
 import { readSub } from "./push";
 import { Container, getContainer } from "@cloudflare/containers";
@@ -274,7 +275,7 @@ const worker = {
     if (url.pathname === "/api/v1/catalog" && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return catalogRoute(request, env, url);
     }
-    if ((url.pathname === PUSH_PATH || url.pathname === PULL_PATH || url.pathname === `${PULL_PATH}/merge`) && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
+    if ((url.pathname === PUSH_PATH || url.pathname === PULL_PATH || url.pathname === `${PULL_PATH}/merge` || url.pathname === `${PULL_PATH}/fix`) && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return url.pathname !== PUSH_PATH ? pullRoute(request, env, url) : pushRoute(request, env, url);
     }
     if ((url.pathname === AGENTS_PATH || url.pathname.startsWith(`${AGENTS_PATH}/`)) && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
@@ -544,6 +545,14 @@ async function pullRoute(request: Request, env: Env, url: URL): Promise<Response
     if (typeof b?.repo !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(b.repo) || !Number.isInteger(b.pr) || (b.pr as number) < 1 || typeof b.sha !== "string" || !/^[0-9a-f]{40}$/.test(b.sha)) return m.say(400, { error: "send {repo, pr, sha}" });
     const r = await (async (): Promise<{ status: number; ok: boolean; text: string }> => intakeOf(env).mergePull(b.repo as string, b.pr as number, b.sha as string, m.member.id ?? "", m.member.displayName ?? ""))().catch(() => null);
     return r ? m.say(r.status, { ok: r.ok, text: r.text }) : m.say(502, { error: "Harbor lost the answer. Look on GitHub before you try again." });
+  }
+  if (url.pathname.endsWith("/fix")) { // POST {repo, pr, sha, notes: [{path, line, text}]}: a person's review notes go back to the builder (304)
+    const m = await personPost(request, env, url);
+    if (m instanceof Response) return m;
+    const b = m.body, notes = readNotes(b?.notes);
+    if (typeof b?.repo !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(b.repo) || !Number.isInteger(b.pr) || (b.pr as number) < 1 || typeof b.sha !== "string" || !/^[0-9a-f]{40}$/.test(b.sha) || !notes) return m.say(400, { error: b ? "send {repo, pr, sha, notes}" : "That is too long to send at once. Shorten a note." });
+    const r = await (async (): Promise<{ status: number; ok: boolean; text: string }> => intakeOf(env).sendFix(b.repo as string, b.pr as number, b.sha as string, notes, m.member.id ?? "", m.member.displayName ?? ""))().catch(() => null);
+    return r ? m.say(r.status, { ok: r.ok, text: r.text }) : m.say(502, { error: "Harbor lost the answer. Look on GitHub before you send it again." });
   }
   const p = await personGet(request, env, url);
   if (p instanceof Response) return p;
