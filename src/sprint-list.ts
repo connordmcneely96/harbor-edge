@@ -137,7 +137,7 @@ export function mergesByWeek(pulls: unknown[], now: number, weeks = 12): { start
 }
 
 /** What Harbor last read: the list, and GitHub's side of it. Null means GitHub could not be read. */
-export interface SprintSource { at: number; list: SprintList; builds: Record<string, SprintBuild[]> | null; pulls: Record<string, SprintPull[]> | null; weeks: SprintProgress["weeks"] }
+export interface SprintSource { at: number; /** title and dates only, for the quality numbers (102) */ rows?: { title?: string; created_at?: string; merged_at?: string | null; closed_at?: string | null }[] | null; list: SprintList; builds: Record<string, SprintBuild[]> | null; pulls: Record<string, SprintPull[]> | null; weeks: SprintProgress["weeks"] }
 export interface SprintProgress { groups: (Tally & { key: string; name: string; sections: (Tally & { name: string })[] })[]; weeks: { start: string; merged: number }[] | null }
 export function progressOf(list: SprintList, states: Record<string, SprintState>, weeks: SprintProgress["weeks"]): SprintProgress {
   return {

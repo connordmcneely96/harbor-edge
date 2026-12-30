@@ -3575,6 +3575,7 @@ import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId,
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 import { engineOf, extractPatch, refusePatch } from "./patch";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet } from "./later";
+import { qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
 import { ensureOutbox, logWrite, once, outboxLine, outcomeOf, unsettled } from "./outbox";
 import { claimLine, forJudging } from "./claims";
 import { fixComment, lookFirst, notesProblem, type FixNote } from "./fix";
@@ -4055,7 +4056,6 @@ export class IntakeBrain extends DurableObject<Env> {
       ensureOutbox(this.ctx.storage.sql); // 39: every write on GitHub, once and on record
       ensureInbox(this.ctx.storage.sql); // T08: one inbox (src/inbox.ts)
       ensureTrace(this.ctx.storage.sql); // T11: one trace ID, end to end (src/trace.ts)
-      ensureAttempts(this.ctx.storage.sql); ensureFlags(this.ctx.storage.sql); // #251: attempt log and task flags
       ensureHealth(this.ctx.storage.sql); // 40a: how the app answers, version by version
       ensureAttempts(this.ctx.storage.sql); ensureFlags(this.ctx.storage.sql); ensureMisses(this.ctx.storage.sql); // #251: attempt log and task flags; runway 77: miss log
       ensurePullCounts(this.ctx.storage.sql); // 638V correction: count every PR, card or not (src/pull-counts.ts)
@@ -4109,7 +4109,7 @@ export class IntakeBrain extends DurableObject<Env> {
       try {
         await this.checkApprovals(log);
         await this.syncBuilds(log, true).catch((err) => log.push(`build sync failed: ${String(err).slice(0, 120)}`));
-        if (job === "weekly") await this.weekly(log);
+        if (job === "weekly") { await this.weekInNumbers(log).catch((err) => void log.push(`weekly numbers failed: ${String(err).slice(0, 120)}`)); await this.weekly(log); }
         else {
           await this.run(log);
           await this.reportCaptures(started).catch((err) => log.push(`save reports failed: ${String(err).slice(0, 120)}`));
@@ -6316,7 +6316,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const got = await this.recentPulls(12);
       const pulls: SprintSource["pulls"] = got && {};
       for (const [repo, rows] of got ?? []) for (const [n, p] of Object.entries(pullsByRunway(repo, rows))) (pulls![n] ??= []).push(...p);
-      this.sprintFile = { at: Date.now(), list, builds, pulls, weeks: got && mergesByWeek(got.flatMap(([, rows]) => rows), Date.now()) };
+      this.sprintFile = { at: Date.now(), list, builds, pulls, weeks: got && mergesByWeek(got.flatMap(([, rows]) => rows), Date.now()), rows: got && (got.flatMap(([, rows]) => rows) as PullRow[]).map(({ title, created_at, merged_at, closed_at }) => ({ title, created_at, merged_at, closed_at })) };
     } catch (err) {
       if (!this.sprintFile) throw err;
     }
@@ -6352,7 +6352,24 @@ export class IntakeBrain extends DurableObject<Env> {
   /** For the progress card on the Bridge (294): counts only, no sprint text. */
   async sprintProgress(): Promise<Record<string, unknown>> {
     const { states, src } = await this.sprintStates();
-    return { at: new Date(src.at).toISOString(), github: src.builds !== null && src.pulls !== null, ...progressOf(src.list, states, src.weeks) };
+    return { at: new Date(src.at).toISOString(), github: src.builds !== null && src.pulls !== null, ...progressOf(src.list, states, src.weeks), quality: this.quality(src.rows, 28), qualityBefore: this.quality(src.rows, 28, 28) };
+  }
+  /** The last `days`, ending `ago` days back. Null when GitHub could not be read: unknown is not zero. */
+  private quality(rows: PullRow[] | null | undefined, days: number, ago = 0): Quality | null {
+    if (!rows) return null;
+    const tries = this.ctx.storage.sql.exec("SELECT repo, issue, at, outcome FROM attempts").toArray().map((t) => ({ repo: String(t.repo), issue: Number(t.issue), at: Number(t.at), outcome: String(t.outcome) }));
+    return qualityOf(rows, tries, Date.now() - ago * 86_400_000, days);
+  }
+  /** Sunday evening in Texas, once a week (37): how the work went, for the team. Claimed first, so a retry never posts a second. */
+  private async weekInNumbers(log: string[]): Promise<void> {
+    const week = isoWeek(), key = "quality:week";
+    if (!this.env.AGENT_KEY || !this.env.AGENT_ORG || (await this.ctx.storage.get(key)) === week) return;
+    await this.ctx.storage.put(key, week);
+    const got = await this.recentPulls(3), rows = got && (got.flatMap(([, r]) => r) as PullRow[]);
+    // Sunday evening in Texas is already Monday, a new week, in UTC: the spend is the week that just ended.
+    const s = this.ctx.storage.sql.exec("SELECT COALESCE(SUM(usd), 0) AS usd, COALESCE(SUM(calls), 0) AS calls FROM spend WHERE week = ?", isoWeek(new Date(Date.now() - 86_400_000))).toArray()[0], spent = { usd: Number(s?.usd ?? 0), calls: Number(s?.calls ?? 0) };
+    await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: weekMessage(this.quality(rows, 7), this.quality(rows, 7, 7), spent), actingMode: "direct" });
+    log.push("weekly: posted the week in numbers");
   }
 
   private async approvedSprints(): Promise<Record<string, SprintApproval>> {
@@ -9972,89 +9989,49 @@ export function mergeBlock(repo: string, p: MergePull, files: { filename: string
 }
 HARBOR_EOF
 
-cat > src/outbox.ts <<'HARBOR_EOF'
+cat > src/quality.ts <<'HARBOR_EOF'
 /**
- * The effect outbox (runway 39 / 633I, with 92 and 101): one record for every write Harbor makes on GitHub.
- *
- * An effect that must happen once (filing a build issue) has a name. It goes planned → submitted → confirmed, refused or
- * unknown. "Unknown" means the answer was lost: Harbor asks GitHub whether it happened before it ever sends it again, and if
- * it can't ask, it waits. Every other write is logged with its outcome. No text, title or key is stored, only what was
- * written where, when, and for whom.
+ * Quality beside health (runway 102, and the numbers of 37): not "is Harbor up" but "is the work any good". Plain counts from
+ * GitHub's pull requests and Harbor's own log of tries. Nothing is estimated: a number nobody recorded is said to be missing.
  */
 
-export interface OutboxSql { exec(q: string, ...a: unknown[]): { toArray(): Record<string, unknown>[] } }
-export type EffectState = "submitted" | "confirmed" | "refused" | "unknown";
-export interface Effect { key: string; kind: string; target: string; who?: string }
-export const KEEP_MS = 90 * 86_400_000;
-/** GitHub's lists can lag a minute behind, so "not there" is only believed after this long. */
-export const SETTLE_MS = 3 * 60_000;
-export const TRIES_MAX = 5;
+export interface PullRow { title?: string; created_at?: string; merged_at?: string | null; closed_at?: string | null; draft?: boolean }
+export interface Quality {
+  days: number; settled: number; merged: number; unused: number; undone: number;
+  /** Half of the merged ones took no longer than this, from opened to merged. */
+  hours: number | null;
+  tasks: number; reworked: number;
+}
+const DAY = 86_400_000, at = (s: string | null | undefined) => Date.parse(s ?? "") || 0;
+export const median = (xs: number[]): number | null => { if (!xs.length) return null; const s = [...xs].sort((a, b) => a - b), m = s.length >> 1; return s.length % 2 ? s[m]! : (s[m - 1]! + s[m]!) / 2; };
+/** "Revert "…"" is GitHub's own title for undoing a merge. */
+const REVERT = /^revert\b/i;
 
-export function ensureOutbox(sql: OutboxSql): void {
-  sql.exec("CREATE TABLE IF NOT EXISTS effects (key TEXT PRIMARY KEY, kind TEXT, target TEXT, who TEXT, state TEXT, ref TEXT, tries INTEGER DEFAULT 0, at INTEGER, told INTEGER DEFAULT 0)");
-  sql.exec("CREATE INDEX IF NOT EXISTS effects_at ON effects(at)");
+/** The pull requests settled in the `days` before `end`, and the tasks that needed more than one try. */
+export function qualityOf(pulls: PullRow[], tries: { repo: string; issue: number; at: number; outcome: string }[], end: number, days = 28): Quality {
+  const from = end - days * DAY, within = (t: number) => t > from && t <= end;
+  const merged = pulls.filter((p) => within(at(p.merged_at))), unused = pulls.filter((p) => !p.merged_at && within(at(p.closed_at)));
+  const tasks = new Map<string, number>();
+  for (const t of tries) if (within(t.at)) { const k = `${t.repo.toLowerCase()}#${t.issue}`; tasks.set(k, (tasks.get(k) ?? 0) + (t.outcome === "worked" ? 0 : 1)); }
+  const took = merged.filter((p) => !REVERT.test(p.title ?? "")).map((p) => (at(p.merged_at) - at(p.created_at)) / 3_600_000).filter((h) => h >= 0 && Number.isFinite(h));
+  const h = median(took);
+  return { days, settled: merged.length + unused.length, merged: merged.length, unused: unused.length, undone: merged.filter((p) => REVERT.test(p.title ?? "")).length, hours: h === null ? null : Math.round(h * 10) / 10, tasks: tasks.size, reworked: [...tasks.values()].filter((n) => n > 0).length };
 }
-/** GitHub said no (it did not happen), or the answer was lost (it may have). Harbor's own errors read "GitHub POST /x → 422 …". */
-export function outcomeOf(err: unknown): "refused" | "unknown" {
-  const code = Number(/ → (\d{3})\b/.exec(String(err))?.[1]);
-  return code >= 400 && code < 500 && code !== 408 ? "refused" : "unknown";
-}
-export class EffectUnknown extends Error {}
+export const share = (n: number, of: number): string => (of ? `${Math.round((100 * n) / of)}%` : "–");
+export const span = (h: number | null): string => (h === null ? "–" : h < 1 ? `${Math.max(1, Math.round(h * 60))} min` : h < 48 ? `${Math.round(h * 10) / 10} h` : `${Math.round(h / 24)} days`);
 
-/**
- * Do something once. `send` does it; `find` asks whether it is already there and answers null when it isn't, or throws when it
- * can't tell. Returns what `send` or `find` gave. Throws EffectUnknown while nobody knows, so the caller tries again later.
- */
-export async function once<T>(sql: OutboxSql, e: Effect, send: () => Promise<T>, find: () => Promise<T | null>, refOf: (t: T) => string, now: () => number = Date.now): Promise<{ value: T; repeated: boolean }> {
-  const row = sql.exec("SELECT state, tries, at, ref FROM effects WHERE key = ?", e.key).toArray()[0];
-  const set = (state: EffectState, ref = "") => sql.exec("UPDATE effects SET state = ?, ref = CASE WHEN ? = '' THEN ref ELSE ? END WHERE key = ?", state, ref, ref, e.key);
-  if (row && row.state !== "refused") {
-    let there: T | null;
-    try { there = await find(); } catch (err) { throw new EffectUnknown(`${e.kind} on ${e.target}: can't tell yet whether it was done, so it is not sent again (${String(err).slice(0, 80)})`); }
-    if (there) { set("confirmed", refOf(there)); return { value: there, repeated: true }; }
-    if (row.state === "confirmed") throw new EffectUnknown(`${e.kind} on ${e.target}: it was made${row.ref ? ` (${row.ref})` : ""} but GitHub doesn't list it, so it is not made again`);
-    if (now() - Number(row.at) < SETTLE_MS) throw new EffectUnknown(`${e.kind} on ${e.target}: the last try has no answer yet; Harbor looks again in a few minutes`);
-    if (Number(row.tries) >= TRIES_MAX) throw new EffectUnknown(`${e.kind} on ${e.target}: tried ${row.tries} times without an answer. A person needs to look`);
-  }
-  // Written before it is sent: if Harbor stops here, the next run asks first.
-  sql.exec("INSERT INTO effects (key, kind, target, who, state, ref, tries, at) VALUES (?, ?, ?, ?, 'submitted', '', 1, ?) ON CONFLICT(key) DO UPDATE SET state = 'submitted', tries = tries + 1, at = excluded.at, told = 0", e.key, e.kind, e.target, (e.who ?? "").slice(0, 60), now());
-  try {
-    const value = await send();
-    set("confirmed", refOf(value));
-    return { value, repeated: false };
-  } catch (err) {
-    if (outcomeOf(err) === "refused") { set("refused"); throw err; }
-    const there = await find().catch(() => null); // often it did happen and only the answer was lost
-    if (there) { set("confirmed", refOf(there)); return { value: there, repeated: true }; }
-    set("unknown");
-    throw new EffectUnknown(`${e.kind} on ${e.target}: GitHub's answer was lost; Harbor asks before it tries again`);
-  }
-}
-
-/** "/repos/o/r/issues/12/comments" → "o/r issues/comments": what kind of thing, never which words. */
-export function writeKind(method: string, path: string): { kind: string; target: string } {
-  const m = /^\/repos\/([^/]+\/[^/]+)\/([^?]*)/.exec(path), rest = m?.[2] ?? path.split("?")[0]!.slice(1);
-  const num = /(?:issues|pulls|runs)\/(\d+)/.exec(rest)?.[1];
-  const kind = rest.startsWith("contents/") ? "file" : rest.replace(/\/\d+/g, "").slice(0, 40);
-  return { kind: `${method} ${kind}`, target: `${m?.[1] ?? "github"}${num ? `#${num}` : ""}` };
-}
-/** One plain write, after the fact. It never blocks the work it describes. */
-export function logWrite(sql: OutboxSql, method: string, path: string, state: EffectState, now = Date.now()): void {
-  try {
-    const { kind, target } = writeKind(method, path);
-    sql.exec("INSERT INTO effects (key, kind, target, who, state, ref, tries, at) VALUES (?, ?, ?, '', ?, '', 1, ?)", `w:${now}:${Math.random().toString(36).slice(2, 10)}`, kind, target, state, now);
-    if (Math.random() < 0.02) sql.exec("DELETE FROM effects WHERE at < ?", now - KEEP_MS);
-  } catch { /* the log is not the work */ }
-}
-/** Named effects nobody has settled, old enough to matter and not yet told. */
-export function unsettled(sql: OutboxSql, now = Date.now()): { key: string; kind: string; target: string; at: number; told: boolean }[] {
-  return sql.exec("SELECT key, kind, target, at, told FROM effects WHERE state IN ('submitted','unknown') AND key NOT LIKE 'w:%' AND at < ? ORDER BY at", now - SETTLE_MS).toArray().map((r) => ({ key: String(r.key), kind: String(r.kind), target: String(r.target), at: Number(r.at), told: !!Number(r.told) }));
-}
-/** The line in `status`: writes in the last day, and anything nobody can vouch for. */
-export function outboxLine(sql: OutboxSql, now = Date.now()): string {
-  const n = (q: string, ...a: unknown[]) => Number(sql.exec(q, ...a).toArray()[0]?.n ?? 0), day = now - 86_400_000;
-  const all = n("SELECT COUNT(*) AS n FROM effects WHERE at > ?", day), no = n("SELECT COUNT(*) AS n FROM effects WHERE at > ? AND state = 'refused'", day), lost = n("SELECT COUNT(*) AS n FROM effects WHERE at > ? AND state = 'unknown'", day);
-  return `Writes to GitHub: ${all} in a day, ${no} refused, ${lost} with no answer.${unsettled(sql, now).length ? ` ⚠ Not settled: ${unsettled(sql, now).slice(0, 3).map((u) => `${u.kind} on ${u.target}`).join(", ")}.` : ""}`;
+/** Sunday's message for the team. `before` is the same length of time just before, so a change is visible. */
+export function weekMessage(now: Quality | null, before: Quality | null, spend: { usd: number; calls: number }): string {
+  if (!now) return "⚓ **The week in numbers:** GitHub could not be read, so there are none this week.";
+  const was = (text: string, x: string) => (before && before.settled ? `${text} (the week before: ${x})` : text);
+  return [
+    "⚓ **The week in numbers**",
+    `- Merged: ${was(String(now.merged), String(before?.merged ?? 0))}. Closed unused: ${now.unused}. Undone after the merge: ${now.undone}.`,
+    `- Used of what was finished: ${was(share(now.merged, now.settled), share(before?.merged ?? 0, before?.settled ?? 0))}.`,
+    `- From opened to merged, half took no longer than ${was(span(now.hours), span(before?.hours ?? null))}.`,
+    now.tasks ? `- Needed more than one try: ${now.reworked} of ${now.tasks} tasks.` : "- Tries per task: none on record this week.",
+    `- Model spend Harbor can see: $${spend.usd.toFixed(2)} for ${spend.calls} calls. Builds run on subscriptions, so a price per merged change isn't known.`,
+  ].join("\n");
 }
 HARBOR_EOF
 
@@ -10521,6 +10498,92 @@ export function missesLine(sql: AttemptSql, now = Date.now()): string {
     for (const r of all) { const k = String(r.norm); if (k) seen.set(k, (seen.get(k) ?? 0) + 1); }
     return `Misses: ${all.length} in 30 days, ${[...seen.values()].filter((n) => n > 1).length} repeated`;
   } catch { return "Misses: none logged"; }
+}
+HARBOR_EOF
+
+cat > src/outbox.ts <<'HARBOR_EOF'
+/**
+ * The effect outbox (runway 39 / 633I, with 92 and 101): one record for every write Harbor makes on GitHub.
+ *
+ * An effect that must happen once (filing a build issue) has a name. It goes planned → submitted → confirmed, refused or
+ * unknown. "Unknown" means the answer was lost: Harbor asks GitHub whether it happened before it ever sends it again, and if
+ * it can't ask, it waits. Every other write is logged with its outcome. No text, title or key is stored, only what was
+ * written where, when, and for whom.
+ */
+
+export interface OutboxSql { exec(q: string, ...a: unknown[]): { toArray(): Record<string, unknown>[] } }
+export type EffectState = "submitted" | "confirmed" | "refused" | "unknown";
+export interface Effect { key: string; kind: string; target: string; who?: string }
+export const KEEP_MS = 90 * 86_400_000;
+/** GitHub's lists can lag a minute behind, so "not there" is only believed after this long. */
+export const SETTLE_MS = 3 * 60_000;
+export const TRIES_MAX = 5;
+
+export function ensureOutbox(sql: OutboxSql): void {
+  sql.exec("CREATE TABLE IF NOT EXISTS effects (key TEXT PRIMARY KEY, kind TEXT, target TEXT, who TEXT, state TEXT, ref TEXT, tries INTEGER DEFAULT 0, at INTEGER, told INTEGER DEFAULT 0)");
+  sql.exec("CREATE INDEX IF NOT EXISTS effects_at ON effects(at)");
+}
+/** GitHub said no (it did not happen), or the answer was lost (it may have). Harbor's own errors read "GitHub POST /x → 422 …". */
+export function outcomeOf(err: unknown): "refused" | "unknown" {
+  const code = Number(/ → (\d{3})\b/.exec(String(err))?.[1]);
+  return code >= 400 && code < 500 && code !== 408 ? "refused" : "unknown";
+}
+export class EffectUnknown extends Error {}
+
+/**
+ * Do something once. `send` does it; `find` asks whether it is already there and answers null when it isn't, or throws when it
+ * can't tell. Returns what `send` or `find` gave. Throws EffectUnknown while nobody knows, so the caller tries again later.
+ */
+export async function once<T>(sql: OutboxSql, e: Effect, send: () => Promise<T>, find: () => Promise<T | null>, refOf: (t: T) => string, now: () => number = Date.now): Promise<{ value: T; repeated: boolean }> {
+  const row = sql.exec("SELECT state, tries, at, ref FROM effects WHERE key = ?", e.key).toArray()[0];
+  const set = (state: EffectState, ref = "") => sql.exec("UPDATE effects SET state = ?, ref = CASE WHEN ? = '' THEN ref ELSE ? END WHERE key = ?", state, ref, ref, e.key);
+  if (row && row.state !== "refused") {
+    let there: T | null;
+    try { there = await find(); } catch (err) { throw new EffectUnknown(`${e.kind} on ${e.target}: can't tell yet whether it was done, so it is not sent again (${String(err).slice(0, 80)})`); }
+    if (there) { set("confirmed", refOf(there)); return { value: there, repeated: true }; }
+    if (row.state === "confirmed") throw new EffectUnknown(`${e.kind} on ${e.target}: it was made${row.ref ? ` (${row.ref})` : ""} but GitHub doesn't list it, so it is not made again`);
+    if (now() - Number(row.at) < SETTLE_MS) throw new EffectUnknown(`${e.kind} on ${e.target}: the last try has no answer yet; Harbor looks again in a few minutes`);
+    if (Number(row.tries) >= TRIES_MAX) throw new EffectUnknown(`${e.kind} on ${e.target}: tried ${row.tries} times without an answer. A person needs to look`);
+  }
+  // Written before it is sent: if Harbor stops here, the next run asks first.
+  sql.exec("INSERT INTO effects (key, kind, target, who, state, ref, tries, at) VALUES (?, ?, ?, ?, 'submitted', '', 1, ?) ON CONFLICT(key) DO UPDATE SET state = 'submitted', tries = tries + 1, at = excluded.at, told = 0", e.key, e.kind, e.target, (e.who ?? "").slice(0, 60), now());
+  try {
+    const value = await send();
+    set("confirmed", refOf(value));
+    return { value, repeated: false };
+  } catch (err) {
+    if (outcomeOf(err) === "refused") { set("refused"); throw err; }
+    const there = await find().catch(() => null); // often it did happen and only the answer was lost
+    if (there) { set("confirmed", refOf(there)); return { value: there, repeated: true }; }
+    set("unknown");
+    throw new EffectUnknown(`${e.kind} on ${e.target}: GitHub's answer was lost; Harbor asks before it tries again`);
+  }
+}
+
+/** "/repos/o/r/issues/12/comments" → "o/r issues/comments": what kind of thing, never which words. */
+export function writeKind(method: string, path: string): { kind: string; target: string } {
+  const m = /^\/repos\/([^/]+\/[^/]+)\/([^?]*)/.exec(path), rest = m?.[2] ?? path.split("?")[0]!.slice(1);
+  const num = /(?:issues|pulls|runs)\/(\d+)/.exec(rest)?.[1];
+  const kind = rest.startsWith("contents/") ? "file" : rest.replace(/\/\d+/g, "").slice(0, 40);
+  return { kind: `${method} ${kind}`, target: `${m?.[1] ?? "github"}${num ? `#${num}` : ""}` };
+}
+/** One plain write, after the fact. It never blocks the work it describes. */
+export function logWrite(sql: OutboxSql, method: string, path: string, state: EffectState, now = Date.now()): void {
+  try {
+    const { kind, target } = writeKind(method, path);
+    sql.exec("INSERT INTO effects (key, kind, target, who, state, ref, tries, at) VALUES (?, ?, ?, '', ?, '', 1, ?)", `w:${now}:${Math.random().toString(36).slice(2, 10)}`, kind, target, state, now);
+    if (Math.random() < 0.02) sql.exec("DELETE FROM effects WHERE at < ?", now - KEEP_MS);
+  } catch { /* the log is not the work */ }
+}
+/** Named effects nobody has settled, old enough to matter and not yet told. */
+export function unsettled(sql: OutboxSql, now = Date.now()): { key: string; kind: string; target: string; at: number; told: boolean }[] {
+  return sql.exec("SELECT key, kind, target, at, told FROM effects WHERE state IN ('submitted','unknown') AND key NOT LIKE 'w:%' AND at < ? ORDER BY at", now - SETTLE_MS).toArray().map((r) => ({ key: String(r.key), kind: String(r.kind), target: String(r.target), at: Number(r.at), told: !!Number(r.told) }));
+}
+/** The line in `status`: writes in the last day, and anything nobody can vouch for. */
+export function outboxLine(sql: OutboxSql, now = Date.now()): string {
+  const n = (q: string, ...a: unknown[]) => Number(sql.exec(q, ...a).toArray()[0]?.n ?? 0), day = now - 86_400_000;
+  const all = n("SELECT COUNT(*) AS n FROM effects WHERE at > ?", day), no = n("SELECT COUNT(*) AS n FROM effects WHERE at > ? AND state = 'refused'", day), lost = n("SELECT COUNT(*) AS n FROM effects WHERE at > ? AND state = 'unknown'", day);
+  return `Writes to GitHub: ${all} in a day, ${no} refused, ${lost} with no answer.${unsettled(sql, now).length ? ` ⚠ Not settled: ${unsettled(sql, now).slice(0, 3).map((u) => `${u.kind} on ${u.target}`).join(", ")}.` : ""}`;
 }
 HARBOR_EOF
 
@@ -14495,7 +14558,7 @@ export function mergesByWeek(pulls: unknown[], now: number, weeks = 12): { start
 }
 
 /** What Harbor last read: the list, and GitHub's side of it. Null means GitHub could not be read. */
-export interface SprintSource { at: number; list: SprintList; builds: Record<string, SprintBuild[]> | null; pulls: Record<string, SprintPull[]> | null; weeks: SprintProgress["weeks"] }
+export interface SprintSource { at: number; /** title and dates only, for the quality numbers (102) */ rows?: { title?: string; created_at?: string; merged_at?: string | null; closed_at?: string | null }[] | null; list: SprintList; builds: Record<string, SprintBuild[]> | null; pulls: Record<string, SprintPull[]> | null; weeks: SprintProgress["weeks"] }
 export interface SprintProgress { groups: (Tally & { key: string; name: string; sections: (Tally & { name: string })[] })[]; weeks: { start: string; merged: number }[] | null }
 export function progressOf(list: SprintList, states: Record<string, SprintState>, weeks: SprintProgress["weeks"]): SprintProgress {
   return {
