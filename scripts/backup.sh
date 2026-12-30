@@ -36,11 +36,11 @@ case "${1:-}" in
     ;;
   store)
     f="${2:?file}"; name="${3:?name}"; : "${S3_BUCKET:?}" "${S3_ENDPOINT:?}"; at="s3://$S3_BUCKET/backups/harbor"
-    s3() { aws --endpoint-url "$S3_ENDPOINT" --only-show-errors s3 "$@"; }
-    s3 cp "$f" "$at/$name" || die "The copy could not be stored."
-    s3 cp "$at/$name" "$WORK/back" || die "The stored copy could not be read back."
+    s3() { aws --endpoint-url "$S3_ENDPOINT" s3 "$@"; } # --only-show-errors goes on cp and rm; ls refuses it
+    s3 cp --only-show-errors "$f" "$at/$name" || die "The copy could not be stored."
+    s3 cp --only-show-errors "$at/$name" "$WORK/back" || die "The stored copy could not be read back."
     cmp -s "$f" "$WORK/back" || die "The stored copy is not the same as the one that was tested."
-    s3 ls "$at/" | awk '{print $4}' | grep -E '^harbor-[0-9]{4}-[0-9]{2}-[0-9]{2}(-[0-9]+)?\.dump$' | LC_ALL=C sort -r | tail -n +13 | while read -r old; do s3 rm "$at/$old" || true; done
+    s3 ls "$at/" | awk '{print $4}' | grep -E '^harbor-[0-9]{4}-[0-9]{2}-[0-9]{2}(-[0-9]+)?\.dump$' | LC_ALL=C sort -r | tail -n +13 | while read -r old; do s3 rm --only-show-errors "$at/$old" || true; done
     echo "Stored and read back. The newest twelve are kept."
     ;;
   *) die "use: dump <file> | drill <file> | store <file> <name>" ;;
