@@ -17,6 +17,7 @@ import {
   type EngineId, type EnginePlan, type Lane, type MergedPlan, type OwnedTask, type OwnerId, type PlanningRound, type ReadySprint, type TaggedTask, type TaskKind,
 } from "./sprint-autopilot";
 import { TASK_KINDS } from "./task-shape";
+import { mentionToken } from "./train";
 
 export const PLANNING_ASK_VERSION = "planning-ask-v1";
 export const DEFAULT_ASK_MINUTES = 20;
@@ -111,7 +112,8 @@ export function seatsFrom(members: { id: string; displayName?: string; kind?: st
 
 /** The one message: mentions each seated agent and gives the fixed shape. */
 export function askBody(idea: string, seats: AskSeat[]): string {
-  const who = seats.map((s) => `@${plain(s.name, 40)}`).join(" ");
+  // The mention needs the member's id: a plain "@Name" reaches nobody.
+  const who = seats.map((s) => mentionToken({ id: s.memberId, displayName: s.name })).join(" ");
   return [
     `📋 **Planning round** (${PLANNING_ASK_VERSION}) ${who}`,
     `Idea: ${plain(idea, 300) || "(untitled)"}`,
@@ -119,7 +121,7 @@ export function askBody(idea: string, seats: AskSeat[]): string {
     `Reply once with a short plan: at most ${MAX_ASK_TASKS} tasks, one per line, exactly like this:`,
     "1. code: one line about the task",
     `Kinds: ${TASK_KINDS.join(", ")}.`,
-    "Answers are read for a set time (20 minutes unless changed). Code merges the plans; a person approves the result. Nothing starts from this message.",
+    "Answers are read for a set time. Code merges the plans; a person approves the result. Nothing starts from this message.",
   ].join("\n");
 }
 

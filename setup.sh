@@ -61,7 +61,7 @@ if [[ -n "${TERMUX_VERSION:-}" || "${PREFIX:-}" == *com.termux* ]] && [[ -z "${H
   for v in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID APEX_DOMAIN ZONE_NAME AUTH_ISSUER AUTH_PUBLISHABLE_KEY \
            NEON_POOLED_URL NEON_DIRECT_URL HYPERDRIVE_ID HARBOR_IMAGE HARBOR_INTERNAL_KEY HARBOR_INTEGRATION_KEY \
            HARBOR_WEB_ORIGINS HARBOR_WEB_APP_URL BLOBS_S3_BUCKET BLOBS_S3_ENDPOINT BLOBS_S3_ACCESS_KEY_ID \
-           BLOBS_S3_SECRET_ACCESS_KEY ACCESS_TEAM_DOMAIN ACCESS_AUD AGENT_ORG AGENT_KEY GEMINI_API_KEY YT_PLAYLISTS YT_CHANNELS INBOX_SPACE DIGEST_SPACE INTAKE_GH_REPO KNOWLEDGE_GH_REPO ENGINE_BUILDER UI_BUILDER INTAKE_GH_TOKEN X_CLIENT_ID X_CLIENT_SECRET NOTEBOOK_DOC_ID GOOGLE_SA_JSON GITHUB_WEBHOOK_SECRET MAX_OPEN_PER_LANE BUILD_REPOS INTAKE_DAILY_CAP HARBOR_ADMINS HUB_AGENT_KEY_CLAUDE GROK_WAKE_URL GROK_WAKE_KEY ANTIGRAVITY_API_KEY ANTIGRAVITY_SEAT_KEY HUB_CLAUDE_REPO ROOM_GH_REPO HUB_CLAUDE_API_BILLING MERGE_MEMBERS AI_GATEWAY SCORE_MODEL SPRINT_MODEL AGENT_WEEKLY_USD SPEC_GATE LANE_OWNERS NOTEBOOK_BRIDGE NOTEBOOK_TITLE PRIVATE_SPACES KNOWLEDGE_MCP_URL MCP_SERVERS ORBIT_MCP_URL OPEN_WEBUI_URL ORBIT_HOST OPEN_WEBUI_HOST ORBIT_APP_KEY ORBIT_DATABASE_URL OPEN_WEBUI_SECRET_KEY OPEN_WEBUI_DATABASE_URL MCP_TOKEN_ORBIT MCP_TOKEN_GROKBOT MCP_TOKEN_EVERYAPP WEB_DOMAIN CF_AIG_TOKEN NTFY_TOPIC NTFY_TOKEN TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID PUSHOVER_TOKEN PUSHOVER_USER WORK_DIR ROWBOAT_REF SKIP_DNS; do
+           BLOBS_S3_SECRET_ACCESS_KEY ACCESS_TEAM_DOMAIN ACCESS_AUD AGENT_ORG AGENT_KEY GEMINI_API_KEY YT_PLAYLISTS YT_CHANNELS INBOX_SPACE DIGEST_SPACE INTAKE_GH_REPO KNOWLEDGE_GH_REPO ENGINE_BUILDER UI_BUILDER INTAKE_GH_TOKEN X_CLIENT_ID X_CLIENT_SECRET NOTEBOOK_DOC_ID GOOGLE_SA_JSON GITHUB_WEBHOOK_SECRET MAX_OPEN_PER_LANE BUILD_REPOS INTAKE_DAILY_CAP HARBOR_ADMINS HUB_AGENT_KEY_CLAUDE GROK_WAKE_URL GROK_WAKE_KEY ANTIGRAVITY_API_KEY ANTIGRAVITY_SEAT_KEY HUB_CLAUDE_REPO ROOM_GH_REPO HUB_CLAUDE_API_BILLING MERGE_MEMBERS AI_GATEWAY SCORE_MODEL SPRINT_MODEL AGENT_WEEKLY_USD SPEC_GATE PLANNING_ASK LANE_OWNERS NOTEBOOK_BRIDGE NOTEBOOK_TITLE PRIVATE_SPACES KNOWLEDGE_MCP_URL MCP_SERVERS ORBIT_MCP_URL OPEN_WEBUI_URL ORBIT_HOST OPEN_WEBUI_HOST ORBIT_APP_KEY ORBIT_DATABASE_URL OPEN_WEBUI_SECRET_KEY OPEN_WEBUI_DATABASE_URL MCP_TOKEN_ORBIT MCP_TOKEN_GROKBOT MCP_TOKEN_EVERYAPP WEB_DOMAIN CF_AIG_TOKEN NTFY_TOPIC NTFY_TOKEN TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID PUSHOVER_TOKEN PUSHOVER_USER WORK_DIR ROWBOAT_REF SKIP_DNS; do
     [[ -n "${!v:-}" ]] && printf 'export %s=%q\n' "$v" "${!v}" >> "$ENV_FILE"
   done
   trap 'rm -f "$ENV_FILE"' EXIT
@@ -219,6 +219,7 @@ SCORE_MODEL = ""
 SPRINT_MODEL = ""
 AGENT_WEEKLY_USD = "intake:3,sprint:2,spec:1,lld:2"
 SPEC_GATE = "on"
+PLANNING_ASK = "off"
 LANE_OWNERS = ""
 NOTEBOOK_BRIDGE = "off"
 NOTEBOOK_TITLE = "Harbor"
@@ -497,6 +498,8 @@ export interface Env {
   WEB_DOMAIN?: string;
   LANE_OWNERS?: string;
   AGENT_WEEKLY_USD?: string;
+  /** "on": the planning round asks the seated agents for a plan first (runway 60). Off by default. */
+  PLANNING_ASK?: string;
   CF_ACCOUNT_ID?: string;
   CF_AIG_TOKEN?: string;
 
@@ -1897,6 +1900,7 @@ import {
   type EngineId, type EnginePlan, type Lane, type MergedPlan, type OwnedTask, type OwnerId, type PlanningRound, type ReadySprint, type TaggedTask, type TaskKind,
 } from "./sprint-autopilot";
 import { TASK_KINDS } from "./task-shape";
+import { mentionToken } from "./train";
 
 export const PLANNING_ASK_VERSION = "planning-ask-v1";
 export const DEFAULT_ASK_MINUTES = 20;
@@ -1991,7 +1995,8 @@ export function seatsFrom(members: { id: string; displayName?: string; kind?: st
 
 /** The one message: mentions each seated agent and gives the fixed shape. */
 export function askBody(idea: string, seats: AskSeat[]): string {
-  const who = seats.map((s) => `@${plain(s.name, 40)}`).join(" ");
+  // The mention needs the member's id: a plain "@Name" reaches nobody.
+  const who = seats.map((s) => mentionToken({ id: s.memberId, displayName: s.name })).join(" ");
   return [
     `📋 **Planning round** (${PLANNING_ASK_VERSION}) ${who}`,
     `Idea: ${plain(idea, 300) || "(untitled)"}`,
@@ -1999,7 +2004,7 @@ export function askBody(idea: string, seats: AskSeat[]): string {
     `Reply once with a short plan: at most ${MAX_ASK_TASKS} tasks, one per line, exactly like this:`,
     "1. code: one line about the task",
     `Kinds: ${TASK_KINDS.join(", ")}.`,
-    "Answers are read for a set time (20 minutes unless changed). Code merges the plans; a person approves the result. Nothing starts from this message.",
+    "Answers are read for a set time. Code merges the plans; a person approves the result. Nothing starts from this message.",
   ].join("\n");
 }
 
@@ -6184,7 +6189,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const asked = (await this.ctx.storage.get<AskState>("autopilot:ask")) ?? null;
       const sprint = readySprints.find((x) => x.id === asked?.sprintId) ?? nextReadySprint(readySprints, null);
       if (sprint) {
-        const out = await planningAskStep(this.askIO(), { setting: (this.env as unknown as Record<string, string | undefined>).PLANNING_ASK, minutes: (this.env as unknown as Record<string, string | undefined>).PLANNING_ASK_MINUTES, sprint, now: Date.now() }).catch((err) => ({ kind: "waiting" as const, note: `ask failed: ${String(err).slice(0, 120)}` }));
+        const out = await planningAskStep(this.askIO(), { setting: this.env.PLANNING_ASK, sprint, now: Date.now() }).catch((err) => ({ kind: "waiting" as const, note: `ask failed: ${String(err).slice(0, 120)}` }));
         if (out.kind === "waiting") { log.push(`autopilot: planning ask ${out.note}`); return `planning round: ${out.note}`; }
         if (out.kind === "round") { round = out.round; await this.ctx.storage.put("autopilot:round", round); log.push(`autopilot: planning ask ${out.note}`); }
         if (out.kind === "fixed") log.push(`autopilot: planning ask: ${out.note}`);
@@ -6243,7 +6248,11 @@ export class IntakeBrain extends DurableObject<Env> {
   private askIo?: AskIO; // one per object, so two sweeps at once take turns
   private askIO(): AskIO {
     if (this.askIo) return this.askIo;
-    const say = async (body: string) => ((await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body, actingMode: "direct" })) as { message: { id: string } }).message.id;
+    const say = async (body: string) => {
+      const sent = (await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body, actingMode: "direct" })) as { message: { id: string }; invocations?: WakeInvocation[] };
+      await this.wakeFor(sent.invocations ?? []).catch(() => {}); // Harbor's own posts don't pass the gateway
+      return sent.message.id;
+    };
     return (this.askIo = {
       load: async () => (await this.ctx.storage.get<AskState>("autopilot:ask")) ?? null,
       save: async (st) => { if (st) await this.ctx.storage.put("autopilot:ask", st); else await this.ctx.storage.delete("autopilot:ask"); },
@@ -21304,6 +21313,7 @@ sed -i.bak \
   -e "s|^MAX_OPEN_PER_LANE = \"2\"|MAX_OPEN_PER_LANE = \"$(esc "${MAX_OPEN_PER_LANE:-2}")\"|" \
   -e "s|^BUILD_REPOS = \"\"|BUILD_REPOS = \"$(esc "${BUILD_REPOS:-}")\"|" \
   -e "s|^SPEC_GATE = \"on\"|SPEC_GATE = \"$(esc "${SPEC_GATE:-on}")\"|" \
+  -e "s|^PLANNING_ASK = \"off\"|PLANNING_ASK = \"$(esc "${PLANNING_ASK:-off}")\"|" \
   -e "s|^LANE_OWNERS = \"\"|LANE_OWNERS = \"$(esc "${LANE_OWNERS:-}")\"|" \
   -e "s|^NOTEBOOK_BRIDGE = \"off\"|NOTEBOOK_BRIDGE = \"$(esc "${NOTEBOOK_BRIDGE:-off}")\"|" \
   -e "s|^NOTEBOOK_TITLE = \"Harbor\"|NOTEBOOK_TITLE = \"$(esc "${NOTEBOOK_TITLE:-Harbor}")\"|" \

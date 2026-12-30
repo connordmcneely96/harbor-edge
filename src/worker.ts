@@ -149,6 +149,8 @@ export interface Env {
   WEB_DOMAIN?: string;
   LANE_OWNERS?: string;
   AGENT_WEEKLY_USD?: string;
+  /** "on": the planning round asks the seated agents for a plan first (runway 60). Off by default. */
+  PLANNING_ASK?: string;
   CF_ACCOUNT_ID?: string;
   CF_AIG_TOKEN?: string;
 

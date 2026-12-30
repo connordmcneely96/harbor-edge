@@ -219,3 +219,12 @@ describe("helpers", () => {
     assert.equal(askDue({ deadline: 100, seats: [] }, 0, 1), false);
   });
 });
+
+test("the question mentions each agent by id, and wakes them: a plain @name reaches nobody", async () => {
+  const seats = [{ engine: "grok" as const, memberId: "g1", name: "Chief of Staff - Grok" }];
+  assert.ok(askBody("an idea", seats).includes("[@Chief of Staff - Grok](#member:g1)"));
+  const { IntakeBrain } = await import("../src/intake.ts");
+  const woke: unknown[] = [], self: any = { env: {}, digestSpace: async () => "team", harbor: async () => ({ message: { id: "m1" }, invocations: [{ id: "i1" }] }), wakeFor: async (x: unknown[]) => void woke.push(...x) };
+  const io = (IntakeBrain.prototype as any).askIO.call(self);
+  assert.equal(await io.postQuestion("q"), "m1"); assert.deepEqual(woke, [{ id: "i1" }]);
+});

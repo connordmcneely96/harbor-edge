@@ -2125,7 +2125,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const asked = (await this.ctx.storage.get<AskState>("autopilot:ask")) ?? null;
       const sprint = readySprints.find((x) => x.id === asked?.sprintId) ?? nextReadySprint(readySprints, null);
       if (sprint) {
-        const out = await planningAskStep(this.askIO(), { setting: (this.env as unknown as Record<string, string | undefined>).PLANNING_ASK, minutes: (this.env as unknown as Record<string, string | undefined>).PLANNING_ASK_MINUTES, sprint, now: Date.now() }).catch((err) => ({ kind: "waiting" as const, note: `ask failed: ${String(err).slice(0, 120)}` }));
+        const out = await planningAskStep(this.askIO(), { setting: this.env.PLANNING_ASK, sprint, now: Date.now() }).catch((err) => ({ kind: "waiting" as const, note: `ask failed: ${String(err).slice(0, 120)}` }));
         if (out.kind === "waiting") { log.push(`autopilot: planning ask ${out.note}`); return `planning round: ${out.note}`; }
         if (out.kind === "round") { round = out.round; await this.ctx.storage.put("autopilot:round", round); log.push(`autopilot: planning ask ${out.note}`); }
         if (out.kind === "fixed") log.push(`autopilot: planning ask: ${out.note}`);
@@ -2184,7 +2184,11 @@ export class IntakeBrain extends DurableObject<Env> {
   private askIo?: AskIO; // one per object, so two sweeps at once take turns
   private askIO(): AskIO {
     if (this.askIo) return this.askIo;
-    const say = async (body: string) => ((await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body, actingMode: "direct" })) as { message: { id: string } }).message.id;
+    const say = async (body: string) => {
+      const sent = (await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body, actingMode: "direct" })) as { message: { id: string }; invocations?: WakeInvocation[] };
+      await this.wakeFor(sent.invocations ?? []).catch(() => {}); // Harbor's own posts don't pass the gateway
+      return sent.message.id;
+    };
     return (this.askIo = {
       load: async () => (await this.ctx.storage.get<AskState>("autopilot:ask")) ?? null,
       save: async (st) => { if (st) await this.ctx.storage.put("autopilot:ask", st); else await this.ctx.storage.delete("autopilot:ask"); },
