@@ -296,3 +296,14 @@ test("break: odd characters in every field come out as plain words on one line e
   changed.riskTier = "@everyone";
   checkText(receiptText(changed));
 });
+
+test("a check that says some failed is never listed as verified, however the runner words it", () => {
+  for (const result of ["3 fail", "pass 10, fail 2", "10 pass, 1 fail", "failed: 3"]) {
+    const r = receipt({ verified: [{ claim: "tests", command: "npm test", result }] });
+    assert.equal(r.verified, "not given", result);
+  }
+  for (const result of ["1404 pass, 0 fail", "pass 10, fail 0", "0 failed 12 passed"]) {
+    assert.notEqual(receipt({ verified: [{ claim: "tests", command: "npm test", result }] }).verified, "not given", result);
+  }
+  assert.equal(tierOf("src/webauthn.ts"), "sign-in, secrets, money, .github/, gates or data");
+});

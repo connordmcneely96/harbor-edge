@@ -20709,7 +20709,7 @@ function words(v: unknown): string[] {
 
 const SENSITIVE: Set<string> = new Set([
   // sign-in
-  "auth", "authn", "authz", "authentication", "authorization", "oauth", "login", "logins", "logout", "signin", "signup",
+  "auth", "webauthn", "authn", "authz", "authentication", "authorization", "oauth", "login", "logins", "logout", "signin", "signup",
   "sso", "password", "passwords", "passkey", "passkeys", "session", "sessions", "door", "tenant", "tenants",
   "permission", "permissions",
   // secrets
@@ -20887,12 +20887,14 @@ function isFailed(result: string): boolean {
   const s = result.toLowerCase();
   if (/^(fail|failed|failure|failing|error|skipped|skip|pending|cancelled|canceled|timed out|timeout|not run|not tested|not checked|unchecked|false)\b/.test(s)) return true;
   // "0 failed" and "0 of 12 failed" are not failures.
-  for (const m of s.matchAll(/\b(\d+)\s+(?:(?:tests?|checks?)\s+)?(failed|failing|failures?|errors?)\b/g)) {
+  for (const m of s.matchAll(/\b(\d+)\s+(?:(?:tests?|checks?)\s+)?(fail|fails|failed|failing|failures?|errors?)\b/g)) {
     if (Number(m[1]) > 0) {
       const before = s.slice(0, m.index);
       if (!/\b0\s+(?:of|\/)\s*$/.test(before)) return true;
     }
   }
+  // Runners also print the word first: "pass 10, fail 2", "failed: 3".
+  if (/\b(?:fail|failed|failures?|errors?)\s*[:=]?\s*[1-9]\d*\b(?!\s*(?:pass|ok))/.test(s)) return true;
   return /\bexit(?:ed)?(?:\s+code)?\s*[:=]?\s*[1-9]\d*\b/.test(s);
 }
 
