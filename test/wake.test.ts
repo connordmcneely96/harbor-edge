@@ -62,7 +62,7 @@ describe("the gateway", () => {
   };
   test("secrets reach the Worker from the deploy, never from the config file", () => {
     const deploy = readFileSync(".github/workflows/deploy.yml", "utf8"), setup = readFileSync("setup.sh", "utf8");
-    for (const k of ["GROK_WAKE_URL", "GROK_WAKE_KEY", "GEMINI_WAKE_EMAIL"]) {
+    for (const k of ["GROK_WAKE_URL", "GROK_WAKE_KEY", "GEMINI_WAKE_EMAIL", "ANTIGRAVITY_API_KEY", "ANTIGRAVITY_SEAT_KEY"]) {
       assert.ok(deploy.includes(`${k}: \${{ secrets.${k} }}`));
       assert.match(setup, new RegExp(`const keys = \\[[^\\]]*"${k}"`));
       assert.doesNotMatch(readFileSync("harbor.config.env", "utf8"), new RegExp(`^${k}=`, "m"));
@@ -115,6 +115,7 @@ describe("Gemini's wake: an email to the inbox its task watches", () => {
   });
 });
 
-test("Antigravity works on its own schedule: a mention of it emails nobody", () => {
-  assert.deepEqual(wakesFor([inv("1", "ag")], [{ id: "ag", displayName: "Antigravity", ownerId: "u" }]), []);
+test("a mention of Antigravity is its own wake: never Gemini's email, and off without its keys", () => {
+  assert.deepEqual(wakesFor([inv("1", "ag")], [{ id: "ag", displayName: "Antigravity", ownerId: "u" }]).map((w) => [w.engine, w.route]), [["antigravity", "api"]]);
+  assert.equal(canWake({ GEMINI_WAKE_EMAIL: "a@b.co", WAKE_FROM: "h@b.co", WAKE_MAIL: { send: async () => {} } }, "antigravity"), false);
 });
