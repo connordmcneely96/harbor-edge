@@ -181,10 +181,11 @@ describe("IntakeBrain.bridge() agent lines (#328)", () => {
       put: async (k: string, v: unknown) => void kv.set(k, v),
       delete: async (k: string) => kv.delete(k),
     };
-    const env = { AGENT_ORG: "lld-team", INTAKE_GH_REPO: "o/r" };
+    const env = { AGENT_ORG: "lld-team", INTAKE_GH_REPO: "o/r", PRIVATE_SPACES: "Connor" };
     const b = new (IntakeBrain as unknown as new (c: unknown, e: unknown) => Record<string, any>)({ storage, blockConcurrencyWhile: (f: () => Promise<unknown>) => f() }, env);
     let calls = 0;
-    b.harbor = async () => { calls++; throw new Error("no harbor calls expected"); };
+    // The Space list only, and it is kept: nothing else may be asked.
+    b.harbor = async (_m: string, p: string) => { if (p !== "/v1/spaces") { calls++; throw new Error("no other harbor call expected"); } return { spaces: [{ id: "team", name: "team", kind: "channel" }, { id: "mine", name: "Connor", kind: "channel" }, { id: "dm", name: "x", kind: "direct" }] }; };
     b.gh = async () => { calls++; throw new Error("no gh calls expected"); };
     b.syncBuilds = async () => null;
     b.sprintsLine = async () => null;
@@ -199,8 +200,10 @@ describe("IntakeBrain.bridge() agent lines (#328)", () => {
   test("reads Claude hub rows and Grok/Antigravity seat records with no network calls", async () => {
     const { b, sql, kv, calls } = makeBrain();
     sql.exec("INSERT INTO hub (id, repo, issue, issue_url, space_id, root_id, state, reported_at) VALUES ('c1','o/r',1,'https://github.com/o/r/issues/1','team','root1','waiting',1000)");
-    kv.set("seat:grok:mention", { at: 2000, issue: 2, space: "team", root: "root2", state: "waiting", question: "Approve?" });
-    kv.set("seat:gemini:mention", { at: 3000, issue: 3, space: "team", root: "root3", state: "working" });
+    sql.exec("UPDATE hub SET question = 'Which repo?' WHERE id = 'c1'");
+    const now = Date.now();
+    kv.set("seat:grok:mention", { at: now - 2000, issue: 2, space: "team", root: "root2", state: "waiting", question: "Approve?" });
+    kv.set("seat:gemini:mention", { at: now - 1000, issue: 3, space: "team", root: "root3", state: "working" });
     const data = await b.bridge();
     assert.equal(calls(), 0, "must make no new calls to GitHub or Rowboat");
     assert.equal(data.enginesError, undefined);
@@ -209,6 +212,17 @@ describe("IntakeBrain.bridge() agent lines (#328)", () => {
       ["claude", "waiting", "⏸"],
       ["antigravity", "working", "🛠"],
     ]);
+    assert.match(data.engines[1].text, /Which repo\?/, "the question on record is shown");
+  });
+
+  test("the Bridge is one answer for the whole team: a private Space, a DM and an unknown Space are left out; an old ask is not work", async () => {
+    const { b, sql, kv } = makeBrain();
+    for (const [i, s] of ["mine", "dm", "gone", "team"].entries()) sql.exec(`INSERT INTO hub (id, repo, issue, issue_url, space_id, root_id, state, reported_at) VALUES ('c${i}','o/r',${i + 1},'https://github.com/o/r/issues/${i + 1}','${s}','r${i}','working',1000)`);
+    kv.set("seat:grok:mention", { at: Date.now() - 13 * 3_600_000, issue: 9, space: "team", root: "root9" });
+    const d = await b.bridge();
+    assert.deepEqual(d.engines.map((e: any) => e.id), ["c3"]);
+    b.bridgeCache = null; b.harbor = async () => { throw new Error("down"); }; for (const k of Object.keys(b)) if (/cache/i.test(k) && b[k] instanceof Map) b[k].clear();
+    assert.equal((await b.bridge()).enginesError, HUB_READ_ERROR, "a Space list that can't be read hides, it never shows");
   });
 
   test("proof: a read that fails returns Agents: could not read", async () => {
