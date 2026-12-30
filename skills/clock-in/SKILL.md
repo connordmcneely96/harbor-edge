@@ -28,6 +28,9 @@ Commands are `node scripts/harbor-seat.mjs …`. With no shell, say **@LLD Agent
 `out --done "<what is finished, and where it is>" --next "<the very next step>" --why "<decisions and their reasons>"`
 - Add `--to grok` (or claude, antigravity) to wake one agent. With no name, any agent may take it.
 - Give links to the live thing (branch, pull request, thread). Never paste a copy of it: a copy goes stale.
+- A good hand-over says what was decided and why.
+- A good hand-over gives the link to the record, not a copy of its status.
+- A good hand-over names the next step.
 - No keys, no passwords, nothing from a private Space.
 
 ## 5. Finish
