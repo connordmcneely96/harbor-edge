@@ -64,9 +64,15 @@ Clock in first: `node scripts/harbor-seat.mjs brief` (or **@LLD Agent clock in**
 
 - `src/health.ts` compares the new version with the last one: every five minutes for fifteen minutes, then after an hour and a day. It alerts once with the link to **Rollback Harbor**. Nothing reverts by itself.
 - `.github/workflows/rollback.yml` is started by a person. It calls `deploy.yml` with an earlier commit of main, so there is one way to deploy. A Durable Object migration can't be undone this way: say so in any pull request that adds one.
+## Look at the app (72)
+
+- `scripts/look.mjs` runs on every pull request (CI job `look`): it opens each screen the change can touch at 390 and at 320 with text at 200%, with made-up data from `test/look/world.mjs`, and says passed, failed, blocked or not tested. The pictures are in the run's `look` file. A new screen gets a line in `SCREENS`; a new address gets an answer in `world.mjs`. Never put a real name, message or plan there: this repo is public. Not run is **not tested**, never passed.
+## Backups (40)
+
+- `.github/workflows/backup.yml` runs monthly or by hand. `scripts/backup.sh` copies the database, restores the copy into an empty one, compares every table, and only then stores it under `backups/harbor/` in the private bucket (newest twelve). Its log is public: counts of tables only, no names, no addresses. Never upload a copy as an artifact. To bring one back, follow `docs/restore.md`; a person does that.
 ## Check guard (73)
 
-- `.github/workflows/check-guard.yml` runs main's `scripts/check-guard.mjs` on every pull request. It labels `touches-checks` and lists the files when a change edits a workflow, a gate, a merge or approval rule, or takes checks out of a test. It blocks nothing. New files that judge a change go in `GUARDED`.
+- `src/guard.ts` runs in Harbor (the deployed copy of main) for every pull request, from the webhook and again in the sweep. GitHub switches `pull_request_target` off on public repos, so it is not a workflow; don't loosen that policy. It labels `touches-checks` and lists the files when a change edits a workflow, a gate, a merge or approval rule, or takes checks out of a test. It blocks nothing. New files that judge a change go in `GUARDED`.
 
 ## Wake on mention (src/wake.ts)
 

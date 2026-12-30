@@ -46,6 +46,24 @@ export function agentOfPull(ref: unknown, labels: string[] = []): string {
   return e ? agentName(e.slice(7)) : "claude";
 }
 
+/**
+ * Who really built it. Grok and Gemini hand in patches and Claude's builder opens the pull request, so the branch says
+ * "claude" for all three. The engine label on an issue the pull request closes is the record of who did the work.
+ */
+export function engineOfIssues(issues: Array<{ labels?: unknown } | null | undefined>): string | null {
+  for (const i of issues) {
+    const e = (Array.isArray(i?.labels) ? i.labels : []).map((l: any) => String(l?.name ?? l).toLowerCase()).find((l) => /^engine:[a-z]/.test(l));
+    if (e) return agentName(e.slice(7));
+  }
+  return null;
+}
+/** Every issue a pull request says it closes, in order, once each. */
+export const closedIssues = (body: unknown): number[] => [...new Set([...String(body ?? "").matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)/gi)].map((x) => Number(x[1])))].slice(0, 4);
+/** Put the right name on a try that is already logged. */
+export function creditAttempt(sql: AttemptSql, key: string, agent: string): void {
+  try { sql.exec("UPDATE attempts SET agent = ? WHERE key = ?", agentName(agent), key); } catch { /* the log is never worth an error */ }
+}
+
 export function ensureAttempts(sql: AttemptSql): void {
   sql.exec(`CREATE TABLE IF NOT EXISTS attempts (
     key TEXT PRIMARY KEY,
