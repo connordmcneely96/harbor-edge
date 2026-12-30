@@ -2240,6 +2240,39 @@ export class IntakeBrain extends DurableObject<Env> {
     });
   }
 
+  /** #314 (runway 94): show the tape. Under an agent's result in a train or hub thread, post once, in that same thread, the line naming numbers with no source. Blocks nothing, wakes nobody, never under a person's message or Harbor's own. */
+  async showTape(reply: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string }): Promise<string> {
+    try {
+      if (!reply?.messageId || !reply.spaceId || !reply.threadRootId || !reply.authorId || typeof reply.body !== "string") return "";
+      const key = `tape:${reply.messageId}`;
+      const held = this as unknown as { tapeHeld?: Set<string> };
+      held.tapeHeld ??= new Set<string>();
+      if (held.tapeHeld.has(key)) return ""; // two deliveries at once: the first one holds it
+      held.tapeHeld.add(key);
+      if (reply.authorId === (await this.me())) { held.tapeHeld.delete(key); return ""; } // never under Harbor's own message
+      const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; kind?: string; ownerId?: string; agentKind?: string }[] };
+      const author = members.find((m) => m.id === reply.authorId);
+      if (!author || !(author.kind === "agent" || author.ownerId || author.agentKind)) { held.tapeHeld.delete(key); return ""; } // never under a person's message
+      if (extractPatch(reply.body)) { held.tapeHeld.delete(key); return ""; } // a patch is its own evidence: its checks run on every pull request
+      const { tapeLine } = await import("./tape");
+      const line = tapeLine(reply.body);
+      if (!line) { held.tapeHeld.delete(key); return ""; }
+      if ((await this.ctx.storage.get(key)) !== undefined) { held.tapeHeld.delete(key); return ""; } // the same message delivered twice gets one line
+      await this.ctx.storage.put(key, Date.now());
+      try {
+        // Same Space and thread the reply was read in, so a private Space's reply stays in that Space. No wake.
+        await this.harbor("POST", `/v1/spaces/${encodeURIComponent(reply.spaceId)}/messages`, { threadRoot: reply.threadRootId, body: line, actingMode: "direct" });
+      } catch {
+        held.tapeHeld.delete(key);
+        await this.ctx.storage.delete(key).catch(() => {});
+        return "";
+      }
+      return line;
+    } catch {
+      return "";
+    }
+  }
+
   private async hubSweepOnce(): Promise<string> {
     // Trimmed: a key pasted from a phone can carry a newline, which no request header accepts.
     const key = this.env.HUB_AGENT_KEY_CLAUDE!.trim();
@@ -2297,6 +2330,7 @@ export class IntakeBrain extends DurableObject<Env> {
         const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; displayName: string }[] };
         const who = members.find((m) => m.id === inv.trigger.authorId)?.displayName ?? "someone";
         const found = extractPatch(inv.trigger.body);
+        await this.showTape({ messageId: inv.trigger.messageId, authorId: inv.trigger.authorId, body: inv.trigger.body, spaceId, threadRootId }); // #314
         const seat = engineOf(who, ""); // the author only: a person writing "Grok" is not Grok
         if (seat) await this.ctx.storage.put(`seat:${seat}:post`, { at: Date.now() }); // T12: the seat answered
         if (found) {
