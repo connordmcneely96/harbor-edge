@@ -111,3 +111,15 @@ test("a third try is named once per commit and a new commit says it again", asyn
   assert.equal(w.comments.length, 1); assert.match(w.comments[0]!.body, /try number 3/);
   await checkPull(w.io, "o/r", pr("d2"), f("src/a.ts")); assert.equal(w.comments.length, 1); assert.match(w.comments[0]!.body, /d2/);
 });
+
+test("a returned patch: the file list comes from the train issue behind the hand-in, and the builder's own setup.sh refresh is not a breach", async () => {
+  const { checkPull } = await import("../src/loop-rules.ts");
+  const list = "## Files you may touch\n`src/a.ts` (new)\n\n## Files you may not touch\n`setup.sh`, `.github/`\n";
+  const kv = new Map<string, unknown>(), posts: string[] = [];
+  const io = { gh: async (m: string, p: string, b?: any) => { if (m !== "GET") { posts.push(b.body); return { id: 1 }; } return /issues\/50$/.test(p) ? { body: "Patch from Grok" } : /issues\/40$/.test(p) ? { body: list } : []; }, get: async (k: string) => kv.get(k) as any, put: async (k: string, v: unknown) => void kv.set(k, v), priorTries: () => 0 };
+  const pr = { number: 60, body: "Closes #50\nCloses #40", head: { sha: "abc1234" } };
+  const ok = await checkPull(io, "o/r", pr, [{ filename: "src/a.ts" }, { filename: "setup.sh" }]);
+  assert.deepEqual([ok!.codes, ok!.noFileList, posts.length], [[], false, 0]);
+  const bad = await checkPull(io, "o/r", { ...pr, head: { sha: "def5678" } }, [{ filename: "src/a.ts" }, { filename: ".github/workflows/x.yml" }]);
+  assert.deepEqual(bad!.codes, ["denied"]);
+});

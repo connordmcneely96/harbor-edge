@@ -3452,7 +3452,8 @@ export function breaches(files: RuleFile[] | null | undefined, rules: RuleList, 
   if (written.length > WIDE_MAX) reasons.push({ code: "wide", text: `touches ${written.length} files a person wrote (more than ${WIDE_MAX})` });
   const touched = (f: RuleFile) => [f.filename, f.previous_filename].filter((n): n is string => !!n).map(norm);
   const listed = (f: RuleFile) => !!rules.allowed && touched(f).every((n) => rules.allowed!.some((e) => covers(e, n)));
-  const denied = list.filter((f) => touched(f).some((n) => rules.denied.some((e) => covers(e, n))) && !touched(f).every((n) => rules.allowed?.some((e) => e === n)));
+  // Written files only: Harbor's own builder refreshes setup.sh on every patch, which the issue tells the patch's author not to touch.
+  const denied = written.filter((f) => touched(f).some((n) => rules.denied.some((e) => covers(e, n))) && !touched(f).every((n) => rules.allowed?.some((e) => e === n)));
   const outside = rules.allowed ? written.filter((f) => !listed(f) && !denied.includes(f)) : [];
   if (outside.length) reasons.push({ code: "outside", text: `changes ${outside.length === 1 ? "a file" : `${outside.length} files`} outside the issue's list: ${names(outside.map((f) => f.filename))}` });
   if (denied.length) reasons.push({ code: "denied", text: `changes ${denied.length === 1 ? "a file" : `${denied.length} files`} the issue says not to touch: ${names(denied.map((f) => f.filename))}` });
@@ -3494,18 +3495,28 @@ export function issueOf(pr: RulePull): number {
   const n = closedIssues(pr?.body)[0] ?? Number(String(pr?.head?.ref ?? "").match(/issue-(\d+)/)?.[1] ?? 0);
   return Number.isInteger(n) && n > 0 ? n : 0;
 }
+/** A returned patch closes two issues: the hand-in, then the one with the file list. Both, in order, three at most. */
+export function issuesOf(pr: RulePull): number[] {
+  const all = [...new Set(closedIssues(pr?.body))].filter((n) => Number.isInteger(n) && n > 0).slice(0, 3);
+  return all.length ? all : issueOf(pr) ? [issueOf(pr)] : [];
+}
 
 /**
  * Judge one pull request's files and keep its one line up to date. Throws when GitHub can't be read: unread is not clean.
  * The state is saved only after the line is written, and a restart looks for the line before it writes another.
  */
 export async function checkPull(io: RuleIo, repo: string, pr: RulePull, files: RuleFile[]): Promise<RuleState | null> {
-  const head = pr?.head?.sha, issue = issueOf(pr);
+  const head = pr?.head?.sha;
+  let issue = issuesOf(pr)[0] ?? 0;
   if (!head || !issue || !Number.isInteger(pr.number)) return null;
   const key = `${KEY}${repo.toLowerCase()}#${pr.number}`;
   const was = await io.get<RuleState>(key);
-  const issueBody = ((await io.gh("GET", `/repos/${repo}/issues/${issue}`)) as { body?: string | null } | null)?.body ?? "";
-  const { reasons, noFileList } = breaches(files, ruleList(issueBody), io.priorTries(repo, issue, pr.number));
+  let rules: RuleList = { allowed: null, denied: [] };
+  for (const n of issuesOf(pr)) {
+    const got = ruleList(((await io.gh("GET", `/repos/${repo}/issues/${n}`)) as { body?: string | null } | null)?.body ?? "");
+    if (got.allowed) { rules = got; issue = n; break; }
+  }
+  const { reasons, noFileList } = breaches(files, rules, io.priorTries(repo, issue, pr.number));
   const body = ruleComment(reasons, head, noFileList);
   const next: RuleState = { head, pr: pr.number, repo: repo.toLowerCase(), codes: reasons.map((r) => r.code), noFileList, ...(was?.comment ? { comment: was.comment } : {}), body: was?.body };
   if (was?.head === head && was.body === body) return was;
