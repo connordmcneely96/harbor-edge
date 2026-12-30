@@ -1,0 +1,72 @@
+# Back up Harbor (runway 40): on the 2nd of each month, or when a person taps Run workflow. It copies the database, restores
+# the copy into an empty practice database on the runner, compares every table, and only then stores it in our private R2
+# bucket. It changes nothing in Harbor. The repo is public, so nothing is uploaded here and the log names no data.
+name: Back up Harbor
+
+on:
+  schedule:
+    - cron: '17 9 2 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backup-harbor
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      practice:
+        image: postgres:18
+        env: { POSTGRES_PASSWORD: practice, POSTGRES_DB: practice }
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      PGCONNECT_TIMEOUT: '30'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Postgres 18 tools
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSo /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+          sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client-18 >/dev/null
+          echo "/usr/lib/postgresql/18/bin" >> "$GITHUB_PATH"
+      - name: Copy the database
+        env:
+          SOURCE_URL: ${{ secrets.NEON_DIRECT_URL }}
+        run: |
+          [ -n "$SOURCE_URL" ] || { echo "::error::The NEON_DIRECT_URL secret is missing."; exit 1; }
+          scripts/backup.sh dump "$RUNNER_TEMP/harbor.dump"
+      - name: Restore it into an empty database and compare
+        env:
+          DRILL_URL: postgres://postgres:practice@localhost:5432/practice
+        run: scripts/backup.sh drill "$RUNNER_TEMP/harbor.dump"
+      - name: Store it
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.BLOBS_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.BLOBS_S3_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          . ./harbor.config.env
+          export S3_BUCKET="$BLOBS_S3_BUCKET" S3_ENDPOINT="https://$ACCOUNT.r2.cloudflarestorage.com"
+          scripts/backup.sh store "$RUNNER_TEMP/harbor.dump" "harbor-$(date -u +%F)-$GITHUB_RUN_NUMBER.dump"
+      - name: Say how it went
+        if: always()
+        env:
+          OK: ${{ job.status }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          rm -f "$RUNNER_TEMP"/harbor.dump*
+          if [ "$OK" = success ]; then msg="⚓ Harbor is backed up. The copy was restored and every table matched."; else msg="🔴 Harbor's backup did not finish. $RUN"; fi
+          echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+          [ -z "$TELEGRAM_BOT_TOKEN" ] || curl -fsS -o /dev/null "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/sendMessage" -d chat_id="$TELEGRAM_CHAT_ID" --data-urlencode text="$msg" || echo "::warning::Telegram didn't take the message"

@@ -2,6 +2,8 @@
 // <org host>/api/v1/sprints/progress, which reads the plan and GitHub; nothing is estimated here.
 // Colours carry no meaning alone: every bar has its numbers as text and as its accessible name.
 
+import { renderBackupStatus } from "./backups.js";
+
 export const PILES = [["done", "Done", "A person saw it work"], ["built", "Built", "Merged, not checked yet"], ["doing", "In progress", "Part built, building or in review"], ["left", "Left", "Nothing merged yet"]];
 
 /** "24%": what is built or done, of everything planned. One decimal under 10%, so early progress still shows. */
@@ -69,6 +71,14 @@ export function qualityList(q, before) {
   box.append(dl); return box;
 }
 
+/** Backups (40), folded: when the last tested copy was made, and every run behind it. */
+export function backupBox(list) {
+  const box = el("details", "backups"), good = list.find((b) => b.status === "success"), body = el("div");
+  box.append(el("summary", "", good ? `Last tested backup: ${new Date(good.timestamp).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })}` : "No tested backup yet"), body);
+  renderBackupStatus(body, { backups: list });
+  return box;
+}
+
 /** A project's line: name, share built, bar, and the four numbers. */
 export function projectRow(g, { numbers = true } = {}) {
   const box = el("div", "proj"), top = el("div", "proj-top");
@@ -96,6 +106,7 @@ export function renderProgress(p, { card, line, stale = false }) {
     if (p?.weeks?.length) kids.push(weekChart(p.weeks));
     else if (p) kids.push(el("p", "hint", "Merges a week: unknown. GitHub could not be read."));
     if (p?.quality) kids.push(qualityList(p.quality, p.qualityBefore));
+    if (p?.backups?.length) kids.push(backupBox(p.backups));
     kids.push(el("p", "fresh", p ? `${stale ? "Offline. " : ""}${freshness(p)}` : "Can't read the sprint list right now."));
     card.replaceChildren(...kids);
   }
