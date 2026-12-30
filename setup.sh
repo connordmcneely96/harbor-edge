@@ -2279,7 +2279,7 @@ async function eachId(ids: string[], run: (id: string) => Promise<string>): Prom
   return out.join("\n");
 }
 
-export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "decisions" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | { kind: "reassign"; taskId: string; engine: "gemini" | "claude" | "grok" } | { kind: "miss"; text: string } | { kind: "misses" } | null {
+export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "decisions" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | { kind: "reassign"; taskId: string; engine: "gemini" | "claude" | "grok" } | { kind: "miss"; text: string } | { kind: "misses" } | { kind: "followup"; op: "check" | "list" | "cancel"; text: string } | { kind: "scoreboard" } | null {
   let text = withoutSelf(body, selfName);
   // Drop "harbor"/"please" only as whole words, so a repo named "harbor-edge" survives.
   text = text.replace(/`/g, " ").trim().replace(/^(?:(?:harbor|please)\s+)+/i, "").replace(/\s+please$/i, "").trim().replace(/\s+/g, " ");
@@ -2289,6 +2289,12 @@ export function repoCommand(body: string, selfName = ""): { kind: "target"; id: 
   const t = text.match(/^(?:trace|where is) (\S+?)[.!?]?$/i);
   if (t) return { kind: "trace", id: t[1]! };
   if (/^misses[.!?]?$/i.test(text)) return { kind: "misses" }; // runway 77
+  const fu = text.match(/^check back\s+(.+)$/i);
+  if (fu) return { kind: "followup", op: "check", text: fu[1]! }; // runway 105
+  if (/^follow-?ups[.!?]?$/i.test(text)) return { kind: "followup", op: "list", text: "" };
+  const fc = text.match(/^cancel follow-?up\s+#?(\d+)[.!?]?$/i);
+  if (fc) return { kind: "followup", op: "cancel", text: fc[1]! };
+  if (/^scoreboard[.!?]?$/i.test(text)) return { kind: "scoreboard" }; // runway 57, part 2
   const ms = text.match(/^miss\s*:\s*(.+)$/i);
   if (ms) return { kind: "miss", text: ms[1]! };
   if (/^connect (?:nexus )?sprints[.!?]?$/i.test(text)) return { kind: "connect" };
@@ -2628,7 +2634,7 @@ export class AgentBrain extends DurableObject<Env> {
         const who = this.names.get(inv.trigger.authorId) ?? "someone";
         const skip = action === "skip" || intent?.kind === "skip";
         const repo = (intent?.kind === "build" ? intent.repo : undefined) ?? pickedRepo;
-        return void (await say(await intake.approveInThread(threadRootId, repo, who, skip)));
+        return void (await say(await intake.approveInThread(threadRootId, repo, who, skip, inv.trigger.authorId)));
       }
       if (action !== "chat") {
         await this.loadNames();
@@ -2647,6 +2653,8 @@ export class AgentBrain extends DurableObject<Env> {
         const who = this.names.get(inv.trigger.authorId) ?? "someone";
         const reply =
           rc.kind === "repos" ? await intake.reposLine()
+          : rc.kind === "followup" ? await intake.followupCommand(rc.op, rc.text, spaceId, threadRootId, { id: inv.trigger.authorId, name: who, agent: this.agents.has(inv.trigger.authorId), admin: !!this.env.HARBOR_ADMINS && this.mayResume(inv.trigger.authorId, who) })
+          : rc.kind === "scoreboard" ? await intake.scoreboard()
           : rc.kind === "miss" || rc.kind === "misses" ? await intake.missCommand(rc.kind, rc.kind === "miss" ? rc.text : "", spaceId, threadRootId)
           : rc.kind === "decisions" ? renderDecisions(await intake.decisions(spaceId))
           : rc.kind === "trace" ? await intake.trace(rc.id)
@@ -3539,12 +3547,16 @@ cat > src/intake.ts <<'HARBOR_EOF'
  * proposal use Workers AI through AI Gateway, so our plan never reaches a free tier
  * that trains on prompts. Each agent has a weekly spend cap (AGENT_WEEKLY_USD).
  */
+import { BACKUP_RUN, backupLine, isLate, type BackupDrill } from "./backups";
+import { LABEL as GUARD_LABEL, comment as guardComment, findings as guardFindings, type PullFile as GuardFile } from "./guard";
+import * as followupsApi from "./followups";
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
+import { admit, effortUsd, riskOf, riskText, waitingLine, type RiskNote, type WaitKind } from "./admission";
 import { ensurePullCounts, readPullCounts, recordMainMerges, recordPullList, recordPullWebhook, readPullGaps, renderStandup, savePullGaps } from "./pull-counts";
 import { buildStandup, centralDateLabel, centralDay, centralHour, inClaimOrder, type StandupCard, type StandupIssue, type StandupPull } from "./standup";
 import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
-import { agentOfPull, attemptsFor, ensureAttempts, handoffRecord, recordAttempt } from "./attempts";
+import { agentOfPull, attemptsFor, closedIssues, creditAttempt, engineOfIssues, ensureAttempts, handoffRecord, recordAttempt } from "./attempts";
 import { ASK_TEXT, claimAsk, closingReason, ensureMisses, fillMiss, missIssueText, missText, missesLine, missesList, pickReason, recordMiss } from "./misses";
 import { clearSilence, closeFlag, closeNoRecord, closeSilence, ensureFlags, flagsLine, fromTeam, hasRecord, isRecordComment, mayCloseFlag, openFlags, parseCloseCommand, raiseFlag, raiseSilence } from "./task-flags";
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
@@ -4060,6 +4072,7 @@ export class IntakeBrain extends DurableObject<Env> {
       ensureHealth(this.ctx.storage.sql); // 40a: how the app answers, version by version
       ensureAttempts(this.ctx.storage.sql); ensureFlags(this.ctx.storage.sql); ensureMisses(this.ctx.storage.sql); // #251: attempt log and task flags; runway 77: miss log
       ensurePullCounts(this.ctx.storage.sql); // 638V correction: count every PR, card or not (src/pull-counts.ts)
+      this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS followups (id INTEGER PRIMARY KEY AUTOINCREMENT, space_id TEXT NOT NULL, root_id TEXT NOT NULL, owner_id TEXT NOT NULL, owner_name TEXT NOT NULL, is_agent INTEGER NOT NULL DEFAULT 0, private INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL, due_at INTEGER NOT NULL, created_at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'open', tries INTEGER NOT NULL DEFAULT 0, alerted INTEGER NOT NULL DEFAULT 0, late INTEGER NOT NULL DEFAULT 0)`); // runway 105: dated follow-ups
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS hub (id TEXT PRIMARY KEY, repo TEXT, issue INTEGER, issue_url TEXT, space_id TEXT, root_id TEXT, state TEXT, reported_at INTEGER)`);
     });
   }
@@ -5436,12 +5449,38 @@ export class IntakeBrain extends DurableObject<Env> {
       // Once per card and repo (39): a crash, a lost answer or a failed look-up must never file a second issue.
       const find = () => this.findIssue(repo, `harbor-item:${itemId}`);
       const before = await find(); // throws when GitHub can't be read: then nothing is filed, and the next run tries again
+      // Runway 38: money, risk and the review queue, asked once per dispatch, after the pause and the lane limit and before anything is filed.
+      const api = builder === "claude" && apiBillingOn(this.env.HUB_CLAUDE_API_BILLING, repo);
+      if (!before) {
+        const capRaw = (this.env as unknown as Record<string, string | undefined>).BUILD_API_CAP_USD;
+        const key = await specDigest(riskText(spec)), kept = await this.ctx.storage.get<RiskNote>(`risk:${itemId}`), note = kept?.key === key ? kept : undefined;
+        const review = readPullGaps(this.ctx.storage.sql).pullsFailed.length ? null : readPullCounts(this.ctx.storage.sql).review;
+        const verdict = admit({
+          money: { billing: api ? "api_key" : "subscription", effort: String(spec.effort), capUsd: capRaw?.trim() ? Number(capRaw) : null, usedUsd: Number(await this.ctx.storage.get(`apispend:${isoWeek()}`)) || 0 },
+          risk: { reasons: riskOf(spec), secondYes: !!note?.yes },
+          queue: { review },
+        });
+        if (!verdict.go) {
+          const asked = verdict.kind === "risk" && !note;
+          if (asked) await this.ctx.storage.put(`risk:${itemId}`, { key, at: Date.now() } satisfies RiskNote);
+          this.ctx.storage.sql.exec("UPDATE items SET status = 'queued' WHERE id = ?", itemId); // kept approved; the retry of queued cards starts it when the reason is gone
+          const prev = await this.ctx.storage.get<{ said?: WaitKind[] }>(`admit:${itemId}`);
+          const said = (prev?.said ?? []).filter((k) => !(asked && k === "risk")); // a revised spec is asked about again
+          const why = verdict.reason.replace("<ID>", trackerId(itemId));
+          await this.ctx.storage.put(`admit:${itemId}`, { kind: verdict.kind, detail: verdict.kind === "queue" ? String(review) : undefined, item: itemId, said: said.includes(verdict.kind) ? said : [...said, verdict.kind] });
+          if (!said.includes(verdict.kind)) await this.say(String(row.space_id), String(row.root_id), `⏳ **${cell(spec.title)}** (ID \`${shortId(itemId)}\`) waits: ${why}. Its ✅ is kept${verdict.kind === "risk" ? "" : "; it starts by itself when that clears"}.`);
+          return void log.push(`waits: ${why}`);
+        }
+        if (verdict.note) log.push(`admitted ${itemId}: ${verdict.note}`);
+      }
       const filed = before ? { value: before, repeated: true } : await once<FiledIssue>(this.ctx.storage.sql, { key: `issue:${repo}:${itemId}`, kind: "build issue", target: repo, who: approver }, () => this.gh("POST", `/repos/${repo}/issues`, payload).catch((err) => {
         if (!String(err).includes("422")) throw err;
         return this.gh("POST", `/repos/${repo}/issues`, { title: payload.title, body: payload.body }); // labels refused: file it bare
       }) as Promise<FiledIssue>, find, (i) => `#${i.number}`);
       const issue = filed.value, existing = filed.repeated;
       this.ctx.storage.sql.exec("UPDATE items SET status = 'promoted', issue = ?, issue_repo = ? WHERE id = ?", issue.number, repo, itemId);
+      await this.ctx.storage.delete([`admit:${itemId}`, `risk:${itemId}`]);
+      if (api && !existing) await this.ctx.storage.put(`apispend:${isoWeek()}`, (Number(await this.ctx.storage.get(`apispend:${isoWeek()}`)) || 0) + effortUsd(String(spec.effort)));
       this.traceEvent(itemId, "issue", `${repo}#${issue.number}`);
       this.justFiled.set(`${repo}#${issue.number}`, { lane: spec.lane, at: Date.now() });
       // 630U: the same ID in Nexus Sprints. Best-effort: a Sprints outage never blocks the build.
@@ -6139,6 +6178,31 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.logMiss(row, repo, "reworked", `revise:${itemId}:${h.toString(36)}`, `card ${trackerId(itemId)}`, "spec", words);
   }
 
+  /** "@LLD Agent check back <when>: <note>", "follow-ups" and "cancel follow-up <n>" (runway 105). */
+  async followupCommand(kind: "check" | "list" | "cancel", text: string, spaceId: string, rootId: string, who: { id: string; name: string; agent: boolean; admin: boolean }): Promise<string> {
+    const f = followupsApi;
+    return f.followupCommand({ sql: this.ctx.storage.sql, paused: () => this.paused(), seen: async () => false, post: async () => {}, alert: async () => null, isPrivate: (id) => this.isPrivateSpace(id) }, kind, text, spaceId, rootId, who);
+  }
+
+  /** Every five minutes: post the follow-ups whose time has come, each once, into its own thread (runway 105). */
+  async deliverFollowups(now = Date.now()): Promise<void> {
+    const f = followupsApi;
+    await f.deliverFollowups({
+      sql: this.ctx.storage.sql,
+      paused: () => this.paused(),
+      seen: async (spaceId, rootId, body) => ((await this.harbor("GET", `/v1/spaces/${spaceId}/threads/${rootId}?limit=200`)) as { messages?: Msg[] }).messages?.some((m) => m.body === body) ?? false,
+      post: async (spaceId, rootId, body) => { await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: rootId, body, actingMode: "direct" }); },
+      alert: (a) => this.alert(a),
+      isPrivate: (id) => this.isPrivateSpace(id),
+    }, now).catch((err) => console.error(JSON.stringify({ msg: "follow-ups failed", error: String(err).slice(0, 200) })));
+  }
+
+  /** "@LLD Agent scoreboard" (runway 57, part 2): merged, reworked and dropped per engine, from stored records only. */
+  async scoreboard(): Promise<string> {
+    const { scoreboardText } = await import("./scoreboard");
+    return scoreboardText(this.ctx.storage.sql);
+  }
+
   /** "@LLD Agent miss: …" (a person fills a line) and "@LLD Agent misses" (the last ten). Private lines show only in their own Space. */
   async missCommand(kind: "miss" | "misses", text: string, spaceId: string, rootId: string): Promise<string> {
     const sql = this.ctx.storage.sql;
@@ -6357,7 +6421,7 @@ export class IntakeBrain extends DurableObject<Env> {
   /** For the progress card on the Bridge (294): counts only, no sprint text. */
   async sprintProgress(): Promise<Record<string, unknown>> {
     const { states, src } = await this.sprintStates();
-    return { at: new Date(src.at).toISOString(), github: src.builds !== null && src.pulls !== null, ...progressOf(src.list, states, src.weeks), quality: this.quality(src.rows, 28), qualityBefore: this.quality(src.rows, 28, 28) };
+    return { at: new Date(src.at).toISOString(), github: src.builds !== null && src.pulls !== null, ...progressOf(src.list, states, src.weeks), quality: this.quality(src.rows, 28), qualityBefore: this.quality(src.rows, 28, 28), backups: await this.backups() };
   }
   /** The last `days`, ending `ago` days back. Null when GitHub could not be read: unknown is not zero. */
   private quality(rows: PullRow[] | null | undefined, days: number, ago = 0): Quality | null {
@@ -6449,7 +6513,10 @@ export class IntakeBrain extends DurableObject<Env> {
       missesLine(this.ctx.storage.sql),
       `Cards waiting for ✅: ${n("posted")} · specs waiting for approval: ${n("spec")} · queued for a lane: ${n("queued")}. Lane limit ${this.maxOpenPerLane()}, daily intake cap ${this.dailyCap()}.`,
       await this.deployLine(),
+      await this.backupLine(),
+      waitingLine([...(await this.ctx.storage.list<{ kind: WaitKind; detail?: string; item: string }>({ prefix: "admit:" })).entries()].filter(([k, w]) => k.startsWith("admit:") && typeof w?.item === "string" && this.ctx.storage.sql.exec("SELECT 1 FROM items WHERE id = ? AND status = 'queued'", w.item).toArray().length).map(([, w]) => w)),
       outboxLine(this.ctx.storage.sql),
+      followupsApi.followupLine(this.ctx.storage.sql),
       alertsLine(this.env),
       dataRulesLine(this.env),
       await this.lastActivityLine(),
@@ -6715,6 +6782,7 @@ export class IntakeBrain extends DurableObject<Env> {
       if (!waiting.has(id)) this.ctx.storage.sql.exec("DELETE FROM snoozes WHERE member = ? AND item = ?", m, id); // decided meanwhile
       else if (Number(r.until) <= now && !Number(r.told)) { this.ctx.storage.sql.exec("UPDATE snoozes SET told = 1 WHERE member = ? AND item = ?", m, id); due.set(m, [...(due.get(m) ?? []), waiting.get(id)!]); }
     }
+    await this.deliverFollowups(now); // runway 105: dated follow-ups
     const subs = await this.pushSubs();
     for (const [m, titles] of due) await this.pushTo(backAlert(titles, home), subs.filter((s) => s.memberId === m)).catch(() => null);
     for (const [key, held] of await this.ctx.storage.list<Held[]>({ prefix: "push:held:" })) {
@@ -7113,6 +7181,24 @@ export class IntakeBrain extends DurableObject<Env> {
     );
   }
 
+  /** Runway 40: a backup run ended. It counts as a success only when the copy was restored, compared and stored. */
+  private async backupEnded(repo: string, run: { conclusion?: string; html_url?: string; run_number?: number; run_started_at?: string }): Promise<string> {
+    const ok = run.conclusion === "success", list = await this.backups(), id = `Backup ${Number(run.run_number) || list.length + 1}`;
+    const row: BackupDrill = { backupId: id, timestamp: Date.now(), status: ok ? "success" : "failure", details: ok ? "Restored into an empty database, every table matched" : "Did not finish" };
+    await this.ctx.storage.put("backups", [row, ...list.filter((b) => b.backupId !== id)].slice(0, 24)); // a re-run replaces its own row
+    await this.ctx.storage.delete("backup:late");
+    await this.alert({ level: ok ? "normal" : "high", title: ok ? "Harbor is backed up" : "Harbor's backup did not finish", body: ok ? "The copy was restored and every table matched." : "The last good copy is still there. Open the run to see where it stopped.", url: run.html_url ?? `https://github.com/${repo}/actions` }).catch(() => []);
+    return "ok";
+  }
+  private async backups(): Promise<BackupDrill[]> { return (await this.ctx.storage.get<BackupDrill[]>("backups")) ?? []; }
+  private async backupLine(): Promise<string> { return backupLine(await this.backups(), Date.now()); }
+  /** Once per gap: a monthly backup that silently stops is the usual way to find out too late. */
+  private async backupLate(now = Date.now()): Promise<void> {
+    if (!isLate(await this.backups(), now) || (await this.ctx.storage.get("backup:late"))) return;
+    await this.ctx.storage.put("backup:late", now);
+    await this.alert({ level: "high", title: "No tested backup in 35 days", body: "Run Back up Harbor on GitHub: open the page, tap Run workflow.", url: `https://github.com/${this.knowledgeRepo()}/actions/workflows/backup.yml` }).catch(() => []);
+  }
+
   /** A verified GitHub webhook (worker.ts checks the signature). Posts status back into the card's thread. */
   async onGitHub(event: string, delivery: string, payload: Record<string, any>): Promise<string> {
     if (!this.env.AGENT_KEY || !this.env.AGENT_ORG) return "agent not configured";
@@ -7137,6 +7223,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const pr = payload.pull_request as GhPull;
       if (payload.action === "synchronize" && pr.head?.sha) await this.fixAnswered(repo, pr.number, pr.head.sha); // 304
       recordPullWebhook(this.ctx.storage.sql, repo, payload.action, pr);
+      if (payload.action !== "closed") await this.guardPull(repo, pr);
       const known = this.ctx.storage.sql.exec("SELECT item_id FROM pulls WHERE repo = ? AND pr = ?", repo, pr.number).toArray()[0];
       const issueNo = Number((pr.body ?? "").match(PR_CLOSES)?.[1] ?? (pr.head?.ref ?? "").match(/issue-(\d+)/)?.[1] ?? 0);
       const item = known ? this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ?", known.item_id).toArray()[0] : issueNo ? byIssue(issueNo) : undefined;
@@ -7186,6 +7273,7 @@ export class IntakeBrain extends DurableObject<Env> {
 
     if (event === "workflow_run" && payload.action === "completed") {
       const run = payload.workflow_run as { name?: string; conclusion?: string; html_url?: string; event?: string; run_started_at?: string; created_at?: string };
+      if (run.name === BACKUP_RUN && run.conclusion && run.conclusion !== "skipped") return this.backupEnded(repo, run); // runway 40
       if (/deploy/i.test(run.name ?? "") && run.conclusion && run.conclusion !== "skipped") {
         const ok = run.conclusion === "success";
         const started = Date.parse(run.run_started_at ?? run.created_at ?? "");
@@ -7255,6 +7343,7 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.stallSweep().catch((err) => console.error(JSON.stringify({ msg: "stall sweep failed", error: String(err).slice(0, 200) })));
     // Builds approved from a card are not train issues: this reads GitHub for them and tells the team once if one failed.
     await this.syncBuilds([], true).catch((err) => console.error(JSON.stringify({ msg: "build sync failed", error: String(err).slice(0, 200) })));
+    await this.backupLate();
     const repo = this.knowledgeRepo(); // Harbor's own repo holds the dispatcher
     let outcome = "nothing waiting";
     try {
@@ -7271,6 +7360,38 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     await this.ctx.storage.put("watch:last", { at: new Date().toISOString(), outcome });
   }
+
+  /**
+   * Runway 73: label a pull request that changes what judges it, once per commit, and say which files to read first.
+   * The sweep calls it too, so a missed webhook only makes it late. It never throws: a guard that fails must not stop the rest.
+   */
+  private async guardPull(repo: string, pr: { number: number; state?: string; head?: { sha?: string } }): Promise<void> {
+    const head = pr.head?.sha, at = `guard:${repo.toLowerCase()}#${pr.number}`;
+    if (!head || !this.env.INTAKE_GH_TOKEN || this.guarding.has(at)) return;
+    this.guarding.add(at);
+    try {
+      const was = await this.ctx.storage.get<{ head: string; comment?: number; body?: string; hit?: boolean }>(at);
+      if (was?.head === head) return;
+      const files: GuardFile[] = [];
+      for (let page = 1; page <= 30; page++) {
+        const got = (await this.gh("GET", `/repos/${repo}/pulls/${pr.number}/files?per_page=100&page=${page}`)) as GuardFile[];
+        files.push(...got);
+        if (got.length < 100) break;
+      }
+      const cut = files.length >= 3000, list = guardFindings(files), hit = list.length > 0 || cut; // GitHub lists at most 3000 files
+      if (hit) await this.gh("POST", `/repos/${repo}/issues/${pr.number}/labels`, { labels: [GUARD_LABEL] });
+      else if (was?.hit) await this.gh("DELETE", `/repos/${repo}/issues/${pr.number}/labels/${GUARD_LABEL}`).catch((err) => { if (!String(err).includes("404")) throw err; });
+      const body = guardComment(list, cut);
+      let id = was?.comment;
+      if (id ? was?.body !== body : hit) {
+        const c = (await this.gh(id ? "PATCH" : "POST", id ? `/repos/${repo}/issues/comments/${id}` : `/repos/${repo}/issues/${pr.number}/comments`, { body })) as { id?: number };
+        id = c.id ?? id;
+      }
+      await this.ctx.storage.put(at, { head, hit, body, ...(id ? { comment: id } : {}) });
+    } catch (err) { console.error(JSON.stringify({ msg: "check guard failed", error: String(err).slice(0, 200) })); }
+    finally { this.guarding.delete(at); }
+  }
+  private guarding = new Set<string>();
 
   /** T13 (src/stall.ts): a `building` issue with no news and no open pull request raises one alert per stall, in every build repo. */
   private async stallSweep(): Promise<void> {
@@ -7309,6 +7430,9 @@ export class IntakeBrain extends DurableObject<Env> {
         const merged = !!p.merged_at;
         recordAttempt(sql, { key: `pr:${repo.toLowerCase()}#${p.number}`, repo, issue: m, agent: agentOfPull(p.head?.ref, labels.get(m)), at: Date.parse(String(merged ? p.merged_at : p.closed_at)), outcome: merged ? "worked" : "failed", why: merged ? `pull request ${p.number} merged` : `pull request ${p.number} closed without merging` });
       }
+      for (const p of all.filter((x) => x.state === "open").slice(0, 20)) await this.guardPull(repo, p as { number: number; head?: { sha?: string } });
+      for (const p of all.filter((x) => x.state === "closed")) await this.ctx.storage.delete(`guard:${repo.toLowerCase()}#${p.number}`);
+      await this.creditPulls(repo, all);
       const withPull = issuesWithPull(all);
       for (const n of withPull) closeNoRecord(sql, repo, n, "its pull request exists");
       const priv = (n: number) => sql.exec("SELECT 1 AS n FROM items WHERE issue = ? AND issue_repo = ? AND origin_space IS NOT NULL LIMIT 1", n, repo).toArray().length > 0;
@@ -7349,6 +7473,24 @@ export class IntakeBrain extends DurableObject<Env> {
       const engine = ((issue?.labels ?? []) as any[]).map((l) => String(l?.name ?? l).toLowerCase()).find((l) => l.startsWith("engine:"));
       recordAttempt(sql, { key: `comment:${repo.toLowerCase()}#${c.id ?? c.html_url ?? v.at}`, repo, issue: n, agent: engine ? engine.slice(7) : "claude", at: Date.parse(v.at), outcome: v.state === "failed" ? "failed" : "blocked", why: v.state === "failed" ? `builder stopped with an error${v.after ? ` after ${v.after}` : ""}` : `builder stopped: ${v.reason ?? "blocked"}` });
     }
+  }
+
+  /**
+   * Runway 57: name the engine that did the work on each settled pull request, once, from the labels of the issues it closes.
+   * Six a run, newest first, so the last few weeks correct themselves within the hour. An issue that can't be read is tried again.
+   */
+  private async creditPulls(repo: string, all: Array<Record<string, any>>): Promise<void> {
+    const at = `credited:${repo.toLowerCase()}`, done = new Set((await this.ctx.storage.get<number[]>(at)) ?? []);
+    const todo = all.filter((p) => typeof p.number === "number" && p.state !== "open" && !done.has(p.number) && closedIssues(p.body).length).slice(0, 6);
+    if (!todo.length) return;
+    for (const p of todo) {
+      try {
+        const engine = engineOfIssues(await Promise.all(closedIssues(p.body).map((n) => this.gh("GET", `/repos/${repo}/issues/${n}`) as Promise<{ labels?: unknown }>)));
+        if (engine) creditAttempt(this.ctx.storage.sql, `pr:${repo.toLowerCase()}#${p.number}`, engine);
+        done.add(p.number);
+      } catch { /* next run */ }
+    }
+    await this.ctx.storage.put(at, [...done].sort((a, b) => b - a).slice(0, 300));
   }
 
   /** #251: when a task goes to `building` and has past tries, put them on the issue for the next agent, once per new row. Marked as a record. */
@@ -8232,6 +8374,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     for (const id of ids) {
       const status = this.statusOf(id);
       if (status === "posted" || status === "queued") {
+        const no = status === "queued" ? await this.secondYes(id, who, memberId) : "";
+        if (no) { lines.push(`⏸ ${this.repoOf(id)}: ${no} It keeps waiting.`); continue; }
         this.ctx.storage.sql.exec("UPDATE items SET approved_by = ? WHERE id = ?", memberId ? `${who} (typed)` : who, id);
         const log: string[] = [];
         await this.requestBuild(id, log);
@@ -8272,6 +8416,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const repo = this.repoOf(itemId);
     if (!r) return `${repo}: not found.`;
     if (r.status === "promoted") return `📌 ${repo}: filed as issue #${r.issue}. The builder opens a PR there; status comes back here.`;
+    const held = log.find((l) => l.startsWith("waits: "));
+    if (r.status === "queued" && held) return `⏳ ${repo}: approved. It ${held}.`;
     if (r.status === "queued") return `⏳ ${repo}: approved, waiting for a lane slot (lane limit ${this.maxOpenPerLane()}).`;
     if (r.status === "spec") {
       const gate = (JSON.parse(String(r.draft ?? "null")) as SpecDraft | null)?.gate;
@@ -8411,7 +8557,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   }
 
   /** "@LLD Agent build this in harbor-edge" (or the Build option) inside a digest thread: no ID needed. */
-  async approveInThread(rootId: string, repo: string | undefined, who: string, skip = false): Promise<string> {
+  async approveInThread(rootId: string, repo: string | undefined, who: string, skip = false, memberId?: string): Promise<string> {
     // Skip also reaches an approved spec that hasn't been filed yet (638W); approving still needs a posted/queued/spec card.
     const cards = this.ctx.storage.sql.exec(`SELECT * FROM items WHERE root_id = ? AND (status IN ('posted','queued','spec')${skip ? " OR (status IN ('approved','queued') AND issue IS NULL)" : ""})`, rootId).toArray();
     if (!cards.length) return "There's no waiting card in this thread. Open a 📥 Daily intake thread and ask there, or tap 🔨 under the card.";
@@ -8425,7 +8571,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const target = repo ? this.matchRepo(repo) : null;
     if (repo && !target) return `\`${repo}\` isn't a build repo. Choose: ${this.buildRepos().map((r) => r.split("/")[1]).join(", ")}.`;
     if (target) this.ctx.storage.sql.exec("UPDATE items SET target_repo = ? WHERE id = ?", target, item.id);
-    return this.approveById(String(item.id), who);
+    return this.approveById(String(item.id), who, memberId);
   }
 
   // ── repo gateway (635E) ────────────────────────────────────────────────────
@@ -8644,6 +8790,20 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     return this.reviseCard(String(item.id), notes, who);
   }
 
+  /**
+   * Runway 38: a yes said after the high-risk notice. Only a person counts, and only one in HARBOR_ADMINS when that is set
+   * (the same rule as every other admin command). It never starts anything itself; promote() reads it.
+   */
+  private async secondYes(itemId: string, who: string, memberId?: string): Promise<string> {
+    const note = await this.ctx.storage.get<RiskNote>(`risk:${itemId}`);
+    if (!note || note.yes) return "";
+    const admins = this.env.HARBOR_ADMINS;
+    if (admins?.trim() && !isAdmin(admins, memberId ?? "", who)) return `Only ${admins} can give the second yes.`;
+    if (!memberId || (await this.agentIds()).has(memberId)) return "Only a person can give the second yes.";
+    await this.ctx.storage.put(`risk:${itemId}`, { ...note, yes: { by: who, at: Date.now() } } satisfies RiskNote);
+    return "";
+  }
+
   async approveById(id: string, who: string, memberId?: string): Promise<string> {
     const item = this.findItem(id.trim());
     if (!item) return `I can't find a card with ID \`${id}\`. Copy the ID from the card's last line.`;
@@ -8659,6 +8819,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     }
     if (item.status !== "posted" && item.status !== "queued") return `That card is ${String(item.status)}, so it can't be dispatched.`;
     const log: string[] = [];
+    const no = item.status === "queued" ? await this.secondYes(String(item.id), who, memberId) : "";
+    if (no) return `⏸ ${no} **${cell(String(item.title))}** keeps waiting.`;
     this.ctx.storage.sql.exec("UPDATE items SET approved_by = ? WHERE id = ?", who, item.id);
     await this.requestBuild(String(item.id), log);
     const now = this.ctx.storage.sql.exec("SELECT status, issue, issue_repo FROM items WHERE id = ?", item.id).toArray()[0] as Record<string, unknown>;
@@ -10765,6 +10927,619 @@ export function weekMessage(now: Quality | null, before: Quality | null, spend: 
 }
 HARBOR_EOF
 
+cat > src/backups.ts <<'HARBOR_EOF'
+// Backups (runway 40): what Harbor knows about `.github/workflows/backup.yml`. Results only; the copies stay in private storage.
+
+/** The workflow's name, as GitHub reports it when a run ends. */
+export const BACKUP_RUN = "Back up Harbor";
+export const LATE_MS = 35 * 86_400_000;
+export interface BackupDrill { backupId: string; timestamp: number; status: "success" | "failure"; details: string }
+
+const lastGood = (list: BackupDrill[]) => Math.max(0, ...list.filter((b) => b.status === "success").map((b) => b.timestamp));
+/** Late means there was a backup once and no good one since. Before the first run there is nothing to be late for. */
+export const isLate = (list: BackupDrill[], now: number): boolean => list.length > 0 && now - (lastGood(list) || Math.min(...list.map((b) => b.timestamp))) > LATE_MS;
+
+export function backupLine(list: BackupDrill[], now: number): string {
+  if (!list.length) return "Backups: none yet. A person starts the first one: Back up Harbor, on GitHub.";
+  const good = lastGood(list), days = Math.floor((now - good) / 86_400_000);
+  const last = good ? `last tested copy ${new Date(good).toISOString().slice(0, 10)}${days >= 1 ? ` (${days} day${days === 1 ? "" : "s"} ago)` : ""}` : "no tested copy yet";
+  return `Backups: ${last}${list[0]!.status === "failure" ? ". 🔴 The newest run did not finish" : ""}.`;
+}
+HARBOR_EOF
+
+cat > src/admission.ts <<'HARBOR_EOF'
+// Runway 38 (633E): three checks before a build starts: money, risk, and the review queue.
+// Pure code, no model. It can only say "go" or "wait"; it never approves, merges or raises a limit.
+
+/** Open pull requests waiting for a person: above this, a new build waits. */
+export const QUEUE_LIMIT = 10;
+/** Most an API-key build of each effort may spend, in dollars: the limits the build order itself states (goalBody). A subscription build has no dollar price. */
+export const EFFORT_USD: Record<string, number> = { S: 1, M: 3, L: 6 };
+
+export interface MoneyInput {
+  billing: "subscription" | "api_key";
+  effort: string;
+  /** The weekly cap on record for API-key builds in dollars; null/undefined/NaN = no cap on record. */
+  capUsd?: number | null;
+  /** Dollars already counted against that cap this week. */
+  usedUsd?: number;
+}
+export interface RiskInput {
+  /** Why the card is high risk (from `riskOf`); empty = ordinary. */
+  reasons: string[];
+  /** A person who may has said yes a second time, after the notice, to this same spec. */
+  secondYes: boolean;
+}
+export interface QueueInput {
+  /** Open pull requests waiting for review; null when GitHub could not be read. */
+  review: number | null;
+}
+export type WaitKind = "money" | "risk" | "queue";
+export type Admission = { go: true; note?: string } | { go: false; kind: WaitKind; reason: string };
+
+const num = (n: unknown): number | null => (typeof n === "number" && Number.isFinite(n) ? n : null);
+
+/** The builder's limit for this effort in dollars (an unknown effort is read as the largest). */
+export const effortUsd = (effort: string): number => EFFORT_USD[String(effort).toUpperCase()] ?? EFFORT_USD.L!;
+
+export function checkMoney(m: MoneyInput): Admission {
+  if (m.billing !== "api_key") return { go: true, note: "subscription" }; // never $0, never a block on a number nobody has
+  const cap = num(m.capUsd);
+  if (cap === null || cap < 0) return { go: false, kind: "money", reason: "this build is paid by an API key and no spending cap is on record" };
+  const need = effortUsd(m.effort);
+  const left = Math.round((cap - (num(m.usedUsd) ?? 0)) * 100) / 100;
+  if (left < need) return { go: false, kind: "money", reason: `an effort ${String(m.effort).toUpperCase() || "L"} API-key build can cost up to $${need.toFixed(2)} and $${Math.max(left, 0).toFixed(2)} is left this week` };
+  return { go: true };
+}
+
+export function checkRisk(r: RiskInput): Admission {
+  if (!r.reasons.length || r.secondYes) return { go: true };
+  return { go: false, kind: "risk", reason: `it touches ${r.reasons.join(", ")}, so it needs a second yes: say \`@LLD Agent approve <ID>\` once more` };
+}
+
+export function checkQueue(q: QueueInput): Admission {
+  const n = num(q.review);
+  if (n === null) return { go: true, note: "review queue unknown" }; // can't read GitHub: the lane limit alone decides, as before
+  if (n > QUEUE_LIMIT) return { go: false, kind: "queue", reason: `${n} pull requests are waiting for review (limit ${QUEUE_LIMIT})` };
+  return { go: true };
+}
+
+/** Asked once per dispatch. The first reason that holds wins; one plain reason. */
+export function admit(i: { money: MoneyInput; risk: RiskInput; queue: QueueInput }): Admission {
+  for (const a of [checkMoney(i.money), checkRisk(i.risk), checkQueue(i.queue)]) if (!a.go) return a;
+  const notes = [checkMoney(i.money), checkQueue(i.queue)].map((a) => (a.go ? a.note : undefined)).filter(Boolean);
+  return { go: true, ...(notes.length ? { note: notes.join(", ") } : {}) };
+}
+
+const RISKS: [string, RegExp][] = [
+  ["deploy config", /\.github\/|wrangler\.toml|deploy\.yml|harbor\.config\.env|\bdeploy(?:ment)? (?:config|workflow|settings?)\b|\bgithub actions workflows?\b/i],
+  ["sign-in", /\bsign[- ]?in\b|\blog[- ]?in\b|\boauth\b|\bsso\b|\bpasswords?\b|\bauthenticat|\bsession cookies?\b/i],
+  ["keys", /\b(?:api|private|signing|encryption|secret|access|auth|bearer) (?:keys?|tokens?)\b|\bsecrets?\b|\bcredentials?\b|\bencrypt|\bdecrypt/i],
+  ["keys", /\b[A-Z][A-Z0-9_]*_(?:KEY|TOKEN|SECRET)\b/], // a setting's name; lower case is an ordinary column
+  ["merge or approval rules", /\bmerge (?:rules?|members|gate)\b|\bapproval rules?\b|\bMERGE_MEMBERS\b|\bbranch protection\b|\bauto-?merge\b|\bCODEOWNERS\b|\bHARBOR_ADMINS\b|\bLANE_OWNERS\b|\bwho (?:may|can) (?:approve|merge)\b/i],
+  ["a database change", /\bmigrations?\b|\balter table\b|\bcreate table\b|\bdrop table\b|\bdatabase (?:schema|change)s?\b|\bschema changes?\b|\badd(?:s|ing)? (?:a )?columns?\b/i],
+];
+
+/** From the approved spec and its contract only. What it says is out of scope is not read. */
+export function riskOf(spec: { title?: unknown; description?: unknown; acceptance?: unknown; evidence?: unknown; contracts?: unknown } | null | undefined): string[] {
+  const s = spec ?? {};
+  const list = (v: unknown) => (Array.isArray(v) ? v.map(String) : []);
+  const description = String(s.description ?? "").split(/^\s*out of scope:?/im)[0]!;
+  const text = [String(s.title ?? ""), description, ...list(s.acceptance), ...list(s.evidence), String(s.contracts ?? "")].join("\n");
+  // "No secrets in the log" is a promise not to touch them, so a word that is ruled out just before it doesn't count.
+  const lines = text.split(/\n|(?<=[.;!?])\s+/);
+  const touches = (re: RegExp) => lines.some((l) => [...l.matchAll(new RegExp(re.source, re.flags.replace("g", "") + "g"))].some((m) => !RULED_OUT.test(l.slice(Math.max(0, m.index - 50), m.index))));
+  return [...new Set(RISKS.filter(([, re]) => touches(re)).map(([name]) => name))];
+}
+const RULED_OUT = /\b(?:no|not|never|without|nor|cannot|(?:do|does|is|are|must|should|ca|wo)n['’]t)\b[^,:]*$/i;
+
+/** What a second yes was given to. A revised spec is a new question, so its key differs. */
+export const riskText = (spec: { title?: unknown; description?: unknown; acceptance?: unknown; evidence?: unknown; contracts?: unknown }): string =>
+  JSON.stringify([spec.title, spec.description, spec.acceptance, spec.evidence, spec.contracts ?? ""]);
+export interface RiskNote { key: string; at: number; yes?: { by: string; at: number } }
+
+/** The status line, only while something waits; "" otherwise. */
+export function waitingLine(waits: { kind: WaitKind; detail?: string }[]): string {
+  if (!waits.length) return "";
+  const q = waits.filter((w) => w.kind === "queue");
+  const parts = [
+    ...(q.length ? [`${q.length} review queue${q[0]?.detail ? ` at ${q[0].detail}` : ""}`] : []),
+    ...(waits.some((w) => w.kind === "money") ? [`${waits.filter((w) => w.kind === "money").length} money`] : []),
+    ...(waits.some((w) => w.kind === "risk") ? [`${waits.filter((w) => w.kind === "risk").length} needs a second yes`] : []),
+  ];
+  return `Waiting to start: ${waits.length} (${parts.join(", ")})`;
+}
+HARBOR_EOF
+
+cat > src/followups.ts <<'HARBOR_EOF'
+// Check back later (runway 105, #287): a dated follow-up in the same thread.
+//
+// "@LLD Agent check back <when>: <note>" stores one follow-up for that thread. At its time, one message goes back into
+// the same thread: the note, who asked, and when. It is marked before it is posted, so a restart never posts it twice.
+// Times are Central (America/Chicago), 08:00 when no time is given. Nothing is guessed: an unknown <when> is answered
+// with the forms it knows. Names and links in a note are broken so the message mentions and wakes nobody.
+// Pure rules plus SQL on the Durable Object's SQLite, so tests run it on node:sqlite. No model.
+
+import type { AttemptSql } from "./attempts";
+
+export const TZ = "America/Chicago";
+export const DEFAULT_HOUR = 8;
+export const OPEN_MAX = 20;
+export const AHEAD_MAX_MS = 90 * 86_400_000;
+export const TRIES_MAX = 5;
+export const NOTE_MAX = 500;
+const MIN = 60_000, DAY = 86_400_000;
+
+export const FORMS = 'I know: "in 3 hours", "in 2 days", "tomorrow", a weekday name, or "2027-01-08", each with an optional "at 9:30" (Central time, 08:00 when no time is given).';
+
+export function ensureFollowups(sql: AttemptSql): void {
+  sql.exec(`CREATE TABLE IF NOT EXISTS followups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    space_id TEXT NOT NULL,
+    root_id TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    owner_name TEXT NOT NULL,
+    is_agent INTEGER NOT NULL DEFAULT 0,
+    private INTEGER NOT NULL DEFAULT 0,
+    note TEXT NOT NULL,
+    due_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'open',
+    tries INTEGER NOT NULL DEFAULT 0,
+    alerted INTEGER NOT NULL DEFAULT 0,
+    late INTEGER NOT NULL DEFAULT 0
+  )`);
+}
+
+// ── Central time ────────────────────────────────────────────────────────────
+
+interface Local { y: number; m: number; d: number; hh: number; mm: number; wd: number }
+const WD = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+export function central(ms: number): Local {
+  const p = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: TZ, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", weekday: "short", hourCycle: "h23" }).formatToParts(new Date(ms)).map((x) => [x.type, x.value]));
+  return { y: Number(p.year), m: Number(p.month), d: Number(p.day), hh: Number(p.hour) % 24, mm: Number(p.minute), wd: WD.indexOf(String(p.weekday)) };
+}
+
+/** The instant of a Central wall-clock time. A time the spring change skips moves forward by the gap; a repeated fall time takes the first. */
+export function fromCentral(y: number, m: number, d: number, hh: number, mm: number): number {
+  const want = Date.UTC(y, m - 1, d, hh, mm);
+  let t = want + 6 * 3_600_000;
+  for (let i = 0; i < 3; i++) {
+    const c = central(t);
+    const got = Date.UTC(c.y, c.m - 1, c.d, c.hh, c.mm);
+    if (got === want) break;
+    t += want - got;
+  }
+  const c = central(t);
+  if (Date.UTC(c.y, c.m - 1, c.d, c.hh, c.mm) !== want) {
+    // Skipped hour: step forward to the first real minute at or after it.
+    for (let k = 1; k <= 120; k++) { const u = t + k * MIN; const q = central(u); if (Date.UTC(q.y, q.m - 1, q.d, q.hh, q.mm) >= want) return u; }
+  }
+  // Fall back: the same wall time an hour earlier is the first occurrence.
+  const earlier = central(t - 3_600_000);
+  if (Date.UTC(earlier.y, earlier.m - 1, earlier.d, earlier.hh, earlier.mm) === want) return t - 3_600_000;
+  return t;
+}
+
+const addDays = (y: number, m: number, d: number, n: number) => { const t = new Date(Date.UTC(y, m - 1, d + n)); return { y: t.getUTCFullYear(), m: t.getUTCMonth() + 1, d: t.getUTCDate() }; };
+
+export function centralText(ms: number): string {
+  return new Intl.DateTimeFormat("en-US", { timeZone: TZ, weekday: "short", month: "short", day: "numeric", year: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(ms)) + " CT";
+}
+
+// ── <when> ──────────────────────────────────────────────────────────────────
+
+const DAYS: Record<string, number> = { sunday: 0, monday: 1, tuesday: 2, wednesday: 3, thursday: 4, friday: 5, saturday: 6 };
+
+/** Parse <when>. Returns the due instant, or null when it is not one of the known forms. */
+export function parseWhen(input: unknown, now: number): number | null {
+  let s = String(input ?? "").toLowerCase().replace(/\s+/g, " ").trim();
+  if (!s) return null;
+  let hh = DEFAULT_HOUR, mm = 0, timed = false;
+  const at = s.match(/ at (\d{1,2})(?::(\d{2}))? ?(am|pm)?$/);
+  if (at) {
+    hh = Number(at[1]); mm = Number(at[2] ?? 0);
+    if (at[3]) { if (hh < 1 || hh > 12) return null; hh = (hh % 12) + (at[3] === "pm" ? 12 : 0); }
+    if (at[2] === undefined && !at[3] && hh > 23) return null;
+    if (hh > 23 || mm > 59) return null;
+    timed = true;
+    s = s.slice(0, at.index).trim();
+  }
+  const c = central(now);
+  let rel = s.match(/^in (\d{1,4}) (minute|minutes|hour|hours|day|days)$/);
+  if (rel) {
+    if (timed) return null; // "in 3 hours at 9:30" is not a form
+    const n = Number(rel[1]);
+    if (n <= 0) return null;
+    const unit = rel[2]!.startsWith("minute") ? MIN : rel[2]!.startsWith("hour") ? 3_600_000 : DAY;
+    if (unit === DAY) { const t = addDays(c.y, c.m, c.d, n); return fromCentral(t.y, t.m, t.d, hh, mm); }
+    return now + n * unit;
+  }
+  let day: { y: number; m: number; d: number } | null = null;
+  if (s === "tomorrow") day = addDays(c.y, c.m, c.d, 1);
+  else if (s in DAYS) {
+    let ahead = (DAYS[s]! - c.wd + 7) % 7;
+    if (ahead === 0) ahead = 7; // a weekday named today means next week
+    day = addDays(c.y, c.m, c.d, ahead);
+  } else {
+    const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!iso) return null;
+    const y = Number(iso[1]), m = Number(iso[2]), d = Number(iso[3]);
+    const chk = new Date(Date.UTC(y, m - 1, d));
+    if (chk.getUTCFullYear() !== y || chk.getUTCMonth() + 1 !== m || chk.getUTCDate() !== d) return null;
+    day = { y, m, d };
+  }
+  return fromCentral(day.y, day.m, day.d, hh, mm);
+}
+
+// ── notes as plain words ────────────────────────────────────────────────────
+
+/** Plain words: no mention reaches anyone, links stay readable but wake nobody, no markup or line breaks. */
+export function plainNote(s: unknown): string {
+  return String(s ?? "")
+    .replace(/\[@([^\]]+)\]\(#member:[^)]+\)/g, "$1")
+    .replace(/\[([^\]]*)\]\((https?:[^)]+)\)/g, "$1 $2")
+    .replace(/@/g, "@​")
+    .replace(/https?:\/\//gi, (x) => x.replace("://", ":​//"))
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/[<>`]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, NOTE_MAX);
+}
+
+const plainName = (s: unknown) => plainNote(s).slice(0, 60) || "someone";
+
+// ── commands ────────────────────────────────────────────────────────────────
+
+export interface Who { id: string; name: string; agent: boolean; admin: boolean }
+export interface FollowHost {
+  sql: AttemptSql;
+  paused(): Promise<unknown>;
+  /** Is this exact message in the thread already? Must throw when the thread can't be read: "can't look" is not "not there". */
+  seen(spaceId: string, rootId: string, body: string): Promise<boolean>;
+  /** Post into a thread. Must throw when the post fails. */
+  post(spaceId: string, rootId: string, body: string): Promise<void>;
+  alert(a: { level: "high"; title: string; body: string }): Promise<unknown>;
+  isPrivate(spaceId: string): Promise<boolean>;
+}
+
+const rows = (sql: AttemptSql, q: string, ...b: unknown[]) => sql.exec(q, ...b).toArray();
+
+export async function followupCommand(host: FollowHost, kind: "check" | "list" | "cancel", text: string, spaceId: string, rootId: string, who: Who, now = Date.now()): Promise<string> {
+  const sql = host.sql;
+  ensureFollowups(sql);
+  if (!spaceId || !rootId) return "A follow-up belongs to a thread. Say it in the thread it is about.";
+  if (kind === "list") {
+    const list = rows(sql, "SELECT id, note, due_at, owner_name, is_agent, state, tries FROM followups WHERE space_id = ? AND root_id = ? AND state IN ('open','sending') ORDER BY due_at, id", spaceId, rootId);
+    if (!list.length) return "No open follow-ups in this thread.";
+    return ["Open follow-ups in this thread:", ...list.map((r, i) => `${i + 1}. ${centralText(Number(r.due_at))} · ${plainName(r.owner_name)}${Number(r.is_agent) ? " (agent)" : ""}: ${String(r.note)}${Number(r.tries) ? ` (tried ${Number(r.tries)} times)` : ""}`)].join("\n");
+  }
+  if (kind === "cancel") {
+    const n = Number(String(text ?? "").trim());
+    const list = rows(sql, "SELECT id, owner_id, note FROM followups WHERE space_id = ? AND root_id = ? AND state IN ('open','sending') ORDER BY due_at, id", spaceId, rootId);
+    if (!Number.isInteger(n) || n < 1 || n > list.length) return `No follow-up ${plainNote(text)} in this thread. Say "follow-ups" to see the numbers.`;
+    const r = list[n - 1]!;
+    if (String(r.owner_id) !== who.id && !who.admin) return "Only the person or agent who set this follow-up, or an admin, can cancel it.";
+    sql.exec("UPDATE followups SET state = 'cancelled' WHERE id = ? AND state IN ('open','sending')", r.id);
+    return `Cancelled follow-up ${n}: ${String(r.note)}`;
+  }
+  // The colon inside "at 9:30" belongs to the time, so a time is taken whole before the note's own colon is looked for.
+  const m = String(text ?? "").match(/^\s*(.+?(?:\s+at\s+\d{1,2}:\d{2}(?:\s*[ap]m)?)?)\s*:\s*([\s\S]+)$/i);
+  if (!m) return `Say "check back <when>: <note>". ${FORMS}`;
+  const due = parseWhen(m[1], now);
+  if (due === null) return `I don't know the time "${plainNote(m[1]).slice(0, 60)}". ${FORMS}`;
+  const note = plainNote(m[2]);
+  if (!note) return `Say "check back <when>: <note>". ${FORMS}`;
+  if (due <= now) return `That time has passed (${centralText(due)}). ${FORMS}`;
+  if (due > now + AHEAD_MAX_MS) return `That is more than 90 days ahead (${centralText(due)}). Follow-ups go at most 90 days ahead.`;
+  const open = Number(rows(sql, "SELECT COUNT(*) AS n FROM followups WHERE owner_id = ? AND state IN ('open','sending')", who.id)[0]?.n ?? 0);
+  if (open >= OPEN_MAX) return `You already have ${OPEN_MAX} open follow-ups. Cancel one before adding another.`;
+  const priv = await host.isPrivate(spaceId).catch(() => true);
+  sql.exec("INSERT INTO followups (space_id, root_id, owner_id, owner_name, is_agent, private, note, due_at, created_at) VALUES (?,?,?,?,?,?,?,?,?)", spaceId, rootId, who.id, plainName(who.name), who.agent ? 1 : 0, priv ? 1 : 0, note, due, now);
+  return `⏰ I'll check back here ${centralText(due)}: ${note}`;
+}
+
+/** For `status`: how many wait and when the next one goes. A count only, so nothing from a private Space shows. */
+export function followupLine(sql: AttemptSql): string {
+  try {
+    const r = rows(sql, "SELECT COUNT(*) AS n FROM followups WHERE state IN ('open','sending')")[0];
+    return Number(r?.n) ? `Follow-ups waiting: ${Number(r!.n)}.` : "";
+  } catch { return ""; }
+}
+
+export function followupMessage(r: Record<string, unknown>): string {
+  const who = plainName(r.owner_name) + (Number(r.is_agent) ? " (agent)" : "");
+  return [`⏰ Check back: ${String(r.note)}`, `Set by ${who} for ${centralText(Number(r.due_at))}.${Number(r.late) ? " Sent late." : ""}`].join("\n");
+}
+
+/**
+ * Send every follow-up whose time has come. Marked 'sending' before the post. One still marked when this starts was cut off
+ * by a restart, or its answer was lost: the thread is read before it goes again, so it is neither posted twice nor dropped.
+ * While paused nothing is sent; afterwards it goes out marked late. Five failed tries, then one alert.
+ */
+export async function deliverFollowups(host: FollowHost, now = Date.now()): Promise<void> {
+  if (busy.has(host.sql)) return; // one run at a time, or a post under way would look like one that was cut off
+  busy.add(host.sql);
+  try { await deliver(host, now); } finally { busy.delete(host.sql); }
+}
+const busy = new WeakSet<object>();
+
+async function deliver(host: FollowHost, now: number): Promise<void> {
+  const sql = host.sql;
+  try { ensureFollowups(sql); } catch { return; }
+  if (await host.paused()) {
+    try { sql.exec("UPDATE followups SET late = 1 WHERE state = 'open' AND due_at <= ?", now); } catch { /* none */ }
+    return;
+  }
+  try {
+    for (const r of rows(sql, "SELECT * FROM followups WHERE state = 'sending' LIMIT 50")) {
+      const there = await host.seen(String(r.space_id), String(r.root_id), followupMessage(r)).catch(() => null);
+      if (there !== null) sql.exec("UPDATE followups SET state = ? WHERE id = ?", there ? "sent" : "open", Number(r.id));
+    }
+  } catch { return; }
+  let due: Array<Record<string, unknown>> = [];
+  try { due = rows(sql, "SELECT * FROM followups WHERE state = 'open' AND due_at <= ? ORDER BY due_at, id LIMIT 50", now); } catch { return; }
+  for (const r of due) {
+    const id = Number(r.id);
+    sql.exec("UPDATE followups SET state = 'sending', tries = tries + 1 WHERE id = ? AND state = 'open'", id);
+    const cur = rows(sql, "SELECT state, tries FROM followups WHERE id = ?", id)[0];
+    if (!cur || cur.state !== "sending") continue;
+    try {
+      await host.post(String(r.space_id), String(r.root_id), followupMessage(r));
+      sql.exec("UPDATE followups SET state = 'sent' WHERE id = ?", id);
+    } catch {
+      const tries = Number(cur.tries);
+      if (tries >= TRIES_MAX) {
+        sql.exec("UPDATE followups SET state = 'failed' WHERE id = ?", id);
+        if (!Number(rows(sql, "SELECT alerted FROM followups WHERE id = ?", id)[0]?.alerted)) {
+          sql.exec("UPDATE followups SET alerted = 1 WHERE id = ?", id);
+          const body = Number(r.private) ? "A follow-up in a private Space could not be posted after 5 tries." : `Follow-up ${id} could not be posted after 5 tries.`;
+          await host.alert({ level: "high", title: "A follow-up could not be posted", body }).catch(() => null);
+        }
+      } // else it stays 'sending': the next tick reads the thread first, because a lost answer can hide a post that worked
+    }
+  }
+}
+HARBOR_EOF
+
+cat > src/guard.ts <<'HARBOR_EOF'
+// Check-file guard (runway 73 and 186): says when a pull request changes the checks that judge it.
+//
+// It runs in Harbor, from the deployed copy of main, so a pull request can't edit its judge. It started as a GitHub workflow on
+// `pull_request_target`, which GitHub now switches off for public repos; Harbor hears about every pull request anyway. It reads
+// the list of changed files and runs none of the code. It adds the label `touches-checks` and one comment. It blocks nothing
+// and approves nothing: a person reads those files first and merges.
+
+export interface PullFile { filename: string; previous_filename?: string; status?: string; changes?: number; patch?: string }
+export interface Finding { file: string; why: string }
+
+export const LABEL = "touches-checks";
+export const MARK = "<!-- harbor-check-guard -->";
+
+/** Files that decide what may pass, merge, deploy or be approved. First match wins; the words go in the comment. */
+export const GUARDED: [RegExp, string][] = [
+  [/^\.github\//, "workflows: they check, merge and deploy"],
+  [/^scripts\/(check-embeds|dispatch|risk-label)\.mjs$/, "scripts that judge a change"],
+  [/(^|\/)command-gate[\w.-]*\.(mjs|js|json)$|(^|\/)\.claude\/(settings[\w.-]*\.json$|hooks\/)/, "the command gate"],
+  [/^src\/(guard|admission|merge|spec|tool-gate|provider-rules|door|tenant|loop-guard|contract)\.ts$/, "rules in code for approving, merging and reaching tools"],
+  [/^harbor\.config\.env$/, "who may merge, approve and resume"],
+  [/(^|\/)(package\.json|tsconfig\.json)$/, "what `npm test` and the typecheck run"],
+];
+/** The rule files grow with most changes, so only a line taken out or reworded counts. */
+const RULES = /^(AGENTS|CLAUDE|DESIGN)\.md$/;
+const TEST = /(^|\/)(test|tests|__tests__)\/|\.test\.[cm]?[jt]sx?$/;
+const SKIP = /^[+]\s*(?:(?:test|it|describe)\.(?:skip|todo|only)\b|(?:xit|xtest|xdescribe)\b)|^\+.*\{\s*(?:skip|todo)\s*:/m;
+
+/** What a reader should look at first: guarded files, and tests that lost checks. New tests alone are never a finding. */
+export function findings(files: PullFile[] | null | undefined): Finding[] {
+  const out: Finding[] = [];
+  for (const f of files ?? []) {
+    const names = [f.filename, f.previous_filename].filter((n): n is string => !!n);
+    const hit = GUARDED.find(([re]) => names.some((n) => re.test(n)));
+    if (hit) { out.push({ file: f.filename, why: hit[1] }); continue; }
+    if (names.some((n) => RULES.test(n))) { const gone = (f.patch ?? "").match(/^-(?!--\s).*\S/gm)?.length ?? 0; if (gone || !f.patch) out.push({ file: f.filename, why: gone ? `${gone} rule ${gone === 1 ? "line" : "lines"} removed or reworded` : "too long to read here" }); continue; }
+    if (!names.some((n) => TEST.test(n))) continue;
+    const patch = f.patch ?? "";
+    const lost = (patch.match(/^-.*\bassert\b|^-.*\bexpect\(/gm) ?? []).length, won = (patch.match(/^\+.*\bassert\b|^\+.*\bexpect\(/gm) ?? []).length;
+    if (f.status === "removed") out.push({ file: f.filename, why: "a test file is deleted" });
+    else if (f.status === "renamed" && !TEST.test(f.filename)) out.push({ file: f.filename, why: "a test file no longer runs as a test" });
+    else if (SKIP.test(patch)) out.push({ file: f.filename, why: "a test is skipped, or only one is run" });
+    else if (lost > won) out.push({ file: f.filename, why: `${lost} checks removed, ${won} added` });
+    else if (lost > 0) out.push({ file: f.filename, why: `${lost} existing ${lost === 1 ? "check" : "checks"} changed` });
+    else if (!f.patch && (f.changes ?? 0) > 0) out.push({ file: f.filename, why: "too long to read here" });
+  }
+  return out;
+}
+const safe = (s: unknown) => String(s).replace(/[`\r\n<>@|]/g, "");
+export function comment(list: Finding[], cut = false): string {
+  if (!list.length && !cut) return `${MARK}\n✅ This pull request no longer changes any check, gate or existing test.`;
+  const rows = list.slice(0, 20).map((x) => `- \`${safe(x.file)}\`: ${x.why}`);
+  return [MARK, "🧭 **This change touches the checks that judge it.** Read these first:", "", ...rows, ...(list.length > 20 ? [`- and ${list.length - 20} more`] : []), ...(cut ? ["- it changes too many files to list them all here"] : []), "", "Nothing is blocked. A green check means less here, because the change can alter what is checked. A person decides."].join("\n");
+}
+HARBOR_EOF
+
+cat > src/scoreboard.ts <<'HARBOR_EOF'
+// Scoreboard (runway 57, part 2, #286): what each engine merged, reworked and dropped, from what Harbor already stores.
+//
+// Rows come from the attempt log (src/attempts.ts), the miss log (src/misses.ts) and the pulls table. The counting is
+// src/router.ts's (addResult, scoreboard): one task, one result. merged = merged as returned; reworked = merged after a
+// fix; dropped = never merged, a failed build that never merged included. The last 28 days only, by the task's final
+// outcome. A task whose engine is not on record is "not recorded", never guessed. Numbers and engine names only: no
+// titles and no words from any card. It changes no routing and proposes none. No network, no model, no new table.
+
+import { RESULTS, addResult, scoreboard, type Result, type ScoreRow } from "./router";
+import { SEATED_ENGINES, type EngineId } from "./sprint-autopilot";
+import { trackerId } from "./sprints";
+import type { AttemptSql } from "./attempts";
+
+export const WINDOW_DAYS = 28;
+export const WINDOW_MS = WINDOW_DAYS * 86_400_000;
+export const FEW = 5;
+export const NOT_RECORDED = "not recorded";
+export const EMPTY_LINE = `📊 Scoreboard: no finished tasks in the last ${WINDOW_DAYS} days.`;
+/** Placeholder kind: the stored records do not say a task's kind, so every row carries one kind and the table is per engine. */
+const KIND = "code" as const;
+const SKEW_MS = 60_000;
+const SEATED = new Set<string>(SEATED_ENGINES.map((s) => s.id));
+
+type What = "merged" | "closed" | "failed" | "blocked" | "reworked" | "dropped";
+interface Event { at: number; engine: string | null; what: What }
+interface Task { events: Event[]; mergedPull: number | null; openPull: boolean; closedPull: number | null }
+export interface EngineScore { engine: string; merged: number; reworked: number; dropped: number; total: number }
+
+const read = (sql: AttemptSql, q: string): Array<Record<string, unknown>> => { try { return sql.exec(q).toArray(); } catch { return []; } };
+const lc = (s: unknown) => String(s ?? "").toLowerCase();
+const ms = (v: unknown) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : 0; };
+
+/** An engine name as stored, tidied to a short token; null when the record does not name one. */
+export function engineOf(s: unknown): string | null {
+  const t = lc(s).replace(/[^a-z0-9_-]+/g, "").slice(0, 24);
+  return !t || t === "unknown" || t === "spec" ? null : t;
+}
+
+/** Every finished task in the window, one entry each: its engine (null = not recorded) and its one result. */
+export function finishedTasks(sql: AttemptSql, now = Date.now()): Array<{ taskId: string; engine: string | null; result: Result; at: number }> {
+  const parent = new Map<string, string>();
+  const find = (k: string): string => {
+    if (!parent.has(k)) parent.set(k, k);
+    let r = k;
+    while (parent.get(r) !== r) r = parent.get(r)!;
+    let c = k;
+    while (parent.get(c) !== r) { const n = parent.get(c)!; parent.set(c, r); c = n; }
+    return r;
+  };
+  const join = (a: string, b: string) => { const ra = find(a), rb = find(b); if (ra !== rb) parent.set(ra, rb); };
+
+  const pulls = read(sql, "SELECT repo, pr, item_id, state, updated_at FROM pulls");
+  const attempts = read(sql, "SELECT key, repo, issue, agent, at, outcome FROM attempts");
+  const misses = read(sql, "SELECT key, at, repo, ref, kind, agent, item_id FROM misses");
+  const items = read(sql, "SELECT id, issue, issue_repo FROM items WHERE issue IS NOT NULL");
+
+  const issueOfItem = new Map<string, string>();
+  const itemOfTracker = new Map<string, string>();
+  for (const i of items) {
+    const id = String(i.id), issue = Number(i.issue);
+    if (!id || !Number.isInteger(issue) || issue <= 0) continue;
+    issueOfItem.set(id, `${lc(i.issue_repo)}#${issue}`);
+    itemOfTracker.set(trackerId(id), id);
+  }
+  const itemKey = (id: string) => issueOfItem.get(id) ?? `item:${id}`;
+  const prKey = (repo: unknown, pr: unknown) => `pr:${lc(repo)}#${Number(pr)}`;
+  const issueKey = (repo: unknown, issue: unknown) => `${lc(repo)}#${Number(issue)}`;
+
+  for (const p of pulls) if (p.item_id) join(prKey(p.repo, p.pr), itemKey(String(p.item_id)));
+  for (const a of attempts) {
+    const m = lc(a.key).match(/^pr:(.+)#(\d+)$/);
+    if (m) join(issueKey(a.repo, a.issue), `pr:${m[1]}#${Number(m[2])}`);
+    else find(issueKey(a.repo, a.issue));
+  }
+  const missTask = (m: Record<string, unknown>): string | null => {
+    const key = lc(m.key);
+    let d = key.match(/^dropped:(.+)#(\d+)$/);
+    if (d) return `pr:${d[1]}#${Number(d[2])}`;
+    d = key.match(/^failed:(.+)#(\d+):/);
+    if (d) return `${d[1]}#${Number(d[2])}`;
+    if (m.item_id) return itemKey(String(m.item_id));
+    const c = String(m.ref ?? "").toUpperCase().match(/H-[0-9A-HJKMNP-TV-Z]{6}/);
+    const id = c ? itemOfTracker.get(c[0]!) : undefined;
+    if (id) return itemKey(id);
+    d = String(m.ref ?? "").match(/^#(\d+)$/);
+    return d ? issueKey(m.repo, d[1]) : null;
+  };
+  for (const m of misses) { const k = missTask(m); if (k) find(k); }
+
+  const tasks = new Map<string, Task>();
+  const task = (k: string): Task => {
+    const r = find(k);
+    let t = tasks.get(r);
+    if (!t) { t = { events: [], mergedPull: null, openPull: false, closedPull: null }; tasks.set(r, t); }
+    return t;
+  };
+  for (const p of pulls) {
+    const t = task(prKey(p.repo, p.pr));
+    if (p.state === "merged") t.mergedPull = Math.max(t.mergedPull ?? 0, ms(p.updated_at));
+    else if (p.state === "closed") t.closedPull = Math.max(t.closedPull ?? 0, ms(p.updated_at));
+    else t.openPull = true;
+  }
+  for (const a of attempts) {
+    const at = ms(a.at);
+    if (!at) continue;
+    const what: What = a.outcome === "worked" ? "merged" : a.outcome === "failed" ? (lc(a.key).startsWith("pr:") ? "closed" : "failed") : "blocked";
+    task(issueKey(a.repo, a.issue)).events.push({ at, engine: engineOf(a.agent), what });
+  }
+  for (const m of misses) {
+    const k = missTask(m), kind = String(m.kind), at = ms(m.at);
+    if (!k || !at || (kind !== "reworked" && kind !== "dropped" && kind !== "failed")) continue;
+    task(k).events.push({ at, engine: engineOf(m.agent), what: kind });
+  }
+
+  const out: Array<{ taskId: string; engine: string | null; result: Result; at: number }> = [];
+  const from = now - WINDOW_MS, to = now + SKEW_MS;
+  for (const [root, t] of tasks) {
+    const ev = t.events.sort((a, b) => a.at - b.at);
+    const mergedEv = ev.filter((e) => e.what === "merged");
+    const merged = mergedEv.length > 0 || t.mergedPull !== null;
+    const fixed = ev.some((e) => e.what === "reworked");
+    const ends = ev.filter((e) => e.what === "closed" || e.what === "failed" || e.what === "dropped");
+    const settled = ends.length > 0 || t.closedPull !== null;
+    let result: Result, at: number, engine: string | null;
+    if (merged) {
+      result = fixed ? "reworked" : "merged";
+      const last = mergedEv[mergedEv.length - 1];
+      at = last ? last.at : t.mergedPull ?? 0;
+      engine = last?.engine ?? [...ev].reverse().find((e) => e.engine && e.what !== "reworked")?.engine ?? null;
+    } else if (settled) {
+      result = "dropped";
+      const last = ends[ends.length - 1];
+      at = Math.max(last?.at ?? 0, t.closedPull ?? 0);
+      engine = [...ends].reverse().find((e) => e.engine)?.engine ?? [...ev].reverse().find((e) => e.engine && e.what !== "reworked")?.engine ?? null;
+    } else continue; // still open, or only blocked: no final outcome yet
+    if (!at || at < from || at > to) continue;
+    out.push({ taskId: root, engine, result, at });
+  }
+  return out;
+}
+
+/** Per engine, counted by src/router.ts for the seated engines; "not recorded" and other named engines beside them. */
+export function engineScores(sql: AttemptSql, now = Date.now()): EngineScore[] {
+  let rows: ScoreRow[] = [];
+  const other = new Map<string, Result[]>();
+  for (const t of finishedTasks(sql, now)) {
+    if (t.engine && SEATED.has(t.engine)) {
+      rows = addResult(rows, { taskId: t.taskId, engine: t.engine as EngineId, kind: KIND, result: t.result, at: new Date(t.at).toISOString() });
+    } else {
+      const name = t.engine ?? NOT_RECORDED;
+      other.set(name, [...(other.get(name) ?? []), t.result]);
+    }
+  }
+  const byEngine = new Map<string, EngineScore>();
+  for (const s of scoreboard(rows)) {
+    const e = byEngine.get(s.engine) ?? { engine: s.engine, merged: 0, reworked: 0, dropped: 0, total: 0 };
+    e.merged += s.merged; e.reworked += s.reworked; e.dropped += s.dropped; e.total += s.total;
+    byEngine.set(s.engine, e);
+  }
+  for (const [engine, list] of other) {
+    const n = (r: Result) => list.filter((x) => x === r).length;
+    byEngine.set(engine, { engine, merged: n(RESULTS[0]), reworked: n(RESULTS[1]), dropped: n(RESULTS[2]), total: list.length });
+  }
+  return [...byEngine.values()].sort((a, b) => b.total - a.total || (a.engine === NOT_RECORDED ? 1 : b.engine === NOT_RECORDED ? -1 : a.engine.localeCompare(b.engine)));
+}
+
+/** `@LLD Agent scoreboard`: one short table that fits a phone, most work first. */
+export function scoreboardText(sql: AttemptSql, now = Date.now()): string {
+  const list = engineScores(sql, now);
+  if (!list.length) return EMPTY_LINE;
+  const lines = list.map((e) => {
+    const head = `${e.engine} · ${e.total} task${e.total === 1 ? "" : "s"}`;
+    if (e.total < FEW) return `${head} · too few to judge`;
+    return [head, `  merged ${e.merged}/${e.total} · reworked ${e.reworked}/${e.total}`, `  dropped ${e.dropped}/${e.total}`].join("\n");
+  });
+  return [`📊 Scoreboard, last ${WINDOW_DAYS} days (records only)`, ...lines].join("\n");
+}
+HARBOR_EOF
+
 cat > src/later.ts <<'HARBOR_EOF'
 /**
  * Later and quiet hours (runway 306 / 649X). A snooze is one person's own: it never hides a card from anyone else, and it decides
@@ -11969,6 +12744,24 @@ export function agentOfPull(ref: unknown, labels: string[] = []): string {
   if (b) return b[1]!;
   const e = labels.map((l) => String(l).toLowerCase()).find((l) => l.startsWith("engine:"));
   return e ? agentName(e.slice(7)) : "claude";
+}
+
+/**
+ * Who really built it. Grok and Gemini hand in patches and Claude's builder opens the pull request, so the branch says
+ * "claude" for all three. The engine label on an issue the pull request closes is the record of who did the work.
+ */
+export function engineOfIssues(issues: Array<{ labels?: unknown } | null | undefined>): string | null {
+  for (const i of issues) {
+    const e = (Array.isArray(i?.labels) ? i.labels : []).map((l: any) => String(l?.name ?? l).toLowerCase()).find((l) => /^engine:[a-z]/.test(l));
+    if (e) return agentName(e.slice(7));
+  }
+  return null;
+}
+/** Every issue a pull request says it closes, in order, once each. */
+export const closedIssues = (body: unknown): number[] => [...new Set([...String(body ?? "").matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)/gi)].map((x) => Number(x[1])))].slice(0, 4);
+/** Put the right name on a try that is already logged. */
+export function creditAttempt(sql: AttemptSql, key: string, agent: string): void {
+  try { sql.exec("UPDATE attempts SET agent = ? WHERE key = ?", agentName(agent), key); } catch { /* the log is never worth an error */ }
 }
 
 export function ensureAttempts(sql: AttemptSql): void {
