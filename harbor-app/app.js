@@ -193,15 +193,31 @@ export function buildHref(x) {
 /** The meta line on a build card. Only what Harbor knows; nothing invented. */
 export function buildMeta(x, col) {
   const repo = (x.repo || "").split("/").pop();
+  const stage = x.stage && typeof x.stage === "object"
+    ? (typeof x.stage.label === "string" && x.stage.label.trim() ? x.stage : { kind: "unknown", label: "stage unknown" })
+    : null;
+  const clip = (s) => {
+    let out = "";
+    for (const ch of s) { if (out.length + ch.length > 200) break; out += ch; }
+    return out.trimEnd();
+  };
+  const bkText = (bk) => (bk.private
+    ? "builder stopped: blocked · open its Space"
+    : "question" in bk
+      ? (typeof bk.question === "string" && bk.question.trim() ? clip(bk.question.trim()) : "No question written")
+      : blockedLine(bk));
   return [
     x.id,
     x.lane ? `${x.lane} lane` : "",
     repo,
     x.pull ? `PR #${x.pull.pr}` : "",
+    col === "review" && stage ? stage.label : "",
+    col === "review" && stage?.kind === "blocked" ? bkText(stage.private ? stage : { ...stage, question: stage.question ?? null }) : "",
+    (col === "review" || col === "shipped") && stage?.kind === "done" && stage.mergedBy ? `merged by ${stage.mergedBy}` : "",
     col === "review" && x.pull?.checks ? CHECK[x.pull.checks] || x.pull.checks : "",
     col === "onDeck" ? (x.waiting === "lane" ? "waiting for a lane" : "dispatching") : "",
     col === "building" && x.failed ? failLine(x.failed) : "",
-    col === "building" && !x.failed && x.blocked ? blockedLine(x.blocked) : "",
+    col === "building" && !x.failed && x.blocked ? bkText(x.blocked) : "",
     col === "shipped" && x.pull?.at ? `merged ${ago(x.pull.at)}` : "",
   ];
 }
@@ -250,7 +266,11 @@ function renderBuilds(d, { stale = false } = {}) {
     for (const x of items) {
       const f = col === "building" && x.failed;
       const bk = col === "building" && !f && x.blocked;
-      row(list, { href: f ? x.failed.job || x.issue || buildHref(x) : bk ? x.issue || buildHref(x) : buildHref(x), tag: f ? "Failed" : bk ? "Needs you" : x.priority || "Card", tagClass: f ? "fail" : bk ? "blocked" : col === "shipped" ? "merged" : x.priority, title: x.title || "(untitled)", meta: buildMeta(x, col), chat: chatHref(x.link) });
+      const st = col === "review" && x.stage && typeof x.stage === "object"
+        ? (typeof x.stage.label === "string" && x.stage.label.trim() ? x.stage : { kind: "unknown", label: "stage unknown" })
+        : null;
+      const stClass = st ? ({ working: "closed", watching: "open", ready: "merged", blocked: "blocked", done: "merged", unknown: "closed" }[st.kind] ?? "closed") : "";
+      row(list, { href: f ? x.failed.job || x.issue || buildHref(x) : bk ? x.issue || buildHref(x) : buildHref(x), tag: f ? "Failed" : bk ? "Needs you" : st ? st.label : x.priority || "Card", tagClass: f ? "fail" : bk ? "blocked" : st ? stClass : col === "shipped" ? "merged" : x.priority, title: x.title || "(untitled)", meta: buildMeta(x, col), chat: chatHref(x.link) });
       list.lastElementChild.firstElementChild.classList.add(`s-${col}`);
     }
     // Without PR access Harbor can't see open PRs: say so instead of a cheerful "nothing waiting" (8 Nov).
