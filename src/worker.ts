@@ -284,6 +284,7 @@ const worker = {
     if (url.pathname === LATER_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return laterRoute(request, env, url);
     }
+    if (url.pathname === IDEA_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) return ideaRoute(request, env, url);
     if (url.pathname === BUTTONS_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return buttonsRoute(request, env, url);
     }
@@ -520,6 +521,17 @@ async function buttonsRoute(request: Request, env: Env, url: URL): Promise<Respo
   const message = await (async () => (await intakeOf(env).reopenButtons(id)) as object | null)().catch(() => undefined);
   if (message === undefined) return p.say(502, { error: "Harbor couldn't bring the buttons back." });
   return message ? p.say(200, { message }) : p.say(404, { error: "It isn't waiting any more." });
+}
+
+const IDEA_PATH = "/api/v1/idea";
+/** POST /api/v1/idea {text, repo}: an idea with its repo picked (65). People only. It drafts a spec; approving it stays a separate tap. */
+async function ideaRoute(request: Request, env: Env, url: URL): Promise<Response> {
+  const p = await personPost(request, env, url);
+  if (p instanceof Response) return p;
+  const { text, repo } = p.body ?? {};
+  if (typeof text !== "string" || !text.trim() || typeof repo !== "string") return p.say(400, { error: "send {text, repo}. A text is at most 5,000 letters." });
+  const r = await (async () => (await intakeOf(env).saveIdea(text, repo, p.member.displayName ?? "someone")) as { status: number; ok: boolean; text: string; link?: string })().catch(() => null);
+  return r ? p.say(r.status, r) : p.say(502, { error: "Harbor couldn't save that. Your text is still here." });
 }
 
 const LATER_PATH = "/api/v1/decide/later";

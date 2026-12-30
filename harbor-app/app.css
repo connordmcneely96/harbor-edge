@@ -550,3 +550,4 @@ html[data-way="forward"]{--from:28px;--to:-28px}html[data-way="back"]{--from:-28
   @starting-style{.sheet[open]{opacity:0;translate:0 16px}}
 }
 @media (prefers-reduced-motion:reduce){.station-live{animation:none}.switch::before,.switch::after,.deck-btn{transition:none}.deck-btn:active{transform:none}}
+.compose .chips[hidden]{display:none}

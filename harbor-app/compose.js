@@ -18,7 +18,7 @@ export function placeFor(kind, spaces) {
   return kind === "idea" ? find("inbox") ?? null : find("team") ?? null;
 }
 
-export function createCompose({ api, apex, sheet }) {
+export function createCompose({ api, apex, sheet, repos = () => [] }) {
   const call = (path, init) => rowboatFetch({ api, apex }, path, init);
   let known = null;
   async function people() {
@@ -30,20 +30,24 @@ export function createCompose({ api, apex, sheet }) {
   return {
     async open(text = "", name = "") { // name: the agent to ask, when a person tapped one
       let draft = ""; try { draft = localStorage.getItem(DRAFT) ?? ""; } catch { /* storage off */ }
-      const box = el("form", "compose"), area = el("textarea"), kinds = el("div", "chips"), say = el("p", "hint"), send = el("button", "btn-signal", "Save the idea");
+      const box = el("form", "compose"), area = el("textarea"), kinds = el("div", "chips"), where = el("div", "chips"), say = el("p", "hint"), send = el("button", "btn-signal", "Save the idea");
       area.rows = 5; area.maxLength = 8000; area.placeholder = "An idea, a link, a question…"; area.setAttribute("aria-label", "What is it?"); area.value = text ? [draft, text].filter(Boolean).join("\n\n") : draft;
-      send.type = "submit"; say.setAttribute("role", "status"); kinds.setAttribute("role", "group"); kinds.setAttribute("aria-label", "What should happen with it");
-      let to = null, info = null, busy = false;
+      send.type = "submit"; say.setAttribute("role", "status"); kinds.setAttribute("role", "group"); kinds.setAttribute("aria-label", "What should happen with it"); where.setAttribute("role", "group"); where.setAttribute("aria-label", "Where to build it");
+      let to = null, info = null, busy = false, repo = null; // repo: null is "decide later"
       const chip = (label, who) => { const b = el("button", "chip", label); b.type = "button"; b.setAttribute("aria-pressed", String(to === who)); b.addEventListener("click", () => { to = who; draw(); }); return b; };
       const draw = () => {
         kinds.replaceChildren(chip("Save as an idea", null), ...(info?.agents ?? []).map((a) => chip(`Ask ${a.displayName}`, a.id)));
-        send.textContent = to ? "Send" : "Save the idea"; send.disabled = busy || !info || !area.value.trim();
-        say.textContent = !info ? "Finding your team…" : to ? "Posts in #team, so everyone sees the answer." : "Goes to #inbox. The next intake turns it into a card if it is worth building.";
+        const list = to ? [] : repos();
+        where.hidden = !list.length;
+        where.replaceChildren(...[null, ...list].map((r) => { const b = el("button", "chip", r ? `Build in ${r.name}` : "Decide later"); b.type = "button"; b.setAttribute("aria-pressed", String((repo?.id ?? null) === (r?.id ?? null))); b.addEventListener("click", () => { repo = r; draw(); }); return b; }));
+        send.textContent = to ? "Send" : repo ? "Write the spec" : "Save the idea"; send.disabled = busy || !info || !area.value.trim();
+        say.textContent = !info ? "Finding your team…" : to ? "Posts in #team, so everyone sees the answer." : repo ? `Harbor writes a spec in #team now. Nothing is built until someone approves it.${repo.open === false ? "" : " That repo is public, so an approved spec is too."}` : "Goes to #inbox. The next intake turns it into a card if it is worth building.";
       };
       const keep = () => { try { if (area.value.trim()) localStorage.setItem(DRAFT, area.value); else localStorage.removeItem(DRAFT); } catch { /* fine */ } };
       area.addEventListener("input", () => { keep(); draw(); });
       box.addEventListener("submit", async (e) => {
         e.preventDefault(); if (busy || !area.value.trim()) return;
+        if (!to && repo) return aim();
         const place = placeFor(to ? "ask" : "idea", info?.spaces), who = info.agents.find((a) => a.id === to);
         if (!place) { say.textContent = `There is no ${to ? "#team" : "#inbox"} space you can post in.`; return; }
         busy = true; draw();
@@ -56,7 +60,16 @@ export function createCompose({ api, apex, sheet }) {
         buzz(12); sheet.close();
         toast(who ? `Sent to ${who.displayName}.` : "Saved for the intake.", root ? { label: "Open", for: 6000, run: () => { location.hash = `#/chat/${place.id}/${root}`; } } : undefined);
       });
-      box.append(area, kinds, say, send); draw();
+      async function aim() {
+        busy = true; draw();
+        const r = await fetch(`${api}/api/v1/idea`, { method: "POST", credentials: "include", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: area.value, repo: repo.id }) }).catch(() => null), a = await r?.json().catch(() => null);
+        busy = false;
+        if (!r?.ok) { draw(); say.textContent = a?.text ?? a?.error ?? (r ? `Not saved (HTTP ${r.status}). Your text is still here.` : "Not saved: no connection. Your text is still here."); return; }
+        try { localStorage.removeItem(DRAFT); } catch { /* fine */ }
+        buzz(12); sheet.close();
+        toast(a.text ?? "Writing the spec.", a.link ? { label: "Open", for: 6000, run: () => { location.hash = a.link; } } : undefined);
+      }
+      box.append(area, kinds, where, say, send); draw();
       sheet.open("New", box); area.focus();
       info = await people(); if (!info) { say.textContent = "Can't read your team. Check the connection, or sign in through Rowboat."; return; }
       if (name) { to = info.agents.find((a) => new RegExp(`\\b${name}\\b`, "i").test(a.displayName))?.id ?? null; draw(); if (!to) say.textContent = `${name} isn't a member of your team yet. Add it under Agents.`; return; }

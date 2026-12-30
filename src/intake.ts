@@ -116,11 +116,13 @@ const X_SCOPES = "tweet.read users.read bookmark.read offline.access";
 /** Pinned scoring rule. Change the weights or thresholds → bump this, and re-check against labelled examples. */
 export const SCORE_VERSION = "intake-score-v1";
 
-type Source = "youtube" | "x" | "web";
+type Source = "youtube" | "x" | "web" | "idea"; // idea: a person's own words, no link behind them
 type Lane = "engine" | "ui";
 type Effort = "S" | "M" | "L";
 /** privateSpace: captured in someone's own space (PRIVATE_SPACES) — its card goes back there and nowhere shared (635B). */
-type Candidate = { id: string; source: Source; url: string; title: string; author: string; text: string; note?: string; /** the page hid an order to bots where people do not see it (95) */ hidden?: boolean; privateSpace?: string; by?: string; facts?: SourceFacts | null };
+type Candidate = {
+  /** Times the model failed on it. */
+  tries?: number; id: string; source: Source; url: string; title: string; author: string; text: string; note?: string; /** the page hid an order to bots where people do not see it (95) */ hidden?: boolean; privateSpace?: string; by?: string; facts?: SourceFacts | null };
 type Session = { id: string; builds: string; proof: string; nodes: string[] };
 type Plan = { sessions: Session[]; landed: Set<string>; current: string | null; nodes: Map<string, string>; reuse: Map<string, string>; team: string };
 
@@ -315,7 +317,9 @@ const esc = (s: string) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace
 /** Real content: text minus links and whitespace. */
 export const substance = (t: string) => (t ?? "").replace(/https?:\/\/\S+/g, " ").replace(/\s+/g, " ").trim();
 /** Too little to judge, and no note from the person who saved it. YouTube is exempt (Gemini watches the video). */
-export const isThin = (c: { source: string; text: string; note?: string }) => c.source !== "youtube" && substance(c.text).length < 140 && substance(c.note ?? "").length < 15;
+export const isThin = (c: { source: string; text: string; note?: string }) => c.source !== "youtube" && (c.source === "idea" ? substance(c.text).length < IDEA_MIN : substance(c.text).length < 140 && substance(c.note ?? "").length < 15);
+/** Shorter than this is a "thanks" or an "ok", not an idea. */
+export const IDEA_MIN = 15;
 
 /**
  * 631A: how much of the source the card was built from, shown on every card and in knowledge/.
@@ -369,10 +373,11 @@ export function summarizeRun(log: string[], seconds: number, team = "team"): str
   return [`🧾 Intake run finished in ${seconds}s. ${head.join(" · ")}.`, why ? `(${why})` : "", details.length ? `Details:\n${details.join("\n")}` : ""].filter(Boolean).join("\n");
 }
 
-export type ReadLevel = "video" | "page" | "post" | "note-only" | "blocked";
+export type ReadLevel = "video" | "page" | "post" | "note-only" | "idea" | "blocked";
 export function readLevel(c: { source: string; text: string; note?: string }): ReadLevel {
   if (c.source === "youtube") return "video";
   if (isThin(c)) return "blocked";
+  if (c.source === "idea") return "idea";
   if (substance(c.text).length < 140) return "note-only";
   return c.source === "x" && !/\n\nLinked page \(/.test(c.text) ? "post" : "page";
 }
@@ -381,16 +386,22 @@ export const READ_LABEL: Record<ReadLevel, string> = {
   page: "📄 page text",
   post: "𝕏 post text",
   "note-only": "📝 your note only — the source couldn't be read",
+  idea: "💡 your own words",
   blocked: "📭 couldn't read",
 };
 const squash = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+/** The first line of an idea, cut at a word. */
+export function ideaTitle(text: string): string {
+  const l = text.split("\n").map((x) => x.trim()).find(Boolean) ?? "Idea";
+  return l.length <= 90 ? l : `${l.slice(0, 88).replace(/\s+\S*$/, "")} …`;
+}
 const localDay = () => new Date().toLocaleDateString("en-CA", { timeZone: "America/Chicago" });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const cell = (s: string) => s.replace(/\|/g, "\\|").replace(/\s*\n\s*/g, " ").trim();
 const list = (v?: string) => (v ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 const clamp01 = (n: unknown) => (typeof n === "number" && Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : 0);
 const PRI_ORDER = { P0: 0, P1: 1, P2: 2, skip: 3 } as const;
-const ICON: Record<Source, string> = { youtube: "▶️", x: "𝕏", web: "🔗" };
+const ICON: Record<Source, string> = { youtube: "▶️", x: "𝕏", web: "🔗", idea: "💡" };
 
 function b64(s: string): string {
   const bytes = new TextEncoder().encode(s);
@@ -945,8 +956,13 @@ export class IntakeBrain extends DurableObject<Env> {
         log.push(`${name} failed: ${String(err).slice(0, 300)}`);
       }
     }
+    // Over the daily cap waits for the next run: the inbox marker has already moved past it, so it would never be seen again.
+    for (const c of (await this.ctx.storage.get<Candidate[]>("intake:left")) ?? []) add(c);
     log.push(`candidates: ${candidates.length}`);
     if (!candidates.length) return;
+    const over = candidates.slice(this.dailyCap());
+    const wait = (list: Candidate[]) => this.ctx.storage.put("intake:left", list.slice(0, 40).map((c) => ({ ...c, text: c.text.slice(0, 2500) })));
+    await wait(over);
 
     const plan = await this.loadPlan().catch((err) => {
       log.push(`plan unavailable, scoring without it: ${String(err).slice(0, 150)}`);
@@ -958,7 +974,8 @@ export class IntakeBrain extends DurableObject<Env> {
     const batch = candidates.slice(0, this.dailyCap());
     const done: { c: Candidate; card: Card; score: Score }[] = [];
     const unreadable: Candidate[] = [];
-    for (const c of batch) {
+    const again: Candidate[] = []; // a model that failed or a spent budget is no reason to lose what a person saved
+    for (const [i, c] of batch.entries()) {
       // Decision guard: a source we couldn't read (only a link, a login wall, an empty page) never becomes a card.
       await this.enrich(c).catch(() => {});
       c.facts = await this.sourceFacts(c).catch(() => null);
@@ -977,10 +994,12 @@ export class IntakeBrain extends DurableObject<Env> {
       } catch (err) {
         if (err instanceof BudgetError) {
           log.push(`stopped: ${err.message}; ${batch.length - done.length} item(s) wait for next week's budget`);
+          again.push(...batch.slice(i));
           break;
         }
         log.push(`analyze ${c.id} failed: ${String(err).slice(0, 200)}`);
-        continue; // retried next run (not marked seen)
+        if ((c.tries ?? 0) < 2) again.push({ ...c, tries: (c.tries ?? 0) + 1 }); // three tries in all
+        continue;
       }
       card.read = readLevel(c); // 631A: from what was actually read, in code
       card.facts = c.facts ?? null; // 638Y
@@ -997,6 +1016,7 @@ export class IntakeBrain extends DurableObject<Env> {
       this.traceEvent(c.id, "card", `${c.source}/${card.proposal_kind}`);
       await sleep(3_000); // stay well inside Gemini's free-tier rate limit
     }
+    if (again.length) await wait([...again, ...over]);
     if (candidates.length > batch.length) log.push(`${candidates.length - batch.length} more wait for the next run`);
     if (unreadable.length) await this.tellUnreadable(unreadable).catch((err) => log.push(`unreadable note failed: ${String(err).slice(0, 120)}`));
     if (unreadable.length) await this.gardenUnreadable(unreadable).catch((err) => log.push(`unreadable log failed: ${String(err).slice(0, 120)}`));
@@ -1102,11 +1122,16 @@ export class IntakeBrain extends DurableObject<Env> {
     const cursorKey = `inbox-cursor:${inbox.id}`;
     const after = (await this.ctx.storage.get<number>(cursorKey)) ?? 0;
     const { messages } = (await this.harbor("GET", `/v1/spaces/${inbox.id}/stream?afterOffset=${after}&limit=100`)) as { messages: Msg[] };
-    let max = after;
+    let max = after, agents: Set<string> | null = null;
     for (const m of messages) {
       max = Math.max(max, m.offset);
       if (m.author.memberId === me || !m.body) continue;
-      await this.addLinks(m.body, add, {});
+      if (await this.addLinks(m.body, add, {})) continue;
+      // An idea in plain words is an idea too. Until 30 Dec 2026 only links were read here, and the rest was lost without a word.
+      if (!agents) agents = await this.agentIds();
+      const text = m.body.replace(/\[@([^\]]+)\]\(#member:[^)]+\)/g, "$1").trim();
+      if (agents.has(m.author.memberId) || /https?:\/\//.test(text) || substance(text).length < IDEA_MIN) continue;
+      add({ id: `idea:${m.id}`, source: "idea", url: this.threadLink(inbox.id, m.id), title: ideaTitle(text), author: "", text: text.slice(0, 8000), note: "" });
     }
     if (max > after) await this.ctx.storage.put(cursorKey, max);
     log.push(`inbox: read ${messages.length} message(s)`);
@@ -2741,6 +2766,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const data = {
       at: new Date().toISOString(),
       paused: paused ? { by: paused.by, at: paused.at } : null,
+      repos: await this.ideaRepos().catch(() => []),
       queue: { cards: n("posted"), specs: n("spec"), queued: n("queued"), source: "Harbor intake" },
       lanes: { ...Object.fromEntries(lanes), limit: this.maxOpenPerLane(), source: "GitHub issues" },
       review: { open: blind.length ? null : Number(q("SELECT COUNT(*) AS n FROM pulls WHERE state = 'open'")[0]?.n ?? 0), mergedToday: allPulls.filter((p) => p.state === "merged" && (p.at ?? 0) > day).length, source: "GitHub pull requests + merges on main" },
@@ -4504,6 +4530,55 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     })) as { message: Msg };
     await this.ctx.storage.put(`specpoll:${message.id}`, { itemId: String(row.id), answers } satisfies SpecPoll);
     return message;
+  }
+
+  /**
+   * An idea typed in the app with a repo picked (runway 65): Harbor posts it in #team and drafts its spec at once. That is all it
+   * starts: the spec waits for an approval like any other. The same words for the same repo within ten minutes are one idea.
+   */
+  async saveIdea(text: string, repoName: string, who: string): Promise<{ status: number; ok: boolean; text: string; link?: string }> {
+    const words = text.replace(/\[@([^\]]+)\]\(#member:[^)]+\)/g, "$1").trim().slice(0, 8000);
+    if (!/https?:\/\//.test(words) && substance(words).length < IDEA_MIN) return { status: 400, ok: false, text: "Say a little more, so there is something to write a spec from." };
+    const repo = this.buildRepos().find((r) => r === repoName);
+    if (!repo) return { status: 400, ok: false, text: "That isn't a repo Harbor builds in." };
+    if (await this.paused()) return { status: 409, ok: false, text: "Harbor is paused. Your text is still here." };
+    if (!(await this.onboarded(repo))) return { status: 409, ok: false, text: `${repo.split("/")[1]} has no builder yet, or GitHub could not be read.` };
+    const itemId = `idea:${(await specDigest(`${repo}\n${words}`)).replace(/[^a-z0-9]/gi, "").slice(-24)}`;
+    if (this.saving.has(itemId)) return { status: 200, ok: true, text: "Already on it." };
+    this.saving.add(itemId);
+    try {
+      const old = this.ctx.storage.sql.exec("SELECT created_at, space_id, root_id FROM items WHERE id = ?", itemId).toArray()[0];
+      if (old && Date.now() - Number(old.created_at) < 10 * 60_000) return { status: 200, ok: true, text: "Already on it.", link: `#/chat/${old.space_id}/${old.root_id}` };
+      const id = old ? `${itemId}-${Date.now().toString(36)}` : itemId, title = ideaTitle(words.replace(/https?:\/\/\S+/g, "").trim() || words), link = words.match(/https?:\/\/[^\s)>\]]+/)?.[0]?.replace(/[.,;!?]+$/, "");
+      const source: Source = !link || this.ownLink(link) ? "idea" : youtubeId(link) ? "youtube" : tweetId(link) ? "x" : "web";
+      const spaceId = await this.digestSpace(), lane: Lane = /\b(?:screen|button|colou?rs?|font|layout|page|tab|icon|look|design|ui|ux)\b/i.test(words) ? "ui" : "engine";
+      const { message } = (await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { body: `💡 **${cell(title)}**\nAn idea from ${cell(who)} for ${repo.split("/")[1]}. The spec comes in this thread; nothing is built before someone approves it.\n\n${words.replace(/@/g, "@\u200b").split("\n").map((l) => `> ${l}`).join("\n")}`, actingMode: "direct" })) as { message: { id: string } };
+      const url = source === "idea" ? this.threadLink(spaceId, message.id) : link!;
+      const spec: Spec = { title, kind: "story", lane, priority: "P1", session: "", node_ids: [], effort: "M", description: words, acceptance: [], evidence: [], reuse: "none", source: `idea from ${who}: ${url}` };
+      this.ctx.storage.sql.exec(
+        "INSERT INTO items (id, source, url, title, author, created_at, status, priority, card, spec, wsjf, milestone, space_id, message_id, root_id, target_repo) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        id, source, url, title, who, Date.now(), "posted", "P1", JSON.stringify({ title, summary: words.slice(0, 1500), proposal_title: title, proposal_description: words, lane, ...(source === "web" ? {} : { facts: null }) }), JSON.stringify(spec), null, "later", spaceId, message.id, message.id, repo,
+      );
+      this.traceEvent(id, "card", "idea/person");
+      this.bridgeCache = null;
+      const log: string[] = [];
+      this.ctx.waitUntil(this.draftSpec(id, undefined, log).catch(async (err) => {
+        console.error(JSON.stringify({ msg: "idea spec failed", error: String(err).slice(0, 200) }));
+        this.ctx.storage.sql.exec("UPDATE items SET status = 'posted' WHERE id = ? AND status = 'spec' AND draft IS NULL", id); // back to a card with a button, never stuck half-way
+        await this.postCardPoll(spaceId, message.id, id, title).catch(() => {});
+      }));
+      return { status: 200, ok: true, text: "Writing the spec.", link: `#/chat/${spaceId}/${message.id}` };
+    } finally { this.saving.delete(itemId); }
+  }
+  private saving = new Set<string>();
+
+  /** The repos an idea can be aimed at (65): on the allowlist and with a builder. Null for `open` means GitHub didn't say. */
+  private async ideaRepos(): Promise<{ id: string; name: string; open: boolean | null }[]> {
+    const all = await Promise.all(this.buildRepos().map(async (r) => ({
+      id: r, name: r.split("/")[1]!, ready: await this.cached(`builder:${r}`, () => this.gh("GET", `/repos/${r}/contents/.github/workflows/claude.yml`).then(() => true)).catch(() => false), // memory only: reading the Bridge writes nothing
+      open: await this.cached(`repo:${r}`, () => this.gh("GET", `/repos/${r}`)).then((x) => (typeof (x as { private?: unknown }).private === "boolean" ? !(x as { private: boolean }).private : null), () => null),
+    })));
+    return all.filter((r) => r.ready).map(({ ready: _ready, ...r }) => r);
   }
 
   private reopening = new Map<string, Promise<Msg | null>>();
