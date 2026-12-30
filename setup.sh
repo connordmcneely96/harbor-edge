@@ -2322,7 +2322,7 @@ async function eachId(ids: string[], run: (id: string) => Promise<string>): Prom
   return out.join("\n");
 }
 
-export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "decisions" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | { kind: "reassign"; taskId: string; engine: "gemini" | "claude" | "grok" } | { kind: "miss"; text: string } | { kind: "misses" } | { kind: "clockin" } | { kind: "followup"; op: "check" | "list" | "cancel"; text: string } | { kind: "scoreboard" } | null {
+export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "decisions" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | { kind: "reassign"; taskId: string; engine: "gemini" | "claude" | "grok" } | { kind: "miss"; text: string } | { kind: "misses" } | { kind: "clockin" } | { kind: "followup"; op: "check" | "list" | "cancel"; text: string } | { kind: "scoreboard" } | { kind: "explain"; id: string } | null {
   let text = withoutSelf(body, selfName);
   // Drop "harbor"/"please" only as whole words, so a repo named "harbor-edge" survives.
   text = text.replace(/`/g, " ").trim().replace(/^(?:(?:harbor|please)\s+)+/i, "").replace(/\s+please$/i, "").trim().replace(/\s+/g, " ");
@@ -2339,6 +2339,8 @@ export function repoCommand(body: string, selfName = ""): { kind: "target"; id: 
   const fc = text.match(/^cancel follow-?up\s+#?(\d+)[.!?]?$/i);
   if (fc) return { kind: "followup", op: "cancel", text: fc[1]! };
   if (/^scoreboard[.!?]?$/i.test(text)) return { kind: "scoreboard" }; // runway 57, part 2
+  const ex = text.match(/^explain\s+(H-[A-Z0-9]{6}|(?:[\w.-]+\/[\w.-]+)?#\d+|(?:url|idea|yt|x):\S+?)[.!?]?$/i); // an ID, never "explain this"
+  if (ex) return { kind: "explain", id: ex[1]! }; // runway 103
   const ms = text.match(/^miss\s*:\s*(.+)$/i);
   if (ms) return { kind: "miss", text: ms[1]! };
   if (/^connect (?:nexus )?sprints[.!?]?$/i.test(text)) return { kind: "connect" };
@@ -2700,6 +2702,7 @@ export class AgentBrain extends DurableObject<Env> {
           : rc.kind === "clockin" ? (this.agents.has(inv.trigger.authorId) ? await intake.briefingText({ id: inv.trigger.authorId, name: who }) : "The briefing is for agents. Your list is on the Bridge.")
           : rc.kind === "followup" ? await intake.followupCommand(rc.op, rc.text, spaceId, threadRootId, { id: inv.trigger.authorId, name: who, agent: this.agents.has(inv.trigger.authorId), admin: !!this.env.HARBOR_ADMINS && this.mayResume(inv.trigger.authorId, who) })
           : rc.kind === "scoreboard" ? await intake.scoreboard()
+          : rc.kind === "explain" ? await intake.explain(rc.id, inv.conversation?.spaceId ?? null)
           : rc.kind === "miss" || rc.kind === "misses" ? await intake.missCommand(rc.kind, rc.kind === "miss" ? rc.text : "", spaceId, threadRootId)
           : rc.kind === "decisions" ? renderDecisions(await intake.decisions(spaceId))
           : rc.kind === "trace" ? await intake.trace(rc.id)
@@ -3603,6 +3606,7 @@ import { ensurePullCounts, readPullCounts, recordMainMerges, recordPullList, rec
 import { buildStandup, centralDateLabel, centralDay, centralHour, inClaimOrder, type StandupCard, type StandupIssue, type StandupPull } from "./standup";
 import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
+import { usageWeek } from "./usage-week";
 import { agentOfPull, attemptsFor, closedIssues, creditAttempt, engineOfIssues, ensureAttempts, handoffRecord, recordAttempt } from "./attempts";
 import { ASK_TEXT, claimAsk, closingReason, ensureMisses, fillMiss, missIssueText, missText, missesLine, missesList, pickReason, recordMiss } from "./misses";
 import { clearSilence, closeFlag, closeNoRecord, closeSilence, ensureFlags, flagsLine, KIND_WORDS, fromTeam, hasRecord, isRecordComment, mayCloseFlag, openFlags, parseCloseCommand, raiseFlag, raiseSilence } from "./task-flags";
@@ -6321,6 +6325,13 @@ export class IntakeBrain extends DurableObject<Env> {
     return scoreboardText(this.ctx.storage.sql);
   }
 
+  /** "@LLD Agent explain <H-XXXXXX or #123>" (runway 103): what happened to one card, from Harbor's own records. */
+  async explain(id: string, spaceId?: string | null): Promise<string> {
+    const { explain } = await import("./explain");
+    const space = typeof spaceId === "string" && spaceId.trim() ? spaceId : null;
+    return explain(this.ctx.storage.sql, id, { defaultRepo: this.repo(), space });
+  }
+
   /** "@LLD Agent miss: …" (a person fills a line) and "@LLD Agent misses" (the last ten). Private lines show only in their own Space. */
   async missCommand(kind: "miss" | "misses", text: string, spaceId: string, rootId: string): Promise<string> {
     const sql = this.ctx.storage.sql;
@@ -6970,7 +6981,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const tries = (() => { try { return this.ctx.storage.sql.exec("SELECT repo, issue, agent, at, outcome, why FROM attempts ORDER BY at DESC, rowid DESC LIMIT 12").toArray(); } catch { return []; } })();
     const data = {
       at: new Date(now).toISOString(), paused: paused ? { by: paused.by, at: paused.at } : null, blind,
-      runs: list, held, crew: crewOf(list, held, seats),
+      runs: list, held, crew: crewOf(list, held, seats), usage: usageWeek(this.ctx.storage.sql, now),
       tries: tries.map((t) => ({ repo: String(t.repo), issue: Number(t.issue), agent: String(t.agent), at: Number(t.at), outcome: String(t.outcome), why: String(t.why), title: hidden(String(t.repo), Number(t.issue)) ? null : [...titles].find(([k]) => k.toLowerCase() === `${t.repo}#${t.issue}`)?.[1] ?? null })),
     };
     if (!blind.length) this.liveCache = { at: now, data };
@@ -11167,17 +11178,32 @@ export const RULES = [
 export const RULES_VERSION = "r1";
 export const NOTE_DAYS = 30;
 const KEEP_MS = NOTE_DAYS * 86_400_000;
+/** Runway 108: a taken hand-over whose holder shows no sign of life for this long is offered again. */
+export const SILENT_MS = 6 * 3_600_000;
 
 export type Shift = "working" | "waiting" | "idle";
 export interface Agent { id: string; name: string; engine: string | null }
-export interface Note { id: number; task: string; from: string; to: string | null; done: string; next: string; why: string; needs: string; at: number }
+export interface Note { id: number; task: string; from: string; to: string | null; done: string; next: string; why: string; needs: string; at: number; mark?: string }
 export interface Task { task: string; title: string | null; url: string; quiet: boolean }
 export interface Change { at: number; what: string }
 
 export function ensureBriefing(sql: AttemptSql): void {
   sql.exec("CREATE TABLE IF NOT EXISTS shifts (agent TEXT PRIMARY KEY, name TEXT NOT NULL, state TEXT NOT NULL, task TEXT, seen INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL)");
   sql.exec("CREATE TABLE IF NOT EXISTS handovers (id INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT NOT NULL, from_id TEXT NOT NULL, from_name TEXT NOT NULL, to_id TEXT, to_name TEXT, done TEXT NOT NULL, next TEXT NOT NULL, why TEXT NOT NULL, needs TEXT NOT NULL, at INTEGER NOT NULL, taken_by TEXT, taken_at INTEGER, closed_at INTEGER)");
+  // Runway 108: who held it before it was taken again, and when that holder was last heard from.
+  for (const col of ["prev_by TEXT", "prev_name TEXT", "prev_since INTEGER"]) {
+    try { sql.exec(`ALTER TABLE handovers ADD COLUMN ${col}`); } catch { /* already there */ }
+  }
 }
+
+/** The holder's last sign of life: when it took the hand-over, or any later clock call of its own. */
+const lastSign = (sql: AttemptSql, r: Record<string, unknown>): number =>
+  Math.max(Number(r.taken_at) || 0, Number(rows(sql, "SELECT at FROM shifts WHERE agent = ?", String(r.taken_by))[0]?.at ?? 0));
+const silent = (sql: AttemptSql, r: Record<string, unknown>, now: number): boolean =>
+  !!r.taken_by && !r.closed_at && String(r.needs ?? "") === "" && now - lastSign(sql, r) >= SILENT_MS;
+const stamp = (at: number) => { const d = new Date(at); return Number.isNaN(d.getTime()) ? "not on record" : `${d.toISOString().slice(0, 10)} ${d.toISOString().slice(11, 16)} UTC`; };
+const markOf = (name: unknown, since: number) => `taken before by ${line(name, 60) || "an agent"}, no word since ${stamp(since)}`;
+const holderName = (sql: AttemptSql, id: unknown): string => String(rows(sql, "SELECT name FROM shifts WHERE agent = ?", String(id))[0]?.name ?? id ?? "");
 const rows = (sql: AttemptSql, q: string, ...b: unknown[]) => sql.exec(q, ...b).toArray();
 const line = (s: unknown, max: number) => scrub(s, max);
 
@@ -11190,8 +11216,15 @@ export function taskName(s: unknown): string {
 const note = (r: Record<string, unknown>): Note => ({ id: Number(r.id), task: String(r.task), from: String(r.from_name), to: r.to_name ? String(r.to_name) : null, done: String(r.done), next: String(r.next), why: String(r.why), needs: String(r.needs), at: Number(r.at) });
 
 /** Hand-overs this agent may take: addressed to it, or to nobody. Its own come back to it only when nobody else was named. */
-export const waitingFor = (sql: AttemptSql, me: Agent, now: number): Note[] =>
-  rows(sql, "SELECT * FROM handovers WHERE taken_by IS NULL AND closed_at IS NULL AND needs = '' AND (to_id = ? OR to_id IS NULL) AND at > ? ORDER BY (to_id IS NULL), at LIMIT 10", me.id, now - KEEP_MS).map(note);
+export const waitingFor = (sql: AttemptSql, me: Agent, now: number): Note[] => {
+  const free = rows(sql, "SELECT * FROM handovers WHERE taken_by IS NULL AND closed_at IS NULL AND needs = '' AND (to_id = ? OR to_id IS NULL) AND at > ? ORDER BY (to_id IS NULL), at LIMIT 10", me.id, now - KEEP_MS);
+  // Runway 108: a taken one whose holder has been silent for 6 hours is offered again, to anyone, marked.
+  const freed = rows(sql, "SELECT * FROM handovers WHERE taken_by IS NOT NULL AND closed_at IS NULL AND needs = '' AND at > ? ORDER BY at LIMIT 50", now - KEEP_MS)
+    .filter((r) => r.taken_by !== me.id && silent(sql, r, now)) // the holder sees it under "you hold"
+    .map((r) => ({ ...r, mark: markOf(holderName(sql, r.taken_by), lastSign(sql, r)), at: Number(r.at) }));
+  const marked = free.map((r) => (r.prev_by ? { ...r, mark: markOf(r.prev_name ?? r.prev_by, Number(r.prev_since)) } : r));
+  return [...marked, ...freed].sort((a, b) => Number(a.at) - Number(b.at)).slice(0, 10).map((r) => ({ ...note(r), ...(r.mark ? { mark: String(r.mark) } : {}) }));
+};
 /** What it took or left stuck and has not finished. */
 export const holding = (sql: AttemptSql, me: Agent, now: number): Note[] =>
   rows(sql, "SELECT * FROM handovers WHERE closed_at IS NULL AND at > ? AND (taken_by = ? OR (from_id = ? AND needs <> '' AND taken_by IS NULL)) ORDER BY at LIMIT 10", now - KEEP_MS, me.id, me.id).map(note);
@@ -11218,7 +11251,7 @@ export function clock(sql: AttemptSql, me: Agent, b: Record<string, unknown>, fi
     // Capped at now and never backward: a marker ahead of time would hide what happens next.
     const through = Math.min(now, Number(b.through) || 0);
     if (!(through > 0)) return no(400, "Say through which time, from the briefing's `at`.");
-    sql.exec("INSERT INTO shifts (agent, name, state, seen, at) VALUES (?,?,'idle',?,?) ON CONFLICT(agent) DO UPDATE SET seen = MAX(seen, excluded.seen)", me.id, line(me.name, 60), through, now);
+    sql.exec("INSERT INTO shifts (agent, name, state, seen, at) VALUES (?,?,'idle',?,?) ON CONFLICT(agent) DO UPDATE SET seen = MAX(seen, excluded.seen), at = excluded.at", me.id, line(me.name, 60), through, now);
     return { status: 200, ok: true, text: "Marked as read." };
   }
   if (b.do === "in") {
@@ -11226,8 +11259,17 @@ export function clock(sql: AttemptSql, me: Agent, b: Record<string, unknown>, fi
     if (n !== null) {
       const r = rows(sql, "SELECT * FROM handovers WHERE id = ?", Number.isInteger(n) ? n : -1)[0];
       if (!r || r.closed_at) return no(404, `There is no open hand-over ${String(b.take).slice(0, 12)}.`);
-      if (r.to_id && r.to_id !== me.id) return no(403, `Hand-over ${n} is for ${r.to_name}.`);
-      if (r.taken_by && r.taken_by !== me.id) return no(409, `Hand-over ${n} is taken. Pick another task.`);
+      if (r.to_id && r.to_id !== me.id && r.taken_by !== me.id && !silent(sql, r, now)) return no(403, `Hand-over ${n} is for ${r.to_name}.`);
+      if (String(r.needs ?? "") !== "") return no(409, `Hand-over ${n} is waiting for a person. It is not free to take.`);
+      if (r.taken_by && r.taken_by !== me.id) {
+        if (!silent(sql, r, now)) return no(409, `Hand-over ${n} is taken. Pick another task.`);
+        // Runway 108: silent for 6 hours. The first agent to take it again gets it; the guard makes a second one lose.
+        const since = lastSign(sql, r), prevName = holderName(sql, r.taken_by);
+        sql.exec("UPDATE handovers SET prev_by = taken_by, prev_name = ?, prev_since = ?, taken_by = ?, taken_at = ? WHERE id = ? AND taken_by = ? AND taken_at IS ? AND closed_at IS NULL", line(prevName, 60), since, me.id, now, n, r.taken_by, r.taken_at ?? null);
+        if (rows(sql, "SELECT taken_by FROM handovers WHERE id = ?", n)[0]?.taken_by !== me.id) return no(409, `Hand-over ${n} is taken. Pick another task.`);
+        setShift(sql, me, "working", String(r.task), now);
+        return { status: 200, ok: true, text: `Clocked in on ${r.task}. Next: ${r.next} (${markOf(prevName, since)})`, note: n };
+      }
       sql.exec("UPDATE handovers SET taken_by = ?, taken_at = ? WHERE id = ? AND taken_by IS NULL", me.id, now, n); // one Durable Object, one writer: the first call wins
       setShift(sql, me, "working", String(r.task), now);
       return { status: 200, ok: true, text: `Clocked in on ${r.task}. Next: ${r.next}`, note: n };
@@ -11238,9 +11280,14 @@ export function clock(sql: AttemptSql, me: Agent, b: Record<string, unknown>, fi
     return { status: 200, ok: true, text: `Clocked in on ${task}.` };
   }
   if (b.do === "finish") {
-    const held = rows(sql, "SELECT id FROM handovers WHERE id = ? AND closed_at IS NULL AND (taken_by = ? OR from_id = ?)", Number(b.note) || -1, me.id, me.id)[0];
+    const target = b.note !== undefined ? rows(sql, "SELECT id, taken_by, prev_by, closed_at FROM handovers WHERE id = ?", Number(b.note) || -1)[0] : undefined;
+    if (target?.closed_at) return no(409, "That hand-over is already finished. Nothing was closed twice.");
+    if (target && target.taken_by && target.taken_by !== me.id && (target.prev_by === me.id || rows(sql, "SELECT 1 AS n FROM handovers WHERE id = ? AND from_id = ?", target.id, me.id).length)) {
+      return no(409, `Someone else has it now: hand-over ${target.id} was taken by another agent. Nothing was closed.`);
+    }
+    const held = rows(sql, "SELECT id FROM handovers WHERE id = ? AND closed_at IS NULL AND (taken_by = ? OR (from_id = ? AND taken_by IS NULL))", Number(b.note) || -1, me.id, me.id)[0];
     if (b.note !== undefined && !held) return no(404, "You don't hold that hand-over.");
-    if (held) sql.exec("UPDATE handovers SET closed_at = ? WHERE id = ?", now, held.id);
+    if (held) sql.exec("UPDATE handovers SET closed_at = ? WHERE id = ? AND closed_at IS NULL", now, held.id);
     setShift(sql, me, "idle", null, now);
     return { status: 200, ok: true, text: "Finished. Clocked out." };
   }
@@ -11287,7 +11334,7 @@ export function brief(me: Agent, body: Required<Pick<Briefing, "shift" | "tasks"
 
 /** The same briefing as words, for an agent that asks in a thread ("@LLD Agent clock in"). */
 export function briefText(b: Briefing): string {
-  const n = (x: Note) => `- **${x.id}** ${x.task} from ${x.from}. Done: ${x.done || "–"} Next: ${x.next || "–"}${x.why ? ` Why: ${x.why}` : ""}${x.needs ? ` Needs: ${x.needs}` : ""}`;
+  const n = (x: Note) => `- **${x.id}** ${x.task} from ${x.from}.${x.mark ? ` (${x.mark})` : ""} Done: ${x.done || "–"} Next: ${x.next || "–"}${x.why ? ` Why: ${x.why}` : ""}${x.needs ? ` Needs: ${x.needs}` : ""}`;
   return [
     `**Briefing for ${b.you}**`,
     b.tasks === null ? "Open tasks: GitHub could not be read." : b.tasks?.length ? `Open tasks:\n${b.tasks.map((t) => `- ${t.task}${t.title ? ` ${t.title}` : ""}${t.quiet ? " (quiet)" : ""}`).join("\n")}` : "Open tasks: none.",
@@ -11730,6 +11777,176 @@ export function comment(list: Finding[], cut = false): string {
   if (!list.length && !cut) return `${MARK}\n✅ This pull request no longer changes any check, gate or existing test.`;
   const rows = list.slice(0, 20).map((x) => `- \`${safe(x.file)}\`: ${x.why}`);
   return [MARK, "🧭 **This change touches the checks that judge it.** Read these first:", "", ...rows, ...(list.length > 20 ? [`- and ${list.length - 20} more`] : []), ...(cut ? ["- it changes too many files to list them all here"] : []), "", "Nothing is blocked. A green check means less here, because the change can alter what is checked. A person decides."].join("\n");
+}
+HARBOR_EOF
+
+cat > src/explain.ts <<'HARBOR_EOF'
+// Failure drill (runway 103, #301): explain one card from Harbor's own records.
+//
+// explain(sql, ref) reads what Harbor already stores for one card or repo#number: the write log and effects
+// (src/outbox.ts), attempts (src/attempts.ts), the trace (src/trace.ts), the inbox (src/inbox.ts) and task flags
+// (src/task-flags.ts). It gives at most eight plain lines, oldest first: when, what was tried, how it ended.
+// "No answer" is never shown as "failed". What no record holds is "not on record". Only the short reason already
+// stored is shown, never a message, a note or an error body. Pure code plus read-only SQL: no model, no table, no write.
+
+import { trackerId, parseTrackerId } from "./sprints";
+import { scrub } from "./attempts";
+
+export interface ExplainSql { exec(query: string, ...bindings: unknown[]): { toArray(): Record<string, unknown>[] } }
+
+export const LINES_MAX = 8;
+export const NOT_ON_RECORD = "not on record";
+
+interface Line { at: number; text: string; open?: string }
+interface Card { id: string; tid: string; issue: number | null; repo: string | null; space: string | null; origin: string | null; private: boolean }
+
+const read = (sql: ExplainSql, q: string, ...b: unknown[]): Array<Record<string, unknown>> => { try { return sql.exec(q, ...b).toArray(); } catch { return []; } };
+const lc = (s: unknown) => String(s ?? "").toLowerCase();
+const when = (at: number) => { const d = new Date(at); return Number.isFinite(at) && at > 0 && !Number.isNaN(d.getTime()) ? `${d.toISOString().slice(0, 10)} ${d.toISOString().slice(11, 16)} UTC` : "time not on record"; };
+const plain = (s: unknown, max = 60) => scrub(s, max).replace(/\s+/g, " ").trim();
+
+function cardOf(r: Record<string, unknown>): Card {
+  const id = String(r.id);
+  const origin = r.origin_space ? String(r.origin_space) : null;
+  return { id, tid: trackerId(id), issue: r.issue == null ? null : Number(r.issue), repo: r.issue_repo ? lc(r.issue_repo) : r.target_repo ? lc(r.target_repo) : null, space: r.space_id ? String(r.space_id) : null, origin, private: !!origin };
+}
+
+/** Find the card or repo#number a ref names. */
+export function resolveRef(sql: ExplainSql, ref: unknown, defaultRepo = ""): { card: Card | null; repo: string | null; issue: number | null } {
+  const s = String(ref ?? "").replace(/`/g, "").trim();
+  if (!s) return { card: null, repo: null, issue: null };
+  const items = read(sql, "SELECT id, issue, issue_repo, target_repo, space_id, origin_space FROM items");
+  const tid = parseTrackerId(s);
+  if (tid) {
+    const hits = items.filter((r) => trackerId(String(r.id)) === tid);
+    if (hits.length === 1) { const c = cardOf(hits[0]!); return { card: c, repo: c.repo, issue: c.issue }; }
+    return { card: null, repo: null, issue: null };
+  }
+  const exact = items.find((r) => String(r.id) === s);
+  if (exact) { const c = cardOf(exact); return { card: c, repo: c.repo, issue: c.issue }; }
+  const rn = s.match(/^(?:([\w.-]+\/[\w.-]+))?#(\d+)$/);
+  if (rn) {
+    const repo = rn[1] ? lc(rn[1]) : null, n = Number(rn[2]);
+    const hits = items.filter((r) => Number(r.issue) === n && (!repo || lc(r.issue_repo ?? r.target_repo) === repo));
+    if (hits.length === 1) { const c = cardOf(hits[0]!); return { card: c, repo: c.repo ?? repo, issue: n }; }
+    if (hits.length > 1) return { card: null, repo: null, issue: null };
+    return { card: null, repo: repo ?? (defaultRepo ? lc(defaultRepo) : null), issue: n };
+  }
+  return { card: null, repo: null, issue: null };
+}
+
+const END: Record<string, string> = { confirmed: "worked", refused: "refused by GitHub", unknown: "no answer", submitted: "no answer yet" };
+
+/** The explanation lines for one ref, as text. `space` is the Space the question was asked in (for a private card). */
+export function explain(sql: ExplainSql, ref: unknown, opts: { space?: string | null; defaultRepo?: string } = {}): string {
+  const found = resolveRef(sql, ref, opts.defaultRepo ?? "");
+  const missing = `Nothing found for that ID. ${NOT_ON_RECORD}.`;
+  if (!found.card && found.issue == null) return missing;
+  const card = found.card;
+  // Fail closed: only the private Space the card came from may see it. A missing or unreadable Space is outside.
+  let asked: unknown = null;
+  try { asked = opts.space; } catch { return missing; }
+  const inside = (origin: unknown) => typeof asked === "string" && asked.trim() !== "" && asked === String(origin);
+  if (card?.private && !inside(card.origin)) return missing;
+  // If the cards can't be read, their privacy is unknown. The same issue may also belong to a private sibling.
+  let all: Array<Record<string, unknown>>;
+  try { all = sql.exec("SELECT issue, issue_repo, target_repo, origin_space FROM items").toArray(); }
+  catch {
+    const exists = read(sql, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'items'").length > 0;
+    if (exists || card) return missing;
+    all = [];
+  }
+  if (found.issue != null) {
+    for (const r of all) {
+      if (!r.origin_space || Number(r.issue) !== found.issue) continue;
+      const rr = lc(r.issue_repo ?? r.target_repo);
+      if ((!found.repo || !rr || rr === found.repo) && !inside(r.origin_space)) return missing;
+    }
+    // A private flag with no card to name its Space: nothing identifies the owner.
+    const flags = read(sql, "SELECT repo, private FROM task_flags WHERE issue = ? AND private = 1", found.issue);
+    for (const f of flags) {
+      if (found.repo && lc(f.repo) !== found.repo) continue;
+      const owners = all.filter((r) => r.origin_space && Number(r.issue) === found.issue && (!found.repo || !lc(r.issue_repo ?? r.target_repo) || lc(r.issue_repo ?? r.target_repo) === found.repo));
+      if (!owners.length || owners.some((r) => !inside(r.origin_space))) return missing;
+    }
+  }
+  const lines: Line[] = [];
+  const repo = found.repo, issue = found.issue;
+  const keys = new Set<string>();
+  if (card) { keys.add(`issue:${card.id}`); }
+  const targets = new Set<string>();
+  if (repo && issue) targets.add(`${repo}#${issue}`);
+
+  // Trace: card posted, issue filed, PR opened, merged, closed, deploy.
+  if (card) for (const t of read(sql, "SELECT stage, ref, at FROM trace_events WHERE tid = ?", card.tid)) {
+    const stage = String(t.stage);
+    const what = ({ card: "card posted", model: "model call", issue: "build issue filed", pr: "pull request opened", merged: "pull request merged", closed: "pull request closed", deploy: "deployed" } as Record<string, string>)[stage] ?? plain(stage, 30);
+    lines.push({ at: Number(t.at), text: `${what}: done` });
+    const m = lc(t.ref).match(/^([\w.-]+\/[\w.-]+)#(\d+)$/);
+    if (m && stage === "issue") targets.add(`${m[1]}#${m[2]}`);
+  }
+
+  // The trace says when the build issue was filed. A filing whose answer was lost, and that the trace later shows filed,
+  // turned out to have worked: promote() finds the issue already there and never updates the effect row.
+  const filedAt = card ? read(sql, "SELECT MIN(at) AS at FROM trace_events WHERE tid = ? AND stage = 'issue'", card.tid)[0]?.at : null;
+
+  // Effects: named writes (filing a build issue) and the plain write log.
+  for (const e of read(sql, "SELECT key, kind, target, state, ref, tries, at FROM effects")) {
+    const key = String(e.key), target = lc(e.target);
+    const mine = (card && [...keys].some((k) => key === k || key.endsWith(`:${card.id}`))) || [...targets].some((t) => target === t);
+    if (!mine) continue;
+    const state = String(e.state), tries = Number(e.tries) || 1;
+    const named = !key.startsWith("w:");
+    const what = named ? plain(e.kind, 40) : `write to GitHub (${plain(e.kind, 40)})`;
+    let end = END[state] ?? NOT_ON_RECORD;
+    if (named && state === "confirmed" && tries > 1) end = `worked on try ${tries}; an earlier try had no answer`;
+    const ref2 = named && e.ref ? ` (${plain(e.ref, 30)})` : "";
+    const lost = state === "unknown" || state === "submitted";
+    const laterFiled = named && lost && filedAt != null && Number(filedAt) >= Number(e.at);
+    if (laterFiled) end = "no answer at first; later found filed, so it worked";
+    const open = lost && !laterFiled ? `${what} has ${end}; still open` : state === "refused" ? `${what} was refused; still open` : undefined;
+    lines.push({ at: Number(e.at), text: `${what}: ${end}${ref2}`, open });
+  }
+
+  // Attempts on the build issue.
+  if (issue) for (const a of read(sql, "SELECT repo, agent, at, outcome, why FROM attempts WHERE issue = ?", issue)) {
+    if (repo && lc(a.repo) !== repo) continue;
+    const o = String(a.outcome);
+    const end = o === "worked" ? "worked" : o === "failed" ? "failed" : o === "blocked" ? "blocked" : NOT_ON_RECORD;
+    const why = plain(a.why, 80);
+    lines.push({ at: Number(a.at), text: `try by ${plain(a.agent, 24) || NOT_ON_RECORD}: ${end}${why ? ` (${why})` : ""}`, open: o === "failed" || o === "blocked" ? `a try by ${plain(a.agent, 24)} ended ${end}` : undefined });
+  }
+
+  // Inbox: the train hand-off for this issue.
+  if (issue) for (const r of read(sql, "SELECT kind, key, state, attempts, created_at, done_at FROM inbox")) {
+    const key = lc(r.key);
+    const m = key.match(/^train:([\w.-]+\/[\w.-]+)#(\d+)$/);
+    if (!m || Number(m[2]) !== issue || (repo && m[1] !== repo)) continue;
+    const state = String(r.state), n = Number(r.attempts) || 0;
+    lines.push({ at: Number(r.created_at), text: "hand-off filed in the inbox: queued" });
+    if (state === "done") lines.push({ at: Number(r.done_at) || Number(r.created_at), text: "hand-off posted: worked" });
+    else if (state === "failed") lines.push({ at: Number(r.done_at) || Number(r.created_at), text: `hand-off post: failed after ${n} ${n === 1 ? "try" : "tries"}`, open: "the hand-off was filed but not posted; still open" });
+    else lines.push({ at: Number(r.created_at), text: `hand-off post: not done yet${n ? ` (${n} ${n === 1 ? "try" : "tries"})` : ""}`, open: "the hand-off was filed but not posted yet; still open" });
+  }
+
+  // Task flags.
+  if (issue) for (const f of read(sql, "SELECT repo, kind, raised_at, closed_at FROM task_flags WHERE issue = ?", issue)) {
+    if (repo && lc(f.repo) !== repo) continue;
+    const kind = plain(String(f.kind).replace(/_/g, " "), 30);
+    lines.push({ at: Number(f.raised_at), text: `flag raised: ${kind}`, open: f.closed_at == null ? `the ${kind} flag is still open` : undefined });
+    if (f.closed_at != null) lines.push({ at: Number(f.closed_at), text: `flag closed: ${kind}` });
+  }
+
+  const head = card ? card.tid : `${repo ?? ""}#${issue}`;
+  if (!lines.length) return `${head}: ${NOT_ON_RECORD}. No records for this card.`;
+  lines.sort((a, b) => a.at - b.at);
+  const open = [...new Set(lines.map((l) => l.open).filter((x): x is string => !!x))];
+  // A later "worked" on the same thing closes it.
+  const stillOpen = open.filter((o) => !(o.includes("has no answer") && lines.some((l) => l.text.includes("worked on try"))));
+  const tail = stillOpen.length ? `Still open: ${stillOpen.join("; ")}.` : "Still open: nothing on record.";
+  const room = LINES_MAX - 2; // the head line and the "Still open" line
+  const kept = lines.length > room ? lines.slice(lines.length - room) : lines;
+  return [`${head}:`, ...kept.map((l) => `${when(l.at)} · ${l.text}`), tail].slice(0, LINES_MAX).join("\n");
 }
 HARBOR_EOF
 
@@ -13080,6 +13297,57 @@ export function stallAlert(i: StallIssue, now: number) {
 
 export function needsHumanAlert(i: StallIssue) {
   return { level: "high" as const, title: `Needs a person: #${i.number}`, body: `${oneLine(i.title)} left the queue. The reason is on the issue. Remove needs-human and add ready to try again.`, url: i.url };
+}
+HARBOR_EOF
+cat > src/usage-week.ts <<'HARBOR_EOF'
+// What each agent used this week (runway 76, part 1). Pure code, read-only SQL, no model.
+//
+// Per agent, for the last 7 days and the 7 before: runs started, runs that ended in a merged pull request ("worked"),
+// runs that ended with nothing ("failed" or "blocked"). The engine is the one in `attempts` (already corrected from the
+// issue's label), never a branch name. A run whose engine nobody recorded is counted as "unknown", never given to anyone.
+// A run seen in both `attempts` and `hub` counts once. Only counts leave this file: no title, no repo, no reason, so
+// private work is counted and never named. There is no dollar figure: work on a subscription has none on record.
+
+export interface UsageSql {
+  exec(query: string, ...bindings: unknown[]): { toArray(): Record<string, unknown>[] };
+}
+export interface UsageRow { agent: string; runs: number; merged: number; nothing: number; before: number }
+
+export const WEEK_MS = 7 * 86_400_000;
+export const UNKNOWN = "unknown";
+
+const rowsOf = (sql: UsageSql, q: string, ...b: unknown[]): Record<string, unknown>[] => { try { return sql.exec(q, ...b).toArray(); } catch { return []; } };
+const name = (s: unknown): string => String(s ?? "").toLowerCase().replace(/[^a-z0-9_-]+/g, "").slice(0, 24) || UNKNOWN;
+
+export function usageWeek(sql: UsageSql, now = Date.now()): UsageRow[] {
+  if (!Number.isFinite(now)) return [];
+  const from = now - 2 * WEEK_MS, edge = now - WEEK_MS;
+  const by = new Map<string, UsageRow>();
+  const get = (a: string) => { let r = by.get(a); if (!r) by.set(a, (r = { agent: a, runs: 0, merged: 0, nothing: 0, before: 0 })); return r; };
+  // The last 7 days are [now-7d, now]; the 7 before are [now-14d, now-7d). A time in the future is not a run yet.
+  const side = (at: number): "now" | "before" | null => (!Number.isFinite(at) || at > now || at < from ? null : at >= edge ? "now" : "before");
+
+  const covered = new Set<string>(); // repo#issue#side already counted from attempts
+  for (const r of rowsOf(sql, "SELECT repo, issue, agent, at, outcome FROM attempts WHERE at >= ? AND at <= ?", from, now)) {
+    const s = side(Number(r.at)); if (!s) continue;
+    covered.add(`${String(r.repo).toLowerCase()}#${Number(r.issue)}#${s}`);
+    const a = get(name(r.agent));
+    if (s === "before") { a.before++; continue; }
+    a.runs++;
+    if (r.outcome === "worked") a.merged++; else if (r.outcome === "failed" || r.outcome === "blocked") a.nothing++;
+  }
+  // A finished hub job is already in `attempts`, under the task its pull request closes first (a patch carried for #286 closes
+  // #286 and its own #290). Only a job still running is news here; counting both would show one build twice.
+  const seen = new Set<string>();
+  for (const r of rowsOf(sql, "SELECT repo, issue, reported_at AS at FROM hub WHERE reported_at >= ? AND reported_at <= ? AND (state IS NULL OR state NOT IN ('merged','closed'))", from, now)) {
+    const s = side(Number(r.at)); if (!s) continue;
+    const k = `${String(r.repo ?? "").toLowerCase()}#${Number(r.issue)}#${s}`;
+    if (covered.has(k) || seen.has(k)) continue;
+    seen.add(k);
+    const a = get(UNKNOWN); // the hub holds no engine, so nobody is credited
+    if (s === "before") a.before++; else a.runs++;
+  }
+  return [...by.values()].filter((r) => r.runs || r.before).sort((x, y) => (x.agent === UNKNOWN ? 1 : 0) - (y.agent === UNKNOWN ? 1 : 0) || y.runs - x.runs || y.before - x.before || x.agent.localeCompare(y.agent));
 }
 HARBOR_EOF
 cat > src/attempts.ts <<'HARBOR_EOF'
