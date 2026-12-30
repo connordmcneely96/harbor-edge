@@ -245,3 +245,19 @@ describe("intake wiring", () => {
     assert.deepEqual(score({ milestone: "S3", value: 0.4, risk_reduction: 0.3, effort: "S" }, ["S1", "S2", "S3"], "S3"), score({ milestone: "S3", value: 0.4, risk_reduction: 0.3, effort: "S" }, ["S1", "S2", "S3"], "S3"));
   });
 });
+
+describe("review fixes (Claude, 30 Dec)", () => {
+  test("numbers about a tool are not income claims", () => {
+    for (const t of ["Latency dropped 40% and throughput grew 3x", "We made 5k API calls in a test", "It served 10k requests in 30 days", "stars grew 300% this week"]) assert.equal(findClaims(t).length, 0, t);
+    for (const t of ["Revenue grew 40%", "my followers grew 10x", "made 10k with it", "I made 10k in 30 days", "earned 4k this month"]) assert.equal(findClaims(t).length, 1, t);
+  });
+  test("a long post with no full stops keeps what it says about the tool", () => {
+    const t = `${"this agent reads your inbox and drafts replies using a local model so nothing leaves the laptop ".repeat(2)}and I made $9k a week with it then it files each thread by project and writes a daily summary you can edit`;
+    const left = withoutClaims(t); assert.doesNotMatch(left, /9k/); assert.match(left, /local model/); assert.match(left, /daily summary you can edit/); assert.equal(findClaims(left).length, 0);
+  });
+  test("a claim only in the source's excerpt is taken out and shown; a title that is a claim is said to be one", () => {
+    const c = { source: "web", title: "I made $10,000 a day", text: "A tool that sorts mail.", facts: { description: "", excerpt: "It earned me $5,000 last month. It sorts mail." } } as never;
+    const j = forJudging(c) as { title: string; facts: { excerpt: string } }; assert.equal(j.facts.excerpt, "It sorts mail."); assert.match(j.title, /income claim/);
+    assert.match(claimLine({ source: "web", title: "Mail sorter", text: "Sorts mail.", facts: { excerpt: "It earned me $5,000 last month." } } as never), /not verified/);
+  });
+});

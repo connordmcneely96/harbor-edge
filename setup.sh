@@ -9807,6 +9807,8 @@ const MAX_CLAIMS = 5;
 const QUOTE_MAX = 120;
 /** Same bar as intake's isThin: fewer characters of content than this is too little to judge. */
 const TOO_LITTLE = 140;
+/** A post with no full stops is one long "sentence". From here on only the clause with the claim is taken out, not the whole post. */
+const LONG = 220;
 
 const NUM = String.raw`\d[\d,]*(?:\.\d+)?`;
 const MONEY = String.raw`(?:[$€£¥]\s?${NUM}\s?[kKmMbB]?|\b${NUM}\s?[kKmM]?\s?(?:dollars|usd|euros|eur|pounds|gbp|bucks)\b|\b${NUM}\s?[kKmM]\b)`;
@@ -9819,6 +9821,12 @@ const figures = /\b(?:[4-9]|four|five|six|seven|eight|nine)[\s-]figures?\b/i;
 const incomeWord = /\b(?:income|revenue|profit(?:s|able)?|earn(?:s|ed|ing|ings)?|made|makes|making|mrr|arr|salary|sales|turnover|passive|netted|grossed|brought\s+in|pull(?:s|ed)?\s+in|raking)\b/i;
 const growth = /\b(?:grew|grow(?:s|n|ing|th)?)\b[^.!?]*\b\d[\d,.]*\s*(?:%|x\b|percent\b|times\b)|\b\d[\d,.]*\s*(?:%|x\b|percent\b|times\b)[^.!?]*\bgrowth\b/i;
 const priceWord = /\b(?:costs?|costing|price[sd]?|pricing|plans?|subscription|subscribe|budgets?|fees?|billed|billing|charges?|pays?|paid|paying|buy|buys|bought|purchase[sd]?|spend|spends|spent|worth|save[sd]?|saving|discount(?:ed)?|off|free\s+trial|tier)\b/i;
+
+/** Growth of money or an audience. "Throughput grew 3x" is a fact about a tool and stays. */
+const business = /\b(?:income|revenue|profits?|sales|mrr|arr|followers?|subscribers?|customers?|clients?|users?|audience|views|impressions|traffic|account|business|channel|portfolio|following)\b/i;
+/** A bare "10k" is money only when nothing countable follows it: "made 10k" yes, "made 5k API calls" no. */
+const bare = new RegExp(String.raw`^${NUM}\s?[kKmM]$`);
+const counted = /^\s+(?!in\b|a\b|an\b|per\b|every\b|each\b|with\b|from\b|this\b|last\b|by\b|on\b|and\b|mrr\b|arr\b|profit|revenue|income|dollars|usd|month|week|day|year)[a-z]/i;
 
 /** Sentences with their span in the text: split after . ! ? (when followed by a space or the end) or at a line break. */
 function sentences(text: string): { s: string; start: number; end: number }[] {
@@ -9844,11 +9852,11 @@ function sentences(text: string): { s: string; start: number; end: number }[] {
 function claimIn(sentence: string): string | null {
   const s = sentence.trim();
   if (!s) return null;
-  const amounts = [...s.matchAll(money)].map((m) => m[0].trim());
+  const amounts = [...s.matchAll(money)].filter((m) => !(bare.test(m[0].trim()) && counted.test(s.slice(m.index! + m[0].length)))).map((m) => m[0].trim());
   const fig = s.match(figures);
   if (!amounts.length && !fig) {
     const g = s.match(growth);
-    return g && !priceWord.test(s) ? g[0].trim() : null;
+    return g && !priceWord.test(s) && business.test(s) ? g[0].trim() : null;
   }
   const income = incomeWord.test(s) || !!fig || inSpan.test(s);
   const price = priceWord.test(s);
@@ -9880,8 +9888,18 @@ export function withoutClaims(text: unknown): string {
   let out = "";
   let at = 0;
   for (const { s, start, end } of sentences(text)) {
-    if (!claimIn(s)) continue;
-    out += text.slice(at, start);
+    const words = claimIn(s);
+    if (!words) continue;
+    if (s.length <= LONG) { out += text.slice(at, start); at = end; continue; }
+    let rest = s;
+    for (let w: string | null = words, n = 0; w && n < 20; w = claimIn(rest), n++) {
+      const i = rest.indexOf(w);
+      if (i < 0) break;
+      const a = Math.max(0, i - 40), b = Math.min(rest.length, i + w.length + 20); // the claim and the few words that carry it
+      const from = a === 0 ? 0 : a + Math.max(0, rest.slice(a, i).search(/\s/)), to = b === rest.length ? b : b - Math.max(0, [...rest.slice(i + w.length, b)].reverse().join("").search(/\s/));
+      rest = `${rest.slice(0, from)} ${rest.slice(to)}`;
+    }
+    out += text.slice(at, start) + rest;
     at = end;
   }
   out += text.slice(at);
@@ -9911,7 +9929,7 @@ type Item = { source?: string; title?: string; text?: string; note?: string; fac
 
 /** Claims in what the model reads about an item: its title, its text and the source facts. Never the person's note. */
 export function itemClaims(c: Item): Claim[] {
-  const all = [c.title ?? "", c.text ?? "", c.facts?.description ?? ""].flatMap((t) => findClaims(t));
+  const all = [c.title ?? "", c.text ?? "", c.facts?.description ?? "", c.facts?.excerpt ?? ""].flatMap((t) => findClaims(t));
   const seen = new Set<string>();
   return all.filter((x) => !seen.has(x.words) && seen.add(x.words)).slice(0, MAX_CLAIMS);
 }
@@ -9919,7 +9937,7 @@ export function itemClaims(c: Item): Claim[] {
 /** A copy of the item for the model with claim sentences taken out. The item itself is not changed. */
 export function forJudging<T extends Item>(c: T): T {
   if (!itemClaims(c).length) return c;
-  const copy: T = { ...c, title: withoutClaims(c.title ?? ""), text: withoutClaims(c.text ?? "") };
+  const copy: T = { ...c, title: withoutClaims(c.title ?? "") || "(the title is an income claim)", text: withoutClaims(c.text ?? "") };
   if (c.facts) copy.facts = { ...c.facts, ...(c.facts.description ? { description: withoutClaims(c.facts.description) } : {}), ...(c.facts.excerpt ? { excerpt: withoutClaims(c.facts.excerpt) } : {}) };
   return copy;
 }
