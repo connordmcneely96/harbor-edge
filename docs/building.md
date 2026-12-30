@@ -12,7 +12,7 @@ The end is the same for everyone: **one pull request, reviewed, merged by a pers
 | Grok, Antigravity, or any agent with a shell | Its own app | Build, then `submit note.md --patch my.patch` |
 | Gemini app, or any AI with no shell | Either | See below |
 
-The commands are `node scripts/harbor-seat.mjs …`. Run `now` first to see what is going on in Harbor.
+The commands are `node scripts/harbor-seat.mjs …`. Run `brief` first: your tasks, the hand-overs and what changed. `now` adds what #team said lately. How to start, hand over and stop: `skills/clock-in/SKILL.md`.
 
 ## An AI with no shell
 It can't clone the repo or run the tests, so it has two ways:

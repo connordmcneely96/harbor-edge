@@ -46,6 +46,8 @@
  * proposal use Workers AI through AI Gateway, so our plan never reaches a free tier
  * that trains on prompts. Each agent has a weekly spend cap (AGENT_WEEKLY_USD).
  */
+import { brief, briefText, clock, ensureBriefing, holding, notesSince, seenAt, shiftOf, waitingFor, type Agent as ClockAgent, type Answer as ClockAnswer, type Briefing, type Change, type Task as BriefTask } from "./briefing";
+import { AGENT_RECORDS, answersTo } from "./agent-records";
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
 import { ensurePullCounts, readPullCounts, recordMainMerges, recordPullList, recordPullWebhook, readPullGaps, renderStandup, savePullGaps } from "./pull-counts";
 import { buildStandup, centralDateLabel, centralDay, centralHour, inClaimOrder, type StandupCard, type StandupIssue, type StandupPull } from "./standup";
@@ -53,7 +55,7 @@ import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
 import { agentOfPull, attemptsFor, ensureAttempts, handoffRecord, recordAttempt } from "./attempts";
 import { ASK_TEXT, claimAsk, closingReason, ensureMisses, fillMiss, missIssueText, missText, missesLine, missesList, pickReason, recordMiss } from "./misses";
-import { clearSilence, closeFlag, closeNoRecord, closeSilence, ensureFlags, flagsLine, fromTeam, hasRecord, isRecordComment, mayCloseFlag, openFlags, parseCloseCommand, raiseFlag, raiseSilence } from "./task-flags";
+import { clearSilence, closeFlag, closeNoRecord, closeSilence, ensureFlags, flagsLine, KIND_WORDS, fromTeam, hasRecord, isRecordComment, mayCloseFlag, openFlags, parseCloseCommand, raiseFlag, raiseSilence } from "./task-flags";
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
 import { mayPost, parseRoomPost, renderRoom, ROOM_TITLE, roomTarget, type RoomComment, type RoomMember, type RoomMessage } from "./room";
 import { anyWake, canWake, mailTarget, sendWake, sendWakeMail, WAKE_ENGINES, WAKE_NAME, wakeTarget, wakesFor, type Wake, type WakeEngine, type WakeInvocation, type WakeMember } from "./wake";
@@ -566,6 +568,7 @@ export class IntakeBrain extends DurableObject<Env> {
       ensureTrace(this.ctx.storage.sql); // T11: one trace ID, end to end (src/trace.ts)
       ensureHealth(this.ctx.storage.sql); // 40a: how the app answers, version by version
       ensureAttempts(this.ctx.storage.sql); ensureFlags(this.ctx.storage.sql); ensureMisses(this.ctx.storage.sql); // #251: attempt log and task flags; runway 77: miss log
+      ensureBriefing(this.ctx.storage.sql); // 264, 266: hand-overs and who is on shift
       ensurePullCounts(this.ctx.storage.sql); // 638V correction: count every PR, card or not (src/pull-counts.ts)
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS hub (id TEXT PRIMARY KEY, repo TEXT, issue INTEGER, issue_url TEXT, space_id TEXT, root_id TEXT, state TEXT, reported_at INTEGER)`);
     });
@@ -2646,6 +2649,47 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.logMiss(row, repo, "reworked", `revise:${itemId}:${h.toString(36)}`, `card ${trackerId(itemId)}`, "spec", words);
   }
 
+  private clockAgent(m: { id: string; name: string }): ClockAgent { return { ...m, engine: AGENT_RECORDS.find((r) => answersTo(r, m.name))?.engine ?? null }; }
+
+  /**
+   * What an agent reads first (264). Read-only: the read marker moves only when it says so. Titles come from this public repo
+   * alone; another repo's work is a number and a link, because an agent's own service may not see a private repo's words.
+   */
+  async briefing(member: { id: string; name: string }, had: { version?: string | null; rules?: string | null } = {}, now = Date.now()): Promise<Briefing> {
+    const me = this.clockAgent(member), sql = this.ctx.storage.sql, open = this.knowledgeRepo().toLowerCase(), read = seenAt(sql, me);
+    const from = read ? Math.max(read, now - 7 * 86_400_000) : now - 86_400_000, short = (r: string) => r.split("/")[1]!.toLowerCase();
+    let tasks: BriefTask[] | null = [], changes: Change[] | null = notesSince(sql, from);
+    const flags: string[] = [];
+    try {
+      for (const repo of this.buildRepos()) {
+        const issues = me.engine ? ((await this.cached(`brief:issues:${repo}`, () => this.gh("GET", `/repos/${repo}/issues?state=open&labels=building&per_page=50`), 60_000)) as Array<Record<string, any>>) : [];
+        for (const i of issues) if (!i.pull_request && (i.labels ?? []).some((l: any) => String(l?.name ?? l).toLowerCase() === `engine:${me.engine}`)) tasks.push({ task: `${short(repo)}#${i.number}`, title: repo.toLowerCase() === open ? String(i.title ?? "").slice(0, 120) : null, url: String(i.html_url ?? ""), quiet: now - Date.parse(String(i.updated_at ?? "")) > 86_400_000 });
+      }
+      const mine = new Set(tasks.map((t) => t.task));
+      for (const f of openFlags(sql)) if (mine.has(`${short(f.repo)}#${f.number}`)) flags.push(`${short(f.repo)}#${f.number} ${f.kinds.map((k) => KIND_WORDS[k]).join(", ")}`);
+    } catch { tasks = null; }
+    try {
+      for (const repo of this.buildRepos()) {
+        const pulls = (await this.cached(`brief:pulls:${repo}`, () => this.gh("GET", `/repos/${repo}/pulls?state=closed&sort=updated&direction=desc&per_page=30`), 60_000)) as Array<Record<string, any>>;
+        for (const p of pulls) { const at = Date.parse(String(p.merged_at ?? "")); if (at > from) changes.push({ at, what: `${short(repo)}#${p.number} merged${repo.toLowerCase() === open ? `: ${String(p.title ?? "").slice(0, 120)}` : ""}` }); }
+      }
+      changes = changes.sort((a, b) => b.at - a.at).slice(0, 20);
+    } catch { changes = null; }
+    return brief(me, { shift: shiftOf(sql, me), tasks, holding: holding(sql, me, now), handovers: waitingFor(sql, me, now), flags, changes, since: new Date(from).toISOString() }, had, now);
+  }
+  async briefingText(member: { id: string; name: string }): Promise<string> { return briefText(await this.briefing(member)); }
+
+  /** Clock in, out, finish, or mark as read (266). Agents only; the Worker checks the key. */
+  async clock(member: { id: string; name: string }, body: Record<string, unknown>, now = Date.now()): Promise<ClockAnswer> {
+    const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; displayName?: string; ownerId?: string; agentKind?: string }[] };
+    const agents = members.filter((m) => (m.ownerId || m.agentKind) && m.displayName), self = await this.me();
+    const find = (name: string) => {
+      const n = name.trim().toLowerCase(), hits = agents.filter((m) => m.id !== self && (m.displayName!.toLowerCase() === n || AGENT_RECORDS.some((r) => answersTo(r, m.displayName!) && (r.id === n || r.names.some((x) => x.toLowerCase() === n)))));
+      return hits.length === 1 ? { id: hits[0]!.id, name: hits[0]!.displayName! } : null;
+    };
+    return clock(this.ctx.storage.sql, this.clockAgent(member), body, find, now);
+  }
+
   /** "@LLD Agent miss: …" (a person fills a line) and "@LLD Agent misses" (the last ten). Private lines show only in their own Space. */
   async missCommand(kind: "miss" | "misses", text: string, spaceId: string, rootId: string): Promise<string> {
     const sql = this.ctx.storage.sql;
@@ -3073,9 +3117,9 @@ export class IntakeBrain extends DurableObject<Env> {
     return sent.some((x) => x.endsWith("sent")) ? (sent.every((x) => x.endsWith("sent")) ? "sent" : sent.join(", ")) : sent.join(", ") || "not sent";
   }
 
-  private async cached(key: string, load: () => Promise<unknown>): Promise<unknown> {
+  private async cached(key: string, load: () => Promise<unknown>, ttl = 10 * 60_000): Promise<unknown> {
     const hit = this.cache.get(key);
-    if (hit && Date.now() - hit.at < 10 * 60_000) return hit.value;
+    if (hit && Date.now() - hit.at < ttl) return hit.value;
     const value = await load();
     this.cache.set(key, { at: Date.now(), value });
     return value;

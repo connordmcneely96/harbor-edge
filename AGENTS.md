@@ -22,6 +22,10 @@ The deployment of Rowboat's Harbor (Spaces server) and Spaces web app to Cloudfl
 | `knowledge/` | Notebook / research inbox → digest → sprint items. |
 | `skills/` | Shared skills every agent reads (runway 22 / 632E). Index + Harbor starters; vendored packs stay in `.claude/skills/`. MCP allowlist is `MCP_SERVERS` / `src/mcp.ts`. |
 
+## Start here
+
+Clock in first: `node scripts/harbor-seat.mjs brief` (or **@LLD Agent clock in** in a thread). Clock out when you stop. The page for every engine is `skills/clock-in/SKILL.md`.
+
 ## Rules
 
 1. **Never commit secrets.** Tokens, database URLs and keys go in GitHub Actions secrets. The Supabase *publishable* key and the issuer URL are public by design and live in `harbor.config.env`.
