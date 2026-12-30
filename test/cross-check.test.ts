@@ -57,7 +57,7 @@ test("at most ten findings are kept, and the rest are counted", () => {
 test("proof: an empty review and an unreadable one give different answers", () => {
   const empty = readFindings("", change);
   const bad = readFindings("I looked at it and it seems fine overall, thanks!", change);
-  assert.equal(empty.status, "none");
+  assert.equal(empty.status, "empty");
   assert.equal(bad.status, "unreadable");
   assert.equal(bad.status === "unreadable" && bad.reason, "could not read the review");
   assert.notEqual(empty.status, bad.status);
@@ -131,7 +131,7 @@ test("break: empty input", () => {
   assert.doesNotThrow(() => reviewBrief(null, null));
   assert.match(reviewBrief({}, []), /\(not given\)/);
   assert.equal(readFindings(null, null).status, "unreadable");
-  assert.equal(readFindings("", []).status, "none");
+  assert.equal(readFindings("", []).status, "empty");
   assert.equal(nextStep(undefined, undefined), "needs a person");
   assert.ok(reviewNote(null).endsWith("Advice only. A person merges."));
   assert.ok(reviewNote(undefined).endsWith("Advice only. A person merges."));
@@ -180,4 +180,12 @@ test("break: odd characters", () => {
   assert.doesNotMatch(note, /[@<>*]|‮|\u0000/);
   assert.equal(reviewerFor(odd, [odd]).to, "person");
   assert.equal(reviewerFor(" GROK ", ["Claude"]).to === "engine", true);
+});
+
+test("a finding written as file:line counts, a file name that holds part of the banned word stays readable, an empty review says nothing was checked", () => {
+  const r = readFindings("File: src/a.ts:12\nWrong: second click posts twice\nSteps: click twice", ["src/a.ts"]);
+  assert.equal(r.findings.length, 1); assert.deepEqual([r.findings[0]!.file, r.findings[0]!.line], ["src/a.ts", 12]);
+  const note = reviewNote({ reviewer: "grok", round: 1, status: "read", findings: [{ file: "src/approvals.ts", line: 3, wrong: "approved twice", steps: "tap" }] });
+  assert.match(note, /src\/approvals\.ts line 3/); assert.doesNotMatch(note, /approved/i);
+  assert.match(reviewNote({ status: "empty" }), /Nothing was checked/);
 });

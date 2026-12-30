@@ -95,7 +95,7 @@ export interface Finding { file: string; line: number | null; wrong: string; ste
 export interface Drop { finding: Partial<Finding>; reason: "no steps to repeat it" | "file is not in the change" | "more than ten findings" | "nothing said is wrong" }
 export type Review =
   | { status: "read"; findings: Finding[]; dropped: Drop[]; counts: Record<string, number> }
-  | { status: "none"; findings: Finding[]; dropped: Drop[]; counts: Record<string, number> }
+  | { status: "none" | "empty"; findings: Finding[]; dropped: Drop[]; counts: Record<string, number> }
   | { status: "unreadable"; reason: "could not read the review"; findings: []; dropped: []; counts: Record<string, number> };
 
 export const MAX_FINDINGS = 10;
@@ -160,7 +160,7 @@ export function readFindings(input: unknown, changedFiles: unknown): Review {
     if (!Array.isArray(input)) return unreadable;
   }
   const t = typeof input === "string" ? input : JSON.stringify(input);
-  if (!t.trim()) return { status: "none", findings: [], dropped: [], counts };
+  if (!t.trim()) return { status: "empty", findings: [], dropped: [], counts }; // nobody reviewed anything: not the same as a review that found nothing
   if (NO_FINDINGS.test(t)) return { status: "none", findings: [], dropped: [], counts };
   const raws = fromJson(t.trim()) ?? fromText(t);
   if (!raws.length) return unreadable;
@@ -170,12 +170,13 @@ export function readFindings(input: unknown, changedFiles: unknown): Review {
   const drop = (finding: Partial<Finding>, reason: Drop["reason"]) => { dropped.push({ finding, reason }); counts[reason] = (counts[reason] ?? 0) + 1; };
   let parsedAny = false;
   for (const r of raws) {
-    const file = normPath(r.file);
+    const at = /^(.*?):(\d+)(?:[-:]\d+)?$/.exec(normPath(r.file)); // "src/a.ts:12", the way most reviewers write it
+    const file = at ? at[1]! : normPath(r.file);
     const wrong = String(r.wrong ?? "").trim();
     const steps = String(r.steps ?? "").trim();
     if (!file && !wrong && !steps) continue;
     parsedAny = true;
-    const lineNo = r.line != null && /\d+/.test(String(r.line)) ? Number(String(r.line).match(/\d+/)![0]) : null;
+    const lineNo = r.line != null && /\d+/.test(String(r.line)) ? Number(String(r.line).match(/\d+/)![0]) : at ? Number(at[2]) : null;
     const f: Finding = { file, line: lineNo, wrong, steps };
     if (!steps || /^(?:none|n\/a|-|unknown)$/i.test(steps)) { drop(f, "no steps to repeat it"); continue; }
     if (!file || !changed.has(file)) { drop(f, "file is not in the change"); continue; }
@@ -222,7 +223,8 @@ export function plainWords(v: unknown, max = 300): string {
     .slice(0, max);
 }
 
-const noApproved = (s: string) => s.replace(/approv(ed|al|es|ing)?/gi, (m) => `(word removed: ${m.length} letters)`);
+/** Only the word itself: "src/approvals.ts" must stay readable. */
+const noApproved = (s: string) => s.replace(/approved/gi, "said yes to");
 
 export interface NoteInput {
   reviewer?: unknown;
@@ -246,6 +248,7 @@ export function reviewNote(n: NoteInput | null | undefined): string {
   else for (const d of dropped) counts[d.reason] = (counts[d.reason] ?? 0) + 1;
   const lines = [`Cross-check, round ${round}. Checked by: ${who}.`];
   if (x.status === "unreadable") lines.push("Could not read the review.");
+  else if (x.status === "empty") lines.push("The review was empty. Nothing was checked.");
   else if (!kept.length) lines.push("No findings kept.");
   else {
     lines.push(`Findings kept: ${kept.length}`);
