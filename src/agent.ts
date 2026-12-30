@@ -445,7 +445,7 @@ export class AgentBrain extends DurableObject<Env> {
         const who = this.names.get(inv.trigger.authorId) ?? "someone";
         const skip = action === "skip" || intent?.kind === "skip";
         const repo = (intent?.kind === "build" ? intent.repo : undefined) ?? pickedRepo;
-        return void (await say(await intake.approveInThread(threadRootId, repo, who, skip)));
+        return void (await say(await intake.approveInThread(threadRootId, repo, who, skip, inv.trigger.authorId)));
       }
       if (action !== "chat") {
         await this.loadNames();
