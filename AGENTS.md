@@ -53,6 +53,10 @@ The deployment of Rowboat's Harbor (Spaces server) and Spaces web app to Cloudfl
 - **Only a person adds `ready`.** Kill switch: repository variable `DISPATCH=off`. It needs the `DISPATCH_TOKEN` secret (fine-grained, this repo only, Issues read and write); without it the run leaves a warning and does nothing.
 - It never merges, deploys or edits code. This is separate from the in-Worker sprint autopilot (`src/sprint-autopilot.ts`), which records planning rounds and claims but does not start a builder.
 
+## Check guard (73)
+
+- `.github/workflows/check-guard.yml` runs main's `scripts/check-guard.mjs` on every pull request. It labels `touches-checks` and lists the files when a change edits a workflow, a gate, a merge or approval rule, or takes checks out of a test. It blocks nothing. New files that judge a change go in `GUARDED`.
+
 ## Wake on mention (src/wake.ts)
 
 - A mention Rowboat accepts for an agent whose name contains "Grok" starts Grok Bot's webhook routine at once: a POST with the thread's IDs and link, never the words. The agent then reads the thread through its own Harbor seat.
