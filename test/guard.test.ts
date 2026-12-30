@@ -42,3 +42,22 @@ test("in Harbor: one label and one comment per pull request, a new push updates 
   assert.deepEqual(sent.slice(4), ["POST /7/labels", "POST /7/comments listed"], "a missed webhook is caught by the sweep, once"); assert.equal(kv.has("guard:o/r#5"), false);
 });
 test("it isn't a workflow on pull_request_target any more", () => assert.equal(existsSync(new URL("../.github/workflows/check-guard.yml", import.meta.url)), false));
+
+test("a key that can only read is told once, waited on, and tried again later; a passing limit is not blamed on the key", async () => {
+  const db = new DatabaseSync(":memory:"), kv = new Map<string, any>();
+  const sql = { exec: (q: string, ...a: unknown[]) => { const st = db.prepare(q); if (/^\s*SELECT/i.test(q)) return { toArray: () => st.all(...(a as never[])) }; st.run(...(a as never[])); return { toArray: () => [] }; } };
+  const ctx = { blockConcurrencyWhile: (fn: () => unknown) => fn(), storage: { sql, get: async (k: string) => kv.get(k), put: async (k: string, v: unknown) => void kv.set(k, v), delete: async (k: string) => void kv.delete(k), list: async () => new Map(), setAlarm: async () => {}, getAlarm: async () => null } };
+  const b = new IntakeBrain(ctx as never, { AGENT_KEY: "k", AGENT_ORG: "o", INTAKE_GH_TOKEN: "t", INTAKE_GH_REPO: "o/r", BUILD_REPOS: "o/r", APEX_DOMAIN: "s.e.com" } as never) as any;
+  let tries = 0, why = "GitHub POST /x → 403 Resource not accessible by personal access token"; const told: any[] = []; b.alert = async (a: any) => { told.push(a); return []; };
+  b.ghCall = async (m: string) => { if (m === "GET") return [f("src/merge.ts")]; tries++; throw new Error(why); };
+  const pr = { number: 5, head: { sha: "a" } };
+  for (let i = 0; i < 15; i++) await b.guardPull("o/r", pr);
+  assert.equal(tries, 1, "one try, not one a sweep"); assert.equal(told.length, 1); assert.match(told[0].body, /Pull requests to Read and write/);
+  kv.set("guard:o/r#5", { ...kv.get("guard:o/r#5"), refused: Date.now() - 7 * 3_600_000 });
+  b.ghCall = async (m: string) => { if (m === "GET") return [f("src/merge.ts")]; tries++; return { id: 9 }; };
+  await b.guardPull("o/r", pr); await b.guardPull("o/r", pr); assert.equal(tries, 3, "the label and the comment, once"); assert.equal(kv.get("guard:o/r#5").refused, undefined); assert.equal(told.length, 1);
+  why = "GitHub POST /x → 403 You have exceeded a secondary rate limit"; b.ghCall = async (m: string) => { if (m === "GET") return [f("src/merge.ts")]; throw new Error(why); };
+  await b.guardPull("o/r", { number: 6, head: { sha: "a" } }); assert.equal(told.length, 1); assert.equal(kv.get("guard:o/r#6"), undefined);
+  b.ghCall = async (m: string, p: string) => { if (m !== "GET") throw new Error("GitHub POST /x → 403 no"); return p.includes("/pulls?") ? [] : { number: 5, state: "open", pull_request: {} }; };
+  b.paused = async () => null; assert.match((await b.sayToRun("o/r", 5, "Go on with the second part", "Connor")).text, /Read and write/);
+});
