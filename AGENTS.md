@@ -64,6 +64,9 @@ Clock in first: `node scripts/harbor-seat.mjs brief` (or **@LLD Agent clock in**
 
 - `src/health.ts` compares the new version with the last one: every five minutes for fifteen minutes, then after an hour and a day. It alerts once with the link to **Rollback Harbor**. Nothing reverts by itself.
 - `.github/workflows/rollback.yml` is started by a person. It calls `deploy.yml` with an earlier commit of main, so there is one way to deploy. A Durable Object migration can't be undone this way: say so in any pull request that adds one.
+## Quiet by default (109)
+
+- An alert rings a phone only when a person has to do something, or asked for it. News (a card came in, an issue was filed, a pull request opened) gets `fyi: true`: it is kept and told once, at 18:00 Central (`src/later.ts`). A new `alert()` call needs that choice made. When unsure, it is news.
 ## Look at the app (72)
 
 - `scripts/look.mjs` runs on every pull request (CI job `look`): it opens each screen the change can touch at 390 and at 320 with text at 200%, with made-up data from `test/look/world.mjs`, and says passed, failed, blocked or not tested. The pictures are in the run's `look` file. A new screen gets a line in `SCREENS`; a new address gets an answer in `world.mjs`. Never put a real name, message or plan there: this repo is public. Not run is **not tested**, never passed.

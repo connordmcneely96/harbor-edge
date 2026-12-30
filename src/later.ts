@@ -41,3 +41,15 @@ export function heldAlert(held: Held[], home: string): Alert | null {
 export function backAlert(titles: string[], home: string): Alert {
   return titles.length === 1 ? { level: "normal", title: "Back from later", body: titles[0]!.slice(0, 200), url: home } : { level: "normal", title: `${titles.length} cards are back`, body: titles.slice(0, 4).map((t) => t.slice(0, 80)).join("\n"), url: home };
 }
+
+// ── quiet by default (31, 109) ───────────────────────────────────────────────
+/** News nobody has to act on is kept and told once a day, at this Central hour. What needs a person still rings at once. */
+export const ROUNDUP_HOUR = 18;
+/** One message for the day. Null when nothing happened: a round-up that says "nothing" is noise. */
+export function roundup(held: Held[], home: string): Alert | null {
+  if (!held.length) return null;
+  const titles = [...new Set(held.map((h) => h.title))];
+  return { level: "normal", title: `Today in Harbor: ${titles.length} ${titles.length === 1 ? "thing" : "things"} to know`, body: titles.slice(-6).map((t) => t.slice(0, 90)).join("\n") + (titles.length > 6 ? `\nand ${titles.length - 6} more` : "") + "\nNothing here waits for you.", url: home };
+}
+/** Focus: how long a person's phone stays quiet from now. Whole minutes, at most eight hours; 0 ends it. */
+export const focusOk = (m: unknown): m is number => typeof m === "number" && Number.isInteger(m) && m >= 0 && m <= 480;

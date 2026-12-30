@@ -368,7 +368,7 @@ cat > src/worker.ts <<'HARBOR_EOF'
  * so org resolution and self-described URLs (MCP and OAuth metadata) stay correct.
  */
 import { readNotes } from "./fix";
-import { readQuiet } from "./later";
+import { focusOk, readQuiet } from "./later";
 import { readSub } from "./push";
 import { Container, getContainer } from "@cloudflare/containers";
 import { Client } from "pg";
@@ -965,7 +965,8 @@ async function pushRoute(request: Request, env: Env, url: URL): Promise<Response
     if (g instanceof Response) return g;
     const key = await (async () => intakeOf(env).pushKey())().catch(() => null);
     const quiet = await (async () => intakeOf(env).quietOf(g.member.id!))().catch(() => null);
-    return key ? g.say(200, { key, quiet }) : g.say(502, { error: "Harbor can't set up alerts right now." });
+    const focus = await (async () => intakeOf(env).focusOf(g.member.id!))().catch(() => 0);
+    return key ? g.say(200, { key, quiet, focus }) : g.say(502, { error: "Harbor can't set up alerts right now." });
   }
   const p = await personPost(request, env, url);
   if (p instanceof Response) return p;
@@ -974,6 +975,11 @@ async function pushRoute(request: Request, env: Env, url: URL): Promise<Response
     if (!q) return p.say(400, { error: "Pick two different times." });
     const s = await (async (): Promise<{ status: number; ok: boolean; text: string }> => intakeOf(env).setQuiet(p.member.id!, q))().catch(() => null);
     return s ? p.say(200, { ok: s.ok, text: s.text }) : p.say(502, { error: "Harbor couldn't save that. Nothing changed." });
+  }
+  if (p.body?.focus !== undefined) { // Settings → Quiet for two hours
+    if (!focusOk(p.body.focus)) return p.say(400, { error: "send whole minutes, at most 480" });
+    const f = await (async (): Promise<{ status: number; ok: boolean; text: string; until: number }> => intakeOf(env).setFocus(p.member.id!, p.body!.focus as number))().catch(() => null);
+    return f ? p.say(200, f) : p.say(502, { error: "Harbor couldn't save that. Nothing changed." });
   }
   if (typeof p.body?.test === "string") { // Settings → Send a test
     const t = await (async (): Promise<{ status: number; ok: boolean; text: string }> => intakeOf(env).pushTest((p.body!.test as string).slice(0, 1024), p.member.id!))().catch(() => null);
@@ -3628,7 +3634,7 @@ import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId,
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 import { engineOf, extractPatch, refusePatch } from "./patch";
 import { PLANTED_LINE, plantedLine, plantedOrders } from "./planted";
-import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet } from "./later";
+import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet, ROUNDUP_HOUR, roundup } from "./later";
 import { qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
 import { ensureOutbox, logWrite, once, outboxLine, outcomeOf, unsettled } from "./outbox";
 import { claimLine, forJudging } from "./claims";
@@ -5090,7 +5096,7 @@ export class IntakeBrain extends DurableObject<Env> {
     log.push(`rowboat: posted ${keep.length} card(s)`);
     // 638H: a ping when cards land. Titles only for shared spaces (a private save stays private on the phone too).
     if (keep.length && !toSpace) {
-      await this.alert({ level: "normal", title: `${keep.length} new card${keep.length === 1 ? "" : "s"} in #${await this.spaceName(spaceId)}`, body: keep.slice(0, 3).map((d) => `- ${d.card.proposal_title}`).join("\n"), url: this.webUrl() });
+      await this.alert({ level: "normal", fyi: true, title: `${keep.length} new card${keep.length === 1 ? "" : "s"} in #${await this.spaceName(spaceId)}`, body: keep.slice(0, 3).map((d) => `- ${d.card.proposal_title}`).join("\n"), url: this.webUrl() });
     }
   }
 
@@ -5559,7 +5565,7 @@ export class IntakeBrain extends DurableObject<Env> {
         actingMode: "direct",
       }).catch(() => {});
       log.push(`promoted ${itemId} → #${issue.number}`);
-      if (!existing && !row.origin_space) await this.alert({ level: "normal", title: `Issue #${issue.number} filed in ${repo.split("/")[1]}`, body: `${spec.title}. The builder opens a PR next.`, url: issue.html_url });
+      if (!existing && !row.origin_space) await this.alert({ level: "normal", fyi: true, title: `Issue #${issue.number} filed in ${repo.split("/")[1]}`, body: `${spec.title}. The builder opens a PR next.`, url: issue.html_url });
       await this.gardenUpdate(itemId, "building", { repo, issue: issue.html_url });
     } catch (err) {
       log.push(`dispatch ${itemId} failed: ${String(err).slice(0, 200)}`);
@@ -5873,7 +5879,7 @@ export class IntakeBrain extends DurableObject<Env> {
             this.ctx.storage.sql.exec("UPDATE hub SET state = 'waiting', reported_at = ? WHERE id = ?", Date.now(), id);
             const thread = this.threadLink(String(r.space_id), String(r.root_id));
             await call("POST", `/v1/spaces/${String(r.space_id)}/messages`, { threadRoot: String(r.root_id), body: `⏸ I need you: ${need}, mentioning me. ${String(r.issue_url)}`, actingMode: "direct" }).catch(() => {});
-            await this.alert({ level: "normal", title: "Claude needs you", body: need, url: thread });
+            await this.alert({ level: "high", title: "Claude needs you", body: need, url: thread });
             continue;
           }
           if (heartbeatDue(Number(r.reported_at), Date.now())) {
@@ -6182,7 +6188,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const tid = shortId(String(item.id));
     const why = v.reason === "no_pr" ? "finished without opening a PR" : v.reason === "budget_exhausted" ? "stopped: budget used up" : "stopped as blocked";
     if (item.space_id && item.root_id) await this.say(String(item.space_id), String(item.root_id), `⏸ The builder ${why} (${repo.split("/")[1]} [#${item.issue}](${issueUrl})). Its note says what it needs. Read it, then comment \`@claude\` on the issue to retry, or close the issue. · ID \`${tid}\``).catch(() => {});
-    await this.alert({ level: "normal", title: `Build needs you: ${tid}`, body: `${String(item.title ?? "A Harbor build")} in ${repo.split("/")[1]}: the builder ${why}.`, url: issueUrl || v.job || undefined }).catch(() => []);
+    await this.alert({ level: "high", title: `Build needs you: ${tid}`, body: `${String(item.title ?? "A Harbor build")} in ${repo.split("/")[1]}: the builder ${why}.`, url: issueUrl || v.job || undefined }).catch(() => []);
   }
 
   /**
@@ -6762,6 +6768,10 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /** Send a phone alert (630T). Never throws; the caller has already posted in Rowboat. */
   private async alert(a: Alert): Promise<string[]> {
+    if (a.fyi) { // 109: news, not a question
+      await this.ctx.storage.put("roundup", [...((await this.ctx.storage.get<Held[]>("roundup")) ?? []), { title: a.title.slice(0, 120), body: "" }].slice(-HELD_MAX));
+      return ["kept for the evening round-up"];
+    }
     const sent = await notify(this.env, a);
     const pushed = await this.pushAll(a).catch(() => null); // Harbor's own alerts (300) go beside the channels
     if (pushed) sent.push(pushed);
@@ -6814,7 +6824,7 @@ export class IntakeBrain extends DurableObject<Env> {
     if (!text || !to.length) return null;
     const hush = new Set<string>();
     if (a.level !== "emergency") for (const id of new Set(to.map((s) => s.memberId))) {
-      if (!quietNow(await this.ctx.storage.get<Quiet>(`push:quiet:${id}`), Date.now())) continue;
+      if (!quietNow(await this.ctx.storage.get<Quiet>(`push:quiet:${id}`), Date.now()) && (await this.focusUntil(id)) <= Date.now()) continue;
       hush.add(id);
       await this.ctx.storage.put(`push:held:${id}`, [...((await this.ctx.storage.get<Held[]>(`push:held:${id}`)) ?? []), { title: a.title.slice(0, 120), body: a.body.slice(0, 400), ...(a.url ? { url: a.url } : {}) }].slice(-HELD_MAX));
     }
@@ -6849,6 +6859,15 @@ export class IntakeBrain extends DurableObject<Env> {
     this.ctx.storage.sql.exec("INSERT INTO snoozes (member, item, until, told) VALUES (?, ?, ?, 0) ON CONFLICT(member, item) DO UPDATE SET until = excluded.until, told = 0", memberId, tracker, until);
     return { status: 200, ok: true, text: "Put off." };
   }
+  private async focusUntil(memberId: string): Promise<number> { return (await this.ctx.storage.get<number>(`push:focus:${memberId}`)) ?? 0; }
+  /** Focus (31): one person's phone is quiet for a while, then gets what it missed as one alert. */
+  async setFocus(memberId: string, minutes: number): Promise<{ status: number; ok: boolean; text: string; until: number }> {
+    const until = minutes ? Date.now() + minutes * 60_000 : 0;
+    if (until) await this.ctx.storage.put(`push:focus:${memberId}`, until); else await this.ctx.storage.delete(`push:focus:${memberId}`);
+    if (!until) await this.dueTick();
+    return { status: 200, ok: true, text: until ? "Quiet. What comes in waits and arrives together." : "Alerts are back.", until };
+  }
+  async focusOf(memberId: string): Promise<number> { const t = await this.focusUntil(memberId); return t > Date.now() ? t : 0; }
   async quietOf(memberId: string): Promise<Quiet | null> { return (await this.ctx.storage.get<Quiet>(`push:quiet:${memberId}`)) ?? null; }
   async setQuiet(memberId: string, q: Quiet): Promise<{ status: number; ok: boolean; text: string }> {
     await this.ctx.storage.put(`push:quiet:${memberId}`, q);
@@ -6894,13 +6913,24 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.deliverFollowups(now); // runway 105: dated follow-ups
     const subs = await this.pushSubs();
     for (const [m, titles] of due) await this.pushTo(backAlert(titles, home), subs.filter((s) => s.memberId === m)).catch(() => null);
+    await this.eveningRoundup(home, now).catch((err) => console.error(JSON.stringify({ msg: "round-up failed", error: String(err).slice(0, 200) })));
     for (const [key, held] of await this.ctx.storage.list<Held[]>({ prefix: "push:held:" })) {
       const m = key.slice("push:held:".length);
-      if (quietNow(await this.quietOf(m), now)) continue;
+      if (quietNow(await this.quietOf(m), now) || (await this.focusUntil(m)) > now) continue;
       await this.ctx.storage.delete(key);
       const a = heldAlert(held, home);
       if (a) await this.pushTo(a, subs.filter((s) => s.memberId === m)).catch(() => null);
     }
+  }
+
+  /** Once a Central day, from 18:00. The day is marked and the list cleared before it is sent, so a restart can't send it twice. */
+  private async eveningRoundup(home: string, now: number): Promise<void> {
+    const day = centralDay(now);
+    if (centralHour(now) < ROUNDUP_HOUR || (await this.ctx.storage.get<string>("roundup:day")) === day) return;
+    const held = (await this.ctx.storage.get<Held[]>("roundup")) ?? [], a = roundup(held, home);
+    if (!a) return; // a quiet day stays open: something at 18:20 is still told today
+    await this.ctx.storage.put("roundup:day", day); await this.ctx.storage.delete("roundup");
+    await this.alert(a);
   }
 
   private liveCache: { at: number; data: Record<string, unknown> } | null = null;
@@ -7296,7 +7326,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const row: BackupDrill = { backupId: id, timestamp: Date.now(), status: ok ? "success" : "failure", details: ok ? "Restored into an empty database, every table matched" : "Did not finish" };
     await this.ctx.storage.put("backups", [row, ...list.filter((b) => b.backupId !== id)].slice(0, 24)); // a re-run replaces its own row
     await this.ctx.storage.delete("backup:late");
-    await this.alert({ level: ok ? "normal" : "high", title: ok ? "Harbor is backed up" : "Harbor's backup did not finish", body: ok ? "The copy was restored and every table matched." : "The last good copy is still there. Open the run to see where it stopped.", url: run.html_url ?? `https://github.com/${repo}/actions` }).catch(() => []);
+    await this.alert({ level: ok ? "normal" : "high", ...(ok ? { fyi: true as const } : {}), title: ok ? "Harbor is backed up" : "Harbor's backup did not finish", body: ok ? "The copy was restored and every table matched." : "The last good copy is still there. Open the run to see where it stopped.", url: run.html_url ?? `https://github.com/${repo}/actions` }).catch(() => []);
     return "ok";
   }
   private async backups(): Promise<BackupDrill[]> { return (await this.ctx.storage.get<BackupDrill[]>("backups")) ?? []; }
@@ -7343,7 +7373,7 @@ export class IntakeBrain extends DurableObject<Env> {
         this.traceEvent(String(item.id), "pr", `${repo}#${pr.number}`);
         await tell(item, `🛠 ${link} opened: **${cell(pr.title)}** — waiting for checks and a review.`);
         await this.sprintsNote(item, "in_progress", `PR #${pr.number} opened: ${pr.html_url}`);
-        await this.alert({ level: "normal", title: `PR #${pr.number} opened in ${repo.split("/")[1]}`, body: `${pr.title}. Waiting for checks.`, url: pr.html_url });
+        await this.alert({ level: "normal", fyi: true, title: `PR #${pr.number} opened in ${repo.split("/")[1]}`, body: `${pr.title}. Waiting for checks.`, url: pr.html_url });
         // 640T: autopilot stops at the pull request (never merges).
         await this.autopilotOnPull(String(item.id), pr.html_url).catch(() => {});
       } else if (payload.action === "closed") {
@@ -11898,6 +11928,18 @@ export function heldAlert(held: Held[], home: string): Alert | null {
 export function backAlert(titles: string[], home: string): Alert {
   return titles.length === 1 ? { level: "normal", title: "Back from later", body: titles[0]!.slice(0, 200), url: home } : { level: "normal", title: `${titles.length} cards are back`, body: titles.slice(0, 4).map((t) => t.slice(0, 80)).join("\n"), url: home };
 }
+
+// ── quiet by default (31, 109) ───────────────────────────────────────────────
+/** News nobody has to act on is kept and told once a day, at this Central hour. What needs a person still rings at once. */
+export const ROUNDUP_HOUR = 18;
+/** One message for the day. Null when nothing happened: a round-up that says "nothing" is noise. */
+export function roundup(held: Held[], home: string): Alert | null {
+  if (!held.length) return null;
+  const titles = [...new Set(held.map((h) => h.title))];
+  return { level: "normal", title: `Today in Harbor: ${titles.length} ${titles.length === 1 ? "thing" : "things"} to know`, body: titles.slice(-6).map((t) => t.slice(0, 90)).join("\n") + (titles.length > 6 ? `\nand ${titles.length - 6} more` : "") + "\nNothing here waits for you.", url: home };
+}
+/** Focus: how long a person's phone stays quiet from now. Whole minutes, at most eight hours; 0 ends it. */
+export const focusOk = (m: unknown): m is number => typeof m === "number" && Number.isInteger(m) && m >= 0 && m <= 480;
 HARBOR_EOF
 
 cat > src/push.ts <<'HARBOR_EOF'
@@ -15308,7 +15350,7 @@ cat > src/notify.ts <<'HARBOR_EOF'
 // Every alert also lands in a Rowboat thread from its caller, so the phone is never the only record.
 
 export type AlertLevel = "quiet" | "normal" | "high" | "emergency";
-export type Alert = { level: AlertLevel; title: string; body: string; url?: string; /** the member who caused it: their own phone stays quiet */ from?: string };
+export type Alert = { level: AlertLevel; title: string; body: string; url?: string; /** the member who caused it: their own phone stays quiet */ from?: string; /** nothing to do: it waits for the evening round-up instead of buzzing (109) */ fyi?: true };
 export type NotifyEnv = { NTFY_TOPIC?: string; NTFY_SERVER?: string; NTFY_TOKEN?: string; PUSHOVER_TOKEN?: string; PUSHOVER_USER?: string; TELEGRAM_BOT_TOKEN?: string; TELEGRAM_CHAT_ID?: string };
 
 const NTFY_PRIORITY: Record<AlertLevel, string> = { quiet: "2", normal: "3", high: "4", emergency: "5" };

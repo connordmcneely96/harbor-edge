@@ -21,7 +21,7 @@
  * so org resolution and self-described URLs (MCP and OAuth metadata) stay correct.
  */
 import { readNotes } from "./fix";
-import { readQuiet } from "./later";
+import { focusOk, readQuiet } from "./later";
 import { readSub } from "./push";
 import { Container, getContainer } from "@cloudflare/containers";
 import { Client } from "pg";
@@ -618,7 +618,8 @@ async function pushRoute(request: Request, env: Env, url: URL): Promise<Response
     if (g instanceof Response) return g;
     const key = await (async () => intakeOf(env).pushKey())().catch(() => null);
     const quiet = await (async () => intakeOf(env).quietOf(g.member.id!))().catch(() => null);
-    return key ? g.say(200, { key, quiet }) : g.say(502, { error: "Harbor can't set up alerts right now." });
+    const focus = await (async () => intakeOf(env).focusOf(g.member.id!))().catch(() => 0);
+    return key ? g.say(200, { key, quiet, focus }) : g.say(502, { error: "Harbor can't set up alerts right now." });
   }
   const p = await personPost(request, env, url);
   if (p instanceof Response) return p;
@@ -627,6 +628,11 @@ async function pushRoute(request: Request, env: Env, url: URL): Promise<Response
     if (!q) return p.say(400, { error: "Pick two different times." });
     const s = await (async (): Promise<{ status: number; ok: boolean; text: string }> => intakeOf(env).setQuiet(p.member.id!, q))().catch(() => null);
     return s ? p.say(200, { ok: s.ok, text: s.text }) : p.say(502, { error: "Harbor couldn't save that. Nothing changed." });
+  }
+  if (p.body?.focus !== undefined) { // Settings → Quiet for two hours
+    if (!focusOk(p.body.focus)) return p.say(400, { error: "send whole minutes, at most 480" });
+    const f = await (async (): Promise<{ status: number; ok: boolean; text: string; until: number }> => intakeOf(env).setFocus(p.member.id!, p.body!.focus as number))().catch(() => null);
+    return f ? p.say(200, f) : p.say(502, { error: "Harbor couldn't save that. Nothing changed." });
   }
   if (typeof p.body?.test === "string") { // Settings → Send a test
     const t = await (async (): Promise<{ status: number; ok: boolean; text: string }> => intakeOf(env).pushTest((p.body!.test as string).slice(0, 1024), p.member.id!))().catch(() => null);

@@ -36,7 +36,7 @@ export function createSettings({ api, apex, sheet, info }) {
       const box = el("div", "settings");
       const row = (name, why, control) => { const r = el("div", "set-row"), t = el("div"); t.append(el("b", "", name), why); r.append(t, control); return r; };
 
-      const why = el("span", "", "Specs to approve, failed builds, and messages from the team."), sw = el("button", "switch"); sw.type = "button"; sw.setAttribute("role", "switch"); sw.setAttribute("aria-label", "Alerts on this device"); sw.setAttribute("aria-checked", "false");
+      const why = el("span", "", "Only what needs you rings. The rest comes once, at six in the evening."), sw = el("button", "switch"); sw.type = "button"; sw.setAttribute("role", "switch"); sw.setAttribute("aria-label", "Alerts on this device"); sw.setAttribute("aria-checked", "false");
       const block = pushBlock({ sw: "serviceWorker" in navigator, push: "PushManager" in window && "Notification" in window, permission: globalThis.Notification?.permission });
       if (block) { sw.disabled = true; why.textContent = block; } else mine().then((s) => sw.setAttribute("aria-checked", String(!!s && Notification.permission === "granted"))).then(() => tryRow()).catch(() => {});
       sw.addEventListener("click", async () => {
@@ -64,9 +64,13 @@ export function createSettings({ api, apex, sheet, info }) {
       };
       quiet.addEventListener("click", () => { buzz(10); save(quiet.getAttribute("aria-checked") !== "true"); });
       for (const i of [from, to]) i.addEventListener("change", () => save(true));
+      // Focus: two quiet hours from now, on every device of yours.
+      const focus = el("button", "btn-ghost", "Start"), calm = el("span", "", "For when you need two hours."), focusRow = row("Quiet for two hours", calm, focus); let until = 0; focus.type = "button"; calm.setAttribute("role", "status"); focusRow.hidden = true;
+      const focusDraw = () => { const on = until > Date.now(); focus.textContent = on ? "End" : "Start"; calm.textContent = on ? `Quiet until ${new Date(until).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}. What comes in waits.` : "For when you need two hours."; };
+      focus.addEventListener("click", async () => { focus.disabled = true; buzz(10); try { until = (await post({ focus: until > Date.now() ? 0 : 120 })).until ?? 0; focusDraw(); } catch (e) { calm.textContent = e instanceof TypeError ? "No connection. Nothing changed." : e.message; } focus.disabled = false; });
       let asked = false;
-      const quietRead = () => { quietRow.hidden = sw.getAttribute("aria-checked") !== "true"; times.hidden = quietRow.hidden || quiet.getAttribute("aria-checked") !== "true"; if (quietRow.hidden || asked) return; asked = true; ask().then(({ quiet: q }) => { if (!q) return; from.value = hm(q.from); to.value = hm(q.to); quiet.setAttribute("aria-checked", String(q.on)); times.hidden = !q.on; }).catch(() => { asked = false; }); };
-      box.append(row("Alerts on this device", why, sw), testRow, quietRow, times);
+      const quietRead = () => { quietRow.hidden = focusRow.hidden = sw.getAttribute("aria-checked") !== "true"; times.hidden = quietRow.hidden || quiet.getAttribute("aria-checked") !== "true"; if (quietRow.hidden || asked) return; asked = true; ask().then(({ quiet: q, focus: f }) => { until = f || 0; focusDraw(); if (!q) return; from.value = hm(q.from); to.value = hm(q.to); quiet.setAttribute("aria-checked", String(q.on)); times.hidden = !q.on; }).catch(() => { asked = false; }); };
+      box.append(row("Alerts on this device", why, sw), testRow, focusRow, quietRow, times);
 
       const look = el("div", "seg"); look.setAttribute("role", "group"); look.setAttribute("aria-label", "Look");
       for (const [v, n] of [["dark", "Night"], ["light", "Day"], ["system", "Auto"]]) {

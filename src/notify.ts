@@ -11,7 +11,7 @@
 // Every alert also lands in a Rowboat thread from its caller, so the phone is never the only record.
 
 export type AlertLevel = "quiet" | "normal" | "high" | "emergency";
-export type Alert = { level: AlertLevel; title: string; body: string; url?: string; /** the member who caused it: their own phone stays quiet */ from?: string };
+export type Alert = { level: AlertLevel; title: string; body: string; url?: string; /** the member who caused it: their own phone stays quiet */ from?: string; /** nothing to do: it waits for the evening round-up instead of buzzing (109) */ fyi?: true };
 export type NotifyEnv = { NTFY_TOPIC?: string; NTFY_SERVER?: string; NTFY_TOKEN?: string; PUSHOVER_TOKEN?: string; PUSHOVER_USER?: string; TELEGRAM_BOT_TOKEN?: string; TELEGRAM_CHAT_ID?: string };
 
 const NTFY_PRIORITY: Record<AlertLevel, string> = { quiet: "2", normal: "3", high: "4", emergency: "5" };
