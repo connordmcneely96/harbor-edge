@@ -31,3 +31,26 @@ jobs:
         run: npm test --if-present
       - name: setup.sh embeds match the source files
         run: node scripts/check-embeds.mjs
+
+  # Opens every screen the change can touch on a phone-size browser, with made-up data (runway 72, scripts/look.mjs).
+  look:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0, persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm install --no-save playwright-core@1.63.0
+      - name: Look at the app on a phone
+        run: node --import ./test/hooks.mjs scripts/look.mjs --out look --changed "$(git diff --name-only "$BASE"...HEAD | paste -sd, -)"
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+      - name: Keep the pictures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: look, path: look, retention-days: 14, if-no-files-found: ignore }

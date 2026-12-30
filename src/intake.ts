@@ -46,14 +46,20 @@
  * proposal use Workers AI through AI Gateway, so our plan never reaches a free tier
  * that trains on prompts. Each agent has a weekly spend cap (AGENT_WEEKLY_USD).
  */
+import { brief, briefText, clock, ensureBriefing, holding, notesSince, seenAt, shiftOf, waitingFor, type Agent as ClockAgent, type Answer as ClockAnswer, type Briefing, type Change, type Task as BriefTask } from "./briefing";
+import { AGENT_RECORDS, answersTo } from "./agent-records";
+import { BACKUP_RUN, backupLine, isLate, type BackupDrill } from "./backups";
+import { LABEL as GUARD_LABEL, comment as guardComment, findings as guardFindings, type PullFile as GuardFile } from "./guard";
+import * as followupsApi from "./followups";
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
+import { admit, effortUsd, riskOf, riskText, waitingLine, type RiskNote, type WaitKind } from "./admission";
 import { ensurePullCounts, readPullCounts, recordMainMerges, recordPullList, recordPullWebhook, readPullGaps, renderStandup, savePullGaps } from "./pull-counts";
 import { buildStandup, centralDateLabel, centralDay, centralHour, inClaimOrder, type StandupCard, type StandupIssue, type StandupPull } from "./standup";
 import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
-import { agentOfPull, attemptsFor, ensureAttempts, handoffRecord, recordAttempt } from "./attempts";
+import { agentOfPull, attemptsFor, closedIssues, creditAttempt, engineOfIssues, ensureAttempts, handoffRecord, recordAttempt } from "./attempts";
 import { ASK_TEXT, claimAsk, closingReason, ensureMisses, fillMiss, missIssueText, missText, missesLine, missesList, pickReason, recordMiss } from "./misses";
-import { clearSilence, closeFlag, closeNoRecord, closeSilence, ensureFlags, flagsLine, fromTeam, hasRecord, isRecordComment, mayCloseFlag, openFlags, parseCloseCommand, raiseFlag, raiseSilence } from "./task-flags";
+import { clearSilence, closeFlag, closeNoRecord, closeSilence, ensureFlags, flagsLine, KIND_WORDS, fromTeam, hasRecord, isRecordComment, mayCloseFlag, openFlags, parseCloseCommand, raiseFlag, raiseSilence } from "./task-flags";
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
 import { mayPost, parseRoomPost, renderRoom, ROOM_TITLE, roomTarget, type RoomComment, type RoomMember, type RoomMessage } from "./room";
 import { anyWake, canWake, mailTarget, sendWake, sendWakeMail, WAKE_ENGINES, WAKE_NAME, wakeTarget, wakesFor, type Wake, type WakeEngine, type WakeInvocation, type WakeMember } from "./wake";
@@ -577,7 +583,9 @@ export class IntakeBrain extends DurableObject<Env> {
       ensureTrace(this.ctx.storage.sql); // T11: one trace ID, end to end (src/trace.ts)
       ensureHealth(this.ctx.storage.sql); // 40a: how the app answers, version by version
       ensureAttempts(this.ctx.storage.sql); ensureFlags(this.ctx.storage.sql); ensureMisses(this.ctx.storage.sql); // #251: attempt log and task flags; runway 77: miss log
+      ensureBriefing(this.ctx.storage.sql); // 264, 266: hand-overs and who is on shift
       ensurePullCounts(this.ctx.storage.sql); // 638V correction: count every PR, card or not (src/pull-counts.ts)
+      this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS followups (id INTEGER PRIMARY KEY AUTOINCREMENT, space_id TEXT NOT NULL, root_id TEXT NOT NULL, owner_id TEXT NOT NULL, owner_name TEXT NOT NULL, is_agent INTEGER NOT NULL DEFAULT 0, private INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL, due_at INTEGER NOT NULL, created_at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'open', tries INTEGER NOT NULL DEFAULT 0, alerted INTEGER NOT NULL DEFAULT 0, late INTEGER NOT NULL DEFAULT 0)`); // runway 105: dated follow-ups
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS hub (id TEXT PRIMARY KEY, repo TEXT, issue INTEGER, issue_url TEXT, space_id TEXT, root_id TEXT, state TEXT, reported_at INTEGER)`);
     });
   }
@@ -1968,12 +1976,38 @@ export class IntakeBrain extends DurableObject<Env> {
       // Once per card and repo (39): a crash, a lost answer or a failed look-up must never file a second issue.
       const find = () => this.findIssue(repo, `harbor-item:${itemId}`);
       const before = await find(); // throws when GitHub can't be read: then nothing is filed, and the next run tries again
+      // Runway 38: money, risk and the review queue, asked once per dispatch, after the pause and the lane limit and before anything is filed.
+      const api = builder === "claude" && apiBillingOn(this.env.HUB_CLAUDE_API_BILLING, repo);
+      if (!before) {
+        const capRaw = (this.env as unknown as Record<string, string | undefined>).BUILD_API_CAP_USD;
+        const key = await specDigest(riskText(spec)), kept = await this.ctx.storage.get<RiskNote>(`risk:${itemId}`), note = kept?.key === key ? kept : undefined;
+        const review = readPullGaps(this.ctx.storage.sql).pullsFailed.length ? null : readPullCounts(this.ctx.storage.sql).review;
+        const verdict = admit({
+          money: { billing: api ? "api_key" : "subscription", effort: String(spec.effort), capUsd: capRaw?.trim() ? Number(capRaw) : null, usedUsd: Number(await this.ctx.storage.get(`apispend:${isoWeek()}`)) || 0 },
+          risk: { reasons: riskOf(spec), secondYes: !!note?.yes },
+          queue: { review },
+        });
+        if (!verdict.go) {
+          const asked = verdict.kind === "risk" && !note;
+          if (asked) await this.ctx.storage.put(`risk:${itemId}`, { key, at: Date.now() } satisfies RiskNote);
+          this.ctx.storage.sql.exec("UPDATE items SET status = 'queued' WHERE id = ?", itemId); // kept approved; the retry of queued cards starts it when the reason is gone
+          const prev = await this.ctx.storage.get<{ said?: WaitKind[] }>(`admit:${itemId}`);
+          const said = (prev?.said ?? []).filter((k) => !(asked && k === "risk")); // a revised spec is asked about again
+          const why = verdict.reason.replace("<ID>", trackerId(itemId));
+          await this.ctx.storage.put(`admit:${itemId}`, { kind: verdict.kind, detail: verdict.kind === "queue" ? String(review) : undefined, item: itemId, said: said.includes(verdict.kind) ? said : [...said, verdict.kind] });
+          if (!said.includes(verdict.kind)) await this.say(String(row.space_id), String(row.root_id), `⏳ **${cell(spec.title)}** (ID \`${shortId(itemId)}\`) waits: ${why}. Its ✅ is kept${verdict.kind === "risk" ? "" : "; it starts by itself when that clears"}.`);
+          return void log.push(`waits: ${why}`);
+        }
+        if (verdict.note) log.push(`admitted ${itemId}: ${verdict.note}`);
+      }
       const filed = before ? { value: before, repeated: true } : await once<FiledIssue>(this.ctx.storage.sql, { key: `issue:${repo}:${itemId}`, kind: "build issue", target: repo, who: approver }, () => this.gh("POST", `/repos/${repo}/issues`, payload).catch((err) => {
         if (!String(err).includes("422")) throw err;
         return this.gh("POST", `/repos/${repo}/issues`, { title: payload.title, body: payload.body }); // labels refused: file it bare
       }) as Promise<FiledIssue>, find, (i) => `#${i.number}`);
       const issue = filed.value, existing = filed.repeated;
       this.ctx.storage.sql.exec("UPDATE items SET status = 'promoted', issue = ?, issue_repo = ? WHERE id = ?", issue.number, repo, itemId);
+      await this.ctx.storage.delete([`admit:${itemId}`, `risk:${itemId}`]);
+      if (api && !existing) await this.ctx.storage.put(`apispend:${isoWeek()}`, (Number(await this.ctx.storage.get(`apispend:${isoWeek()}`)) || 0) + effortUsd(String(spec.effort)));
       this.traceEvent(itemId, "issue", `${repo}#${issue.number}`);
       this.justFiled.set(`${repo}#${issue.number}`, { lane: spec.lane, at: Date.now() });
       // 630U: the same ID in Nexus Sprints. Best-effort: a Sprints outage never blocks the build.
@@ -2671,6 +2705,72 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.logMiss(row, repo, "reworked", `revise:${itemId}:${h.toString(36)}`, `card ${trackerId(itemId)}`, "spec", words);
   }
 
+  private clockAgent(m: { id: string; name: string }): ClockAgent { return { ...m, engine: AGENT_RECORDS.find((r) => answersTo(r, m.name))?.engine ?? null }; }
+
+  /**
+   * What an agent reads first (264). Read-only: the read marker moves only when it says so. Titles come from this public repo
+   * alone; another repo's work is a number and a link, because an agent's own service may not see a private repo's words.
+   */
+  async briefing(member: { id: string; name: string }, had: { version?: string | null; rules?: string | null } = {}, now = Date.now()): Promise<Briefing> {
+    const me = this.clockAgent(member), sql = this.ctx.storage.sql, open = this.knowledgeRepo().toLowerCase(), read = seenAt(sql, me);
+    const from = read ? Math.max(read, now - 7 * 86_400_000) : now - 86_400_000, short = (r: string) => r.split("/")[1]!.toLowerCase();
+    let tasks: BriefTask[] | null = [], changes: Change[] | null = notesSince(sql, from);
+    const flags: string[] = [];
+    try {
+      for (const repo of this.buildRepos()) {
+        const issues = me.engine ? ((await this.cached(`brief:issues:${repo}`, () => this.gh("GET", `/repos/${repo}/issues?state=open&labels=building&per_page=50`), 60_000)) as Array<Record<string, any>>) : [];
+        for (const i of issues) if (!i.pull_request && (i.labels ?? []).some((l: any) => String(l?.name ?? l).toLowerCase() === `engine:${me.engine}`)) tasks.push({ task: `${short(repo)}#${i.number}`, title: repo.toLowerCase() === open ? String(i.title ?? "").slice(0, 120) : null, url: String(i.html_url ?? ""), quiet: now - Date.parse(String(i.updated_at ?? "")) > 86_400_000 });
+      }
+      const mine = new Set(tasks.map((t) => t.task));
+      for (const f of openFlags(sql)) if (mine.has(`${short(f.repo)}#${f.number}`)) flags.push(`${short(f.repo)}#${f.number} ${f.kinds.map((k) => KIND_WORDS[k]).join(", ")}`);
+    } catch { tasks = null; }
+    try {
+      for (const repo of this.buildRepos()) {
+        const pulls = (await this.cached(`brief:pulls:${repo}`, () => this.gh("GET", `/repos/${repo}/pulls?state=closed&sort=updated&direction=desc&per_page=30`), 60_000)) as Array<Record<string, any>>;
+        for (const p of pulls) { const at = Date.parse(String(p.merged_at ?? "")); if (at > from) changes.push({ at, what: `${short(repo)}#${p.number} merged${repo.toLowerCase() === open ? `: ${String(p.title ?? "").slice(0, 120)}` : ""}` }); }
+      }
+      changes = changes.sort((a, b) => b.at - a.at).slice(0, 20);
+    } catch { changes = null; }
+    return brief(me, { shift: shiftOf(sql, me), tasks, holding: holding(sql, me, now), handovers: waitingFor(sql, me, now), flags, changes, since: new Date(from).toISOString() }, had, now);
+  }
+  async briefingText(member: { id: string; name: string }): Promise<string> { return briefText(await this.briefing(member)); }
+
+  /** Clock in, out, finish, or mark as read (266). Agents only; the Worker checks the key. */
+  async clock(member: { id: string; name: string }, body: Record<string, unknown>, now = Date.now()): Promise<ClockAnswer> {
+    const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; displayName?: string; ownerId?: string; agentKind?: string }[] };
+    const agents = members.filter((m) => (m.ownerId || m.agentKind) && m.displayName), self = await this.me();
+    const find = (name: string) => {
+      const n = name.trim().toLowerCase(), hits = agents.filter((m) => m.id !== self && (m.displayName!.toLowerCase() === n || AGENT_RECORDS.some((r) => answersTo(r, m.displayName!) && (r.id === n || r.names.some((x) => x.toLowerCase() === n)))));
+      return hits.length === 1 ? { id: hits[0]!.id, name: hits[0]!.displayName! } : null;
+    };
+    return clock(this.ctx.storage.sql, this.clockAgent(member), body, find, now);
+  }
+
+  /** "@LLD Agent check back <when>: <note>", "follow-ups" and "cancel follow-up <n>" (runway 105). */
+  async followupCommand(kind: "check" | "list" | "cancel", text: string, spaceId: string, rootId: string, who: { id: string; name: string; agent: boolean; admin: boolean }): Promise<string> {
+    const f = followupsApi;
+    return f.followupCommand({ sql: this.ctx.storage.sql, paused: () => this.paused(), seen: async () => false, post: async () => {}, alert: async () => null, isPrivate: (id) => this.isPrivateSpace(id) }, kind, text, spaceId, rootId, who);
+  }
+
+  /** Every five minutes: post the follow-ups whose time has come, each once, into its own thread (runway 105). */
+  async deliverFollowups(now = Date.now()): Promise<void> {
+    const f = followupsApi;
+    await f.deliverFollowups({
+      sql: this.ctx.storage.sql,
+      paused: () => this.paused(),
+      seen: async (spaceId, rootId, body) => ((await this.harbor("GET", `/v1/spaces/${spaceId}/threads/${rootId}?limit=200`)) as { messages?: Msg[] }).messages?.some((m) => m.body === body) ?? false,
+      post: async (spaceId, rootId, body) => { await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: rootId, body, actingMode: "direct" }); },
+      alert: (a) => this.alert(a),
+      isPrivate: (id) => this.isPrivateSpace(id),
+    }, now).catch((err) => console.error(JSON.stringify({ msg: "follow-ups failed", error: String(err).slice(0, 200) })));
+  }
+
+  /** "@LLD Agent scoreboard" (runway 57, part 2): merged, reworked and dropped per engine, from stored records only. */
+  async scoreboard(): Promise<string> {
+    const { scoreboardText } = await import("./scoreboard");
+    return scoreboardText(this.ctx.storage.sql);
+  }
+
   /** "@LLD Agent miss: …" (a person fills a line) and "@LLD Agent misses" (the last ten). Private lines show only in their own Space. */
   async missCommand(kind: "miss" | "misses", text: string, spaceId: string, rootId: string): Promise<string> {
     const sql = this.ctx.storage.sql;
@@ -2890,7 +2990,7 @@ export class IntakeBrain extends DurableObject<Env> {
   /** For the progress card on the Bridge (294): counts only, no sprint text. */
   async sprintProgress(): Promise<Record<string, unknown>> {
     const { states, src } = await this.sprintStates();
-    return { at: new Date(src.at).toISOString(), github: src.builds !== null && src.pulls !== null, ...progressOf(src.list, states, src.weeks), quality: this.quality(src.rows, 28), qualityBefore: this.quality(src.rows, 28, 28) };
+    return { at: new Date(src.at).toISOString(), github: src.builds !== null && src.pulls !== null, ...progressOf(src.list, states, src.weeks), quality: this.quality(src.rows, 28), qualityBefore: this.quality(src.rows, 28, 28), backups: await this.backups() };
   }
   /** The last `days`, ending `ago` days back. Null when GitHub could not be read: unknown is not zero. */
   private quality(rows: PullRow[] | null | undefined, days: number, ago = 0): Quality | null {
@@ -2982,7 +3082,10 @@ export class IntakeBrain extends DurableObject<Env> {
       missesLine(this.ctx.storage.sql),
       `Cards waiting for ✅: ${n("posted")} · specs waiting for approval: ${n("spec")} · queued for a lane: ${n("queued")}. Lane limit ${this.maxOpenPerLane()}, daily intake cap ${this.dailyCap()}.`,
       await this.deployLine(),
+      await this.backupLine(),
+      waitingLine([...(await this.ctx.storage.list<{ kind: WaitKind; detail?: string; item: string }>({ prefix: "admit:" })).entries()].filter(([k, w]) => k.startsWith("admit:") && typeof w?.item === "string" && this.ctx.storage.sql.exec("SELECT 1 FROM items WHERE id = ? AND status = 'queued'", w.item).toArray().length).map(([, w]) => w)),
       outboxLine(this.ctx.storage.sql),
+      followupsApi.followupLine(this.ctx.storage.sql),
       alertsLine(this.env),
       dataRulesLine(this.env),
       await this.lastActivityLine(),
@@ -3099,9 +3202,9 @@ export class IntakeBrain extends DurableObject<Env> {
     return sent.some((x) => x.endsWith("sent")) ? (sent.every((x) => x.endsWith("sent")) ? "sent" : sent.join(", ")) : sent.join(", ") || "not sent";
   }
 
-  private async cached(key: string, load: () => Promise<unknown>): Promise<unknown> {
+  private async cached(key: string, load: () => Promise<unknown>, ttl = 10 * 60_000): Promise<unknown> {
     const hit = this.cache.get(key);
-    if (hit && Date.now() - hit.at < 10 * 60_000) return hit.value;
+    if (hit && Date.now() - hit.at < ttl) return hit.value;
     const value = await load();
     this.cache.set(key, { at: Date.now(), value });
     return value;
@@ -3248,6 +3351,7 @@ export class IntakeBrain extends DurableObject<Env> {
       if (!waiting.has(id)) this.ctx.storage.sql.exec("DELETE FROM snoozes WHERE member = ? AND item = ?", m, id); // decided meanwhile
       else if (Number(r.until) <= now && !Number(r.told)) { this.ctx.storage.sql.exec("UPDATE snoozes SET told = 1 WHERE member = ? AND item = ?", m, id); due.set(m, [...(due.get(m) ?? []), waiting.get(id)!]); }
     }
+    await this.deliverFollowups(now); // runway 105: dated follow-ups
     const subs = await this.pushSubs();
     for (const [m, titles] of due) await this.pushTo(backAlert(titles, home), subs.filter((s) => s.memberId === m)).catch(() => null);
     for (const [key, held] of await this.ctx.storage.list<Held[]>({ prefix: "push:held:" })) {
@@ -3646,6 +3750,24 @@ export class IntakeBrain extends DurableObject<Env> {
     );
   }
 
+  /** Runway 40: a backup run ended. It counts as a success only when the copy was restored, compared and stored. */
+  private async backupEnded(repo: string, run: { conclusion?: string; html_url?: string; run_number?: number; run_started_at?: string }): Promise<string> {
+    const ok = run.conclusion === "success", list = await this.backups(), id = `Backup ${Number(run.run_number) || list.length + 1}`;
+    const row: BackupDrill = { backupId: id, timestamp: Date.now(), status: ok ? "success" : "failure", details: ok ? "Restored into an empty database, every table matched" : "Did not finish" };
+    await this.ctx.storage.put("backups", [row, ...list.filter((b) => b.backupId !== id)].slice(0, 24)); // a re-run replaces its own row
+    await this.ctx.storage.delete("backup:late");
+    await this.alert({ level: ok ? "normal" : "high", title: ok ? "Harbor is backed up" : "Harbor's backup did not finish", body: ok ? "The copy was restored and every table matched." : "The last good copy is still there. Open the run to see where it stopped.", url: run.html_url ?? `https://github.com/${repo}/actions` }).catch(() => []);
+    return "ok";
+  }
+  private async backups(): Promise<BackupDrill[]> { return (await this.ctx.storage.get<BackupDrill[]>("backups")) ?? []; }
+  private async backupLine(): Promise<string> { return backupLine(await this.backups(), Date.now()); }
+  /** Once per gap: a monthly backup that silently stops is the usual way to find out too late. */
+  private async backupLate(now = Date.now()): Promise<void> {
+    if (!isLate(await this.backups(), now) || (await this.ctx.storage.get("backup:late"))) return;
+    await this.ctx.storage.put("backup:late", now);
+    await this.alert({ level: "high", title: "No tested backup in 35 days", body: "Run Back up Harbor on GitHub: open the page, tap Run workflow.", url: `https://github.com/${this.knowledgeRepo()}/actions/workflows/backup.yml` }).catch(() => []);
+  }
+
   /** A verified GitHub webhook (worker.ts checks the signature). Posts status back into the card's thread. */
   async onGitHub(event: string, delivery: string, payload: Record<string, any>): Promise<string> {
     if (!this.env.AGENT_KEY || !this.env.AGENT_ORG) return "agent not configured";
@@ -3670,6 +3792,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const pr = payload.pull_request as GhPull;
       if (payload.action === "synchronize" && pr.head?.sha) await this.fixAnswered(repo, pr.number, pr.head.sha); // 304
       recordPullWebhook(this.ctx.storage.sql, repo, payload.action, pr);
+      if (payload.action !== "closed") await this.guardPull(repo, pr);
       const known = this.ctx.storage.sql.exec("SELECT item_id FROM pulls WHERE repo = ? AND pr = ?", repo, pr.number).toArray()[0];
       const issueNo = Number((pr.body ?? "").match(PR_CLOSES)?.[1] ?? (pr.head?.ref ?? "").match(/issue-(\d+)/)?.[1] ?? 0);
       const item = known ? this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ?", known.item_id).toArray()[0] : issueNo ? byIssue(issueNo) : undefined;
@@ -3719,6 +3842,7 @@ export class IntakeBrain extends DurableObject<Env> {
 
     if (event === "workflow_run" && payload.action === "completed") {
       const run = payload.workflow_run as { name?: string; conclusion?: string; html_url?: string; event?: string; run_started_at?: string; created_at?: string };
+      if (run.name === BACKUP_RUN && run.conclusion && run.conclusion !== "skipped") return this.backupEnded(repo, run); // runway 40
       if (/deploy/i.test(run.name ?? "") && run.conclusion && run.conclusion !== "skipped") {
         const ok = run.conclusion === "success";
         const started = Date.parse(run.run_started_at ?? run.created_at ?? "");
@@ -3788,6 +3912,7 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.stallSweep().catch((err) => console.error(JSON.stringify({ msg: "stall sweep failed", error: String(err).slice(0, 200) })));
     // Builds approved from a card are not train issues: this reads GitHub for them and tells the team once if one failed.
     await this.syncBuilds([], true).catch((err) => console.error(JSON.stringify({ msg: "build sync failed", error: String(err).slice(0, 200) })));
+    await this.backupLate();
     const repo = this.knowledgeRepo(); // Harbor's own repo holds the dispatcher
     let outcome = "nothing waiting";
     try {
@@ -3804,6 +3929,38 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     await this.ctx.storage.put("watch:last", { at: new Date().toISOString(), outcome });
   }
+
+  /**
+   * Runway 73: label a pull request that changes what judges it, once per commit, and say which files to read first.
+   * The sweep calls it too, so a missed webhook only makes it late. It never throws: a guard that fails must not stop the rest.
+   */
+  private async guardPull(repo: string, pr: { number: number; state?: string; head?: { sha?: string } }): Promise<void> {
+    const head = pr.head?.sha, at = `guard:${repo.toLowerCase()}#${pr.number}`;
+    if (!head || !this.env.INTAKE_GH_TOKEN || this.guarding.has(at)) return;
+    this.guarding.add(at);
+    try {
+      const was = await this.ctx.storage.get<{ head: string; comment?: number; body?: string; hit?: boolean }>(at);
+      if (was?.head === head) return;
+      const files: GuardFile[] = [];
+      for (let page = 1; page <= 30; page++) {
+        const got = (await this.gh("GET", `/repos/${repo}/pulls/${pr.number}/files?per_page=100&page=${page}`)) as GuardFile[];
+        files.push(...got);
+        if (got.length < 100) break;
+      }
+      const cut = files.length >= 3000, list = guardFindings(files), hit = list.length > 0 || cut; // GitHub lists at most 3000 files
+      if (hit) await this.gh("POST", `/repos/${repo}/issues/${pr.number}/labels`, { labels: [GUARD_LABEL] });
+      else if (was?.hit) await this.gh("DELETE", `/repos/${repo}/issues/${pr.number}/labels/${GUARD_LABEL}`).catch((err) => { if (!String(err).includes("404")) throw err; });
+      const body = guardComment(list, cut);
+      let id = was?.comment;
+      if (id ? was?.body !== body : hit) {
+        const c = (await this.gh(id ? "PATCH" : "POST", id ? `/repos/${repo}/issues/comments/${id}` : `/repos/${repo}/issues/${pr.number}/comments`, { body })) as { id?: number };
+        id = c.id ?? id;
+      }
+      await this.ctx.storage.put(at, { head, hit, body, ...(id ? { comment: id } : {}) });
+    } catch (err) { console.error(JSON.stringify({ msg: "check guard failed", error: String(err).slice(0, 200) })); }
+    finally { this.guarding.delete(at); }
+  }
+  private guarding = new Set<string>();
 
   /** T13 (src/stall.ts): a `building` issue with no news and no open pull request raises one alert per stall, in every build repo. */
   private async stallSweep(): Promise<void> {
@@ -3842,6 +3999,9 @@ export class IntakeBrain extends DurableObject<Env> {
         const merged = !!p.merged_at;
         recordAttempt(sql, { key: `pr:${repo.toLowerCase()}#${p.number}`, repo, issue: m, agent: agentOfPull(p.head?.ref, labels.get(m)), at: Date.parse(String(merged ? p.merged_at : p.closed_at)), outcome: merged ? "worked" : "failed", why: merged ? `pull request ${p.number} merged` : `pull request ${p.number} closed without merging` });
       }
+      for (const p of all.filter((x) => x.state === "open").slice(0, 20)) await this.guardPull(repo, p as { number: number; head?: { sha?: string } });
+      for (const p of all.filter((x) => x.state === "closed")) await this.ctx.storage.delete(`guard:${repo.toLowerCase()}#${p.number}`);
+      await this.creditPulls(repo, all);
       const withPull = issuesWithPull(all);
       for (const n of withPull) closeNoRecord(sql, repo, n, "its pull request exists");
       const priv = (n: number) => sql.exec("SELECT 1 AS n FROM items WHERE issue = ? AND issue_repo = ? AND origin_space IS NOT NULL LIMIT 1", n, repo).toArray().length > 0;
@@ -3882,6 +4042,24 @@ export class IntakeBrain extends DurableObject<Env> {
       const engine = ((issue?.labels ?? []) as any[]).map((l) => String(l?.name ?? l).toLowerCase()).find((l) => l.startsWith("engine:"));
       recordAttempt(sql, { key: `comment:${repo.toLowerCase()}#${c.id ?? c.html_url ?? v.at}`, repo, issue: n, agent: engine ? engine.slice(7) : "claude", at: Date.parse(v.at), outcome: v.state === "failed" ? "failed" : "blocked", why: v.state === "failed" ? `builder stopped with an error${v.after ? ` after ${v.after}` : ""}` : `builder stopped: ${v.reason ?? "blocked"}` });
     }
+  }
+
+  /**
+   * Runway 57: name the engine that did the work on each settled pull request, once, from the labels of the issues it closes.
+   * Six a run, newest first, so the last few weeks correct themselves within the hour. An issue that can't be read is tried again.
+   */
+  private async creditPulls(repo: string, all: Array<Record<string, any>>): Promise<void> {
+    const at = `credited:${repo.toLowerCase()}`, done = new Set((await this.ctx.storage.get<number[]>(at)) ?? []);
+    const todo = all.filter((p) => typeof p.number === "number" && p.state !== "open" && !done.has(p.number) && closedIssues(p.body).length).slice(0, 6);
+    if (!todo.length) return;
+    for (const p of todo) {
+      try {
+        const engine = engineOfIssues(await Promise.all(closedIssues(p.body).map((n) => this.gh("GET", `/repos/${repo}/issues/${n}`) as Promise<{ labels?: unknown }>)));
+        if (engine) creditAttempt(this.ctx.storage.sql, `pr:${repo.toLowerCase()}#${p.number}`, engine);
+        done.add(p.number);
+      } catch { /* next run */ }
+    }
+    await this.ctx.storage.put(at, [...done].sort((a, b) => b - a).slice(0, 300));
   }
 
   /** #251: when a task goes to `building` and has past tries, put them on the issue for the next agent, once per new row. Marked as a record. */
@@ -4814,6 +4992,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     for (const id of ids) {
       const status = this.statusOf(id);
       if (status === "posted" || status === "queued") {
+        const no = status === "queued" ? await this.secondYes(id, who, memberId) : "";
+        if (no) { lines.push(`⏸ ${this.repoOf(id)}: ${no} It keeps waiting.`); continue; }
         this.ctx.storage.sql.exec("UPDATE items SET approved_by = ? WHERE id = ?", memberId ? `${who} (typed)` : who, id);
         const log: string[] = [];
         await this.requestBuild(id, log);
@@ -4854,6 +5034,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const repo = this.repoOf(itemId);
     if (!r) return `${repo}: not found.`;
     if (r.status === "promoted") return `📌 ${repo}: filed as issue #${r.issue}. The builder opens a PR there; status comes back here.`;
+    const held = log.find((l) => l.startsWith("waits: "));
+    if (r.status === "queued" && held) return `⏳ ${repo}: approved. It ${held}.`;
     if (r.status === "queued") return `⏳ ${repo}: approved, waiting for a lane slot (lane limit ${this.maxOpenPerLane()}).`;
     if (r.status === "spec") {
       const gate = (JSON.parse(String(r.draft ?? "null")) as SpecDraft | null)?.gate;
@@ -4993,7 +5175,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   }
 
   /** "@LLD Agent build this in harbor-edge" (or the Build option) inside a digest thread: no ID needed. */
-  async approveInThread(rootId: string, repo: string | undefined, who: string, skip = false): Promise<string> {
+  async approveInThread(rootId: string, repo: string | undefined, who: string, skip = false, memberId?: string): Promise<string> {
     // Skip also reaches an approved spec that hasn't been filed yet (638W); approving still needs a posted/queued/spec card.
     const cards = this.ctx.storage.sql.exec(`SELECT * FROM items WHERE root_id = ? AND (status IN ('posted','queued','spec')${skip ? " OR (status IN ('approved','queued') AND issue IS NULL)" : ""})`, rootId).toArray();
     if (!cards.length) return "There's no waiting card in this thread. Open a 📥 Daily intake thread and ask there, or tap 🔨 under the card.";
@@ -5007,7 +5189,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const target = repo ? this.matchRepo(repo) : null;
     if (repo && !target) return `\`${repo}\` isn't a build repo. Choose: ${this.buildRepos().map((r) => r.split("/")[1]).join(", ")}.`;
     if (target) this.ctx.storage.sql.exec("UPDATE items SET target_repo = ? WHERE id = ?", target, item.id);
-    return this.approveById(String(item.id), who);
+    return this.approveById(String(item.id), who, memberId);
   }
 
   // ── repo gateway (635E) ────────────────────────────────────────────────────
@@ -5226,6 +5408,20 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     return this.reviseCard(String(item.id), notes, who);
   }
 
+  /**
+   * Runway 38: a yes said after the high-risk notice. Only a person counts, and only one in HARBOR_ADMINS when that is set
+   * (the same rule as every other admin command). It never starts anything itself; promote() reads it.
+   */
+  private async secondYes(itemId: string, who: string, memberId?: string): Promise<string> {
+    const note = await this.ctx.storage.get<RiskNote>(`risk:${itemId}`);
+    if (!note || note.yes) return "";
+    const admins = this.env.HARBOR_ADMINS;
+    if (admins?.trim() && !isAdmin(admins, memberId ?? "", who)) return `Only ${admins} can give the second yes.`;
+    if (!memberId || (await this.agentIds()).has(memberId)) return "Only a person can give the second yes.";
+    await this.ctx.storage.put(`risk:${itemId}`, { ...note, yes: { by: who, at: Date.now() } } satisfies RiskNote);
+    return "";
+  }
+
   async approveById(id: string, who: string, memberId?: string): Promise<string> {
     const item = this.findItem(id.trim());
     if (!item) return `I can't find a card with ID \`${id}\`. Copy the ID from the card's last line.`;
@@ -5241,6 +5437,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     }
     if (item.status !== "posted" && item.status !== "queued") return `That card is ${String(item.status)}, so it can't be dispatched.`;
     const log: string[] = [];
+    const no = item.status === "queued" ? await this.secondYes(String(item.id), who, memberId) : "";
+    if (no) return `⏸ ${no} **${cell(String(item.title))}** keeps waiting.`;
     this.ctx.storage.sql.exec("UPDATE items SET approved_by = ? WHERE id = ?", who, item.id);
     await this.requestBuild(String(item.id), log);
     const now = this.ctx.storage.sql.exec("SELECT status, issue, issue_repo FROM items WHERE id = ?", item.id).toArray()[0] as Record<string, unknown>;

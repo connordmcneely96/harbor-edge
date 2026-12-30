@@ -267,6 +267,8 @@ const worker = {
     if (url.pathname === "/api/v1/bridge" && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return bridgeRoute(request, env, url);
     }
+    // 264, 266: what an agent reads first, and its clock. An agent's own key only (header or door), never a browser.
+    if (url.pathname === BRIEFING_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) return briefingRoute(request, env, url);
     // 293 (649K): every sprint in the plans, and a person's approval of one. Signed-in people only; no agent key.
     if ((url.pathname === "/api/v1/sprints" || url.pathname === PROGRESS_PATH || url.pathname === APPROVE_PATH) && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return url.pathname === APPROVE_PATH ? sprintApproveRoute(request, env, url) : sprintsRoute(request, env, url);
@@ -476,6 +478,29 @@ async function catalogRoute(request: Request, env: Env, url: URL): Promise<Respo
   const states = await (async () => agentOf(env).toolGateStates(all.map((s) => s.name)))().catch(() => null);
   const catalog = await buildCatalog({ servers: env.MCP_SERVERS, own: all.slice(listed.length), notSetUp: all.filter((s) => ownAppNotSetUp(s, env as unknown as AppsEnv)).map((s) => s.name), gate: (n) => states?.[n] ?? null, token: (n) => (env as unknown as Record<string, string | undefined>)[tokenVar(n)] });
   return Response.json(catalog, { headers: { ...cors, "Cache-Control": "private, no-store" } });
+}
+
+const BRIEFING_PATH = "/api/v1/briefing";
+/** GET: the briefing (?version= and ?rules= from the last one make an unchanged answer tiny). POST {do: in|out|finish|seen}. */
+async function briefingRoute(request: Request, env: Env, url: URL): Promise<Response> {
+  const say: Say = (status, body, extra = {}) => Response.json(body, { status, headers: { "Cache-Control": "no-store", ...extra } });
+  if (request.method !== "GET" && request.method !== "POST") return say(405, { error: "GET or POST" }, { Allow: "GET, POST" });
+  if (!/^Bearer \S+$/.test(request.headers.get("Authorization") ?? "")) return say(401, { error: "send the agent's key as a bearer" });
+  const headers = new Headers(request.headers); headers.delete("Cookie"); headers.delete("Origin");
+  const member = await memberOf(new Request(request.url, { headers }), env, url);
+  if (!member) return say(401, { error: "Harbor did not accept that key" });
+  if (!isAgent(member)) return say(403, { error: "this is for agents" });
+  const me = { id: member.id!, name: member.displayName ?? "an agent" };
+  if (request.method === "GET") {
+    const b = await (async () => (await intakeOf(env).briefing(me, { version: url.searchParams.get("version"), rules: url.searchParams.get("rules") })) as object)().catch(() => null);
+    return b ? say(200, b) : say(502, { error: "Harbor can't make the briefing right now. Try again in a minute." });
+  }
+  const raw = await request.text().catch(() => "");
+  let body: Record<string, unknown> | null = null;
+  try { body = raw.length <= 6000 ? JSON.parse(raw) : null; } catch { body = null; }
+  if (!body || typeof body !== "object" || Array.isArray(body)) return say(400, { error: "send {do: in|out|finish|seen}" });
+  const r = await (async () => (await intakeOf(env).clock(me, body!)) as { status: number; ok: boolean; text: string })().catch(() => null);
+  return r ? say(r.status, r) : say(502, { error: "Harbor couldn't write that down. Try again in a minute." });
 }
 
 const APPROVE_PATH = "/api/v1/sprints/approve";
