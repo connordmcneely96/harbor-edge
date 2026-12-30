@@ -107,6 +107,10 @@ The top of the Bridge is the brand drawn from live numbers (`scene.js`). It is t
 
 - Text sizes are in rem and the root size belongs to the phone. Never set a text size in pixels, or a fixed height on something that holds words.
 - Check a new screen at 200%: nothing cut off, nothing sideways. Labels in the tab bar stop growing at the width of a tab.
+## Reading a change
+
+- One order: what it says, what to look at first, the change, its tests, the rest. "Look at these first" lists facts read from the files; it never calls a change safe.
+- A note opens where it was tapped, and all notes are sent together. Notes stay on the device until they are sent.
 
 ## Later
 

@@ -507,6 +507,15 @@ html[data-way="forward"]{--from:28px;--to:-28px}html[data-way="back"]{--from:-28
 .patch .jump{margin:6px 0;color:var(--muted)}
 .set-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:18px;padding:14px 0;border-bottom:1px solid var(--line)}
 .set-row[hidden]{display:none}.set-row>div:first-child{flex:1 1 7rem;min-width:0}.set-row b{display:block;font:600 1rem/1.35 var(--sans)}.set-row span{font:500 .875rem/1.4 var(--sans);color:var(--muted)}
+/* Review notes (304) */
+.look{margin-top:14px;padding:12px 14px;border-radius:12px;background:color-mix(in srgb,var(--lamp) 12%,transparent)}.look-h{margin:0;font:600 .9375rem var(--sans)}.look ul{margin:6px 0 0;padding-left:18px;font:400 .90625rem/1.45 var(--sans)}.look li+li{margin-top:4px}
+.fix{margin-top:14px;display:grid;gap:8px}.fix .hint{margin:0}.fix .hint:empty{display:none}.fix [hidden]{display:none}.fix .pull-go{margin:0}.fix>.btn-ghost{min-height:44px}
+.fix-list{list-style:none;margin:0;padding:0}.fix-list li{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 0;border-top:1px solid var(--line)}
+.fix-list b{font:600 .875rem var(--sans);overflow-wrap:anywhere}.fix-list p{margin:2px 0 0;font:400 .9375rem/1.45 var(--sans);white-space:pre-wrap;overflow-wrap:anywhere}.fix-list .btn-ghost{flex:none;min-height:44px}
+.fix-edit{margin:8px 0 14px;display:grid;gap:10px}.fix-edit label{font:600 .9375rem var(--sans)}.fix-edit textarea{display:block;width:100%;margin-top:6px;padding:10px 12px;border:1px solid var(--line-strong);border-radius:12px;background:var(--ground);color:var(--ink);font:400 1rem/1.45 var(--sans);resize:vertical}
+.patch .fix-edit{position:sticky;left:18px;box-sizing:border-box;width:calc(100% - 36px);margin:8px 0;padding:12px;border-radius:12px;background:var(--raised);white-space:normal}
+.fix-row{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px}.fix-row>*{min-height:48px}.fix-edit .fix-row{margin:0}
+.file.done>summary .file-name::after{content:" · read";color:var(--brand)}.patch .l[data-n]{cursor:pointer}.patch .l[data-n]:active{background:var(--raised)}
 .settings .rows{margin:16px 0;background:none;border-radius:0}.settings .find-row{border-top:0}
 .switch{flex:none;position:relative;width:56px;height:44px;border:0;background:none;cursor:pointer}
 .switch::before{content:"";position:absolute;inset:7px 2px;border-radius:15px;background:var(--p-left);transition:background-color .2s}
