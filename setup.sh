@@ -3547,6 +3547,7 @@ cat > src/intake.ts <<'HARBOR_EOF'
  * proposal use Workers AI through AI Gateway, so our plan never reaches a free tier
  * that trains on prompts. Each agent has a weekly spend cap (AGENT_WEEKLY_USD).
  */
+import { BACKUP_RUN, backupLine, isLate, type BackupDrill } from "./backups";
 import { LABEL as GUARD_LABEL, comment as guardComment, findings as guardFindings, type PullFile as GuardFile } from "./guard";
 import * as followupsApi from "./followups";
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
@@ -6420,7 +6421,7 @@ export class IntakeBrain extends DurableObject<Env> {
   /** For the progress card on the Bridge (294): counts only, no sprint text. */
   async sprintProgress(): Promise<Record<string, unknown>> {
     const { states, src } = await this.sprintStates();
-    return { at: new Date(src.at).toISOString(), github: src.builds !== null && src.pulls !== null, ...progressOf(src.list, states, src.weeks), quality: this.quality(src.rows, 28), qualityBefore: this.quality(src.rows, 28, 28) };
+    return { at: new Date(src.at).toISOString(), github: src.builds !== null && src.pulls !== null, ...progressOf(src.list, states, src.weeks), quality: this.quality(src.rows, 28), qualityBefore: this.quality(src.rows, 28, 28), backups: await this.backups() };
   }
   /** The last `days`, ending `ago` days back. Null when GitHub could not be read: unknown is not zero. */
   private quality(rows: PullRow[] | null | undefined, days: number, ago = 0): Quality | null {
@@ -6512,6 +6513,7 @@ export class IntakeBrain extends DurableObject<Env> {
       missesLine(this.ctx.storage.sql),
       `Cards waiting for ✅: ${n("posted")} · specs waiting for approval: ${n("spec")} · queued for a lane: ${n("queued")}. Lane limit ${this.maxOpenPerLane()}, daily intake cap ${this.dailyCap()}.`,
       await this.deployLine(),
+      await this.backupLine(),
       waitingLine([...(await this.ctx.storage.list<{ kind: WaitKind; detail?: string; item: string }>({ prefix: "admit:" })).entries()].filter(([k, w]) => k.startsWith("admit:") && typeof w?.item === "string" && this.ctx.storage.sql.exec("SELECT 1 FROM items WHERE id = ? AND status = 'queued'", w.item).toArray().length).map(([, w]) => w)),
       outboxLine(this.ctx.storage.sql),
       followupsApi.followupLine(this.ctx.storage.sql),
@@ -7179,6 +7181,24 @@ export class IntakeBrain extends DurableObject<Env> {
     );
   }
 
+  /** Runway 40: a backup run ended. It counts as a success only when the copy was restored, compared and stored. */
+  private async backupEnded(repo: string, run: { conclusion?: string; html_url?: string; run_number?: number; run_started_at?: string }): Promise<string> {
+    const ok = run.conclusion === "success", list = await this.backups(), id = `Backup ${Number(run.run_number) || list.length + 1}`;
+    const row: BackupDrill = { backupId: id, timestamp: Date.now(), status: ok ? "success" : "failure", details: ok ? "Restored into an empty database, every table matched" : "Did not finish" };
+    await this.ctx.storage.put("backups", [row, ...list.filter((b) => b.backupId !== id)].slice(0, 24)); // a re-run replaces its own row
+    await this.ctx.storage.delete("backup:late");
+    await this.alert({ level: ok ? "normal" : "high", title: ok ? "Harbor is backed up" : "Harbor's backup did not finish", body: ok ? "The copy was restored and every table matched." : "The last good copy is still there. Open the run to see where it stopped.", url: run.html_url ?? `https://github.com/${repo}/actions` }).catch(() => []);
+    return "ok";
+  }
+  private async backups(): Promise<BackupDrill[]> { return (await this.ctx.storage.get<BackupDrill[]>("backups")) ?? []; }
+  private async backupLine(): Promise<string> { return backupLine(await this.backups(), Date.now()); }
+  /** Once per gap: a monthly backup that silently stops is the usual way to find out too late. */
+  private async backupLate(now = Date.now()): Promise<void> {
+    if (!isLate(await this.backups(), now) || (await this.ctx.storage.get("backup:late"))) return;
+    await this.ctx.storage.put("backup:late", now);
+    await this.alert({ level: "high", title: "No tested backup in 35 days", body: "Run Back up Harbor on GitHub: open the page, tap Run workflow.", url: `https://github.com/${this.knowledgeRepo()}/actions/workflows/backup.yml` }).catch(() => []);
+  }
+
   /** A verified GitHub webhook (worker.ts checks the signature). Posts status back into the card's thread. */
   async onGitHub(event: string, delivery: string, payload: Record<string, any>): Promise<string> {
     if (!this.env.AGENT_KEY || !this.env.AGENT_ORG) return "agent not configured";
@@ -7253,6 +7273,7 @@ export class IntakeBrain extends DurableObject<Env> {
 
     if (event === "workflow_run" && payload.action === "completed") {
       const run = payload.workflow_run as { name?: string; conclusion?: string; html_url?: string; event?: string; run_started_at?: string; created_at?: string };
+      if (run.name === BACKUP_RUN && run.conclusion && run.conclusion !== "skipped") return this.backupEnded(repo, run); // runway 40
       if (/deploy/i.test(run.name ?? "") && run.conclusion && run.conclusion !== "skipped") {
         const ok = run.conclusion === "success";
         const started = Date.parse(run.run_started_at ?? run.created_at ?? "");
@@ -7322,6 +7343,7 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.stallSweep().catch((err) => console.error(JSON.stringify({ msg: "stall sweep failed", error: String(err).slice(0, 200) })));
     // Builds approved from a card are not train issues: this reads GitHub for them and tells the team once if one failed.
     await this.syncBuilds([], true).catch((err) => console.error(JSON.stringify({ msg: "build sync failed", error: String(err).slice(0, 200) })));
+    await this.backupLate();
     const repo = this.knowledgeRepo(); // Harbor's own repo holds the dispatcher
     let outcome = "nothing waiting";
     try {
@@ -10905,59 +10927,23 @@ export function weekMessage(now: Quality | null, before: Quality | null, spend: 
 }
 HARBOR_EOF
 
-cat > src/guard.ts <<'HARBOR_EOF'
-// Check-file guard (runway 73 and 186): says when a pull request changes the checks that judge it.
-//
-// It runs in Harbor, from the deployed copy of main, so a pull request can't edit its judge. It started as a GitHub workflow on
-// `pull_request_target`, which GitHub now switches off for public repos; Harbor hears about every pull request anyway. It reads
-// the list of changed files and runs none of the code. It adds the label `touches-checks` and one comment. It blocks nothing
-// and approves nothing: a person reads those files first and merges.
+cat > src/backups.ts <<'HARBOR_EOF'
+// Backups (runway 40): what Harbor knows about `.github/workflows/backup.yml`. Results only; the copies stay in private storage.
 
-export interface PullFile { filename: string; previous_filename?: string; status?: string; changes?: number; patch?: string }
-export interface Finding { file: string; why: string }
+/** The workflow's name, as GitHub reports it when a run ends. */
+export const BACKUP_RUN = "Back up Harbor";
+export const LATE_MS = 35 * 86_400_000;
+export interface BackupDrill { backupId: string; timestamp: number; status: "success" | "failure"; details: string }
 
-export const LABEL = "touches-checks";
-export const MARK = "<!-- harbor-check-guard -->";
+const lastGood = (list: BackupDrill[]) => Math.max(0, ...list.filter((b) => b.status === "success").map((b) => b.timestamp));
+/** Late means there was a backup once and no good one since. Before the first run there is nothing to be late for. */
+export const isLate = (list: BackupDrill[], now: number): boolean => list.length > 0 && now - (lastGood(list) || Math.min(...list.map((b) => b.timestamp))) > LATE_MS;
 
-/** Files that decide what may pass, merge, deploy or be approved. First match wins; the words go in the comment. */
-export const GUARDED: [RegExp, string][] = [
-  [/^\.github\//, "workflows: they check, merge and deploy"],
-  [/^scripts\/(check-embeds|dispatch|risk-label)\.mjs$/, "scripts that judge a change"],
-  [/(^|\/)command-gate[\w.-]*\.(mjs|js|json)$|(^|\/)\.claude\/(settings[\w.-]*\.json$|hooks\/)/, "the command gate"],
-  [/^src\/(guard|admission|merge|spec|tool-gate|provider-rules|door|tenant|loop-guard|contract)\.ts$/, "rules in code for approving, merging and reaching tools"],
-  [/^harbor\.config\.env$/, "who may merge, approve and resume"],
-  [/(^|\/)(package\.json|tsconfig\.json)$/, "what `npm test` and the typecheck run"],
-];
-/** The rule files grow with most changes, so only a line taken out or reworded counts. */
-const RULES = /^(AGENTS|CLAUDE|DESIGN)\.md$/;
-const TEST = /(^|\/)(test|tests|__tests__)\/|\.test\.[cm]?[jt]sx?$/;
-const SKIP = /^[+]\s*(?:(?:test|it|describe)\.(?:skip|todo|only)\b|(?:xit|xtest|xdescribe)\b)|^\+.*\{\s*(?:skip|todo)\s*:/m;
-
-/** What a reader should look at first: guarded files, and tests that lost checks. New tests alone are never a finding. */
-export function findings(files: PullFile[] | null | undefined): Finding[] {
-  const out: Finding[] = [];
-  for (const f of files ?? []) {
-    const names = [f.filename, f.previous_filename].filter((n): n is string => !!n);
-    const hit = GUARDED.find(([re]) => names.some((n) => re.test(n)));
-    if (hit) { out.push({ file: f.filename, why: hit[1] }); continue; }
-    if (names.some((n) => RULES.test(n))) { const gone = (f.patch ?? "").match(/^-(?!--\s).*\S/gm)?.length ?? 0; if (gone || !f.patch) out.push({ file: f.filename, why: gone ? `${gone} rule ${gone === 1 ? "line" : "lines"} removed or reworded` : "too long to read here" }); continue; }
-    if (!names.some((n) => TEST.test(n))) continue;
-    const patch = f.patch ?? "";
-    const lost = (patch.match(/^-.*\bassert\b|^-.*\bexpect\(/gm) ?? []).length, won = (patch.match(/^\+.*\bassert\b|^\+.*\bexpect\(/gm) ?? []).length;
-    if (f.status === "removed") out.push({ file: f.filename, why: "a test file is deleted" });
-    else if (f.status === "renamed" && !TEST.test(f.filename)) out.push({ file: f.filename, why: "a test file no longer runs as a test" });
-    else if (SKIP.test(patch)) out.push({ file: f.filename, why: "a test is skipped, or only one is run" });
-    else if (lost > won) out.push({ file: f.filename, why: `${lost} checks removed, ${won} added` });
-    else if (lost > 0) out.push({ file: f.filename, why: `${lost} existing ${lost === 1 ? "check" : "checks"} changed` });
-    else if (!f.patch && (f.changes ?? 0) > 0) out.push({ file: f.filename, why: "too long to read here" });
-  }
-  return out;
-}
-const safe = (s: unknown) => String(s).replace(/[`\r\n<>@|]/g, "");
-export function comment(list: Finding[], cut = false): string {
-  if (!list.length && !cut) return `${MARK}\n✅ This pull request no longer changes any check, gate or existing test.`;
-  const rows = list.slice(0, 20).map((x) => `- \`${safe(x.file)}\`: ${x.why}`);
-  return [MARK, "🧭 **This change touches the checks that judge it.** Read these first:", "", ...rows, ...(list.length > 20 ? [`- and ${list.length - 20} more`] : []), ...(cut ? ["- it changes too many files to list them all here"] : []), "", "Nothing is blocked. A green check means less here, because the change can alter what is checked. A person decides."].join("\n");
+export function backupLine(list: BackupDrill[], now: number): string {
+  if (!list.length) return "Backups: none yet. A person starts the first one: Back up Harbor, on GitHub.";
+  const good = lastGood(list), days = Math.floor((now - good) / 86_400_000);
+  const last = good ? `last tested copy ${new Date(good).toISOString().slice(0, 10)}${days >= 1 ? ` (${days} day${days === 1 ? "" : "s"} ago)` : ""}` : "no tested copy yet";
+  return `Backups: ${last}${list[0]!.status === "failure" ? ". 🔴 The newest run did not finish" : ""}.`;
 }
 HARBOR_EOF
 
@@ -11315,6 +11301,62 @@ async function deliver(host: FollowHost, now: number): Promise<void> {
       } // else it stays 'sending': the next tick reads the thread first, because a lost answer can hide a post that worked
     }
   }
+}
+HARBOR_EOF
+
+cat > src/guard.ts <<'HARBOR_EOF'
+// Check-file guard (runway 73 and 186): says when a pull request changes the checks that judge it.
+//
+// It runs in Harbor, from the deployed copy of main, so a pull request can't edit its judge. It started as a GitHub workflow on
+// `pull_request_target`, which GitHub now switches off for public repos; Harbor hears about every pull request anyway. It reads
+// the list of changed files and runs none of the code. It adds the label `touches-checks` and one comment. It blocks nothing
+// and approves nothing: a person reads those files first and merges.
+
+export interface PullFile { filename: string; previous_filename?: string; status?: string; changes?: number; patch?: string }
+export interface Finding { file: string; why: string }
+
+export const LABEL = "touches-checks";
+export const MARK = "<!-- harbor-check-guard -->";
+
+/** Files that decide what may pass, merge, deploy or be approved. First match wins; the words go in the comment. */
+export const GUARDED: [RegExp, string][] = [
+  [/^\.github\//, "workflows: they check, merge and deploy"],
+  [/^scripts\/(check-embeds|dispatch|risk-label)\.mjs$/, "scripts that judge a change"],
+  [/(^|\/)command-gate[\w.-]*\.(mjs|js|json)$|(^|\/)\.claude\/(settings[\w.-]*\.json$|hooks\/)/, "the command gate"],
+  [/^src\/(guard|admission|merge|spec|tool-gate|provider-rules|door|tenant|loop-guard|contract)\.ts$/, "rules in code for approving, merging and reaching tools"],
+  [/^harbor\.config\.env$/, "who may merge, approve and resume"],
+  [/(^|\/)(package\.json|tsconfig\.json)$/, "what `npm test` and the typecheck run"],
+];
+/** The rule files grow with most changes, so only a line taken out or reworded counts. */
+const RULES = /^(AGENTS|CLAUDE|DESIGN)\.md$/;
+const TEST = /(^|\/)(test|tests|__tests__)\/|\.test\.[cm]?[jt]sx?$/;
+const SKIP = /^[+]\s*(?:(?:test|it|describe)\.(?:skip|todo|only)\b|(?:xit|xtest|xdescribe)\b)|^\+.*\{\s*(?:skip|todo)\s*:/m;
+
+/** What a reader should look at first: guarded files, and tests that lost checks. New tests alone are never a finding. */
+export function findings(files: PullFile[] | null | undefined): Finding[] {
+  const out: Finding[] = [];
+  for (const f of files ?? []) {
+    const names = [f.filename, f.previous_filename].filter((n): n is string => !!n);
+    const hit = GUARDED.find(([re]) => names.some((n) => re.test(n)));
+    if (hit) { out.push({ file: f.filename, why: hit[1] }); continue; }
+    if (names.some((n) => RULES.test(n))) { const gone = (f.patch ?? "").match(/^-(?!--\s).*\S/gm)?.length ?? 0; if (gone || !f.patch) out.push({ file: f.filename, why: gone ? `${gone} rule ${gone === 1 ? "line" : "lines"} removed or reworded` : "too long to read here" }); continue; }
+    if (!names.some((n) => TEST.test(n))) continue;
+    const patch = f.patch ?? "";
+    const lost = (patch.match(/^-.*\bassert\b|^-.*\bexpect\(/gm) ?? []).length, won = (patch.match(/^\+.*\bassert\b|^\+.*\bexpect\(/gm) ?? []).length;
+    if (f.status === "removed") out.push({ file: f.filename, why: "a test file is deleted" });
+    else if (f.status === "renamed" && !TEST.test(f.filename)) out.push({ file: f.filename, why: "a test file no longer runs as a test" });
+    else if (SKIP.test(patch)) out.push({ file: f.filename, why: "a test is skipped, or only one is run" });
+    else if (lost > won) out.push({ file: f.filename, why: `${lost} checks removed, ${won} added` });
+    else if (lost > 0) out.push({ file: f.filename, why: `${lost} existing ${lost === 1 ? "check" : "checks"} changed` });
+    else if (!f.patch && (f.changes ?? 0) > 0) out.push({ file: f.filename, why: "too long to read here" });
+  }
+  return out;
+}
+const safe = (s: unknown) => String(s).replace(/[`\r\n<>@|]/g, "");
+export function comment(list: Finding[], cut = false): string {
+  if (!list.length && !cut) return `${MARK}\n✅ This pull request no longer changes any check, gate or existing test.`;
+  const rows = list.slice(0, 20).map((x) => `- \`${safe(x.file)}\`: ${x.why}`);
+  return [MARK, "🧭 **This change touches the checks that judge it.** Read these first:", "", ...rows, ...(list.length > 20 ? [`- and ${list.length - 20} more`] : []), ...(cut ? ["- it changes too many files to list them all here"] : []), "", "Nothing is blocked. A green check means less here, because the change can alter what is checked. A person decides."].join("\n");
 }
 HARBOR_EOF
 
