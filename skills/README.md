@@ -8,6 +8,7 @@ One folder every agent reads: Claude Code, Codex, Gemini, Jules, Cursor, and Har
 
 | Skill | When to use |
 |---|---|
+| [`clock-in`](clock-in/SKILL.md) | Start, stuck, hand over, stop: the same page for every engine |
 | [`harbor-ship`](harbor-ship/SKILL.md) | Opening or finishing a PR in this repo: checks, embeds, handoff note, phone verify |
 | [`harbor-decide`](harbor-decide/SKILL.md) | Card → spec → approve → build: what a person taps vs what an agent may do |
 | [`harbor-ui`](harbor-ui/SKILL.md) | Changing `harbor-app/` or `web-theme/`: the steps, Google's web guides and the review rules |

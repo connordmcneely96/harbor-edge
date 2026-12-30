@@ -16,6 +16,14 @@ export const SKILLS_VERSION = "skills-registry-v1";
 
 export const SKILLS: SkillEntry[] = [
   {
+    "id": "clock-in",
+    "name": "clock-in",
+    "kind": "harbor",
+    "path": "skills/clock-in/SKILL.md",
+    "description": "How every agent starts, hands over and stops work in Harbor. Use at the start of a session, when stuck, when handing work to another agent, and at the end. The same page for Claude, Grok, Gemini and Antigravity.",
+    "onRequestOnly": false
+  },
+  {
     "id": "harbor-decide",
     "name": "harbor-decide",
     "kind": "harbor",
