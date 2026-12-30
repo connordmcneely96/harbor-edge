@@ -20,7 +20,11 @@ test("summary words", () => {
 });
 
 // Runway 40: the monthly copy, tested by restoring it.
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { backupLine, isLate, LATE_MS } from "../src/backups.ts";
 import { IntakeBrain } from "../src/intake.ts";
@@ -50,4 +54,23 @@ test("the workflow keeps the copy private: no artifact, and only the store step 
   assert.doesNotMatch(y, /upload-artifact|actions\/cache|pull_request/); assert.match(y, /^name: Back up Harbor$/m); assert.match(y, /contents: read/);
   assert.equal(y.match(/secrets\.NEON_DIRECT_URL/g).length, 1); assert.equal(y.match(/secrets\.BLOBS_S3_SECRET_ACCESS_KEY/g).length, 1); assert.ok(y.indexOf("backup.sh drill") < y.indexOf("backup.sh store"), "tested before it is stored");
   assert.doesNotMatch(sh, /set -x|echo.*_URL/);
+});
+test("the store step speaks the AWS tool's own grammar, reads the copy back, and keeps the newest twelve", () => {
+  // 30 Dec, the first live run: the copy was stored and read back, then `ls` refused --only-show-errors. This stand-in answers the same way.
+  const dir = mkdtempSync(join(tmpdir(), "aws-")), bin = join(dir, "bin"), box = join(dir, "box"); mkdirSync(bin); mkdirSync(box);
+  writeFileSync(join(bin, "aws"), `#!/usr/bin/env bash
+set -eu
+q=0; while [ "$1" != s3 ]; do case "$1" in --endpoint-url) shift 2 ;; --only-show-errors) q=1; shift ;; *) echo "Unknown options: $1" >&2; exit 252 ;; esac; done
+shift; cmd="$1"; shift; a=()
+for x in "$@"; do case "$x" in --only-show-errors) q=1 ;; --*) echo "Unknown options: $x" >&2; exit 252 ;; *) a+=("$x") ;; esac; done
+p() { case "$1" in s3://b/backups/harbor/*) echo "${box}/\${1##*/}" ;; *) echo "$1" ;; esac; }
+case "$cmd" in
+  cp) cp "$(p "\${a[0]}")" "$(p "\${a[1]}")" ;;
+  rm) rm "$(p "\${a[0]}")" ;;
+  ls) [ $q = 0 ] || { echo "Unknown options: --only-show-errors" >&2; exit 252; }; for f in ${box}/*; do echo "2026-12-30 09:00:00 5 \${f##*/}"; done ;;
+esac
+`, { mode: 0o755 });
+  const f = join(dir, "h.dump"); writeFileSync(f, "copy"); writeFileSync(join(box, "someone-elses.txt"), "x");
+  for (let i = 1; i <= 14; i++) execFileSync("bash", [fileURLToPath(new URL("../scripts/backup.sh", import.meta.url)), "store", f, `harbor-2026-12-${String(i).padStart(2, "0")}-${i}.dump`], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, S3_BUCKET: "b", S3_ENDPOINT: "http://x" }, stdio: "pipe" });
+  const left = readdirSync(box).sort(); assert.equal(left.length, 13); assert.ok(left.includes("someone-elses.txt")); assert.equal(left[0], "harbor-2026-12-03-3.dump");
 });
