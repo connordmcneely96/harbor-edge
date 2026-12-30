@@ -86,9 +86,9 @@ test("a merged pull request on the task's item also counts as closed", () => {
   const sql = fresh(); items(sql);
   leave(sql, "#32", "wrote it", T0);
   sql.exec("INSERT INTO items (id, issue, issue_repo) VALUES ('i32', 32, 'o/harbor-edge')");
-  sql.exec("INSERT INTO pulls (repo, pr, item_id, state, updated_at) VALUES ('o/harbor-edge', 90, 'i32', 'merged', 5)");
-  assert.deepEqual([...closedTasks(sql)], [["harbor-edge#32", 5]]);
-  assert.equal(read(sql, grok, T0 + 1).handovers!.length, 0);
+  sql.exec("INSERT INTO pulls (repo, pr, item_id, state, updated_at) VALUES ('o/harbor-edge', 90, 'i32', 'merged', ?)", T0 + 1);
+  assert.deepEqual([...closedTasks(sql)], [["harbor-edge#32", T0 + 1]]);
+  assert.equal(read(sql, grok, T0 + 2).handovers!.length, 0);
 });
 
 test("proof: a hand-over that can't be read is kept, not dropped", () => {

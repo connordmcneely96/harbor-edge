@@ -11761,7 +11761,7 @@ export function tidyHandovers(notes: Note[], closed: Map<string, number>): Tidie
   for (const n of Array.isArray(notes) ? notes : []) {
     let task = "";
     try { task = typeof n?.task === "string" ? taskName(n.task) : ""; } catch { task = ""; }
-    if (task && /#\d+$/.test(task) && Number(n.at) <= (closed.get(task) ?? -1)) { leftOut++; continue; }
+    if (task && /#\d+$/.test(task) && (closed.get(task) === Infinity || Number(n.at) <= (closed.get(task) ?? -1))) { leftOut++; continue; }
     kept.push(n);
   }
   return { kept, leftOut };
