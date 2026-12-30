@@ -62,7 +62,7 @@ export const waitingFor = (sql: AttemptSql, me: Agent, now: number): Note[] => {
   const free = rows(sql, "SELECT * FROM handovers WHERE taken_by IS NULL AND closed_at IS NULL AND needs = '' AND (to_id = ? OR to_id IS NULL) AND at > ? ORDER BY (to_id IS NULL), at LIMIT 10", me.id, now - KEEP_MS);
   // Runway 108: a taken one whose holder has been silent for 6 hours is offered again, to anyone, marked.
   const freed = rows(sql, "SELECT * FROM handovers WHERE taken_by IS NOT NULL AND closed_at IS NULL AND needs = '' AND at > ? ORDER BY at LIMIT 50", now - KEEP_MS)
-    .filter((r) => silent(sql, r, now))
+    .filter((r) => r.taken_by !== me.id && silent(sql, r, now)) // the holder sees it under "you hold"
     .map((r) => ({ ...r, mark: markOf(holderName(sql, r.taken_by), lastSign(sql, r)), at: Number(r.at) }));
   const marked = free.map((r) => (r.prev_by ? { ...r, mark: markOf(r.prev_name ?? r.prev_by, Number(r.prev_since)) } : r));
   return [...marked, ...freed].sort((a, b) => Number(a.at) - Number(b.at)).slice(0, 10).map((r) => ({ ...note(r), ...(r.mark ? { mark: String(r.mark) } : {}) }));
@@ -101,7 +101,7 @@ export function clock(sql: AttemptSql, me: Agent, b: Record<string, unknown>, fi
     if (n !== null) {
       const r = rows(sql, "SELECT * FROM handovers WHERE id = ?", Number.isInteger(n) ? n : -1)[0];
       if (!r || r.closed_at) return no(404, `There is no open hand-over ${String(b.take).slice(0, 12)}.`);
-      if (r.to_id && r.to_id !== me.id) return no(403, `Hand-over ${n} is for ${r.to_name}.`);
+      if (r.to_id && r.to_id !== me.id && r.taken_by !== me.id && !silent(sql, r, now)) return no(403, `Hand-over ${n} is for ${r.to_name}.`);
       if (String(r.needs ?? "") !== "") return no(409, `Hand-over ${n} is waiting for a person. It is not free to take.`);
       if (r.taken_by && r.taken_by !== me.id) {
         if (!silent(sql, r, now)) return no(409, `Hand-over ${n} is taken. Pick another task.`);

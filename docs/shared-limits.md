@@ -1,6 +1,6 @@
 # Shared limits: who may spend them, in what order, and what to do at a limit
 
-One page for every agent (runway 108, #302). Every number here comes from `AGENTS.md`. A number that `AGENTS.md` does not give is written as **not on record**.
+One page for every agent (runway 108, #302). Numbers come from `AGENTS.md`; values that change live in `harbor.config.env` and are named, not copied. What neither gives is written as **not on record**.
 
 ## The four build slots
 
@@ -11,7 +11,7 @@ One page for every agent (runway 108, #302). Every number here comes from `AGENT
 - **When all slots are taken:** the issue stays `ready` and waits for the next dispatcher run. An agent does not start it by hand, does not relabel it, and does not open a second issue for it.
 - **Hand-offs:** `engine:grok` and `engine:gemini` get a hand-off note and return one patch through Harbor. A Grok or Gemini hand-off with no patch after `DISPATCH_FALLBACK_HOURS` (default **6**, `0` = never) moves to the Claude builder once.
 - **Kill switch:** repository variable `DISPATCH=off`.
-- **Lane caps (builds approved from a card, not on the train):** at most `MAX_OPEN_PER_LANE` open intake issues per lane (`lane:ui` / `lane:engine`). More ✅ cards wait as `queued` and dispatch when a PR merges or an issue closes. The value of `MAX_OPEN_PER_LANE` is not on record in `AGENTS.md`. `INTAKE_DAILY_CAP` limits items analyzed per run; its value is not on record in `AGENTS.md`.
+- **Lane caps (builds approved from a card, not on the train):** at most `MAX_OPEN_PER_LANE` open intake issues per lane (`lane:ui` / `lane:engine`). More ✅ cards wait as `queued` and dispatch when a PR merges or an issue closes. `INTAKE_DAILY_CAP` limits items analyzed per run. Both values are set in `harbor.config.env`.
 
 ## The shared GitHub limit
 
@@ -22,7 +22,7 @@ One page for every agent (runway 108, #302). Every number here comes from `AGENT
 ## Other shared limits named in AGENTS.md
 
 - **Loop cap:** engines claim tasks under loop cap **4** (15 Dec ruling), with a time lease that frees itself when stale. The round stops at the pull request.
-- **Model spend:** weekly caps per agent (`AGENT_WEEKLY_USD`). A gateway spend limit (HTTP 429) or a used-up cap stops the agent cleanly and says so. The cap amounts are not on record in `AGENTS.md`.
+- **Model spend:** weekly caps per agent (`AGENT_WEEKLY_USD`). A gateway spend limit (HTTP 429) or a used-up cap stops the agent cleanly and says so. The amounts are set in `harbor.config.env`.
 
 ## Hand-overs whose holder goes silent (runway 108)
 

@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { clock, ensureBriefing, holding, waitingFor, type Agent } from "../src/briefing.ts";
+import { SILENT_MS, clock, ensureBriefing, holding, waitingFor, type Agent } from "../src/briefing.ts";
 import type { AttemptSql } from "../src/attempts.ts";
 
 const sqlOf = (db = new DatabaseSync(":memory:")): AttemptSql => ({ exec: (q, ...a) => { const st = db.prepare(q); if (/^\s*SELECT/i.test(q)) return { toArray: () => st.all(...(a as never[])) as Record<string, unknown>[] }; st.run(...(a as never[])); return { toArray: () => [] }; } });
@@ -51,6 +51,13 @@ describe("lease drill", () => {
     assert.ok(waitingFor(b.sql, claude, T0 + 11 * H).some((n) => n.id === b.id));
   });
 
+  test("one named for a silent agent can really be taken by another, and is not offered back to its holder", () => {
+    const sql = sqlOf(); ensureBriefing(sql); const T = Date.parse("2026-12-30T00:00:00Z"), A = { id: "a", name: "Claude", engine: "claude" }, G = { id: "g", name: "Grok", engine: "grok" }, V = { id: "v", name: "Antigravity", engine: "gemini" }, find = () => ({ id: "g", name: "Grok" });
+    const id = clock(sql, A, { do: "out", task: "#5", done: "x", next: "y", to: "grok" }, find as never, T).note; clock(sql, G, { do: "in", take: id }, find as never, T + 1);
+    assert.equal(clock(sql, V, { do: "in", take: id }, find as never, T + 3_600_000).status, 403, "not while the holder is alive");
+    const late = T + SILENT_MS + 2; assert.equal(waitingFor(sql, G, late).length, 0); assert.equal(waitingFor(sql, V, late).length, 1);
+    assert.equal(clock(sql, V, { do: "in", take: id }, find as never, late).status, 200);
+  });
   test("two agents reaching for the same freed task at once: the first gets it", () => {
     const { sql, db, id } = taken();
     const t = T0 + 6 * H + 60_000;
