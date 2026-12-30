@@ -215,6 +215,10 @@ describe("break tests", () => {
     assert.match(await b.explain("<script>#"), /not on record/);
   });
 
+  test("only an ID is a command: a question that starts with explain still reaches the agent", () => {
+    for (const t of ["explain this", "explain yourself", "explain orbit", "explain", "explain why it failed"]) assert.notEqual(repoCommand(t)?.kind, "explain", t);
+    for (const t of ["explain H-3AAAAA", "explain #300", "explain o/r#300."]) assert.equal(repoCommand(t)?.kind, "explain", t);
+  });
   test("the command is recognised", () => {
     assert.deepEqual(repoCommand("@LLD Agent explain H-7K2Q9F", "LLD Agent"), { kind: "explain", id: "H-7K2Q9F" });
     assert.deepEqual(repoCommand("@LLD Agent explain #123", "LLD Agent"), { kind: "explain", id: "#123" });

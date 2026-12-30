@@ -112,7 +112,7 @@ export function repoCommand(body: string, selfName = ""): { kind: "target"; id: 
   const fc = text.match(/^cancel follow-?up\s+#?(\d+)[.!?]?$/i);
   if (fc) return { kind: "followup", op: "cancel", text: fc[1]! };
   if (/^scoreboard[.!?]?$/i.test(text)) return { kind: "scoreboard" }; // runway 57, part 2
-  const ex = text.match(/^explain\s+(\S+?)[.!?]?$/i);
+  const ex = text.match(/^explain\s+(H-[A-Z0-9]{6}|(?:[\w.-]+\/[\w.-]+)?#\d+|(?:url|idea|yt|x):\S+?)[.!?]?$/i); // an ID, never "explain this"
   if (ex) return { kind: "explain", id: ex[1]! }; // runway 103
   const ms = text.match(/^miss\s*:\s*(.+)$/i);
   if (ms) return { kind: "miss", text: ms[1]! };
