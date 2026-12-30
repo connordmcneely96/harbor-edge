@@ -146,31 +146,31 @@ export function markStale<T extends Note>(n: T, now: number): T {
 
 /**
  * Tasks the briefing already knows are closed, from what Harbor stored: an item whose build says the issue is closed, or whose
- * pull request is merged. No GitHub call. A table that is not there means nothing is known, so nothing is left out.
+ * pull request is merged, with when. A hand-over written after a merge is for the next part, so it is kept. No GitHub call. A table that is not there means nothing is known, so nothing is left out.
  */
-export function closedTasks(sql: AttemptSql): Set<string> {
-  const out = new Set<string>();
-  const add = (repo: unknown, issue: unknown) => { const n = Number(issue); if (Number.isInteger(n) && n > 0) out.add(`${String(repo ?? "harbor-edge").split("/").pop()!.toLowerCase()}#${n}`); };
+export function closedTasks(sql: AttemptSql): Map<string, number> {
+  const out = new Map<string, number>();
+  const add = (repo: unknown, issue: unknown, at = Infinity) => { const n = Number(issue); if (!Number.isInteger(n) || n <= 0) return; const k = `${String(repo ?? "harbor-edge").split("/").pop()!.toLowerCase()}#${n}`; out.set(k, Math.max(out.get(k) ?? 0, at)); };
   try {
     for (const r of rows(sql, "SELECT issue, issue_repo, build FROM items WHERE issue IS NOT NULL AND build IS NOT NULL")) {
       try { if ((JSON.parse(String(r.build)) as { state?: string }).state === "closed") add(r.issue_repo, r.issue); } catch { /* unreadable build: not known closed */ }
     }
   } catch { /* no items table */ }
   try {
-    for (const r of rows(sql, "SELECT i.issue AS issue, i.issue_repo AS issue_repo FROM pulls p JOIN items i ON i.id = p.item_id WHERE p.state = 'merged' AND i.issue IS NOT NULL")) add(r.issue_repo, r.issue);
+    for (const r of rows(sql, "SELECT i.issue AS issue, i.issue_repo AS issue_repo, p.updated_at AS at FROM pulls p JOIN items i ON i.id = p.item_id WHERE p.state = 'merged' AND i.issue IS NOT NULL")) add(r.issue_repo, r.issue, Number(r.at) || 0);
   } catch { /* no pulls or items table */ }
   return out;
 }
 
 export interface Tidied { kept: Note[]; leftOut: number }
 /** Leave out hand-overs for tasks known closed. Deletes nothing. One that can't be read is kept. */
-export function tidyHandovers(notes: Note[], closed: Set<string>): Tidied {
+export function tidyHandovers(notes: Note[], closed: Map<string, number>): Tidied {
   const kept: Note[] = [];
   let leftOut = 0;
   for (const n of Array.isArray(notes) ? notes : []) {
     let task = "";
     try { task = typeof n?.task === "string" ? taskName(n.task) : ""; } catch { task = ""; }
-    if (task && /#\d+$/.test(task) && closed.has(task)) { leftOut++; continue; }
+    if (task && /#\d+$/.test(task) && Number(n.at) <= (closed.get(task) ?? -1)) { leftOut++; continue; }
     kept.push(n);
   }
   return { kept, leftOut };

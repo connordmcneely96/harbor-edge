@@ -12,7 +12,7 @@ const find = () => null;
 const fresh = () => { const sql = sqlOf(); ensureBriefing(sql); return sql; };
 const items = (sql: AttemptSql) => {
   sql.exec("CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY, issue INTEGER, issue_repo TEXT, build TEXT, origin_space TEXT)");
-  sql.exec("CREATE TABLE IF NOT EXISTS pulls (repo TEXT, pr INTEGER, item_id TEXT, state TEXT, PRIMARY KEY (repo, pr))");
+  sql.exec("CREATE TABLE IF NOT EXISTS pulls (repo TEXT, pr INTEGER, item_id TEXT, state TEXT, updated_at INTEGER, PRIMARY KEY (repo, pr))");
 };
 const read = (sql: AttemptSql, me: Agent, now: number) =>
   brief(me, { shift: { state: "idle", task: null }, tasks: [], holding: [], handovers: waitingFor(sql, me, now), flags: [], changes: [], since: "" }, {}, now);
@@ -86,14 +86,14 @@ test("a merged pull request on the task's item also counts as closed", () => {
   const sql = fresh(); items(sql);
   leave(sql, "#32", "wrote it", T0);
   sql.exec("INSERT INTO items (id, issue, issue_repo) VALUES ('i32', 32, 'o/harbor-edge')");
-  sql.exec("INSERT INTO pulls (repo, pr, item_id, state) VALUES ('o/harbor-edge', 90, 'i32', 'merged')");
-  assert.deepEqual([...closedTasks(sql)], ["harbor-edge#32"]);
+  sql.exec("INSERT INTO pulls (repo, pr, item_id, state, updated_at) VALUES ('o/harbor-edge', 90, 'i32', 'merged', 5)");
+  assert.deepEqual([...closedTasks(sql)], [["harbor-edge#32", 5]]);
   assert.equal(read(sql, grok, T0 + 1).handovers!.length, 0);
 });
 
 test("proof: a hand-over that can't be read is kept, not dropped", () => {
   const odd = [{ id: 1, task: null }, { id: 2 }, { id: 3, task: 42 }, { id: 4, task: "harbor-edge#30" }] as unknown as Note[];
-  const t = tidyHandovers(odd, new Set(["harbor-edge#30"]));
+  const t = tidyHandovers(odd, new Map([["harbor-edge#30", Infinity]]));
   assert.deepEqual(t.kept.map((n) => n.id), [1, 2, 3]);
   assert.equal(t.leftOut, 1);
 });
@@ -114,7 +114,7 @@ test("break: empty input", () => {
   const sql = fresh();
   assert.equal(clock(sql, grok, { do: "out" }, find, T0).ok, false);
   assert.deepEqual(read(sql, grok, T0).handovers, []);
-  assert.deepEqual(tidyHandovers([], new Set()), { kept: [], leftOut: 0 });
+  assert.deepEqual(tidyHandovers([], new Map()), { kept: [], leftOut: 0 });
 });
 
 test("break: two at once", () => {
@@ -175,4 +175,16 @@ test("12 hand-overs, the oldest 5 for closed tasks: all 7 open ones are offered 
   const more = read(sql, grok, T0 + 100);
   assert.equal(more.handovers!.length, 10);
   assert.equal(more.leftOut, "6 hand-overs for closed tasks left out.");
+});
+
+test("part 1 merged: a hand-over left before it is dropped, one left after it for part 2 is offered, until the issue closes", () => {
+  const sql = fresh(); items(sql);
+  sql.exec("INSERT INTO items (id, issue, issue_repo, build) VALUES ('p', 73, 'o/harbor-edge', NULL)");
+  leave(sql, "#73", "part 1 written", T0);
+  sql.exec("INSERT INTO pulls (repo, pr, item_id, state, updated_at) VALUES ('o/harbor-edge', 91, 'p', 'merged', ?)", T0 + H);
+  assert.equal(waitingFor(sql, grok, T0 + 2 * H).length, 0);
+  leave(sql, "#73", "part 1 is in, part 2 is next", T0 + 2 * H);
+  assert.deepEqual(waitingFor(sql, grok, T0 + 3 * H).map((n) => n.done), ["part 1 is in, part 2 is next"]);
+  sql.exec("UPDATE items SET build = ? WHERE id = 'p'", JSON.stringify({ state: "closed" }));
+  assert.equal(waitingFor(sql, grok, T0 + 3 * H).length, 0);
 });
