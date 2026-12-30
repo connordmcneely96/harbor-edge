@@ -1400,6 +1400,7 @@ export class IntakeBrain extends DurableObject<Env> {
     ].filter(Boolean).join("\n");
     const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You return strict JSON. /no_think" }, { role: "user", content: prompt }], 1500));
     this.spendRecord(r.agent, out.usd);
+    this.traceEvent(c.id, "model", `${r.task}/${r.agent}`, encodeRunModel({ asked: r.model }));
     const card = { ...extractJson<Partial<Card>>(out.text), summary: read.summary, insights: read.insights } as Card;
     card.title = String(card.title || c.title).slice(0, 200);
     card.relevance = String(card.relevance ?? "");
@@ -1447,12 +1448,14 @@ export class IntakeBrain extends DurableObject<Env> {
         call: async () => {
           try {
             const out = await this.geminiRead<{ summary: string; insights: string[] }>(parts, schema);
+            this.traceEvent(c.id, "model", `${r.task}/${r.agent}`, encodeRunModel({ asked: r.model }));
             const value = clean(out);
             return { value, text: JSON.stringify(value), good: value.summary.trim() !== "" };
           } catch (err) {
             if (c.source !== "youtube") throw err;
             // Private, too long, or over the daily video allowance: judge it on its title and description.
             const out = await this.geminiRead<{ summary: string; insights: string[] }>([{ text: prompt + "\n\n(The video itself couldn't be watched; work from the title and description, and say so in the summary.)" }], schema);
+            this.traceEvent(c.id, "model", `${r.task}/${r.agent}`, encodeRunModel({ asked: r.model }));
             return { value: clean(out), text: "", good: false }; // a fallback is never kept
           }
         },
@@ -1469,6 +1472,7 @@ export class IntakeBrain extends DurableObject<Env> {
         await this.spendCheck(r.agent);
         const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You return strict JSON. /no_think" }, { role: "user", content: user }], 700));
         this.spendRecord(r.agent, out.usd);
+        this.traceEvent(c.id, "model", `${r.task}/${r.agent}`, encodeRunModel({ asked: r.model }));
         const j = extractJson<{ summary?: string; insights?: string[] }>(out.text); // throws on a cut-off or non-JSON reply: not kept
         const value = { summary: String(j.summary ?? ""), insights: (j.insights ?? []).map(String).slice(0, 5) };
         return { value, text: JSON.stringify(value), good: value.summary.trim() !== "" };

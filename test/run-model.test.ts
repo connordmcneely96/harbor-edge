@@ -66,3 +66,8 @@ test("only names are stored: no prompt or answer text", () => {
   const raw = encodeRunModel({ asked: "m1", answered: "m2", fallback: false, prompt: "SECRET PROMPT", text: "SECRET ANSWER" } as never);
   assert.deepEqual(JSON.parse(raw), { a: "m1", r: "m2" });
 });
+
+test("reading and scoring say their model too, not only the spec writer", async () => {
+  const { readFileSync } = await import("node:fs"), src = readFileSync(new URL("../src/intake.ts", import.meta.url), "utf8");
+  assert.equal((src.match(/traceEvent\([^\n]*"model"[^\n]*encodeRunModel/g) ?? []).length, 5, "score, read (two providers and the video fallback), spec");
+});
