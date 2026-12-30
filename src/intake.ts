@@ -48,6 +48,7 @@
  */
 import { brief, briefText, clock, ensureBriefing, holding, notesSince, seenAt, shiftOf, waitingFor, type Agent as ClockAgent, type Answer as ClockAnswer, type Briefing, type Change, type Task as BriefTask } from "./briefing";
 import { AGENT_RECORDS, answersTo } from "./agent-records";
+import { check as seatCheck } from "./seat-rights";
 import { BACKUP_RUN, backupLine, isLate, type BackupDrill } from "./backups";
 import { LABEL as GUARD_LABEL, comment as guardComment, findings as guardFindings, type PullFile as GuardFile } from "./guard";
 import * as followupsApi from "./followups";
@@ -2047,6 +2048,23 @@ export class IntakeBrain extends DurableObject<Env> {
 
   // ── 640B · Claude's seat in the engine hub (src/hub.ts) ───────────────────────────────────────
 
+  /** Runway 107: the gateway asks before passing an agent's call to Rowboat. A person's call is always ok. A refused post by a draft-only seat is kept as a draft for a person. */
+  async seatGate(call: { agent: boolean; who: string; method: string; path: string; body?: string }): Promise<{ ok: boolean; reason?: string; lacks?: string; kept?: boolean }> {
+    if (!call?.agent) return { ok: true };
+    const v = seatCheck({ who: call.who, method: call.method, path: call.path, body: call.body });
+    if (v.ok) return { ok: true };
+    let kept = false;
+    if (v.keep) {
+      try {
+        await this.ctx.storage.put(`seatdraft:${Date.now()}:${crypto.randomUUID()}`, { who: String(call.who).slice(0, 80), text: v.keep, at: Date.now() });
+        const old = [...(await this.ctx.storage.list({ prefix: "seatdraft:", limit: 500 })).keys()];
+        if (old.length > 200) await this.ctx.storage.delete(old.slice(0, old.length - 200));
+        kept = true;
+      } catch { /* the refusal still stands; kept stays false */ }
+    }
+    return { ok: false, reason: v.reason, ...(v.lacks ? { lacks: v.lacks } : {}), ...(kept ? { kept } : {}) };
+  }
+
   /** The gateway saw a post that may have mentioned Claude. Off unless HUB_AGENT_KEY_CLAUDE is set. */
   async hubKick(): Promise<void> {
     if (!this.env.HUB_AGENT_KEY_CLAUDE || !this.env.AGENT_ORG || !this.env.INTAKE_GH_TOKEN) return;
@@ -2322,8 +2340,8 @@ export class IntakeBrain extends DurableObject<Env> {
       const repo = pickRepo(inv.options?.repo, repos);
       if (!repo) continue;
       // Same lane limit as intake builds; over it, the mention waits pending and is tried again.
-      const open = (await this.gh("GET", `/repos/${repo}/issues?state=open&labels=${HUB_LABEL}&per_page=50`).catch(() => [])) as { pull_request?: unknown }[];
-      if (open.filter((i) => !i.pull_request).length >= this.maxOpenPerLane()) { waiting = true; continue; }
+      // Only a build still being made holds a slot. Its issue stays open until the merge, and counting those held up every batch after two.
+      if (Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM hub WHERE repo = ? AND state = 'working'", repo).toArray()[0]?.n ?? 0) >= this.maxOpenPerLane()) { waiting = true; continue; }
       await call("POST", `/v1/agent/invocations/${inv.id}/ack`);
       const { spaceId, threadRootId } = inv.conversation;
       const say = (body: string) => call("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body, actingMode: "direct" });
