@@ -53,6 +53,10 @@ The deployment of Rowboat's Harbor (Spaces server) and Spaces web app to Cloudfl
 - **Only a person adds `ready`.** Kill switch: repository variable `DISPATCH=off`. It needs the `DISPATCH_TOKEN` secret (fine-grained, this repo only, Issues read and write); without it the run leaves a warning and does nothing.
 - It never merges, deploys or edits code. This is separate from the in-Worker sprint autopilot (`src/sprint-autopilot.ts`), which records planning rounds and claims but does not start a builder.
 
+## After a deploy (40a)
+
+- `src/health.ts` compares the new version with the last one: every five minutes for fifteen minutes, then after an hour and a day. It alerts once with the link to **Rollback Harbor**. Nothing reverts by itself.
+- `.github/workflows/rollback.yml` is started by a person. It calls `deploy.yml` with an earlier commit of main, so there is one way to deploy. A Durable Object migration can't be undone this way: say so in any pull request that adds one.
 ## Check guard (73)
 
 - `.github/workflows/check-guard.yml` runs main's `scripts/check-guard.mjs` on every pull request. It labels `touches-checks` and lists the files when a change edits a workflow, a gate, a merge or approval rule, or takes checks out of a test. It blocks nothing. New files that judge a change go in `GUARDED`.

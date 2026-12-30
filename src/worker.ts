@@ -376,13 +376,24 @@ const worker = {
     if (event.cron === WATCH_CRON) return intakeOf(env).watch();
     if (event.cron === ROOM_CRON) {
       await (async () => intakeOf(env).dueTick())().catch((err) => console.error(JSON.stringify({ msg: "later tick failed", error: String(err).slice(0, 200) }))); // 306: the room's copy never waits on it
+      await (async () => intakeOf(env).healthTick())().catch((err) => console.error(JSON.stringify({ msg: "health tick failed", error: String(err).slice(0, 200) }))); // 40a
       return void (await intakeOf(env).roomRead());
     }
     await intakeOf(env).schedule(event.cron === WEEKLY_CRON ? "weekly" : "daily");
   },
 } satisfies ExportedHandler<Env>;
 
-export default worker;
+/** The app's own requests are counted (40a): the status and the time, never who asked or what for. */
+export default {
+  ...worker,
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const at = Date.now(), done = (status: number) => {
+      if (request.method === "OPTIONS" || !new URL(request.url).pathname.startsWith("/api/v1/") || !env.CF_VERSION_METADATA?.id) return;
+      ctx.waitUntil((async () => intakeOf(env).tally(env.CF_VERSION_METADATA!.id, status, Date.now() - at))().catch(() => {}));
+    };
+    try { const r = await worker.fetch(request, env, ctx); done(r.status); return r; } catch (err) { done(500); throw err; }
+  },
+} satisfies ExportedHandler<Env>;
 
 // ── Activity alerts (638H) ──────────────────────────────────────────────────
 // People's messages, replies, reactions and button taps pass through this Worker on their way to Rowboat.
