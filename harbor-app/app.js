@@ -16,6 +16,7 @@ import { createSheet } from "./sheet.js";
 import { openFind } from "./find.js";
 import { startPwa } from "./pwa.js";
 import { createDeck } from "./deck.js";
+import { awake, backWord } from "./later.js";
 import { createCompose, sharedText } from "./compose.js";
 import { createPull, pullOf } from "./pull.js";
 import { createSettings } from "./settings.js";
@@ -90,7 +91,8 @@ function renderApps(apps) {
 
 let scene = null, progress = null, allDecide = false, shown = {};
 /** The top of the Bridge: what needs you, in words, and the harbor drawn from the same numbers. */
-function renderHero(d) {
+function renderHero(raw) {
+  let d = awake(raw); // without what this person put off
   const kept = deck ? (d.decide?.length ?? 0) - deck.left(d.decide).length : 0; // just decided here, still on its way
   if (kept && d.queue) d = { ...d, queue: { ...d.queue, cards: Math.max(0, d.queue.cards - kept) } };
   const w = heroWords(d);
@@ -131,7 +133,8 @@ export function render(d, { stale = false, updating = false } = {}) {
 
   const dl = $("decide-rows"); dl.replaceChildren();
   deck?.settle(d.decide);
-  for (const x of deck ? deck.left(d.decide) : d.decide || []) {
+  const mine = awake(d);
+  for (const x of deck ? deck.left(mine.decide) : mine.decide || []) {
     // 8 Nov: work that already merged is flagged so it can be skipped; every row says how long it has waited.
     row(dl, {
       href: nativeHref(x.link),
@@ -141,10 +144,12 @@ export function render(d, { stale = false, updating = false } = {}) {
       tag: x.kind === "spec" ? "Spec" : x.priority || "Card",
       tagClass: x.kind === "spec" ? "spec" : x.priority,
       title: x.title || "(untitled)",
-      meta: [x.id, x.lane ? `${x.lane} lane` : "", x.session || "", x.shipped ? `part built in ${x.shipped.repo} #${x.shipped.pr}` : READ[x.read] || "", waitedLine(x.since)],
+      meta: [x.id, x.lane ? `${x.lane} lane` : "", x.session || "", x.shipped ? `part built in ${x.shipped.repo} #${x.shipped.pr}` : READ[x.read] || "", (d.back ?? []).includes(x.id) ? "back from later" : waitedLine(x.since)],
     });
   }
-  if (!dl.children.length) empty(dl, "Queue clear. Nothing waiting on you.");
+  if (!dl.children.length) empty(dl, mine.put?.length ? "Nothing else waiting on you." : "Queue clear. Nothing waiting on you.");
+  const later = deck ? deck.left(mine.put) : [], ll = $("later-rows"); ll.replaceChildren(); $("later-wrap").hidden = !later.length; $("later-n").textContent = String(later.length);
+  for (const x of later) row(ll, { href: nativeHref(x.link), deck: x.id, tag: x.kind === "spec" ? "Spec" : x.priority || "Card", tagClass: x.kind === "spec" ? "spec" : x.priority, title: x.title || "(untitled)", meta: [`Back ${backWord(x.until)}`] });
 
   const KEEP = 4, extra = dl.children.length - KEEP, more = $("decide-more");
   more.hidden = extra <= 0; more.textContent = allDecide ? "Show fewer" : `Show all ${dl.children.length}`;
@@ -458,7 +463,7 @@ if (typeof document !== "undefined" && document.getElementById("app")) {
   for (const id of ["m-deploy", "m-spend", "m-review", "g-lanes", "g-queue", "g-alerts"]) $(id)?.classList.add("skel");
   if (CFG.org) $("classic").href = `/${CFG.org}`;
   scene = createScene($("sea"), { still: matchMedia("(prefers-reduced-motion: reduce)").matches });
-  $("hero-go").addEventListener("click", (e) => { const to = e.currentTarget.dataset.to; if (to.startsWith("#/")) location.hash = to; else if (to !== "decide" || !deck?.open(bridge?.decide)) $(to).scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" }); });
+  $("hero-go").addEventListener("click", (e) => { const to = e.currentTarget.dataset.to; if (to.startsWith("#/")) location.hash = to; else if (to !== "decide" || !deck?.open(awake(bridge)?.decide)) $(to).scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" }); });
   $("decide-more").addEventListener("click", () => { allDecide = !allDecide; if (bridge) render(bridge, shown); });
   tick(); setInterval(tick, 15_000);
   try { tuckRailOnPhone(innerWidth, localStorage); } catch { /* storage off: the rail just starts docked */ }
@@ -479,7 +484,7 @@ if (typeof document !== "undefined" && document.getElementById("app")) {
   });
   if (CFG.api && CFG.apex && CFG.org) {
     const door = { api: CFG.api, apex: CFG.apex, org: CFG.org, sheet };
-    deck = createDeck({ ...door, done: () => { if (bridge) render(bridge, shown); setTimeout(load, 1500); } });
+    deck = createDeck({ ...door, later: (id, until) => { if (!bridge) return; const { [id]: _, ...rest } = bridge.later ?? {}; bridge = { ...bridge, later: until ? { ...rest, [id]: until } : rest, back: (bridge.back ?? []).filter((x) => x !== id) }; }, done: () => { if (bridge) render(bridge, shown); setTimeout(load, 1500); } });
     compose = createCompose(door);
     agents = createAgents({ ...door, $, ask: (name) => compose.open("", name) }); agents.init(); $("agents-manage").href = `#/r/${CFG.org}/agents`;
     const settings = createSettings({ ...door, info: { org: CFG.org, you: () => bridge?.you, id: () => bridge?.youId, themed: () => scene?.wake() } }), pull = createPull({ ...door, merged: () => load() });
@@ -488,7 +493,7 @@ if (typeof document !== "undefined" && document.getElementById("app")) {
     // A card opens in the deck; a pull request opens in the reader. Anything else, and any modified click, goes where it says.
     document.addEventListener("click", (e) => {
       const a = e.target.closest?.("a[href]"); if (!a || e.defaultPrevented || e.button || e.metaKey || e.ctrlKey || e.shiftKey || a.dataset.github) return;
-      if (a.dataset.item) { const list = deck.left(bridge?.decide).filter((x) => x.link), i = list.findIndex((x) => x.id === a.dataset.item); if (i >= 0 && deck.open(list, i)) e.preventDefault(); return; }
+      if (a.dataset.item) { const w = awake(bridge), list = deck.left((w?.put ?? []).some((x) => x.id === a.dataset.item) ? w.put : w?.decide).filter((x) => x.link), i = list.findIndex((x) => x.id === a.dataset.item); if (i >= 0 && deck.open(list, i)) e.preventDefault(); return; }
       const p = pullOf(a.href); if (p) { e.preventDefault(); pull(p, a.href); }
     });
     const shared = sharedText(location.search); // from Android's share sheet, or the New shortcut
@@ -500,7 +505,7 @@ if (typeof document !== "undefined" && document.getElementById("app")) {
     else if (!typing && !sheet.isOpen && !e.metaKey && !e.ctrlKey && !e.altKey) {
       if (e.key === "/") { e.preventDefault(); document.querySelector("[data-find]").click(); }
       else if (e.key === "n") { e.preventDefault(); compose?.open(); }
-      else if (e.key === "d" && deck?.open(bridge?.decide)) e.preventDefault();
+      else if (e.key === "d" && deck?.open(awake(bridge)?.decide)) e.preventDefault();
     }
   });
   startPwa();

@@ -103,6 +103,12 @@ The top of the Bridge is the brand drawn from live numbers (`scene.js`). It is t
 - Nothing typed is lost: a draft stays until it is sent, and a failure says so and keeps the text.
 - Merge is offered only to people on the merge list, only when nothing blocks it, and takes two taps. The second button says what it will do. When it is blocked, say why and lead to GitHub.
 
+## Later
+
+- Putting a card off is one person's own. It decides nothing, hides it from nobody else, and leaves the count.
+- The list is ordered by what holds others up: specs, then priority, then the longest wait.
+- What was put off stays in sight under "Later", with the time it comes back.
+
 ## Conversations
 
 - Flat messages, one per person run, a face with their initial. No bubbles.

@@ -7,6 +7,7 @@ import { rich } from "./rich.js";
 import { parseThreadLink, readable } from "./chat.js";
 import { rowboatFetch } from "./session.js";
 import { buzz, toast } from "./pwa.js";
+import { backWord, choices } from "./later.js";
 
 export const UNDO_MS = 5000;
 
@@ -23,7 +24,8 @@ export function cardText(item, messages, poll) {
 /** Building costs money and starts work, so it is the one orange button; the way out is quiet. */
 export function toneOf(answer) { return /^(skip|drop)/i.test(answer) ? "quiet" : /^revise/i.test(answer) ? "plain" : "main"; }
 
-export function createDeck({ api, apex, org, sheet, done }) {
+/** `later(id, until)` tells the app what this person put off, so the list and the counts follow at once. */
+export function createDeck({ api, apex, org, sheet, done, later = () => {} }) {
   const call = (path, init) => rowboatFetch({ api, apex }, path, init);
   const gone = new Set(); // decided here; the next Bridge read agrees or brings them back
   let pending = null;
@@ -41,6 +43,35 @@ export function createDeck({ api, apex, org, sheet, done }) {
   function flush(keepalive) { if (!pending) return; clearTimeout(pending.timer); const p = pending; pending = null; cast(p, keepalive).then((ok) => { if (ok) done(); }); }
   addEventListener("pagehide", () => flush(true));
   document.addEventListener("visibilitychange", () => { if (document.hidden) flush(true); });
+
+  /** Put a card off for yourself, or bring it back (until = null). The list moves at once and moves back if Harbor didn't keep it. */
+  async function put(item, until, back) {
+    later(item.id, until); done();
+    const r = await call("/api/v1/decide/later", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: item.id, until }) }).catch(() => null);
+    if (r?.ok) return true;
+    later(item.id, item.until ?? null); done(); back?.();
+    // With a button, so it takes the place of the "Back tomorrow / Undo" line that is still up.
+    toast(...(r?.status === 404 ? ["It isn't waiting any more.", { label: "OK", for: 5000, run() {} }] : ["Not saved. It is back in your list.", { label: "Try again", for: UNDO_MS, run: () => put(item, until, back) }])); return false;
+  }
+  function laterRow(item, next, back) {
+    const box = el("div", "deck-later");
+    if (item.until > Date.now()) {
+      const b = el("button", "deck-btn plain", `Bring it back now (due ${backWord(item.until)})`); b.type = "button";
+      b.addEventListener("click", async () => { b.disabled = true; if (await put(item, null)) { item.until = 0; b.textContent = "It is back in your list"; } else b.disabled = false; }); box.append(b); return box;
+    }
+    const open = el("button", "deck-btn quiet", "Later"), row = el("div", "deck-when"); open.type = "button"; open.setAttribute("aria-expanded", "false"); row.hidden = true;
+    open.addEventListener("click", () => {
+      row.hidden = !row.hidden; open.setAttribute("aria-expanded", String(!row.hidden));
+      row.replaceChildren(...choices().map((c) => {
+        const b = el("button", "deck-btn plain"); b.type = "button"; b.append(el("span", "", c.label), el("span", "deck-hint", c.hint));
+        b.addEventListener("click", () => {
+          flush(); buzz(10); put(item, c.until, back);
+          toast(`Back ${backWord(c.until)}: ${item.title.slice(0, 44)}${item.title.length > 44 ? "…" : ""}`, { label: "Undo", for: UNDO_MS, run: () => { put(item, null); back(); } }); next();
+        }); return b;
+      }));
+    });
+    box.append(open, row); return box;
+  }
 
   async function fill(box, item, next, back) {
     const t = parseThreadLink(item.link);
@@ -77,7 +108,7 @@ export function createDeck({ api, apex, org, sheet, done }) {
       });
       foot.append(b);
     });
-    foot.append(open);
+    foot.append(laterRow(item, next, back), open);
   }
 
   return {
