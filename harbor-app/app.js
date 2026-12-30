@@ -104,6 +104,49 @@ function renderHero(raw) {
   if (s.tide != null) t.textContent = `High water: ${percent(progress.groups.find((g) => g.key === "harbor"))} of the Harbor MVP built${s.boats ? `. ${s.boats === 1 ? "One boat" : `${s.boats} boats`} out: ${s.boats === 1 ? "a build" : "builds"} under way` : ""}`;
 }
 
+const safeAgentHref = (u) => {
+  if (typeof u !== "string") return null;
+  const s = u.trim();
+  if (!s) return null;
+  if (/^https:\/\/[^\s<>"']+$/.test(s)) return s;
+  if (/^\/[^\s<>"']*\/s\/[^\s<>"']+\/t\/[^\s<>"']+$/.test(s)) return nativeHref(s);
+  if (/^#\/chat\/[^\s<>"']+$/.test(s)) return s;
+  return null;
+};
+
+/** Bridge needs-you rows for every open agent job: waiting (⏸) first, working (🛠) below, max 10 + "and N more". */
+export function agentRows(d) {
+  if (!d) return [];
+  if (d.enginesError || d.engines === null || (d.engines !== undefined && !Array.isArray(d.engines))) {
+    return [{ kind: "error", glyph: "", tag: "Agents", tagClass: "fail", title: "Agents: could not read", href: null }];
+  }
+  const raw = Array.isArray(d.engines) ? d.engines : [];
+  if (!raw.length) return [];
+  const waiting = [];
+  const working = [];
+  for (const e of raw) {
+    if (!e || typeof e !== "object") continue;
+    const isWait = e.state === "waiting" || e.glyph === "⏸";
+    const isWork = e.state === "working" || e.glyph === "🛠";
+    if (!isWait && !isWork) continue;
+    const href = safeAgentHref(e.thread) || safeAgentHref(e.link) || safeAgentHref(e.issueUrl) || null;
+    const item = {
+      kind: isWait ? "waiting" : "working",
+      glyph: isWait ? "⏸" : "🛠",
+      tag: isWait ? "⏸" : "🛠",
+      tagClass: isWait ? "blocked" : "",
+      title: typeof e.text === "string" && e.text.trim() ? e.text.trim() : isWait ? "Agent waits for you: No question written" : "Agent is building",
+      href,
+    };
+    if (isWait) waiting.push(item);
+    else working.push(item);
+  }
+  const rows = [...waiting, ...working].slice(0, 10);
+  const more = Number.isInteger(d.enginesMore) && d.enginesMore > 0 ? d.enginesMore : Math.max(0, waiting.length + working.length - 10);
+  if (more > 0) rows.push({ kind: "more", glyph: "", tag: "", tagClass: "", title: `and ${more} more`, href: null });
+  return rows;
+}
+
 let bridge = null; // the last Bridge answer, for Find
 export function render(d, { stale = false, updating = false } = {}) {
   bridge = d; shown = { stale, updating };
@@ -146,6 +189,10 @@ export function render(d, { stale = false, updating = false } = {}) {
       title: x.title || "(untitled)",
       meta: [x.id, x.lane ? `${x.lane} lane` : "", x.session || "", x.shipped ? `part built in ${x.shipped.repo} #${x.shipped.pr}` : READ[x.read] || "", (d.back ?? []).includes(x.id) ? "back from later" : waitedLine(x.since)],
     });
+  }
+  for (const a of agentRows(d)) {
+    if (a.kind === "more" || a.kind === "error") empty(dl, a.title);
+    else row(dl, { href: a.href, tag: a.tag, tagClass: a.tagClass, title: a.title, meta: [] });
   }
   if (!dl.children.length) empty(dl, mine.put?.length ? "Nothing else waiting on you." : "Queue clear. Nothing waiting on you.");
   const later = deck ? deck.left(mine.put) : [], ll = $("later-rows"); ll.replaceChildren(); $("later-wrap").hidden = !later.length; $("later-n").textContent = String(later.length);

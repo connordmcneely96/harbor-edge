@@ -100,7 +100,7 @@ import { answeredText, fixComment, strayed, lookFirst, notesProblem, type FixNot
 import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
 import { ensureHealth, KEEP_MS as HEALTH_KEEP_MS, lookDue, ROLLBACK_PATH, ROWS_MAX, verdict, type Hit } from "./health";
 import { crewOf, heldBy, newestRuns, pullFor, runOf, sayComment, sayProblem, type GhComment, type GhIssue, type Run } from "./live";
-import { HUB_LABEL, HUB_RECHECK_MS, apiBillingOn, decideBilling, heartbeatDue, answerComment, hubBridgeLine, hubCapabilities, hubIssue, hubProgress, needsYou, hubRepos, isAdmin, pickRepo, type HubInvocation } from "./hub";
+import { HUB_LABEL, HUB_READ_ERROR, HUB_RECHECK_MS, apiBillingOn, buildHubLines, decideBilling, heartbeatDue, answerComment, hubBridgeLine, hubCapabilities, hubIssue, hubProgress, needsYou, hubRepos, isAdmin, pickRepo, type HubInvocation, type HubLine, type HubPrivacy, type HubRowInput, type HubSeatInput } from "./hub";
 import {
   AUTOPILOT_VERSION, CLAIM_TTL_MS, CLAIM_WITHIN_LANES_VERSION, LOOP_CAP,
   PLANNING_ROUND_VERSION, SPLIT_AND_TAG_VERSION, TASK_TAGS,
@@ -2440,10 +2440,15 @@ export class IntakeBrain extends DurableObject<Env> {
     return { line: seatsLine(seats), seats, source: "Harbor's own record of hand-offs and patches" };
   }
 
-  /** T07: the Bridge's engine lines, from the builds this hub is tracking. */
-  private hubLines(): { id: string; glyph: string; text: string; link: string }[] {
-    return this.ctx.storage.sql.exec("SELECT id, issue_url, state FROM hub WHERE state IN ('working','waiting') ORDER BY reported_at DESC LIMIT 10").toArray()
-      .map((r) => ({ id: String(r.id), ...hubBridgeLine("claude", String(r.state)), link: String(r.issue_url) }));
+  /** T07 / #328: the Bridge's engine lines, from Claude's hub table and the seat records Harbor already holds. */
+  private hubLines(opts?: { seats?: HubSeatInput[]; privacy?: HubPrivacy | null }): HubLine[] {
+    let rows: HubRowInput[];
+    try {
+      rows = this.ctx.storage.sql.exec("SELECT id, repo, issue, issue_url, space_id, root_id, state, reported_at FROM hub WHERE state IN ('working','waiting')").toArray() as HubRowInput[];
+    } catch {
+      return [];
+    }
+    return buildHubLines({ hub: rows, seats: opts?.seats ?? [], org: this.env.AGENT_ORG ?? "", privacy: opts?.privacy ?? null }).lines;
   }
 
   /** Come back in HUB_RECHECK_MS without moving an earlier alarm (a queued intake job keeps its time). */
@@ -2954,7 +2959,7 @@ export class IntakeBrain extends DurableObject<Env> {
       sprints: { line: await this.sprintsLine(), source: "Nexus Sprints (knowledge-mcp)" },
       github,
       decide, building, pulls, builds,
-      engines: this.hubLines(),
+      ...(await (async () => { try { const seats = await Promise.all(["grok", "gemini", "antigravity"].map(async (id) => ({ id, mention: (await this.ctx.storage.get<Record<string, unknown>>(`seat:${id}:mention`)) ?? null, post: (await this.ctx.storage.get<{ at: number }>(`seat:${id}:post`)) ?? null }))); const hub = this.ctx.storage.sql.exec("SELECT id, repo, issue, issue_url, space_id, root_id, state, reported_at FROM hub WHERE state IN ('working','waiting')").toArray() as HubRowInput[]; const r = buildHubLines({ hub, seats: seats as HubSeatInput[], org: this.env.AGENT_ORG ?? "" }); return { engines: r.lines, ...(r.more ? { enginesMore: r.more } : {}), ...(r.error ? { enginesError: r.error } : {}) }; } catch { return { engines: [], enginesError: HUB_READ_ERROR }; } })()),
       seats: await this.seatReport(),
       loopStopped,
       flags: openFlags(this.ctx.storage.sql).map((t) => ({ repo: t.repo, issue: t.number, title: t.private ? null : t.title, kinds: t.kinds, since: t.since })),

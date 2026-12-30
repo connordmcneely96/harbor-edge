@@ -3799,7 +3799,7 @@ import { answeredText, fixComment, strayed, lookFirst, notesProblem, type FixNot
 import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
 import { ensureHealth, KEEP_MS as HEALTH_KEEP_MS, lookDue, ROLLBACK_PATH, ROWS_MAX, verdict, type Hit } from "./health";
 import { crewOf, heldBy, newestRuns, pullFor, runOf, sayComment, sayProblem, type GhComment, type GhIssue, type Run } from "./live";
-import { HUB_LABEL, HUB_RECHECK_MS, apiBillingOn, decideBilling, heartbeatDue, answerComment, hubBridgeLine, hubCapabilities, hubIssue, hubProgress, needsYou, hubRepos, isAdmin, pickRepo, type HubInvocation } from "./hub";
+import { HUB_LABEL, HUB_READ_ERROR, HUB_RECHECK_MS, apiBillingOn, buildHubLines, decideBilling, heartbeatDue, answerComment, hubBridgeLine, hubCapabilities, hubIssue, hubProgress, needsYou, hubRepos, isAdmin, pickRepo, type HubInvocation, type HubLine, type HubPrivacy, type HubRowInput, type HubSeatInput } from "./hub";
 import {
   AUTOPILOT_VERSION, CLAIM_TTL_MS, CLAIM_WITHIN_LANES_VERSION, LOOP_CAP,
   PLANNING_ROUND_VERSION, SPLIT_AND_TAG_VERSION, TASK_TAGS,
@@ -6139,10 +6139,15 @@ export class IntakeBrain extends DurableObject<Env> {
     return { line: seatsLine(seats), seats, source: "Harbor's own record of hand-offs and patches" };
   }
 
-  /** T07: the Bridge's engine lines, from the builds this hub is tracking. */
-  private hubLines(): { id: string; glyph: string; text: string; link: string }[] {
-    return this.ctx.storage.sql.exec("SELECT id, issue_url, state FROM hub WHERE state IN ('working','waiting') ORDER BY reported_at DESC LIMIT 10").toArray()
-      .map((r) => ({ id: String(r.id), ...hubBridgeLine("claude", String(r.state)), link: String(r.issue_url) }));
+  /** T07 / #328: the Bridge's engine lines, from Claude's hub table and the seat records Harbor already holds. */
+  private hubLines(opts?: { seats?: HubSeatInput[]; privacy?: HubPrivacy | null }): HubLine[] {
+    let rows: HubRowInput[];
+    try {
+      rows = this.ctx.storage.sql.exec("SELECT id, repo, issue, issue_url, space_id, root_id, state, reported_at FROM hub WHERE state IN ('working','waiting')").toArray() as HubRowInput[];
+    } catch {
+      return [];
+    }
+    return buildHubLines({ hub: rows, seats: opts?.seats ?? [], org: this.env.AGENT_ORG ?? "", privacy: opts?.privacy ?? null }).lines;
   }
 
   /** Come back in HUB_RECHECK_MS without moving an earlier alarm (a queued intake job keeps its time). */
@@ -6653,7 +6658,7 @@ export class IntakeBrain extends DurableObject<Env> {
       sprints: { line: await this.sprintsLine(), source: "Nexus Sprints (knowledge-mcp)" },
       github,
       decide, building, pulls, builds,
-      engines: this.hubLines(),
+      ...(await (async () => { try { const seats = await Promise.all(["grok", "gemini", "antigravity"].map(async (id) => ({ id, mention: (await this.ctx.storage.get<Record<string, unknown>>(`seat:${id}:mention`)) ?? null, post: (await this.ctx.storage.get<{ at: number }>(`seat:${id}:post`)) ?? null }))); const hub = this.ctx.storage.sql.exec("SELECT id, repo, issue, issue_url, space_id, root_id, state, reported_at FROM hub WHERE state IN ('working','waiting')").toArray() as HubRowInput[]; const r = buildHubLines({ hub, seats: seats as HubSeatInput[], org: this.env.AGENT_ORG ?? "" }); return { engines: r.lines, ...(r.more ? { enginesMore: r.more } : {}), ...(r.error ? { enginesError: r.error } : {}) }; } catch { return { engines: [], enginesError: HUB_READ_ERROR }; } })()),
       seats: await this.seatReport(),
       loopStopped,
       flags: openFlags(this.ctx.storage.sql).map((t) => ({ repo: t.repo, issue: t.number, title: t.private ? null : t.title, kinds: t.kinds, since: t.since })),
@@ -10516,14 +10521,302 @@ export function heartbeatDue(lastReportAt: number, now: number): boolean {
 
 export type HubGlyph = "🛠" | "⏸" | "✅" | "⚠";
 
+export type HubJobState = "waiting" | "working";
+
+export const NO_AGENT_QUESTION = "No question written";
+export const HUB_LINES_MAX = 10;
+export const HUB_QUESTION_MAX = 80;
+export const HUB_READ_ERROR = "Agents: could not read";
+
+export interface HubLine {
+  id: string;
+  engine: string;
+  state: HubJobState;
+  glyph: HubGlyph;
+  text: string;
+  /** Thread link when known, else https GitHub link when known, else null. */
+  link: string | null;
+  thread?: string | null;
+  issueUrl?: string | null;
+  at: number;
+}
+
+export interface HubRowInput {
+  id?: unknown;
+  repo?: unknown;
+  issue?: unknown;
+  issue_url?: unknown;
+  space_id?: unknown;
+  root_id?: unknown;
+  state?: unknown;
+  reported_at?: unknown;
+  question?: unknown;
+  private?: unknown;
+}
+
+export interface HubSeatMention {
+  at: number;
+  issue?: number;
+  member?: string;
+  space?: string;
+  root?: string;
+  question?: string | null;
+  state?: string;
+  url?: string | null;
+  private?: boolean;
+  id?: string;
+  repo?: string;
+}
+
+export interface HubSeatInput {
+  id: string;
+  engine?: string;
+  mention?: HubSeatMention | null;
+  post?: { at: number } | null;
+}
+
+export interface HubPrivacy {
+  /** Space IDs known to be shared (not private, not direct). */
+  sharedSpaces?: Set<string> | null;
+  /** Space IDs known to be private or direct. */
+  privateSpaces?: Set<string> | null;
+  /** Space IDs the viewer belongs to. */
+  viewerSpaces?: Set<string> | null;
+}
+
+export interface HubLinesResult {
+  lines: HubLine[];
+  more: number;
+  error?: string;
+}
+
+/**
+ * Strip formatting, HTML tags, URL schemes, control/bidi characters, and neutralize @mentions
+ * so an agent's question renders strictly as plain words clipped to `max` code points.
+ */
+export function plainQuestion(raw?: string | null, max = HUB_QUESTION_MAX): string {
+  if (raw == null) return "";
+  const t = String(raw)
+    // Remove control and bidi override characters.
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069]/g, " ")
+    // Turn Rowboat mention tokens into inert visible text.
+    .replace(/\[@([^\]]*)\]\(#[a-z]+(?::[^)]*)?\)/gi, "@\u200b$1")
+    // Turn markdown links into their label only.
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    // Drop HTML tags and stray angle brackets.
+    .replace(/<[^>]*>/g, "")
+    .replace(/[<>]/g, "")
+    // Drop markdown formatting punctuation.
+    .replace(/[`*_~|\\]/g, "")
+    // Remove http(s):// schemes so nothing becomes an active link.
+    .replace(/https?:\/\//gi, "")
+    // Break any remaining @ mentions with a zero-width space.
+    .replace(/@(?!\u200b)/g, "@\u200b")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!t) return "";
+  const chars = Array.from(t);
+  return chars.length > max ? `${chars.slice(0, Math.max(0, max - 1)).join("")}…` : t;
+}
+
 /** The Bridge line for one engine's work: one glyph, the engine's name, what it waits for. */
 export function hubBridgeLine(engine: string, state: string, waitsFor?: string | null): { glyph: HubGlyph; text: string } {
   const name = (engine || "engine").replace(/^./, (c) => c.toUpperCase());
-  const ask = (waitsFor ?? "").replace(/\s+/g, " ").trim();
-  if (state === "waiting") return { glyph: "⏸", text: `${name} waits for you${ask ? `: ${ask.length > 80 ? `${ask.slice(0, 79)}…` : ask}` : ""}` };
-  if (state === "failed") return { glyph: "⚠", text: `${name} stopped${ask ? `: ${ask.slice(0, 80)}` : ""}` };
+  const ask = plainQuestion(waitsFor);
+  if (state === "waiting") return { glyph: "⏸", text: `${name} waits for you${ask ? `: ${ask}` : ""}` };
+  if (state === "failed") return { glyph: "⚠", text: `${name} stopped${ask ? `: ${ask}` : ""}` };
   if (state === "done") return { glyph: "✅", text: `${name} opened a pull request` };
   return { glyph: "🛠", text: `${name} is building` };
+}
+
+interface NormalizedJob {
+  id: string;
+  engine: string;
+  state: HubJobState;
+  repo: string | null;
+  issue: number | null;
+  issueUrl: string | null;
+  spaceId: string | null;
+  rootId: string | null;
+  thread: string | null;
+  question: string;
+  privateFlag: boolean | null;
+  at: number;
+}
+
+const safeHttpsUrl = (u: unknown): string | null =>
+  typeof u === "string" && /^https:\/\/[^\s<>"']+$/.test(u.trim()) ? u.trim() : null;
+
+const normIssueUrl = (u: string | null): string | null =>
+  u ? u.replace(/\/+$/, "").toLowerCase() : null;
+
+const threadPath = (org: string, spaceId: string | null, rootId: string | null): string | null => {
+  if (!spaceId || !rootId) return null;
+  const s = encodeURIComponent(spaceId);
+  const r = encodeURIComponent(rootId);
+  return org ? `/${encodeURIComponent(org)}/s/${s}/t/${r}` : `#/chat/${s}/${r}`;
+};
+
+function visibleForViewer(job: NormalizedJob, privacy: HubPrivacy | null | undefined): boolean {
+  // Explicitly marked private: only visible to members of that known private Space.
+  if (job.privateFlag === true) {
+    return !!job.spaceId && !!privacy?.privateSpaces?.has(job.spaceId) && !!privacy?.viewerSpaces?.has(job.spaceId);
+  }
+  if (!privacy) return true;
+  if (job.spaceId) {
+    if (privacy.privateSpaces?.has(job.spaceId)) {
+      return !!privacy.viewerSpaces?.has(job.spaceId);
+    }
+    if (privacy.sharedSpaces != null) {
+      return privacy.sharedSpaces.has(job.spaceId);
+    }
+    // Private list supplied without shared list: fail closed for unknown Spaces.
+    return false;
+  }
+  // No Space on record: fail closed unless explicitly marked public (private: false).
+  return job.privateFlag === false;
+}
+
+function sameJob(a: NormalizedJob, b: NormalizedJob): boolean {
+  if (a.id && b.id && a.id === b.id) return true;
+  if (a.issue != null && b.issue != null && a.issue === b.issue) {
+    if (!a.repo || !b.repo || a.repo.toLowerCase() === b.repo.toLowerCase()) return true;
+  }
+  const ua = normIssueUrl(a.issueUrl);
+  const ub = normIssueUrl(b.issueUrl);
+  if (ua && ub && ua === ub) return true;
+  // Same thread matches only when the two records do not name conflicting issue numbers.
+  if (a.spaceId && a.rootId && a.spaceId === b.spaceId && a.rootId === b.rootId) {
+    if (a.issue == null || b.issue == null || a.issue === b.issue) return true;
+  }
+  return false;
+}
+
+function betterJob(a: NormalizedJob, b: NormalizedJob): NormalizedJob {
+  // Waiting always wins over working so a question is never hidden behind a working duplicate.
+  if (a.state !== b.state) return a.state === "waiting" ? a : b;
+  if (a.at !== b.at) return a.at > b.at ? a : b;
+  if (Boolean(a.question) !== Boolean(b.question)) return a.question ? a : b;
+  if (Boolean(a.thread) !== Boolean(b.thread)) return a.thread ? a : b;
+  return a;
+}
+
+/**
+ * Build Bridge engine lines from Claude's `hub` table rows and the seat records behind `seatReport()`.
+ * Waiting first, then working, newest first, deduplicated, privacy-checked, capped at `limit` (10).
+ */
+export function buildHubLines(input: {
+  hub?: HubRowInput[];
+  seats?: HubSeatInput[];
+  org?: string;
+  privacy?: HubPrivacy | null;
+  limit?: number;
+}): HubLinesResult {
+  const org = (input.org ?? "").trim();
+  const limit = input.limit ?? HUB_LINES_MAX;
+  const jobs: NormalizedJob[] = [];
+
+  for (const r of input.hub ?? []) {
+    if (!r || typeof r !== "object") continue;
+    const state = r.state === "waiting" || r.state === "working" ? r.state : null;
+    if (!state) continue;
+    const id = r.id != null ? String(r.id).trim() : "";
+    const spaceId = typeof r.space_id === "string" && r.space_id.trim() ? r.space_id.trim() : null;
+    const rootId = typeof r.root_id === "string" && r.root_id.trim() ? r.root_id.trim() : null;
+    const issueNum = Number(r.issue);
+    const issue = Number.isInteger(issueNum) && issueNum > 0 ? issueNum : null;
+    const repo = typeof r.repo === "string" && r.repo.trim() ? r.repo.trim() : null;
+    const issueUrl = safeHttpsUrl(r.issue_url);
+    const at = Number(r.reported_at);
+    const priv = r.private === true || r.private === 1 ? true : r.private === false || r.private === 0 ? false : null;
+    jobs.push({
+      id,
+      engine: "claude",
+      state,
+      repo,
+      issue,
+      issueUrl,
+      spaceId,
+      rootId,
+      thread: threadPath(org, spaceId, rootId),
+      question: plainQuestion(typeof r.question === "string" ? r.question : null),
+      privateFlag: priv,
+      at: Number.isFinite(at) ? at : 0,
+    });
+  }
+
+  for (const s of input.seats ?? []) {
+    if (!s || typeof s !== "object" || !s.mention) continue;
+    const m = s.mention;
+    if (typeof m.at !== "number" || !Number.isFinite(m.at)) continue;
+    const answered = !!s.post && typeof s.post.at === "number" && Number.isFinite(s.post.at) && s.post.at >= m.at;
+    if (answered) continue;
+
+    const q = plainQuestion(m.question);
+    let state: HubJobState | null = null;
+    if (m.state === "waiting") state = "waiting";
+    else if (m.state === "working") state = "working";
+    else if (m.state == null || m.state === "") state = q ? "waiting" : "working";
+    if (!state) continue;
+
+    const seatKey = String(s.id ?? "").trim().toLowerCase();
+    const engine = (s.engine ?? (seatKey === "gemini" ? "antigravity" : seatKey || "engine")).toLowerCase();
+    const issue = typeof m.issue === "number" && Number.isInteger(m.issue) && m.issue > 0 ? m.issue : null;
+    const spaceId = typeof m.space === "string" && m.space.trim() ? m.space.trim() : null;
+    const rootId = typeof m.root === "string" && m.root.trim() ? m.root.trim() : null;
+    const repo = typeof m.repo === "string" && m.repo.trim() ? m.repo.trim() : null;
+    const issueUrl = safeHttpsUrl(m.url);
+    const id = typeof m.id === "string" && m.id.trim() ? m.id.trim() : `${seatKey}:${issue ?? m.at}`;
+    const priv = m.private === true ? true : m.private === false ? false : null;
+    jobs.push({
+      id,
+      engine,
+      state,
+      repo,
+      issue,
+      issueUrl,
+      spaceId,
+      rootId,
+      thread: threadPath(org, spaceId, rootId),
+      question: q,
+      privateFlag: priv,
+      at: m.at,
+    });
+  }
+
+  // Deduplicate before sorting so the winning record is kept once.
+  const deduped: NormalizedJob[] = [];
+  for (const job of jobs) {
+    if (!visibleForViewer(job, input.privacy)) continue;
+    const idx = deduped.findIndex((existing) => sameJob(existing, job));
+    if (idx === -1) deduped.push(job);
+    else deduped[idx] = betterJob(deduped[idx]!, job);
+  }
+
+  deduped.sort((a, b) => {
+    if (a.state !== b.state) return a.state === "waiting" ? -1 : 1;
+    if (a.at !== b.at) return b.at - a.at;
+    return a.id.localeCompare(b.id);
+  });
+
+  const shown = deduped.slice(0, Math.max(0, limit)).map((j): HubLine => {
+    const line = j.state === "waiting"
+      ? hubBridgeLine(j.engine, "waiting", j.question || NO_AGENT_QUESTION)
+      : hubBridgeLine(j.engine, "working");
+    return {
+      id: j.id,
+      engine: j.engine,
+      state: j.state,
+      glyph: line.glyph,
+      text: line.text,
+      link: j.thread ?? j.issueUrl ?? null,
+      thread: j.thread,
+      issueUrl: j.issueUrl,
+      at: j.at,
+    };
+  });
+
+  return { lines: shown, more: Math.max(0, deduped.length - shown.length) };
 }
 
 /** The builder's last word on an issue (builderVerdict in src/intake.ts), reduced to what this decision needs. */
