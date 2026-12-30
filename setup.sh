@@ -3640,7 +3640,7 @@ import { engineOf, extractPatch, refusePatch } from "./patch";
 import { PLANTED_LINE, plantedLine, plantedOrders } from "./planted";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet, ROUNDUP_HOUR, roundup } from "./later";
 import { qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
-import { ensureOutbox, logWrite, once, outboxLine, outcomeOf, unsettled } from "./outbox";
+import { KEY_FIX, ensureOutbox, keyRefused, logWrite, once, outboxLine, outcomeOf, unsettled } from "./outbox";
 import { claimLine, forJudging } from "./claims";
 import { fixComment, lookFirst, notesProblem, type FixNote } from "./fix";
 import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
@@ -3759,6 +3759,9 @@ export function builderVerdict(comments: BuilderComment[]): BuilderVerdict {
     ...(stop ? { reason: stop } : {}),
   };
 }
+
+/** A refused write is tried again after this long, in case the key was fixed. */
+const REFUSED_WAIT_MS = 6 * 3_600_000;
 
 /** A run that died in under ten seconds never started work: a credit, key or plan limit. */
 const QUICK_FAIL = /^[0-9]s$/;
@@ -7005,6 +7008,7 @@ export class IntakeBrain extends DurableObject<Env> {
       return { status: 200, ok: true, text: pull ? `Sent. It goes on with pull request #${pull}.` : "Sent. The builder takes it up as soon as it is free.", ...(c.html_url ? { link: c.html_url } : {}) };
     } catch (err) {
       this.saidLast.delete(key);
+      if (keyRefused(err)) return { status: 502, ok: false, text: `GitHub refused it, so nothing was sent. ${KEY_FIX}` };
       console.error(JSON.stringify({ msg: "follow-up not sent", repo, number, error: String(err).slice(0, 200) }));
       return { status: 502, ok: false, text: "GitHub didn't take it. Your text is still here." };
     }
@@ -7081,6 +7085,7 @@ export class IntakeBrain extends DurableObject<Env> {
       return { status: 200, ok: true, text: "Sent. The builder works on this same pull request, and Harbor tells you when a new commit is in." };
     } catch (err) {
       console.error(JSON.stringify({ msg: "fix not sent", repo, pr, error: String(err).slice(0, 200) }));
+      if (sent && keyRefused(err)) return { status: 502, ok: false, text: `GitHub refused it: Harbor's key can't write on pull requests. Nothing was sent, and your notes are kept. ${KEY_FIX}` };
       return { status: 502, ok: false, text: sent ? "Harbor lost GitHub's answer. Look at the pull request on GitHub before you send it again." : "GitHub didn't answer. Nothing was sent, and your notes are kept." };
     } finally { this.fixing.delete(key); }
   }
@@ -7521,8 +7526,8 @@ export class IntakeBrain extends DurableObject<Env> {
     if (!head || !this.env.INTAKE_GH_TOKEN || this.guarding.has(at)) return;
     this.guarding.add(at);
     try {
-      const was = await this.ctx.storage.get<{ head: string; comment?: number; body?: string; hit?: boolean }>(at);
-      if (was?.head === head) return;
+      const was = await this.ctx.storage.get<{ head: string; comment?: number; body?: string; hit?: boolean; refused?: number }>(at);
+      if (was?.head === head && (!was.refused || Date.now() - was.refused < REFUSED_WAIT_MS)) return;
       const files: GuardFile[] = [];
       for (let page = 1; page <= 30; page++) {
         const got = (await this.gh("GET", `/repos/${repo}/pulls/${pr.number}/files?per_page=100&page=${page}`)) as GuardFile[];
@@ -7539,8 +7544,21 @@ export class IntakeBrain extends DurableObject<Env> {
         id = c.id ?? id;
       }
       await this.ctx.storage.put(at, { head, hit, body, ...(id ? { comment: id } : {}) });
-    } catch (err) { console.error(JSON.stringify({ msg: "check guard failed", error: String(err).slice(0, 200) })); }
-    finally { this.guarding.delete(at); }
+    } catch (err) {
+      console.error(JSON.stringify({ msg: "check guard failed", error: String(err).slice(0, 200) }));
+      if (keyRefused(err)) { // asking every sweep changes nothing: wait, and tell a person once
+        const was = await this.ctx.storage.get<Record<string, unknown>>(at);
+        await this.ctx.storage.put(at, { ...was, head, refused: Date.now() });
+        await this.keyAlert(repo, pr.number);
+      }
+    } finally { this.guarding.delete(at); }
+  }
+  /** Harbor's key can read a pull request but not write on it: one alert a week, with the way to fix it. */
+  private async keyAlert(repo: string, pr: number): Promise<void> {
+    const at = `keyalert:${repo.toLowerCase()}`, last = (await this.ctx.storage.get<number>(at)) ?? 0;
+    if (Date.now() - last < 7 * 86_400_000) return;
+    await this.ctx.storage.put(at, Date.now());
+    await this.alert({ level: "high", title: `Harbor can't write on pull requests in ${repo.split("/")[1]}`, body: `GitHub refused a label or a note on #${pr}. ${KEY_FIX}`, url: "https://github.com/settings/personal-access-tokens" }).catch(() => []);
   }
   private guarding = new Set<string>();
 
@@ -11026,6 +11044,12 @@ export function outcomeOf(err: unknown): "refused" | "unknown" {
   const code = Number(/ → (\d{3})\b/.exec(String(err))?.[1]);
   return code >= 400 && code < 500 && code !== 408 ? "refused" : "unknown";
 }
+/**
+ * GitHub said the key may not do this (403), and it is not a limit that passes by itself. On a pull request that nearly always
+ * means the key can read pull requests but not write on them, so a label, a comment or a note sent back never arrives.
+ */
+export const keyRefused = (err: unknown): boolean => / → 403\b/.test(String(err)) && !/rate limit|abuse|secondary/i.test(String(err));
+export const KEY_FIX = "On GitHub: Settings, Developer settings, Fine-grained tokens, open Harbor's token, set Pull requests to Read and write, then Update. No deploy is needed.";
 export class EffectUnknown extends Error {}
 
 /**
@@ -11081,7 +11105,7 @@ export function unsettled(sql: OutboxSql, now = Date.now()): { key: string; kind
 export function outboxLine(sql: OutboxSql, now = Date.now()): string {
   const n = (q: string, ...a: unknown[]) => Number(sql.exec(q, ...a).toArray()[0]?.n ?? 0), day = now - 86_400_000;
   const all = n("SELECT COUNT(*) AS n FROM effects WHERE at > ?", day), no = n("SELECT COUNT(*) AS n FROM effects WHERE at > ? AND state = 'refused'", day), lost = n("SELECT COUNT(*) AS n FROM effects WHERE at > ? AND state = 'unknown'", day);
-  return `Writes to GitHub: ${all} in a day, ${no} refused, ${lost} with no answer.${unsettled(sql, now).length ? ` ⚠ Not settled: ${unsettled(sql, now).slice(0, 3).map((u) => `${u.kind} on ${u.target}`).join(", ")}.` : ""}`;
+  return `Writes to GitHub: ${all} in a day, ${no} refused, ${lost} with no answer.${no ? ` Refused: ${sql.exec("SELECT kind, target, COUNT(*) AS n FROM effects WHERE at > ? AND state = 'refused' GROUP BY kind, target ORDER BY n DESC, target LIMIT 3", day).toArray().map((r) => `${r.kind} on ${r.target}${Number(r.n) > 1 ? ` (${r.n} times)` : ""}`).join(", ")}.` : ""}${unsettled(sql, now).length ? ` ⚠ Not settled: ${unsettled(sql, now).slice(0, 3).map((u) => `${u.kind} on ${u.target}`).join(", ")}.` : ""}`;
 }
 HARBOR_EOF
 

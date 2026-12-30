@@ -91,7 +91,7 @@ import { engineOf, extractPatch, refusePatch } from "./patch";
 import { PLANTED_LINE, plantedLine, plantedOrders } from "./planted";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet, ROUNDUP_HOUR, roundup } from "./later";
 import { qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
-import { ensureOutbox, logWrite, once, outboxLine, outcomeOf, unsettled } from "./outbox";
+import { KEY_FIX, ensureOutbox, keyRefused, logWrite, once, outboxLine, outcomeOf, unsettled } from "./outbox";
 import { claimLine, forJudging } from "./claims";
 import { fixComment, lookFirst, notesProblem, type FixNote } from "./fix";
 import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
@@ -210,6 +210,9 @@ export function builderVerdict(comments: BuilderComment[]): BuilderVerdict {
     ...(stop ? { reason: stop } : {}),
   };
 }
+
+/** A refused write is tried again after this long, in case the key was fixed. */
+const REFUSED_WAIT_MS = 6 * 3_600_000;
 
 /** A run that died in under ten seconds never started work: a credit, key or plan limit. */
 const QUICK_FAIL = /^[0-9]s$/;
@@ -3456,6 +3459,7 @@ export class IntakeBrain extends DurableObject<Env> {
       return { status: 200, ok: true, text: pull ? `Sent. It goes on with pull request #${pull}.` : "Sent. The builder takes it up as soon as it is free.", ...(c.html_url ? { link: c.html_url } : {}) };
     } catch (err) {
       this.saidLast.delete(key);
+      if (keyRefused(err)) return { status: 502, ok: false, text: `GitHub refused it, so nothing was sent. ${KEY_FIX}` };
       console.error(JSON.stringify({ msg: "follow-up not sent", repo, number, error: String(err).slice(0, 200) }));
       return { status: 502, ok: false, text: "GitHub didn't take it. Your text is still here." };
     }
@@ -3532,6 +3536,7 @@ export class IntakeBrain extends DurableObject<Env> {
       return { status: 200, ok: true, text: "Sent. The builder works on this same pull request, and Harbor tells you when a new commit is in." };
     } catch (err) {
       console.error(JSON.stringify({ msg: "fix not sent", repo, pr, error: String(err).slice(0, 200) }));
+      if (sent && keyRefused(err)) return { status: 502, ok: false, text: `GitHub refused it: Harbor's key can't write on pull requests. Nothing was sent, and your notes are kept. ${KEY_FIX}` };
       return { status: 502, ok: false, text: sent ? "Harbor lost GitHub's answer. Look at the pull request on GitHub before you send it again." : "GitHub didn't answer. Nothing was sent, and your notes are kept." };
     } finally { this.fixing.delete(key); }
   }
@@ -3972,8 +3977,8 @@ export class IntakeBrain extends DurableObject<Env> {
     if (!head || !this.env.INTAKE_GH_TOKEN || this.guarding.has(at)) return;
     this.guarding.add(at);
     try {
-      const was = await this.ctx.storage.get<{ head: string; comment?: number; body?: string; hit?: boolean }>(at);
-      if (was?.head === head) return;
+      const was = await this.ctx.storage.get<{ head: string; comment?: number; body?: string; hit?: boolean; refused?: number }>(at);
+      if (was?.head === head && (!was.refused || Date.now() - was.refused < REFUSED_WAIT_MS)) return;
       const files: GuardFile[] = [];
       for (let page = 1; page <= 30; page++) {
         const got = (await this.gh("GET", `/repos/${repo}/pulls/${pr.number}/files?per_page=100&page=${page}`)) as GuardFile[];
@@ -3990,8 +3995,21 @@ export class IntakeBrain extends DurableObject<Env> {
         id = c.id ?? id;
       }
       await this.ctx.storage.put(at, { head, hit, body, ...(id ? { comment: id } : {}) });
-    } catch (err) { console.error(JSON.stringify({ msg: "check guard failed", error: String(err).slice(0, 200) })); }
-    finally { this.guarding.delete(at); }
+    } catch (err) {
+      console.error(JSON.stringify({ msg: "check guard failed", error: String(err).slice(0, 200) }));
+      if (keyRefused(err)) { // asking every sweep changes nothing: wait, and tell a person once
+        const was = await this.ctx.storage.get<Record<string, unknown>>(at);
+        await this.ctx.storage.put(at, { ...was, head, refused: Date.now() });
+        await this.keyAlert(repo, pr.number);
+      }
+    } finally { this.guarding.delete(at); }
+  }
+  /** Harbor's key can read a pull request but not write on it: one alert a week, with the way to fix it. */
+  private async keyAlert(repo: string, pr: number): Promise<void> {
+    const at = `keyalert:${repo.toLowerCase()}`, last = (await this.ctx.storage.get<number>(at)) ?? 0;
+    if (Date.now() - last < 7 * 86_400_000) return;
+    await this.ctx.storage.put(at, Date.now());
+    await this.alert({ level: "high", title: `Harbor can't write on pull requests in ${repo.split("/")[1]}`, body: `GitHub refused a label or a note on #${pr}. ${KEY_FIX}`, url: "https://github.com/settings/personal-access-tokens" }).catch(() => []);
   }
   private guarding = new Set<string>();
 
