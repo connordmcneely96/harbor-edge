@@ -1,6 +1,8 @@
 // Runway 38 (633E): three checks before a build starts: money, risk, and the review queue.
 // Pure code, no model. It can only say "go" or "wait"; it never approves, merges or raises a limit.
 
+import { needsPerson } from "./needs-person";
+
 /** Open pull requests waiting for a person: above this, a new build waits. */
 export const QUEUE_LIMIT = 10;
 /** Most an API-key build of each effort may spend, in dollars: the limits the build order itself states (goalBody). A subscription build has no dollar price. */
@@ -24,7 +26,7 @@ export interface QueueInput {
   /** Open pull requests waiting for review; null when GitHub could not be read. */
   review: number | null;
 }
-export type WaitKind = "money" | "risk" | "queue";
+export type WaitKind = "money" | "risk" | "queue" | "person";
 export type Admission = { go: true; note?: string } | { go: false; kind: WaitKind; reason: string };
 
 const num = (n: unknown): number | null => (typeof n === "number" && Number.isFinite(n) ? n : null);
@@ -55,7 +57,9 @@ export function checkQueue(q: QueueInput): Admission {
 }
 
 /** Asked once per dispatch. The first reason that holds wins; one plain reason. */
-export function admit(i: { money: MoneyInput; risk: RiskInput; queue: QueueInput }): Admission {
+export function admit(i: { money: MoneyInput; risk: RiskInput; queue: QueueInput; action?: unknown }): Admission {
+  const p = needsPerson(i.action ?? "build"); // runway 189: the list of what always needs a person comes first
+  if (p.needsPerson) return { go: false, kind: "person", reason: `${p.reason} (${p.line})` };
   for (const a of [checkMoney(i.money), checkRisk(i.risk), checkQueue(i.queue)]) if (!a.go) return a;
   const notes = [checkMoney(i.money), checkQueue(i.queue)].map((a) => (a.go ? a.note : undefined)).filter(Boolean);
   return { go: true, ...(notes.length ? { note: notes.join(", ") } : {}) };
