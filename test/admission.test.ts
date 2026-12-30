@@ -46,6 +46,8 @@ describe("admit (pure)", () => {
     assert.deepEqual(riskOf({ title: "x", description: "Show it.\nOut of scope:\n- deploy config, sign-in, secrets", acceptance: [], evidence: [] }), []);
     assert.deepEqual(riskOf(null), []);
     assert.deepEqual(riskOf({ title: "Show a count", description: "Never log a secret. It doesn't touch deploy.yml or sign-in.", acceptance: ["No secrets in the output", "Works without a password"], evidence: [] }), [], "ruled out is not touched");
+    for (const t of ["Rotate the API key", "Read GROK_WAKE_KEY", "Store an Access token"]) assert.deepEqual(riskOf({ title: t, description: "", acceptance: [], evidence: [] }), ["keys"], t);
+    assert.deepEqual(riskOf({ title: "Sort by item_key", description: "", acceptance: [], evidence: [] }), []);
     assert.deepEqual(riskOf({ title: "x", description: "No colour changes. Add a column to items.", acceptance: ["No typos, and the API key is rotated"], evidence: [] }), ["keys", "a database change"]);
     assert.deepEqual(riskOf({ title: "Zoë's \u0000 ☃ 名前 card", description: "𝔘𝔫𝔦𝔠𝔬𝔡𝔢", acceptance: "not a list" as never, evidence: [] }), []);
   });

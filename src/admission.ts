@@ -64,7 +64,8 @@ export function admit(i: { money: MoneyInput; risk: RiskInput; queue: QueueInput
 const RISKS: [string, RegExp][] = [
   ["deploy config", /\.github\/|wrangler\.toml|deploy\.yml|harbor\.config\.env|\bdeploy(?:ment)? (?:config|workflow|settings?)\b|\bgithub actions workflows?\b/i],
   ["sign-in", /\bsign[- ]?in\b|\blog[- ]?in\b|\boauth\b|\bsso\b|\bpasswords?\b|\bauthenticat|\bsession cookies?\b/i],
-  ["keys", /\b(?:api|private|signing|encryption|secret|access|auth|bearer) (?:keys?|tokens?)\b|\bsecrets?\b|\bcredentials?\b|\bencrypt|\bdecrypt|[A-Z][A-Z0-9]*_KEY\b/],
+  ["keys", /\b(?:api|private|signing|encryption|secret|access|auth|bearer) (?:keys?|tokens?)\b|\bsecrets?\b|\bcredentials?\b|\bencrypt|\bdecrypt/i],
+  ["keys", /\b[A-Z][A-Z0-9_]*_(?:KEY|TOKEN|SECRET)\b/], // a setting's name; lower case is an ordinary column
   ["merge or approval rules", /\bmerge (?:rules?|members|gate)\b|\bapproval rules?\b|\bMERGE_MEMBERS\b|\bbranch protection\b|\bauto-?merge\b|\bCODEOWNERS\b|\bHARBOR_ADMINS\b|\bLANE_OWNERS\b|\bwho (?:may|can) (?:approve|merge)\b/i],
   ["a database change", /\bmigrations?\b|\balter table\b|\bcreate table\b|\bdrop table\b|\bdatabase (?:schema|change)s?\b|\bschema changes?\b|\badd(?:s|ing)? (?:a )?columns?\b/i],
 ];
@@ -78,7 +79,7 @@ export function riskOf(spec: { title?: unknown; description?: unknown; acceptanc
   // "No secrets in the log" is a promise not to touch them, so a word that is ruled out just before it doesn't count.
   const lines = text.split(/\n|(?<=[.;!?])\s+/);
   const touches = (re: RegExp) => lines.some((l) => [...l.matchAll(new RegExp(re.source, re.flags.replace("g", "") + "g"))].some((m) => !RULED_OUT.test(l.slice(Math.max(0, m.index - 50), m.index))));
-  return RISKS.filter(([, re]) => touches(re)).map(([name]) => name);
+  return [...new Set(RISKS.filter(([, re]) => touches(re)).map(([name]) => name))];
 }
 const RULED_OUT = /\b(?:no|not|never|without|nor|cannot|(?:do|does|is|are|must|should|ca|wo)n['’]t)\b[^,:]*$/i;
 
