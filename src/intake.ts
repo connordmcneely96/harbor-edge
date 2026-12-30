@@ -48,6 +48,7 @@
  */
 import { brief, briefText, clock, ensureBriefing, holding, notesSince, seenAt, shiftOf, waitingFor, type Agent as ClockAgent, type Answer as ClockAnswer, type Briefing, type Change, type Task as BriefTask } from "./briefing";
 import { AGENT_RECORDS, answersTo } from "./agent-records";
+import { check as seatCheck } from "./seat-rights";
 import { BACKUP_RUN, backupLine, isLate, type BackupDrill } from "./backups";
 import { LABEL as GUARD_LABEL, comment as guardComment, findings as guardFindings, type PullFile as GuardFile } from "./guard";
 import * as followupsApi from "./followups";
@@ -92,6 +93,7 @@ import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId,
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 import { engineOf, extractPatch, refusePatch } from "./patch";
 import { PLANTED_LINE, plantedLine, plantedOrders } from "./planted";
+import { saveAndCheck, sameMeaning, sayResult } from "./read-back";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet, ROUNDUP_HOUR, roundup } from "./later";
 import { qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
 import { KEY_FIX, ensureOutbox, keyRefused, logWrite, once, outboxLine, outcomeOf, unsettled } from "./outbox";
@@ -2052,6 +2054,23 @@ export class IntakeBrain extends DurableObject<Env> {
 
   // ── 640B · Claude's seat in the engine hub (src/hub.ts) ───────────────────────────────────────
 
+  /** Runway 107: the gateway asks before passing an agent's call to Rowboat. A person's call is always ok. A refused post by a draft-only seat is kept as a draft for a person. */
+  async seatGate(call: { agent: boolean; who: string; method: string; path: string; body?: string }): Promise<{ ok: boolean; reason?: string; lacks?: string; kept?: boolean }> {
+    if (!call?.agent) return { ok: true };
+    const v = seatCheck({ who: call.who, method: call.method, path: call.path, body: call.body });
+    if (v.ok) return { ok: true };
+    let kept = false;
+    if (v.keep) {
+      try {
+        await this.ctx.storage.put(`seatdraft:${Date.now()}:${crypto.randomUUID()}`, { who: String(call.who).slice(0, 80), text: v.keep, at: Date.now() });
+        const old = [...(await this.ctx.storage.list({ prefix: "seatdraft:", limit: 500 })).keys()];
+        if (old.length > 200) await this.ctx.storage.delete(old.slice(0, old.length - 200));
+        kept = true;
+      } catch { /* the refusal still stands; kept stays false */ }
+    }
+    return { ok: false, reason: v.reason, ...(v.lacks ? { lacks: v.lacks } : {}), ...(kept ? { kept } : {}) };
+  }
+
   /** The gateway saw a post that may have mentioned Claude. Off unless HUB_AGENT_KEY_CLAUDE is set. */
   async hubKick(): Promise<void> {
     if (!this.env.HUB_AGENT_KEY_CLAUDE || !this.env.AGENT_ORG || !this.env.INTAKE_GH_TOKEN) return;
@@ -2327,8 +2346,8 @@ export class IntakeBrain extends DurableObject<Env> {
       const repo = pickRepo(inv.options?.repo, repos);
       if (!repo) continue;
       // Same lane limit as intake builds; over it, the mention waits pending and is tried again.
-      const open = (await this.gh("GET", `/repos/${repo}/issues?state=open&labels=${HUB_LABEL}&per_page=50`).catch(() => [])) as { pull_request?: unknown }[];
-      if (open.filter((i) => !i.pull_request).length >= this.maxOpenPerLane()) { waiting = true; continue; }
+      // Only a build still being made holds a slot. Its issue stays open until the merge, and counting those held up every batch after two.
+      if (Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM hub WHERE repo = ? AND state = 'working'", repo).toArray()[0]?.n ?? 0) >= this.maxOpenPerLane()) { waiting = true; continue; }
       await call("POST", `/v1/agent/invocations/${inv.id}/ack`);
       const { spaceId, threadRootId } = inv.conversation;
       const say = (body: string) => call("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body, actingMode: "direct" });
@@ -3162,7 +3181,8 @@ export class IntakeBrain extends DurableObject<Env> {
       if (!confirmed[id]) return { status: 409, ok: false, text: "The plan itself says this one is done." };
       delete confirmed[id];
     }
-    await this.ctx.storage.put("sprints:confirmed", confirmed);
+    const no = sayResult(await saveAndCheck(() => this.ctx.storage.put("sprints:confirmed", confirmed), () => this.ctx.storage.get("sprints:confirmed"), (f) => sameMeaning(f, confirmed)), "that sprint's done mark");
+    if (no) return no;
     return { status: 200, ok: true, text: seen ? "Marked done." : "Taken back. It shows as built again." };
   }
 
@@ -3176,15 +3196,18 @@ export class IntakeBrain extends DurableObject<Env> {
     const all = await this.approvedSprints();
     if (action === "undo") {
       delete all[id];
-      await this.ctx.storage.put("sprints:approved", all);
+      const no = sayResult(await saveAndCheck(() => this.ctx.storage.put("sprints:approved", all), () => this.ctx.storage.get("sprints:approved"), (f) => sameMeaning(f, all)), "taking that approval back");
+      if (no) return no;
       return { status: 200, ok: true, text: "Taken back. It isn't approved now." };
     }
     if (stillWaiting(all, builds)[id]) return { status: 200, ok: true, text: `Already approved by ${all[id]!.by}.`, approval: all[id] };
     const no = whyNotApprovable({ ...s, status: (await this.sprintStates()).states[id] ?? s.status }, builds?.[id]);
     if (no) return { status: 409, ok: false, text: no };
     const approval = { by: name || "someone", at: new Date().toISOString(), title: s.title.slice(0, 160) };
-    all[id] = approval;
-    await this.ctx.storage.put("sprints:approved", all);
+    const fresh = await this.approvedSprints(); // read again just before the write: another person's approval during the checks above is kept
+    fresh[id] = approval;
+    const no2 = sayResult(await saveAndCheck(() => this.ctx.storage.put("sprints:approved", fresh), () => this.ctx.storage.get("sprints:approved"), (f) => sameMeaning(f, fresh)), "that approval");
+    if (no2) return no2;
     return { status: 200, ok: true, text: "Approved.", approval };
   }
 
@@ -3441,7 +3464,8 @@ export class IntakeBrain extends DurableObject<Env> {
   async focusOf(memberId: string): Promise<number> { const t = await this.focusUntil(memberId); return t > Date.now() ? t : 0; }
   async quietOf(memberId: string): Promise<Quiet | null> { return (await this.ctx.storage.get<Quiet>(`push:quiet:${memberId}`)) ?? null; }
   async setQuiet(memberId: string, q: Quiet): Promise<{ status: number; ok: boolean; text: string }> {
-    await this.ctx.storage.put(`push:quiet:${memberId}`, q);
+    const no = sayResult(await saveAndCheck(() => this.ctx.storage.put(`push:quiet:${memberId}`, q), () => this.ctx.storage.get<Quiet>(`push:quiet:${memberId}`), (f) => sameMeaning(f, q)), "your quiet hours");
+    if (no) return no;
     await this.dueTick(); // turned off or moved: anything held goes out now
     return { status: 200, ok: true, text: q.on ? "Saved. Alerts in those hours wait and arrive together." : "Quiet hours are off." };
   }
