@@ -3540,6 +3540,7 @@ cat > src/intake.ts <<'HARBOR_EOF'
  * that trains on prompts. Each agent has a weekly spend cap (AGENT_WEEKLY_USD).
  */
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
+import { SECOND_YES_MARK, admit, effortUsd, riskOf, waitingLine, type WaitKind } from "./admission";
 import { ensurePullCounts, readPullCounts, recordMainMerges, recordPullList, recordPullWebhook, readPullGaps, renderStandup, savePullGaps } from "./pull-counts";
 import { buildStandup, centralDateLabel, centralDay, centralHour, inClaimOrder, type StandupCard, type StandupIssue, type StandupPull } from "./standup";
 import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
@@ -5436,12 +5437,40 @@ export class IntakeBrain extends DurableObject<Env> {
       // Once per card and repo (39): a crash, a lost answer or a failed look-up must never file a second issue.
       const find = () => this.findIssue(repo, `harbor-item:${itemId}`);
       const before = await find(); // throws when GitHub can't be read: then nothing is filed, and the next run tries again
+      // Runway 38: money, risk and the review queue, asked once per dispatch, after the pause and the lane limit and before anything is filed.
+      const api = builder === "claude" && apiBillingOn(this.env.HUB_CLAUDE_API_BILLING, repo);
+      if (!before) {
+        const capRaw = (this.env as unknown as Record<string, string | undefined>).BUILD_API_CAP_USD;
+        const first = String(row.approved_by ?? "").startsWith(SECOND_YES_MARK);
+        const noticed = !!(await this.ctx.storage.get(`risk:${itemId}`));
+        const review = readPullGaps(this.ctx.storage.sql).pullsFailed.length ? null : readPullCounts(this.ctx.storage.sql).review;
+        const verdict = admit({
+          money: { billing: api ? "api_key" : "subscription", effort: String(spec.effort), capUsd: capRaw?.trim() ? Number(capRaw) : null, usedUsd: Number(await this.ctx.storage.get(`apispend:${isoWeek()}`)) || 0 },
+          risk: { reasons: riskOf(spec), secondYes: noticed && !first && isAdmin(this.env.HARBOR_ADMINS, "", String(row.approved_by ?? "").replace(/ \(typed\)$/, "")) },
+          queue: { review },
+        });
+        if (!verdict.go) {
+          if (verdict.kind === "risk" && !noticed) {
+            await this.ctx.storage.put(`risk:${itemId}`, Date.now());
+            this.ctx.storage.sql.exec("UPDATE items SET approved_by = ? WHERE id = ?", `${SECOND_YES_MARK}${String(row.approved_by ?? "") || "unknown"}`, itemId);
+          }
+          this.ctx.storage.sql.exec("UPDATE items SET status = 'queued' WHERE id = ?", itemId); // kept approved; the retry of queued cards starts it when the reason is gone
+          const prev = await this.ctx.storage.get<{ said?: WaitKind[] }>(`admit:${itemId}`);
+          const said = prev?.said ?? [];
+          await this.ctx.storage.put(`admit:${itemId}`, { kind: verdict.kind, detail: verdict.kind === "queue" ? String(review) : undefined, item: itemId, said: said.includes(verdict.kind) ? said : [...said, verdict.kind] });
+          if (!said.includes(verdict.kind)) await this.say(String(row.space_id), String(row.root_id), `⏳ **${cell(spec.title)}** (ID \`${shortId(itemId)}\`) waits: ${verdict.reason}. Its ✅ is kept${verdict.kind === "risk" ? "" : "; it starts by itself when that clears"}.`);
+          return void log.push(`waiting ${itemId}: ${verdict.kind}`);
+        }
+        if (verdict.note) log.push(`admitted ${itemId}: ${verdict.note}`);
+      }
       const filed = before ? { value: before, repeated: true } : await once<FiledIssue>(this.ctx.storage.sql, { key: `issue:${repo}:${itemId}`, kind: "build issue", target: repo, who: approver }, () => this.gh("POST", `/repos/${repo}/issues`, payload).catch((err) => {
         if (!String(err).includes("422")) throw err;
         return this.gh("POST", `/repos/${repo}/issues`, { title: payload.title, body: payload.body }); // labels refused: file it bare
       }) as Promise<FiledIssue>, find, (i) => `#${i.number}`);
       const issue = filed.value, existing = filed.repeated;
       this.ctx.storage.sql.exec("UPDATE items SET status = 'promoted', issue = ?, issue_repo = ? WHERE id = ?", issue.number, repo, itemId);
+      await this.ctx.storage.delete([`admit:${itemId}`, `risk:${itemId}`]);
+      if (api && !existing) await this.ctx.storage.put(`apispend:${isoWeek()}`, (Number(await this.ctx.storage.get(`apispend:${isoWeek()}`)) || 0) + effortUsd(String(spec.effort)));
       this.traceEvent(itemId, "issue", `${repo}#${issue.number}`);
       this.justFiled.set(`${repo}#${issue.number}`, { lane: spec.lane, at: Date.now() });
       // 630U: the same ID in Nexus Sprints. Best-effort: a Sprints outage never blocks the build.
@@ -6449,6 +6478,7 @@ export class IntakeBrain extends DurableObject<Env> {
       missesLine(this.ctx.storage.sql),
       `Cards waiting for ✅: ${n("posted")} · specs waiting for approval: ${n("spec")} · queued for a lane: ${n("queued")}. Lane limit ${this.maxOpenPerLane()}, daily intake cap ${this.dailyCap()}.`,
       await this.deployLine(),
+      waitingLine([...(await this.ctx.storage.list<{ kind: WaitKind; detail?: string; item: string }>({ prefix: "admit:" })).entries()].filter(([k, w]) => k.startsWith("admit:") && typeof w?.item === "string" && this.ctx.storage.sql.exec("SELECT 1 FROM items WHERE id = ? AND status = 'queued'", w.item).toArray().length).map(([, w]) => w)),
       outboxLine(this.ctx.storage.sql),
       alertsLine(this.env),
       dataRulesLine(this.env),
@@ -10631,6 +10661,103 @@ export function missesLine(sql: AttemptSql, now = Date.now()): string {
     return `Misses: ${all.length} in 30 days, ${[...seen.values()].filter((n) => n > 1).length} repeated`;
   } catch { return "Misses: none logged"; }
 }
+HARBOR_EOF
+
+cat > src/admission.ts <<'HARBOR_EOF'
+// Runway 38 (633E): three checks before a build starts: money, risk, and the review queue.
+// Pure code, no model. It can only say "go" or "wait"; it never approves, merges or raises a limit.
+
+/** Open pull requests waiting for a person: above this, a new build waits. */
+export const QUEUE_LIMIT = 10;
+/** Most an API-key build of each effort may spend, in dollars (the builder's turn limit, priced). A subscription build has no dollar price. */
+export const EFFORT_USD: Record<string, number> = { S: 2, M: 5, L: 10 };
+
+export interface MoneyInput {
+  billing: "subscription" | "api_key";
+  effort: string;
+  /** The weekly cap on record for API-key builds in dollars; null/undefined/NaN = no cap on record. */
+  capUsd?: number | null;
+  /** Dollars already counted against that cap this week. */
+  usedUsd?: number;
+}
+export interface RiskInput {
+  /** Why the card is high risk (from `riskOf`); empty = ordinary. */
+  reasons: string[];
+  /** An admin has said yes a second time, after the notice. */
+  secondYes: boolean;
+}
+export interface QueueInput {
+  /** Open pull requests waiting for review; null when GitHub could not be read. */
+  review: number | null;
+}
+export type WaitKind = "money" | "risk" | "queue";
+export type Admission = { go: true; note?: string } | { go: false; kind: WaitKind; reason: string };
+
+const num = (n: unknown): number | null => (typeof n === "number" && Number.isFinite(n) ? n : null);
+
+/** The builder's limit for this effort in dollars (an unknown effort is read as the largest). */
+export const effortUsd = (effort: string): number => EFFORT_USD[String(effort).toUpperCase()] ?? EFFORT_USD.L!;
+
+export function checkMoney(m: MoneyInput): Admission {
+  if (m.billing !== "api_key") return { go: true, note: "subscription" }; // never $0, never a block on a number nobody has
+  const cap = num(m.capUsd);
+  if (cap === null || cap < 0) return { go: false, kind: "money", reason: "this build is paid by an API key and no spending cap is on record" };
+  const need = effortUsd(m.effort);
+  const left = Math.round((cap - (num(m.usedUsd) ?? 0)) * 100) / 100;
+  if (left < need) return { go: false, kind: "money", reason: `an effort ${String(m.effort).toUpperCase() || "L"} API-key build can cost up to $${need.toFixed(2)} and $${Math.max(left, 0).toFixed(2)} is left this week` };
+  return { go: true };
+}
+
+export function checkRisk(r: RiskInput): Admission {
+  if (!r.reasons.length || r.secondYes) return { go: true };
+  return { go: false, kind: "risk", reason: `it touches ${r.reasons.join(", ")}; an admin must say \`@LLD Agent approve <ID>\` a second time` };
+}
+
+export function checkQueue(q: QueueInput): Admission {
+  const n = num(q.review);
+  if (n === null) return { go: true, note: "review queue unknown" }; // can't read GitHub: the lane limit alone decides, as before
+  if (n > QUEUE_LIMIT) return { go: false, kind: "queue", reason: `${n} pull requests are waiting for review (limit ${QUEUE_LIMIT})` };
+  return { go: true };
+}
+
+/** Asked once per dispatch. The first reason that holds wins; one plain reason. */
+export function admit(i: { money: MoneyInput; risk: RiskInput; queue: QueueInput }): Admission {
+  for (const a of [checkMoney(i.money), checkRisk(i.risk), checkQueue(i.queue)]) if (!a.go) return a;
+  const notes = [checkMoney(i.money), checkQueue(i.queue)].map((a) => (a.go ? a.note : undefined)).filter(Boolean);
+  return { go: true, ...(notes.length ? { note: notes.join(", ") } : {}) };
+}
+
+const RISKS: [string, RegExp][] = [
+  ["deploy config", /\.github\/|wrangler\.toml|deploy\.yml|harbor\.config\.env|\bdeploy(?:ment)? (?:config|workflow|settings?)\b|\bgithub actions workflows?\b/i],
+  ["sign-in", /\bsign[- ]?in\b|\blog[- ]?in\b|\boauth\b|\bsso\b|\bpasswords?\b|\bauthenticat|\bsession cookies?\b/i],
+  ["keys", /\b(?:api|private|signing|encryption|secret|access|auth|bearer) (?:keys?|tokens?)\b|\bsecrets?\b|\bcredentials?\b|\bencrypt|\bdecrypt|[A-Z][A-Z0-9]*_KEY\b/],
+  ["merge or approval rules", /\bmerge (?:rules?|members|gate)\b|\bapproval rules?\b|\bMERGE_MEMBERS\b|\bbranch protection\b|\bauto-?merge\b|\bCODEOWNERS\b|\bHARBOR_ADMINS\b|\bLANE_OWNERS\b|\bwho (?:may|can) (?:approve|merge)\b/i],
+  ["a database change", /\bmigrations?\b|\balter table\b|\bcreate table\b|\bdrop table\b|\bdatabase (?:schema|change)s?\b|\bschema changes?\b|\badd(?:s|ing)? (?:a )?columns?\b/i],
+];
+
+/** From the approved spec and its contract only. What it says is out of scope is not read. */
+export function riskOf(spec: { title?: unknown; description?: unknown; acceptance?: unknown; evidence?: unknown; contracts?: unknown } | null | undefined): string[] {
+  const s = spec ?? {};
+  const list = (v: unknown) => (Array.isArray(v) ? v.map(String) : []);
+  const description = String(s.description ?? "").split(/^\s*out of scope:?/im)[0]!;
+  const text = [String(s.title ?? ""), description, ...list(s.acceptance), ...list(s.evidence), String(s.contracts ?? "")].join("\n");
+  return RISKS.filter(([, re]) => re.test(text)).map(([name]) => name);
+}
+
+/** The status line, only while something waits; "" otherwise. */
+export function waitingLine(waits: { kind: WaitKind; detail?: string }[]): string {
+  if (!waits.length) return "";
+  const q = waits.filter((w) => w.kind === "queue");
+  const parts = [
+    ...(q.length ? [`${q.length} review queue${q[0]?.detail ? ` at ${q[0].detail}` : ""}`] : []),
+    ...(waits.some((w) => w.kind === "money") ? [`${waits.filter((w) => w.kind === "money").length} money`] : []),
+    ...(waits.some((w) => w.kind === "risk") ? [`${waits.filter((w) => w.kind === "risk").length} needs a second yes`] : []),
+  ];
+  return `Waiting to start: ${waits.length} (${parts.join(", ")})`;
+}
+
+/** The sentinel written into approved_by while a high-risk card waits: any later `approve` overwrites it. */
+export const SECOND_YES_MARK = "⏳ needs a second yes · first yes: ";
 HARBOR_EOF
 
 cat > src/outbox.ts <<'HARBOR_EOF'

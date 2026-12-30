@@ -47,6 +47,7 @@
  * that trains on prompts. Each agent has a weekly spend cap (AGENT_WEEKLY_USD).
  */
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
+import { SECOND_YES_MARK, admit, effortUsd, riskOf, waitingLine, type WaitKind } from "./admission";
 import { ensurePullCounts, readPullCounts, recordMainMerges, recordPullList, recordPullWebhook, readPullGaps, renderStandup, savePullGaps } from "./pull-counts";
 import { buildStandup, centralDateLabel, centralDay, centralHour, inClaimOrder, type StandupCard, type StandupIssue, type StandupPull } from "./standup";
 import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
@@ -1943,12 +1944,40 @@ export class IntakeBrain extends DurableObject<Env> {
       // Once per card and repo (39): a crash, a lost answer or a failed look-up must never file a second issue.
       const find = () => this.findIssue(repo, `harbor-item:${itemId}`);
       const before = await find(); // throws when GitHub can't be read: then nothing is filed, and the next run tries again
+      // Runway 38: money, risk and the review queue, asked once per dispatch, after the pause and the lane limit and before anything is filed.
+      const api = builder === "claude" && apiBillingOn(this.env.HUB_CLAUDE_API_BILLING, repo);
+      if (!before) {
+        const capRaw = (this.env as unknown as Record<string, string | undefined>).BUILD_API_CAP_USD;
+        const first = String(row.approved_by ?? "").startsWith(SECOND_YES_MARK);
+        const noticed = !!(await this.ctx.storage.get(`risk:${itemId}`));
+        const review = readPullGaps(this.ctx.storage.sql).pullsFailed.length ? null : readPullCounts(this.ctx.storage.sql).review;
+        const verdict = admit({
+          money: { billing: api ? "api_key" : "subscription", effort: String(spec.effort), capUsd: capRaw?.trim() ? Number(capRaw) : null, usedUsd: Number(await this.ctx.storage.get(`apispend:${isoWeek()}`)) || 0 },
+          risk: { reasons: riskOf(spec), secondYes: noticed && !first && isAdmin(this.env.HARBOR_ADMINS, "", String(row.approved_by ?? "").replace(/ \(typed\)$/, "")) },
+          queue: { review },
+        });
+        if (!verdict.go) {
+          if (verdict.kind === "risk" && !noticed) {
+            await this.ctx.storage.put(`risk:${itemId}`, Date.now());
+            this.ctx.storage.sql.exec("UPDATE items SET approved_by = ? WHERE id = ?", `${SECOND_YES_MARK}${String(row.approved_by ?? "") || "unknown"}`, itemId);
+          }
+          this.ctx.storage.sql.exec("UPDATE items SET status = 'queued' WHERE id = ?", itemId); // kept approved; the retry of queued cards starts it when the reason is gone
+          const prev = await this.ctx.storage.get<{ said?: WaitKind[] }>(`admit:${itemId}`);
+          const said = prev?.said ?? [];
+          await this.ctx.storage.put(`admit:${itemId}`, { kind: verdict.kind, detail: verdict.kind === "queue" ? String(review) : undefined, item: itemId, said: said.includes(verdict.kind) ? said : [...said, verdict.kind] });
+          if (!said.includes(verdict.kind)) await this.say(String(row.space_id), String(row.root_id), `⏳ **${cell(spec.title)}** (ID \`${shortId(itemId)}\`) waits: ${verdict.reason}. Its ✅ is kept${verdict.kind === "risk" ? "" : "; it starts by itself when that clears"}.`);
+          return void log.push(`waiting ${itemId}: ${verdict.kind}`);
+        }
+        if (verdict.note) log.push(`admitted ${itemId}: ${verdict.note}`);
+      }
       const filed = before ? { value: before, repeated: true } : await once<FiledIssue>(this.ctx.storage.sql, { key: `issue:${repo}:${itemId}`, kind: "build issue", target: repo, who: approver }, () => this.gh("POST", `/repos/${repo}/issues`, payload).catch((err) => {
         if (!String(err).includes("422")) throw err;
         return this.gh("POST", `/repos/${repo}/issues`, { title: payload.title, body: payload.body }); // labels refused: file it bare
       }) as Promise<FiledIssue>, find, (i) => `#${i.number}`);
       const issue = filed.value, existing = filed.repeated;
       this.ctx.storage.sql.exec("UPDATE items SET status = 'promoted', issue = ?, issue_repo = ? WHERE id = ?", issue.number, repo, itemId);
+      await this.ctx.storage.delete([`admit:${itemId}`, `risk:${itemId}`]);
+      if (api && !existing) await this.ctx.storage.put(`apispend:${isoWeek()}`, (Number(await this.ctx.storage.get(`apispend:${isoWeek()}`)) || 0) + effortUsd(String(spec.effort)));
       this.traceEvent(itemId, "issue", `${repo}#${issue.number}`);
       this.justFiled.set(`${repo}#${issue.number}`, { lane: spec.lane, at: Date.now() });
       // 630U: the same ID in Nexus Sprints. Best-effort: a Sprints outage never blocks the build.
@@ -2956,6 +2985,7 @@ export class IntakeBrain extends DurableObject<Env> {
       missesLine(this.ctx.storage.sql),
       `Cards waiting for ✅: ${n("posted")} · specs waiting for approval: ${n("spec")} · queued for a lane: ${n("queued")}. Lane limit ${this.maxOpenPerLane()}, daily intake cap ${this.dailyCap()}.`,
       await this.deployLine(),
+      waitingLine([...(await this.ctx.storage.list<{ kind: WaitKind; detail?: string; item: string }>({ prefix: "admit:" })).entries()].filter(([k, w]) => k.startsWith("admit:") && typeof w?.item === "string" && this.ctx.storage.sql.exec("SELECT 1 FROM items WHERE id = ? AND status = 'queued'", w.item).toArray().length).map(([, w]) => w)),
       outboxLine(this.ctx.storage.sql),
       alertsLine(this.env),
       dataRulesLine(this.env),
