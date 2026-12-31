@@ -208,6 +208,11 @@ export function decide(aRaw, bRaw) {
     if (sa === "pass" && sb === "fail") broken.push(id);
   }
 
+  // Ten old jobs decide, not the two that happened to run on both sides.
+  const compared = allIds.length - notRun.length;
+  if (compared < MIN_JOBS && broken.length === 0) {
+    return { verdict: "can't tell", reason: `only ${compared} job(s) ran on both sides; it takes ${MIN_JOBS}`, gained, broken, notRun, decidingJobs: [] };
+  }
   if (gained.length > 0 && broken.length === 0) {
     return {
       verdict: "take B",
@@ -228,7 +233,10 @@ export function decide(aRaw, bRaw) {
       decidingJobs: [...broken, ...gained],
     };
   }
-  // Same passes on comparable jobs: compare cost.
+  // Same passes on comparable jobs: compare cost. A bill for other jobs is not comparable.
+  if (notRun.length > 0) {
+    return { verdict: "can't tell", reason: "equal passes, but the two did not run the same jobs, so their costs can't be compared", gained, broken, notRun, decidingJobs: [] };
+  }
   if (a.cost === null || b.cost === null) {
     return { verdict: "can't tell", reason: "equal passes but cost is not on record", gained, broken, notRun, decidingJobs: [] };
   }
