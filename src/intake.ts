@@ -3017,11 +3017,11 @@ export class IntakeBrain extends DurableObject<Env> {
     return scoreboardText(this.ctx.storage.sql);
   }
 
-  /** "@LLD Agent explain <H-XXXXXX or #123>" (runway 103): what happened to one card, from Harbor's own records. */
-  async explain(id: string, spaceId?: string | null): Promise<string> {
+  /** "@LLD Agent explain <H-XXXXXX or #123>" (runway 103): what happened to one card, from Harbor's own records. `steps` adds the build steps (runway 137, part 2). */
+  async explain(id: string, spaceId?: string | null, steps = false): Promise<string> {
     const { explain } = await import("./explain");
     const space = typeof spaceId === "string" && spaceId.trim() ? spaceId : null;
-    return explain(this.ctx.storage.sql, id, { defaultRepo: this.repo(), space });
+    return explain(this.ctx.storage.sql, id, { defaultRepo: this.repo(), space, withSteps: steps === true });
   }
 
   /** "@LLD Agent miss: …" (a person fills a line) and "@LLD Agent misses" (the last ten). Private lines show only in their own Space. */

@@ -276,3 +276,13 @@ export default { async test() {
   assert.match(down, /Room members: could not read/);
   assert.match(fleetReply({ exec: () => ({ toArray: () => [] }) }, null, NaN), /could not read the agent records/);
 } };`));
+test("the build steps are read in Cloudflare's own runtime, and a dead database is an answer, not a throw", () => inWorkerd(`import assert from "node:assert/strict";
+import { stepsText } from "./src/build-steps.ts";
+import { explain } from "./src/explain.ts";
+export default { async test() {
+  const dead = { exec() { throw new Error("no sql") } };
+  const t = stepsText(dead, { tid: "H-AAAAAA", itemId: "c", repo: "o/r", issue: 1, private: false });
+  assert.match(t, /^Steps:\\nfiled · could not read/);
+  assert.match(explain(dead, "#1", { withSteps: true }), /Nothing found|Steps:/);
+  assert.match(stepsText({ exec: () => ({ toArray: () => [] }) }, { tid: null, itemId: null, repo: null, issue: null, private: true }), /filed · not on record/);
+} };`));

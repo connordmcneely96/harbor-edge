@@ -500,7 +500,7 @@ export class AgentBrain extends DurableObject<Env> {
           : rc.kind === "lessons" ? intake.lessonsLine()
           : rc.kind === "scoreboard" ? await intake.scoreboard()
           : rc.kind === "fleet" ? await this.fleetReply(intake.fleetCheck.bind(intake))
-          : rc.kind === "explain" ? await intake.explain(rc.id, inv.conversation?.spaceId ?? null)
+          : rc.kind === "explain" ? await intake.explain(rc.id, inv.conversation?.spaceId ?? null, true)
           : rc.kind === "miss" || rc.kind === "misses" ? await intake.missCommand(rc.kind, rc.kind === "miss" ? rc.text : "", spaceId, threadRootId)
           : rc.kind === "decisions" ? renderDecisions(await intake.decisions(spaceId))
           : rc.kind === "trace" ? await intake.trace(rc.id)
