@@ -29732,7 +29732,7 @@ export function boxText(r: BoxReport, path = "claude.yml"): string {
     if (r.status === "could_not_read") return `${head} Could not read the workflow, so I can't say it is closed.`;
     if (r.status === "nothing_found") return `${head} Nothing found: the file is empty.`;
     const mac = "Network limits on started commands work on Linux, not on a Mac.";
-    return [head, ...r.lines.map((l) => `• ${l.key}: ${l.state} — ${l.detail}`), mac].join("\n");
+    return [head, ...r.lines.map((l) => (l.key === "not on record" ? `• Not known from the file: ${l.detail}` : `• ${l.key}: ${l.state} — ${l.detail}`)), mac].join("\n");
   } catch { return "📦 Box check: could not read the workflow."; }
 }
 
