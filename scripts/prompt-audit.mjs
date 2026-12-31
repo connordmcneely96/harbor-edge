@@ -6,7 +6,7 @@ import { join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const MODEL_VERSION_RE =
-  /\b(?:claude[-\s]?(?:3|4)(?:[.\-\s]?\d)?(?:[-\s]?(?:opus|sonnet|haiku))?|opus[-\s]?\d+(?:\.\d+)?|sonnet[-\s]?\d+(?:\.\d+)?|haiku[-\s]?\d+(?:\.\d+)?|gpt[-\s]?\d+(?:\.\d+)?[a-z]?|gemini[-\s]?\d+(?:\.\d+)?(?:[-\s]?(?:pro|flash|ultra))?|o[134][-\s]?(?:mini|pro|preview)?|llama[-\s]?\d+(?:\.\d+)?)\b/i;
+  /\b(?:(?:claude[-\s])?(?:opus|sonnet|haiku|fable|mythos)[-\s]\d+(?:[.-]\d+)?|(?:grok|qwen|deepseek|gemma|mistral|kimi|glm)[-\s]?v?\d+(?:\.\d+)?|claude[-\s]?(?:3|4)(?:[.\-\s]?\d)?(?:[-\s]?(?:opus|sonnet|haiku))?|opus[-\s]?\d+(?:\.\d+)?|sonnet[-\s]?\d+(?:\.\d+)?|haiku[-\s]?\d+(?:\.\d+)?|gpt[-\s]?\d+(?:\.\d+)?[a-z]?|gemini[-\s]?\d+(?:\.\d+)?(?:[-\s]?(?:pro|flash|ultra))?|o[134][-\s]?(?:mini|pro|preview)?|llama[-\s]?\d+(?:\.\d+)?)\b/i;
 const LIMIT_ADVICE_RE =
   /\b(?:\d[\d,]*\s*k?\s*tokens?|context\s+window\s+of\s+\d+|can(?:not|'t)\s+(?:see|read|view)\s+images|can(?:not|'t)\s+browse)\b/i;
 const SHOUTING_RE = /\b[A-Z]{3,}(?:\s+[A-Z]{3,}){1,}\b/;
@@ -28,6 +28,14 @@ function ruleKeywords(line) {
     ),
   ];
 }
+
+/** What an "always" or "never" is about: the first words after it, up to the end of that part of the sentence. */
+function ruled(line) {
+  const m = /\b(?:always|never)\b([^.;:!?|]*)/i.exec(line);
+  return m ? ruleKeywords(m[1]).slice(0, 4) : [];
+}
+/** The same thing: the same first word (the verb), or two of the first four. */
+const sameThing = (a, b) => a.length > 0 && b.length > 0 && (a[0] === b[0] || a.filter((w) => b.includes(w)).length >= 2);
 
 function jaccard(a, b) {
   const sa = new Set(a);
@@ -71,8 +79,9 @@ function isRuleDoc(relPath) {
   return base === "AGENTS.md" || base === "CLAUDE.md" || base === "SKILL.md";
 }
 
+/** Without the line number: a line added at the top of a file must not make every finding below it "new". */
 function findingKey(f) {
-  return `${f.kind}|${f.places.map((p) => `${p.file}:${p.line}`).sort().join(",")}`;
+  return `${f.kind}|${f.places.map((p) => p.file).sort().join(",")}|${f.detail}`;
 }
 
 /** Audit a folder without modifying any file. */
@@ -84,6 +93,8 @@ export function auditFolder(folder) {
   const files = collectFiles(root);
   const findings = [];
   const ruleEntries = [];
+  const unreadable = [];
+  if (files.length === 0) return { status: "not on record", findings: [], filesRead: 0, unreadable }; // nothing was looked at: not the same as nothing found
 
   for (const full of files) {
     const rel = relative(root, full).replace(/\\/g, "/");
@@ -91,6 +102,7 @@ export function auditFolder(folder) {
     try {
       raw = readFileSync(full, "utf8");
     } catch {
+      unreadable.push(rel);
       continue;
     }
     const lines = raw.split(/\r?\n/);
@@ -153,13 +165,15 @@ export function auditFolder(folder) {
       }
 
       const lower = textToCheck.toLowerCase();
-      if (/\b(?:always|never)\b/.test(lower)) {
+      const furniture = ruleDoc && /^\s*(?:#|\|)/.test(textToCheck); // a heading or a table row is not a rule
+      if (!furniture && /\b(?:always|never)\b/.test(lower)) {
         const cleaned = textToCheck.replace(/^[-*]\s*/, "").trim();
         ruleEntries.push({
           file: rel,
           line: lineNo,
           text: cleaned,
-          polarity: /\bnever\b/.test(lower) ? "never" : "always",
+          polarity: /\b(always|never)\b/.exec(lower)[1],
+          about: ruled(textToCheck),
           keywords: ruleKeywords(cleaned),
         });
       } else if (ruleDoc && /^[-*]\s+/.test(textToCheck.trim())) {
@@ -181,12 +195,11 @@ export function auditFolder(folder) {
       const b = ruleEntries[j];
       if (!a.keywords.length || !b.keywords.length) continue;
       const sim = jaccard(a.keywords, b.keywords);
-      const shared = a.keywords.filter((w) => b.keywords.includes(w));
       if (
         (a.polarity === "always" && b.polarity === "never") ||
         (a.polarity === "never" && b.polarity === "always")
       ) {
-        if (shared.length >= 1) {
+        if (sameThing(a.about, b.about)) {
           const key = `${a.file}:${a.line}|${b.file}:${b.line}`;
           if (!contraSeen.has(key)) {
             contraSeen.add(key);
@@ -225,7 +238,7 @@ export function auditFolder(folder) {
     }
   }
 
-  return { status: findings.length === 0 ? "nothing found" : "ok", findings };
+  return { status: findings.length > 0 ? "ok" : unreadable.length ? "could not read" : "nothing found", findings, filesRead: files.length - unreadable.length, unreadable };
 }
 
 /** Compare an old audit report against a new one. */
@@ -241,6 +254,7 @@ export function diffReports(oldReport, newReport) {
 
 export function formatReport(report, diff = null) {
   if (!report || report.status === "could not read") return "could not read\n";
+  if (report.status === "not on record") return "no prompt files here, so nothing was checked\n";
   if (report.status === "nothing found" && !diff) return "nothing found\n";
   const lines = [];
   const where = (f) => f.places.map((p) => `${p.file}:${p.line}`).join(", ");
@@ -251,6 +265,7 @@ export function formatReport(report, diff = null) {
     for (const f of diff.resolved) lines.push(`- [${f.kind}] ${where(f)} — ${f.detail}`);
     return lines.join("\n") + "\n";
   }
+  if (report.unreadable?.length) lines.push(`could not read: ${report.unreadable.join(", ")}`);
   for (const f of report.findings) {
     lines.push(`- [${f.kind}] ${where(f)}: ${f.detail} (${f.suggestion})`);
   }
@@ -290,6 +305,7 @@ function main() {
     }
     try {
       const oldReport = JSON.parse(readFileSync(args.since, "utf8"));
+      if (!Array.isArray(oldReport?.findings)) throw new Error("not a report"); // else every finding would look new
       diff = diffReports(oldReport, report);
     } catch {
       console.error("could not read old report");

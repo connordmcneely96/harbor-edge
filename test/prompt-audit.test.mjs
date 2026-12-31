@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { auditFolder, diffReports, formatReport } from "../scripts/prompt-audit.mjs";
@@ -90,4 +90,20 @@ test("diffReports shows new and resolved findings", () => {
   const d = diffReports(oldR, newR);
   assert.equal(d.added.length, 1);
   assert.equal(d.resolved.length, 1);
+});
+
+test("review: always and never are compared by what they are about, line numbers don't make a finding new, and an empty folder was not checked", () => {
+  const dir = mkdtempSync(join(tmpdir(), "prompt-audit-r-"));
+  const kinds = (r, k) => r.findings.filter((f) => f.kind === k).length;
+  try {
+    assert.equal(auditFolder(dir).status, "not on record");
+    const f = join(dir, "AGENTS.md");
+    writeFileSync(f, "- Never remove the focus outline of a button.\n- Always keep the user in the thread when a button is pressed.\n- never push\n- always push after tests\n- use claude-fable-5 or grok-4\n");
+    const a = auditFolder(dir);
+    assert.equal(kinds(a, "maybe-contradiction"), 1);
+    assert.equal(kinds(a, "model-version"), 1);
+    writeFileSync(f, "a new first line\n" + readFileSync(f, "utf8"));
+    const d = diffReports(a, auditFolder(dir));
+    assert.deepEqual([d.added.length, d.resolved.length], [0, 0]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
