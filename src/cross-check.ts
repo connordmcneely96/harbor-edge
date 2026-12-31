@@ -1,8 +1,10 @@
 // Cross-check, part 1 (runway 66 and 74, #329): who checks a build, what the reviewer gets, which findings count,
-// and when a review goes to a person. Pure code: no network, no storage, no model, no clock read. Nothing calls it yet.
+// and when a review goes to a person. Part 1 is pure code. Part 2 (further down) is the flow that asks, waits and reads,
+// with every call to the outside passed in (`CrossIO`), so it is tested without a network, a database or a clock.
 
 import { routeTask } from "./router";
 import { chapterOf } from "./review";
+import { engineMember, handoffBlock, type TrainMember } from "./train";
 
 export const ENGINES = ["gemini", "claude", "grok"] as const;
 export type Engine = (typeof ENGINES)[number];
@@ -216,7 +218,8 @@ export function plainWords(v: unknown, max = 300): string {
   return String(v ?? "")
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f​-‏‪-‮⁦-⁩﻿]/g, "")
     .replace(/https?:\/\//gi, "")
-    .replace(/[@<>`*_~\[\]\\|]/g, "")
+    .replace(/[@<>`*~\[\]\\|]/g, "")
+    .replace(/(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])/g, "") // a file name like harbor_connection.py keeps its underscore; only markup underscores go
     .replace(/#/g, "")
     .replace(/\s+/g, " ")
     .trim()
@@ -259,4 +262,221 @@ export function reviewNote(n: NoteInput | null | undefined): string {
   if (x.step) lines.push(`Next: ${plainWords(x.step, 30)}.`);
   lines.push("Advice only. A person merges.");
   return noApproved(lines.join("\n"));
+}
+
+// ── Part 2 (runway 66): ask, wait, read ─────────────────────────────────────────────────────────────────────────────
+// Advice only. This never approves, blocks, merges or sends a build back. Every function here returns a word and never throws.
+
+export const DAILY_REQUESTS = 2;
+export const ANSWER_HOURS = 12;
+const DAY_MS = 86_400_000;
+const HOUR_MS = 3_600_000;
+const STALE_MS = 15 * 60_000;
+
+export interface SqlLike { exec(q: string, ...a: unknown[]): { toArray(): Record<string, unknown>[] } }
+export interface ThreadMsg { id: string; memberId: string; body: unknown }
+export interface PullInfo { state: string; headSha: string; headRef: string; headRepo: string | null; title: string }
+export interface CrossIO {
+  sql: SqlLike;
+  now(): number;
+  /** Read from GitHub. Throws when the answer can't be read. */
+  gh(path: string): Promise<unknown>;
+  members(): Promise<TrainMember[]>;
+  /** Post in the card's thread. Returns the new message's id when known; throws when the post failed. */
+  post(space: string, root: string, body: string): Promise<{ id?: string }>;
+  /** A thread's messages, oldest first. Throws when it can't be read (never an empty list for that). */
+  thread(space: string, root: string): Promise<ThreadMsg[]>;
+}
+export interface Green { repo: string; pr: number; head: string; space: string; root: string; issue?: number | null; issueRepo?: string | null }
+
+const TABLE = `CREATE TABLE IF NOT EXISTS cross_checks (repo TEXT NOT NULL, pr INTEGER NOT NULL, round INTEGER NOT NULL, state TEXT NOT NULL, head TEXT, builder TEXT, engine TEXT, member TEXT, space TEXT, root TEXT, ask_id TEXT, asked_at INTEGER, files TEXT, ord TEXT, note TEXT, made_at INTEGER NOT NULL, PRIMARY KEY (repo, pr, round))`;
+const COUNTED = ["asking", "asked", "answered", "nobody", "unsure"];
+type Row = Record<string, unknown>;
+
+const rowsOf = (io: CrossIO, repo: string, pr: number): Row[] => io.sql.exec("SELECT * FROM cross_checks WHERE repo = ? AND pr = ? ORDER BY round", repo, pr).toArray();
+const setState = (io: CrossIO, r: Row, state: string, note: string | null = null) => io.sql.exec("UPDATE cross_checks SET state = ?, note = COALESCE(?, note) WHERE repo = ? AND pr = ? AND round = ?", state, note, r.repo, r.pr, r.round);
+/** Requests made today (UTC), the ones that count against the limit. */
+export function sentToday(io: CrossIO): number {
+  const start = Math.floor(io.now() / DAY_MS) * DAY_MS;
+  return Number(io.sql.exec(`SELECT COUNT(*) AS n FROM cross_checks WHERE state IN (${COUNTED.map(() => "?").join(",")}) AND asked_at >= ? AND asked_at < ?`, ...COUNTED, start, start + DAY_MS).toArray()[0]?.n ?? 0);
+}
+
+/** The builder, by the branch name the builder workflow uses. Not on record is null, never a guess. */
+export function builderOf(headRef: unknown): Engine | null {
+  const m = /^(gemini|claude|grok)\//i.exec(String(headRef ?? "").trim());
+  return m ? (m[1]!.toLowerCase() as Engine) : null;
+}
+
+/** Goal, files and proof from a GOAL issue body. A part that is not there is left out, so the brief says "(not given)". */
+export function orderFrom(body: unknown): Order {
+  const t = typeof body === "string" ? body : "";
+  const goal = /\*\*Goal:\*\*\s*([^\n]+)/i.exec(t)?.[1]?.trim();
+  const section = (name: string) => new RegExp(`^#{1,4}\\s*${name}[^\\n]*\\n([\\s\\S]*?)(?=^#{1,4}\\s|\\n---|$(?![\\s\\S]))`, "im").exec(t)?.[1]?.trim();
+  const files = section("Files you may touch");
+  const proof = section("Proof");
+  return { ...(goal ? { goal } : {}), ...(files ? { files } : {}), ...(proof ? { proof } : {}) };
+}
+
+/** A change of words only: every file is in the "docs" chapter. An empty list is not "words only": it is not known. */
+export const onlyWords = (files: ChangeFile[]): boolean => files.length > 0 && files.every((f) => chapterOf(f.filename) === "docs");
+
+const readFiles = async (io: CrossIO, repo: string, pr: number): Promise<ChangeFile[]> => {
+  const out: ChangeFile[] = [];
+  for (let page = 1; page <= 10; page++) {
+    const got = await io.gh(`/repos/${repo}/pulls/${pr}/files?per_page=100&page=${page}`);
+    if (!Array.isArray(got)) throw new Error("files not readable");
+    out.push(...(got as ChangeFile[]).filter((f) => f && typeof f.filename === "string"));
+    if (got.length < 100) return out;
+  }
+  return out;
+};
+
+type Result = string;
+/**
+ * A pull request of ours got its first green checks. Asks one other engine to look, at most once per pull request and round,
+ * at most DAILY_REQUESTS a day. Never throws: a fault here must not stop the message, build or post it sits beside.
+ */
+export async function onGreen(io: CrossIO, g: Green): Promise<Result> {
+  try {
+    io.sql.exec(TABLE);
+    const repo = String(g.repo ?? "").toLowerCase();
+    const pr = Number(g.pr);
+    if (!repo || !Number.isInteger(pr) || pr < 1 || !g.space || !g.root || !g.head) return "not enough to go on";
+    const mine = rowsOf(io, repo, pr);
+    const last = mine[mine.length - 1];
+    let round = 1;
+    if (last) {
+      if (last.state !== "answered") return `already ${String(last.state)}`; // asking, asked, waiting, nobody, unsure or skipped: one request, no second
+      if (last.head === g.head) return "already answered for this commit";
+      round = Number(last.round) + 1;
+    }
+    // Reserved before anything is awaited, so two events at once find the row and stop here.
+    if (round > MAX_ROUNDS) {
+      io.sql.exec("INSERT OR IGNORE INTO cross_checks (repo, pr, round, state, head, note, made_at) VALUES (?,?,?,?,?,?,?)", repo, pr, round, "skipped", g.head, "after three rounds it is a person's", io.now());
+      await tell(io, g, `Cross-check: ${MAX_ROUNDS} rounds are done. It is a person's now. Advice only. A person merges.`);
+      return "needs a person";
+    }
+    io.sql.exec("INSERT OR IGNORE INTO cross_checks (repo, pr, round, state, head, made_at) VALUES (?,?,?,?,?,?)", repo, pr, round, "checking", g.head, io.now());
+    const row = rowsOf(io, repo, pr).find((r) => Number(r.round) === round)!;
+    const drop = () => io.sql.exec("DELETE FROM cross_checks WHERE repo = ? AND pr = ? AND round = ? AND state = 'checking'", repo, pr, round); // nothing was decided: a later green may try again
+    const skip = async (why: string, line: string) => { setState(io, row, "skipped", why); await tell(io, g, line); return `skipped: ${why}`; };
+    const cannot = async (what: string) => { drop(); await tell(io, g, `Cross-check: could not read ${plainWords(what, 60)}, so nothing was asked. Not skipped for any other reason.`); return `could not read ${what}`; };
+
+    let isPrivate: unknown;
+    try { isPrivate = (await io.gh(`/repos/${g.repo}`) as { private?: unknown })?.private; } catch { return cannot("whether the repo is public"); }
+    if (isPrivate === true) return skip("private repo", "Cross-check skipped: this repo is private, and only public code goes to another engine.");
+    if (isPrivate !== false) return cannot("whether the repo is public");
+
+    let pull: PullInfo;
+    try {
+      const p = (await io.gh(`/repos/${g.repo}/pulls/${pr}`)) as { state?: string; head?: { sha?: string; ref?: string; repo?: { full_name?: string } | null }; title?: string };
+      pull = { state: String(p?.state ?? ""), headSha: String(p?.head?.sha ?? ""), headRef: String(p?.head?.ref ?? ""), headRepo: p?.head?.repo?.full_name ?? null, title: String(p?.title ?? "") };
+      if (!pull.state || !pull.headSha) throw new Error("incomplete");
+    } catch { return cannot("the pull request"); }
+    if (pull.state !== "open") { setState(io, row, "skipped", "not open"); return "skipped: not open"; }
+    if (!pull.headRepo || pull.headRepo.toLowerCase() !== repo) return skip("not from this repo", "Cross-check skipped: the branch is not in this repo.");
+
+    let files: ChangeFile[];
+    try { files = await readFiles(io, g.repo, pr); } catch { return cannot("the changed files"); }
+    if (!files.length) return cannot("the changed files");
+    if (onlyWords(files)) return skip("only words", "Cross-check skipped: this change only edits words.");
+
+    const builder = builderOf(pull.headRef);
+    let members: TrainMember[];
+    try { members = await io.members(); } catch { return cannot("who is seated"); }
+    const seated = ENGINES.filter((e) => { const m = engineMember(members, e); return !!m && !handoffBlock(m); });
+    const who = reviewerFor(builder, seated);
+    if (who.to !== "engine") return skip("no other engine", `Cross-check skipped: ${plainWords(who.reason, 200)}.`);
+    const member = engineMember(members, who.engine)!;
+
+    let order: Order = {};
+    if (g.issue && g.issueRepo) {
+      try { order = orderFrom(((await io.gh(`/repos/${g.issueRepo}/issues/${g.issue}`)) as { body?: unknown })?.body); } catch { return cannot("the order"); }
+    }
+    io.sql.exec("UPDATE cross_checks SET builder = ?, engine = ?, member = ?, space = ?, root = ?, files = ?, ord = ?, state = 'waiting' WHERE repo = ? AND pr = ? AND round = ? AND state = 'checking'", builder, who.engine, member.id, g.space, g.root, JSON.stringify(files.map((f) => f.filename)), JSON.stringify(order), repo, pr, round);
+    return await sendRow(io, repo, pr, round, member, brief(order, files));
+  } catch (err) {
+    console.error(JSON.stringify({ msg: "cross-check failed", error: String(err).slice(0, 200) }));
+    return "failed";
+  }
+}
+
+/** Rowboat's mention link, with the name made plain first: a name with brackets or a newline can't add a second link. */
+const mention = (m: TrainMember) => `[@${plainWords(m.displayName, 60) || "agent"}](#member:${String(m.id).replace(/[^\w-]/g, "")})`;
+
+const brief = (order: Order, files: ChangeFile[]) => reviewBrief(order, files);
+
+async function tell(io: CrossIO, g: { space: string; root: string }, body: string): Promise<void> {
+  try { await io.post(g.space, g.root, body); } catch { /* the thread line is a courtesy; its failure stops nothing */ }
+}
+
+/** Claim one of today's requests (or stay waiting), then post. */
+async function sendRow(io: CrossIO, repo: string, pr: number, round: number, member: TrainMember, text: string): Promise<Result> {
+  const r = rowsOf(io, repo, pr).find((x) => Number(x.round) === round);
+  if (!r || r.state !== "waiting") return "not waiting";
+  if (sentToday(io) >= DAILY_REQUESTS) return "waits for tomorrow"; // no await since the check: two events cannot both take the last place
+  io.sql.exec("UPDATE cross_checks SET state = 'asking', asked_at = ? WHERE repo = ? AND pr = ? AND round = ? AND state = 'waiting'", io.now(), repo, pr, round);
+  const body = `${mention(member)} cross-check, round ${round}: please look at PR #${pr} in ${plainWords(repo, 120)}. You did not build it. Reply in this thread. Advice only.\n\n${text}`;
+  try {
+    const sent = await io.post(String(r.space), String(r.root), body);
+    io.sql.exec("UPDATE cross_checks SET state = 'asked', ask_id = ? WHERE repo = ? AND pr = ? AND round = ? AND state = 'asking'", sent?.id ?? null, repo, pr, round);
+    return "asked";
+  } catch {
+    io.sql.exec("UPDATE cross_checks SET state = 'unsure' WHERE repo = ? AND pr = ? AND round = ? AND state = 'asking'", repo, pr, round); // a lost answer is unknown, not "not sent": no second request
+    return "unsure";
+  }
+}
+
+/**
+ * Run on the half-hourly watch: finish what a restart cut off, send requests that waited for the limit, read answers,
+ * and say "nobody checked this" once after twelve hours. Never throws.
+ */
+export async function sweep(io: CrossIO): Promise<string> {
+  try {
+    io.sql.exec(TABLE);
+    const now = io.now();
+    io.sql.exec("DELETE FROM cross_checks WHERE state = 'checking' AND made_at < ?", now - STALE_MS); // nothing was sent
+    io.sql.exec("UPDATE cross_checks SET state = 'unsure' WHERE state = 'asking' AND asked_at < ?", now - STALE_MS); // cut off in the post: unknown
+    let n = 0;
+    for (const r of io.sql.exec("SELECT * FROM cross_checks WHERE state = 'waiting' ORDER BY made_at").toArray()) {
+      try {
+        const g = { repo: String(r.repo), pr: Number(r.pr) };
+        const p = (await io.gh(`/repos/${g.repo}/pulls/${g.pr}`)) as { state?: string };
+        if (p?.state !== "open") { setState(io, r, "skipped", "not open"); continue; }
+        if (sentToday(io) >= DAILY_REQUESTS) break;
+        const files = await readFiles(io, g.repo, g.pr);
+        const member = engineMember(await io.members(), String(r.engine));
+        if (!member || handoffBlock(member) || !files.length) continue; // try again next time
+        if (await sendRow(io, g.repo, g.pr, Number(r.round), member, brief(JSON.parse(String(r.ord ?? "{}")) as Order, files)) === "asked") n++;
+      } catch { /* next time */ }
+    }
+    for (const r of io.sql.exec("SELECT * FROM cross_checks WHERE state = 'asked'").toArray()) {
+      try { await settle(io, r); } catch { /* next time */ }
+    }
+    return `swept, ${n} sent`;
+  } catch (err) {
+    console.error(JSON.stringify({ msg: "cross-check sweep failed", error: String(err).slice(0, 200) }));
+    return "failed";
+  }
+}
+
+async function settle(io: CrossIO, r: Row): Promise<void> {
+  const space = String(r.space), root = String(r.root);
+  const msgs = await io.thread(space, root); // throws when unreadable: that is not "no answer"
+  const at = msgs.findIndex((m) => m.id === r.ask_id);
+  const mine = (at >= 0 ? msgs.slice(at + 1) : msgs).filter((m) => m.memberId === r.member);
+  const files: string[] = JSON.parse(String(r.files ?? "[]"));
+  if (mine.length) {
+    const reads = mine.map((m) => readFindings(m.body, files));
+    const rv = reads.find((x) => x.status !== "unreadable") ?? reads[reads.length - 1]!; // the first readable answer, else the last
+    const round = Number(r.round);
+    const step = nextStep(round, rv.findings);
+    setState(io, r, "answered", rv.status);
+    await tell(io, { space, root }, reviewNote({ reviewer: String(r.engine), round, findings: rv.findings, dropped: rv.dropped, counts: rv.counts, status: rv.status, step }));
+    return;
+  }
+  if (io.now() - Number(r.asked_at) >= ANSWER_HOURS * HOUR_MS) {
+    setState(io, r, "nobody", "no answer in 12 hours");
+    await tell(io, { space, root }, "Cross-check: nobody checked this. No second request. Advice only. A person merges.");
+  }
 }
