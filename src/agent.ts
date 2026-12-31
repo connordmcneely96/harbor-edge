@@ -38,6 +38,7 @@ import { LISTING_START, approveTool, checkTool, gateFor, gateStates, gateStatus,
 import { connectionsText, cutServer, openConnection, parseScopeCommand, scopeRefusal, spaceRefs, type ScopeCommand } from "./connection-scope";
 import { renderSkill, renderSkills, skillsIntent } from "./skills";
 import { quizCommand } from "./knowledge-quiz";
+import { askDelivery } from "./delivery-words"; // runway 148, part 2
 import { appSend, orbitMcpUrl, type AppsEnv, missingFor } from "./apps";
 import { intakeOf } from "./tenant";
 import { parseComplaints } from "./complaint-read";
@@ -194,9 +195,21 @@ export function repoCommand(body: string, selfName = ""): { kind: "target"; id: 
   return m ? { kind: "target", id: m[1]!, repo: m[2]!.trim().replace(/\s+/g, "-") } : null;
 }
 
+/** Runway 148, part 2: `where is #12`, `readout`. Asked before repoCommand, whose "where is <id>" would read #12 as a card ID. */
+export function deliveryCommand(body: string, selfName = ""): ReturnType<typeof askDelivery> {
+  return askDelivery(withoutSelf(body, selfName));
+}
+
 /** Runway 26: "quiz", "answer …", "mark right", "quiz weekly on". Kept apart from repoCommand's type. */
 export function quizIntent(body: string, selfName = ""): ReturnType<typeof quizCommand> {
   return quizCommand(withoutSelf(body, selfName));
+}
+
+/** Runway 153, part 2: "must I look at #12", "must I look at harbor-edge#12", "… #12 in harbor-edge". Kept apart from repoCommand's type. */
+export function lookIntent(body: string, selfName = ""): { pr: number; repo?: string } | null {
+  const m = /^(?:must|do|should) (?:i|we) (?:look at|check|read|review) (?:(?:pr |pull request |pull )?([\w.-]+(?:\/[\w.-]+)?)?#|(?:pr |pull request |pull ))\s*(\d{1,7})(?: in ([\w./-]+?))?[?.! ]*$/i.exec(withoutSelf(body, selfName));
+  const repo = m?.[1] ?? m?.[3];
+  return m ? { pr: Number(m[2]), ...(repo ? { repo } : {}) } : null;
 }
 
 /** Commands that decide something. Agents may ask, read and draft; only a person approves, skips, picks a repo or starts work. */
@@ -552,6 +565,13 @@ export class AgentBrain extends DurableObject<Env> {
         else reply = await intake.setPaused(action === "pause", who);
         return void (await say(reply));
       }
+      const lk = lookIntent(inv.trigger.body, selfName);
+      if (lk) {
+        await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body: await intake.mustLook(lk.pr, lk.repo), actingMode: "direct" });
+        return void (await this.report(inv.id, { state: "done" }));
+      }
+      const dl = deliveryCommand(inv.trigger.body, selfName);
+      if (dl) return void (await say(await intake.delivery({ kind: "ask", ask: dl, spaceId }).catch(() => "Could not read that. That is not the same as nothing found.")));
       const rc = repoCommand(inv.trigger.body, selfName);
       if (rc) {
         await this.loadNames();

@@ -2973,7 +2973,8 @@ HARBOR_EOF
 
 cat > src/delivery-words.ts <<'HARBOR_EOF'
 // Say only what is proven: words for a delivery (runway 148, part 1).
-// Pure code: no network, no model, no clock. The caller passes receipts in. Nothing in Harbor calls it yet.
+// The first half is pure code: no network, no model, no clock; the caller passes receipts in.
+// Part 2 (second half): claims in an agent's message, `where is #N`, `readout`. Its reach goes through the `ClaimIO` seam, so a fake can stand in for GitHub and storage.
 // Three different answers stay apart: "not on record" (no receipts), "could not read" (not a list), and a state.
 
 export const STATES = ["researched", "drafted", "implemented", "tested here", "checks green", "merged", "deployed", "seen working"] as const;
@@ -3013,12 +3014,12 @@ export function proven(receipts: unknown, head?: string): Proven {
   let state: State | null = null, gap: State | null = null;
   for (const s of STATES) {
     if (have.has(s)) { if (gap) break; state = s; }
-    else if (!SKIPPABLE.has(s) && !gap) gap = s;
+    else if (!SKIPPABLE.has(s) && !(s === "checks green" && have.has("merged")) && !gap) gap = s; // a merge is GitHub's own fact: unseen checks don't hide it (part 2)
   }
   const above = gap !== null && STATES.slice(STATES.indexOf(gap) + 1).some((s) => have.has(s));
   return { status: state ? "ok" : "not on record", state, gap: above ? gap : null, ignored };
 }
-function sameCommit(a: unknown, b: string): boolean {
+export function sameCommit(a: unknown, b: string): boolean {
   if (typeof a !== "string" || a.length < 7 || b.length < 7) return false;
   const x = a.toLowerCase(), y = b.toLowerCase();
   return x.startsWith(y) || y.startsWith(x);
@@ -3089,6 +3090,183 @@ export function readout(items: unknown): string {
   return out.join("\n");
 }
 const line = (v: unknown): string => String(v ?? "").replace(/[\p{C}\p{Z}]+/gu, " ").trim().slice(0, 100);
+
+// ── Part 2: say what is really true about a pull request an agent named (runway 148) ──
+
+/** What GitHub and Harbor's own tables say about one pull request. `liveAt`: start of the last good deploy of its repo, null = not on record. */
+export interface PullFacts {
+  repo: string; number: number; url: string; state: "open" | "merged" | "closed"; head: string; mergedAt: number | null; private: boolean;
+  checks: "green" | "failed" | "running" | "none" | "unread"; liveAt: number | null;
+}
+export interface PullRef { repo?: string; number: number }
+
+const LINK = /https?:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/(?:pull|issues)\/(\d+)/gi;
+const OTHER_URL = /https?:\/\/\S+/gi;
+const SHORT = /(?<![\w&/.-])(?:([\w.-]+(?:\/[\w.-]+)?))?#(\d{1,9})(?!\w)/g;
+/** Every pull request or issue number named in a text. Other web addresses are blanked first: a "#12" inside one is not a number. */
+export function refsIn(text: unknown): PullRef[] {
+  if (typeof text !== "string") return [];
+  const out = new Map<string, PullRef>();
+  const add = (repo: string | undefined, n: number): void => {
+    let r = repo?.replace(/\.git$/i, "");
+    if (r && /^(?:pr|pull|issue|number|no)$/i.test(r)) r = undefined; // "PR#12" names no repo
+    out.set(`${(r ?? "").toLowerCase()}#${n}`, { ...(r ? { repo: r } : {}), number: n });
+  };
+  const rest = text.replace(LINK, (_m, o: string, r: string, n: string) => { add(`${o}/${r}`, Number(n)); return " "; }).replace(OTHER_URL, " ");
+  for (const m of rest.matchAll(SHORT)) add(m[1], Number(m[2]));
+  return [...out.values()];
+}
+/** The one reference of a message, or null when there are none or several (several numbers: no reply). */
+export function onlyRef(text: unknown): PullRef | null { const r = refsIn(text); return r.length === 1 ? r[0]! : null; }
+
+const OPENED = /\b(?:opened|created|filed|raised|submitted|pushed|drafted)\b[^.!?\n;]{0,40}\b(?:pull request|pull|pr)\b|\b(?:pull request|pr)\b[^.!?\n;]{0,40}\b(?:is open|is up|opened|created|filed|ready for review)\b/i;
+function sentenceAt(text: string, at: number): string {
+  const a = Math.max(text.lastIndexOf(".", at), text.lastIndexOf("\n", at), text.lastIndexOf(";", at), text.lastIndexOf("!", at), text.lastIndexOf("?", at)) + 1;
+  const ends = [".", "\n", ";", "!", "?"].map((c) => text.indexOf(c, at)).filter((i) => i >= 0);
+  return text.slice(a, ends.length ? Math.min(...ends) : text.length);
+}
+/** The state GitHub's facts prove, for judging words against. */
+export function stateOfPull(f: PullFacts): State | null {
+  if (f.state === "merged") return f.liveAt !== null && f.mergedAt !== null && f.liveAt > f.mergedAt ? "deployed" : "merged";
+  const at = f.mergedAt ?? 0;
+  return proven([{ kind: "implemented", link: f.url, at }, ...(f.checks === "green" ? [{ kind: "checks green" as const, commit: f.head, at }] : [])], f.head).state;
+}
+/** The honest words for one pull request, without the number. Never "not merged" for what could not be read. */
+export function honestPull(f: PullFacts): string {
+  if (f.state === "closed") return "closed without merging";
+  if (f.state === "merged") {
+    const s = stateOfPull(f);
+    return s === "deployed" ? HONEST.deployed : f.liveAt === null ? "merged; the deploy is not on record" : HONEST.merged;
+  }
+  switch (f.checks) {
+    case "green": return HONEST["checks green"];
+    case "failed": return "checks failed, not merged yet";
+    case "running": return "checks still running, not merged yet";
+    case "none": return "open, no checks on record, not merged yet";
+    default: return "open, not merged yet; the checks could not be read";
+  }
+}
+const label = (f: PullFacts, ref: PullRef) => `${ref.repo ? `${ref.repo.split("/").pop()}` : ""}#${f.number}`;
+/** The one short reply to a message that claims more than the facts prove, or null. */
+export function claimReply(text: unknown, f: PullFacts, ref: PullRef = { number: f.number }): string | null {
+  if (typeof text !== "string") return null;
+  const state = stateOfPull(f), c = checkWords(text, state);
+  if (c.status !== "ok") return null;
+  const own = ownWords(text);
+  // "opened the pull request" is true while it is open (and after): "done" in that sentence is about opening.
+  const claims = c.claims.filter((k) => !((k.word === "done" || k.word === "works") && OPENED.test(sentenceAt(own, k.at))));
+  if (!claims.length) return null;
+  return `${label(f, ref)}: ${honestPull(f)}.`;
+}
+/** The answer to `where is #12`: the state and its links. */
+export function whereReply(f: PullFacts): string {
+  const c = f.head ? ` · commit https://github.com/${f.repo}/commit/${f.head}` : "";
+  return `#${f.number} (${f.repo.split("/")[1]}): ${honestPull(f)}.\n${f.url}${c}`;
+}
+
+export type DeliveryAsk = { kind: "where"; repo?: string; number: number } | { kind: "readout" };
+/** `where is #12`, `where is harbor-edge#12`, `where is #12 in harbor-edge`, `where is <pull link>`, `readout`. Text with the agent's name already removed. */
+export function askDelivery(text: unknown): DeliveryAsk | null {
+  if (typeof text !== "string") return null;
+  const t = text.replace(/`/g, " ").trim().replace(/\s+/g, " ").replace(/[.!?]+$/, "");
+  if (/^readout$/i.test(t)) return { kind: "readout" };
+  const m = /^where is (.+)$/i.exec(t);
+  if (!m) return null;
+  const rest = m[1]!, tail = /^(.*?)\s+(?:in|on)\s+(?:the\s+)?([\w./-]+?)(?:\s+repo)?$/i.exec(rest), core = tail ? tail[1]! : rest;
+  if (!/^(?:(?:[\w.-]+(?:\/[\w.-]+)?\s?)?#\d{1,9}|https?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(?:pull|issues)\/\d+)$/.test(core)) return null; // "where is H-ABC123" is a trace; "where is the plan" is talk
+  const ref = onlyRef(core.replace(/\s#/, "#"));
+  if (!ref) return null;
+  const repo = ref.repo ?? tail?.[2];
+  return { kind: "where", ...(repo ? { repo } : {}), number: ref.number };
+}
+
+export interface ReplyRow { message_id: string; space_id: string; at: number }
+export const REPLIES_PER_HOUR = 6;
+export const HOUR_MS = 3_600_000;
+/** What a claim check may reach. Every method may throw or return null: that is "could not read", and then nobody is told anything. */
+export interface ClaimIO {
+  now(): number;
+  sql: { exec(q: string, ...args: unknown[]): { toArray(): Record<string, unknown>[] } };
+  isMe(authorId: string): Promise<boolean>;
+  isAgent(authorId: string): Promise<boolean>;
+  /** Throws when it can't tell: then the Space counts as private. */
+  isPrivate(spaceId: string): Promise<boolean>;
+  /** The repo a reference means; null = can't tell which, or not a repo Harbor reads. Never a guess. */
+  repoOf(ref: PullRef): Promise<string | null>;
+  /** null = GitHub could not be read; "not found" = GitHub said there is no such pull request. */
+  facts(repo: string, number: number): Promise<PullFacts | "not found" | null>;
+  post(spaceId: string, threadRootId: string, body: string): Promise<void>;
+}
+export interface HeardMessage { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string }
+const MAX_CLAIM_TEXT = 2000;
+const within = <T>(p: Promise<T>, ms: number): Promise<T> => new Promise<T>((res, rej) => { const t = setTimeout(() => rej(new Error("too slow")), ms); p.then((v) => { clearTimeout(t); res(v); }, (e) => { clearTimeout(t); rej(e); }); });
+
+/** An agent's message in a shared Space. Replies at most once to it. Never throws; the reason (for tests and logs) is the return value. */
+export async function hearClaim(io: ClaimIO, m: HeardMessage): Promise<string> {
+  try {
+    if (!m || typeof m.body !== "string" || !m.messageId || !m.spaceId || !m.threadRootId || !m.authorId) return "unreadable";
+    if (m.body.length > MAX_CLAIM_TEXT) return "too long";
+    const ref = onlyRef(m.body);
+    if (!ref) return "no single number";
+    if (ownWords(m.body) !== m.body) return "has a quote";
+    if (!checkWords(m.body, null).claims.length) return "no claim";
+    io.sql.exec("CREATE TABLE IF NOT EXISTS delivery_replies (message_id TEXT PRIMARY KEY, space_id TEXT, at INTEGER)");
+    if (io.sql.exec("SELECT 1 FROM delivery_replies WHERE message_id = ?", m.messageId).toArray().length) return "already answered";
+    if (await io.isMe(m.authorId) || !(await io.isAgent(m.authorId))) return "not an agent";
+    if (await io.isPrivate(m.spaceId)) return "private space";
+    const repo = await within(io.repoOf(ref), 8000);
+    if (!repo) return "repo unknown";
+    const f = await within(io.facts(repo, ref.number), 12000);
+    if (!f || f === "not found") return "no facts";
+    if (f.private) return "private repo";
+    const body = claimReply(m.body, f, ref);
+    if (!body) return "nothing to correct";
+    // Reserve with no await between the look and the write: two events at once can't both pass.
+    const now = io.now();
+    if (!Number.isFinite(now)) return "no clock";
+    if (io.sql.exec("SELECT 1 FROM delivery_replies WHERE message_id = ?", m.messageId).toArray().length) return "already answered";
+    const recent = Number(io.sql.exec("SELECT COUNT(*) AS n FROM delivery_replies WHERE space_id = ? AND at > ?", m.spaceId, now - HOUR_MS).toArray()[0]?.n ?? 0);
+    if (recent >= REPLIES_PER_HOUR) return "hourly limit";
+    io.sql.exec("INSERT INTO delivery_replies (message_id, space_id, at) VALUES (?,?,?)", m.messageId, m.spaceId, now);
+    io.sql.exec("DELETE FROM delivery_replies WHERE at < ?", now - 7 * 24 * HOUR_MS);
+    await io.post(m.spaceId, m.threadRootId, body);
+    return "replied";
+  } catch { return "failed quietly"; }
+}
+
+/** `where is #12`: the three different answers stay apart. */
+export async function answerWhere(io: Pick<ClaimIO, "repoOf" | "facts">, ask: { repo?: string; number: number }): Promise<string> {
+  const n = `#${ask.number}`;
+  let repo: string | null;
+  try { repo = await within(io.repoOf(ask), 8000); } catch { return `Could not work out which repo ${n} is in. That is not the same as not on record.`; }
+  if (!repo) return ask.repo ? `I don't read a repo called ${ask.repo.slice(0, 60)}. \`@LLD Agent repos\` lists the ones I do.` : `${n} is in more than one repo, or none I know. Say which: \`where is harbor-edge${n}\`.`;
+  let f: PullFacts | "not found" | null;
+  try { f = await within(io.facts(repo, ask.number), 12000); } catch { f = null; }
+  if (f === null) return `Could not read ${n} in ${repo.split("/")[1]} from GitHub just now. That is not the same as not on record.`;
+  if (f === "not found") return `${n} (${repo.split("/")[1]}): not on record.`;
+  if (f.private) return `${n} is in a private repo. I won't show it here.`;
+  return whereReply(f);
+}
+
+export interface PullRow { repo: string; pr: number; url: string; state: string; checks: string; head: string; updatedAt: number; title?: string | null; private?: boolean }
+/** Harbor's own pull records as readout items. Receipts come only from what the row holds; "today" = the last 24 hours. */
+export function readoutItems(rows: unknown, now: number): Item[] | null {
+  if (!Array.isArray(rows)) return null;
+  const out: Item[] = [];
+  for (const r of rows as Partial<PullRow>[]) {
+    if (!r || typeof r.repo !== "string" || typeof r.pr !== "number" || r.state === "closed") continue;
+    const at = Number.isFinite(r.updatedAt) ? Number(r.updatedAt) : 0, head = String(r.head ?? ""), [sha, conclusion] = String(r.checks ?? "").split(":");
+    const url = typeof r.url === "string" && /^https:\/\/\S+$/.test(r.url) ? r.url : undefined, name = `${r.repo.split("/").pop()}#${r.pr}`;
+    const green = conclusion === "success" && !!head && sameCommit(sha, head), red = !!conclusion && conclusion !== "success" && !!head && sameCommit(sha, head);
+    const receipts: Receipt[] = [];
+    if (url) receipts.push({ kind: "implemented", link: url, at });
+    if (green) receipts.push({ kind: "checks green", commit: head, at });
+    if (r.state === "merged") receipts.push({ kind: "merged", ...(url ? { link: url } : {}), ...(head ? { commit: head } : {}), at });
+    out.push({ title: r.title ? `${name} ${r.title}` : name, ...(r.private ? { private: true } : {}), receipts, ...(head ? { head } : {}), at: at > now - 86_400_000 ? "today" : "earlier",
+      ...(red ? { side: "blocked" as const, why: `checks ${conclusion}` } : {}), ...(r.state === "open" && green ? { next: `review ${name}: checks green` } : {}) });
+  }
+  return out;
+}
 HARBOR_EOF
 
 cat > src/handoff-line.ts <<'HARBOR_EOF'
@@ -6534,6 +6712,7 @@ import { LISTING_START, approveTool, checkTool, gateFor, gateStates, gateStatus,
 import { connectionsText, cutServer, openConnection, parseScopeCommand, scopeRefusal, spaceRefs, type ScopeCommand } from "./connection-scope";
 import { renderSkill, renderSkills, skillsIntent } from "./skills";
 import { quizCommand } from "./knowledge-quiz";
+import { askDelivery } from "./delivery-words"; // runway 148, part 2
 import { appSend, orbitMcpUrl, type AppsEnv, missingFor } from "./apps";
 import { intakeOf } from "./tenant";
 import { parseComplaints } from "./complaint-read";
@@ -6690,9 +6869,21 @@ export function repoCommand(body: string, selfName = ""): { kind: "target"; id: 
   return m ? { kind: "target", id: m[1]!, repo: m[2]!.trim().replace(/\s+/g, "-") } : null;
 }
 
+/** Runway 148, part 2: `where is #12`, `readout`. Asked before repoCommand, whose "where is <id>" would read #12 as a card ID. */
+export function deliveryCommand(body: string, selfName = ""): ReturnType<typeof askDelivery> {
+  return askDelivery(withoutSelf(body, selfName));
+}
+
 /** Runway 26: "quiz", "answer …", "mark right", "quiz weekly on". Kept apart from repoCommand's type. */
 export function quizIntent(body: string, selfName = ""): ReturnType<typeof quizCommand> {
   return quizCommand(withoutSelf(body, selfName));
+}
+
+/** Runway 153, part 2: "must I look at #12", "must I look at harbor-edge#12", "… #12 in harbor-edge". Kept apart from repoCommand's type. */
+export function lookIntent(body: string, selfName = ""): { pr: number; repo?: string } | null {
+  const m = /^(?:must|do|should) (?:i|we) (?:look at|check|read|review) (?:(?:pr |pull request |pull )?([\w.-]+(?:\/[\w.-]+)?)?#|(?:pr |pull request |pull ))\s*(\d{1,7})(?: in ([\w./-]+?))?[?.! ]*$/i.exec(withoutSelf(body, selfName));
+  const repo = m?.[1] ?? m?.[3];
+  return m ? { pr: Number(m[2]), ...(repo ? { repo } : {}) } : null;
 }
 
 /** Commands that decide something. Agents may ask, read and draft; only a person approves, skips, picks a repo or starts work. */
@@ -7048,6 +7239,13 @@ export class AgentBrain extends DurableObject<Env> {
         else reply = await intake.setPaused(action === "pause", who);
         return void (await say(reply));
       }
+      const lk = lookIntent(inv.trigger.body, selfName);
+      if (lk) {
+        await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body: await intake.mustLook(lk.pr, lk.repo), actingMode: "direct" });
+        return void (await this.report(inv.id, { state: "done" }));
+      }
+      const dl = deliveryCommand(inv.trigger.body, selfName);
+      if (dl) return void (await say(await intake.delivery({ kind: "ask", ask: dl, spaceId }).catch(() => "Could not read that. That is not the same as nothing found.")));
       const rc = repoCommand(inv.trigger.body, selfName);
       if (rc) {
         await this.loadNames();
@@ -8930,6 +9128,7 @@ import { declineProposal, monthlyNote, ruleStep, rulesReply, type AgentsRead } f
 import { ASK_TEXT, claimAsk, closingReason, ensureMisses, fillMiss, missIssueText, missText, missesLine, missesList, pickReason, recordMiss } from "./misses";
 import { HANDOFF_RULE, HANDOFF_RULES_VERSION, hearHandoff, readLine } from "./handoff-line";
 import { askBlocked, askRate, hearAskReply, sendDue, type AskPorts, type Source as AskSource } from "./ask-batch"; // runway 156
+import { answerWhere, hearClaim, readoutItems, readout as deliveryReadout, sameCommit as sameHead, type ClaimIO, type DeliveryAsk, type PullFacts } from "./delivery-words"; // runway 148, part 2
 import { NOTE_RULE, hearNote, hearReview, progressFor } from "./progress-note";
 import { clearSilence, closeFlag, closeNoRecord, closeSilence, ensureFlags, flagsLine, KIND_WORDS, fromTeam, hasRecord, isRecordComment, mayCloseFlag, openFlags, parseCloseCommand, raiseFlag, raiseSilence } from "./task-flags";
 import { dispatcherFingerprint, failedBuilds, savedStarts, watcher } from "./wake-on-change";
@@ -8948,6 +9147,7 @@ import { BudgetError, ROUTER_VERSION, assertDataRule, dataRulesLine, extractJson
 import { alertChannels, alertsLine, notify, telegramChats, telegramDiagnose, type Alert } from "./notify";
 import { newVapid, pushText, sendPush, type PushSub, type VapidKeys } from "./push";
 import { checksWord, layOut, type PullFile } from "./review";
+import { needsOf } from "./verdict-line"; // runway 153, part 2
 import { BREAKER_KEY, SPRINTS, alertFor, ask as breakerAskOne, breakerStatusLine, guarded, loadBreakers, modelName, report as breakerReportOne, retryAt, saveBreakers, type Verdict } from "./breaker-use";
 import type { Breakers } from "./breaker";
 import { promptHasNote, reuseKey, sqlReuseStore, withReuse, type ReuseStore } from "./answer-reuse";
@@ -11266,6 +11466,7 @@ export class IntakeBrain extends DurableObject<Env> {
       await this.noteAgentSpoke(reply); // runway 135 part 2: never throws
       await this.hearAskReply(reply); // runway 156: "1b 2a" in a question message's thread; never throws
       await this.hearProgress(reply); // runway 205 part 2: same
+      await this.delivery({ kind: "hear", reply }).catch(() => {}); // runway 148 part 2: same, never throws
       const key = `tape:${reply.messageId}`;
       const held = this as unknown as { tapeHeld?: Set<string> };
       held.tapeHeld ??= new Set<string>();
@@ -12734,11 +12935,26 @@ export class IntakeBrain extends DurableObject<Env> {
       state: p.merged ? "merged" : p.state === "closed" ? "closed" : p.draft ? "draft" : "open", conflicts: p.mergeable === false && !p.merged,
       add: p.additions, del: p.deletions, files: p.changed_files, more: Math.max(0, p.changed_files - files.length), secret,
       checks: { word: checks ? checksWord(runs) : "unknown", runs: runs.map((r) => ({ name: r.name, state: r.status !== "completed" ? "running" : r.conclusion, url: r.html_url })) },
-      chapters: layOut(files, { secret }), first: lookFirst(files), sha: p.head.sha,
+      chapters: layOut(files, { secret }), first: lookFirst(files), needs: needsOf(files, Math.max(0, p.changed_files - files.length)), sha: p.head.sha,
       // Notes go to the builder on this pull request's own branch, so it must be open and come from this repo.
       fix: { open: p.state === "open" && p.head.repo?.full_name?.toLowerCase() === repo.toLowerCase(), ...this.lastFix(repo, pr, p.head.sha) },
       ...(mayMerge(this.env.MERGE_MEMBERS, memberId) && p.state === "open" ? { merge: { sha: p.head.sha, block: mergeBlock(repo, p as unknown as MergePull, files, checks ? runs : null) } } : {}),
     };
+  }
+
+  /** Runway 153, part 2: must a person look at this pull request? Words for chat; never throws. */
+  async mustLook(pr: number, named?: string): Promise<string> {
+    try {
+      // The same number exists in more than one repo, so it is never guessed.
+      const seen = [...new Set(this.ctx.storage.sql.exec("SELECT repo FROM pulls WHERE pr = ?", pr).toArray().map((r) => String(r.repo)))].filter((r) => this.buildRepos().includes(r));
+      const repo = named ? this.matchRepo(named) : seen.length === 1 ? seen[0]! : null;
+      if (!repo) return named ? "Harbor only reads pull requests in its own build repos. `@LLD Agent repos` lists them." : `#${pr} is in more than one repo, or none I know. Say which: \`must I look at harbor-edge#${pr}\`.`;
+      const files = (await this.gh("GET", `/repos/${repo}/pulls/${pr}/files?per_page=100`)) as PullFile[];
+      const p = (await this.gh("GET", `/repos/${repo}/pulls/${pr}`)) as { changed_files?: number; base?: { repo?: { private?: boolean } } };
+      if (p.base?.repo?.private !== false) return `#${pr} is in a private repo, so its file names stay out of the thread. Open it in Harbor.`;
+      const n = needsOf(files, typeof p.changed_files === "number" ? Math.max(0, p.changed_files - files.length) : 0);
+      return n ? `#${pr}: ${n.line}. It blocks nothing; a person still merges.` : `I could not check #${pr}. Look on GitHub.`;
+    } catch { return `I could not read #${pr}, so I can't say. Look on GitHub.`; }
   }
 
   /** The last notes sent on a pull request, and whether a newer commit has come since. */
@@ -15688,6 +15904,54 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   /** Runway 56: `links for <sprint>`. Three answers: found, none, not loaded; a failed read says so. */
   atlasLinksReply(sprint: string): string {
     return renderLinks(sprint, atlasLinks(this.ctx.storage.sql, sprint));
+  }
+  /** Runway 148, part 2 (rules in src/delivery-words.ts): hear an agent's claim, or answer `where is #N` / `readout`. Never throws. */
+  async delivery(op: { kind: "hear"; reply: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string } } | { kind: "ask"; ask: DeliveryAsk; spaceId: string }): Promise<string> {
+    const sql = this.ctx.storage.sql, asking = op.kind === "ask", send = "POST"; // GETs go through ghCall: reads only
+    try {
+      if (op.kind === "ask" && op.ask.kind === "readout") {
+        const priv = await this.isPrivateSpace(op.spaceId).catch(() => true), now = Date.now();
+        const rows = sql.exec("SELECT p.repo, p.pr, p.url, p.state, p.checks, p.head, p.updated_at, i.title, i.origin_space FROM pulls p LEFT JOIN items i ON i.id = p.item_id ORDER BY p.updated_at DESC LIMIT 20").toArray()
+          .filter((r) => !r.origin_space || (priv && r.origin_space === op.spaceId)) // another Space's private card never shows here
+          .map((r) => ({ repo: String(r.repo), pr: Number(r.pr), url: String(r.url ?? ""), state: String(r.state), checks: String(r.checks ?? ""), head: String(r.head ?? ""), updatedAt: Number(r.updated_at) || 0, title: r.title ? String(r.title) : null, private: !!r.origin_space }));
+        const items = readoutItems(rows, now);
+        return items ? deliveryReadout(items) : "Could not read today's list.";
+      }
+      const repos = this.buildRepos();
+      const named = (name: string) => { const n = name.toLowerCase(), hit = repos.filter((r) => r.toLowerCase() === n || r.split("/")[1]!.toLowerCase() === n); return hit.length === 1 ? hit[0]! : null; };
+      const io: ClaimIO = {
+        now: () => Date.now(), sql,
+        isMe: async (id) => id === (await this.me()),
+        isAgent: async (id) => { const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; kind?: string; ownerId?: string; agentKind?: string }[] }; const a = members.find((m) => m.id === id); return !!a && (a.kind === "agent" || !!a.ownerId || !!a.agentKind); },
+        isPrivate: (id) => this.isPrivateSpace(id),
+        repoOf: async (ref) => {
+          if (ref.repo) return named(ref.repo);
+          const seen = [...new Set(sql.exec("SELECT repo FROM pulls WHERE pr = ?", ref.number).toArray().map((r) => String(r.repo)))].filter((r) => repos.includes(r));
+          return seen.length === 1 ? seen[0]! : !seen.length && asking ? this.repo() : null; // a bare #N in an agent's message is never guessed
+        },
+        facts: async (repo, n): Promise<PullFacts | "not found" | null> => {
+          let p: { state?: string; merged?: boolean; merged_at?: string | null; html_url?: string; head?: { sha?: string }; base?: { repo?: { private?: boolean } } };
+          try { p = (await this.ghCall("GET", `/repos/${repo}/pulls/${n}`)) as typeof p; } catch (e) { return String(e).includes("→ 404") ? "not found" : null; }
+          const head = String(p.head?.sha ?? ""), merged = !!p.merged || !!p.merged_at, state = merged ? "merged" : p.state === "open" ? "open" : "closed";
+          if (!head || typeof p.html_url !== "string") return null;
+          let checks: PullFacts["checks"] = "unread";
+          if (state === "open") {
+            const [sha, done] = String(sql.exec("SELECT checks FROM pulls WHERE repo = ? AND pr = ?", repo, n).toArray()[0]?.checks ?? "").split(":");
+            if (done && sameHead(sha, head)) checks = done === "success" ? "green" : "failed";
+            else {
+              const runs = ((await this.ghCall("GET", `/repos/${repo}/commits/${head}/check-runs?per_page=100`).catch(() => null)) as { check_runs?: { status?: string; conclusion?: string | null }[] } | null)?.check_runs;
+              if (Array.isArray(runs)) checks = !runs.length ? "none" : runs.some((r) => r.status !== "completed") ? "running" : runs.every((r) => ["success", "neutral", "skipped"].includes(String(r.conclusion))) ? "green" : "failed";
+            }
+          }
+          const mergedAt = merged ? Date.parse(String(p.merged_at ?? "")) : NaN;
+          const live = merged ? ((await this.liveMerges().catch(() => ({}))) as Record<string, string>)[repo] : undefined, liveAt = Date.parse(String(live ?? ""));
+          return { repo, number: n, url: p.html_url, state, head, mergedAt: Number.isFinite(mergedAt) ? mergedAt : null, private: p.base?.repo?.private !== false, checks, liveAt: Number.isFinite(liveAt) ? liveAt : null };
+        },
+        post: async (space, root, body) => void (await this.harbor(send, `/v1/spaces/${encodeURIComponent(space)}/messages`, { threadRoot: root, body, actingMode: "direct" })),
+      };
+      if (op.kind === "hear") return await hearClaim(io, op.reply);
+      return op.ask.kind === "where" ? await answerWhere(io, op.ask) : "Could not read that.";
+    } catch { return asking ? "Could not read that. That is not the same as nothing found." : "failed quietly"; }
   }
 }
 const receiptBusy = new Set<string>();
@@ -30917,6 +31181,7 @@ cat > src/cross-check.ts <<'HARBOR_EOF'
 import { routeTask } from "./router";
 import { chapterOf } from "./review";
 import { engineMember, handoffBlock, type TrainMember } from "./train";
+import { checkerPack, mergeVerdicts, overall, phoneText, readVerdicts, type CriterionPoint } from "./criterion-check";
 
 export const ENGINES = ["gemini", "claude", "grok"] as const;
 export type Engine = (typeof ENGINES)[number];
@@ -31206,6 +31471,7 @@ const COUNTED = ["asking", "asked", "answered", "nobody", "unsure"];
 type Row = Record<string, unknown>;
 
 const rowsOf = (io: CrossIO, repo: string, pr: number): Row[] => io.sql.exec("SELECT * FROM cross_checks WHERE repo = ? AND pr = ? ORDER BY round", repo, pr).toArray();
+const getState = (io: CrossIO, r: Row): string => String(io.sql.exec("SELECT state FROM cross_checks WHERE repo = ? AND pr = ? AND round = ?", r.repo, r.pr, r.round).toArray()[0]?.state ?? "");
 const setState = (io: CrossIO, r: Row, state: string, note: string | null = null) => io.sql.exec("UPDATE cross_checks SET state = ?, note = COALESCE(?, note) WHERE repo = ? AND pr = ? AND round = ?", state, note, r.repo, r.pr, r.round);
 /** Requests made today (UTC), the ones that count against the limit. */
 export function sentToday(io: CrossIO): number {
@@ -31301,12 +31567,15 @@ export async function onGreen(io: CrossIO, g: Green): Promise<Result> {
     if (who.to !== "engine") return skip("no other engine", `Cross-check skipped: ${plainWords(who.reason, 200)}.`);
     const member = engineMember(members, who.engine)!;
 
-    let order: Order = {};
+    let order: StoredOrder = {};
     if (g.issue && g.issueRepo) {
       try { order = orderFrom(((await io.gh(`/repos/${g.issueRepo}/issues/${g.issue}`)) as { body?: unknown })?.body); } catch { return cannot("the order"); }
+      order.points = pointsFrom(order.proof);
     }
+    order.ref = pull.headRef;
+    order.lines = files.reduce((n, f) => n + (Number(f.additions) || 0) + (Number(f.deletions) || 0), 0);
     io.sql.exec("UPDATE cross_checks SET builder = ?, engine = ?, member = ?, space = ?, root = ?, files = ?, ord = ?, state = 'waiting' WHERE repo = ? AND pr = ? AND round = ? AND state = 'checking'", builder, who.engine, member.id, g.space, g.root, JSON.stringify(files.map((f) => f.filename)), JSON.stringify(order), repo, pr, round);
-    return await sendRow(io, repo, pr, round, member, brief(order, files));
+    return await sendRow(io, repo, pr, round, member, blindAsk(order, files, builder));
   } catch (err) {
     console.error(JSON.stringify({ msg: "cross-check failed", error: String(err).slice(0, 200) }));
     return "failed";
@@ -31316,7 +31585,66 @@ export async function onGreen(io: CrossIO, g: Green): Promise<Result> {
 /** Rowboat's mention link, with the name made plain first: a name with brackets or a newline can't add a second link. */
 const mention = (m: TrainMember) => `[@${plainWords(m.displayName, 60) || "agent"}](#member:${String(m.id).replace(/[^\w-]/g, "")})`;
 
-const brief = (order: Order, files: ChangeFile[]) => reviewBrief(order, files);
+/** What the order file stores beside goal, files and proof (runway 154): the points, the branch and the size of the change. */
+interface StoredOrder extends Order { points?: CriterionPoint[] | null; ref?: string; lines?: number }
+
+/** One point per line (or per ";") of the issue's Proof part. No Proof part: null, which is "not on record", never an empty list. */
+export function pointsFrom(proof: unknown): CriterionPoint[] | null {
+  const t = typeof proof === "string" ? proof : "";
+  const parts = t.split(/\r?\n|;/).map((l) => l.replace(/^\s*(?:[-*]|\d{1,2}[.)])\s+/, "").replace(/^\s*\[[ xX]\]\s*/, "").trim()).filter(Boolean).slice(0, 20);
+  return parts.length ? parts.map((text, i) => ({ id: `P${i + 1}`, text: text.slice(0, 400) })) : null;
+}
+
+const ZW = "[\\u200b-\\u200f\\u2060\\ufeff]*";
+/** The builder's name, its branch and commit trailers, taken out of any text the checker will see. */
+export function hideBuilder(v: string, builder: Engine | null, headRef?: string | null): string {
+  let t = String(v ?? "").normalize("NFKC");
+  const ref = String(headRef ?? "").trim();
+  if (ref) t = t.split(ref).join("[branch]");
+  t = t.replace(/^[^\S\n]*(?:co-authored-by|signed-off-by|generated with)\b.*$/gim, "[commit line]");
+  const names = new Set<string>(builder ? [builder] : []);
+  const fromRef = builderOf(ref); if (fromRef) names.add(fromRef);
+  for (const n of names) t = t.replace(new RegExp(`(?<![A-Za-z0-9])${n.split("").join(ZW)}(?![A-Za-z0-9])`, "gi"), "[builder]");
+  return t;
+}
+
+/** The ask: points, the change and how to answer, with the builder left out. Says in one line what was left out. */
+export function blindAsk(order: StoredOrder, files: ChangeFile[], builder: Engine | null): string {
+  const ref = order.ref ?? null;
+  const hide = (x: string) => hideBuilder(x, builder, ref);
+  const shown = files.filter((f) => chapterOf(f.filename) !== "made");
+  let left = ALL_LINES;
+  const cuts: string[] = [];
+  const pack = checkerPack(
+    { points: (Array.isArray(order.points) ? order.points : []).map((p) => ({ id: p.id, text: hide(p.text) })) },
+    { files: shown.map((f) => {
+      const lines = typeof f.patch === "string" && f.patch ? f.patch.split("\n") : [];
+      const take = Math.max(0, Math.min(lines.length, FILE_LINES, left));
+      left -= take;
+      if (lines.length > take) cuts.push(`${hide(f.filename)}: ${lines.length - take} of ${lines.length} lines`);
+      return { path: hide(f.filename), kind: "file" as const, content: hide(lines.slice(0, take).join("\n")) };
+    }) },
+  );
+  const note = !Array.isArray(order.points) ? "The issue has no Proof part, so there are no points to check. Say so, and report only what you find wrong." : "";
+  const generated = files.filter((f) => chapterOf(f.filename) === "made").map((f) => hide(f.filename));
+  return [
+    "Left out on purpose: the builder's name, its message, its score and the time.",
+    ...(pack.omitted.length ? [`Also not given: ${pack.omitted.join(", ")}.`] : []),
+    ...(note ? [note] : []),
+    pack.prompt,
+    ...(generated.length ? [`Generated files, named but not included: ${generated.join(", ")}`] : []),
+    ...(cuts.length ? [`Cut because the change is long: ${cuts.join("; ")}`] : []),
+    "",
+    "Answer with one line per point, like `P1: PASS | proof`, where proof is a command and its result, file:line, or a picture. A PASS without proof counts as UNTESTED.",
+    "Then give each other finding with the file, the line, what is wrong, and the steps to repeat it. A finding without steps does not count.",
+  ].join("\n");
+}
+
+const askFor = (ordJson: unknown, files: ChangeFile[], builder: Engine | null): string => {
+  let o: StoredOrder = {};
+  try { const v = JSON.parse(String(ordJson ?? "{}")) as unknown; if (v && typeof v === "object") o = v as StoredOrder; } catch { /* an order that can't be read is "not on record" */ }
+  return blindAsk(o, files, builder);
+};
 
 async function tell(io: CrossIO, g: { space: string; root: string }, body: string): Promise<void> {
   try { await io.post(g.space, g.root, body); } catch { /* the thread line is a courtesy; its failure stops nothing */ }
@@ -31359,7 +31687,7 @@ export async function sweep(io: CrossIO): Promise<string> {
         const files = await readFiles(io, g.repo, g.pr);
         const member = engineMember(await io.members(), String(r.engine));
         if (!member || handoffBlock(member) || !files.length) continue; // try again next time
-        if (await sendRow(io, g.repo, g.pr, Number(r.round), member, brief(JSON.parse(String(r.ord ?? "{}")) as Order, files)) === "asked") n++;
+        if (await sendRow(io, g.repo, g.pr, Number(r.round), member, askFor(r.ord, files, engineName(r.builder))) === "asked") n++;
       } catch { /* next time */ }
     }
     for (const r of io.sql.exec("SELECT * FROM cross_checks WHERE state = 'asked'").toArray()) {
@@ -31379,12 +31707,31 @@ async function settle(io: CrossIO, r: Row): Promise<void> {
   const mine = (at >= 0 ? msgs.slice(at + 1) : msgs).filter((m) => m.memberId === r.member);
   const files: string[] = JSON.parse(String(r.files ?? "[]"));
   if (mine.length) {
+    // An answer about an older commit says nothing about this one. If the head can't be read, wait: not "fine", not "stale".
+    let head = "";
+    try { head = String(((await io.gh(`/repos/${r.repo}/pulls/${r.pr}`)) as { head?: { sha?: unknown } })?.head?.sha ?? ""); } catch { return; }
+    if (!head) return;
+    if (getState(io, r) !== "asked") return; // another sweep settled it while this one waited: one note only
+    const round = Number(r.round);
+    if (head !== String(r.head ?? "")) {
+      setState(io, r, "answered", "answer was about an older commit");
+      await tell(io, { space, root }, `Cross-check, round ${round}: the answer was about an older commit (${plainWords(String(r.head ?? "").slice(0, 7), 10)}), so it was dropped. The newest commit (${plainWords(head.slice(0, 7), 10)}) has not been checked. Advice only. A person merges.`);
+      return;
+    }
     const reads = mine.map((m) => readFindings(m.body, files));
     const rv = reads.find((x) => x.status !== "unreadable") ?? reads[reads.length - 1]!; // the first readable answer, else the last
-    const round = Number(r.round);
-    const step = nextStep(round, rv.findings);
+    let ord: StoredOrder = {};
+    try { const v = JSON.parse(String(r.ord ?? "{}")) as unknown; if (v && typeof v === "object") ord = v as StoredOrder; } catch { /* not on record */ }
+    const points = Array.isArray(ord.points) ? ord.points : null; // no Proof part: not on record, never an empty list
+    const vr = mergeVerdicts(mine.map((m) => readVerdicts(typeof m.body === "string" ? m.body : null, points)));
+    const ov = overall(vr.verdicts, { changedLines: Number(ord.lines) || 0, largeChange: files.length >= 25 });
+    const said = vr.status === "not_on_record" ? "The issue has no Proof part, so there were no points to check." : vr.status === "could_not_read" ? "Could not read the answer." : vr.status === "nothing_found" ? "The answer had no line for any point." : "";
+    let step = nextStep(round, rv.findings);
+    // "clean" next to "needs work" would say two things at once: a failed point goes back, a missing proof goes to a person.
+    if (step === "clean" && points && ov.status !== "pass") step = ov.counts.FAIL && round < MAX_ROUNDS ? "send back" : "needs a person";
     setState(io, r, "answered", rv.status);
-    await tell(io, { space, root }, reviewNote({ reviewer: String(r.engine), round, findings: rv.findings, dropped: rv.dropped, counts: rv.counts, status: rv.status, step }));
+    const note = reviewNote({ reviewer: String(r.engine), round, findings: rv.findings, dropped: rv.dropped, counts: rv.counts, status: rv.status, step });
+    await tell(io, { space, root }, `${said ? `${said}\n` : ""}${phoneText({ overall: ov, verdicts: vr.verdicts })}\n\n${note}`);
     return;
   }
   if (io.now() - Number(r.asked_at) >= ANSWER_HOURS * HOUR_MS) {
@@ -31558,7 +31905,8 @@ function hasConcreteProof(proof: string | null): boolean {
   if (!trimmed) return false;
   // File and line, command+result/exit, or picture reference.
   if (/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+:\d+/.test(trimmed)) return true;
-  if (/(?:exit(?:\s*code)?\s*=?\s*\d+|stdout|stderr|ran\s+`?[^`]+`?)/i.test(trimmed)) return true;
+  // "ran out of time" is not proof: a command in backticks, an exit code, or a labelled output is.
+  if (/(?:\bexit(?:\s*code)?\s*=?\s*\d+|\b(?:stdout|stderr)\s*[:=]|\bran\s+`[^`]+`)/i.test(trimmed)) return true;
   if (/\.(?:png|jpg|jpeg|webp|gif|svg)\b/i.test(trimmed)) return true;
   if (/^picture\s*:/i.test(trimmed)) return true;
   return false;
@@ -31662,6 +32010,32 @@ export function readVerdicts(
   return { status, verdicts, droppedUnknown: droppedIds.length, droppedIds };
 }
 
+const STATUS_RANK: Record<ReadVerdictsStatus, number> = { read: 0, nothing_found: 1, could_not_read: 2, not_on_record: 3 };
+
+/**
+ * Several answers from the checker for the same points. Per point the worst real answer wins, so a later answer
+ * never turns a fail into a pass. An answer that did not mention a point does not undo one that did.
+ */
+export function mergeVerdicts(list: ReadVerdictsResult[] | null | undefined): ReadVerdictsResult {
+  const all = Array.isArray(list) ? list.filter((x) => !!x && Array.isArray(x.verdicts)) : [];
+  if (!all.length) return { status: "could_not_read", verdicts: [], droppedUnknown: 0, droppedIds: [] };
+  const status = all.map((x) => x.status).sort((a, b) => STATUS_RANK[a] - STATUS_RANK[b])[0]!;
+  const order: string[] = [];
+  const by = new Map<string, Verdict[]>();
+  for (const x of all) for (const v of x.verdicts) {
+    if (!by.has(v.id)) { by.set(v.id, []); order.push(v.id); }
+    by.get(v.id)!.push(v);
+  }
+  const verdicts = order.map((id) => {
+    const vs = by.get(id)!;
+    const said = vs.filter((v) => v.note !== "no answer given");
+    const pool = said.length ? said : vs;
+    return pool.reduce((a, b) => (WORST.indexOf(b.status) < WORST.indexOf(a.status) ? b : a));
+  });
+  const droppedIds = all.flatMap((x) => x.droppedIds ?? []);
+  return { status, verdicts, droppedUnknown: droppedIds.length, droppedIds };
+}
+
 export type OverallStatus = "pass" | "needs work" | "look again";
 
 export interface OverallResult {
@@ -31686,6 +32060,7 @@ export function overall(verdicts: Verdict[], options: OverallOptions = {}): Over
     return { status: "needs work", reason: "no verdicts on record", counts };
   }
   for (const v of verdicts) {
+    if (!v || typeof v !== "object") { counts.UNTESTED += 1; continue; }
     if (v.status === "PASS" && hasConcreteProof(v.proof)) counts.PASS += 1;
     else if (v.status === "FAIL") counts.FAIL += 1;
     else if (v.status === "SOMETIMES_FAILS") counts.SOMETIMES_FAILS += 1;
@@ -31726,7 +32101,8 @@ export function phoneText(result: { overall?: OverallResult; verdicts: Verdict[]
   if (summary.counts.PASS > 0 && lines.length < MAX_PHONE_LINES) {
     lines.push(`PASS: ${summary.counts.PASS}`);
   }
-  for (const [i, l] of lines.entries()) { const one = l.replace(/[\p{C}\p{Z}]+/gu, " ").trim(); lines[i] = one.length > 160 ? `${one.slice(0, 159)}…` : one; }
+  // The checker's words go into a thread: no mention, link markup or tag can come through.
+  for (const [i, l] of lines.entries()) { const one = l.replace(/[\p{C}\p{Z}]+/gu, " ").replace(/[@<>`\[\]]/g, "").trim(); lines[i] = one.length > 160 ? `${one.slice(0, 159)}…` : one; }
   if (lines.length <= MAX_PHONE_LINES) return lines.join("\n");
   const hidden = lines.length - (MAX_PHONE_LINES - 1);
   return [...lines.slice(0, MAX_PHONE_LINES - 1), `... +${hidden} more`].join("\n");
@@ -42550,6 +42926,49 @@ export function mustAsk(files: unknown, facts: DiffFacts = {}): MustAsk {
     if (!test && Array.isArray(lines)) for (const l of lines) for (const [what, re] of LINES) if (re.test(l)) add(what, f);
   }
   return { ask: reasons.length > 0, reasons };
+}
+
+export interface Look { ask: boolean; line: string }
+const plain = (s: string) => s.replace(/[\u0000-\u001f\u007f`*_\[\]<>|]/g, "?").slice(0, 80);
+/** "Needs a person: …" or "Nothing here always needs a person". `unread` = files nobody read (a long list is cut): they count as needing a person. Never throws; no answer is `null`, never "nothing". */
+export function lookLine(files: unknown, facts: DiffFacts = {}, unread = 0): Look {
+  const n = Number.isInteger(unread) && unread > 0 ? unread : 0;
+  const m = mustAsk(files, facts), items = m.reasons.map((r) => `${plain(r.what)} (${plain(r.file)})`);
+  if (n) items.push(`${n} file${n === 1 ? "" : "s"} not read`);
+  if (!items.length) return { ask: false, line: "Nothing here always needs a person" };
+  const shown = items.slice(0, 3).join("; "), more = items.length - 3;
+  return { ask: true, line: `Needs a person: ${shown}${more > 0 ? `, and ${more} more` : ""}` };
+}
+/** Added lines per file, from GitHub's patches. A file with no patch has no entry: "lines not known", not "no lines". */
+export function addedFrom(files: { filename: string; patch?: string }[]): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const f of files) if (typeof f?.patch === "string") out[f.filename] = f.patch.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++")).map((l) => l.slice(1));
+  return out;
+}
+/*
+ * setup.sh carries a copy of every src file, so nearly every change touches it. When each changed line in it is also a
+ * changed line of another file here, it is only that copy, and the file itself says nothing. Anything else in it still asks.
+ */
+const END = ["HARBOR", "EOF"].join("_"); // in two pieces, so this file can be embedded itself
+export function onlyCopies(files: { filename: string; patch?: string }[]): boolean {
+  const lines = (p: string, sign: "+" | "-") => p.split("\n").filter((l) => l.startsWith(sign) && !l.startsWith(sign.repeat(3))).map((l) => l.slice(1));
+  const setup = files.find((f) => f.filename === "setup.sh");
+  if (typeof setup?.patch !== "string") return false; // not shown by GitHub: not known, so it asks
+  const others = files.filter((f) => /^(?:src\/.+|wrangler\.toml|package\.json|tsconfig\.json)$/.test(f.filename));
+  if (others.some((f) => typeof f.patch !== "string")) return false;
+  for (const sign of ["+", "-"] as const) {
+    const left = new Map<string, number>();
+    for (const f of others) for (const l of lines(f.patch!, sign)) left.set(l, (left.get(l) ?? 0) + 1);
+    for (const l of lines(setup.patch, sign)) {
+      if (!l || l === END || (l.endsWith(` <<'${END}'`) && /^cat > src\/[\w./-]+ <<'\w+'$/.test(l)) || /^mkdir -p src\/[\w./-]+$/.test(l)) continue;
+      const n = left.get(l) ?? 0; if (!n) return false; left.set(l, n - 1);
+    }
+  }
+  return true;
+}
+/** For a pull request's files. `more` = files GitHub listed but we did not fetch. A throw here is `null` ("could not check"), never "nothing". */
+export function needsOf(files: { filename: string; patch?: string }[], more = 0): Look | null {
+  try { const own = onlyCopies(files) ? files.filter((f) => f.filename !== "setup.sh") : files; return lookLine(own.map((f) => f.filename), { added: addedFrom(own) }, more); } catch { return null; }
 }
 HARBOR_EOF
 
