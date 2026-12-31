@@ -278,7 +278,7 @@ export class T extends DurableObject { constructor(state, env) { super(state, en
     assert.equal(approveDraft(this.sql, "i6", { name: "Connor", person: true }, now).result, "waits");
     assert.equal(approveDraft(this.sql, "i1", { name: "Connor", person: true }, now).result, "already");
     assert.equal(offerDraft(this.sql, "i1", spec(1, "two"), "H-1", false), "edited");
-    assert.match(draftsText(this.sql, now), /2 waiting, 4 approved/);
+    assert.match(draftsText(this.sql, now), /2 waiting, 4 copied/);
     return "ok";
   } }
 export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));

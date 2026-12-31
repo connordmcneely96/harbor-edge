@@ -5604,7 +5604,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       await this.gardenUpdate(itemId, "approved", { spec: `specs/${specSlug}`, repo: saved.repo });
     }
     this.draftPairNote(itemId, "approved", approvedBy, d);
-    log.push(...(await this.outgoingDraft(itemId, voter, d)));
+    await this.outgoingDraft(itemId, voter, d); // 207: noted, nothing said
     await this.promote(itemId, log);
     if (!row.origin_space) await this.notebook("add", { items: [{ title: `Approved spec — ${d.title}`.slice(0, 200), content: renderSpec(d, saved.gate, saved.repo, { url: String(row.url), title: String(row.title) }, cell) }] }).catch(() => {});
     return "approved";
@@ -6804,19 +6804,19 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   lessonsLine(): string {
     return lessonsText(this.ctx.storage.sql);
   }
-  /** 207 part 2: the approved spec as text ready to copy, with "Automated by …" only for a person's tap. Never throws; [] when nothing to say. */
-  private async outgoingDraft(itemId: string, voter: string, d: unknown): Promise<string[]> {
+  /** 207 part 2: keeps the approved words and who approved them, for "copy draft <card>". Never throws and says nothing. */
+  private async outgoingDraft(itemId: string, voter: string, d: unknown): Promise<void> {
     try {
       const sql = this.ctx.storage.sql, row = sql.exec("SELECT origin_space FROM items WHERE id = ?", itemId).toArray()[0];
-      if (!row || row.origin_space) return []; // private: nothing is kept or shown
+      if (!row || row.origin_space) return; // private: nothing is kept or shown
       autoLabel.offerDraft(sql, itemId, d, trackerId(itemId), false);
       const person = await this.agentIds().then((a) => !a.has(voter), () => false); // can't tell: not a person
-      const names = await this.cached("members", () => this.harbor("GET", "/v1/members")).catch(() => null) as { members: { id: string; name?: string }[] } | null;
-      const name = names?.members.find((m) => m.id === voter)?.name ?? voter;
-      const w = autoLabel.approvedWords(autoLabel.approveDraft(sql, itemId, { name, person }, Date.now()));
-      return w ? [w] : [];
-    } catch { return []; }
+      const names = await this.cached("members", () => this.harbor("GET", "/v1/members")).catch(() => null) as { members: { id: string; displayName?: string }[] } | null;
+      const name = names?.members.find((m) => m.id === voter)?.displayName ?? ""; // no name on record: not checked, never an id in its place
+      autoLabel.checkedDraft(sql, itemId, { name, person });
+    } catch { /* the approval goes on */ }
   }
+  copyDraft(card: string): string { return autoLabel.copyDraft(this.ctx.storage.sql, card, Date.now()); }
   /** `@LLD Agent drafts`. */
   draftsLine(): string {
     return autoLabel.draftsText(this.ctx.storage.sql, Date.now());

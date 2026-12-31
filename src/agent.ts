@@ -32,6 +32,7 @@ import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
 import type { Env } from "./worker";
 import { BudgetError, extractJson, route, workersAI } from "./models";
+import { copyDraftCommand } from "./auto-label";
 import type { IntakeBrain } from "./intake";
 import { callTool, checkPlan, listGated, mcpIntent, mcpServers, tokenVar, type McpServer, toolErrorWords } from "./mcp";
 import { LISTING_START, approveTool, checkTool, gateFor, gateStates, gateStatus, switchTool, toolGateIntent, turnOff, type SwitchAnswer, type SwitchRequest } from "./tool-gate";
@@ -595,6 +596,8 @@ export class AgentBrain extends DurableObject<Env> {
       const dv = deliveryCommand(inv.trigger.body, selfName);
       if (dv) return void (await say(await intake.delivery({ kind: "ask", ask: dv, spaceId }).catch(() => "Could not read that. That is not the same as nothing found.")));
       if (/^drafts[.!?]?$/i.test(withoutSelf(inv.trigger.body, selfName).replace(/`/g, "").trim())) return void (await say(await intake.draftsLine())); // runway 207
+      const cd = copyDraftCommand(withoutSelf(inv.trigger.body, selfName));
+      if (cd) return void (await say(await intake.copyDraft(cd)));
       if (nightCheckIntent(withoutSelf(inv.trigger.body, selfName))) return void (await say(await intake.nightText("page"))); // runway 141
       const rc = repoCommand(inv.trigger.body, selfName);
       if (rc) {

@@ -266,7 +266,7 @@ describe("mayPost", () => {
 
 // ---------- part 2: keeping, approving, the weekly limit ----------
 import { DatabaseSync } from "node:sqlite";
-import { approveDraft, approvedWords, draftsText, offerDraft, rejectDraft, unlabelDraft, PER_WEEK, type Sql } from "../src/auto-label.ts";
+import { approveDraft, approvedWords, draftsText, offerDraft, rejectDraft, unlabelDraft, checkedDraft, copyDraft, copyDraftCommand, PER_WEEK, type Sql } from "../src/auto-label.ts";
 
 const mkSql = (): Sql => {
   const db = new DatabaseSync(":memory:");
@@ -283,7 +283,7 @@ describe("drafts: approve, limit, edit", () => {
     for (const person of [false, undefined as any, "yes" as any]) {
       assert.equal(approveDraft(s, "i1", { name: "Grok", person }, WED).result, "not-checked");
     }
-    assert.match(draftsText(s, WED), /1 waiting, 0 approved/);
+    assert.match(draftsText(s, WED), /1 waiting, 0 copied/);
     const ok = approveDraft(s, "i1", P, WED);
     assert.equal(ok.result, "approved");
     if (ok.result === "approved") assert.equal(ok.text.split("\n").at(-1), "Automated by Spec writer, checked by Connor");
@@ -306,7 +306,7 @@ describe("drafts: approve, limit, edit", () => {
     offerDraft(s, "i1", spec("1"), "H-1", false);
     approveDraft(s, "i1", P, WED);
     assert.equal(offerDraft(s, "i1", spec("1", "two"), "H-1", false), "edited");
-    assert.match(draftsText(s, WED), /1 waiting, 0 approved/);
+    assert.match(draftsText(s, WED), /1 waiting, 0 copied/);
     assert.equal(approveDraft(s, "i1", P, WED).result, "approved");
     assert.equal(unlabelDraft(s, "i1"), "unlabelled");
     assert.equal(unlabelDraft(s, "i1"), "none");
@@ -317,7 +317,7 @@ describe("drafts: approve, limit, edit", () => {
     offerDraft(s, "i1", spec("1"), "H-1", false);
     assert.equal(approveDraft(s, "i1", P, WED).result, "approved");
     assert.equal(approveDraft(s, "i1", P, WED).result, "already");
-    assert.match(draftsText(s, WED), /1 approved this week, 4 of 5 left/);
+    assert.match(draftsText(s, WED), /1 copied this week, 4 of 5 left/);
   });
 
   test("private, unreadable, rejected and odd names", () => {
@@ -353,4 +353,22 @@ describe("drafts: approve, limit, edit", () => {
     assert.equal(approveDraft(s, "z", P, mondayChicago - 1).result, "waits");
     assert.equal(approveDraft(s, "z", P, mondayChicago).result, "approved");
   });
+});
+
+describe("review: a spec's approval is noted, and the copy is asked for", () => {
+  test("nothing counts until someone copies, and the name is the one who approved", () => {
+    const s = mkSql();
+    for (let i = 1; i <= 7; i++) { offerDraft(s, `i${i}`, spec(String(i)), `H-AAAA0${i}`, false); assert.equal(checkedDraft(s, `i${i}`, P), "checked"); }
+    assert.match(draftsText(s, WED), /7 waiting, 0 copied this week, 5 of 5 left/); assert.match(draftsText(s, WED), /checked by Connor\. Say "copy draft H-AAAA07"/);
+    assert.match(copyDraft(s, "h-aaaa01", WED), /Automated by Spec writer, checked by Connor$/); assert.match(copyDraft(s, "H-AAAA01", WED), /Copied before/); assert.match(draftsText(s, WED), /1 copied this week/);
+    for (let i = 2; i <= 5; i++) copyDraft(s, `H-AAAA0${i}`, WED); assert.match(copyDraft(s, "H-AAAA06", WED), /waits: room again on 2027-01-04/); assert.match(copyDraft(s, "H-AAAA06", Date.UTC(2027, 0, 4, 12)), /checked by Connor$/);
+  });
+  test("an agent, a nameless tap, new words, a reject and a stranger's id give no text", () => {
+    const s = mkSql(); offerDraft(s, "i1", spec("1"), "H-AAAA01", false);
+    assert.equal(checkedDraft(s, "i1", { name: "Grok", person: false }), "not a person"); assert.equal(checkedDraft(s, "i1", { name: " ", person: true }), "not a person"); assert.match(copyDraft(s, "H-AAAA01", WED), /Not checked yet/);
+    checkedDraft(s, "i1", P); offerDraft(s, "i1", spec("1", "two"), "H-AAAA01", false); assert.match(copyDraft(s, "H-AAAA01", WED), /Not checked yet/);
+    checkedDraft(s, "i1", P); unlabelDraft(s, "i1"); assert.match(copyDraft(s, "H-AAAA01", WED), /Not checked yet/); rejectDraft(s, "i1"); assert.match(copyDraft(s, "H-AAAA01", WED), /No draft on record/); assert.match(copyDraft(s, "H-ZZZZZZ", WED), /No draft on record/);
+    const down: Sql = { exec: () => { throw new Error("down"); } }; assert.equal(checkedDraft(down, "i", P), "failed"); assert.match(copyDraft(down, "H-AAAA01", WED), /Could not read/);
+  });
+  test("only the exact words are the command", () => { assert.equal(copyDraftCommand("copy draft `H-7D6VKE`"), "H-7D6VKE"); for (const t of ["copy draft", "copy draft of the letter", "please copy draft H-7D6VKE and post it"]) assert.equal(copyDraftCommand(t), null, t); });
 });

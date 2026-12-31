@@ -228,8 +228,9 @@ export function mayPost(history: unknown, now: unknown, caps: unknown): MayPost 
 }
 
 // ---------- keeping them (runway 207, part 2) ----------
-// A spec draft is the one draft Harbor writes itself (src/draft-pairs.ts). Approving it by a person
-// gives the same text with the "Automated by" line, ready to copy. Harbor posts nothing by itself.
+// A spec draft is the one draft Harbor writes itself (src/draft-pairs.ts). A person's approval is noted on it.
+// Nothing is said then: most specs stay inside. "copy draft <card>" gives the same text with the "Automated by" line,
+// and that is what the weekly limit counts. Harbor posts nothing by itself.
 // Harbor's own table, made on first use inside the guarded calls below, so a failure here can never
 // stop an approval, a revise or the start of the Durable Object. Nothing in this section throws.
 import { specText, looksLikeKey } from "./draft-pairs";
@@ -270,7 +271,9 @@ export function unlabelDraft(sql: Sql, id: string): "unlabelled" | "none" | "fai
   try {
     tables(sql);
     const row = sql.exec("SELECT state FROM outgoing_drafts WHERE draft_id = ?", id).toArray()[0];
-    if (!row || row.state !== "approved") return "none";
+    if (!row) return "none";
+    if (row.state === "waiting") { sql.exec("UPDATE outgoing_drafts SET approver = NULL WHERE draft_id = ?", id); return "none"; } // no label yet, but the approval was for the old words
+    if (row.state !== "approved") return "none";
     sql.exec("UPDATE outgoing_drafts SET state = 'waiting', approver = NULL, approved_at = NULL, labelled = NULL WHERE draft_id = ?", id);
     return "unlabelled";
   } catch { return "failed"; }
@@ -303,6 +306,29 @@ export function approveDraft(sql: Sql, id: string, who: { name: string; person: 
   } catch { return { result: "failed" }; }
 }
 
+/** A person approved these words. Noted only: no label yet, and nothing counts against the week. */
+export function checkedDraft(sql: Sql, id: string, who: { name: string; person: boolean }): "checked" | "not a person" | "none" | "failed" {
+  try {
+    if (who.person !== true || !who.name.trim()) return "not a person";
+    tables(sql);
+    if (!sql.exec("SELECT 1 AS n FROM outgoing_drafts WHERE draft_id = ? AND state = 'waiting'", id).toArray().length) return "none";
+    sql.exec("UPDATE outgoing_drafts SET approver = ? WHERE draft_id = ? AND state = 'waiting'", who.name, id);
+    return "checked";
+  } catch { return "failed"; }
+}
+
+/** "copy draft <card>": the text to copy, with the name of the person who approved it. */
+export function copyDraft(sql: Sql, card: string, now: number): string {
+  try {
+    tables(sql);
+    const row = sql.exec("SELECT draft_id, state, approver FROM outgoing_drafts WHERE upper(card) = ?", card.toUpperCase()).toArray()[0];
+    if (!row || row.state === "rejected") return `📋 No draft on record for ${NAME(card)}. A private Space's drafts are not kept.`;
+    if (!row.approver) return approvedWords({ result: "not-checked", reason: "" });
+    return approvedWords(approveDraft(sql, String(row.draft_id), { name: String(row.approver), person: true }, now));
+  } catch { return approvedWords({ result: "failed" }); }
+}
+export const copyDraftCommand = (text: string): string | null => /^copy draft `?\[?([A-Za-z]-[A-Za-z0-9]{4,12})\]?`?[.!?]?$/i.exec(String(text ?? "").trim())?.[1]?.toUpperCase() ?? null;
+
 export function rejectDraft(sql: Sql, id: string): "rejected" | "none" | "failed" {
   try {
     tables(sql);
@@ -316,9 +342,9 @@ export function rejectDraft(sql: Sql, id: string): "rejected" | "none" | "failed
 export function approvedWords(a: Approved): string {
   switch (a.result) {
     case "approved": return `📋 Ready to copy (nothing is posted for you; ${a.left} of ${PER_WEEK} left this week):\n${a.text}`;
-    case "already": return `📋 Already approved. Ready to copy:\n${a.text}`;
+    case "already": return `📋 Copied before. The same words:\n${a.text}`;
     case "waits": return a.opensAt ? `⏳ The ${HELPER} has used ${a.used} of ${a.cap} this week, so this draft waits: room again on ${a.opensAt.slice(0, 10)} (Monday, Central time).` : `⏳ This draft waits: the weekly limit is ${a.cap}.`;
-    case "not-checked": return "📋 Not checked yet: a person has to tap approve for the label.";
+    case "not-checked": return "📋 Not checked yet: a person has to approve the card first.";
     case "none": return "";
     default: return "📋 Could not read the drafts just now, so the label was not added. Try again in a minute.";
   }
@@ -339,10 +365,10 @@ export function draftsText(sql: Sql, now: number): string {
     : "room: could not be worked out";
   const used = may.status === "unreadable" ? "?" : String(may.used);
   const waiting = rows.filter((r) => r.state === "waiting");
-  const out = [`📋 Drafts: ${waiting.length} waiting, ${used} approved this week, ${room}.`];
+  const out = [`📋 Drafts: ${waiting.length} waiting, ${used} copied this week, ${room}.`];
   if (!rows.length) return "📋 No drafts on record yet. Nothing is posted by Harbor; approved text is given to copy.";
-  for (const r of waiting.slice(0, 5)) out.push(`- waiting: ${NAME(String(r.card || r.draft_id))}`);
+  for (const r of waiting.slice(0, 5)) out.push(`- ${NAME(String(r.card || r.draft_id))}: ${r.approver ? `checked by ${NAME(String(r.approver))}. Say "copy draft ${NAME(String(r.card))}"` : "not checked yet"}`);
   if (waiting.length > 5) out.push(`- …and ${waiting.length - 5} more waiting`);
-  for (const r of rows.filter((x) => x.state === "approved").slice(0, 10 - out.length)) out.push(`- approved: ${NAME(String(r.card || r.draft_id))} by ${NAME(String(r.approver ?? ""))}`);
+  for (const r of rows.filter((x) => x.state === "approved").slice(0, 10 - out.length)) out.push(`- copied: ${NAME(String(r.card || r.draft_id))} by ${NAME(String(r.approver ?? ""))}`);
   return out.slice(0, 10).join("\n");
 }
