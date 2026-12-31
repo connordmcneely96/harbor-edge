@@ -125,3 +125,15 @@ export default { async test() {
   assert.match(reviewBrief(orderFrom("**Goal:** g"), [{ filename: "src/a.ts", patch: "+x" }]), /Goal: g/);
   assert.equal(plainWords("_a_ @b"), "a b");
 } };`));
+
+test("the waiting read and its one ring run in Cloudflare's own runtime", () => inWorkerd(`import assert from "node:assert/strict";
+import { readWaiting, ringOnce, waitingReply } from "./src/ticket-graph.ts";
+export default { async test() {
+  const get = async (p) => { if (p.includes("labels=train")) return [{ number: 1, state: "open", title: "a", body: "Depends on: o/other#2, #3", labels: [{ name: "train" }] }]; if (p.endsWith("/issues/3")) throw new Error("GitHub GET → 502"); return { number: 2, state: "open" }; };
+  const r = await readWaiting(get, ["o/harbor-edge", "o/other"]);
+  assert.match(waitingReply(r), /^harbor-edge#1 a: Could not read #3/);
+  const m = new Map(), store = { get: async (k) => m.get(k), put: async (k, v) => { m.set(k, v); } }, rung = [], memo = {};
+  await Promise.all([ringOnce(memo, store, ["x: #1"], async (b) => { rung.push(b); }), ringOnce(memo, store, ["x: #1"], async (b) => { rung.push(b); })]);
+  assert.deepEqual(rung, ["x: #1"]);
+  assert.deepEqual((await readWaiting(async () => { throw new Error("down"); }, ["o/a"])).blind, ["o/a"]);
+} };`));
