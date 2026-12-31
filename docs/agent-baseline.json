@@ -1,0 +1,68 @@
+{
+  "name": "Agent Baseline",
+  "version": "1.0-draft",
+  "source": "https://github.com/agentbaseline/agentbaseline/blob/10521d56088e1f3b0b4a91603c2c0e07d7250822/whitepaper/controls.yaml",
+  "readAt": "2026-12-31",
+  "licence": "controls.yaml is Apache-2.0 and the paper is CC BY 4.0 (LICENSE-schemas and LICENSE, read at the source at that commit).",
+  "credit": "Control numbers and outcomes from Agent Baseline by Docker, Snyk and Keycard. The names here are Harbor's own words, not theirs. A draft: numbers can still change before v1.0.",
+  "questions": [
+    {
+      "ask": "What is running, and what can it do?",
+      "outcomes": [
+        "Discover",
+        "Constrain"
+      ]
+    },
+    {
+      "ask": "Is it inside its limits?",
+      "outcomes": [
+        "Authorize",
+        "Validate"
+      ]
+    },
+    {
+      "ask": "Can we prove it, and stop it?",
+      "outcomes": [
+        "Observe",
+        "Respond"
+      ]
+    }
+  ],
+  "controls": [
+    {"id": "DIS-01", "outcome": "Discover", "name": "A list of every agent, each with a fixed ID"},
+    {"id": "DIS-02", "outcome": "Discover", "name": "Each agent has an owner, a purpose and a risk level"},
+    {"id": "DIS-03", "outcome": "Discover", "name": "Status, exceptions with an end date, and old versions are kept"},
+    {"id": "DIS-04", "outcome": "Discover", "name": "A list of every model, skill, plugin and tool server in use"},
+    {"id": "DIS-05", "outcome": "Discover", "name": "Which agent uses which parts, so a bad part shows who is hit"},
+    {"id": "DIS-06", "outcome": "Discover", "name": "What each agent can really reach, with which keys"},
+    {"id": "DIS-07", "outcome": "Discover", "name": "The lists are checked against what is really running"},
+    {"id": "CON-01", "outcome": "Constrain", "name": "Nothing goes live unless it is listed, approved and tested"},
+    {"id": "CON-02", "outcome": "Constrain", "name": "Dangerous mixes of abilities are found and split"},
+    {"id": "CON-03", "outcome": "Constrain", "name": "Agent code runs in a closed box with only what it needs"},
+    {"id": "CON-04", "outcome": "Constrain", "name": "Limits come from named, versioned profiles per use"},
+    {"id": "AUT-01", "outcome": "Authorize", "name": "Every action that matters names the agent, the person behind it, the task and the time"},
+    {"id": "AUT-02", "outcome": "Authorize", "name": "What is allowed depends on the task, the target and the time"},
+    {"id": "AUT-03", "outcome": "Authorize", "name": "A helper agent never gets more rights than the one that called it"},
+    {"id": "AUT-04", "outcome": "Authorize", "name": "Short-lived keys, kept out of the model's sight"},
+    {"id": "AUT-05", "outcome": "Authorize", "name": "Big actions need a yes from someone other than the agent"},
+    {"id": "AUT-06", "outcome": "Authorize", "name": "When something can't be checked, the answer is no"},
+    {"id": "AUT-07", "outcome": "Authorize", "name": "Risky actions ask the person to prove it is them again"},
+    {"id": "AUT-08", "outcome": "Authorize", "name": "Extra rights are asked for, given for a short time and recorded"},
+    {"id": "AUT-09", "outcome": "Authorize", "name": "A stolen key alone is not enough to act"},
+    {"id": "OBS-01", "outcome": "Observe", "name": "A record of who asked, which agent, which tool, what was done and how it ended"},
+    {"id": "OBS-02", "outcome": "Observe", "name": "One run ID ties all of it together"},
+    {"id": "OBS-03", "outcome": "Observe", "name": "Odd changes in behaviour or cost are noticed"},
+    {"id": "OBS-04", "outcome": "Observe", "name": "Allowed but harmful actions are noticed, like a key in a commit"},
+    {"id": "OBS-05", "outcome": "Observe", "name": "Every result can be traced back to what was wanted"},
+    {"id": "OBS-06", "outcome": "Observe", "name": "Records are complete, protected and kept for a set time"},
+    {"id": "VAL-01", "outcome": "Validate", "name": "Each agent is attacked in tests, and again after a change"},
+    {"id": "VAL-02", "outcome": "Validate", "name": "Our own agent parts are security tested per version"},
+    {"id": "VAL-03", "outcome": "Validate", "name": "What agents make is tested like what people make"},
+    {"id": "VAL-04", "outcome": "Validate", "name": "Results are checked afterwards, and before when it can't be undone"},
+    {"id": "RES-01", "outcome": "Respond", "name": "An agent can be stopped at once and its keys taken away"},
+    {"id": "RES-02", "outcome": "Respond", "name": "A bad version or part can be blocked"},
+    {"id": "RES-03", "outcome": "Respond", "name": "Proof is kept and what was hit can be listed"},
+    {"id": "RES-04", "outcome": "Respond", "name": "It fails safely, and important work has a way without agents"},
+    {"id": "RES-05", "outcome": "Respond", "name": "A part that changes after approval is blocked"}
+  ]
+}

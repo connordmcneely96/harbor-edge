@@ -40,6 +40,7 @@ import { quizCommand } from "./knowledge-quiz";
 import { appSend, orbitMcpUrl, type AppsEnv, missingFor } from "./apps";
 import { intakeOf } from "./tenant";
 import { guarded, isBreakerOpen, mcpName, modelName } from "./breaker-use";
+import { parseSpaceCommand, type SpaceCmd } from "./space-context";
 
 const INSTANCE = "harbor-primary";
 const THREAD_WINDOW = 40;
@@ -105,9 +106,26 @@ export function rulesCommand(body: string, selfName = ""): { decline: string | n
   return m ? { decline: /\s(?:decline|no)\b/i.test(m[0]) ? (m[1] ?? "") : null } : null;
 }
 
+/** "@LLD Agent remember here: …", "what do you know here", "forget n3" (runway 20, part 2). The Space is the message's own, never a word in it. */
+export function spaceCommand(body: string, selfName = ""): SpaceCmd | null {
+  return parseSpaceCommand(withoutSelf(body, selfName));
+}
+
 /** "@LLD Agent my list" (runway 181, part 2): the one list of what waits for a person. Only reads, so an agent may ask too. */
 export function listCommand(body: string, selfName = ""): boolean {
   return /^my (?:waiting )?list[.!?]?$/i.test(withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "));
+}
+
+/** "@LLD Agent may I <action> on <target>: <why>" (runway 21, part 2): an agent asks before it does something big. */
+export function askCommand(body: string, selfName = ""): { action: string; target: string; why: string } | null {
+  const m = /^(?:may|can) i (.{1,80}?) on (.{1,600}?)\s*:\s*(.*)$/is.exec(withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "));
+  return m ? { action: m[1]!.trim(), target: m[2]!.trim(), why: m[3]!.trim() } : null;
+}
+
+/** "@LLD Agent plan: <request>" / "start plan <id>" / "stop plan <id>" / "plans" (runway 23, part 2). */
+export function foremanCommand(body: string, selfName = ""): { op: "plan"; request: string } | { op: "start" | "stop"; id: string } | { op: "plans" } | null {
+  const t = withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "), m = /^(start|stop) plan ([a-z0-9]{1,12})[.!?]?$/i.exec(t), r = /^plan\s*:\s*(.*)$/i.exec(t);
+  return m ? { op: m[1]!.toLowerCase() as "start" | "stop", id: m[2]!.toLowerCase() } : /^plans[.!?]?$/i.test(t) ? { op: "plans" } : r ? { op: "plan", request: r[1]! } : null;
 }
 
 /** "@LLD Agent target 1a2b3c4d…9f8e7d harbor-edge" → a repo command. IDs keep their "…". */
@@ -419,6 +437,8 @@ export class AgentBrain extends DurableObject<Env> {
       // 1) A composer pick (Action / Build in) wins: mention, pick, send — nothing typed.
       const action = typeof inv.options?.action === "string" ? (inv.options.action as ActionId) : "chat";
       const pickedRepo = typeof inv.options?.repo === "string" && inv.options.repo !== "default" ? inv.options.repo : undefined;
+      const sc = action === "chat" ? spaceCommand(inv.trigger.body, selfName) : null;
+      if (sc) { await this.loadNames(); return void (await say(await intake.spaceNotes({ op: "command", cmd: sc, spaceId, authorId: inv.trigger.authorId, agent: this.agents.has(inv.trigger.authorId) }).then((r) => ("text" in r ? r.text : "I could not use notes here."), () => "The notes store could not be reached. Nothing was kept or changed."))); }
       // Saving links (🔖 composer pick, "save this") and the personal share-button link.
       const cap = captureIntent(inv.trigger.body, selfName);
       if (action === "save" || cap) {
@@ -467,6 +487,9 @@ export class AgentBrain extends DurableObject<Env> {
         const cr = await intake.charterReply(inv.trigger.body.replace(/^\s*\[@[^\]]+\]\(#member:[^)]+\)[ \t]*/, ""), spaceId, threadRootId, selfName);
         if (cr !== null) return void (await say(cr));
       }
+      // Runway 23, part 2: the foreman's plans. Before the rest: a plan's words may say "build" or "approve", and those are never orders.
+      const fm = action === "chat" ? foremanCommand(inv.trigger.body, selfName) : null;
+      if (fm) { await this.loadNames(); return void (await say(await intake.foremanCommand(fm, spaceId, threadRootId, { id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "someone", agent: this.agents.has(inv.trigger.authorId) }))); }
       // People decide. An agent can mention this agent too (Grok and Gemini, 22 Dec), so its words never approve or start anything.
       if (decides(action, inv.trigger.body, selfName)) {
         await this.loadNames();
@@ -536,6 +559,8 @@ export class AgentBrain extends DurableObject<Env> {
       const ea = everyappCommand(inv.trigger.body, selfName);
       if (ea) return void (await say(ea));
       if (listCommand(inv.trigger.body, selfName)) { await this.loadNames(); return void (await say(await intake.myList({ id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "someone", agent: this.agents.has(inv.trigger.authorId) }).catch(() => "Could not read the list. That is not the same as nothing waiting."))); }
+      const ak = askCommand(inv.trigger.body, selfName); // runway 21, part 2
+      if (ak) { await this.loadNames(); return void (await say(await intake.bigAsk({ id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "", agent: this.agents.has(inv.trigger.authorId) }, ak, spaceId, threadRootId).catch(() => "Could not record that request. That is not the same as a no. Ask again later."))); }
       if (waitingCommand(inv.trigger.body, selfName)) return void (await say((await intake.waitingNow()).text));
       const rl = rulesCommand(inv.trigger.body, selfName); // runway 127, part 2
       if (rl) return void (await say(rl.decline !== null && !this.mayResume(inv.trigger.authorId, this.names.get(inv.trigger.authorId) ?? "someone") ? `Only ${this.env.HARBOR_ADMINS} can turn a proposal down.` : await intake.rulesNow(rl.decline)));
@@ -594,6 +619,7 @@ export class AgentBrain extends DurableObject<Env> {
       }
 
       await this.report(inv.id, { state: "working", activity: "Thinking" });
+      const sn = await intake.spaceNotes({ op: "context", spaceId, authorId: inv.trigger.authorId, agent: this.agents.has(inv.trigger.authorId) }).catch(() => null); // never stops the answer
       const system = [
         `You are ${me.displayName}, an AI teammate in a shared workspace (Rowboat Spaces) used by a small team building a product MVP.`,
         `You are replying in a thread in "${inv.where.spaceName}". Messages from people are prefixed with their name.`,
@@ -604,9 +630,12 @@ export class AgentBrain extends DurableObject<Env> {
         "So never say you did, started, moved, filed, updated, scheduled, prioritised or will do anything, and never report a status (in progress, active, assigned) that isn't written in the thread by Harbor itself.",
         "If someone asks for an action, tell them the words that do it, in a card's thread: \"build this in <repo>\", \"build this in both\", \"build it now\", \"approve\", \"approve both\", \"revise: <notes>\", \"skip this\"; anywhere: \"status\", \"run intake\", \"pause\", \"resume\".",
         "Don't write @mentions of people; just use their names.",
-      ].join("\n");
+      ].join("\n") + (sn && "block" in sn && sn.block ? `\n${sn.block}` : "");
 
-      const reply = (await this.complete(system, history)).trim() || "I couldn't come up with a reply to that.";
+      let reply = (await this.complete(system, history)).trim() || "I couldn't come up with a reply to that.";
+      const gd = await intake.spaceNotes({ op: "check", spaceId, answer: reply }).catch(() => null); // leak check: a leak is not posted
+      if (gd && "hold" in gd) reply = gd.hold;
+      else if (sn && "note" in sn && sn.note) reply += `\n\n_${sn.note}_`;
       await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, {
         threadRoot: threadRootId,
         body: reply.slice(0, 60_000),
