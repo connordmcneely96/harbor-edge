@@ -66,6 +66,8 @@ import { buildStandup, centralDateLabel, centralDay, centralHour, inClaimOrder, 
 import { drain, enqueue, enqueueMerge, ensureInbox, openCount, prune, step, timerKey, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
 import { usageWeek } from "./usage-week";
+import { bookFrom, callNote, costReport, recordCall, type CallNote, type CostAsk } from "./cost-split"; // runway 158, part 2
+import { PRICES as MODEL_PRICES } from "./models";
 import { addRecord as addHookRecord, hookLine, type HookRecord } from "./tool-hook";
 import { agentOfPull, attemptsFor, closedIssues, creditAttempt, engineOfIssues, ensureAttempts, handoffRecord, privateTask, recordAttempt } from "./attempts";
 import { agentTime, agentTimeLine, agentTimeText } from "./usage-tips";
@@ -1502,7 +1504,7 @@ export class IntakeBrain extends DurableObject<Env> {
       read.insights.length ? `Insights:\n${read.insights.map((x) => `- ${x}`).join("\n")}` : "",
     ].filter(Boolean).join("\n");
     const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You return strict JSON. /no_think" }, { role: "user", content: prompt }], 1500));
-    this.spendRecord(r.agent, out.usd);
+    this.spendRecord(r.agent, out.usd, callNote(out, c.id, c.privateSpace));
     this.watchModel(r, prompt, out.usd, !!c.privateSpace);
     this.traceEvent(c.id, "model", `${r.task}/${r.agent}`, encodeRunModel({ asked: r.model }));
     const card = { ...extractJson<Partial<Card>>(out.text), summary: read.summary, insights: read.insights } as Card;
@@ -1576,7 +1578,7 @@ export class IntakeBrain extends DurableObject<Env> {
       call: async () => {
         await this.spendCheck(r.agent);
         const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You return strict JSON. /no_think" }, { role: "user", content: user }], 700));
-        this.spendRecord(r.agent, out.usd);
+        this.spendRecord(r.agent, out.usd, callNote(out, c.id, c.privateSpace));
         this.watchModel(r, user, out.usd, !!c.privateSpace);
         this.traceEvent(c.id, "model", `${r.task}/${r.agent}`, encodeRunModel({ asked: r.model }));
         const j = extractJson<{ summary?: string; insights?: string[] }>(out.text); // throws on a cut-off or non-JSON reply: not kept
@@ -1609,8 +1611,9 @@ export class IntakeBrain extends DurableObject<Env> {
     if (used >= cap) throw new BudgetError(`the ${agent} agent's weekly model budget ($${cap.toFixed(2)}) is used up`);
   }
 
-  spendRecord(agent: Agent, usd: number): void {
+  spendRecord(agent: Agent, usd: number, call?: CallNote): void {
     countCall(this.ctx.storage.sql, Date.now()); // runway 71: never throws
+    if (call) recordCall(this.ctx.storage.sql, agent, call); // runway 158: counts only; never throws, so it cannot stop the spend row below
     this.ctx.storage.sql.exec(
       "INSERT INTO spend (week, agent, usd, calls) VALUES (?, ?, ?, 1) ON CONFLICT(week, agent) DO UPDATE SET usd = usd + excluded.usd, calls = calls + 1",
       isoWeek(), agent, usd,
@@ -1843,7 +1846,7 @@ export class IntakeBrain extends DurableObject<Env> {
       { role: "system", content: "You return strict JSON. /no_think" },
       { role: "user", content: `${prompt}\n\nReply with ONE JSON object matching this JSON schema, and nothing else:\n${JSON.stringify(SPRINT_SCHEMA)}` },
     ], 6000));
-    this.spendRecord(r.agent, out.usd);
+    this.spendRecord(r.agent, out.usd, callNote(out));
     this.watchModel(r, prompt, out.usd, false);
     type Story = { title: string; lane: Lane; moscow: "Must" | "Should" | "Could"; user_story: string; acceptance_criteria: string[]; required_evidence: string[]; data_contracts: string; node_ids: string[]; reuse: string; effort: Effort };
     const parsed = extractJson<{ goal?: string; summary?: string; delta_matrix?: { source: string; pattern: string; subsystem: string; complexity: string; synergy: number }[]; stories?: Partial<Story>[] }>(out.text);
@@ -7039,6 +7042,11 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       try { tries = sql.exec("SELECT repo, issue, agent, at, outcome FROM attempts WHERE at >= ?", now - 7 * 86_400_000).toArray().filter((t) => !privateTask(sql, String(t.repo), Number(t.issue))).map((t) => ({ agent: String(t.agent), at: Number(t.at), outcome: String(t.outcome) })); } catch { tries = null; }
       return (short ? agentTimeLine : agentTimeText)(agentTime({ runs, tries, known: [...new Set(AGENT_RECORDS.map((r) => r.engine)), "antigravity"], now }));
     } catch { return "Could not read Harbor's record of runs and tries. That is not the same as none."; }
+  }
+
+  /** Runway 158, part 2: `cost this week` / `cost of <card>`. Never throws; a private card is told only in its own Space. */
+  costReply(ask: CostAsk, spaceId?: string | null): string {
+    try { return costReport(this.ctx.storage.sql, ask, bookFrom(MODEL_PRICES), { spaceId: spaceId ?? null }); } catch { return "Could not read the cost record. That is not the same as nothing found."; }
   }
 
   /** Runway 141: the night check from Harbor's own tables. Never throws; private work is never named. */

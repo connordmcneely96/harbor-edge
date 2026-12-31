@@ -1,6 +1,8 @@
 // What a run cost, split into its parts (runway 158, part 1, #420).
-// Pure code: no network, no model, no storage, no clock read.
+// Pure code: no network, no model, no clock read. The ledger below reads and writes only the SQL handed to it.
 // The caller passes prices and dates in.
+
+import { privateTask } from "./attempts";
 
 export const PART_NAMES = ["freshInput", "cachedInput", "output", "helpers"] as const;
 export type CostPartName = (typeof PART_NAMES)[number];
@@ -408,4 +410,186 @@ export function splitText(split: CostSplit | null | undefined): string {
     }
   }
   return lines.slice(0, 5).join("\n");
+}
+
+// ── The ledger (runway 158, part 2) ──────────────────────────────────────────
+// One row per model call Harbor's own agents make. Counts only: no prompt, no answer, no title. Every value is a
+// number or a pick from a fixed list; a card id and a model name must match a strict pattern or they are dropped.
+// A count nobody reported is NULL ("not on record"), never 0. Kept 30 days. Everything here is best-effort: a failure
+// returns false / a plain sentence and never reaches the message, build or post that sits beside it.
+
+export interface CostSql {
+  exec(query: string, ...bindings: unknown[]): { toArray(): Record<string, unknown>[] };
+}
+/** What a call leaves behind. Counts as the provider reported them; null = not reported. */
+export interface CallNote {
+  model?: string | null;
+  tokensIn?: number | null;
+  tokensOut?: number | null;
+  cachedIn?: number | null;
+  card?: string | null;
+  /** Set when the call worked on a private Space's card: its cost is told only in that Space. */
+  space?: string | null;
+}
+export const COST_AGENTS = ["intake", "sprint", "spec", "lld"] as const;
+export const COST_KEEP_MS = 30 * 86_400_000;
+export const WEEK_MS = 7 * 86_400_000;
+/** Builds on these plans have no dollar figure on record. */
+export const PLAN_ENGINES = ["claude", "grok", "gemini", "antigravity"] as const;
+export const PLAN_WORDS = "on a plan, no price on record";
+/** When the Workers AI prices in `models.ts` were read (its comment: Cloudflare pricing page, Oct 2026). */
+export const PRICE_DATE = "Oct 2026";
+const LINES_MAX = 12;
+
+const MODEL_RE = /^[A-Za-z0-9@._:/-]{1,80}$/;
+const CARD_RE = /^[A-Za-z0-9._#/-]{1,64}$/;
+const SPACE_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** Plain, serialisable note of a call, from a reply that carries token counts. Holds no text. */
+export function callNote(done: { model?: unknown; tokensIn?: unknown; tokensOut?: unknown; cachedIn?: unknown } | null | undefined, card?: string | null, space?: string | null): CallNote {
+  const n = (v: unknown): number | null => (typeof v === "number" ? readTokens(v) : null);
+  return { model: typeof done?.model === "string" ? done.model : null, tokensIn: n(done?.tokensIn), tokensOut: n(done?.tokensOut), cachedIn: n(done?.cachedIn), card: card ?? null, space: space ?? null };
+}
+
+/** The price book for Workers AI: [input, output] per million. Cached input is priced as fresh (no discount is on record). */
+export function bookFrom(prices: Record<string, [number, number]>, date = PRICE_DATE): PriceBook {
+  const models: Record<string, ModelPrice> = {};
+  for (const k of Object.keys(prices)) {
+    const [i, o] = prices[k];
+    models[k] = { freshInputPerMillion: i, cachedInputPerMillion: i, outputPerMillion: o };
+  }
+  return { date, models };
+}
+
+export function ensureCostLedger(sql: CostSql): void {
+  sql.exec("CREATE TABLE IF NOT EXISTS cost_calls (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, agent TEXT NOT NULL, model TEXT, card TEXT, fresh INTEGER, reused INTEGER, output INTEGER, space TEXT)");
+  sql.exec("CREATE INDEX IF NOT EXISTS cost_calls_at ON cost_calls (at)");
+}
+
+/** Write one row. Returns false (and writes nothing) when it cannot; never throws. */
+export function recordCall(sql: CostSql, agent: string, note: CallNote | null | undefined, now = Date.now()): boolean {
+  try {
+    if (!Number.isFinite(now) || !isRecord(note ?? null)) return false;
+    const a = (COST_AGENTS as readonly string[]).includes(agent) ? agent : "other";
+    const model = typeof note!.model === "string" && MODEL_RE.test(note!.model) ? note!.model : null;
+    const card = typeof note!.card === "string" && CARD_RE.test(note!.card) ? note!.card.toLowerCase() : null;
+    const space = typeof note!.space === "string" && SPACE_RE.test(note!.space) ? note!.space : note!.space ? "unreadable" : null; // a space we cannot name still keeps the row private
+    const tin = typeof note!.tokensIn === "number" ? readTokens(note!.tokensIn) : null;
+    const out = typeof note!.tokensOut === "number" ? readTokens(note!.tokensOut) : null;
+    let reused = typeof note!.cachedIn === "number" ? readTokens(note!.cachedIn) : null;
+    if (tin !== null && reused !== null && reused > tin) reused = null; // a reuse count bigger than the input is not a count we can trust
+    const fresh = tin === null ? null : tin - (reused ?? 0); // reuse unknown: all input shows as fresh, and the reused line says "not on record"
+    ensureCostLedger(sql);
+    sql.exec("INSERT INTO cost_calls (at, agent, model, card, fresh, reused, output, space) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", Math.floor(now), a, model, card, fresh, reused, out, space);
+    sql.exec("DELETE FROM cost_calls WHERE at < ?", now - COST_KEEP_MS);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export type CostAsk = { kind: "week" } | { kind: "card"; target: string };
+
+/** "cost this week" / "cost of <card>" / "cost of repo#12", after the agent's name is dropped. Anything else: null. */
+export function costCommand(text: string): CostAsk | null {
+  const t = String(text ?? "").replace(/`/g, " ").trim().replace(/\s+/g, " ").replace(/[.!?]+$/, "");
+  if (/^cost (?:of )?this week$/i.test(t)) return { kind: "week" };
+  const m = /^cost of \[?([A-Za-z0-9._#/-]{1,64})\]?(?:#(\d{1,7}))?$/i.exec(t);
+  if (!m) return null;
+  const target = (m[2] ? `${m[1]}#${m[2]}` : m[1]).toLowerCase();
+  return /^this week$/i.test(target) ? { kind: "week" } : { kind: "card", target };
+}
+
+interface Row { agent: string; model: string | null; card: string | null; fresh: number | null; reused: number | null; output: number | null; space: string | null }
+
+function mergeSplits(name: string, splits: CostSplit[]): CostSplit {
+  const parts: CostPart[] = PART_NAMES.map((part) => {
+    const ps = splits.map((s) => s.parts.find((p) => p.part === part)!).filter((p) => p.tokens !== null);
+    if (!ps.length) return { part, label: PART_LABELS[part], tokens: null, cents: null, dollars: null, status: "not on record" as const };
+    const priced = ps.filter((p) => p.cents !== null);
+    const cents = priced.length ? priced.reduce((n, p) => n + (p.cents as number), 0) : null;
+    const unknown = ps.some((p) => p.status === "price not known");
+    return { part, label: PART_LABELS[part], tokens: ps.reduce((n, p) => n + (p.tokens as number), 0), cents, dollars: cents === null ? null : cents / 100, status: unknown ? ("price not known" as const) : ("ok" as const) };
+  });
+  const priced = parts.filter((p) => p.cents !== null);
+  const totalCents = priced.length ? priced.reduce((n, p) => n + (p.cents as number), 0) : null;
+  const incomplete = splits.some((s) => s.incomplete);
+  return {
+    status: "ok", runName: name, priceDate: splits.find((s) => s.priceDate)?.priceDate ?? null, parts, totalCents,
+    totalDollars: totalCents === null ? null : totalCents / 100, incomplete,
+    unknownModels: [...new Set(splits.flatMap((s) => s.unknownModels))].sort(), helpersCounted: 0,
+    totalText: totalCents === null ? "price not known" : (incomplete ? "at least " : "") + money(totalCents),
+  };
+}
+
+/** The reply for either command, at most 12 lines. Never throws; "could not read" is not "nothing found". */
+export function costReport(sql: CostSql, ask: CostAsk, book: PriceBook, ctx: { now?: number; spaceId?: string | null } = {}): string {
+  try {
+    const now = Number.isFinite(ctx.now) ? (ctx.now as number) : Date.now();
+    const space = ctx.spaceId ?? null;
+    const week = ask.kind === "week";
+    const target = ask.kind === "card" ? ask.target : "";
+    const label = week ? "this week" : cleanName(target, "that card");
+    ensureCostLedger(sql);
+    const all = sql.exec("SELECT agent, model, card, fresh, reused, output, space FROM cost_calls WHERE at >= ? AND at <= ?" + (week ? "" : " AND card = ?"), ...(week ? [now - WEEK_MS, now] : [now - COST_KEEP_MS, now, target])).toArray() as unknown as Row[];
+    const hidden = all.filter((r) => r.space && (week || r.space !== space)).length;
+    const rows = all.filter((r) => !r.space || (!week && r.space === space));
+    const lines: string[] = [];
+    // Builds on a plan: no price on record, never $0. From the attempt log, counts and agent names only.
+    const plan = planBuilds(sql, ask, now);
+    if (!rows.length) {
+      if (hidden && week && !plan.lines.length) return "Cost this week: nothing found outside private Spaces, which are left out.";
+      if (hidden && !plan.lines.length) return `Cost of ${label}: not shown here. It belongs to a private Space; ask in that Space.`;
+      if (!plan.lines.length) return `Cost of ${label}: nothing found. No model call on record${week ? " this week" : ""}.`;
+      return [`Cost of ${label}:`, ...plan.lines, ...(hidden ? ["Private Spaces are left out."] : [])].slice(0, LINES_MAX).join("\n");
+    }
+    const byModel = new Map<string, Row[]>();
+    for (const r of rows) { const k = r.model ?? ""; byModel.set(k, [...(byModel.get(k) ?? []), r]); }
+    const splits = [...byModel.entries()].map(([model, rs]) => {
+      const sum = (f: (r: Row) => number | null): number | undefined => { const v = rs.map(f).filter((x): x is number => x !== null); return v.length ? v.reduce((a, b) => a + b, 0) : undefined; };
+      return splitCost({ name: label, ...(model ? { model } : {}), freshInputTokens: sum((r) => r.fresh), cachedInputTokens: sum((r) => r.reused), outputTokens: sum((r) => r.output) }, book);
+    });
+    const merged = mergeSplits(label, splits);
+    const calls = rows.length;
+    const noCounts = rows.filter((r) => r.fresh === null && r.output === null).length;
+    const noReuse = rows.filter((r) => r.fresh !== null && r.reused === null).length;
+    if (merged.parts.every((p) => p.status === "not on record")) {
+      lines.push(`Cost of ${label}: not on record. ${calls} call${calls === 1 ? "" : "s"}, none with a token count.`);
+    } else {
+      lines.push(...splitText(merged).split("\n"));
+      lines[0] = "Cost of " + lines[0];
+      const re = merged.parts.find((p) => p.part === "cachedInput")!;
+      if (re.tokens === null) lines.push("Reused input: not on record");
+      else if (noReuse) lines.push(`Reused input: not on record for ${noReuse} of ${calls} calls`);
+      if (noCounts && noCounts < calls) lines.push(`${noCounts} of ${calls} calls had no token count.`);
+      lines.push(`${calls} call${calls === 1 ? "" : "s"}, by ${[...new Set(rows.map((r) => r.agent))].sort().join(", ")}.`);
+    }
+    lines.push(...plan.lines);
+    if (hidden) lines.push("Private Spaces are left out.");
+    return lines.slice(0, LINES_MAX).join("\n");
+  } catch {
+    return "Could not read the cost record. That is not the same as nothing found.";
+  }
+}
+
+function planBuilds(sql: CostSql, ask: CostAsk, now: number): { lines: string[] } {
+  try {
+    let rows: Record<string, unknown>[];
+    if (!sql.exec("SELECT 1 AS n FROM sqlite_master WHERE type = 'table' AND name = 'attempts'").toArray().length) return { lines: [] }; // no table yet = no build on record, which is not a failed read
+    if (ask.kind === "week") {
+      rows = sql.exec("SELECT repo, issue, agent FROM attempts WHERE at >= ? AND at <= ?", now - WEEK_MS, now).toArray();
+    } else {
+      const m = /^(.*)#(\d{1,7})$/.exec(ask.target);
+      if (!m) return { lines: [] };
+      rows = sql.exec("SELECT repo, issue, agent FROM attempts WHERE issue = ?", Number(m[2])).toArray().filter((r) => !m[1] || String(r.repo).toLowerCase().split("/").pop() === m[1] || String(r.repo).toLowerCase() === m[1]);
+    }
+    if (!rows.length) return { lines: [] };
+    rows = rows.filter((r) => !privateTask(sql, String(r.repo), Number(r.issue))); // a private task's build is never counted here
+    const by = new Map<string, number>();
+    for (const r of rows) { const a = String(r.agent ?? "").toLowerCase().replace(/[^a-z0-9_-]+/g, "").slice(0, 24); if ((PLAN_ENGINES as readonly string[]).includes(a)) by.set(a, (by.get(a) ?? 0) + 1); }
+    if (!by.size) return { lines: [] };
+    return { lines: [`Builds: ${[...by.entries()].sort((x, y) => y[1] - x[1] || x[0].localeCompare(y[0])).map(([a, n]) => `${a} ${n}`).join(", ")}: ${PLAN_WORDS}`] };
+  } catch {
+    return { lines: ["Builds: could not read the attempt record. That is not the same as none."] };
+  }
 }
