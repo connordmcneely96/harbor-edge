@@ -7942,6 +7942,7 @@ import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Qui
 import { costsOf, qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
 import { KEY_FIX, ensureOutbox, keyRefused, logWrite, once, outboxLine, outcomeOf, unsettled } from "./outbox";
 import { claimLine, forJudging } from "./claims";
+import { cardLine, compact, scan, weekLine } from "./manual-work";
 import { redText, whyRed, type Job, type Why } from "./red";
 import { failedCheck, parseTrustCommand, trustCommand, trustLadder, trustRows, type TeamMember, type TrustRow } from "./trust";
 import { answeredText, fixComment, strayed, lookFirst, notesProblem, type FixNote } from "./fix";
@@ -9452,6 +9453,7 @@ export class IntakeBrain extends DurableObject<Env> {
         originLine(this.ctx.storage.sql.exec("SELECT task FROM items WHERE id = ?", c.id).toArray()[0]?.task),
         plantedLine(c.title, c.text) || (c.hidden ? PLANTED_LINE : ""), // #272: one line when the source gives orders to bots
         claimLine(c), // #271
+        await this.manualLine(c), // 210: one line when the post describes hand work
         "",
         card.summary,
         card.insights.length ? "\n" + card.insights.map((i) => `- ${i}`).join("\n") : "",
@@ -11120,7 +11122,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const got = await this.recentPulls(3), rows = got && (got.flatMap(([, r]) => r) as PullRow[]);
       // Sunday evening in Texas is already Monday, a new week, in UTC: the spend is the week that just ended.
       const s = this.ctx.storage.sql.exec("SELECT COALESCE(SUM(usd), 0) AS usd, COALESCE(SUM(calls), 0) AS calls FROM spend WHERE week = ?", isoWeek(new Date(Date.now() - 86_400_000))).toArray()[0], spent = { usd: Number(s?.usd ?? 0), calls: Number(s?.calls ?? 0) };
-      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: weekMessage(this.quality(rows, 7), this.quality(rows, 7, 7), spent), actingMode: "direct" }).catch((err) => this.maybeSaid(key, week, err));
+      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: weekMessage(this.quality(rows, 7), this.quality(rows, 7, 7), spent) + (await this.manualWeek()), actingMode: "direct" }).catch((err) => this.maybeSaid(key, week, err));
       await this.ctx.storage.put(key, week);
       log.push("weekly: posted the week in numbers");
     } finally { this.proposing.delete("n" + week); }
@@ -14330,6 +14332,23 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   /** `@LLD Agent lessons`. */
   lessonsLine(): string {
     return lessonsText(this.ctx.storage.sql);
+  }
+  /** 210 part 2: hand-work line for a card, from the text already read. Never throws; "" when none, private or unread. Kept per item, so a repeat or a restart counts once. */
+  private async manualLine(c: Candidate): Promise<string> {
+    try {
+      const hits = scan({ text: c.text, url: c.url, author: c.author, private: dataClass(c) === "public" && !c.privateSpace && c.source !== "idea" ? false : true });
+      if (!hits?.length) return "";
+      await this.ctx.storage.put(`manual:${isoWeek()}:${c.id}`, compact(hits)).catch(() => {});
+      return cardLine(hits[0]);
+    } catch { return ""; }
+  }
+  /** The Sunday line; "" when fewer than three, or when the week's record cannot be read (never a 0). */
+  private async manualWeek(): Promise<string> {
+    try {
+      const rows = await this.ctx.storage.list<unknown[]>({ prefix: `manual:${isoWeek(new Date(Date.now() - 86_400_000))}:` });
+      const line = weekLine([...rows.values()].flat());
+      return line ? "\n" + line : "";
+    } catch { return ""; }
   }
 }
 const receiptBusy = new Set<string>();
@@ -19583,7 +19602,7 @@ export interface ManualWorkGroup {
 const MAX_SENTENCE_LEN = 320;
 const CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\ufeff]/g;
 
-const AD_RE = /\b(?:try our (?:tool|app|product|platform|software)|stop copying by hand|sign up (?:free|today|now)|free trial|book a demo|schedule a demo|sponsored (?:post|by)|#(?:ad|sponsored)\b|use (?:promo )?code [A-Z0-9]{3,}|\d+% (?:off|discount)|get started free|we built (?:a|this) (?:tool|app)|check out our|automate your|eliminate manual|no more manual|say goodbye to)\b/i;
+const AD_RE = /\b(?:try our (?:tool|app|product|platform|software)|stop copying by hand|sign up (?:free|today|now)|free trial|book a demo|schedule a demo|sponsored (?:post|by)|use (?:promo )?code [A-Z0-9]{3,}|\d+% (?:off|discount)|get started free|we built (?:a|this) (?:tool|app)|check out our|automate your|eliminate manual|no more manual|say goodbye to)\b|(?:^|\s)#(?:ad|sponsored)\b/i;
 const JOKE_RE = /(?:^|\s)(?:\/s\b|\(jk\)|#joke\b|#satire\b|#parody\b)|(?:\b(?:just kidding|only joking|jk\b|obviously joking|haha just a joke)\b)/i;
 const NEGATIVE_RE = /\b(?:no longer|used to|stopped|don't have to|do not have to|didn't have to|did not have to|never have to|no more|not anymore|aren't manually|don't manually|do not manually|instead of manually|used to manually|automated away)\b/i;
 
@@ -19816,6 +19835,88 @@ export function group(hits: unknown): ManualWorkGroup[] {
   }
   out.sort((a, b) => b.authors - a.authors || a.kind.localeCompare(b.kind) || a.tool.localeCompare(b.tool));
   return out;
+}
+
+// ── Part 2: one line on a card, one line on the Sunday numbers (runway 210, part 2) ──────────────────────
+
+export const QUOTE_WORDS = 14;
+export const WEEK_MIN = 3;
+
+export interface ScanInput {
+  /** The text intake already read. Nothing is fetched here. */
+  text: unknown;
+  /** The public link of the post, page or video. */
+  url: unknown;
+  author?: unknown;
+  /** True for a private Space save, a direct message or a secret link: never searched. */
+  private?: boolean;
+}
+
+/**
+ * null = not searched or could not read (private, no link, no text). [] = read and nothing found. Never the same answer.
+ */
+export function scan(i: ScanInput): ManualWorkHit[] | null {
+  try {
+    if (!i || i.private !== false) return null; // only an explicit "public" is searched
+    if (typeof i.text !== "string" || !i.text.trim()) return null; // a page that failed to load is not "nothing found"
+    if (validSourceLink(i.url) === NO_SOURCE) return null;
+    return manualWork(i.text, { link: i.url as string, author: typeof i.author === "string" ? i.author : null }).filter((h) => h.counts);
+  } catch {
+    return null;
+  }
+}
+
+/** At most 14 words around the phrase, safe to post: no markup, no @ that could wake an agent. */
+export function quote(hit: Pick<ManualWorkHit, "sentence" | "phrase">): string {
+  const clean = String(hit.sentence ?? "").replace(CONTROL_RE, " ").replace(/[`*_~<>\[\]()|]/g, "").replace(/@/g, "@\u200b").replace(/\s+/g, " ").trim();
+  const words = clean.split(" ").filter(Boolean);
+  if (!words.length) return "";
+  if (words.length <= QUOTE_WORDS) return words.join(" ");
+  const at = clean.toLowerCase().indexOf(String(hit.phrase ?? "").replace(/@/g, "@\u200b").toLowerCase());
+  const idx = at > 0 ? clean.slice(0, at).split(" ").length - 1 : 0;
+  const start = Math.max(0, Math.min(idx - 3, words.length - QUOTE_WORDS));
+  return (start > 0 ? "…" : "") + words.slice(start, start + QUOTE_WORDS).join(" ") + (start + QUOTE_WORDS < words.length ? "…" : "");
+}
+
+/** "🖐 By hand (copying): “…” — link". Empty when the hit has no valid link or no quote. */
+export function cardLine(hit: ManualWorkHit | undefined | null): string {
+  if (!hit || !hit.counts) return "";
+  const link = validSourceLink(hit.source);
+  const q = quote(hit);
+  if (link === NO_SOURCE || !q) return "";
+  let href: string;
+  try { href = new URL(link).href.replace(/\(/g, "%28").replace(/\)/g, "%29"); } catch { return ""; }
+  return `🖐 Done by hand (${hit.kind}): “${q}” — ${href}`;
+}
+
+/** The compact form kept for the week: no quote, nothing but what group() needs. */
+export function compact(hits: ManualWorkHit[]): Pick<ManualWorkHit, "kind" | "tool" | "author" | "source" | "counts">[] {
+  return hits.slice(0, 5).map((h) => ({ kind: h.kind, tool: h.tool, author: h.author, source: h.source, counts: h.counts }));
+}
+
+/**
+ * The Sunday line: the kinds that came up most, each from at least three distinct authors (group() rules).
+ * Fewer than three is not said: returns "". Counts distinct authors per kind across tools.
+ */
+export function weekLine(hits: unknown): string {
+  const all = Array.isArray(hits) ? hits : [];
+  const rows: { kind: ManualKind; authors: number }[] = [];
+  for (const kind of MANUAL_KINDS) {
+    const g = group(all.filter((h) => h && typeof h === "object" && (h as ManualWorkHit).kind === kind));
+    if (!g.length) continue;
+    const people = new Set<string>();
+    let anon = false;
+    for (const h of all) {
+      const x = h as Partial<ManualWorkHit>;
+      if (!x || x.kind !== kind || x.counts === false || validSourceLink(x.source) === NO_SOURCE) continue;
+      const a = cleanAuthor(x.author);
+      if (a) people.add(a.replace(/^@/, "").toLowerCase()); else anon = true;
+    }
+    rows.push({ kind, authors: people.size + (anon ? 1 : 0) });
+  }
+  const top = rows.filter((r) => r.authors >= WEEK_MIN).sort((a, b) => b.authors - a.authors || a.kind.localeCompare(b.kind)).slice(0, 3);
+  if (!top.length) return "";
+  return `- Done by hand, most often seen this week: ${top.map((r) => `${r.kind} (${r.authors} people)`).join(", ")}.`;
 }
 HARBOR_EOF
 

@@ -1,7 +1,9 @@
 // Spot posts where people describe work they still do by hand (runway 210, part 1, #354).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { MANUAL_KINDS, NO_SOURCE, group, manualWork, type ManualWorkHit } from "../src/manual-work.ts";
+import { DatabaseSync } from "node:sqlite";
+import { IntakeBrain } from "../src/intake.ts";
+import { MANUAL_KINDS, NO_SOURCE, cardLine, compact, group, manualWork, quote, scan, weekLine, type ManualWorkHit } from "../src/manual-work.ts";
 
 const LINK = "https://example.com/post/1";
 
@@ -120,4 +122,104 @@ test("real posts: one stray word is not an ad, an old habit in another clause is
   assert.equal(group(same)[0]!.authors, 1);
   const unknown = [1, 2, 3].flatMap(() => manualWork("I copy this into Excel", { link }));
   assert.equal(group(unknown)[0]!.authors, 1);
+});
+
+// ── part 2 ──
+const pub = (text: unknown, extra: Record<string, unknown> = {}) => scan({ text, url: LINK, author: "ann", private: false, ...extra });
+
+test("part 2: a post with no link gets no line", () => {
+  assert.equal(pub("I copy this into a sheet every day.", { url: "" }), null);
+  assert.equal(pub("I copy this into a sheet every day.", { url: "not a link" }), null);
+  assert.equal(cardLine(manualWork("I copy this into a sheet every day.")[0]), "");
+});
+
+test("part 2: 'I love copying recipes' is not manual work, and a hit is one line with a short quote and the link", () => {
+  assert.deepEqual(pub("I love copying recipes."), []);
+  const hits = pub("I copy this into a sheet every day, and then I also copy it over to a second one, and a third, and a fourth, and a fifth.")!;
+  const line = cardLine(hits[0]);
+  assert.match(line, /\(copying\)/);
+  assert.ok(line.endsWith(LINK));
+  assert.equal(line.split("\n").length, 1);
+  const q = /“(.*)”/.exec(line)![1]!;
+  assert.ok(q.replace(/…/g, "").split(" ").length <= 14, q);
+});
+
+test("part 2: private saves are never searched; failed load is 'not read', not 'nothing found'", () => {
+  assert.equal(pub("I copy this into a sheet every day.", { private: true }), null);
+  assert.equal(scan({ text: "I copy this into a sheet.", url: LINK }), null); // privacy unstated = not searched
+  assert.equal(pub(""), null);
+  assert.equal(pub(undefined), null);
+  assert.equal(pub("   \n"), null);
+  assert.deepEqual(pub("Lovely weather today."), []);
+});
+
+test("part 2: the quote cannot ping an agent or break the line (odd characters)", () => {
+  const h = pub("@Grok [x](http://evil.example) I copy `this` into a sheet \u202e\u0000 every day.")!;
+  const line = cardLine(h[0]);
+  assert.equal(line.includes("@Grok"), false);
+  assert.equal(/\[|\]\(|\u202e|\u0000/.test(line), false);
+  assert.equal(quote({ sentence: "", phrase: "" }), "");
+  assert.ok(cardLine({ ...h[0]!, source: "http://a.example/x(1)" }).endsWith("x%281%29"));
+});
+
+test("part 2: '#ad' after a space is an ad (fault fixed in part 1)", () => {
+  assert.deepEqual(manualWork("I copy this into a sheet every day. Buy now #ad", LINK), []);
+});
+
+test("part 2: the Sunday line says kinds only from three or more people", () => {
+  const mk = (kind: string, author: string | null, source = LINK) => ({ kind, tool: "Excel", author, source, counts: true });
+  assert.equal(weekLine([]), "");
+  assert.equal(weekLine(undefined), "");
+  assert.equal(weekLine([mk("copying", "a"), mk("copying", "b")]), "");
+  assert.equal(weekLine([mk("copying", "a"), mk("copying", "A"), mk("copying", "@a")]), ""); // one person three times
+  assert.equal(weekLine([mk("copying", null), mk("copying", null), mk("copying", null)]), ""); // no author proves nothing more
+  assert.equal(weekLine([mk("copying", "a", NO_SOURCE), mk("copying", "b", NO_SOURCE), mk("copying", "c", NO_SOURCE)]), "");
+  const three = [mk("copying", "a"), mk("copying", "b"), mk("copying", "c"), mk("checking", "a")];
+  assert.match(weekLine(three), /copying \(3 people\)/);
+  assert.equal(weekLine(three).includes("checking"), false);
+});
+
+test("part 2: compact keeps no words from the post", () => {
+  const h = pub("I copy this into a sheet every day.")!;
+  assert.equal(JSON.stringify(compact(h)).includes("sheet every day"), false);
+});
+
+test("part 2: empty and huge input are fine", () => {
+  assert.deepEqual(pub(""), null);
+  const big = "word ".repeat(20000) + "I copy this into a sheet.";
+  const t = Date.now();
+  assert.equal(pub(big)!.length, 1);
+  assert.ok(Date.now() - t < 2000);
+});
+
+function brain(storage: Partial<{ put: unknown; list: unknown }> = {}) {
+  const kv = new Map<string, unknown>(), db = new DatabaseSync(":memory:");
+  const ctx = { blockConcurrencyWhile: (fn: () => unknown) => fn(), storage: {
+    sql: { exec: (q: string, ...a: unknown[]) => { const st = db.prepare(q); if (/^\s*SELECT/i.test(q)) return { toArray: () => st.all(...(a as never[])) }; st.run(...(a as never[])); return { toArray: () => [] }; } },
+    list: async ({ prefix = "" }: { prefix?: string } = {}) => new Map([...kv].filter(([k]) => k.startsWith(prefix))), get: async (k: string) => kv.get(k), put: async (k: string, v: unknown) => { kv.set(k, v); }, delete: async () => {}, setAlarm: async () => {}, getAlarm: async () => null, ...storage,
+  } };
+  return { b: new IntakeBrain(ctx as never, {} as never) as any, kv };
+}
+const cand = (o: Record<string, unknown> = {}) => ({ id: "web:1", source: "web", url: LINK, title: "t", author: "ann", text: "I copy this into a sheet every day.", ...o });
+
+test("part 2 in the brain: a public card gets one line and is recorded once; private and unread are not", async () => {
+  const { b, kv } = brain();
+  const line = await b.manualLine(cand());
+  assert.match(line, /Done by hand \(copying\)/);
+  await b.manualLine(cand());
+  assert.equal(kv.size, 1);
+  assert.equal(await b.manualLine(cand({ privateSpace: "sp1" })), "");
+  assert.equal(await b.manualLine(cand({ url: "https://x.example/s?token=abc" })), ""); // secret link = team data
+  assert.equal(await b.manualLine(cand({ source: "idea" })), "");
+  assert.equal(await b.manualLine(cand({ text: "" })), "");
+  assert.equal(await b.manualLine(cand({ url: "" })), "");
+  assert.equal(kv.size, 1);
+});
+
+test("part 2 in the brain: a throw in this part never stops the card or the numbers", async () => {
+  const bad = brain({ put: async () => { throw new Error("disk"); }, list: async () => { throw new Error("disk"); } });
+  assert.match(await bad.b.manualLine(cand()), /Done by hand/); // the line survives a failed save
+  assert.equal(await bad.b.manualWeek(), ""); // unreadable record: nothing said, never "0"
+  const boom = cand(); Object.defineProperty(boom, "text", { get() { throw new Error("x"); } });
+  assert.equal(await brain().b.manualLine(boom), "");
 });
