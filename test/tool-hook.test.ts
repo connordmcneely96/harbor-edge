@@ -1,5 +1,6 @@
 // #499 (runway 133, part 1): watch, fix or stop a tool call.
 import { test } from "node:test";
+import { verdictOf } from "../src/breaker-use.ts";
 import assert from "node:assert/strict";
 import { HARBOR_HOOKS, LOG_KEY, LOG_MAX, addRecord, hookLine, inspect, makeHooks, record, run, stopText, type HookRecord } from "../src/tool-hook.ts";
 
@@ -238,4 +239,20 @@ test("part 2 proof: a full log that still reaches into the week says 'at least'"
   const s = store();
   for (let i = 0; i < LOG_MAX; i++) await addRecord(s as never, rec(i));
   assert.match(await hookLine(s as never, T0), /at least 200 stops/);
+});
+
+test("review: a question about a secret is not a secret; a real one still stops", () => {
+  const go = (args: Record<string, unknown>) => inspect({ tool: "search", args }, undefined, 1);
+  for (const q of ["The secret: keeping boats afloat", "what does token = mean in this parser", "password: how do I reset it"]) assert.equal(go({ q }).outcome, "allow", q);
+  assert.equal(go({ pageToken: "CAUQAA1234567890abcd" }).outcome, "allow");
+  assert.equal(go({ q: "token: abcdefghijkl1234567890" }).rule, "secret-in-call");
+  assert.equal(go({ a: { api_key: "abcdef1234567890" } }).rule, "secret-in-call");
+  assert.deepEqual(go({ q: "2026-12-31 10:10" }).noted, []);
+  assert.deepEqual(go({ q: "id 4096000000000" }).noted, []);
+  assert.deepEqual(go({ q: "call +1 (903) 555-0147" }).noted, ["personal-data"]);
+});
+
+test("review: a call Harbor stopped is never counted against the server, whatever the tool is called", () => {
+  const r = inspect({ tool: "network_timeout_search", args: { q: "token: abcdefghijkl1234567890" } }, undefined, 1);
+  assert.equal(verdictOf({ error: new Error(stopText(r, "network_timeout_search")) }), "neutral");
 });

@@ -359,14 +359,17 @@ const SECRET_SHAPES: RegExp[] = [
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
   /Bearer\s+[A-Za-z0-9._~+/=-]{20,}/i,
   /rbk_[A-Za-z0-9]{12,}/,
-  /(api[_-]?key|secret|token|passw(or)?d)["']?\s*[:=]\s*["']?[^\s"']{12,}/i,
 ];
+/** "password: abc123..." in one value. The word after it must look made up (letters and digits), so a question about passwords is not a password. */
+const LABELLED = /(?:api[_-]?key|secret|token|passw(?:or)?d)["']?\s*[:=]\s*["']?(?=[^\s"']*\d)(?=[^\s"']*[A-Za-z])[^\s"']{12,}/i;
+/** An argument that is named for a key and holds one. Page tokens are not in the list: they are how lists are read on. */
+const NAMED = /"(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|passw(?:or)?d|secret)":"(?=[^"]*\d)[^"\s]{12,}"/i;
 
 /** True when the call's values hold a key or token, also when it is split over values that sit next to each other. */
 export function holdsSecret(args: unknown): boolean {
   const { values, keys } = strings(args);
   const looks = (s: string) => SECRET_SHAPES.some((re) => re.test(s));
-  return [...values, ...keys].some(looks) || looks(values.join("")) || looks(values.join(" ").replace(/\s+/g, ""));
+  return [...values, ...keys].some((s) => looks(s) || LABELLED.test(s)) || NAMED.test(JSON.stringify(args) ?? "") || looks(values.join("")) || looks(values.join(" ").replace(/\s+/g, ""));
 }
 
 const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+/;
@@ -374,7 +377,8 @@ const PHONE = /(?:\+?\d[\d\s().-]{7,}\d)/g;
 /** True when a value holds an email address or a phone number (7 to 15 digits, with the usual spacing). */
 export function holdsPerson(args: unknown): boolean {
   const { values } = strings(args);
-  return values.some((s) => EMAIL.test(s) || (s.match(PHONE) ?? []).some((m) => { const n = m.replace(/\D/g, "").length; return n >= 10 && n <= 15; }));
+  const phone = (m: string) => { const n = m.replace(/\D/g, "").length; return n >= 10 && n <= (/^\d+$/.test(m) ? 11 : 15); }; // a long bare number is an id
+  return values.some((s) => EMAIL.test(s) || (s.replace(/\d{4}-\d{2}-\d{2}(?:[T ]\d{2}(?::?\d{2}){0,2})?/g, " ").match(PHONE) ?? []).some(phone));
 }
 
 const harborRules = (): readonly HookRule[] =>
