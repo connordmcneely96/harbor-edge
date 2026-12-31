@@ -161,3 +161,8 @@ test("settings file: .claude/settings.json is read if present; today there is no
   assert.notEqual(report.status, "could not read");
   assert.deepEqual(report.findings.filter((f) => f.kind !== "wider-than-allowlist"), [], "settings.json has a finding beyond the allowlist");
 });
+
+test("review: a pattern or a whole-folder search that could reach .env is ask; a named folder is not", () => {
+  for (const c of ["cat .en*", "cat ./.e?v", "cat *", "cat {.env,a}", "grep -r KEY .", "grep -rn KEY", "grep -R KEY ./"]) assert.notEqual(check(c).verdict, "allowed", c);
+  for (const c of ["grep -rn KEY src", "cat src/a.ts", "grep KEY src/a.ts", "ls"]) assert.equal(check(c).verdict, "allowed", c);
+});

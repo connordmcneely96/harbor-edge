@@ -70,6 +70,17 @@ function secretRead(part) {
   return hit ? `reads a secret file (${hit})` : null;
 }
 
+/** A pattern or a whole-tree search can reach .env without naming it: ask. */
+function hiddenRead(part) {
+  const w = words(part);
+  if (!w.length || !READERS.test(w[0])) return null;
+  const args = w.slice(1).filter((a) => !a.startsWith("-"));
+  if (args.some((a) => /(?:^|\/)(?:\.[^/]*[*?[{]|[*?[{])/.test(a))) return "a pattern could match a hidden file; name the file";
+  const deep = w.slice(1).some((a) => /^-[a-zA-Z]*[rR]/.test(a) || /^--(?:dereference-)?recursive$/.test(a));
+  if (/grep$/i.test(w[0]) && deep && (args.length < 2 || args.slice(1).some((a) => /^\.\/?$/.test(a)))) return "a search of the whole folder could read .env; name a folder";
+  return null;
+}
+
 function stricter(a, b) {
   return RANK[b.verdict] > RANK[a.verdict] ? b : a;
 }
@@ -103,6 +114,8 @@ function checkOnePart(part) {
   if (gn) return { verdict: "never", rule: "destructive-git", reason: gn };
   const sr = secretRead(p);
   if (sr) return { verdict: "never", rule: "secret-read", reason: sr };
+  const hr = hiddenRead(p);
+  if (hr) return { verdict: "ask", rule: "hidden-read", reason: hr };
   if (/(?:^|[^\\\w'"-])(?:\d?>>?|<)\s*\S|\S(?:>>?|<)\s*\S/.test(p.replace(/'[^']*'|"[^"]*"/g, "q"))) {
     return { verdict: "ask", rule: "redirect", reason: "command redirects input or output" };
   }
