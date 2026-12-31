@@ -62,6 +62,7 @@ import { buildStandup, centralDateLabel, centralDay, centralHour, inClaimOrder, 
 import { drain, enqueue, enqueueMerge, ensureInbox, openCount, prune, step, timerKey, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
 import { usageWeek } from "./usage-week";
+import { addRecord as addHookRecord, hookLine, type HookRecord } from "./tool-hook";
 import { agentOfPull, attemptsFor, closedIssues, creditAttempt, engineOfIssues, ensureAttempts, handoffRecord, recordAttempt } from "./attempts";
 import { ASK_TEXT, claimAsk, closingReason, ensureMisses, fillMiss, missIssueText, missText, missesLine, missesList, pickReason, recordMiss } from "./misses";
 import { HANDOFF_RULE, HANDOFF_RULES_VERSION, hearHandoff, readLine } from "./handoff-line";
@@ -3447,6 +3448,7 @@ export class IntakeBrain extends DurableObject<Env> {
       await this.sprintsLine(),
       await this.breakerLine(),
       await watchLine(this.ctx.storage).catch(() => "Seat watch: could not read the log."),
+      await hookLine(this.ctx.storage).catch(() => "Tool hooks: could not read the log."),
       await this.loopLine(),
       ruleStatusLine([...(await this.ctx.storage.list({ prefix: RULES_KEY })).values()] as never[]),
     ].filter(Boolean).join("\n");
@@ -6579,6 +6581,11 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       }
       return tideReport({ facts, sprints, now: Date.now() });
     } catch { return null; }
+  }
+
+  /** Runway 133 part 2: one record (tool, rule, outcome, time; never a value) of a tool call Harbor made. Never throws: the call it sits beside goes on. */
+  async toolHookRecord(rec: HookRecord): Promise<boolean> {
+    try { await addHookRecord(this.ctx.storage, rec); return true; } catch { return false; }
   }
 }
 const receiptBusy = new Set<string>();

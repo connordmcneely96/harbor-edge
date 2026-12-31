@@ -364,3 +364,17 @@ export default { async test() {
   assert.equal(dead.last.status, "no answer");
   assert.throws(() => s3Store({ ...env, BLOBS_S3_ENDPOINT: "http://x.example" }));
 } };`));
+
+test("tool-call rules, the log and the status line run in Cloudflare's own runtime (runway 133, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
+import { inspect, addRecord, hookLine, LOG_KEY } from "./src/tool-hook.ts";
+export default { async test() {
+  const KEY = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWx", T = 1_800_000_000_000;
+  assert.equal(inspect({ tool: "t", args: { a: KEY.slice(0, 10), b: { c: [KEY.slice(10)] } } }, undefined, T).outcome, "stop");
+  assert.equal(inspect({ tool: "t", args: { a: "inbox" } }, undefined, T).outcome, "allow");
+  let data = new Map(), chain = Promise.resolve();
+  const store = { get: async (k) => data.get(k), transaction: (fn) => { const n = chain.then(async () => { const c = new Map(data); const r = await fn({ get: async (k) => c.get(k), put: async (k, v) => void c.set(k, JSON.parse(JSON.stringify(v))) }); data = c; return r; }); chain = n.catch(() => {}); return n; } };
+  await Promise.all(Array.from({ length: 5 }, () => addRecord(store, inspect({ tool: "t", args: { a: KEY } }, undefined, T).record)));
+  assert.equal(data.get(LOG_KEY).length, 5);
+  assert.ok(!JSON.stringify(data.get(LOG_KEY)).includes("sk-ant"));
+  assert.match(await hookLine(store, T), /5 stops this week \\(secret-in-call ×5\\)/);
+} };`));
