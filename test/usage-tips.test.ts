@@ -172,6 +172,6 @@ test("review: Sunday gets one line, and it never says idle or zero for what isn'
   const at = (o: object) => agentTimeLine(agentTime({ runs: [], tries: [], now: NOW, ...o }));
   assert.equal(at({ runs: null, tries: null }), "Agents' time this week: could not be read.");
   assert.match(at({}), /nothing on record\. That does not mean they were idle/);
-  assert.match(at({ runs: [run("claude", "a", 4, 1), run("grok", "b", 3, null)] }), /^Agents' time this week: claude 3\.0h, 1 run · grok time not on record, 1 run\./);
+  assert.match(at({ runs: [run("claude", "a", 4, 1), run("grok", "b", 3, null)] }), /^Agents' time this week: claude 1\.0h, 1 run · grok time not on record, 1 run\./);
   assert.equal(at({ runs: ["a", "b", "c", "d", "e"].map((x) => run(x, x, 4, 1)) }).split("\n").length, 1);
 });
