@@ -586,7 +586,7 @@ test("advice rows say they are advice, count a dropped claim, and carry no actio
 
 test("intake hears a note beside the hand-over line, behind its own catch, and the screen's call can't throw", () => {
   const src = readFileSync(new URL("../src/intake.ts", import.meta.url), "utf8");
-  assert.match(src, /await this\.hearHandoffLine\(reply\);[^\n]*\n\s*await this\.hearProgress\(reply\);/);
+  assert.match(src, /await this\.hearHandoffLine\(reply\);[^\n]*\n(?:\s*await this\.\w+\(reply\);[^\n]*\n)*\s*await this\.hearProgress\(reply\);/);
   const m = /private async hearProgress\([\s\S]*?\n  }\n}/.exec(src)![0];
   assert.match(m, /^[^]*try \{[^]*\} catch \{/);
   assert.doesNotMatch(m, /harbor\("POST"|this\.gh\(|alert\(/, "it keeps the note; it posts, calls out and alerts nobody");
