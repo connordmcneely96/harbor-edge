@@ -213,6 +213,10 @@ saver's note says what it is.
 - Builders use those skills to build EveryApp apps in PRs. They never run `everyapp setup`, `deploy`, `access` or takeover flags themselves.
 - The Gateway's `/mcp` is on `MCP_SERVERS` as `everyapp`, with the read-only personal token `MCP_TOKEN_EVERYAPP` (Manage workspace → Tokens, read only).
 
+## Commands agents may run (runway 126)
+- Unsure a command is allowed? `node scripts/allowed-commands.mjs "<command>"` answers allowed, ask or never in one line. The builder on GitHub has no script: for it, the lines here and its `--allowedTools` are what count.
+- The answer guides; the command gate decides. Nothing skips the gate. `npm test` audits the builder's tool list (read only).
+
 ## Craft Anything (639I)
 - `craft-anything-cli` is pinned in `package.json` (`craftAnythingCli`, `craftAnythingSha256`). `.github/actions/craft-anything` installs it from the GitHub release and checks the SHA-256 before unpacking.
 - **Cards:** `.github/workflows/craft-study.yml` runs when Harbor files a build issue. It studies the issue's `**Source:**` link with `scripts/craft-study.mjs`: clean room, public http(s) only, and only the tools `web_site_open`, `web_site_capture` and `core_report_write`.

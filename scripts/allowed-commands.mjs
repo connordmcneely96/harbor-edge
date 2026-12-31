@@ -29,6 +29,47 @@ const GIT_WRITES_RE = /\s(?:--output\b|-o\b|--ext-diff\b|--textconv\b|--no-index
 const SCRIPT_WRITES_RE = /\s--(?:fix|write|out|update|apply)\b/;
 const SKIP_PERM_KEYS = new Set(["dangerouslyskippermissions", "skippermissions", "bypasspermissions", "autoapproveall"]);
 
+/** Words of one command part, quotes and backslashes dropped, env assignments and wrappers skipped, path of the program cut to its name. */
+function words(part) {
+  const w = part.replace(/['"\\]/g, "").trim().split(/\s+/).filter(Boolean);
+  let i = 0;
+  while (i < w.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w[i]) || /^(?:command|env|time|nice|nohup|exec|builtin)$/i.test(w[i]))) i++;
+  if (i < w.length) w[i] = w[i].replace(/^.*[/\\]/, "");
+  return w.slice(i);
+}
+
+/** { sub, rest } of a git command however it is spelled (extra spaces, -c x=y, -C dir, /usr/bin/git), or null if it is not git. */
+function gitParts(part) {
+  const w = words(part);
+  if (!w.length || !/^git(?:\.exe)?$/i.test(w[0])) return null;
+  let i = 1;
+  while (i < w.length && w[i].startsWith("-")) i += /^(?:-c|-C|--git-dir|--work-tree|--namespace|--exec-path|--super-prefix)$/.test(w[i]) ? 2 : 1;
+  return { sub: (w[i] ?? "").toLowerCase(), rest: w.slice(i + 1) };
+}
+
+/** Git commands that lose work or leave the machine: never. */
+function gitNever(part) {
+  const g = gitParts(part);
+  if (!g) return null;
+  const { sub, rest } = g;
+  if (sub === "push") return "git push sends work out";
+  if (sub === "reset" && rest.some((a) => /^--hard$/.test(a))) return "git reset --hard throws work away";
+  if (sub === "clean") return "git clean deletes untracked files";
+  if (sub === "branch" && rest.some((a) => /^-[a-zA-Z]*D[a-zA-Z]*$/.test(a) || (/^--delete$/.test(a) && rest.some((b) => /^(?:-f|--force)$/.test(b))))) return "git branch -D deletes a branch";
+  if ((sub === "checkout" || sub === "restore") && rest.some((a) => a === "." || a === "./" || a === ":/")) return `git ${sub} . throws away changes`;
+  return null;
+}
+
+const READERS = /^(?:cat|less|more|head|tail|grep|egrep|fgrep|rg|sed|awk|bat|nl|tac|od|xxd|strings|cut|sort|uniq|base64|source|\.|cp|mv|scp|xargs|git)$/i;
+const SECRET_WORD_RE = /(?:^|[/:=])(?:\.env(?:\.[^/\s]*)?|secrets?|[^/\s]*credentials?[^/\s]*)(?:\/.*)?$/i;
+/** Reading .env, .env.*, secrets/ or credentials: never. */
+function secretRead(part) {
+  const w = words(part);
+  if (w.length < 2 || !READERS.test(w[0])) return null;
+  const hit = w.slice(1).find((a) => SECRET_WORD_RE.test(a));
+  return hit ? `reads a secret file (${hit})` : null;
+}
+
 function stricter(a, b) {
   return RANK[b.verdict] > RANK[a.verdict] ? b : a;
 }
@@ -58,6 +99,10 @@ function checkOnePart(part) {
   if (NEVER_RE.test(p) || NEVER_GIT_RE.test(p)) {
     return { verdict: "never", rule: "destructive-command", reason: `blocked destructive command: ${p}` };
   }
+  const gn = gitNever(p);
+  if (gn) return { verdict: "never", rule: "destructive-git", reason: gn };
+  const sr = secretRead(p);
+  if (sr) return { verdict: "never", rule: "secret-read", reason: sr };
   if (/(?:^|[^\\\w'"-])(?:\d?>>?|<)\s*\S|\S(?:>>?|<)\s*\S/.test(p.replace(/'[^']*'|"[^"]*"/g, "q"))) {
     return { verdict: "ask", rule: "redirect", reason: "command redirects input or output" };
   }
@@ -89,7 +134,6 @@ export function check(command) {
       : base.verdict === "ask"
         ? { verdict: "ask", rule: base.rule, reason: base.reason }
         : { verdict: "allowed", rule: "none", reason: "no built-in rule blocked this" };
-  if (best.verdict === "never") return best;
   const parts = splitParts(command);
   if (parts.length === 0) return { verdict: "ask", rule: "unreadable", reason: "could not split command" };
   let result = null;
@@ -97,7 +141,8 @@ export function check(command) {
     const r = checkOnePart(part);
     result = result ? stricter(result, r) : r;
   }
-  return stricter(best, result);
+  // On a tie the part's own reason is the useful one.
+  return stricter(result, best);
 }
 
 function collectSkipFlags(obj, prefix = "", out = []) {
@@ -136,6 +181,17 @@ export function auditSettings(settings) {
     if (typeof entry !== "string") continue;
     const m = entry.match(/^Bash\((.+)\)$/);
     const rawCmd = m ? m[1].trim() : entry.trim();
+    if (/\*/.test(rawCmd) && words(rawCmd.replace(/\*/g, " ")).length) {
+      const g = gitParts(rawCmd.replace(/\*/g, " "));
+      if (g && g.sub === "clone") {
+        findings.push({ kind: "wide-git-clone", where: entry, detail: `${entry} lets git clone anything from anywhere` });
+        continue;
+      }
+      if (g && /^git\s+(?:--?\S+\s+)*-C\b/i.test(rawCmd.replace(/^.*[/\\](?=git\b)/, ""))) {
+        findings.push({ kind: "wide-git-C", where: entry, detail: `${entry} lets git act on any directory` });
+        continue;
+      }
+    }
     if (/\*/.test(rawCmd)) {
       const base = rawCmd.replace(/\*.*$/, "").replace(/:$/, "").trim();
       const canMutate = !base || !/^(?:git\s+(?:status|diff|log|show)|npm\s+test|npm\s+run\s+typecheck|ls|cat|grep)\b/.test(base);
@@ -157,9 +213,45 @@ export function auditSettings(settings) {
   return { status: "ok", findings };
 }
 
+/**
+ * Entries of the --allowedTools line in a workflow file. Throws when the text has no such line or no entries:
+ * a list that can't be found is an error, never "nothing found".
+ */
+export function readToolList(text) {
+  if (typeof text !== "string") throw new Error("could not read: not text");
+  const m = text.match(/--allowedTools\s+(?:"([^"\n]*)"|'([^'\n]*)')/);
+  if (!m) throw new Error("could not read: no --allowedTools line");
+  const raw = m[1] ?? m[2] ?? "";
+  const entries = [];
+  let depth = 0;
+  let cur = "";
+  for (const c of raw) {
+    if (c === "(") depth++;
+    if (c === ")") depth = Math.max(0, depth - 1);
+    if (c === "," && depth === 0) {
+      if (cur.trim()) entries.push(cur.trim());
+      cur = "";
+    } else cur += c;
+  }
+  if (cur.trim()) entries.push(cur.trim());
+  if (entries.length === 0) throw new Error("could not read: --allowedTools is empty");
+  return entries;
+}
+
+/** Audit a tool list (array of entries) like a settings file's allow list. */
+export function auditToolList(entries) {
+  return auditSettings({ permissions: { allow: entries } });
+}
+
 function main() {
   const argv = process.argv.slice(2);
   const auditIdx = argv.indexOf("--audit");
+  if (auditIdx === -1 && argv.length > 0) {
+    const res = check(argv.join(" "));
+    process.stdout.write(`${res.verdict}: ${res.reason}`.replace(/\s*\n\s*/g, " ") + "\n");
+    process.exitCode = res.verdict === "allowed" ? 0 : res.verdict === "ask" ? 1 : 2;
+    return;
+  }
   if (auditIdx === -1) {
     process.stdout.write(ALLOWLIST.map((r) => `- ${r.cmd}: ${r.purpose} (${r.args})`).join("\n") + "\n");
     return;
