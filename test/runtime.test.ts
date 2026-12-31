@@ -50,6 +50,22 @@ export default { async test() {
   assert.equal(check({ who: "Grok", method: "POST", path: "//V1/spaces/s/messages", body: '{"body":"x"}' }).ok, true);
   assert.equal(check({ who: "Grok", method: "POST", path: "/v1/spaces/s/MERGE", body: "{}" }).ok, false);
 } };`));
+test("the seat watch stores, and reads a copy of a 5 MB upload, in Cloudflare's own runtime", () => inWorkerd(`import assert from "node:assert/strict";
+import { MAX_WATCH_BODY, readCapped, watchCall, watchLine } from "./src/seat-rights.ts";
+export default { async test() {
+  const m = new Map();
+  const store = { async list(o) { return new Map([...m].filter(([k]) => k.startsWith(o.prefix))); }, async delete(ks) { for (const k of ks) m.delete(k); },
+    async transaction(fn) { return fn({ get: async (k) => m.get(k), put: async (k, v) => { m.set(k, v); } }); } };
+  await watchCall(store, { agent: true, who: "Claude", method: "DELETE", path: "/v1/spaces/s/messages/m1" });
+  await watchCall(store, { agent: true, who: "Claude", method: "POST", path: "/v1/spaces/s/messages", body: '{"body":"x","actingMode":"direct"}' });
+  assert.match(await watchLine(store), /1 call would have been refused: Claude DELETE/);
+  const big = new Uint8Array(5 * 1024 * 1024).map((_, i) => i % 251);
+  const req = new Request("https://x.test/v1/spaces/s/assets", { method: "POST", body: big });
+  const copy = readCapped(req.clone().body, MAX_WATCH_BODY);
+  const got = new Uint8Array(await req.arrayBuffer());
+  assert.equal(await copy, null);
+  assert.ok(got.byteLength === big.byteLength && got.every((b, i) => b === big[i]));
+} };`));
 
 test("a hold is stored, counted and answered once in a real Durable Object's SQL (SELECT changes())", () => inWorkerd(`import assert from "node:assert/strict";
 import { DurableObject } from "cloudflare:workers";
