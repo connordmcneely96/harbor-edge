@@ -46,6 +46,17 @@ export function trustLines(trust) {
     meta: t.state === "set" ? [when(t.since), `set by ${t.who}`] : t.state === "none" ? ["Never set by anyone"] : [],
   }));
 }
+/**
+ * The waiting list in words. `undefined` = not sent (null result: nothing shown); `null` = could not be read; `rows` empty = read, nothing waits.
+ * Every word is plain text; the title is null for a private task.
+ */
+export function waitingLines(w) {
+  if (w === undefined) return null;
+  if (w === null || typeof w !== "object" || !Array.isArray(w.rows)) return [{ tag: "Unread", tagClass: "blocked", name: "Harbor could not read what is waiting.", meta: ["That is not the same as nothing waiting."] }];
+  const out = w.rows.map((r) => ({ tag: /^Needs a person|^Could not read/.test(String(r.line)) ? "Needs a look" : "Waiting", tagClass: /^Needs a person|^Could not read/.test(String(r.line)) ? "blocked" : "open", name: r.title ?? "A private task", meta: [`${String(r.repo).split("/")[1] ?? r.repo} #${r.number}`, String(r.line)] }));
+  for (const b of Array.isArray(w.blind) ? w.blind : []) out.push({ tag: "Unread", tagClass: "blocked", name: `Could not read ${String(b).split("/")[1] ?? b}.`, meta: ["So this list may be incomplete."] });
+  return out.length ? out : [{ tag: "", tagClass: "", name: "Nothing is waiting.", meta: ["Every open train issue has started."] }];
+}
 const title = (r) => r.title ?? "A private task";
 const place = (r) => `${r.repo.split("/")[1]} #${r.number}`;
 
@@ -149,6 +160,21 @@ export function createAgents({ api, apex, $, sheet, ask }) {
     if (lines) $("agents-trust").replaceChildren(...lines.map((l) => { const li = line("", { tag: "", tagClass: "", name: l.name || l.text, meta: l.name ? [l.text, ...l.meta] : l.meta }); return li; }));
   }
 
+  /**
+   * Waiting builds and what each waits for (runway 134, part 2). `undefined` = this Harbor does not send it (nothing shown),
+   * `null` = it could not be read (said so, never "nothing waits"), a list = what it read; a repo it could not read is named.
+   */
+  function drawWaiting(w) {
+    let wrap = $("agents-waiting-wrap");
+    if (!wrap) {
+      const anchor = $("agents-after-wrap"); if (!anchor) return;
+      wrap = el("section", "list"); wrap.id = "agents-waiting-wrap"; wrap.setAttribute("aria-labelledby", "h-waiting");
+      const h = el("h2", "", "Waiting to start"); h.id = "h-waiting"; const ol = el("ol", "rows"); ol.id = "agents-waiting"; wrap.append(h, ol); anchor.after(wrap);
+    }
+    const lines = waitingLines(w); wrap.hidden = !lines;
+    if (lines) $("agents-waiting").replaceChildren(...lines.map((l) => line("", { tag: l.tag, tagClass: l.tagClass, name: l.name, meta: l.meta })));
+  }
+
   function draw({ stale = false } = {}) {
     const d = data, now = $("agents-now"), after = $("agents-after"), crew = $("agents-crew"), tries = $("agents-tries");
     if (!d) return;
@@ -177,6 +203,7 @@ export function createAgents({ api, apex, $, sheet, ask }) {
     const usageLis = use.map((u) => { const li = line("", { tag: "", tagClass: "", name: u.name, meta: [u.text] }); li.classList.add("usage"); li.firstChild.append(el("span", "usage-before", u.before)); return li; });
     $("agents-budget").replaceChildren(...budgetLis, ...usageLis);
     $("agents-budget-wrap").hidden = !rows.length && !use.length;
+    try { drawWaiting(d.waiting); } catch { /* the waiting list never stops the rest of the screen */ }
     try { drawTrust(d.trust); } catch { /* the levels never stop the rest of the screen */ }
     $("agents-status").textContent = stale ? "Offline. This is how it stood when last read." : d.blind.length ? `Harbor can't read ${d.blind.join(" and ")} right now, so work there may be missing.` : "";
     const x = shown && find(shown.key); if (x) shown.paint(x); // the steps move; a half-typed follow-up stays
