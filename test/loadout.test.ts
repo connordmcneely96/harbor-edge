@@ -169,3 +169,11 @@ test("undo: back one after two changes; a set never applied is not in it", () =>
   r.set.skills.push("x");
   assert.deepEqual(undo([h(A, true), h(B, true)]), { status: "ok", set: A }); // fresh copy each time
 });
+
+test("review: a real model's long name is not a secret; random runs still are", () => {
+  for (const id of ["@cf/deepseek-ai/deepseek-r1-distill-qwen-32b", "@cf/qwen/qwen2.5-coder-32b-instruct", "@cf/mistralai/mistral-small-3.1-24b-instruct", "@hf/thebloke/deepseek-coder-6-7b-instruct-awq"]) {
+    assert.equal(looksSecret(id), false, id);
+    assert.equal(makeMenu([{ kind: "model", id, name: "A model", payer: "plan", tested: true }]).ok, true, id);
+  }
+  for (const s of ["wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEYabc1", "a1b2c3d4e5".repeat(4), "Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4QUJD"]) assert.equal(looksSecret(s), true, s);
+});

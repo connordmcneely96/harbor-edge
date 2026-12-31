@@ -43,10 +43,16 @@ const SECRET_RES: RegExp[] = [
   /(?:api[_-]?key|token|secret|passw(?:or)?d|signature|authorization)\s*[=:]/i,
   /https?:\/\/[^\s/?#]*@/i,
   /[?&](?:key|token|secret|sig|signature|api_key|access_token|auth)=/i,
-  /[A-Za-z0-9+/_-]{32,}/,
 ];
+/** A long run with a random-looking part. A model's own name ("@cf/deepseek-ai/deepseek-r1-distill-qwen-32b") is long and is not one. */
+function longRandom(s: string): boolean {
+  return (s.match(/[A-Za-z0-9+/_-]{32,}/g) ?? []).some((run) => {
+    const parts = run.split(/[/_+-]+/).filter(Boolean), mixed = /[a-z]/.test(run) && /[A-Z]/.test(run) && /[0-9]/.test(run);
+    return parts.some((p) => p.length >= 32 || p.length >= 20 && (/[0-9]/.test(p) || (/[a-z]/.test(p) && /[A-Z]/.test(p)))) || (mixed && run.length / parts.length > 9);
+  });
+}
 export function looksSecret(s: string): boolean {
-  return SECRET_RES.some((r) => r.test(s));
+  return SECRET_RES.some((r) => r.test(s)) || longRandom(s);
 }
 /** A string that is safe to print: a plain id, never secret-like, else a fixed phrase. */
 function safeId(s: unknown): string {
