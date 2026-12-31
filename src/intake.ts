@@ -4343,7 +4343,7 @@ export class IntakeBrain extends DurableObject<Env> {
         // the next build and the rest run from that row, so a restart finishes them once. The answer to GitHub stays quick.
         if (pr.merged) await this.queueMerge(repo, pr, String(item.id), by, true);
         this.ctx.storage.sql.exec("INSERT OR REPLACE INTO pulls (repo, pr, item_id, url, state, checks, head, updated_at) VALUES (?,?,?,?,?,COALESCE((SELECT checks FROM pulls WHERE repo = ? AND pr = ?), ''),?,?)", repo, pr.number, item.id, pr.html_url, state, repo, pr.number, pr.head?.sha ?? "", Date.now());
-        try { shadowClosed(this.ctx.storage.sql as never, { repo, pr: pr.number, merged: !!pr.merged, now: Date.now() }); } catch { /* runway 157: watching never stops the lines below */ }
+        try { shadowClosed(this.ctx.storage.sql as never, { repo, pr: pr.number, merged: !!pr.merged, now: Date.now(), head: pr.head?.sha }); } catch { /* runway 157: watching never stops the lines below */ }
         if (pr.merged) { recordStageMerged(this.ctx.storage.sql, repo, pr.number, by, Date.now()); return "ok"; } // 90: Done carries the person's name
         this.traceEvent(String(item.id), "closed", `${repo}#${pr.number}`);
         if (!pr.merged) await this.droppedMiss(item, repo, pr, payload.pull_request as { closed_at?: string }); // runway 77

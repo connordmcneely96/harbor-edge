@@ -170,7 +170,7 @@ export function capped(calls: number, limit: number): Cap {
   if (!Number.isInteger(calls) || calls < 0 || !Number.isInteger(limit) || limit < 0) {
     return { allowed: false, calls: Number.isInteger(calls) && calls >= 0 ? calls : null, limit: Number.isInteger(limit) && limit >= 0 ? limit : null, why: "unreadable", text: "refused: the call count or the limit could not be read" };
   }
-  if (calls >= limit) return { allowed: false, calls, limit, why: "at-limit", text: `stopped: ${calls} of ${limit} tool calls used on this card. The limit counts only the calls Harbor makes itself, not what an agent does in its own app.` };
+  if (calls >= limit) return { allowed: false, calls, limit, why: "at-limit", text: `stopped: ${calls} of ${limit} tool calls used here today. It starts again at midnight UTC. The limit counts only the calls Harbor makes itself, not what an agent does in its own app.` };
   return { allowed: true, calls, limit, why: "ok", text: `${calls} of ${limit} tool calls used` };
 }
 
@@ -182,15 +182,16 @@ export interface SqlLike { exec(q: string, ...a: unknown[]): { toArray(): Record
 export const HELPER = "cross-check";
 /** What "ready to go live" asks of the cross-check. Advice: nothing reads this to switch anything on. */
 export const GO_LIVE_RULE: Rule = { minCases: 20, minShare: 0.9 };
-export const TOOL_CALL_LIMIT = 6;
+/** Tool calls Harbor makes itself in one thread in one day (UTC). A day, so a long thread is never shut for good. */
+export const TOOL_CALL_LIMIT = 20;
 const KEEP_ROWS = 2000;
 const REPORT_LINES = 12;
 const EVENTS = "CREATE TABLE IF NOT EXISTS shadow_events (helper TEXT NOT NULL, repo TEXT NOT NULL, pr INTEGER NOT NULL, intended TEXT, actual TEXT, at INTEGER, serious INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (helper, repo, pr))";
-const CALLS = "CREATE TABLE IF NOT EXISTS shadow_calls (card TEXT PRIMARY KEY, calls INTEGER NOT NULL)";
+const CALLS = "CREATE TABLE IF NOT EXISTS shadow_calls (card TEXT NOT NULL, day INTEGER NOT NULL, calls INTEGER NOT NULL, PRIMARY KEY (card, day))";
 
 /** The helper's answer from a cross_checks row: "clean", "needs work", or null (no answer, or an answer about an older commit or unreadable). */
-function intendedOf(row: Record<string, unknown>): string | null {
-  if (row.state !== "answered") return null;
+function intendedOf(row: Record<string, unknown>, head = ""): string | null {
+  if (row.state !== "answered" || (head && row.head && String(row.head) !== head)) return null; // an answer about older code is no answer
   return row.note === "none" ? "clean" : row.note === "read" ? "needs work" : null;
 }
 
@@ -198,7 +199,7 @@ function intendedOf(row: Record<string, unknown>): string | null {
  * A pull request closed. Stores what the cross-check said (if it had answered by now) and what the person did.
  * Only a pull request the check really asked about is stored, and never one it skipped (that includes every private repo).
  */
-export function onPullClosed(sql: SqlLike, ev: { repo: unknown; pr: unknown; merged: unknown; now: number }): string {
+export function onPullClosed(sql: SqlLike, ev: { repo: unknown; pr: unknown; merged: unknown; now: number; head?: unknown }): string {
   try {
     const repo = typeof ev.repo === "string" ? ev.repo.toLowerCase() : "";
     const pr = Number(ev.pr);
@@ -208,7 +209,7 @@ export function onPullClosed(sql: SqlLike, ev: { repo: unknown; pr: unknown; mer
     const last = rows[rows.length - 1];
     if (!last) return "no check was asked: nothing to watch";
     if (["skipped", "checking"].includes(String(last.state))) return "the check did not run on this one: nothing stored";
-    const intended = intendedOf(last);
+    const intended = intendedOf(last, typeof ev.head === "string" ? ev.head : "");
     const actual = ev.merged ? "merged" : "closed";
     const at = typeof ev.now === "number" && Number.isFinite(ev.now) ? ev.now : null;
     const serious = intended === "clean" && !ev.merged ? 1 : 0;
@@ -223,16 +224,19 @@ export function onPullClosed(sql: SqlLike, ev: { repo: unknown; pr: unknown; mer
 }
 
 /** Counts one tool call Harbor makes itself for a card, and refuses at the limit. A counter that can't be read refuses, saying so. Never throws. */
-export function spendCall(sql: SqlLike, card: unknown, limit: number = TOOL_CALL_LIMIT): Cap {
+export function spendCall(sql: SqlLike, card: unknown, limit: number = TOOL_CALL_LIMIT, now: number = Date.now()): Cap {
   try {
     const key = typeof card === "string" ? tidy(card, ID_MAX) : "";
     if (!key) return capped(NaN, limit);
+    const day = Math.floor(now / 86_400_000);
+    if (!Number.isFinite(day)) return capped(NaN, limit);
     sql.exec(CALLS);
-    const row = sql.exec("SELECT calls FROM shadow_calls WHERE card = ?", key).toArray()[0];
+    sql.exec("DELETE FROM shadow_calls WHERE day < ?", day);
+    const row = sql.exec("SELECT calls FROM shadow_calls WHERE card = ? AND day = ?", key, day).toArray()[0];
     const calls = row === undefined ? 0 : Number(row.calls);
     const c = capped(calls, limit);
-    if (c.allowed) sql.exec("INSERT INTO shadow_calls (card, calls) VALUES (?, 1) ON CONFLICT(card) DO UPDATE SET calls = calls + 1", key);
-    return c.allowed ? { ...c, calls: calls + 1, text: `${calls + 1} of ${c.limit} tool calls used on this card` } : c;
+    if (c.allowed) sql.exec("INSERT INTO shadow_calls (card, day, calls) VALUES (?, ?, 1) ON CONFLICT(card, day) DO UPDATE SET calls = calls + 1", key, day);
+    return c.allowed ? { ...c, calls: calls + 1, text: `${calls + 1} of ${c.limit} tool calls used here today` } : c;
   } catch { return capped(NaN, limit); }
 }
 

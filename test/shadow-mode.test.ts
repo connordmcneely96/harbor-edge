@@ -223,7 +223,7 @@ test("the report is at most twelve lines even with many helpers", () => {
 test("the tool-call cap counts per card, stops at the limit, says what it counts, and refuses unreadable", () => {
   const w = world();
   assert.equal(spendCall(w.sql, "card-a", 2).allowed, true);
-  assert.equal(spendCall(w.sql, "card-a", 2).text, "2 of 2 tool calls used on this card");
+  assert.equal(spendCall(w.sql, "card-a", 2).text, "2 of 2 tool calls used here today");
   const stop = spendCall(w.sql, "card-a", 2);
   assert.equal(stop.allowed, false);
   assert.match(stop.text, /only the calls Harbor makes itself/);
@@ -238,4 +238,13 @@ test("the command is exact", () => {
   assert.equal(shadowIntent("Shadow report"), true);
   assert.equal(shadowIntent("shadow report!"), true);
   assert.equal(shadowIntent("shadow report please"), false);
+});
+
+test("review: a long thread is never shut for good, and an answer about older code is no answer", () => {
+  const db = new DatabaseSync(":memory:"), sql: SqlLike = { exec: (q, ...a) => { const s = db.prepare(q); return { toArray: () => s.all(...(a as never[])) as Record<string, unknown>[], ...(/^\s*SELECT/i.test(q) ? {} : (s.run(...(a as never[])), {})) }; } };
+  const noon = Date.UTC(2026, 11, 31, 12), next = Date.UTC(2027, 0, 1);
+  assert.equal(spendCall(sql, "t", 1, noon).allowed, true); assert.match(spendCall(sql, "t", 1, next - 1).text, /starts again at midnight UTC/); assert.equal(spendCall(sql, "t", 1, next).allowed, true);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM shadow_calls").get()!.n, 1, "yesterday's rows are gone"); assert.equal(spendCall(sql, "t", 1, NaN).why, "unreadable");
+  db.exec("CREATE TABLE cross_checks (repo TEXT, pr INTEGER, round INTEGER, state TEXT, head TEXT, note TEXT)"); db.exec("INSERT INTO cross_checks VALUES ('o/r', 1, 1, 'answered', 'aaa', 'none'), ('o/r', 2, 1, 'answered', 'aaa', 'none')");
+  assert.equal(onPullClosed(sql, { repo: "o/r", pr: 1, merged: false, now: noon, head: "bbb" }), "stored: no answer yet"); assert.equal(onPullClosed(sql, { repo: "o/r", pr: 2, merged: false, now: noon, head: "aaa" }), "stored");
 });
