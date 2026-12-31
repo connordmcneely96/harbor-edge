@@ -92,6 +92,7 @@ import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId,
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 import { engineOf, extractPatch, refusePatch } from "./patch";
 import { PLANTED_LINE, plantedLine, plantedOrders } from "./planted";
+import { saveAndCheck, sameMeaning, sayResult } from "./read-back";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet, ROUNDUP_HOUR, roundup } from "./later";
 import { qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
 import { KEY_FIX, ensureOutbox, keyRefused, logWrite, once, outboxLine, outcomeOf, unsettled } from "./outbox";
@@ -3175,7 +3176,8 @@ export class IntakeBrain extends DurableObject<Env> {
       if (!confirmed[id]) return { status: 409, ok: false, text: "The plan itself says this one is done." };
       delete confirmed[id];
     }
-    await this.ctx.storage.put("sprints:confirmed", confirmed);
+    const no = sayResult(await saveAndCheck(() => this.ctx.storage.put("sprints:confirmed", confirmed), () => this.ctx.storage.get("sprints:confirmed"), (f) => sameMeaning(f, confirmed)), "that sprint's done mark");
+    if (no) return no;
     return { status: 200, ok: true, text: seen ? "Marked done." : "Taken back. It shows as built again." };
   }
 
@@ -3189,15 +3191,18 @@ export class IntakeBrain extends DurableObject<Env> {
     const all = await this.approvedSprints();
     if (action === "undo") {
       delete all[id];
-      await this.ctx.storage.put("sprints:approved", all);
+      const no = sayResult(await saveAndCheck(() => this.ctx.storage.put("sprints:approved", all), () => this.ctx.storage.get("sprints:approved"), (f) => sameMeaning(f, all)), "taking that approval back");
+      if (no) return no;
       return { status: 200, ok: true, text: "Taken back. It isn't approved now." };
     }
     if (stillWaiting(all, builds)[id]) return { status: 200, ok: true, text: `Already approved by ${all[id]!.by}.`, approval: all[id] };
     const no = whyNotApprovable({ ...s, status: (await this.sprintStates()).states[id] ?? s.status }, builds?.[id]);
     if (no) return { status: 409, ok: false, text: no };
     const approval = { by: name || "someone", at: new Date().toISOString(), title: s.title.slice(0, 160) };
-    all[id] = approval;
-    await this.ctx.storage.put("sprints:approved", all);
+    const fresh = await this.approvedSprints(); // read again just before the write: another person's approval during the checks above is kept
+    fresh[id] = approval;
+    const no2 = sayResult(await saveAndCheck(() => this.ctx.storage.put("sprints:approved", fresh), () => this.ctx.storage.get("sprints:approved"), (f) => sameMeaning(f, fresh)), "that approval");
+    if (no2) return no2;
     return { status: 200, ok: true, text: "Approved.", approval };
   }
 
@@ -3454,7 +3459,8 @@ export class IntakeBrain extends DurableObject<Env> {
   async focusOf(memberId: string): Promise<number> { const t = await this.focusUntil(memberId); return t > Date.now() ? t : 0; }
   async quietOf(memberId: string): Promise<Quiet | null> { return (await this.ctx.storage.get<Quiet>(`push:quiet:${memberId}`)) ?? null; }
   async setQuiet(memberId: string, q: Quiet): Promise<{ status: number; ok: boolean; text: string }> {
-    await this.ctx.storage.put(`push:quiet:${memberId}`, q);
+    const no = sayResult(await saveAndCheck(() => this.ctx.storage.put(`push:quiet:${memberId}`, q), () => this.ctx.storage.get<Quiet>(`push:quiet:${memberId}`), (f) => sameMeaning(f, q)), "your quiet hours");
+    if (no) return no;
     await this.dueTick(); // turned off or moved: anything held goes out now
     return { status: 200, ok: true, text: q.on ? "Saved. Alerts in those hours wait and arrive together." : "Quiet hours are off." };
   }
