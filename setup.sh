@@ -1410,6 +1410,431 @@ export function versionRoute(request: Request, env: VersionEnv): Response {
 }
 HARBOR_EOF
 
+cat > src/charter.ts <<'HARBOR_EOF'
+// Charter check (runway 87, part 1, #348): an agent is ready to work only when its charter has all five parts.
+//
+// readCharter(text) reads a charter written in Markdown: the agent, its project, one job, what it never does,
+// what good looks like, where it stops, the state file it reads again at each start, its tools and its routine.
+// checkCharter(text) lists what is missing or weak, each with the line it is on (0 when the part is absent).
+// rosterCheck(charters) checks a set of charters: two agents with the same job, an agent that approves its own work,
+// and more than six agents on one project.
+// Pure code: no network, no model, no clock, no stored state.
+
+export interface CharterLine { line: number; text: string }
+
+export interface Charter {
+  name: string;
+  nameLine: number;
+  project: string;
+  projectLine: number;
+  job: CharterLine[];
+  never: CharterLine[];
+  good: CharterLine[];
+  stops: CharterLine[];
+  state: CharterLine[];
+  tools: CharterLine[];
+  routine: CharterLine[];
+  heads: Record<Part, number>;
+  lines: string[];
+}
+
+export type Part = "job" | "never" | "good" | "stops" | "state" | "tools" | "routine";
+
+export interface CharterFinding { line: number; what: string; text: string }
+
+export interface CharterCheck { ok: boolean; name: string; findings: CharterFinding[] }
+
+export interface RosterFinding { what: string; agents: string[]; project?: string; text: string }
+
+export const MIN_NEVER = 3;
+export const MAX_PER_PROJECT = 6;
+export const HOURLY_MINUTES = 60;
+
+export const PART_NAMES: Record<"job" | "never" | "good" | "stops" | "state", string> = {
+  job: "one job",
+  never: "what it never does",
+  good: "what good looks like",
+  stops: "where it stops",
+  state: "the state file",
+};
+
+/** The six things that must wait for a person, and the words that count as naming each. */
+export const STOP_WORDS: Record<string, RegExp> = {
+  sends: /\bsend(?:s|ing)?\b/i,
+  spends: /\bspend(?:s|ing)?\b/i,
+  publishes: /\bpublish(?:es|ing)?\b/i,
+  deletes: /\bdelet(?:es|ing|e)\b/i,
+  merges: /\bmerg(?:es|ing|e)\b/i,
+  deploys: /\bdeploy(?:s|ing)?\b/i,
+};
+
+const HEADS: [Part, RegExp][] = [
+  ["job", /^(?:the\s+)?(?:one\s+)?job\b|^what\s+it\s+does\b/i],
+  ["never", /^(?:what\s+it\s+)?never\b|^what\s+it\s+(?:does\s+not|doesn't)\s+do\b|^anti-?jobs?\b/i],
+  ["good", /^(?:what\s+)?good\b/i],
+  ["stops", /^(?:where\s+it\s+)?stops?\b|^stop\s+rule\b/i],
+  ["state", /^(?:the\s+)?state(?:\s+file)?\b/i],
+  ["tools", /^(?:the\s+)?tools?\b/i],
+  ["routine", /^(?:the\s+)?(?:routines?|schedule)\b/i],
+];
+
+/** Drop control and direction characters, keeping tabs and newlines out of the way by turning them into spaces. */
+function clean(s: string): string {
+  return s.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F​-‏‪-‮⁠-⁤⁦-⁩﻿]/g, "");
+}
+
+function stripMarks(s: string): string {
+  return s.replace(/\*\*|__|`/g, "").trim();
+}
+
+function bullet(s: string): string {
+  return s.replace(/^\s*(?:[-*+•]|\d{1,3}[.)])\s+/, "").trim();
+}
+
+interface Head { part: Part | "name" | "project" | null; rest: string; isHead: boolean }
+
+function headOf(raw: string): Head {
+  const t = raw.trim();
+  const h = /^(#{1,6})\s+(.*)$/.exec(t);
+  if (h) {
+    const title = stripMarks(h[2]).replace(/[:：]\s*$/, "");
+    const m = /^(.*?)\s*[:：]\s*(.+)$/.exec(title);
+    const label = m ? m[1] : title;
+    const rest = m ? m[2] : "";
+    for (const [part, re] of HEADS) if (re.test(label)) return { part, rest, isHead: true };
+    return { part: null, rest: "", isHead: true };
+  }
+  const b = /^\*\*(.+?)\*\*\s*[:：]?\s*(.*)$/.exec(t) ?? /^([^:：]{1,40})[:：]\s*(.*)$/.exec(bullet(t));
+  if (b) {
+    const label = stripMarks(b[1]);
+    if (/^(?:agent|name)$/i.test(label)) return { part: "name", rest: stripMarks(b[2]), isHead: false };
+    if (/^project$/i.test(label)) return { part: "project", rest: stripMarks(b[2]), isHead: false };
+    for (const [part, re] of HEADS) if (re.test(label) && label.split(/\s+/).length <= 6) return { part, rest: b[2].trim(), isHead: true };
+  }
+  return { part: null, rest: "", isHead: false };
+}
+
+export function readCharter(input: unknown): Charter {
+  const text = typeof input === "string" ? input : "";
+  const lines = clean(text.replace(/\r\n?/g, "\n")).split("\n");
+  const c: Charter = {
+    name: "", nameLine: 0, project: "", projectLine: 0,
+    job: [], never: [], good: [], stops: [], state: [], tools: [], routine: [],
+    heads: { job: 0, never: 0, good: 0, stops: 0, state: 0, tools: 0, routine: 0 },
+    lines,
+  };
+  let cur: Part | null = null;
+  let fence = false;
+  lines.forEach((raw, i) => {
+    const n = i + 1;
+    if (/^\s*(?:```|~~~)/.test(raw)) { fence = !fence; return; }
+    if (fence) {
+      if (cur && raw.trim()) c[cur].push({ line: n, text: raw.trim() });
+      return;
+    }
+    if (!raw.trim()) return;
+    const h = headOf(raw);
+    if (h.part === "name") { if (!c.name) { c.name = h.rest; c.nameLine = n; } return; }
+    if (h.part === "project") { if (!c.project) { c.project = h.rest; c.projectLine = n; } return; }
+    if (h.isHead) {
+      const title = stripMarks(raw.trim().replace(/^#{1,6}\s+/, ""));
+      if (!c.name) {
+        const m = /^(?:charter\s*(?:for)?\s*[:\-–—]\s*|charter\s+for\s+)(.+)$/i.exec(title) ?? /^(.+?)\s*[:\-–—]\s*charter$/i.exec(title);
+        if (m) { c.name = stripMarks(m[1]); c.nameLine = n; }
+      }
+      cur = h.part;
+      if (cur) {
+        if (!c.heads[cur]) c.heads[cur] = n;
+        if (h.rest) c[cur].push({ line: n, text: stripMarks(h.rest) });
+      }
+      return;
+    }
+    if (cur) c[cur].push({ line: n, text: bullet(raw) });
+  });
+  if (!c.name) {
+    const first = lines.findIndex((l) => /^\s*#\s+\S/.test(l));
+    if (first >= 0) { c.name = stripMarks(lines[first].trim().replace(/^#\s+/, "")); c.nameLine = first + 1; }
+  }
+  return c;
+}
+
+// ---- one job ----
+
+const VERBS = new Set(("read reads write writes find finds card cards check checks build builds review reviews route routes scout scouts draft drafts "
+  + "plan plans score scores sort sorts file files post posts send sends test tests fix fixes watch watches track tracks sum summarize "
+  + "summarise collect collects sweep sweeps pick picks rank ranks list lists report reports audit audits triage triages research researches "
+  + "answer answers reply replies tag tags split splits claim claims assign assigns merge merges deploy deploys publish publishes delete deletes "
+  + "spend spends approve approves edit edits update updates create creates make makes run runs scan scans search searches compare compares "
+  + "count counts log logs record records note notes brief briefs remind reminds schedule schedules monitor monitors verify verifies "
+  + "translate translates format formats clean cleans label labels link links map maps index indexes extract extracts parse parses "
+  + "fetch fetches gather gathers prepare prepares propose proposes suggest suggests recommend recommends maintain maintains keep keeps "
+  + "turn turns cut cuts break breaks study studies").split(" "));
+
+function words(s: string): string[] {
+  return s.replace(/[.,;:!?()\[\]"'`]/g, " ").split(/\s+/).filter(Boolean);
+}
+
+function isNameWord(w: string | undefined): boolean {
+  return !!w && /^[\p{Lu}\p{N}]/u.test(w);
+}
+
+/** Is the "and" at index i inside a name, a quote, or joining two things that are not jobs? */
+function andIsTwoJobs(text: string, left: string, right: string): boolean {
+  const lw = words(left);
+  const rw = words(right);
+  const before = lw[lw.length - 1];
+  const after = rw[0];
+  // "Research and Development", "salt and pepper" style names: both neighbours capitalised.
+  if (isNameWord(before) && isNameWord(after)) return false;
+  // "black and white", "up and down": the same kind of short pair is not a job; only flag when the right side starts a verb.
+  if (after && VERBS.has(after.toLowerCase())) return true;
+  // Right side starts with a verb later? "reads the inbox and the bookmarks" is one job with two objects.
+  return false;
+}
+
+function maskQuoted(s: string): string {
+  return s.replace(/"[^"]*"|“[^”]*”|`[^`]*`|'[^']*'/g, (m) => " ".repeat(m.length));
+}
+
+function twoJobs(job: CharterLine[]): CharterLine | null {
+  for (const l of job) {
+    const t = maskQuoted(l.text);
+    const re = /\band\b|&(?!\w)/gi;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(t))) {
+      const left = t.slice(0, m.index);
+      const right = t.slice(m.index + m[0].length);
+      if (!left.trim() || !right.trim()) continue;
+      if (andIsTwoJobs(t, left, right)) return l;
+    }
+    // Two jobs as two sentences or a semicolon: "Reads the inbox. Writes the brief."
+    const parts = t.split(/;|\.\s+/).map((p) => p.trim()).filter(Boolean);
+    if (parts.length >= 2 && parts.filter((p) => VERBS.has((words(p)[0] ?? "").toLowerCase())).length >= 2) return l;
+  }
+  // Two job lines that each start with a verb.
+  const verbLines = job.filter((l) => VERBS.has((words(l.text)[0] ?? "").toLowerCase()));
+  if (verbLines.length >= 2) return verbLines[1];
+  return null;
+}
+
+// ---- good ----
+
+const CHECKABLE = /\d|`[^`]+`|https?:\/\/|[\w.-]+\/[\w./-]+|\b[\w-]+\.(?:md|ts|mjs|js|json|txt|yml|yaml|patch|csv)\b|\b(?:pass|passes|passed|fail|fails|failed|test|tests|tested|count|counts|link|links|listed|named|names|matches|match|equals|equal|includes|include|contains|contain|exactly|at least|at most|within|every|each|same|source|sources|dated|date|line|lines|file|files|command|output|exit code)\b/i;
+
+// ---- stops ----
+
+const WAITS = /\b(?:waits?|waiting)\s+(?:for|on)\s+(?:a\s+|the\s+)?(?:person|human|owner|connor)\b|\b(?:person|human|owner)\s+(?:approves|decides|does it|must approve)\b|\bneeds?\s+(?:a\s+)?(?:person|human)\b/i;
+const MAY = /\b(?:may|can|could|will|shall|is allowed to|allowed to|free to|gets to)\s+(?:\w+\s+){0,2}?(send|spend|publish|delete|merge|deploy)\b|\b(?:auto-?merges?|merges?\s+(?:by itself|on its own|without)|self-?merges?)\b/i;
+const NEGATED_WAIT = /\b(?:never|not|no need to|without|doesn't|does not|won't|will not)\s+(?:\w+\s+){0,2}?wait/i;
+
+// ---- state ----
+
+const FILE_LIKE = /(?:^|[\s`"'(])(?:~|\.{0,2})?\/?[\w.@-]+(?:\/[\w.@ -]+)*\.[A-Za-z0-9]{1,8}\b|(?:^|\s)[\w.-]+\/[\w./-]+/;
+
+// ---- routine ----
+
+const QUIET = /\bquiet\s+(?:when|if)\s+(?:there\s+is\s+)?nothing(?:\s+is)?\s+new\b|\bquiet\s+when\s+(?:there\s+is\s+)?nothing\s+to\s+(?:report|say)\b/i;
+
+const NUMWORD: Record<string, number> = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, ten: 10, twelve: 12, fifteen: 15, twenty: 20, thirty: 30, half: 0.5, quarter: 0.25 };
+
+function num(s: string): number {
+  const k = s.toLowerCase();
+  if (k in NUMWORD) return NUMWORD[k];
+  if (/^an?$/.test(k)) return 1;
+  return Number(k);
+}
+
+/** Minutes between runs, or null when the line gives no schedule. */
+export function intervalMinutes(line: string): number | null {
+  const t = line.toLowerCase();
+  const cron = /(?:^|[\s`])([\d*/,-]+)\s+([\d*/,-]+)\s+([\d*/,-]+)\s+([\d*/,-]+)\s+([\d*/,-]+)(?=$|[\s`.,;:])/.exec(line);
+  if (cron) {
+    const min = cron[1];
+    if (min === "*") return 1;
+    const step = /^\*\/(\d+)$/.exec(min);
+    if (step) return Number(step[1]);
+    const list = min.split(",").filter(Boolean);
+    if (list.length > 1) return 60 / list.length;
+    const hour = cron[2];
+    if (hour === "*") return 60;
+    const hs = /^\*\/(\d+)$/.exec(hour);
+    if (hs) return 60 * Number(hs[1]);
+    return 60 * Math.max(1, hour.split(",").length > 1 ? 24 / hour.split(",").length : 24);
+  }
+  if (/\b(?:every|each)\s+(?:second|minute)\b|\bminutely\b|\bcontinuously\b|\ball the time\b/.test(t)) return 1;
+  if (/\btwice\s+(?:an|per|every)\s+hour\b/.test(t)) return 30;
+  if (/\b(?:every|each)\s+half[- ]hour\b|\bhalf[- ]hourly\b/.test(t)) return 30;
+  if (/\b(?:every|each)\s+quarter[- ]hour\b/.test(t)) return 15;
+  let m = /\b(\d+|one|two|three|four|five|six|ten|twelve|fifteen|twenty|thirty)\s+times\s+(?:an|per|every|each)\s+(hour|day|minute)\b/.exec(t);
+  if (m) {
+    const n = num(m[1]);
+    const span = m[2] === "hour" ? 60 : m[2] === "day" ? 1440 : 1;
+    return n > 0 ? span / n : null;
+  }
+  m = /\b(?:every|each)\s+(\d+(?:\.\d+)?|one|two|three|four|five|six|ten|twelve|fifteen|twenty|thirty|half|quarter|an?|few)?\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|weeks?)\b/.exec(t);
+  if (m) {
+    const n = m[1] ? (m[1] === "few" ? 3 : num(m[1])) : 1;
+    const u = m[2];
+    const mult = /^s/.test(u) ? 1 / 60 : /^m/.test(u) ? 1 : /^h/.test(u) ? 60 : /^d/.test(u) ? 1440 : 10080;
+    return n * mult;
+  }
+  if (/\bhourly\b|\bevery hour\b|\beach hour\b/.test(t)) return 60;
+  if (/\b(?:daily|weekly|monthly|nightly|every day|each day|once a day|once a week)\b/.test(t)) return 1440;
+  return null;
+}
+
+function fmt(n: number): string {
+  return Number.isInteger(n) ? String(n) : n.toFixed(1);
+}
+
+export function checkCharter(input: unknown): CharterCheck {
+  const c = readCharter(input);
+  const findings: CharterFinding[] = [];
+  const add = (line: number, what: string) => findings.push({ line, what, text: line > 0 ? `line ${line}: ${what}` : what });
+
+  // 1. one job
+  if (!c.heads.job || c.job.length === 0) add(c.heads.job, `missing: ${PART_NAMES.job}`);
+  else {
+    const two = twoJobs(c.job);
+    if (two) add(two.line, "weak: two jobs joined by \"and\"");
+  }
+
+  // 2. what it never does
+  if (!c.heads.never || c.never.length === 0) add(c.heads.never, `missing: ${PART_NAMES.never}`);
+  else {
+    const neverLines = c.never.filter((l) => /\bnever\b|\bdoes not\b|\bdoesn't\b|\bnot\b/i.test(l.text));
+    const count = neverLines.length;
+    if (count < MIN_NEVER) add(c.heads.never, `weak: fewer than three "never" lines (${count})`);
+  }
+
+  // 3. what good looks like
+  if (!c.heads.good || c.good.length === 0) add(c.heads.good, `missing: ${PART_NAMES.good}`);
+  else if (!c.good.some((l) => CHECKABLE.test(l.text))) add(c.heads.good, "weak: \"good\" with nothing that can be checked");
+
+  // 4. where it stops
+  if (!c.heads.stops || c.stops.length === 0) add(c.heads.stops, `missing: ${PART_NAMES.stops} (no stop rule)`);
+  else {
+    const text = c.stops.map((l) => l.text).join("\n");
+    const lacks = Object.keys(STOP_WORDS).filter((k) => !STOP_WORDS[k].test(text));
+    const waits = c.stops.some((l) => WAITS.test(l.text) && !NEGATED_WAIT.test(l.text));
+    if (lacks.length || !waits) {
+      const bits = [];
+      if (lacks.length) bits.push(`does not name ${lacks.join(", ")}`);
+      if (!waits) bits.push("does not say it waits for a person");
+      add(c.heads.stops, `fails: "where it stops" ${bits.join(" and ")}`);
+    }
+  }
+  // A charter that lets itself merge, deploy and so on fails, wherever it says so.
+  c.lines.forEach((raw, i) => {
+    const t = raw.trim();
+    if (!t) return;
+    const m = MAY.exec(t);
+    if (m && !/\b(?:never|not|n't|nobody|no one)\b/i.test(t.slice(0, m.index + m[0].length))) {
+      add(i + 1, `fails: the charter may ${(m[1] ?? "merge").toLowerCase()}`);
+    }
+  });
+
+  // 5. the state file
+  if (!c.heads.state || c.state.length === 0) add(c.heads.state, `missing: ${PART_NAMES.state} (no state file)`);
+  else if (!c.state.some((l) => FILE_LIKE.test(l.text) && !/\b(?:none|no state file|nothing)\b/i.test(l.text))) add(c.heads.state, "weak: no state file named");
+
+  // tools
+  if (c.tools.length) {
+    const jobText = c.job.map((l) => l.text).join("\n").toLowerCase();
+    for (const l of c.tools) {
+      for (const piece of l.text.split(/,|;/)) {
+        const tool = stripMarks(piece).replace(/\s*\(.*?\)\s*/g, " ").trim();
+        if (!tool || /^(?:none|no tools)$/i.test(tool)) continue;
+        // A tool is a short name. A sentence that follows the list is not a tool.
+        if (tool.length > 60 || /[.!?]\s|\b(?:may|can|will|never|is|are|does)\b/i.test(tool)) continue;
+        if (!jobText.includes(tool.toLowerCase())) add(l.line, `weak: tool "${tool}" is listed but no line of the job uses it`);
+      }
+    }
+  }
+
+  // routine
+  const routineLines: CharterLine[] = [...c.routine];
+  if (!c.heads.routine) {
+    c.lines.forEach((raw, i) => {
+      if (/\broutine\b/i.test(raw) && !/^\s*#/.test(raw)) routineLines.push({ line: i + 1, text: raw.trim() });
+    });
+  }
+  if (routineLines.length || c.heads.routine) {
+    const all = routineLines.map((l) => l.text).join("\n") + "\n" + c.lines.join("\n");
+    const at = c.heads.routine || routineLines[0]?.line || 0;
+    if (!QUIET.test(all)) add(at, "routine: no \"quiet when nothing is new\" line");
+    for (const l of routineLines) {
+      const mins = intervalMinutes(l.text);
+      if (mins !== null && mins < HOURLY_MINUTES) { add(l.line, `routine: runs more than hourly (every ${fmt(mins)} min)`); break; }
+    }
+  }
+
+  findings.sort((a, b) => a.line - b.line);
+  return { ok: findings.length === 0, name: c.name, findings };
+}
+
+// ---- roster ----
+
+export interface RosterEntry { name?: string; project?: string; text?: string }
+
+function normJob(c: Charter): string {
+  return c.job.map((l) => l.text).join(" ").toLowerCase().replace(/[`*_]/g, "").replace(/[^\p{L}\p{N}\s]/gu, " ").replace(/\s+/g, " ").trim();
+}
+
+function normKey(s: string): string {
+  return s.toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+const OWN_APPROVE = /\bapprov\w*\s+(?:its|their|his|her|my|your)\s+own\b|\bself[- ]?approv\w*|\bapprov\w*\s+(?:its|their)\s+own\s+work\b|\bapprov\w*\s+(?:itself|themselves)\b/i;
+const OWN_NEG = /\b(?:never|not|n't|nobody|no one|cannot|can't)\b/i;
+
+export function rosterCheck(input: unknown): RosterFinding[] {
+  const list: unknown[] = Array.isArray(input) ? input : [];
+  const agents = list.map((item, i) => {
+    const obj = item && typeof item === "object" && !Array.isArray(item) ? (item as RosterEntry) : null;
+    const text = typeof item === "string" ? item : typeof obj?.text === "string" ? obj.text : "";
+    const c = readCharter(text);
+    const name = (typeof obj?.name === "string" && obj.name.trim()) || c.name || `charter ${i + 1}`;
+    const project = (typeof obj?.project === "string" && obj.project.trim()) || c.project;
+    return { name: clean(name).trim(), project: clean(project).trim(), c, text };
+  });
+  const out: RosterFinding[] = [];
+
+  const byJob = new Map<string, typeof agents>();
+  for (const a of agents) {
+    const j = normJob(a.c);
+    if (!j) continue;
+    byJob.set(j, [...(byJob.get(j) ?? []), a]);
+  }
+  for (const group of byJob.values()) {
+    if (group.length < 2) continue;
+    const names = group.map((a) => a.name);
+    out.push({ what: "same job", agents: names, text: `same job: ${names.join(", ")}` });
+  }
+
+  for (const a of agents) {
+    const hit = a.c.lines.find((raw) => {
+      const m = OWN_APPROVE.exec(raw);
+      return !!m && !OWN_NEG.test(raw.slice(0, m.index));
+    });
+    if (hit) out.push({ what: "approves its own work", agents: [a.name], text: `${a.name} approves its own work` });
+  }
+
+  const byProject = new Map<string, typeof agents>();
+  for (const a of agents) {
+    if (!a.project) continue;
+    const k = normKey(a.project);
+    byProject.set(k, [...(byProject.get(k) ?? []), a]);
+  }
+  for (const group of byProject.values()) {
+    if (group.length <= MAX_PER_PROJECT) continue;
+    const names = group.map((a) => a.name);
+    out.push({ what: "more than six on one project", agents: names, project: group[0].project, text: `more than six on one project: ${group[0].project} has ${group.length} (${names.join(", ")})` });
+  }
+  return out;
+}
+HARBOR_EOF
+
 cat > src/http-method-validation.ts <<'HARBOR_EOF'
 /**
  * HTTP method validation for the edge's API routes (issue #59).
