@@ -435,3 +435,25 @@ export class T extends DurableObject {
     return "ok";
   } }
 export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("w")).run(), "ok"); } };`, true));
+
+test("the Atlas is stored, replaced, refused and read back in a real Durable Object's SQL, and a wrong key is 401 (runway 56)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { atlasLinks, atlasRoute, specAtlasLines } from "./src/atlas-store.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.sql = state.storage.sql; }
+  async run() {
+    const w = (id, o = {}) => ({ id, title: "Title " + id, link: "https://example.test/" + id, section: "Tools", phase: "S7", licence: "MIT", held: false, careList: false, ...o });
+    const send = (body, key = "k") => atlasRoute(new Request("https://x.test/_intake/atlas", { method: "POST", headers: { authorization: "Bearer " + key }, body: JSON.stringify(body) }), "k", this.sql);
+    assert.equal(atlasLinks(this.sql, "S7").state, "not loaded");
+    assert.equal((await send({ rows: [w("a")] }, "wrong")).status, 401);
+    assert.equal(atlasLinks(this.sql, "S7").state, "not loaded");
+    const r = await (await send({ rows: [w("a"), w("b"), w("h", { held: true })] })).json();
+    assert.deepEqual(r.counts, { received: 3, taken: 2, replaced: 0, refused: 1, unreadable: 0, same: 0, withdrawn: 0 });
+    const r2 = await (await send({ rows: [w("a", { title: "New" }), w("b"), "junk"] })).json();
+    assert.deepEqual(r2.counts, { received: 3, taken: 1, replaced: 1, refused: 0, unreadable: 1, same: 1, withdrawn: 0 });
+    const a = atlasLinks(this.sql, "S7");
+    assert.equal(a.state, "found"); assert.deepEqual(a.links.map((l) => l.title), ["New", "Title b"]);
+    assert.equal(atlasLinks(this.sql, "S9").state, "none");
+    assert.equal(specAtlasLines(this.sql, "S7").length, 3);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
