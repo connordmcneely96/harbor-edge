@@ -6697,6 +6697,13 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const l = cheaperWatchLine(this.ctx.storage.sql, Date.now());
     return l ? "\n" + l : "";
   }
+
+  /** Runway 29c: when each seat last posted (a runtime "answered lately"). null = never, undefined = could not read. Read-only. */
+  async seatPosts(): Promise<Record<string, number | null | undefined>> {
+    const out: Record<string, number | null | undefined> = {};
+    for (const id of SEATS) out[id] = await this.seatRecord(id).then((r) => r.post?.at ?? null, () => undefined);
+    return out;
+  }
 }
 const receiptBusy = new Set<string>();
 

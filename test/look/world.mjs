@@ -3,6 +3,7 @@ import { bridgeView, cardItems, merge as mergeQueue, pullItems } from "../../src
 import { mergesByWeek, progressOf } from "../../src/sprint-list.ts";
 import { layOut } from "../../src/review.ts";
 import { buildCatalog } from "../../src/catalog.ts";
+import { factsFrom, screen as loadoutScreen } from "../../src/loadout.ts";
 
 const now = Date.now(), H = 3_600_000, repo = "acme/tide-table";
 const card = (id, title, x = {}) => ({ id, title, lane: "engine", repo, priority: "P1", ...x });
@@ -34,6 +35,7 @@ export const world = {
   "/api/v1/sprints/progress": progress,
   "/api/v1/sprints": { ...list, rule: "live", live: true, broken: {}, states: byId, builds: {}, pulls: {}, approved: {}, confirmed: {}, at, progress },
   "/api/v1/agents": { at, paused: null, blind: [], runs: [run(8, "One briefing call for every agent", "working", 2), run(7, "Stuck flags", "done", 4, { took: "4m 52s", pull: 12 })], held: [], usage: [{ agent: "claude", runs: 7, merged: 5, nothing: 2, before: 4 }, { agent: "unknown", runs: 1, merged: 0, nothing: 0, before: 0 }], crew: [{ id: "claude", names: ["Claude"], state: "working", line: "Building one thing now", reach: "Starts when you mention it", engine: "claude", work: [] }, { id: "grok", names: ["Grok"], state: "quiet", line: "Nothing open", reach: "Woken when you mention it", engine: "grok", work: [] }], tries: [{ repo, issue: 7, agent: "claude", at: now - H, outcome: "worked", why: "", title: "Stuck flags" }] },
+  "/api/v1/loadout": { ...loadoutScreen(factsFrom({ routes: [{ task: "lld.answer", model: "@cf/example/made-up-model-32b" }], skills: [{ id: "clock-in", name: "clock-in" }], tools: [{ id: "mcp:demo", name: "demo", on: true, notSetUp: false }, { id: "mcp:later", name: "later", on: false, notSetUp: true }], seats: { grok: now - H }, now, routerVersion: "router-v3" })), toolsRead: true, leftOut: 0 },
   "/api/v1/catalog": await buildCatalog({ servers: "" }),
   "/api/v1/pull": { repo, pr: 12, title: "Stuck flags and an attempt log (runway 268)", body: "**Changed**\n- Quiet tasks raise a flag\n\n**Passed**\n- 959 tests", by: "sam", url: pull.url, state: "open", conflicts: false, add: 3, del: 1, files: 1, more: 0, secret: false, checks: { word: "passed", runs: [{ name: "check", state: "success", url: "" }] }, chapters: layOut([{ filename: "src/tide.ts", status: "modified", additions: 3, deletions: 1, changes: 4, patch: "@@ -1,2 +1,4 @@\n-const a = 1;\n+const a = 2;\n+const b = 'a rather long line of code that is wider than a small phone screen';\n+export { a, b };\n x" }]) },
   "/api/v1/push": { key: null },
