@@ -143,6 +143,7 @@ import { NotebookDesk, pickNotes } from "./notebook-fallback";
 import { onGreen as crossCheckGreen, sweep as crossCheckSweep, type CrossIO } from "./cross-check";
 import { spaceStep, type SpaceReply, type SpaceRequest } from "./space-context";
 import { runQuiz, sundayPost, type QuizOp } from "./knowledge-quiz";
+import { countCall, callsSince, freeModelsText, freePool, freeWeekLine } from "./free-pool";
 import { readWaiting, ringOnce, waitingReply, type WaitRead } from "./ticket-graph";
 import { firstAnswers, planningAskStep, seatsFrom, type AskIO, type AskState } from "./planning-ask";
 import { NO_QUESTION, PRIVATE_BLOCKED_LABEL, claimBlockedAlert, clipQuestion, extractBlockedQuestion, questionKey, readBoardStage, readStageRow, recordStageBlock, recordStageCheck, recordStageMerged, recordStageUnblock } from "./stage-store";
@@ -1589,6 +1590,7 @@ export class IntakeBrain extends DurableObject<Env> {
   }
 
   spendRecord(agent: Agent, usd: number): void {
+    countCall(this.ctx.storage.sql, Date.now()); // runway 71: never throws
     this.ctx.storage.sql.exec(
       "INSERT INTO spend (week, agent, usd, calls) VALUES (?, ?, ?, 1) ON CONFLICT(week, agent) DO UPDATE SET usd = usd + excluded.usd, calls = calls + 1",
       isoWeek(), agent, usd,
@@ -3314,7 +3316,7 @@ export class IntakeBrain extends DurableObject<Env> {
       // Sunday evening in Texas is already Monday, a new week, in UTC: the spend is the week that just ended.
       const s = this.ctx.storage.sql.exec("SELECT COALESCE(SUM(usd), 0) AS usd, COALESCE(SUM(calls), 0) AS calls FROM spend WHERE week = ?", isoWeek(new Date(Date.now() - 86_400_000))).toArray()[0], spent = { usd: Number(s?.usd ?? 0), calls: Number(s?.calls ?? 0) };
       const rm = await this.rulesMonth(); // runway 127: once a month, the rules nobody needs
-      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: weekMessage(this.quality(rows, 7), this.quality(rows, 7, 7), spent) + (await this.manualWeek()) + this.watchWeek() + rm.text, actingMode: "direct" }).catch((err) => this.maybeSaid(key, week, err));
+      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: weekMessage(this.quality(rows, 7), this.quality(rows, 7, 7), spent) + (await this.manualWeek()) + this.watchWeek() + this.freeWeek() + rm.text, actingMode: "direct" }).catch((err) => this.maybeSaid(key, week, err));
       await this.ctx.storage.put(key, week);
       await rm.done();
       log.push("weekly: posted the week in numbers");
@@ -6801,6 +6803,13 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const out: Record<string, number | null | undefined> = {};
     for (const id of SEATS) out[id] = await this.seatRecord(id).then((r) => r.post?.at ?? null, () => undefined);
     return out;
+  }
+  private freeWeek(): string {
+    try { return "\n" + freeWeekLine(callsSince(this.ctx.storage.sql, Date.now(), 7)); } catch { return ""; }
+  }
+  /** `@LLD Agent free models` (runway 71, part 2): reads only; moves no job. */
+  async freeModels(): Promise<string> {
+    try { return freeModelsText(freePool(), null, Date.now(), callsSince(this.ctx.storage.sql, Date.now(), 1)); } catch { return "Free models: could not be read."; }
   }
 }
 const receiptBusy = new Set<string>();

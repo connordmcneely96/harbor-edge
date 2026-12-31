@@ -2,7 +2,7 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { emptyUsed, limitReached, makePool, nextDayStart, pick, poolText, record, type PoolEntryInput, type Used } from "../src/free-pool.ts";
+import { FREE_MODELS, callsSince, countCall, freeModelsText, freePool, freeWeekLine, emptyUsed, limitReached, makePool, nextDayStart, pick, poolText, record, type PoolEntryInput, type Used } from "../src/free-pool.ts";
 
 const NOW = Date.parse("2026-12-31T12:00:00Z");
 const DAY = 86_400_000;
@@ -235,5 +235,84 @@ describe("nothing here can choose a paid model", () => {
     }
     assert.equal(pick(pool, PUBLIC, u, NOW).kind, "none");
     assert.equal(u.rows.reduce((s, r) => s + r.requests, 0), 9, "3 models x 3 requests, then stops");
+  });
+});
+
+// ---- part 2: the list, Harbor's own calls ------------------------------------
+
+type Rows = Map<string, number>;
+const fakeSql = (rows: Rows = new Map(), boom = false) => ({
+  rows,
+  exec(q: string, ...b: unknown[]) {
+    if (boom) throw new Error("sql down");
+    if (/^INSERT/.test(q)) rows.set(String(b[0]), (rows.get(String(b[0])) ?? 0) + 1);
+    if (/^SELECT/.test(q)) { let t = 0; for (const [d, c] of rows) if (d >= String(b[0]) && d <= String(b[1])) t += c; return { toArray: () => [{ n: t }] }; }
+    return { toArray: () => [] };
+  },
+});
+const T0 = Date.parse("2026-12-31T23:59:59.999Z");
+
+describe("the free list (runway 71, part 2)", () => {
+  test("every entry has an https page and a date; no price, no paid model", () => {
+    for (const e of FREE_MODELS) { assert.match(e.source, /^https:\/\//); assert.ok(!Number.isNaN(Date.parse(String(e.readAt)))); }
+    const src = JSON.stringify(FREE_MODELS);
+    assert.doesNotMatch(src, /\$|price|usd|paid|gpt|claude|opus/i);
+  });
+  test("Workers AI text: allowance, its own page date, opens at 00:00 UTC, our calls only, elsewhere unknown", () => {
+    const t = freeModelsText(freePool(), null, NOW, 7);
+    assert.match(t, /10,000 neurons a day \(page read 2026-12-31\)/);
+    assert.match(t, /left today: not readable/);
+    assert.match(t, /7 of its own calls/);
+    assert.match(t, /elsewhere on this account are not known/);
+    assert.match(t, /opens again: 2027-01-01T00:00:00.000Z/);
+    assert.doesNotMatch(t, /all free|unlimited/i);
+  });
+  test("a neuron-metered entry is never picked: neurons used can't be read", () => {
+    assert.equal(pick(freePool(), PUBLIC, emptyUsed(), NOW).kind, "none");
+  });
+  test("could not read calls is said, and is not 0", () => {
+    const t = freeModelsText(freePool(), null, NOW, null);
+    assert.match(t, /could not be read/); assert.doesNotMatch(t, /\b0 of its own/);
+  });
+  test("a rule older than 30 days says check again with its date; training flag shows public text only", () => {
+    const old = makePool([{ ...FREE_MODELS[0]!, readAt: "2026-10-01" }]);
+    assert.match(freeModelsText(old, null, NOW, 0), /check again \(read 2026-10-01\)/);
+    assert.match(freeModelsText(makePool([{ ...FREE_MODELS[0]!, trainsOnPrompts: true }]), null, NOW, 0), /public text only/);
+  });
+  test("empty pool, odd names and a bad clock never throw", () => {
+    assert.match(freeModelsText(makePool([]), null, NOW, 0), /none on record/);
+    assert.match(freeModelsText(freePool(), null, NaN, 0), /clock could not be read/);
+    const odd = makePool([{ ...FREE_MODELS[0]!, model: "x\n\u0000<b>\u202e" + "y".repeat(200), provider: "p\r\nq" }]);
+    assert.equal(freeModelsText(odd, null, NOW, 1).split("\n").length, 3);
+  });
+});
+
+describe("Harbor's own calls are counted", () => {
+  test("two at once count twice; the day turns over at UTC midnight (edge)", () => {
+    const s = fakeSql();
+    countCall(s, T0); countCall(s, T0);
+    countCall(s, T0 + 1);
+    assert.equal(callsSince(s, T0, 1), 2);
+    assert.equal(callsSince(s, T0 + 1, 1), 1);
+    assert.equal(callsSince(s, T0 + 1, 7), 3);
+  });
+  test("a restart in the middle keeps the count (it is in storage, not memory)", () => {
+    const rows: Rows = new Map();
+    countCall(fakeSql(rows), NOW);
+    assert.equal(callsSince(fakeSql(rows), NOW, 1), 1);
+  });
+  test("a storage fault never throws out of counting, and reading it says null, not 0", () => {
+    const bad = fakeSql(new Map(), true);
+    assert.doesNotThrow(() => countCall(bad, NOW));
+    assert.equal(callsSince(bad, NOW, 1), null);
+    assert.equal(callsSince(fakeSql(), NaN, 1), null);
+    assert.equal(callsSince(fakeSql(), NOW, 0), null);
+    assert.equal(callsSince(fakeSql(), NOW, 1), 0, "nothing counted is 0 only when storage read fine");
+  });
+  test("the Sunday line: unreadable is not 0, and 'could have taken' is said to be not on record", () => {
+    assert.match(freeWeekLine(null), /could not be read/);
+    assert.match(freeWeekLine(12), /12 model calls/);
+    assert.match(freeWeekLine(12), /not on record/);
+    assert.doesNotMatch(freeWeekLine(null), /\b0\b/);
   });
 });
