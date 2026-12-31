@@ -107,6 +107,7 @@ import { answeredText, fixComment, strayed, lookFirst, notesProblem, type FixNot
 import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
 import { ensureHealth, KEEP_MS as HEALTH_KEEP_MS, lookDue, ROLLBACK_PATH, ROWS_MAX, verdict, type Hit } from "./health";
 import { logFor, noteOf, recordPullFiles, recordRun } from "./work-log";
+import { pullReceiptText, receiptDue } from "./receipt";
 import { crewOf, heldBy, newestRuns, pullFor, runOf, sayComment, sayProblem, type GhComment, type GhIssue, type Run } from "./live";
 import { HUB_LABEL, HUB_READ_ERROR, HUB_RECHECK_MS, apiBillingOn, buildHubLines, decideBilling, heartbeatDue, answerComment, hubCapabilities, hubIssue, hubProgress, needsYou, hubRepos, isAdmin, pickRepo, type HubInvocation, type HubLine, type HubRowInput, type HubSeatInput } from "./hub";
 import {
@@ -4144,7 +4145,8 @@ export class IntakeBrain extends DurableObject<Env> {
         const item = this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ?", row.item_id).toArray()[0];
         const ok = suite.conclusion === "success";
         const why = ok ? null : await this.whyRed(repo, ref.number, String(suite.head_sha ?? ""));
-        await tell(item, `${ok ? "🟢 Checks passed" : `🔴 Checks ${suite.conclusion ?? "failed"}`} on [PR #${ref.number}](${row.url})${ok ? " — ready for review." : ` — ${redText(why!)}`}`);
+        const receipt = ok ? await this.receiptFor(repo, ref.number, String(suite.head_sha ?? "")) : ""; // 152: the receipt replaces the longer text, in the same one message
+        await tell(item, `${ok ? "🟢 Checks passed" : `🔴 Checks ${suite.conclusion ?? "failed"}`} on [PR #${ref.number}](${row.url})${ok ? " — ready for review." : ` — ${redText(why!)}`}${receipt}`);
         await this.alert(ok
           ? { level: "high", title: `PR #${ref.number} ready for review`, body: `${String(item?.title ?? "A Harbor build")} passed its checks in ${repo.split("/")[1]}.`, url: String(row.url) }
           : { level: "high", title: why!.cause === "environment" ? `The check machine failed: PR #${ref.number}` : `Build checks ${suite.conclusion ?? "failed"}: PR #${ref.number}`, body: `${String(item?.title ?? "A Harbor build")} in ${repo.split("/")[1]}: ${redText(why!)}`, url: String(row.url) });
@@ -6157,7 +6159,31 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     } catch (err) { log.push(`released holds not read: ${String(err).slice(0, 120)}`); }
   }
 
+
+  /** Runway 152: the change receipt for a pull request, read from GitHub. "" means send the plain line; this never throws. */
+  private async receiptFor(repo: string, pr: number, sha: string): Promise<string> {
+    const key = `${repo.toLowerCase()}#${pr}`;
+    if (!sha || receiptBusy.has(key)) return "";
+    receiptBusy.add(key); // set before the first await: two events at once make one receipt
+    try {
+      const now = Date.now(), stored = `receipt:${key}`;
+      if (!receiptDue(await this.ctx.storage.get(stored), sha, now)) return "";
+      await this.ctx.storage.put(stored, { sha, at: now }); // taken before it is posted: a restart in between loses the receipt, never doubles it
+      const [pull, files, checks] = await Promise.all([
+        this.gh("GET", `/repos/${repo}/pulls/${pr}`).catch(() => null) as Promise<{ title?: string; body?: string | null } | null>,
+        this.gh("GET", `/repos/${repo}/pulls/${pr}/files?per_page=100`).catch(() => null) as Promise<PullFile[] | null>,
+        this.gh("GET", `/repos/${repo}/commits/${sha}/check-runs?per_page=100`).catch(() => null) as Promise<{ total_count?: number; check_runs?: unknown[] } | null>,
+      ]);
+      const runs = checks && Array.isArray(checks.check_runs) ? checks.check_runs : null;
+      return "\n\n" + pullReceiptText({
+        sha, title: pull?.title, body: pull?.body,
+        files: Array.isArray(files) ? files : null, filesTruncated: Array.isArray(files) && files.length >= 100,
+        runs: runs as never, runsTruncated: !!runs && Number(checks?.total_count) > runs.length,
+      });
+    } catch { return ""; } finally { receiptBusy.delete(key); }
+  }
 }
+const receiptBusy = new Set<string>();
 
 // ── Not live yet (637J) ─────────────────────────────────────────────────────
 // Merging does not deploy; only the manual Deploy Harbor workflow does. "status" names the

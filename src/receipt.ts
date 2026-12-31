@@ -1,5 +1,6 @@
 // Change receipt for every run (runway 152, part 1, #343). Pure code: no network, no storage, no model, no clock.
 // Part 2 wires it in.
+import { evidenceLine, rankEvidence, type EvidenceRecord } from "./evidence";
 
 export const NOT_GIVEN = "not given";
 export const RISK_TIERS = [
@@ -354,4 +355,114 @@ export function receiptText(input?: unknown): string {
     line("Risks", r.risks),
     line("Needs a person", r.needsPerson),
   ].join("\n");
+}
+
+// ---- Part 2 (#436): a receipt for a pull request, filled from what GitHub says ----
+// Still pure: the caller reads GitHub and hands the answers in. Nothing here stores, calls out or reads a clock.
+export const RECEIPT_EVERY_MS = 3_600_000;
+const SECTION_ITEMS = 10;
+
+/** The lines under a heading or bold label named `name` (Changed, Passed, Remains). null = there is no such part. */
+export function bodySection(body: unknown, name: string): string[] | null {
+  if (typeof body !== "string") return null;
+  const names = "changed|passed|remains|next action";
+  const head = new RegExp("^\\s*(?:#{1,6}\\s*|\\*\\*|__)?\\s*(" + names + ")\\b[^\\n:*_]{0,40}(?:\\*\\*|__)?\\s*:?\\s*(?:\\*\\*|__)?\\s*(.*)$", "i");
+  let inside = false, found = false;
+  const out: string[] = [];
+  for (const raw of body.split(/\r\n|[\n\r\u2028\u2029]/)) {
+    const m = head.exec(raw);
+    const bare = /^\s*#{1,6}\s/.test(raw);
+    if (m && (bare || /^\s*(?:\*\*|__)/.test(raw) || /^\s*[A-Za-z ]+:/.test(raw))) {
+      inside = m[1]!.toLowerCase() === name.toLowerCase();
+      if (inside) { found = true; if (m[2]!.trim()) out.push(m[2]!.trim()); }
+      continue;
+    }
+    if (bare) { inside = false; continue; }
+    if (inside) {
+      const t = raw.replace(/^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s*)?/, "").trim();
+      if (t) out.push(t);
+    }
+  }
+  return found ? out.slice(0, SECTION_ITEMS) : null;
+}
+
+export interface GhCheckRun {
+  name?: unknown; status?: unknown; conclusion?: unknown; head_sha?: unknown;
+  started_at?: unknown; completed_at?: unknown; html_url?: unknown;
+}
+export interface PullFacts {
+  sha: string;
+  title?: unknown;
+  body?: unknown;
+  /** null = GitHub could not be read. [] = it was read and nothing changed. */
+  files: ChangedFile[] | null;
+  filesTruncated?: boolean;
+  /** null = could not be read. [] = read, none on record. */
+  runs: GhCheckRun[] | null;
+  runsTruncated?: boolean;
+}
+
+const IGNORED = new Set(["neutral", "skipped"]);
+
+/** The check runs of this exact commit. Others are dropped. Returns what is on record and how many have not finished. */
+export function runRecords(runs: GhCheckRun[], sha: string): { records: EvidenceRecord[]; open: number; checks: Verified[]; failed: string[] } {
+  const records: EvidenceRecord[] = [], checks: Verified[] = [], failed: string[] = [];
+  let open = 0;
+  runs.forEach((r) => {
+    if (!r || typeof r !== "object" || typeof r.head_sha !== "string" || r.head_sha.toLowerCase() !== sha.toLowerCase()) return;
+    const name = plainWords(r.name) || "a check";
+    if (r.status !== "completed" || typeof r.conclusion !== "string") { open++; return; }
+    if (IGNORED.has(r.conclusion)) return;
+    const status = r.conclusion === "success" ? "pass" : "fail";
+    // Anything but "success" is not a pass, including an answer we do not know.
+    const t = Date.parse(String(r.completed_at ?? "")), s = Date.parse(String(r.started_at ?? ""));
+    const check = /type|tsc/i.test(name) ? "types" : /test/i.test(name) ? "test" : "other"; // the time is only for ordering; a bad one sorts first
+    records.push({ kind: "run", name, check, status, at: Number.isFinite(t) ? t : Number.isFinite(s) ? s : 0, ref: typeof r.html_url === "string" ? r.html_url : undefined });
+    if (status === "pass") checks.push({ claim: name, command: "check run on this commit", result: "passed" });
+    else failed.push(name + " (" + plainWords(r.conclusion) + ")");
+  });
+  return { records, open, checks, failed };
+}
+
+/** One evidence line from the check runs of the exact commit. Unread, unfinished and none on record are different answers. */
+export function pullEvidenceLine(runs: GhCheckRun[] | null, sha: string, truncated = false): string {
+  if (!runs) return "Evidence: could not read the checks.";
+  const { records, open } = runRecords(runs, sha);
+  const red = records.some((r) => r.kind === "run" && r.status === "fail");
+  if (!red && truncated) return "Evidence: could not read all the checks.";
+  if (!red && open) return "Evidence: none (0/4), checks still running.";
+  if (!red && records.length && records.every((r) => r.kind === "run" && r.status === "pass")) records.push({ kind: "log", errors: 0 });
+  return evidenceLine(rankEvidence(records));
+}
+
+/** The receipt and its evidence line as one message. What GitHub does not say is "not given", never a guess. */
+export function pullReceiptText(f: PullFacts): string {
+  const sha = typeof f?.sha === "string" ? f.sha : "";
+  const runs = Array.isArray(f?.runs) ? f.runs : null;
+  const { checks, failed } = runs ? runRecords(runs, sha) : { checks: [] as Verified[], failed: [] as string[] };
+  const claimed = bodySection(f?.body, "Passed") ?? [];
+  const risks: string[] = [];
+  if (!Array.isArray(f?.files)) risks.push("the files could not be read");
+  else if (f.filesTruncated) risks.push("only the first files were read");
+  if (!runs) risks.push("the checks could not be read");
+  const remains = bodySection(f?.body, "Remains");
+  const text = receiptText({
+    objective: f?.title,
+    changed: bodySection(f?.body, "Changed") ?? undefined,
+    files: Array.isArray(f?.files) ? f.files : undefined,
+    verified: checks,
+    notVerified: [...failed.map((x) => "failed: " + x), ...claimed.map((c) => "body says: " + c)],
+    risks,
+    needsPerson: remains ?? undefined,
+  });
+  return text + "\n" + pullEvidenceLine(runs, sha, !!f?.runsTruncated);
+}
+
+/** One receipt per commit, and a new commit gets one at most once an hour. A bad record never blocks the first one. */
+export function receiptDue(prev: unknown, sha: string, now: number): boolean {
+  if (!sha || !Number.isFinite(now)) return false;
+  const p = prev as { sha?: unknown; at?: unknown } | null | undefined;
+  if (!p || typeof p !== "object" || typeof p.sha !== "string" || typeof p.at !== "number" || !Number.isFinite(p.at)) return true;
+  if (p.sha.toLowerCase() === sha.toLowerCase()) return false;
+  return now - p.at >= RECEIPT_EVERY_MS || now < p.at - RECEIPT_EVERY_MS; // a clock set far back is not a reason to stay silent
 }

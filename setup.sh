@@ -6709,6 +6709,7 @@ import { answeredText, fixComment, strayed, lookFirst, notesProblem, type FixNot
 import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
 import { ensureHealth, KEEP_MS as HEALTH_KEEP_MS, lookDue, ROLLBACK_PATH, ROWS_MAX, verdict, type Hit } from "./health";
 import { logFor, noteOf, recordPullFiles, recordRun } from "./work-log";
+import { pullReceiptText, receiptDue } from "./receipt";
 import { crewOf, heldBy, newestRuns, pullFor, runOf, sayComment, sayProblem, type GhComment, type GhIssue, type Run } from "./live";
 import { HUB_LABEL, HUB_READ_ERROR, HUB_RECHECK_MS, apiBillingOn, buildHubLines, decideBilling, heartbeatDue, answerComment, hubCapabilities, hubIssue, hubProgress, needsYou, hubRepos, isAdmin, pickRepo, type HubInvocation, type HubLine, type HubRowInput, type HubSeatInput } from "./hub";
 import {
@@ -10746,7 +10747,8 @@ export class IntakeBrain extends DurableObject<Env> {
         const item = this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ?", row.item_id).toArray()[0];
         const ok = suite.conclusion === "success";
         const why = ok ? null : await this.whyRed(repo, ref.number, String(suite.head_sha ?? ""));
-        await tell(item, `${ok ? "🟢 Checks passed" : `🔴 Checks ${suite.conclusion ?? "failed"}`} on [PR #${ref.number}](${row.url})${ok ? " — ready for review." : ` — ${redText(why!)}`}`);
+        const receipt = ok ? await this.receiptFor(repo, ref.number, String(suite.head_sha ?? "")) : ""; // 152: the receipt replaces the longer text, in the same one message
+        await tell(item, `${ok ? "🟢 Checks passed" : `🔴 Checks ${suite.conclusion ?? "failed"}`} on [PR #${ref.number}](${row.url})${ok ? " — ready for review." : ` — ${redText(why!)}`}${receipt}`);
         await this.alert(ok
           ? { level: "high", title: `PR #${ref.number} ready for review`, body: `${String(item?.title ?? "A Harbor build")} passed its checks in ${repo.split("/")[1]}.`, url: String(row.url) }
           : { level: "high", title: why!.cause === "environment" ? `The check machine failed: PR #${ref.number}` : `Build checks ${suite.conclusion ?? "failed"}: PR #${ref.number}`, body: `${String(item?.title ?? "A Harbor build")} in ${repo.split("/")[1]}: ${redText(why!)}`, url: String(row.url) });
@@ -12759,7 +12761,31 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     } catch (err) { log.push(`released holds not read: ${String(err).slice(0, 120)}`); }
   }
 
+
+  /** Runway 152: the change receipt for a pull request, read from GitHub. "" means send the plain line; this never throws. */
+  private async receiptFor(repo: string, pr: number, sha: string): Promise<string> {
+    const key = `${repo.toLowerCase()}#${pr}`;
+    if (!sha || receiptBusy.has(key)) return "";
+    receiptBusy.add(key); // set before the first await: two events at once make one receipt
+    try {
+      const now = Date.now(), stored = `receipt:${key}`;
+      if (!receiptDue(await this.ctx.storage.get(stored), sha, now)) return "";
+      await this.ctx.storage.put(stored, { sha, at: now }); // taken before it is posted: a restart in between loses the receipt, never doubles it
+      const [pull, files, checks] = await Promise.all([
+        this.gh("GET", `/repos/${repo}/pulls/${pr}`).catch(() => null) as Promise<{ title?: string; body?: string | null } | null>,
+        this.gh("GET", `/repos/${repo}/pulls/${pr}/files?per_page=100`).catch(() => null) as Promise<PullFile[] | null>,
+        this.gh("GET", `/repos/${repo}/commits/${sha}/check-runs?per_page=100`).catch(() => null) as Promise<{ total_count?: number; check_runs?: unknown[] } | null>,
+      ]);
+      const runs = checks && Array.isArray(checks.check_runs) ? checks.check_runs : null;
+      return "\n\n" + pullReceiptText({
+        sha, title: pull?.title, body: pull?.body,
+        files: Array.isArray(files) ? files : null, filesTruncated: Array.isArray(files) && files.length >= 100,
+        runs: runs as never, runsTruncated: !!runs && Number(checks?.total_count) > runs.length,
+      });
+    } catch { return ""; } finally { receiptBusy.delete(key); }
+  }
 }
+const receiptBusy = new Set<string>();
 
 // ── Not live yet (637J) ─────────────────────────────────────────────────────
 // Merging does not deploy; only the manual Deploy Harbor workflow does. "status" names the
@@ -25968,6 +25994,7 @@ HARBOR_EOF
 cat > src/receipt.ts <<'HARBOR_EOF'
 // Change receipt for every run (runway 152, part 1, #343). Pure code: no network, no storage, no model, no clock.
 // Part 2 wires it in.
+import { evidenceLine, rankEvidence, type EvidenceRecord } from "./evidence";
 
 export const NOT_GIVEN = "not given";
 export const RISK_TIERS = [
@@ -26322,6 +26349,116 @@ export function receiptText(input?: unknown): string {
     line("Risks", r.risks),
     line("Needs a person", r.needsPerson),
   ].join("\n");
+}
+
+// ---- Part 2 (#436): a receipt for a pull request, filled from what GitHub says ----
+// Still pure: the caller reads GitHub and hands the answers in. Nothing here stores, calls out or reads a clock.
+export const RECEIPT_EVERY_MS = 3_600_000;
+const SECTION_ITEMS = 10;
+
+/** The lines under a heading or bold label named `name` (Changed, Passed, Remains). null = there is no such part. */
+export function bodySection(body: unknown, name: string): string[] | null {
+  if (typeof body !== "string") return null;
+  const names = "changed|passed|remains|next action";
+  const head = new RegExp("^\\s*(?:#{1,6}\\s*|\\*\\*|__)?\\s*(" + names + ")\\b[^\\n:*_]{0,40}(?:\\*\\*|__)?\\s*:?\\s*(?:\\*\\*|__)?\\s*(.*)$", "i");
+  let inside = false, found = false;
+  const out: string[] = [];
+  for (const raw of body.split(/\r\n|[\n\r\u2028\u2029]/)) {
+    const m = head.exec(raw);
+    const bare = /^\s*#{1,6}\s/.test(raw);
+    if (m && (bare || /^\s*(?:\*\*|__)/.test(raw) || /^\s*[A-Za-z ]+:/.test(raw))) {
+      inside = m[1]!.toLowerCase() === name.toLowerCase();
+      if (inside) { found = true; if (m[2]!.trim()) out.push(m[2]!.trim()); }
+      continue;
+    }
+    if (bare) { inside = false; continue; }
+    if (inside) {
+      const t = raw.replace(/^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s*)?/, "").trim();
+      if (t) out.push(t);
+    }
+  }
+  return found ? out.slice(0, SECTION_ITEMS) : null;
+}
+
+export interface GhCheckRun {
+  name?: unknown; status?: unknown; conclusion?: unknown; head_sha?: unknown;
+  started_at?: unknown; completed_at?: unknown; html_url?: unknown;
+}
+export interface PullFacts {
+  sha: string;
+  title?: unknown;
+  body?: unknown;
+  /** null = GitHub could not be read. [] = it was read and nothing changed. */
+  files: ChangedFile[] | null;
+  filesTruncated?: boolean;
+  /** null = could not be read. [] = read, none on record. */
+  runs: GhCheckRun[] | null;
+  runsTruncated?: boolean;
+}
+
+const IGNORED = new Set(["neutral", "skipped"]);
+
+/** The check runs of this exact commit. Others are dropped. Returns what is on record and how many have not finished. */
+export function runRecords(runs: GhCheckRun[], sha: string): { records: EvidenceRecord[]; open: number; checks: Verified[]; failed: string[] } {
+  const records: EvidenceRecord[] = [], checks: Verified[] = [], failed: string[] = [];
+  let open = 0;
+  runs.forEach((r) => {
+    if (!r || typeof r !== "object" || typeof r.head_sha !== "string" || r.head_sha.toLowerCase() !== sha.toLowerCase()) return;
+    const name = plainWords(r.name) || "a check";
+    if (r.status !== "completed" || typeof r.conclusion !== "string") { open++; return; }
+    if (IGNORED.has(r.conclusion)) return;
+    const status = r.conclusion === "success" ? "pass" : "fail";
+    // Anything but "success" is not a pass, including an answer we do not know.
+    const t = Date.parse(String(r.completed_at ?? "")), s = Date.parse(String(r.started_at ?? ""));
+    const check = /type|tsc/i.test(name) ? "types" : /test/i.test(name) ? "test" : "other"; // the time is only for ordering; a bad one sorts first
+    records.push({ kind: "run", name, check, status, at: Number.isFinite(t) ? t : Number.isFinite(s) ? s : 0, ref: typeof r.html_url === "string" ? r.html_url : undefined });
+    if (status === "pass") checks.push({ claim: name, command: "check run on this commit", result: "passed" });
+    else failed.push(name + " (" + plainWords(r.conclusion) + ")");
+  });
+  return { records, open, checks, failed };
+}
+
+/** One evidence line from the check runs of the exact commit. Unread, unfinished and none on record are different answers. */
+export function pullEvidenceLine(runs: GhCheckRun[] | null, sha: string, truncated = false): string {
+  if (!runs) return "Evidence: could not read the checks.";
+  const { records, open } = runRecords(runs, sha);
+  const red = records.some((r) => r.kind === "run" && r.status === "fail");
+  if (!red && truncated) return "Evidence: could not read all the checks.";
+  if (!red && open) return "Evidence: none (0/4), checks still running.";
+  if (!red && records.length && records.every((r) => r.kind === "run" && r.status === "pass")) records.push({ kind: "log", errors: 0 });
+  return evidenceLine(rankEvidence(records));
+}
+
+/** The receipt and its evidence line as one message. What GitHub does not say is "not given", never a guess. */
+export function pullReceiptText(f: PullFacts): string {
+  const sha = typeof f?.sha === "string" ? f.sha : "";
+  const runs = Array.isArray(f?.runs) ? f.runs : null;
+  const { checks, failed } = runs ? runRecords(runs, sha) : { checks: [] as Verified[], failed: [] as string[] };
+  const claimed = bodySection(f?.body, "Passed") ?? [];
+  const risks: string[] = [];
+  if (!Array.isArray(f?.files)) risks.push("the files could not be read");
+  else if (f.filesTruncated) risks.push("only the first files were read");
+  if (!runs) risks.push("the checks could not be read");
+  const remains = bodySection(f?.body, "Remains");
+  const text = receiptText({
+    objective: f?.title,
+    changed: bodySection(f?.body, "Changed") ?? undefined,
+    files: Array.isArray(f?.files) ? f.files : undefined,
+    verified: checks,
+    notVerified: [...failed.map((x) => "failed: " + x), ...claimed.map((c) => "body says: " + c)],
+    risks,
+    needsPerson: remains ?? undefined,
+  });
+  return text + "\n" + pullEvidenceLine(runs, sha, !!f?.runsTruncated);
+}
+
+/** One receipt per commit, and a new commit gets one at most once an hour. A bad record never blocks the first one. */
+export function receiptDue(prev: unknown, sha: string, now: number): boolean {
+  if (!sha || !Number.isFinite(now)) return false;
+  const p = prev as { sha?: unknown; at?: unknown } | null | undefined;
+  if (!p || typeof p !== "object" || typeof p.sha !== "string" || typeof p.at !== "number" || !Number.isFinite(p.at)) return true;
+  if (p.sha.toLowerCase() === sha.toLowerCase()) return false;
+  return now - p.at >= RECEIPT_EVERY_MS || now < p.at - RECEIPT_EVERY_MS; // a clock set far back is not a reason to stay silent
 }
 HARBOR_EOF
 
