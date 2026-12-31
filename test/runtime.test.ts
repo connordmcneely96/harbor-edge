@@ -612,3 +612,28 @@ export default { async test() {
   io.fetch = async () => { throw new TypeError("no network"); };
   assert.match(plainAnswer(await complaintsFor("Acme", { ...io, stops: { get: async () => undefined, put: async () => {} } })), /could not read either place/);
 } };`));
+
+test("fifty sprint approvals at once all stay in a real Durable Object, an old map moves once, a cut-off save is settled, and an unreadable map is never replaced (runway 165, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { changeMap, readMap, sprintHistory, logLine, empty } from "./src/state-writes.ts";
+export class T extends DurableObject {
+  async run() {
+    const s = this.ctx.storage, ap = (by) => ({ by, at: "2026-12-31T00:00:00.000Z", title: "T" });
+    await s.put("sprints:approved", { old1: ap("a"), old2: { by: "b", at: new Date(0), x: undefined }, junk: "text" });
+    const all = await Promise.all(Array.from({ length: 50 }, (_, i) => changeMap(s, "approved", () => ({ set: { ["s" + i]: ap("p" + i) } }), "p" + i, "approved")));
+    assert.ok(all.every((r) => r.state === "saved"), JSON.stringify(all.find((r) => r.state !== "saved")));
+    const r = await readMap(s, "approved"); assert.ok(r.ok);
+    assert.equal(Object.keys(r.data).length, 52); assert.equal(r.store.version, 51); assert.equal(r.store.log.length, 51); // the old map moved once, as version 1
+    assert.equal(Object.keys(await s.get("sprints:approved")).length, 3); // the old key is left as it was
+    const cut = logLine(empty(), { id: "c1", version: 0, who: "w", at: 1, source: "t", set: { z: ap("z") } });
+    await s.put("sprints:confirmed:log", cut.store);
+    const settled = await readMap(s, "confirmed"); assert.ok(settled.ok && settled.store.version === 1 && "z" in settled.data);
+    assert.equal((await changeMap(s, "confirmed", () => ({ set: { y: ap("y") } }), "y", "t")).state, "saved");
+    await s.put("sprints:broken", "garbage");
+    assert.equal((await changeMap(s, "broken", () => ({ set: { a: ap("a") } }), "a", "t")).state, "not saved");
+    assert.equal(await s.get("sprints:broken:log"), undefined); assert.equal(await s.get("sprints:broken"), "garbage");
+    assert.match(await sprintHistory(s, "s7"), /Could not read the broken history, so this may be incomplete/);
+    assert.match(await sprintHistory(s, "s7"), /by p7/);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("sw")).run(), "ok"); } };`, true));
