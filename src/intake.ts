@@ -64,6 +64,7 @@ import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, 
 import { usageWeek } from "./usage-week";
 import { addRecord as addHookRecord, hookLine, type HookRecord } from "./tool-hook";
 import { agentOfPull, attemptsFor, closedIssues, creditAttempt, engineOfIssues, ensureAttempts, handoffRecord, recordAttempt } from "./attempts";
+import { declineProposal, monthlyNote, ruleStep, rulesReply, type AgentsRead } from "./rule-from-mistake";
 import { ASK_TEXT, claimAsk, closingReason, ensureMisses, fillMiss, missIssueText, missText, missesLine, missesList, pickReason, recordMiss } from "./misses";
 import { HANDOFF_RULE, HANDOFF_RULES_VERSION, hearHandoff, readLine } from "./handoff-line";
 import { askBlocked, askRate, hearAskReply, sendDue, type AskPorts, type Source as AskSource } from "./ask-batch"; // runway 156
@@ -2924,6 +2925,7 @@ export class IntakeBrain extends DurableObject<Env> {
       try { lane = String((JSON.parse(String(item.spec ?? "{}")) as { lane?: string }).lane ?? "engine"); } catch { /* no spec yet */ }
       const r = recordMiss(sql, { key, repo, ref, kind, agent, reason, lane, space: item.origin_space ? String(item.origin_space) : null, itemId: String(item.id) });
       if (r === "ask" && claimAsk(sql, key) && item.space_id && item.root_id) await this.say(String(item.space_id), String(item.root_id), `📒 ${ASK_TEXT} · ID \`${shortId(String(item.id))}\``);
+      if (r === "added") await this.ruleStep(); // runway 127: a line seen twice is proposed once
     } catch (err) { console.error(JSON.stringify({ msg: "miss log failed", error: String(err).slice(0, 200) })); }
   }
 
@@ -3297,8 +3299,10 @@ export class IntakeBrain extends DurableObject<Env> {
       const got = await this.recentPulls(3), rows = got && (got.flatMap(([, r]) => r) as PullRow[]);
       // Sunday evening in Texas is already Monday, a new week, in UTC: the spend is the week that just ended.
       const s = this.ctx.storage.sql.exec("SELECT COALESCE(SUM(usd), 0) AS usd, COALESCE(SUM(calls), 0) AS calls FROM spend WHERE week = ?", isoWeek(new Date(Date.now() - 86_400_000))).toArray()[0], spent = { usd: Number(s?.usd ?? 0), calls: Number(s?.calls ?? 0) };
-      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: weekMessage(this.quality(rows, 7), this.quality(rows, 7, 7), spent) + (await this.manualWeek()), actingMode: "direct" }).catch((err) => this.maybeSaid(key, week, err));
+      const rm = await this.rulesMonth(); // runway 127: once a month, the rules nobody needs
+      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: weekMessage(this.quality(rows, 7), this.quality(rows, 7, 7), spent) + (await this.manualWeek()) + rm.text, actingMode: "direct" }).catch((err) => this.maybeSaid(key, week, err));
       await this.ctx.storage.put(key, week);
+      await rm.done();
       log.push("weekly: posted the week in numbers");
     } finally { this.proposing.delete("n" + week); }
     if (proposal) await this.weekProposal(week, log);
@@ -6505,6 +6509,35 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     } catch (err) { console.error(JSON.stringify({ msg: "unplanned check failed", error: String(err).slice(0, 200) })); }
   }
 
+  // ── runway 127, part 2: a mistake seen twice becomes one proposal (src/rule-from-mistake.ts). It only proposes. ──
+  private async agentsMd(repo: string): Promise<AgentsRead> {
+    try { return { state: "read", text: fromB64(((await this.gh("GET", `/repos/${repo || this.repo()}/contents/AGENTS.md`)) as { content: string }).content) }; }
+    catch (err) { return / 404 /.test(String(err)) ? { state: "none" } : { state: "unread" }; } // only "not found" is "none"; anything else is "could not read"
+  }
+  /** Never throws. The shared miss log only (a private Space's line is never read); posts to #team once per proposal. */
+  async ruleStep(): Promise<void> {
+    try {
+      if (!this.env.AGENT_KEY || !this.env.AGENT_ORG || (await this.paused())) return;
+      await ruleStep({
+        sql: this.ctx.storage.sql, read: (r) => this.agentsMd(r), refused: (e) => outcomeOf(e) === "refused",
+        post: async (body) => { await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body, actingMode: "direct" }); },
+      });
+    } catch (err) { console.error(JSON.stringify({ msg: "rule step failed", error: String(err).slice(0, 200) })); }
+  }
+  /** Once a month the Sunday numbers carry the rules list. "" when already given or on any failure (never a 0); `done` stores the month once the message is out. */
+  private async rulesMonth(): Promise<{ text: string; done: () => Promise<void> }> {
+    try {
+      const n = monthlyNote(this.ctx.storage.sql, await this.agentsMd(""), await this.ctx.storage.get<string>("rules:month"), Date.now());
+      return n ? { text: "\n\n" + n.text, done: async () => { await this.ctx.storage.put("rules:month", n.month).catch(() => {}); } } : { text: "", done: async () => {} };
+    } catch { return { text: "", done: async () => {} }; }
+  }
+  /** "@LLD Agent rules [decline <ID>]": open proposals and old rules. Reads, except that a person may turn one down. */
+  async rulesNow(decline: string | null): Promise<string> {
+    try {
+      if (decline !== null) return declineProposal(this.ctx.storage.sql, decline);
+      return rulesReply(this.ctx.storage.sql, await this.agentsMd(""));
+    } catch { return "Could not read the rules. That is not the same as none."; }
+  }
   // ── runway 156: questions asked together (src/ask-batch.ts holds the rules). Each of these never throws. ──
   private askPorts(): AskPorts {
     return {

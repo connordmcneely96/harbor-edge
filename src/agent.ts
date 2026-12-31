@@ -98,6 +98,12 @@ export function waitingCommand(body: string, selfName = ""): boolean {
   return /^(?:why )?waiting[.!?]?$/i.test(withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "));
 }
 
+/** "@LLD Agent rules" (runway 127, part 2): open rule proposals and old rules. "rules decline <ID>" turns one down. */
+export function rulesCommand(body: string, selfName = ""): { decline: string | null } | null {
+  const m = /^rules(?:\s+(?:decline|no)(?:\s+([a-z0-9]{1,12}))?)?[.!?]?$/i.exec(withoutSelf(body, selfName).replace(/`/g, "").trim().replace(/\s+/g, " "));
+  return m ? { decline: /\s(?:decline|no)\b/i.test(m[0]) ? (m[1] ?? "") : null } : null;
+}
+
 /** "@LLD Agent target 1a2b3c4d…9f8e7d harbor-edge" → a repo command. IDs keep their "…". */
 /** Run one command per ID, in order, and answer with one line each. */
 async function eachId(ids: string[], run: (id: string) => Promise<string>): Promise<string> {
@@ -515,6 +521,8 @@ export class AgentBrain extends DurableObject<Env> {
       const ea = everyappCommand(inv.trigger.body, selfName);
       if (ea) return void (await say(ea));
       if (waitingCommand(inv.trigger.body, selfName)) return void (await say((await intake.waitingNow()).text));
+      const rl = rulesCommand(inv.trigger.body, selfName); // runway 127, part 2
+      if (rl) return void (await say(rl.decline !== null && !this.mayResume(inv.trigger.authorId, this.names.get(inv.trigger.authorId) ?? "someone") ? `Only ${this.env.HARBOR_ADMINS} can turn a proposal down.` : await intake.rulesNow(rl.decline)));
       const cmd = command(inv.trigger.body, selfName);
       if (cmd) {
         await this.loadNames();
