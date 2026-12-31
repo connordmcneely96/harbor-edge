@@ -427,6 +427,20 @@ export function questionItems(rows: unknown): RawQueueItem[] {
     } as RawQueueItem;
   });
 }
+/** Requests from agents that wait for a yes (runway 21, part 2). Rows come from `waitingAsks`. A private Space's request is not named: it carries no words of its own. */
+export function askItems(rows: unknown): RawQueueItem[] {
+  if (!Array.isArray(rows)) return [];
+  const WHY: Record<string, WhyPerson> = { spend: "money", pay: "money", deploy: "deploy or settings", "change-setting": "deploy or settings", send: "sending something out", publish: "sending something out", delete: "live data" };
+  return rows.filter((r): r is Record<string, unknown> => !!r && typeof r === "object" && typeof r.id === "string").map((r) => {
+    const priv = r.private !== false;
+    return {
+      id: `bigask:${String(r.id)}`, kind: "question", what: priv ? "An agent asks for a yes" : `${cleanText(r.agent, 40)} asks to ${cleanText(r.action, 40)} on ${cleanText(r.target, 80)}`,
+      link: priv ? null : linkOf(r.link), yesDoes: "Lets that one action run once, on that target.", howToUndo: "A no, or letting it run out in 24 hours, keeps it from running.",
+      stopsWork: true, deadlineAt: typeof r.expiresAt === "number" ? r.expiresAt : null, createdAt: typeof r.createdAt === "number" ? r.createdAt : null,
+      risk: "high", private: priv, whyPerson: WHY[String(r.action)] ?? "a choice about the product",
+    } as RawQueueItem;
+  });
+}
 /** A sign-in that ran out: one line each. `names` is what ran out ("GitHub", "Nexus Sprints"). */
 export function signInItems(names: unknown): RawQueueItem[] {
   if (!Array.isArray(names)) return [];
