@@ -435,3 +435,24 @@ export class T extends DurableObject {
     return "ok";
   } }
 export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("w")).run(), "ok"); } };`, true));
+
+test("an agent's request waits for a person, answers once, and a refusing database never throws, in a real Durable Object's SQL in Cloudflare's own runtime (runway 21, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { askLine, bigAsk, askVote, waitingAsks } from "./src/big-ask.ts";
+export class T extends DurableObject {
+  async run() {
+    const sql = this.ctx.storage.sql; let now = Date.UTC(2026, 11, 31); const posts = [];
+    const host = { sql, now: () => now, post: async (s, r, b) => { posts.push(b); return "m" + posts.length; }, find: async () => false,
+      votes: async () => [{ answerId: 1, memberIds: ["c"] }, { answerId: 1, memberIds: ["c"] }], agentIds: async () => new Set(["g"]), nameOf: async () => "Connor", isPrivate: async () => false };
+    const g = { id: "g", name: "Grok", agent: true };
+    assert.match(await bigAsk(host, g, { action: "merge", target: "pr-7", why: "ok" }, "s", "r"), /Waiting for a person/);
+    assert.equal(waitingAsks(sql, now).length, 1);
+    await Promise.all([askVote(host, "m1"), askVote(host, "m1")]);
+    assert.equal(waitingAsks(sql, now).length, 0);
+    assert.equal(posts.filter((p) => /Yes from Connor/.test(p)).length, 1);
+    assert.match(askLine(sql, now), /1 yes/);
+    const dead = { exec() { throw new Error("no sql"); } };
+    assert.match(await bigAsk({ ...host, sql: dead }, g, { action: "merge", target: "x", why: "" }, "s", "r"), /Could not record/);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("a")).run(), "ok"); } };`, true));
