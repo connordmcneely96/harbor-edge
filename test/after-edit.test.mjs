@@ -18,7 +18,7 @@ test('empty input returns zero checks and passes cleanly', async () => {
     throw new Error('should not be called');
   });
   assert.equal(res.exitCode, EXIT_OK);
-  assert.equal(res.status, 'passed');
+  assert.equal(res.status, 'nothing_to_check');
 });
 
 test('broken JSON gives exit code 2 with line number', async () => {
@@ -114,4 +114,14 @@ test('missing runner returns exit code 1 when checks are planned', async () => {
   const plan = planChecks(['scripts/a.mjs'], { existingTests: [] });
   const res = await run(plan, null);
   assert.equal(res.exitCode, EXIT_COULD_NOT_RUN);
+});
+
+test('review: a failing test that says "not found" is a failure, an unreadable list is not fine, and nothing checked is said', async () => {
+  const { planChecks, run } = await import('../scripts/after-edit.mjs');
+  const plan = planChecks(['src/a.ts'], { files: ['test/a.test.ts'] });
+  assert.ok(plan.checks.find((c) => c.kind === 'test-file').args.includes('./test/hooks.mjs'));
+  assert.equal((await run(plan, () => ({ exitCode: 1, stderr: 'AssertionError: user not found' }))).exitCode, 2);
+  assert.equal((await run(planChecks(null), () => ({ exitCode: 0 }))).exitCode, 1);
+  assert.equal((await run(planChecks([]), () => ({ exitCode: 0 }))).status, 'nothing_to_check');
+  assert.equal(planChecks(['-e.mjs']).checks[0].args[1], './-e.mjs');
 });

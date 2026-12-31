@@ -14,6 +14,9 @@ export const MAX_OUTPUT_LINES = 20;
 const DELETED_STATUSES = new Set(['D', 'deleted', 'delete']);
 const RENAMED_STATUSES = new Set(['R', 'renamed', 'rename']);
 
+/** Our TypeScript tests need the repo's own loader. */
+const hooks = () => ['--import', './test/hooks.mjs'];
+
 function normalizeEntry(entry) {
   if (typeof entry === 'string') {
     return { path: entry, status: 'modified' };
@@ -51,7 +54,8 @@ function toRepoRelative(filePath, repoRoot) {
     const normalizedRoot = path.posix.resolve(repoRoot.replace(/\\/g, '/'));
     return path.posix.relative(normalizedRoot, path.posix.resolve(posixPath));
   }
-  return path.posix.normalize(posixPath).replace(/^\.\//, '');
+  const rel = path.posix.normalize(posixPath).replace(/^\.\//, '');
+  return rel.startsWith('-') ? `./${rel}` : rel; // a file named like an option stays a file
 }
 
 function findMatchingTest(relPath, repo) {
@@ -147,13 +151,13 @@ export function planChecks(files, repo = {}) {
     }
 
     if (rel.startsWith('test/') && (ext === '.mjs' || ext === '.js' || ext === '.ts')) {
-      addCheck({ kind: 'test-file', file: rel, cmd: 'node', args: ['--test', rel] });
+      addCheck({ kind: 'test-file', file: rel, cmd: 'node', args: [...hooks(rel), '--test', rel] });
       continue;
     }
 
     const testMatch = findMatchingTest(rel, repo);
     if (testMatch.status === 'found') {
-      addCheck({ kind: 'test-file', file: testMatch.testPath, cmd: 'node', args: ['--test', testMatch.testPath] });
+      addCheck({ kind: 'test-file', file: testMatch.testPath, cmd: 'node', args: [...hooks(testMatch.testPath), '--test', testMatch.testPath] });
     } else if (testMatch.status === 'nothing_found') {
       notes.push(`No matching test found for ${rel}`);
     } else if (testMatch.status === 'not_on_record') {
@@ -161,7 +165,7 @@ export function planChecks(files, repo = {}) {
     }
   }
 
-  return { checks, skipped, notes, plannedAt: nowMs };
+  return { checks, skipped, notes, plannedAt: nowMs, unreadable: !Array.isArray(files) };
 }
 
 function getLineFromJsonError(text, errorMessage) {
@@ -239,6 +243,9 @@ export async function run(plan, exec) {
   }
   const couldNotRun = (check, message) => outcome(EXIT_COULD_NOT_RUN, 'could_not_run', check, null, trimLines(message));
 
+  if (!Array.isArray(plan?.checks) || plan.unreadable) {
+    return outcome(EXIT_COULD_NOT_RUN, 'could_not_run', null, null, ['The list of changed files could not be read.']);
+  }
   if (checks.length > 0 && typeof exec !== 'function') {
     return outcome(EXIT_COULD_NOT_RUN, 'could_not_run', checks[0], null, ['Check runner not provided; cannot execute checks.']);
   }
@@ -314,11 +321,11 @@ export async function run(plan, exec) {
     const combined = [execRes.stderr, execRes.stdout].filter(Boolean).join('\n');
     const line = extractLineNumber(combined);
     const outLines = trimLines(combined || `${check.file}: Check failed with exit code ${code}`);
-    const isToolMissing = code === 127 || /not found|ENOENT/i.test(combined);
+    const isToolMissing = code === 127 || /\bspawn \S+ ENOENT\b/.test(combined);
     return isToolMissing
       ? outcome(EXIT_COULD_NOT_RUN, 'could_not_run', check, line, outLines)
       : outcome(EXIT_FIX_NOW, 'failed', check, line, outLines);
   }
 
-  return outcome(EXIT_OK, 'passed', null, null, []);
+  return outcome(EXIT_OK, checks.length ? 'passed' : 'nothing_to_check', null, null, []);
 }
