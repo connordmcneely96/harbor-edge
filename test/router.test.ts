@@ -130,3 +130,21 @@ describe("decideRoute", () => {
     assert.equal(d.by, "person");
   });
 });
+
+test("the planning round places an unknown kind through the gate, at most three, and a person keeps the rest", async () => {
+  const { planningAskStep } = await import("../src/planning-ask.ts");
+  let saved: any = null; const asked: string[] = [], notes: string[] = [];
+  const io: any = {
+    load: async () => saved, save: async (s: any) => { saved = s; }, postQuestion: async () => "root", postNote: async (b: string) => { notes.push(b); },
+    seats: async () => [{ engine: "claude", name: "Claude", memberId: "m1" }], isPrivate: async () => false,
+    readAnswers: async () => ({ m1: ["Plan: small steps", "1. code: write it", "2. refactor: tidy it", "3. polish: shine it", "4. paint: color it", "5. mend: fix it"].join("\n") }),
+    routeKind: async (_t: string, k: string) => { asked.push(k); return k === "refactor" ? { route: { to: "engine", engine: "claude", role: "coder", reason: "x" }, by: "model", line: "Decided by: the model (code)", buttons: [], confidence: 0.9, kind: "code" } : { route: { to: "person", reason: "unsure" }, by: "person", line: "Decided by: a person (unsure)", buttons: ["code"], confidence: 0.2 }; },
+  };
+  const input = { setting: "on", sprint: { id: "S1", title: "T", stories: [{ id: "a", title: "x" }] } as any, now: 1000 };
+  await planningAskStep(io, input); await planningAskStep(io, { ...input, now: 2000 });
+  assert.deepEqual(asked, ["refactor", "polish", "paint"]);
+  const by = Object.fromEntries(saved.result.tasks.map((t: any) => [t.title, [t.kind, t.owner]]));
+  assert.deepEqual(by["tidy it"], ["code", "claude"]);
+  assert.deepEqual(by["shine it"], [null, "person"]);
+  assert.deepEqual(by["fix it"], [null, "person"]);
+});

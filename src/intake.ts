@@ -2275,6 +2275,7 @@ export class IntakeBrain extends DurableObject<Env> {
       },
       seats: async () => seatsFrom(((await this.harbor("GET", "/v1/members")) as { members: { id: string; displayName?: string; kind?: string; ownerId?: string; agentKind?: string }[] }).members),
       isPrivate: async () => this.isPrivateSpace(await this.digestSpace()).catch(() => true),
+      routeKind: (title, kind) => this.routeKind(title, kind, true), // sprint text is the team's: only a model that doesn't train on it
     });
   }
 

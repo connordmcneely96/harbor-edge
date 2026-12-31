@@ -42,6 +42,8 @@ export interface RouteDecision {
   /** When a person decides: the allowed answers, to show as buttons. Empty otherwise. */
   buttons: string[];
   confidence: number | null;
+  /** The kind the table routed, when an engine gets it. */
+  kind?: TaskKindName;
 }
 
 export interface AskOptions {
@@ -99,7 +101,7 @@ export async function decideRoute(task: { kind: unknown; lane?: TaskRecord["lane
     if (d.status !== "decided") return toPerson(d.reason, buttons, d.confidence);
     const r = routeTask({ kind: d.value as TaskKindName, lane }, o.builtBy);
     if (r.to !== "engine") return toPerson(r.reason, buttons, d.confidence);
-    return { route: r, by: "model", line: `Decided by: the model (${d.value} → ${r.engine}, ${Math.round(d.confidence * 100)}% sure)`, buttons: [], confidence: d.confidence };
+    return { route: r, by: "model", line: `Decided by: the model (${d.value} → ${r.engine}, ${Math.round(d.confidence * 100)}% sure)`, buttons: [], confidence: d.confidence, kind: d.value as TaskKindName };
   } catch {
     return toPerson("the route could not be decided", [...TASK_KINDS]);
   }

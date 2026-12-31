@@ -3588,6 +3588,8 @@ export interface RouteDecision {
   /** When a person decides: the allowed answers, to show as buttons. Empty otherwise. */
   buttons: string[];
   confidence: number | null;
+  /** The kind the table routed, when an engine gets it. */
+  kind?: TaskKindName;
 }
 
 export interface AskOptions {
@@ -3645,7 +3647,7 @@ export async function decideRoute(task: { kind: unknown; lane?: TaskRecord["lane
     if (d.status !== "decided") return toPerson(d.reason, buttons, d.confidence);
     const r = routeTask({ kind: d.value as TaskKindName, lane }, o.builtBy);
     if (r.to !== "engine") return toPerson(r.reason, buttons, d.confidence);
-    return { route: r, by: "model", line: `Decided by: the model (${d.value} → ${r.engine}, ${Math.round(d.confidence * 100)}% sure)`, buttons: [], confidence: d.confidence };
+    return { route: r, by: "model", line: `Decided by: the model (${d.value} → ${r.engine}, ${Math.round(d.confidence * 100)}% sure)`, buttons: [], confidence: d.confidence, kind: d.value as TaskKindName };
   } catch {
     return toPerson("the route could not be decided", [...TASK_KINDS]);
   }
@@ -3693,7 +3695,7 @@ cat > src/planning-ask.ts <<'HARBOR_EOF'
  * before the message is sent, and a lost answer from the post counts as sent ("can't look" never means "not there").
  * Pure apart from the `AskIO` the caller passes in; no clock read (the caller passes `now`).
  */
-import { routeTask } from "./router";
+import { routeTask, type RouteDecision } from "./router";
 import {
   LOOP_CAP, PLANNING_ROUND_VERSION, SEATED_ENGINES,
   type EngineId, type EnginePlan, type Lane, type MergedPlan, type OwnedTask, type OwnerId, type PlanningRound, type ReadySprint, type TaggedTask, type TaskKind,
@@ -3941,6 +3943,8 @@ export function roundFromAsk(sprint: ReadySprint, result: AskResult, now: number
 // ── The step ────────────────────────────────────────────────────────────────
 
 export interface AskIO {
+  /** Runway 209: who gets a kind the table does not know. Left out, a person decides. */
+  routeKind?: (title: string, kind: string) => Promise<RouteDecision>;
   load(): Promise<AskState | null>;
   save(state: AskState | null): Promise<void>;
   /** Post the question as a new message in the project thread; returns its id. */
@@ -3975,6 +3979,17 @@ export function planningAskStep(io: AskIO, input: AskInput): Promise<AskOutcome>
 
 const turns = new WeakMap<AskIO, Promise<void>>();
 
+/** At most this many unknown kinds are asked in one round; the rest stay with a person. */
+const MAX_KIND_ASKS = 3;
+/** Runway 209: one unknown kind, all proposers agreeing on it, may be placed by the model behind the decision gate. Anything unsure stays with a person. */
+async function askUnknownKinds(routeKind: NonNullable<AskIO["routeKind"]>, result: AskResult): Promise<void> {
+  for (const t of result.tasks.filter((x) => x.kind === null && x.reason.startsWith("unknown kind")).slice(0, MAX_KIND_ASKS)) {
+    const d = await routeKind(t.title, t.kindText).catch(() => null);
+    if (d?.route.to === "engine" && d.kind) Object.assign(t, { kind: d.kind, owner: d.route.engine, reason: d.line });
+    else if (d) t.reason = `${t.reason}; ${d.line}`;
+  }
+}
+
 async function stepOnce(io: AskIO, input: AskInput): Promise<AskOutcome> {
   const { sprint, now } = input;
   let state = await io.load();
@@ -4007,6 +4022,7 @@ async function stepOnce(io: AskIO, input: AskInput): Promise<AskOutcome> {
     const answered = Object.keys(byEngine).length;
     if (!askDue(state, answered, now)) return { kind: "waiting", note: `${answered}/${state.seats.length} answered` };
     const result = readFailed ? null : decide(state.seats, byEngine);
+    if (result && io.routeKind) await askUnknownKinds(io.routeKind, result);
     const usable = result && claimable(result).length > 0;
     state = {
       ...state, stage: "decided", result: usable ? result : null,
@@ -8828,6 +8844,7 @@ export class IntakeBrain extends DurableObject<Env> {
       },
       seats: async () => seatsFrom(((await this.harbor("GET", "/v1/members")) as { members: { id: string; displayName?: string; kind?: string; ownerId?: string; agentKind?: string }[] }).members),
       isPrivate: async () => this.isPrivateSpace(await this.digestSpace()).catch(() => true),
+      routeKind: (title, kind) => this.routeKind(title, kind, true), // sprint text is the team's: only a model that doesn't train on it
     });
   }
 
