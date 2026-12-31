@@ -1,7 +1,9 @@
 // Runway 32, part 1: the tide rises for results, never for taps.
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { tide, voyages, watches, flags, type Fact } from "../src/tide.ts";
+import { DatabaseSync } from "node:sqlite";
+import { IntakeBrain } from "../src/intake.ts";
+import { tide, tideReport, voyages, watches, flags, type Fact } from "../src/tide.ts";
 const NOW = Date.parse("2026-12-31T12:00:00Z"), DAY = 86_400_000, H = 3_600_000;
 const f = (id: string, kind: string, ago: number, x: Partial<Fact> = {}): Fact => ({ id, kind, at: NOW - ago, ...x });
 const val = (t: ReturnType<typeof tide>) => (t.state === "known" ? t.value : t.state);
@@ -96,11 +98,83 @@ describe("flags", () => {
     assert.equal(out.length, 3); assert.ok(out.every((x) => x.proof === p)); assert.deepEqual(out.map((x) => x.id), ["a", "b", "c"]);
     assert.equal(flags([f("e", "live", H)], NOW)!.length, 0);
   });
-  test("rolled back, old, taps and unreadable input give no flag; unreadable is not an empty list", () => {
-    assert.equal(flags([f("a", "live", H, { proof: p }), f("r", "rollback", 0, { of: "a" })], NOW)!.length, 0);
+  test("old, taps and unreadable input give no flag, a rollback takes none already earned; unreadable is not an empty list", () => {
+    assert.equal(flags([f("a", "live", H, { proof: p }), f("r", "rollback", 0, { of: "a" })], NOW)!.length, 1); // earned stays earned (part 2 fix); the tide still drops
+    assert.equal(flags([f("a", "live", H, { proof: p, rolledBack: true })], NOW)!.length, 1);
     assert.equal(flags([f("a", "live", 8 * DAY, { proof: p })], NOW)!.length, 0);
     assert.equal(flags([f("a", "tap", H, { proof: p })], NOW)!.length, 0);
     assert.equal(flags(undefined, NOW), null); assert.deepEqual(flags([], NOW), []);
     assert.equal(flags([f("a", "live", H, { proof: p, title: "x‮\n" + "y".repeat(500) })], NOW)![0]!.title.length <= 80, true);
+  });
+});
+
+describe("tideReport (part 2)", () => {
+  const p = "https://github.com/o/r/pull/1", sp = [{ id: "1", goal: "A", name: "one", live: true }, { id: "2", goal: "A", name: "two", live: false }, { id: "3", goal: "B", live: false }];
+  test("lines: closest voyage and newest flag with proof; taps and votes change nothing", () => {
+    const base = [f("a", "live", 2 * H, { proof: p, title: "Old" }), f("b", "fixed", H, { proof: "https://github.com/o/r/pull/2", title: "New" })];
+    const r = tideReport({ facts: base, sprints: sp, now: NOW });
+    assert.match(r.lines.voyage!, /^A: 1 of 2 live/); assert.deepEqual(r.lines.flag, { title: "New", proof: "https://github.com/o/r/pull/2" }); assert.equal(r.lines.calm, false);
+    const taps = Array.from({ length: 50 }, (_, i) => f(`t${i}`, i % 2 ? "vote" : "tap", 0, { proof: p }));
+    assert.deepEqual(tideReport({ facts: [...base, ...taps], sprints: sp, now: NOW }), r);
+  });
+  test("not known shows nothing; calm is said once; unreadable is null, never 0", () => {
+    const nk = tideReport({ facts: undefined, sprints: undefined, now: NOW });
+    assert.equal(nk.tide!.state, "not_known"); assert.deepEqual(nk.lines, { voyage: null, flag: null, calm: false });
+    assert.equal(nk.voyages, null); assert.equal(nk.flags, null); assert.equal(nk.watches!.state, "not_known");
+    const calm = tideReport({ facts: [], sprints: [], now: NOW });
+    assert.equal(calm.lines.calm, true); assert.deepEqual(calm.flags, []); assert.doesNotMatch(JSON.stringify(calm), /lost|lose|fail|behind/i);
+  });
+  test("a rollback lowers the tide and no earned flag; never throws on odd input", () => {
+    const a = [f("a", "live", H, { proof: p }), f("b", "live", H, { proof: p })];
+    const full = tideReport({ facts: a, sprints: [], now: NOW }), back = tideReport({ facts: [...a, f("r", "rollback", 0, { of: "a" })], sprints: [], now: NOW });
+    assert.ok((back.tide as any).value < (full.tide as any).value); assert.equal(back.flags!.length, full.flags!.length);
+    for (const bad of [undefined, null, 5, "x", { facts: { length: 1 } }]) assert.doesNotThrow(() => tideReport(bad as any));
+    assert.doesNotThrow(() => tideReport({ facts: [{ get id() { throw new Error("x"); }, kind: "live", at: 1 }], sprints: [{ get id() { throw new Error("y"); } }], now: NOW }));
+  });
+  test("two events at once, a name with odd characters, a clock at the 7 day edge", () => {
+    const r = tideReport({ facts: [f("a", "live", H, { proof: p, title: "x‮\n<img>" }), f("a", "live", H, { proof: p }), f("e", "live", 7 * DAY - 1, { proof: p }), f("g", "live", 7 * DAY, { proof: p })], sprints: [], now: NOW });
+    assert.deepEqual(r.flags!.map((x) => x.id), ["a", "e"]); assert.doesNotMatch(r.flags![0]!.title, /[‮\n]/);
+  });
+});
+
+describe("the Bridge with the tide part (runway 32)", () => {
+  function brain(over: Record<string, unknown> = {}) {
+    const db = new DatabaseSync(":memory:"), kv = new Map<string, unknown>();
+    const sql = { exec: (q: string, ...b: unknown[]) => { const rows = db.prepare(q).all(...(b as never[])) as Record<string, unknown>[]; return { toArray: () => rows, one: () => rows[0]! }; } };
+    const storage = { sql, list: async ({ prefix = "" }: { prefix?: string } = {}) => new Map([...kv].filter(([k]) => k.startsWith(prefix))), get: async (k: string) => kv.get(k), put: async (k: string, v: unknown) => void kv.set(k, v), delete: async (k: string) => kv.delete(k) };
+    const b = new (IntakeBrain as unknown as new (c: unknown, e: unknown) => Record<string, any>)({ storage, blockConcurrencyWhile: (f: () => Promise<unknown>) => f() }, { AGENT_ORG: "o", INTAKE_GH_REPO: "o/r", CF_VERSION_METADATA: { timestamp: new Date(NOW).toISOString() } });
+    let calls = 0;
+    b.gh = async () => { calls++; throw new Error("no gh"); }; b.harbor = async () => { calls++; return { spaces: [] }; };
+    for (const k of ["syncBuilds", "sprintsLine", "ideaRepos"]) b[k] = async () => null; b.deployLine = async () => ""; b.openInLane = async () => 0; b.loopStopped = async () => null; b.seatReport = async () => ({ line: null, seats: [], source: "t" });
+    Object.assign(b, over);
+    return { b, sql, calls: () => calls };
+  }
+  test("a merged live pull request becomes a flag with its proof; no new calls; a fix too; private titles are not used", async () => {
+    const { b, sql, calls } = brain();
+    sql.exec("INSERT INTO pulls (repo, pr, item_id, url, state, updated_at) VALUES ('o/harbor-edge', 7, 'secret-card', 'https://github.com/o/harbor-edge/pull/7', 'merged', ?)", NOW - H);
+    sql.exec("INSERT INTO pulls (repo, pr, item_id, url, state, updated_at) VALUES ('o/harbor-edge', 8, 'x', 'https://github.com/o/r/pull/8', 'open', ?)", NOW - H);
+    const d = (await b.bridge()).tide as ReturnType<typeof tideReport>;
+    assert.equal(calls(), 0);
+    assert.deepEqual(d.flags!.map((x) => x.proof), ["https://github.com/o/harbor-edge/pull/7"]); assert.equal(d.tide!.state, "known");
+    assert.equal(d.voyages, null); // list not held: not known, not an empty list
+    assert.doesNotMatch(JSON.stringify(d), /secret-card/);
+  });
+  test("a restart in the middle changes nothing: the same facts give the same part", async () => {
+    const mk = () => { const { b, sql } = brain(); sql.exec("INSERT INTO pulls (repo, pr, item_id, url, state, updated_at) VALUES ('o/harbor-edge', 7, 'c', 'https://github.com/o/harbor-edge/pull/7', 'merged', ?)", NOW - H); return b; };
+    assert.deepEqual((await mk().bridge()).tide, (await mk().bridge()).tide);
+  });
+  test("when the tide part throws, the Bridge still loads", async () => {
+    const { b, sql } = brain();
+    sql.exec("DROP TABLE fixes"); // only the tide part reads it
+    const d = await b.bridge();
+    assert.equal(d.tide, null); assert.ok(d.queue); assert.ok(d.builds);
+  });
+  test("review: only Harbor's own merges count as live; a real title wins; a fix that never merged is no result", async () => {
+    const { b, sql } = brain();
+    b.ghSnapshot = { merges: { "o/harbor-edge": [{ pr: 7, url: "https://github.com/o/harbor-edge/pull/7", at: NOW - H, title: "Real title" }], "o/other": [{ pr: 9, url: "https://github.com/o/other/pull/9", at: NOW - H, title: "Elsewhere" }] }, access: {} };
+    sql.exec("INSERT INTO pulls (repo, pr, item_id, url, state, updated_at) VALUES ('o/harbor-edge', 7, 'c', 'https://github.com/o/harbor-edge/pull/7', 'merged', ?)", NOW - H);
+    sql.exec("INSERT INTO fixes (repo, pr, sha, at, who, member, n, told) VALUES ('o/harbor-edge', 50, 's', ?, 'w', 'm', 1, 0)", NOW - H);
+    const d = (await b.bridge()).tide as ReturnType<typeof tideReport>;
+    assert.deepEqual(d.flags!.map((x) => x.title), ["Real title"]);
   });
 });
