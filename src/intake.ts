@@ -52,6 +52,7 @@ import { check as seatCheck } from "./seat-rights";
 import { BACKUP_RUN, backupLine, isLate, type BackupDrill } from "./backups";
 import { LABEL as GUARD_LABEL, comment as guardComment, findings as guardFindings, type PullFile as GuardFile } from "./guard";
 import * as followupsApi from "./followups";
+import { CHARTER_DIR, MAX_CHARTER_CHARS, MAX_ROSTER_FILES, charterRequest, renderCheck, renderRoster, type CharterFile } from "./charter";
 import { encodeRunModel } from "./run-model";
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
 import { admit, effortUsd, riskOf, riskText, waitingLine, type RiskNote, type WaitKind } from "./admission";
@@ -6063,6 +6064,38 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const next = update(prev);
     if (prev !== null && next === prev) return; // nothing changed: no empty commit (the main guard would flag it)
     await this.gh("PUT", `/repos/${repo}/contents/${path}`, { message, content: b64(next), ...(sha ? { sha } : {}) });
+  }
+
+  /**
+   * "@LLD Agent check charter" / "check roster" (runway 87, part 2). null = not this command. Reads only; stores nothing, posts nothing
+   * itself: the caller answers in the thread it was asked in, so a private Space or DM answer never leaves it.
+   */
+  async charterReply(body: string, spaceId: string, rootId: string, selfName = ""): Promise<string | null> {
+    const req = charterRequest(body, selfName);
+    if (!req) return null;
+    try {
+      if (req.kind === "roster") {
+        const repo = list(this.env.BUILD_REPOS).find((r) => /\/harbor-edge$/i.test(r));
+        if (!repo) return renderRoster([], null);
+        const dir = await this.gh("GET", `/repos/${repo}/contents/${CHARTER_DIR}`).then((d) => (Array.isArray(d) ? (d as { name?: string; path?: string }[]) : null), (e) => (/→ 404/.test(String(e)) ? [] : null));
+        if (dir === null) return renderRoster([], null);
+        const files: CharterFile[] = [];
+        for (const f of dir.filter((x) => /^[\w.-]+\.md$/i.test(String(x.name))).slice(0, MAX_ROSTER_FILES)) {
+          const doc = (await this.gh("GET", `/repos/${repo}/contents/${CHARTER_DIR}/${f.name}`).catch(() => null)) as { content?: string } | null;
+          let text: string | null = null;
+          try { if (doc && typeof doc.content === "string") text = new TextDecoder().decode(Uint8Array.from(atob(doc.content.replace(/\s/g, "")), (c) => c.charCodeAt(0))).slice(0, MAX_CHARTER_CHARS + 1); } catch { text = null; }
+          files.push({ id: String(f.name).replace(/\.md$/i, ""), text });
+        }
+        return renderRoster(AGENT_RECORDS.map((r) => ({ id: r.id, name: r.names[0] ?? r.id })), files);
+      }
+      let text = req.text;
+      if (!text.trim()) {
+        const got = (await this.harbor("GET", `/v1/spaces/${spaceId}/messages/${rootId}`).catch(() => null)) as { message?: { body?: unknown } } | null;
+        if (!got) return "I could not read the message you replied to, so I checked nothing. Paste the charter in your message instead.";
+        text = typeof got.message?.body === "string" && !charterRequest(got.message.body, selfName) ? got.message.body : "";
+      }
+      return renderCheck(text);
+    } catch { return "I could not check that just now. Nothing was changed."; }
   }
 }
 
