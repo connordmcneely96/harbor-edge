@@ -612,3 +612,24 @@ export default { async test() {
   io.fetch = async () => { throw new TypeError("no network"); };
   assert.match(plainAnswer(await complaintsFor("Acme", { ...io, stops: { get: async () => undefined, put: async () => {} } })), /could not read either place/);
 } };`));
+
+test("the write watch stores, reads and survives a failed save in a real Durable Object's SQL", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { watchWrite, watchHook, writeWatchLine, failedSaves } from "./src/write-gate.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.sql = state.storage.sql; }
+  run() {
+    const t0 = Date.UTC(2026, 11, 31);
+    assert.match(writeWatchLine(this.sql, t0), /not on record yet/);
+    watchWrite(this.sql, "POST", "/repos/o/r/issues/3/comments", { body: "words" }, t0);
+    watchWrite(this.sql, "POST", "/repos/o/r/hooks", {}, t0);
+    watchWrite(this.sql, "PATCH", "/repos/o/r/issues/3", { state: "closed" }, t0);
+    watchHook(this.sql, { signature: "ok" }, t0); watchHook(this.sql, { signature: "failed" }, t0);
+    const line = writeWatchLine(this.sql, t0 + 1);
+    assert.match(line, /3 writes seen this week, 1 no rule names, 1 more would be refused/);
+    assert.match(line, /1 let in, 1 dropped/);
+    assert.equal(JSON.stringify([...this.sql.exec("SELECT * FROM write_watch").toArray()]).includes("words"), false);
+    this.sql.exec("DROP TABLE write_watch");
+    assert.doesNotThrow(() => watchWrite(this.sql, "POST", "/repos/o/r/issues", {}, t0)); // the table comes back; nothing throws
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));

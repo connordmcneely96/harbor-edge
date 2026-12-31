@@ -53,3 +53,124 @@ test("a dropped event is counted by its reason and never told as nothing arrived
   assert.equal(hookOk({ signature: "ok" }).ok, true);
   assert.match(hookLine(null), /not on record/);
 });
+
+// ── Watch only (runway 187, part 2) ──
+import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { NAMED_ACTIONS, WRITE_RULES, WEEK_MS, failedSaves, nameWrite, resetFailedSaves, watchHook, writeWatchLine, watchWrite } from "../src/write-gate.ts";
+
+/** Real SQLite (the same engine as the Durable Object's), with the faults a test can switch on. */
+function fakeSql(opts: { failInsert?: boolean; failRead?: boolean } = {}) {
+  const db = new DatabaseSync(":memory:");
+  return {
+    get writes() { return db.prepare("SELECT * FROM write_watch ORDER BY rowid").all() as any[]; },
+    get hooks() { return db.prepare("SELECT * FROM hook_watch ORDER BY rowid").all() as any[]; },
+    exec(q: string, ...a: any[]) {
+      if (opts.failInsert && /^INSERT/.test(q)) throw new Error("storage down");
+      if (opts.failRead && /^SELECT/.test(q)) throw new Error("storage down");
+      const st = db.prepare(q);
+      const rows = /^SELECT/.test(q) ? (st.all(...a) as Record<string, unknown>[]) : (st.run(...a), []); // runs now, as the Durable Object's exec does
+      return { toArray: () => rows };
+    },
+  };
+}
+
+test("every write the code makes on GitHub is named by a rule (the test reads the code)", () => {
+  const sources = ["src/intake.ts", "src/loop-rules.ts"].map((f) => readFileSync(new URL(`../${f}`, import.meta.url), "utf8"));
+  const seen = new Set<string>(), tidy = (raw: string) => raw.replace(/^[`"]|[`"]$/g, "").replace(/^\/repos\/\$\{[^}]*\}/, "/repos/o/r").replace(/\$\{[^}]*\}/g, "7");
+  for (const src of sources) for (const m of src.matchAll(/gh\(\s*(?:"(POST|PUT|PATCH|DELETE)"|id \? "PATCH" : "POST")\s*,\s*(id \? `[^`]*` : `[^`]*`|[`"][^,]*?[`"])\s*[,)]/g)) {
+    if (m[2]!.startsWith("id ?")) { const [, yes, no] = /^id \? (`[^`]*`) : (`[^`]*`)$/.exec(m[2]!)!; seen.add(`PATCH ${tidy(yes!)}`); seen.add(`POST ${tidy(no!)}`); }
+    else seen.add(`${m[1]} ${tidy(m[2]!)}`);
+  }
+  // The multi-line writes the pattern above can't span: state them here so a change in intake.ts that drops one is noticed.
+  for (const needle of [`this.gh("PUT", \`/repos/\${repo}/contents/\${path}\``, `this.gh("PUT", \`/repos/\${repo}/pulls/\${pr}/merge\``, `this.gh("POST", \`/repos/\${repo}/dispatches\``, `this.gh("POST", \`/repos/\${repo}/actions/runs/\${run}/cancel\``, `/labels/\${GUARD_LABEL}`]) assert.ok(sources[0]!.includes(needle), `the code no longer has: ${needle}`);
+  assert.ok(seen.size >= 8, `the scan found only ${seen.size} writes: it is reading nothing`);
+  const unnamed = [...seen].filter((k) => nameWrite(k.split(" ")[0]!, k.split(" ")[1]!, k.includes("/issues/7") && !k.includes("comments") ? { state: "closed" } : undefined).write.action.startsWith("other."));
+  assert.deepEqual(unnamed, [], "a write no rule names");
+});
+test("a path is named by what it does, not by its words", () => {
+  const n = (m: string, p: string, b?: unknown) => nameWrite(m, p, b);
+  assert.deepEqual(n("POST", "/repos/o/r/issues").write, { action: "issue.create", target: "o/r" });
+  assert.deepEqual(n("POST", "/repos/o/r/issues/4/comments").write, { action: "issue.comment", target: "o/r#4" });
+  assert.equal(n("POST", "/repos/o/r/issues/4/labels").write.action, "issue.label");
+  assert.equal(n("DELETE", "/repos/o/r/issues/4/labels/touches-checks").write.action, "issue.unlabel");
+  assert.equal(n("PATCH", "/repos/o/r/issues/4", { state: "closed" }).write.action, "issue.close");
+  assert.equal(n("PATCH", "/repos/o/r/issues/4", { body: "x" }).write.action, "issue.update");
+  assert.equal(n("PATCH", "/repos/o/r/issues/4").write.action, "issue.update");
+  assert.deepEqual(n("PUT", "/repos/o/r/contents/knowledge/sources/a%20b.md").write, { action: "file.write", target: "o/r/knowledge/sources/a b.md" });
+  assert.deepEqual([n("PUT", "/repos/o/r/pulls/9/merge").write.action, n("PUT", "/repos/o/r/pulls/9/merge").caller.kind], ["pr.merge", "person"]);
+  assert.equal(n("POST", "/repos/o/r/issues?x=1").write.action, "issue.create");
+  for (const a of NAMED_ACTIONS) assert.ok(WRITE_RULES.rules.some((r) => r.action === a));
+  // a new kind of write, a lost path, and odd input are not named
+  for (const [m, p] of [["POST", "/repos/o/r/hooks"], ["DELETE", "/repos/o/r"], ["POST", "/user/repos"], ["POST", ""], ["", "/repos/o/r/issues"], ["POST", "/repos/o/r/issues/x/comments"]]) assert.match(n(m!, p!).write.action, /^other\./, `${m} ${p}`);
+  assert.doesNotThrow(() => nameWrite(undefined as any, null as any));
+});
+test("the merge rule: a person's tap is allowed; a script or agent never is; a close is told as can't be undone", () => {
+  const j = (m: string, p: string, b?: unknown) => { const x = nameWrite(m, p, b); return judgeWrite(x.write, x.caller, WRITE_RULES); };
+  assert.equal(j("PUT", "/repos/o/r/pulls/9/merge").answer, "ask"); // final: a person at a screen still needs the yes
+  const x = nameWrite("PUT", "/repos/o/r/pulls/9/merge");
+  assert.equal(judgeWrite(x.write, { ...x.caller, kind: "script" }, WRITE_RULES).answer, "deny");
+  assert.equal(j("PATCH", "/repos/o/r/issues/4", { state: "closed" }).answer, "deny");
+  for (const a of [["POST", "/repos/o/r/issues"], ["POST", "/repos/o/r/issues/1/comments"], ["POST", "/repos/o/r/issues/1/labels"], ["DELETE", "/repos/o/r/issues/1/labels/x"], ["PUT", "/repos/o/r/contents/a.md"], ["POST", "/repos/o/r/dispatches"]]) assert.equal(j(a[0]!, a[1]!).answer, "allow", a.join(" "));
+});
+test("watching counts and names what no rule names, and never stops the write", () => {
+  const sql = fakeSql(), now = 1_000_000_000;
+  watchWrite(sql, "POST", "/repos/o/r/issues/1/comments", { body: "SECRET WORDS" }, now);
+  watchWrite(sql, "POST", "/repos/o/r/hooks", { name: "SECRET" }, now);
+  watchWrite(sql, "POST", "/repos/o/r/hooks", undefined, now);
+  watchWrite(sql, "PATCH", "/repos/o/r/issues/2", { state: "closed" }, now);
+  const line = writeWatchLine(sql, now + 1000);
+  assert.match(line, /watch only, nothing is stopped/);
+  assert.match(line, /4 writes seen this week, 2 no rule names, 1 more would be refused/);
+  assert.match(line, /other\.post on \/repos\/o\/r\/hooks \(2 times\)/);
+  assert.doesNotMatch(JSON.stringify(sql.writes), /SECRET/);
+  assert.deepEqual(Object.keys(sql.writes[0]).sort(), ["action", "answer", "at", "target", "why"]);
+  assert.equal(watchWrite(sql, "POST", "/x", null, now), undefined);
+});
+test("the week's edge: a write exactly a week old is out, one a millisecond younger is in", () => {
+  const sql = fakeSql(), now = 5 * WEEK_MS;
+  watchWrite(sql, "POST", "/repos/o/r/hooks", undefined, now - WEEK_MS);
+  assert.match(writeWatchLine(sql, now), /no writes seen this week/);
+  watchWrite(sql, "POST", "/repos/o/r/hooks", undefined, now - WEEK_MS + 1);
+  assert.match(writeWatchLine(sql, now), /1 writes seen this week, 1 no rule names/);
+});
+test("a name with odd characters is counted as refused, not lost", () => {
+  const sql = fakeSql(), now = 10_000_000;
+  watchWrite(sql, "PUT", "/repos/o/r/contents/a%E2%80%AEfdp.md", undefined, now);
+  watchWrite(sql, "PUT", "/repos/o/r/contents/%E0%A4%A", undefined, now);
+  watchWrite(sql, "POST", `/repos/o/r/hooks/${"x".repeat(5000)}`, undefined, now);
+  assert.equal(sql.writes.length, 3);
+  assert.deepEqual(sql.writes.map((x) => x.answer), ["deny", "allow", "deny"]);
+  assert.ok(sql.writes.every((x) => x.target.length <= 120));
+});
+test("storage down: the watch says nothing, throws nothing, and the three answers stay apart", () => {
+  resetFailedSaves();
+  const down = fakeSql({ failInsert: true });
+  assert.doesNotThrow(() => { watchWrite(down, "POST", "/repos/o/r/issues", {}, 1); watchHook(down, { signature: "ok" }, 1); });
+  assert.equal(failedSaves(), 2);
+  assert.match(writeWatchLine(fakeSql(), 1), /not on record yet.*2 records could not be saved/);
+  assert.match(writeWatchLine(fakeSql({ failRead: true }), 1), /could not read it/);
+  const empty = fakeSql(); watchWrite(empty, "POST", "/repos/o/r/issues", {}, 1);
+  assert.match(writeWatchLine(empty, 2), /1 writes seen/);
+  assert.doesNotMatch(writeWatchLine(empty, 2), /not on record|could not read it/);
+  assert.match(writeWatchLine(null as any, 1), /could not read it/);
+  resetFailedSaves();
+  assert.doesNotMatch(writeWatchLine(fakeSql(), 1), /could not be saved/);
+});
+test("outside events: let in and dropped are counted by reason; none is never 'nothing arrived' while drops are unseen", () => {
+  resetFailedSaves();
+  const sql = fakeSql(), now = 100;
+  for (const e of [{ signature: "ok" }, { signature: "ok" }, { signature: "failed" }, {}, { signature: "could not check" }, null]) watchHook(sql, e, now);
+  assert.deepEqual(sql.hooks.map((h) => h.outcome), ["accepted", "accepted", "failed", "unsigned", "unchecked", "unsigned"]);
+  watchWrite(sql, "POST", "/repos/o/r/issues", {}, now);
+  assert.match(writeWatchLine(sql, now + 1), /2 let in, 4 dropped \(1 wrong signature, 2 without one, 1 not checked\)/);
+  const none = fakeSql(); watchWrite(none, "POST", "/repos/o/r/issues", {}, now);
+  assert.doesNotMatch(writeWatchLine(none, now + 1), /nothing arrived/);
+  assert.match(writeWatchLine(none, now + 1), /none let in this week.*not counted here yet/);
+});
+test("the watch sits in gh() before the write and nothing awaits it", () => {
+  const src = readFileSync(new URL("../src/intake.ts", import.meta.url), "utf8"), i = src.indexOf("private async gh(");
+  const body = src.slice(i, src.indexOf("private async ghCall(", i));
+  assert.ok(/watchWrite\(this\.ctx\.storage\.sql, method, path, body\);/.test(body) && !/(await|\.then)[^;\n]*watchWrite/.test(body));
+  assert.ok(body.indexOf("watchWrite") < body.indexOf("this.ghCall(method, path, body); logWrite"));
+});
