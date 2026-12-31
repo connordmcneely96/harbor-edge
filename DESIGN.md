@@ -48,7 +48,7 @@ Connor and Kurt open Harbor on a phone, often in the dark, to answer three quest
 
 The top of the Bridge is the brand drawn from live numbers (`scene.js`). It is the only picture in the app.
 
-- The water is how much of the Harbor MVP is built. The beacon is lit only when something needs a person. A boat is a build under way, three at most. The light on the horizon follows the clock.
+- The water is how much of the Harbor MVP is built. The beacon is lit only when something needs a person. A boat is a build under way, three at most. The colour of the sky and the paint on the boats are the same number as the water: night blue at 0%, teal at 25%, violet at 50%, coral at 75%, a gold sunrise at 100%. The clock only makes it a little brighter or darker. When progress can't be read the sky follows the clock alone.
 - Every fact in the picture is also in words. If a number is unknown, the picture does not claim it.
 - The headline is the answer to "what needs me", in five words or fewer. One orange button does it.
 - It rests after twenty seconds, stops off screen, and is a still picture under reduced motion.
