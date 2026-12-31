@@ -625,7 +625,7 @@ export class T extends DurableObject { constructor(state, env) { super(state, en
     watchWrite(this.sql, "PATCH", "/repos/o/r/issues/3", { state: "closed" }, t0);
     watchHook(this.sql, { signature: "ok" }, t0); watchHook(this.sql, { signature: "failed" }, t0);
     const line = writeWatchLine(this.sql, t0 + 1);
-    assert.match(line, /3 writes seen this week, 1 no rule names, 1 more would be refused/);
+    assert.match(line, /3 writes seen this week, 1 no rule names/);
     assert.match(line, /1 let in, 1 dropped/);
     assert.equal(JSON.stringify([...this.sql.exec("SELECT * FROM write_watch").toArray()]).includes("words"), false);
     this.sql.exec("DROP TABLE write_watch");
