@@ -352,6 +352,8 @@ export function readReview(text: unknown): ReadReviewResult {
 
 // ---- part 2: keep the newest note, keep review advice, read both back ----
 
+/** What every agent is told about the form, in its briefing. test/progress-note.test.ts reads the example back with readNote. */
+export const NOTE_RULE = 'When you stop or change step, post your progress as a message of its own in the task\'s thread, one field a line: note ⏎ goal: "…" ⏎ next: "…" ⏎ done: {"what":"…","evidence":"<link or command>"} ⏎ notdone: "…" (⏎ is a line break; every value is JSON; repeat done and notdone as needed; done with no evidence is shown as not done).';
 /** A note is 14 lines; a line of more than this many characters in all is not a phone-sized note. */
 export const NOTE_MAX_CHARS = 6000;
 const SHOW_CHARS = 600;

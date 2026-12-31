@@ -592,3 +592,12 @@ test("intake hears a note beside the hand-over line, behind its own catch, and t
   assert.doesNotMatch(m, /harbor\("POST"|this\.gh\(|alert\(/, "it keeps the note; it posts, calls out and alerts nobody");
 });
 }
+
+// Review of runway 205, part 2: an agent that is never told the form never uses it.
+import { NOTE_RULE } from "../src/progress-note.ts";
+test("review: the form in every agent's briefing is one readNote reads", () => {
+  assert.ok(!NOTE_RULE.includes("\n"));
+  const form = NOTE_RULE.slice(NOTE_RULE.indexOf("note ⏎"), NOTE_RULE.indexOf(" (⏎ is")).split(" ⏎ ").join("\n").replace("<link or command>", "https://github.com/o/r/pull/1");
+  const r = readNote(form); assert.ok(r.ok, JSON.stringify(r));
+  assert.equal((r as { done: unknown[] }).done.length, 1);
+});
