@@ -435,3 +435,124 @@ export class T extends DurableObject {
     return "ok";
   } }
 export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("w")).run(), "ok"); } };`, true));
+
+test("each Space's notes are stored in the Durable Object's SQLite, kept after a restart, never leak across Spaces, and a refusing database still lets an answer through, in Cloudflare's own runtime (runway 20, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { spaceStep } from "./src/space-context.ts";
+export class T extends DurableObject {
+  async run() {
+    const sql = this.ctx.storage.sql, spaces = [{ id: "A", name: "team", private: false, members: ["ann"] }, { id: "B", name: "den", private: true, members: ["ann"] }];
+    const ports = (s = sql) => ({ sql: s, now: () => 1000, spaces: async () => spaces });
+    const cmd = (c, spaceId = "A") => spaceStep(ports(), { op: "command", cmd: c, spaceId, authorId: "ann", agent: false });
+    const [x, y] = await Promise.all([cmd({ kind: "remember", text: "the vault door opens only after midnight when the blue lantern is lit" }, "B"), cmd({ kind: "remember", text: "plain note" })]);
+    assert.match(x.text, /Kept as .n1./); assert.match(y.text, /Kept as .n2./);
+    assert.match((await cmd({ kind: "know" })).text, /plain note/); assert.doesNotMatch((await cmd({ kind: "know" })).text, /vault/);
+    assert.ok("hold" in await spaceStep(ports(), { op: "check", spaceId: "A", answer: "the vault door opens only after midnight when the blue lantern is lit" }));
+    assert.match((await cmd({ kind: "forget", id: "n2" })).text, /Forgot/);
+    assert.match((await cmd({ kind: "remember", text: "after" })).text, /Kept as .n3./);
+    const down = { exec() { throw new Error("no sql"); } };
+    assert.match((await spaceStep(ports(down), { op: "command", cmd: { kind: "know" }, spaceId: "A", authorId: "ann", agent: false })).text, /could not be reached/);
+    assert.deepEqual(await spaceStep(ports(down), { op: "check", spaceId: "A", answer: "hello" }), { post: "hello", note: null });
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("n")).run(), "ok"); } };`, true));
+
+test("an email is verified, sorted and kept once in a real Durable Object's SQL, in Cloudflare's own runtime (runway 25, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { mailHook, mailRef, pendingCards, processMail, rulesFrom, heldMailLine, MAIL_CARDS_PER_DAY } from "./src/mail-gate.ts";
+import { listHolds } from "./src/hold.ts";
+const KEY = "harbor-test-key-0123456789abcdef", SECRET = "whsec_" + btoa(KEY), NOW = Date.UTC(2026, 11, 31, 12);
+async function signed(raw, id, ts) {
+  const k = await crypto.subtle.importKey("raw", new TextEncoder().encode(KEY), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.sign("HMAC", k, new TextEncoder().encode(id + "." + ts + "." + raw)))));
+  return new Request("https://h.test/_mail/hook", { method: "POST", body: raw, headers: { "svix-id": id, "svix-timestamp": String(ts), "svix-signature": "v1," + sig } });
+}
+const mail = (o = {}) => JSON.stringify({ id: "m1", from: { address: "ann@example.com" }, to: "h+idea@x.dev", subject: "Hi", text: "A thought.", authenticated: true, ...o });
+export class T extends DurableObject {
+  async run() {
+    const sql = this.ctx.storage.sql, env = { MAIL_HOOK_SECRET: SECRET, MAIL_SENDERS: "ann@example.com" }, rules = rulesFrom(env);
+    const accept = async (m) => processMail(sql, await mailRef(m.id), m, rules, NOW);
+    const go = async (raw, id, ts = NOW / 1000) => (await mailHook(await signed(raw, id, ts), env, accept, NOW)).status;
+    assert.equal(await go(mail(), "s1"), 200);
+    assert.equal(await go(mail(), "s1"), 200); // a retry: still one card
+    assert.equal(pendingCards(sql).length, 1);
+    assert.equal(await go(mail({ id: "m2", authenticated: false, text: "SECRET-WORDS" }), "s2"), 200);
+    assert.equal(listHolds(sql, NOW).length, 1);
+    assert.doesNotMatch(heldMailLine(sql, 1, "x", NOW), /SECRET-WORDS/);
+    assert.equal(await go(mail({ id: "m3" }), "s3", NOW / 1000 - 301), 401);
+    assert.equal((await mailHook(await signed(mail(), "s9", NOW / 1000), { ...env, MAIL_HOOK_SECRET: "" }, accept, NOW)).status, 404);
+    assert.equal((await mailHook(await signed(mail({ id: "m4" }), "s4", NOW / 1000), env, async () => { throw new Error("down"); }, NOW)).status, 503);
+    const results = await Promise.all(Array.from({ length: 60 }, (_, i) => go(mail({ id: "b" + i }), "b" + i)));
+    assert.equal(results.filter((s) => s === 200).length, MAIL_CARDS_PER_DAY - 1); assert.equal(results.filter((s) => s === 429).length, 60 - (MAIL_CARDS_PER_DAY - 1));
+    assert.equal(pendingCards(sql).length, MAIL_CARDS_PER_DAY);
+    assert.equal(pendingCards({ exec() { throw new Error("no sql") } }), null);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("m")).run(), "ok"); } };`, true));
+
+test("an agent's request waits for a person, answers once, and a refusing database never throws, in a real Durable Object's SQL in Cloudflare's own runtime (runway 21, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { askLine, bigAsk, askVote, waitingAsks } from "./src/big-ask.ts";
+export class T extends DurableObject {
+  async run() {
+    const sql = this.ctx.storage.sql; let now = Date.UTC(2026, 11, 31); const posts = [];
+    const host = { sql, now: () => now, post: async (s, r, b) => { posts.push(b); return "m" + posts.length; }, find: async () => false,
+      votes: async () => [{ answerId: 1, memberIds: ["c"] }, { answerId: 1, memberIds: ["c"] }], agentIds: async () => new Set(["g"]), nameOf: async () => "Connor", isPrivate: async () => false };
+    const g = { id: "g", name: "Grok", agent: true };
+    assert.match(await bigAsk(host, g, { action: "merge", target: "pr-7", why: "ok" }, "s", "r"), /Waiting for a person/);
+    assert.equal(waitingAsks(sql, now).length, 1);
+    await Promise.all([askVote(host, "m1"), askVote(host, "m1")]);
+    assert.equal(waitingAsks(sql, now).length, 0);
+    assert.equal(posts.filter((p) => /Yes from Connor/.test(p)).length, 1);
+    assert.match(askLine(sql, now), /1 yes/);
+    const dead = { exec() { throw new Error("no sql"); } };
+    assert.match(await bigAsk({ ...host, sql: dead }, g, { action: "merge", target: "x", why: "" }, "s", "r"), /Could not record/);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("a")).run(), "ok"); } };`, true));
+
+test("the foreman keeps plans in a real Durable Object's SQL, posts a job once, reads answers and survives a restart's replay (runway 23, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { runForeman, foremanTick } from "./src/foreman.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.sql = state.storage.sql; }
+  async run() {
+    const thread = [], posts = [], agents = [{ id: "g", name: "Gemini" }, { id: "c", name: "Claude" }, { id: "k", name: "Grok" }];
+    const h = { sql: this.sql, paused: async () => false, isPrivate: async () => false, agents: async () => agents, loopStopped: async () => false,
+      thread: async () => thread, post: async (s, r, body) => { posts.push(body); thread.push({ id: "m" + posts.length, authorId: "me", offset: thread.length + 1, body }); return "m" + posts.length; } };
+    const at = { spaceId: "S", rootId: "R" }, ann = { id: "p", name: "Ann", agent: false };
+    const made = await runForeman(h, { op: "plan", request: "add a thing" }, at, ann, 1000);
+    const id = /Plan \`([a-z0-9]+)\`/.exec(made)[1];
+    assert.equal(posts.length, 0);
+    await Promise.all([runForeman(h, { op: "start", id }, at, ann, 1001), runForeman(h, { op: "start", id }, at, ann, 1001)]);
+    assert.equal(posts.length, 1);
+    thread.push({ id: "a1", authorId: "g", offset: thread.length + 1, body: "\`\`\`json\\n" + JSON.stringify({ job: id + ":scout", findings: "f", source: "s" }) + "\\n\`\`\`" });
+    await Promise.all([foremanTick(h, 2000), foremanTick(h, 2000)]);
+    await foremanTick(h, 2001); // the same thread read again, as after a restart
+    assert.equal(posts.length, 2);
+    assert.match(posts[1], /:spec\`/);
+    assert.match(await runForeman(h, { op: "plans" }, at, ann, 2002), /accepted: stands on spec \\(with claude\\)/);
+    assert.match(await runForeman(h, { op: "start", id: "nope" }, at, ann, 2003), /not on record/);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("f")).run(), "ok"); } };`, true));
+
+test("the weekly quiz keeps each person's record and the Sunday claim in a Durable Object's storage, and a refusing store is an answer, in Cloudflare's own runtime (runway 26)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { runQuiz, sundayPost, SUNDAY_LINE } from "./src/knowledge-quiz.ts";
+export class T extends DurableObject {
+  async run() {
+    const st = this.ctx.storage, store = { get: (k) => st.get(k), put: (k, v) => st.put(k, v) }, now = Date.parse("2026-12-27T17:00:00Z");
+    const rows = Array.from({ length: 6 }, (_, i) => ({ id: "c" + i, url: "https://x.test/" + i, title: "T", status: "posted", origin_space: null, card: JSON.stringify({ title: "Card " + i, insights: ["Rule " + i + ": keep alpha below limit always"] }) }));
+    const d = { store, now, rows: async () => rows }, me = (id) => ({ id, agent: false, admin: true, spaceId: "s", spacePrivate: false });
+    const [a, b] = await Promise.all([runQuiz(d, me("a"), { op: "start" }, "1"), runQuiz(d, me("b"), { op: "start" }, "2")]);
+    assert.match(a, /5 questions/); assert.match(b, /5 questions/);
+    assert.match(await runQuiz(d, me("a"), { op: "answer", text: "Rule 0: keep alpha below limit always" }, "3"), /^Right\\./);
+    assert.match(await runQuiz(d, me("a"), { op: "start" }, "4"), /Still going \\(1 of 5 done\\)/); // read back from storage
+    assert.match(await runQuiz({ ...d, store: { get: async () => { throw new Error("storage down"); }, put: async () => {} } }, me("a"), { op: "start" }), /Could not read or save/);
+    assert.match(await runQuiz(d, { ...me("bot"), agent: true }, { op: "start" }), /can't take it/);
+    await runQuiz(d, me("a"), { op: "weekly", on: true });
+    const posts = [], go = () => sundayPost({ store, now, post: async (l) => void posts.push(l), lost: () => false });
+    assert.deepEqual([await go(), await go()], ["posted", "already"]); assert.deepEqual(posts, [SUNDAY_LINE]);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("q")).run(), "ok"); } };`, true));

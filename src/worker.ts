@@ -39,6 +39,7 @@ import { agentOf, intakeOf } from "./tenant";
 import { buildCatalog } from "./catalog";
 import { MAX_WATCH_BODY, readCapped } from "./seat-rights";
 import { mcpServers, tokenVar } from "./mcp";
+import { mailHook } from "./mail-gate";
 import { card as loadoutCard, factsFrom, screen as loadoutScreen } from "./loadout";
 import { route as modelRoute, ROUTER_VERSION, type Task } from "./models";
 import { SKILLS } from "./skills-data";
@@ -133,6 +134,10 @@ export interface Env {
   BUILD_REPOS?: string;
   INTAKE_DAILY_CAP?: string;
   HARBOR_ADMINS?: string;
+  // Runway 25, part 2: email in. The secret makes /_mail/hook exist; senders is a comma list of addresses we know.
+  MAIL_HOOK_SECRET?: string;
+  MAIL_SENDERS?: string;
+  MAIL_ATTACHMENT_KINDS?: string;
 
   // H1 step 2 (632A/632B): model routing through AI Gateway, weekly caps per agent
   AI_GATEWAY?: string;
@@ -317,6 +322,8 @@ const worker = {
     if (url.pathname === "/_github/hook" && request.method === "POST" && url.hostname === env.APEX_DOMAIN) {
       return githubHook(request, env);
     }
+
+    if (url.pathname === "/_mail/hook" && url.hostname === env.APEX_DOMAIN) return mailHook(request, env, (m) => intakeOf(env).acceptMail(m), Date.now());
 
     if (url.pathname === "/audio-decisions" && url.hostname === env.APEX_DOMAIN) {
       return audioDecisions(request, env);

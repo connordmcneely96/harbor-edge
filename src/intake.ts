@@ -53,6 +53,8 @@ import { check as seatCheck, SEAT_GATE, watchCall, watchLine } from "./seat-righ
 import { BACKUP_RUN, backupLine, isLate, type BackupDrill } from "./backups";
 import { LABEL as GUARD_LABEL, comment as guardComment, findings as guardFindings, type PullFile as GuardFile } from "./guard";
 import * as followupsApi from "./followups";
+import { askLine, askSweep, askVote, bigAsk, ensureAsks, waitingAsks, type AskHost, type AskText } from "./big-ask"; // runway 21, part 2
+import * as foreman from "./foreman";
 import { CHARTER_DIR, MAX_CHARTER_CHARS, MAX_ROSTER_FILES, charterRequest, renderCheck, renderRoster, type CharterFile } from "./charter";
 import { encodeRunModel } from "./run-model";
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
@@ -107,8 +109,9 @@ import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId,
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 import { engineOf, extractPatch, refusePatch } from "./patch";
 import { PLANTED_LINE, plantedLine, plantedOrders } from "./planted";
-import { bridgeView, cardItems, collect, holdItems, merge as mergeQueue, myListText, pullItems, questionItems, signInItems, type QueueSource } from "./review-queue";
+import { askItems, bridgeView, cardItems, collect, holdItems, merge as mergeQueue, myListText, pullItems, questionItems, signInItems, type QueueSource } from "./review-queue";
 import { HOLD_BUTTONS, decideByVote, gateOutside, getHold, listHolds, heldNotice, holdStatusLine, noAdmins } from "./hold";
+import { heldLineToday, heldMailLine, mailRef, markRead as markMailRead, pendingCards, processMail, rulesFrom as mailRules, type Mail } from "./mail-gate";
 import { saveAndCheck, sameMeaning, sayResult } from "./read-back";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet, ROUNDUP_HOUR, roundup } from "./later";
 import { costsOf, qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
@@ -138,6 +141,8 @@ import {
 } from "./sprint-autopilot";
 import { NotebookDesk, pickNotes } from "./notebook-fallback";
 import { onGreen as crossCheckGreen, sweep as crossCheckSweep, type CrossIO } from "./cross-check";
+import { spaceStep, type SpaceReply, type SpaceRequest } from "./space-context";
+import { runQuiz, sundayPost, type QuizOp } from "./knowledge-quiz";
 import { readWaiting, ringOnce, waitingReply, type WaitRead } from "./ticket-graph";
 import { firstAnswers, planningAskStep, seatsFrom, type AskIO, type AskState } from "./planning-ask";
 import { NO_QUESTION, PRIVATE_BLOCKED_LABEL, claimBlockedAlert, clipQuestion, extractBlockedQuestion, questionKey, readBoardStage, readStageRow, recordStageBlock, recordStageCheck, recordStageMerged, recordStageUnblock } from "./stage-store";
@@ -658,6 +663,7 @@ export class IntakeBrain extends DurableObject<Env> {
       ensureHealth(this.ctx.storage.sql); // 40a: how the app answers, version by version
       ensureAttempts(this.ctx.storage.sql); ensureFlags(this.ctx.storage.sql); ensureMisses(this.ctx.storage.sql); // #251: attempt log and task flags; runway 77: miss log
       ensureBriefing(this.ctx.storage.sql); // 264, 266: hand-overs and who is on shift
+      ensureAsks(this.ctx.storage.sql); // runway 21: requests that wait for a yes (never throws)
       ensurePullCounts(this.ctx.storage.sql); // 638V correction: count every PR, card or not (src/pull-counts.ts)
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS followups (id INTEGER PRIMARY KEY AUTOINCREMENT, space_id TEXT NOT NULL, root_id TEXT NOT NULL, owner_id TEXT NOT NULL, owner_name TEXT NOT NULL, is_agent INTEGER NOT NULL DEFAULT 0, private INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL, due_at INTEGER NOT NULL, created_at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'open', tries INTEGER NOT NULL DEFAULT 0, alerted INTEGER NOT NULL DEFAULT 0, late INTEGER NOT NULL DEFAULT 0)`); // runway 105: dated follow-ups
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS hub (id TEXT PRIMARY KEY, repo TEXT, issue INTEGER, issue_url TEXT, space_id TEXT, root_id TEXT, state TEXT, reported_at INTEGER)`);
@@ -1033,6 +1039,7 @@ export class IntakeBrain extends DurableObject<Env> {
       ["x", () => this.collectX(add, log)],
       ["inbox", () => this.collectInbox(add, log)],
       ["captures", () => this.collectCaptures(add, log)],
+      ["mail", () => this.collectMail(add, log)],
     ] as const) {
       try {
         await collect();
@@ -3440,6 +3447,7 @@ export class IntakeBrain extends DurableObject<Env> {
       flagsLine(openFlags(this.ctx.storage.sql)),
       missesLine(this.ctx.storage.sql),
       holdStatusLine(this.ctx.storage.sql, this.holdAdmins()), // runway 112
+      askLine(this.ctx.storage.sql, Date.now()), // runway 21, part 2
       `Cards waiting for ✅: ${n("posted")} · specs waiting for approval: ${n("spec")} · queued for a lane: ${n("queued")}. Lane limit ${this.maxOpenPerLane()}, daily intake cap ${this.dailyCap()}.`,
       await this.deployLine(),
       await this.backupLine(),
@@ -3730,8 +3738,11 @@ export class IntakeBrain extends DurableObject<Env> {
       else if (Number(r.until) <= now && !Number(r.told)) { this.ctx.storage.sql.exec("UPDATE snoozes SET told = 1 WHERE member = ? AND item = ?", m, id); due.set(m, [...(due.get(m) ?? []), waiting.get(id)!]); }
     }
     await this.deliverFollowups(now); // runway 105: dated follow-ups
+    await askSweep(this.askHost()); // runway 21, part 2: never throws
+    await this.foremanTick(now); // runway 23: typed jobs; never throws
     await this.unplannedDaily(now); // runway 135 part 2: never throws
     await this.sendAsks(now); // runway 156: set-time questions; never throws
+    await this.quizTick(now); // runway 26: the Sunday line; never throws
     await this.nbDesk().tick(); // runway 45: late notebook answers, the probe; never throws
     const subs = await this.pushSubs();
     for (const [m, titles] of due) await this.pushTo(backAlert(titles, home), subs.filter((s) => s.memberId === m)).catch(() => null);
@@ -5743,6 +5754,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   /** A vote went through the gateway: act on it if a person tapped a card's button. */
   async onVote(spaceId: string, messageId: string, answerId: number): Promise<void> {
     if (await this.onHoldVote(spaceId, messageId, answerId)) return; // runway 112
+    if (await askVote(this.askHost(), messageId)) return; // runway 21, part 2: never throws
     const sp = await this.ctx.storage.get<SpecPoll>(`specpoll:${messageId}`);
     if (sp) {
       const { message } = (await this.harbor("GET", `/v1/spaces/${spaceId}/messages/${messageId}`)) as { message: Msg };
@@ -6577,6 +6589,86 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     return { id: "room-record", env: this.env, get: (k) => st.get(k), put: async (k, v) => void (await st.put(k, v)), list: (p) => st.list({ prefix: p }),
       read: async () => readTeam((p) => this.harbor("GET", p), await this.digestSpace(), (n) => this.privateSpaceNames().includes(squash(n))), alert: (a) => this.alert(a) };
   }
+  /** Runway 25, part 2: sort one email (src/mail-gate.ts holds the rules). Throws only when the store is down; the route answers 503. */
+  async acceptMail(mail: Mail): Promise<{ outcome: string }> {
+    const sql = this.ctx.storage.sql, now = Date.now();
+    const ref = await mailRef(mail.id);
+    const r = processMail(sql, ref, mail, mailRules(this.env), now);
+    // Nothing below may undo or fail the answer: the mail is already recorded.
+    try {
+      if (r.outcome === "card") {
+        const jobs = new Set((await this.ctx.storage.get<string[]>("jobs")) ?? []);
+        jobs.add("daily");
+        await this.ctx.storage.put("jobs", [...jobs]);
+        const at = now + 90_000, cur = await this.ctx.storage.getAlarm();
+        if (cur === null || cur > at) await this.ctx.storage.setAlarm(at);
+      }
+      const holdId = r.outcome === "held" ? r.holdId : r.outcome === "duplicate" && r.state === "held" ? r.holdId : null;
+      const why = r.outcome === "held" || r.outcome === "duplicate" ? r.reason : "";
+      if (holdId !== null && !(await this.ctx.storage.get(`mailline:${ref}`))) {
+        const say = heldLineToday(sql, now);
+        if (say !== "quiet") await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: heldMailLine(sql, holdId, why, now) + (say === "last" ? " More held mail today joins the list without a line here." : ""), actingMode: "direct" });
+        await this.ctx.storage.put(`mailline:${ref}`, now);
+      }
+    } catch (err) { console.error(JSON.stringify({ msg: "mail side effect failed", error: String(err).slice(0, 160) })); }
+    return { outcome: r.outcome };
+  }
+  private async collectMail(add: (c: Candidate) => void, log: string[]): Promise<void> {
+    const rows = pendingCards(this.ctx.storage.sql);
+    if (rows === null) return void log.push("mail: could not read the saved mail"); // not "none": a different answer
+    for (const r of rows) {
+      add({ id: `idea:${r.ref}`, source: "idea", url: `https://${this.env.APEX_DOMAIN}/_mail/${r.ref}`, title: r.title, author: "", text: r.body.slice(0, 8000), note: "" });
+      markMailRead(this.ctx.storage.sql, r.ref, Date.now());
+    }
+    log.push(`mail: ${rows.length} email(s)`);
+  }
+  /** Runway 21, part 2: `@LLD Agent may I <action> on <target>: <why>`. Never throws. */
+  async bigAsk(from: { id: string; name: string; agent: boolean }, ask: AskText, spaceId: string, rootId: string): Promise<string> { return bigAsk(this.askHost(), from, ask, spaceId, rootId); }
+  private askHost(): AskHost {
+    const h = (p: string) => this.harbor("GET", p);
+    return {
+      sql: this.ctx.storage.sql, now: () => Date.now(),
+      post: async (space, root, body, poll) => ((await this.harbor("POST", `/v1/spaces/${space}/messages`, { threadRoot: root, body, actingMode: "direct", ...(poll ? { poll: { question: poll.question, answers: poll.answers.map((text, i) => ({ text, emoji: i ? "❌" : "✅" })), durationHours: poll.hours } } : {}) })) as { message: { id: string } }).message.id,
+      find: async (space, root, marker) => { try { const t = (await h(`/v1/spaces/${space}/threads/${root}?limit=100`)) as { messages: Msg[] }; return t.messages.some((m) => m.body?.includes(marker)) ? true : t.messages.length >= 100 ? null : false; } catch { return null; } },
+      votes: async (space, id) => (((await h(`/v1/spaces/${space}/messages/${id}`)) as { message: Msg }).message.poll?.votes ?? []),
+      agentIds: () => this.agentIds().catch(() => null), nameOf: (id) => this.nameOf(id), isPrivate: (space) => this.isPrivateSpace(space),
+    };
+  }
+  // ── runway 23, part 2: the foreman (src/foreman.ts holds the rules). Both methods never throw. ──
+  private foremanHost(): foreman.ForemanHost {
+    type M = { id: string; displayName?: string; kind?: string; ownerId?: string; agentKind?: string };
+    return {
+      sql: this.ctx.storage.sql, paused: async () => !!(await this.paused()), isPrivate: (id) => this.isPrivateSpace(id),
+      agents: async () => { try { const me = await this.me(); return ((await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: M[] }).members.filter((m) => m.id !== me && (m.kind === "agent" || m.ownerId || m.agentKind) && m.displayName).map((m) => ({ id: m.id, name: m.displayName! })); } catch { return null; } },
+      loopStopped: async (sp, root) => { try { return !!loadThread(await this.ctx.storage.get(this.loopKey(sp, root))).stopped; } catch { return null; } },
+      thread: async (sp, root) => { try { const r = (await this.harbor("GET", `/v1/spaces/${encodeURIComponent(sp)}/threads/${encodeURIComponent(root)}?limit=200`)) as { messages?: Msg[] }; return Array.isArray(r?.messages) ? r.messages.map((m) => ({ id: m.id, authorId: m.author?.memberId ?? "", offset: m.offset, body: String(m.body ?? "") })) : null; } catch { return null; } },
+      post: async (sp, root, body) => { try { return ((await this.harbor("POST", `/v1/spaces/${sp}/messages`, { threadRoot: root, body, actingMode: "direct" })) as { message?: { id?: string } }).message?.id ?? null; } catch { return null; } },
+    };
+  }
+  /** "@LLD Agent plan: …", "start plan <id>", "stop plan <id>", "plans". */
+  async foremanCommand(cmd: foreman.ForemanOp, spaceId: string, rootId: string, who: { id: string; name: string; agent: boolean }): Promise<string> {
+    try { return await foreman.runForeman(this.foremanHost(), cmd, { spaceId, rootId }, who, Date.now()); } catch { return "Could not read the plans. That is not the same as none."; }
+  }
+  async foremanTick(now: number): Promise<void> {
+    try { await foreman.foremanTick(this.foremanHost(), now); } catch (err) { console.error(JSON.stringify({ msg: "foreman failed", error: String(err).slice(0, 200) })); }
+  }
+  /** Runway 26: `@LLD Agent quiz`. The record is each person's own; a private card is asked only in its own private Space. */
+  async quizReply(cmd: QuizOp, who: { id: string; agent: boolean; admin: boolean }, spaceId: string, eventId: string): Promise<string> {
+    let spacePrivate: boolean | null = null; // can't tell stays "can't tell": no private card is asked
+    if (!who.agent) try { spacePrivate = await this.isPrivateSpace(spaceId); } catch { /* unknown */ }
+    return runQuiz(this.quizDeps(), { ...who, spaceId, spacePrivate }, cmd, eventId);
+  }
+  /** Runway 26: the Sunday line, once. It names no note, so nothing private can reach #team. Never throws. */
+  async quizTick(now: number): Promise<void> {
+    try {
+      if (!this.env.AGENT_KEY || !this.env.AGENT_ORG) return;
+      await sundayPost({ store: this.quizDeps().store, now, post: async (line) => { await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: line, actingMode: "direct" }); }, lost: (err) => outcomeOf(err) === "unknown" });
+    } catch (err) { console.error(JSON.stringify({ msg: "quiz tick failed", error: String(err).slice(0, 200) })); }
+  }
+  private quizDeps() {
+    const st = this.ctx.storage;
+    return { store: { get: (k: string) => st.get(k), put: (k: string, v: unknown) => st.put(k, v) }, now: Date.now(), rows: async () => { try { return st.sql.exec("SELECT id, url, title, card, status, origin_space FROM items").toArray(); } catch { return null; } } };
+  }
   /** Runway 205, part 2: an agent's progress note or review form in a thread (src/progress-note.ts). Keeps it; never replies; never throws. */
   private async hearProgress(r: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string; createdAt?: number }): Promise<void> {
     try {
@@ -6671,6 +6763,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       "questions from agents": () => questionItems(q("SELECT id, title, issue, issue_repo, origin_space, build FROM items WHERE status = 'promoted' AND build LIKE '%blocked%'").flatMap((r) => {
         try { const b = JSON.parse(String(r.build)) as { state?: string; question?: string | null; at?: string }; return b.state === "blocked" ? [{ id: trackerId(String(r.id)), title: r.title, issue: r.issue ? `https://github.com/${String(r.issue_repo ?? this.repo())}/issues/${r.issue}` : null, blocked: { private: !!r.origin_space, question: b.question ? clipQuestion(b.question) : null, at: b.at } }] : []; } catch { return []; }
       })),
+      "requests from agents": () => { const w = waitingAsks(sql, Date.now(), org); return w && askItems(w); }, // runway 21, part 2
       "sign-ins": async () => {
         const last = await this.ctx.storage.get<{ ok: boolean; what: string }>("sprints:last"), ran: string[] = [];
         if (gh.some(([, a]) => a && !a.ok && /\b401\b|bad credentials|expired/i.test(a.error ?? ""))) ran.push("GitHub");
@@ -6696,6 +6789,11 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   private watchWeek(): string {
     const l = cheaperWatchLine(this.ctx.storage.sql, Date.now());
     return l ? "\n" + l : "";
+  }
+  /** Runway 20, part 2: each Space's own notes (src/space-context.ts). Never throws; notes stay in this Durable Object, never GitHub. */
+  async spaceNotes(req: SpaceRequest): Promise<SpaceReply> {
+    const names = this.privateSpaceNames();
+    return spaceStep({ sql: this.ctx.storage.sql, now: Date.now, spaces: async () => ((await this.harbor("GET", "/v1/spaces")) as { spaces: { id: string; name: string; kind: string; members?: unknown; memberIds?: unknown }[] }).spaces.map((s) => { const m = Array.isArray(s.members) ? s.members : s.memberIds; return { id: s.id, name: s.name, private: s.kind === "direct" || names.includes(squash(s.name)), members: Array.isArray(m) ? m.map((x) => (typeof x === "string" ? x : (x as { id?: string; memberId?: string } | null)?.memberId ?? (x as { id?: string } | null)?.id ?? "")).filter(Boolean) : null }; }) }, req);
   }
 
   /** Runway 29c: when each seat last posted (a runtime "answered lately"). null = never, undefined = could not read. Read-only. */
