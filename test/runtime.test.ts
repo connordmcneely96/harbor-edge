@@ -612,3 +612,26 @@ export default { async test() {
   io.fetch = async () => { throw new TypeError("no network"); };
   assert.match(plainAnswer(await complaintsFor("Acme", { ...io, stops: { get: async () => undefined, put: async () => {} } })), /could not read either place/);
 } };`));
+
+test("link reasons are kept in a real Durable Object's SQL, read from real headers, and a down table never throws (runway 183, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { pageFault, fetchFault, recordReason, dueRetries, markRetried, reasonsLine, sortError } from "./src/link-errors.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.sql = state.storage.sql; }
+  run() {
+    const t0 = Date.UTC(2026, 11, 31, 12);
+    const res = new Response("slow down", { status: 429, headers: { "Retry-After": "120" } });
+    const sorted = sortError({ ...pageFault(res, "", "slow down"), url: "https://a.example/x" }, t0);
+    assert.equal(sorted.reason, "too_many_requests"); assert.equal(sorted.retryAt, t0 + 120000);
+    const r = recordReason(this.sql, { key: "url:https://a.example/x", url: "https://a.example/x", sorted, now: t0 });
+    assert.equal(r.retryAt, t0 + 120000);
+    assert.equal(dueRetries(this.sql, t0 + 119999).length, 0);
+    assert.equal(dueRetries(this.sql, t0 + 120000).length, 1);
+    assert.ok(markRetried(this.sql, "url:https://a.example/x"));
+    assert.match(reasonsLine(this.sql, t0), /1 too many requests/);
+    assert.deepEqual(fetchFault(new DOMException("x", "AbortError")), { timedOut: true });
+    const down = { exec() { throw new Error("down"); } };
+    assert.doesNotThrow(() => recordReason(down, { key: "k", url: "u", sorted, now: t0 }));
+    assert.match(reasonsLine(down, t0), /could not read/);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
