@@ -70,3 +70,13 @@ test("break cases: empty input and duplicate index lines", () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("review: a description over several lines is read, one shared word picks nothing, and either order is shadowed", () => {
+  const s = parseSkillMd("---\nname: polish\ndescription: >-\n  Use when a component feels off.\n  Do not use for logos.\nother: x\n---\n# Polish\n", "polish");
+  assert.deepEqual([s.useWhen, s.doNotUseWhen], ["a component feels off", "logos"]);
+  const row = (name, tokens) => ({ name, tokens, doNotUseWhen: "x", descriptionLength: 1, claimsFirst: false });
+  const rows = [row("one", ["design", "logo"]), row("two", ["design", "poster"])];
+  assert.equal(pick(rows, "design").status, "none fits");
+  assert.deepEqual(pick(rows, "a poster").matches.map((m) => m.skill), ["two"]);
+  assert.deepEqual(analyzeTable([row("small", ["logo"]), row("big", ["logo", "design"])]).findings.filter((f) => f.kind === "unreachable").map((f) => f.skill), ["small"]);
+});

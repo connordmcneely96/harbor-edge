@@ -52,9 +52,13 @@ function parseFrontMatter(text) {
   const m = text.match(/^---\r?\n([\s\S]*?)\r?\n---/);
   if (!m) return { meta: {}, body: text };
   const meta = {};
+  let open = ""; // a value that goes on over the next, indented lines ("description: >-")
   for (const line of m[1].split(/\r?\n/)) {
+    if (open && /^\s+\S/.test(line)) { meta[open] = `${meta[open]} ${line.trim()}`.trim(); continue; }
+    open = "";
     const kv = line.match(/^([A-Za-z0-9_-]+):\s*(.*)$/);
     if (!kv) continue;
+    if (/^[>|][+-]?\d*$/.test(kv[2].trim())) { open = kv[1].toLowerCase(); meta[open] = ""; continue; }
     meta[kv[1].toLowerCase()] = kv[2].trim().replace(/^["']|["']$/g, "");
   }
   return { meta, body: text.slice(m[0].length) };
@@ -180,6 +184,8 @@ export function analyzeTable(rows) {
           skill: b.name,
           detail: `shadowed by ${a.name} (shares all matching words)`,
         });
+      } else if (a.tokens.length > 0 && a.tokens.every((t) => b.tokens.includes(t))) {
+        findings.push({ kind: "unreachable", skill: a.name, detail: `shadowed by ${b.name} (shares all matching words)` });
       }
     }
   }
@@ -198,6 +204,8 @@ export function pick(table, request) {
   for (const r of rows) {
     const matched = reqTokens.filter((t) => r.tokens.includes(t));
     if (matched.length === 0) continue;
+    // One word is enough only when it is this skill's own: a word that several skills use picks nothing by itself.
+    if (matched.length === 1 && rows.filter((x) => x.tokens.includes(matched[0])).length > 1) continue;
     scored.push({ skill: r.name, matched, score: matched.length, pushy: r.claimsFirst ? 1 : 0 });
   }
   if (scored.length === 0) return { status: "none fits", matches: [] };
