@@ -71,6 +71,7 @@ import { declineProposal, monthlyNote, ruleStep, rulesReply, type AgentsRead } f
 import { ASK_TEXT, claimAsk, closingReason, ensureMisses, fillMiss, missIssueText, missText, missesLine, missesList, pickReason, recordMiss } from "./misses";
 import { HANDOFF_RULE, HANDOFF_RULES_VERSION, hearHandoff, readLine } from "./handoff-line";
 import { askBlocked, askRate, hearAskReply, sendDue, type AskPorts, type Source as AskSource } from "./ask-batch"; // runway 156
+import { answerWhere, hearClaim, readoutItems, readout as deliveryReadout, sameCommit as sameHead, type ClaimIO, type DeliveryAsk, type PullFacts } from "./delivery-words"; // runway 148, part 2
 import { NOTE_RULE, hearNote, hearReview, progressFor } from "./progress-note";
 import { clearSilence, closeFlag, closeNoRecord, closeSilence, ensureFlags, flagsLine, KIND_WORDS, fromTeam, hasRecord, isRecordComment, mayCloseFlag, openFlags, parseCloseCommand, raiseFlag, raiseSilence } from "./task-flags";
 import { dispatcherFingerprint, failedBuilds, savedStarts, watcher } from "./wake-on-change";
@@ -2407,6 +2408,7 @@ export class IntakeBrain extends DurableObject<Env> {
       await this.noteAgentSpoke(reply); // runway 135 part 2: never throws
       await this.hearAskReply(reply); // runway 156: "1b 2a" in a question message's thread; never throws
       await this.hearProgress(reply); // runway 205 part 2: same
+      await this.delivery({ kind: "hear", reply }).catch(() => {}); // runway 148 part 2: same, never throws
       const key = `tape:${reply.messageId}`;
       const held = this as unknown as { tapeHeld?: Set<string> };
       held.tapeHeld ??= new Set<string>();
@@ -6829,6 +6831,54 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   /** Runway 56: `links for <sprint>`. Three answers: found, none, not loaded; a failed read says so. */
   atlasLinksReply(sprint: string): string {
     return renderLinks(sprint, atlasLinks(this.ctx.storage.sql, sprint));
+  }
+  /** Runway 148, part 2 (rules in src/delivery-words.ts): hear an agent's claim, or answer `where is #N` / `readout`. Never throws. */
+  async delivery(op: { kind: "hear"; reply: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string } } | { kind: "ask"; ask: DeliveryAsk; spaceId: string }): Promise<string> {
+    const sql = this.ctx.storage.sql, asking = op.kind === "ask", send = "POST"; // GETs go through ghCall: reads only
+    try {
+      if (op.kind === "ask" && op.ask.kind === "readout") {
+        const priv = await this.isPrivateSpace(op.spaceId).catch(() => true), now = Date.now();
+        const rows = sql.exec("SELECT p.repo, p.pr, p.url, p.state, p.checks, p.head, p.updated_at, i.title, i.origin_space FROM pulls p LEFT JOIN items i ON i.id = p.item_id ORDER BY p.updated_at DESC LIMIT 20").toArray()
+          .filter((r) => !r.origin_space || (priv && r.origin_space === op.spaceId)) // another Space's private card never shows here
+          .map((r) => ({ repo: String(r.repo), pr: Number(r.pr), url: String(r.url ?? ""), state: String(r.state), checks: String(r.checks ?? ""), head: String(r.head ?? ""), updatedAt: Number(r.updated_at) || 0, title: r.title ? String(r.title) : null, private: !!r.origin_space }));
+        const items = readoutItems(rows, now);
+        return items ? deliveryReadout(items) : "Could not read today's list.";
+      }
+      const repos = this.buildRepos();
+      const named = (name: string) => { const n = name.toLowerCase(), hit = repos.filter((r) => r.toLowerCase() === n || r.split("/")[1]!.toLowerCase() === n); return hit.length === 1 ? hit[0]! : null; };
+      const io: ClaimIO = {
+        now: () => Date.now(), sql,
+        isMe: async (id) => id === (await this.me()),
+        isAgent: async (id) => { const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; kind?: string; ownerId?: string; agentKind?: string }[] }; const a = members.find((m) => m.id === id); return !!a && (a.kind === "agent" || !!a.ownerId || !!a.agentKind); },
+        isPrivate: (id) => this.isPrivateSpace(id),
+        repoOf: async (ref) => {
+          if (ref.repo) return named(ref.repo);
+          const seen = [...new Set(sql.exec("SELECT repo FROM pulls WHERE pr = ?", ref.number).toArray().map((r) => String(r.repo)))].filter((r) => repos.includes(r));
+          return seen.length === 1 ? seen[0]! : !seen.length && asking ? this.repo() : null; // a bare #N in an agent's message is never guessed
+        },
+        facts: async (repo, n): Promise<PullFacts | "not found" | null> => {
+          let p: { state?: string; merged?: boolean; merged_at?: string | null; html_url?: string; head?: { sha?: string }; base?: { repo?: { private?: boolean } } };
+          try { p = (await this.ghCall("GET", `/repos/${repo}/pulls/${n}`)) as typeof p; } catch (e) { return String(e).includes("→ 404") ? "not found" : null; }
+          const head = String(p.head?.sha ?? ""), merged = !!p.merged || !!p.merged_at, state = merged ? "merged" : p.state === "open" ? "open" : "closed";
+          if (!head || typeof p.html_url !== "string") return null;
+          let checks: PullFacts["checks"] = "unread";
+          if (state === "open") {
+            const [sha, done] = String(sql.exec("SELECT checks FROM pulls WHERE repo = ? AND pr = ?", repo, n).toArray()[0]?.checks ?? "").split(":");
+            if (done && sameHead(sha, head)) checks = done === "success" ? "green" : "failed";
+            else {
+              const runs = ((await this.ghCall("GET", `/repos/${repo}/commits/${head}/check-runs?per_page=100`).catch(() => null)) as { check_runs?: { status?: string; conclusion?: string | null }[] } | null)?.check_runs;
+              if (Array.isArray(runs)) checks = !runs.length ? "none" : runs.some((r) => r.status !== "completed") ? "running" : runs.every((r) => ["success", "neutral", "skipped"].includes(String(r.conclusion))) ? "green" : "failed";
+            }
+          }
+          const mergedAt = merged ? Date.parse(String(p.merged_at ?? "")) : NaN;
+          const live = merged ? ((await this.liveMerges().catch(() => ({}))) as Record<string, string>)[repo] : undefined, liveAt = Date.parse(String(live ?? ""));
+          return { repo, number: n, url: p.html_url, state, head, mergedAt: Number.isFinite(mergedAt) ? mergedAt : null, private: p.base?.repo?.private !== false, checks, liveAt: Number.isFinite(liveAt) ? liveAt : null };
+        },
+        post: async (space, root, body) => void (await this.harbor(send, `/v1/spaces/${encodeURIComponent(space)}/messages`, { threadRoot: root, body, actingMode: "direct" })),
+      };
+      if (op.kind === "hear") return await hearClaim(io, op.reply);
+      return op.ask.kind === "where" ? await answerWhere(io, op.ask) : "Could not read that.";
+    } catch { return asking ? "Could not read that. That is not the same as nothing found." : "failed quietly"; }
   }
 }
 const receiptBusy = new Set<string>();
