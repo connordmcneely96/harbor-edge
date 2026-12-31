@@ -54,3 +54,27 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with: { name: look, path: look, retention-days: 14, if-no-files-found: ignore }
+
+  # One page of evidence for the person who merges (runway 143, 179, 190, 281; scripts/evidence.mjs). It blocks nothing.
+  evidence:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0, persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Write the page
+        run: |
+          printf '%s' "$BODY" > "$RUNNER_TEMP/body.md"
+          node scripts/evidence.mjs --base "$(git merge-base "$BASE" HEAD)" --title "$TITLE" --body "$RUNNER_TEMP/body.md" --out "$RUNNER_TEMP/evidence.md" && code=0 || code=$?
+          if [ -f "$RUNNER_TEMP/evidence.md" ]; then cat "$RUNNER_TEMP/evidence.md" >> "$GITHUB_STEP_SUMMARY"; else echo "The evidence page could not be written (exit $code)." >> "$GITHUB_STEP_SUMMARY"; fi
+          if [ "$code" = 3 ]; then echo "::notice::A person should look at the evidence page (Summary)."; elif [ "$code" != 0 ]; then echo "::warning::A part of the evidence could not be checked. See Summary."; fi
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          TITLE: ${{ github.event.pull_request.title }}
+          BODY: ${{ github.event.pull_request.body }}
