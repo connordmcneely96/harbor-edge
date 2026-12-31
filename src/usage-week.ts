@@ -188,7 +188,9 @@ export function usageLines(runs: UsageRow[] | null, wakes: WakeUsageRow[] | null
 export function usageIntent(text: string): "usage" | "plan" | null {
   const t = String(text ?? "").trim().toLowerCase().replace(/[?!.\s]+$/, "");
   if (/^(usage|agent usage|show usage|usage this week)$/.test(t)) return "usage";
-  return /(\bpercent|%|\bhow much|\bhow far|\bleft\b|\bremaining\b).*\b(plan|limit|quota|allowance)\b|\b(plan|limit|quota|allowance)\b.*(\bpercent|%|\bused\b|\bleft\b|\bremaining\b)/.test(t) && t.split(/\s+/).length <= 14 ? "plan" : null;
+  // "How much of the plan is done?" is about the work, so a bare "plan" is not enough: it must be somebody's subscription, or a limit.
+  const share = /\b(quota|allowance|subscription|usage limit|weekly limit|(?:my|our|your|claude|grok|gemini|antigravity|max|pro) (?:\w+ )?plan)\b/, asks = /\bpercent|%|\bhow much\b|\bleft\b|\bremaining\b|\bused\b/;
+  return (share.test(t) || /\bplan\b.*\bused\b|\bused\b.*\bplan\b/.test(t)) && asks.test(t) && t.split(/\s+/).length <= 14 ? "plan" : null;
 }
 export const PLAN_NOT_ON_RECORD = "Share of plan used: not on record. Nobody gives Harbor that number, so it shows none.";
 

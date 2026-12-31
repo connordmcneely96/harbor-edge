@@ -191,3 +191,8 @@ describe("the usage lines", () => {
     assert.throws(() => floorGate({ exec: () => { throw new Error("x"); } }, wk("a"), false, T0)); // intake.floorWake catches this and wakes
   });
 });
+
+test("review: a question about the work plan goes to the agent, one about a subscription does not", () => {
+  for (const q of ["how much of the plan is done?", "how far along is the plan", "what is left in the plan", "how much is left to plan for the MVP", "is there a limit on cards left"]) assert.equal(usageIntent(q), null, q);
+  for (const q of ["how much of my plan is left?", "what percent of the Claude plan is used", "how much quota is left"]) assert.equal(usageIntent(q), "plan", q);
+});
