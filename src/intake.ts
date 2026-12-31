@@ -48,6 +48,7 @@
  */
 import { brief, briefText, clock, ensureBriefing, holding, notesSince, seenAt, shiftOf, waitingFor, type Agent as ClockAgent, type Answer as ClockAnswer, type Briefing, type Change, type Task as BriefTask } from "./briefing";
 import { AGENT_RECORDS, answersTo } from "./agent-records";
+import { check as seatCheck } from "./seat-rights";
 import { BACKUP_RUN, backupLine, isLate, type BackupDrill } from "./backups";
 import { LABEL as GUARD_LABEL, comment as guardComment, findings as guardFindings, type PullFile as GuardFile } from "./guard";
 import * as followupsApi from "./followups";
@@ -2046,6 +2047,23 @@ export class IntakeBrain extends DurableObject<Env> {
   // ── H1 loop: pause, caps, status back (630W, 630V, 630T, 630U) ─────────────
 
   // ── 640B · Claude's seat in the engine hub (src/hub.ts) ───────────────────────────────────────
+
+  /** Runway 107: the gateway asks before passing an agent's call to Rowboat. A person's call is always ok. A refused post by a draft-only seat is kept as a draft for a person. */
+  async seatGate(call: { agent: boolean; who: string; method: string; path: string; body?: string }): Promise<{ ok: boolean; reason?: string; lacks?: string; kept?: boolean }> {
+    if (!call?.agent) return { ok: true };
+    const v = seatCheck({ who: call.who, method: call.method, path: call.path, body: call.body });
+    if (v.ok) return { ok: true };
+    let kept = false;
+    if (v.keep) {
+      try {
+        await this.ctx.storage.put(`seatdraft:${Date.now()}:${crypto.randomUUID()}`, { who: String(call.who).slice(0, 80), text: v.keep, at: Date.now() });
+        const old = [...(await this.ctx.storage.list({ prefix: "seatdraft:", limit: 500 })).keys()];
+        if (old.length > 200) await this.ctx.storage.delete(old.slice(0, old.length - 200));
+        kept = true;
+      } catch { /* the refusal still stands; kept stays false */ }
+    }
+    return { ok: false, reason: v.reason, ...(v.lacks ? { lacks: v.lacks } : {}), ...(kept ? { kept } : {}) };
+  }
 
   /** The gateway saw a post that may have mentioned Claude. Off unless HUB_AGENT_KEY_CLAUDE is set. */
   async hubKick(): Promise<void> {
