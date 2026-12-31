@@ -96,6 +96,7 @@ import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId,
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 import { engineOf, extractPatch, refusePatch } from "./patch";
 import { PLANTED_LINE, plantedLine, plantedOrders } from "./planted";
+import { HOLD_BUTTONS, decideByVote, gateOutside, getHold, heldNotice, holdStatusLine, noAdmins } from "./hold";
 import { saveAndCheck, sameMeaning, sayResult } from "./read-back";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet, ROUNDUP_HOUR, roundup } from "./later";
 import { costsOf, qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
@@ -1019,6 +1020,7 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     // Over the daily cap waits for the next run: the inbox marker has already moved past it, so it would never be seen again.
     for (const c of (await this.ctx.storage.get<Candidate[]>("intake:left")) ?? []) add(c);
+    await this.addReleased(add, log); // runway 112: a held source a person released
     log.push(`candidates: ${candidates.length}`);
     if (!candidates.length) return;
     const over = candidates.slice(this.dailyCap());
@@ -1039,6 +1041,7 @@ export class IntakeBrain extends DurableObject<Env> {
     for (const [i, c] of batch.entries()) {
       // Decision guard: a source we couldn't read (only a link, a login wall, an empty page) never becomes a card.
       await this.enrich(c).catch(() => {});
+      if (c.source !== "idea" && (await this.holdOutside(c, log))) continue; // runway 112: planted orders wait for a person
       c.facts = await this.sourceFacts(c).catch(() => null);
       // 638Y: a sign-in page, an app shell (CSS/JS only) or an uploaded file is not content, unless the person said what it is.
       const unseen = c.facts && ["sign-in-wall", "code-dump", "upload"].includes(c.facts.kind) && substance(c.note ?? "").length < 40;
@@ -3325,6 +3328,7 @@ export class IntakeBrain extends DurableObject<Env> {
       this.standup().replace(/^\n?/, ""),
       flagsLine(openFlags(this.ctx.storage.sql)),
       missesLine(this.ctx.storage.sql),
+      holdStatusLine(this.ctx.storage.sql, this.holdAdmins()), // runway 112
       `Cards waiting for ✅: ${n("posted")} · specs waiting for approval: ${n("spec")} · queued for a lane: ${n("queued")}. Lane limit ${this.maxOpenPerLane()}, daily intake cap ${this.dailyCap()}.`,
       await this.deployLine(),
       await this.backupLine(),
@@ -5540,6 +5544,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
 
   /** A vote went through the gateway: act on it if a person tapped a card's button. */
   async onVote(spaceId: string, messageId: string, answerId: number): Promise<void> {
+    if (await this.onHoldVote(spaceId, messageId, answerId)) return; // runway 112
     const sp = await this.ctx.storage.get<SpecPoll>(`specpoll:${messageId}`);
     if (sp) {
       const { message } = (await this.harbor("GET", `/v1/spaces/${spaceId}/messages/${messageId}`)) as { message: Msg };
@@ -6088,6 +6093,66 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   private costs(): ReturnType<typeof costsOf> | null {
     try { return costsOf(this.ctx.storage.sql.exec("SELECT repo, issue, agent, at, outcome FROM attempts").toArray().map((t) => ({ repo: String(t.repo), issue: Number(t.issue), agent: String(t.agent), at: Number(t.at), outcome: String(t.outcome) })), Date.now(), 28); } catch { return null; }
   }
+  // ── runway 112: planted orders wait for a person (the rules are in hold.ts) ──
+
+  /** Who may release: HARBOR_ADMINS, and while that is empty the people who may merge. Both are lists only a person edits. */
+  private holdAdmins(): string { return this.env.HARBOR_ADMINS?.trim() ? this.env.HARBOR_ADMINS : this.env.MERGE_MEMBERS ?? ""; }
+
+  /** True = held; the caller skips the source. Never throws and never lets a source through on a failure. The held text is never kept. */
+  private async holdOutside(c: Candidate, log: string[]): Promise<boolean> {
+    try {
+      const g = gateOutside(this.ctx.storage.sql, { source: "message", text: `${c.title}\n${c.text}`, link: c.url, hiddenOrders: c.hidden }, Date.now());
+      if (!g.held) return false;
+      log.push(`held ${c.id}${g.failed ? " (store failed)" : ""}`);
+      const row = g.row;
+      if (row) await this.ctx.storage.put(`holdcand:${row.id}`, { id: c.id, source: c.source, url: c.url, title: "", author: "", text: "", ...(c.privateSpace ? { privateSpace: c.privateSpace } : {}), ...(c.by ? { by: c.by } : {}), ...(c.note ? { note: c.note } : {}) } satisfies Candidate);
+      if (row && row.state !== "held") return true;
+      const key = row ? String(row.id) : `x:${c.id}`;
+      const space = c.privateSpace ?? (await this.digestSpace()); // a private save is answered in its own space only
+      let line = await this.ctx.storage.get<string>(`holdline:${key}`);
+      if (!line) {
+        line = ((await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: heldNotice(g, this.holdAdmins()), actingMode: "direct" })) as { message: { id: string } }).message.id;
+        await this.ctx.storage.put(`holdline:${key}`, line);
+      }
+      if (row && !noAdmins(this.holdAdmins()) && !(await this.ctx.storage.get(`holdbtn:${key}`))) {
+        const question = "Release or drop this held item?";
+        const poll = ((await this.harbor("POST", `/v1/spaces/${space}/messages`, { threadRoot: line, body: `${question}\n1. Release\n2. Drop`, poll: { question, answers: HOLD_BUTTONS.map((text, i) => ({ text, emoji: i ? "🗑️" : "✅" })), durationHours: BUTTON_HOURS }, actingMode: "direct" })) as { message: { id: string } }).message.id;
+        await this.ctx.storage.put(`holdpoll:${poll}`, { holdId: row.id });
+        await this.ctx.storage.put(`holdbtn:${key}`, poll);
+      }
+    } catch (err) {
+      log.push(`hold line failed: ${String(err).slice(0, 120)}`); // the source stays held; the next run tries the line again
+    }
+    return true;
+  }
+
+  /** A tap on Release or Drop. True when the message is a held-item poll. */
+  private async onHoldVote(spaceId: string, messageId: string, answerId: number): Promise<boolean> {
+    const hp = await this.ctx.storage.get<{ holdId: number }>(`holdpoll:${messageId}`);
+    if (!hp) return false;
+    try {
+      const { message } = (await this.harbor("GET", `/v1/spaces/${spaceId}/messages/${messageId}`)) as { message: Msg & { threadRoot?: string } };
+      const agents = await this.agentIds(); // cannot tell who is an agent: nobody is released
+      for (const id of (message.poll?.votes ?? []).find((v) => v.answerId === answerId)?.memberIds ?? []) {
+        const d = decideByVote(this.ctx.storage.sql, hp.holdId, answerId, { id, name: await this.nameOf(id), agent: agents.has(id) }, this.holdAdmins());
+        if (d.changed && answerId === 1) await this.schedule("daily");
+        if (d.changed || d.refused) await this.say(spaceId, message.threadRoot ?? messageId, d.message);
+      }
+    } catch { /* nothing is released on an error */ }
+    return true;
+  }
+
+  /** Released holds come back as candidates (kept in storage, so a restart in the middle loses nothing). */
+  private async addReleased(add: (c: Candidate) => void, log: string[]): Promise<void> {
+    try {
+      for (const [k, c] of await this.ctx.storage.list<Candidate>({ prefix: "holdcand:" })) {
+        const row = getHold(this.ctx.storage.sql, Number(k.slice(9)));
+        if (!row || row.state === "dropped" || row.state === "expired" || this.ctx.storage.sql.exec("SELECT 1 FROM items WHERE id = ?", c.id).toArray().length) await this.ctx.storage.delete(k);
+        else if (row.state === "released") await this.addLinks(c.url, add, { note: c.note, privateSpace: c.privateSpace, by: c.by }); // read again; the released hold lets it pass
+      }
+    } catch (err) { log.push(`released holds not read: ${String(err).slice(0, 120)}`); }
+  }
+
 }
 
 // ── Not live yet (637J) ─────────────────────────────────────────────────────
