@@ -56,6 +56,14 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false
   },
   {
+    "id": "spells",
+    "name": "spells",
+    "kind": "harbor",
+    "path": "skills/spells/SKILL.md",
+    "description": "Write a spec in the wording of specs that merged clean. Use when drafting or tightening an issue spec: run scripts/spells.mjs, copy the patterns clean issues share, avoid those of reworked ones, and name the past issues you learned from.",
+    "onRequestOnly": false
+  },
+  {
     "id": "accessibility",
     "name": "accessibility",
     "kind": "vendored",
