@@ -6075,7 +6075,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   async trustCommand(body: string, actorId: string): Promise<string | null> {
     try {
       if (!parseTrustCommand(body)) return null;
-      return trustCommand(trustLadder(this.ctx.storage.sql), body, actorId, await this.trustTeam(), this.env.HARBOR_ADMINS);
+      // Nobody named as an admin: the people who may merge decide, so a level can still be raised by a person.
+      return trustCommand(trustLadder(this.ctx.storage.sql), body, actorId, await this.trustTeam(), this.env.HARBOR_ADMINS?.trim() ? this.env.HARBOR_ADMINS : this.env.MERGE_MEMBERS);
     } catch (err) {
       console.error(JSON.stringify({ msg: "trust command failed", error: String(err).slice(0, 200) }));
       return "Harbor could not read or save the trust level just now, so nothing changed. Try again in a moment.";

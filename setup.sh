@@ -4909,6 +4909,12 @@ function withoutSelf(body: string, selfName = ""): string {
   return words.join(" ");
 }
 
+/** The words after the opening mention, line breaks kept. With `ids`, a member picked from the mention list later on becomes that member's id. */
+export function ownWords(body: string, ids = false): string {
+  const t = body.replace(/^\s*\[@[^\]]+\]\(#member:[^)]+\)[ \t]*/, "");
+  return ids ? t.replace(/\[@[^\]]+\]\(#member:([^)]+)\)/g, "$1") : t;
+}
+
 /** "@LLD Agent pause please" → "pause". Only a message that is just the command counts. */
 export function command(body: string, selfName = ""): "pause" | "resume" | "status" | "run" | "alerttest" | null {
   let text = withoutSelf(body, selfName);
@@ -5258,6 +5264,11 @@ export class AgentBrain extends DurableObject<Env> {
       if (tg) {
         await this.loadNames();
         return void (await say(await this.toolGateAnswer(tg, servers.find((x) => x.name === tg.server)!, inv.trigger.authorId, threadRootId)));
+      }
+      // Runway 89: "trust <agent> <1-4>". Before the rest, and it refuses an agent itself, on record.
+      if (action === "chat") {
+        const tr = await intake.trustCommand(ownWords(inv.trigger.body, true), inv.trigger.authorId);
+        if (tr !== null) return void (await say(tr));
       }
       // People decide. An agent can mention this agent too (Grok and Gemini, 22 Dec), so its words never approve or start anything.
       if (decides(action, inv.trigger.body, selfName)) {
@@ -12697,7 +12708,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   async trustCommand(body: string, actorId: string): Promise<string | null> {
     try {
       if (!parseTrustCommand(body)) return null;
-      return trustCommand(trustLadder(this.ctx.storage.sql), body, actorId, await this.trustTeam(), this.env.HARBOR_ADMINS);
+      // Nobody named as an admin: the people who may merge decide, so a level can still be raised by a person.
+      return trustCommand(trustLadder(this.ctx.storage.sql), body, actorId, await this.trustTeam(), this.env.HARBOR_ADMINS?.trim() ? this.env.HARBOR_ADMINS : this.env.MERGE_MEMBERS);
     } catch (err) {
       console.error(JSON.stringify({ msg: "trust command failed", error: String(err).slice(0, 200) }));
       return "Harbor could not read or save the trust level just now, so nothing changed. Try again in a moment.";

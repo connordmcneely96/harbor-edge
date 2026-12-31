@@ -589,3 +589,14 @@ test("part 2: the screen's three answers stay three (levels not sent, can't be r
   assert.equal(trustLines(trustRows(f.t, people))![0]!.text, "Level can't be read");
   assert.doesNotThrow(() => trustLines([null, 5, { name: "x", state: "set", since: "nope" }] as never));
 });
+
+test("agent.ts passes the words on: the mention list's agent becomes its id, and ordinary talk is not a command", async () => {
+  const { ownWords } = await import("../src/agent.ts");
+  const cmd = (b: string) => parseTrustCommand(ownWords(b, true));
+  assert.deepEqual(cmd("[@LLD Agent](#member:01AA) trust [@Grok Bot](#member:01ZZ) 2"), { agent: "01ZZ", level: 2 });
+  assert.deepEqual(cmd("@LLD Agent trust Grok Bot 2"), { agent: "Grok Bot", level: 2 });
+  assert.equal(cmd("[@LLD Agent](#member:01AA) can we trust Gemini 3"), null);
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("../src/agent.ts", import.meta.url), "utf8");
+  assert.ok(src.indexOf("intake.trustCommand(") > 0 && src.indexOf("intake.trustCommand(") < src.indexOf("instructionIntent(inv.trigger.body"), "the command is reached, before thread instructions");
+});
