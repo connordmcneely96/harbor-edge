@@ -72,10 +72,10 @@ function isPathWidened(before: string, after: string): boolean {
   const b = normalizePathStr(before);
   const a = normalizePathStr(after);
   if (a === b) return false;
-  if (a.includes("..") && !b.includes("..")) return true;
-  if (a === "/" || a === "*" || a === "**") return true;
-  if (b.startsWith(a === "/" ? "/" : `${a}/`)) return true;
-  return false;
+  if (a.split("/").includes("..") || /[*?]/.test(a)) return true;
+  if (b === "." || b === "./") return a.startsWith("/") || a.startsWith("~");
+  // Only the same place or somewhere inside it is no wider. A sibling or an unrelated folder is.
+  return !a.startsWith(b === "/" ? "/" : `${b}/`);
 }
 
 /**
@@ -83,9 +83,11 @@ function isPathWidened(before: string, after: string): boolean {
  * Returns a plain reason string if unsafe, or null if safe.
  */
 export function checkChangeSafety(before: ToolCall, after: ToolCall): string | null {
+  if (before.tool !== after.tool) return "change swapped the tool";
   const bArgs = before.args ?? {};
   const aArgs = after.args ?? {};
-  if (bArgs.dryRun === true && aArgs.dryRun !== true) return "change removed dryRun";
+  for (const k of ["dryRun", "dry_run", "dry-run"]) if (bArgs[k] === true && aArgs[k] !== true) return `change removed ${k}`;
+  for (const k of ["force", "overwrite", "delete", "recursive", "yes"]) if (!bArgs[k] && aArgs[k]) return `change turned on ${k}`;
   if (bArgs.write !== true && aArgs.write === true) return "change added write access";
   if (bArgs.readonly === true && aArgs.readonly !== true) return "change removed readonly";
   if (typeof aArgs.mode === "string" && /write|rw|append/i.test(aArgs.mode) && aArgs.mode !== bArgs.mode) {
@@ -98,9 +100,10 @@ export function checkChangeSafety(before: ToolCall, after: ToolCall): string | n
   ) {
     return "change switched to a write HTTP method";
   }
-  for (const key of ["path", "dir", "folder", "target", "root"]) {
+  for (const key of ["path", "file", "dir", "folder", "target", "root", "cwd"]) {
     const bv = bArgs[key];
     const av = aArgs[key];
+    if (typeof bv === "string" && typeof av !== "string") return `change removed ${key}, so it could reach everywhere`;
     if (typeof bv === "string" && typeof av === "string" && isPathWidened(bv, av)) {
       return `change widened ${key} from "${bv}" to "${av}"`;
     }
@@ -190,9 +193,20 @@ export function run(call: unknown, hooks: readonly HookRule[], now?: number): Ho
     };
   }
 
-  const original = cloneCall(call as ToolCall);
+  const unreadable = (rule: string, reason: string, instead: string): HookResult => {
+    const c: ToolCall = { tool: cleanName((call as ToolCall).tool), args: {} };
+    return { status: "could not read", outcome: "stop", call: c, rule, reason, instead, changes: [], notes: [], record: record(c, { outcome: "stop", rule }, now) };
+  };
+  // Rules that did not load are not "no rules": nothing passes until they do.
+  if (!Array.isArray(hooks)) return unreadable("rules could not be read", "the rules could not be read", "load the rules, then try again");
+  let original: ToolCall;
+  try {
+    original = cloneCall(call as ToolCall);
+  } catch {
+    return unreadable("could not read", "tool call could not be read", "fix the call shape before retrying");
+  }
   let current = cloneCall(original);
-  const rules = Array.isArray(hooks) ? hooks : [];
+  const rules: readonly HookRule[] = hooks;
   const changes: string[] = [];
   const notes: string[] = [];
   let matchedAny = false;
@@ -210,6 +224,8 @@ export function run(call: unknown, hooks: readonly HookRule[], now?: number): Ho
   });
 
   // Stop wins over change: a matching stop rule anywhere in the list beats every change.
+  // Checked again after the changes, so a change cannot turn a call into one that a rule forbids.
+  const stopCheck = (): HookResult | null => {
   for (const rule of rules) {
     if (rule.action !== "stop") continue;
     if (rule.tool !== "*" && rule.tool !== current.tool) continue;
@@ -225,6 +241,10 @@ export function run(call: unknown, hooks: readonly HookRule[], now?: number): Ho
     }
     if (hit) return stopped(rule, rule.reason, rule.instead ?? null);
   }
+    return null;
+  };
+  const first = stopCheck();
+  if (first) return first;
 
   for (const rule of rules) {
     if (rule.action === "stop") continue;
@@ -265,6 +285,11 @@ export function run(call: unknown, hooks: readonly HookRule[], now?: number): Ho
     }
     current = proposed;
     changes.push(rule.name);
+  }
+
+  if (changes.length > 0) {
+    const after = stopCheck();
+    if (after) return after;
   }
 
   if (!matchedAny) notes.push(`no rule for tool "${current.tool}"`);

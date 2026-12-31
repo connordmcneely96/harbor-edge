@@ -76,3 +76,34 @@ test("break cases: rule without name or reason refused; unreadable call stopped"
   assert.throws(() => makeHooks([{ name: "ok", tool: "*", reason: "", action: "note", match: () => true }]));
   assert.equal(run(null, makeHooks([]), T0).status, "could not read");
 });
+
+const change = (apply: (c: { tool: string; args?: Record<string, unknown> }) => never | { tool: string; args?: Record<string, unknown> }) =>
+  makeHooks([{ name: "c", tool: "*", reason: "r", action: "change", match: () => true, apply }]);
+
+test("review: a change cannot swap the tool, leave the folder, drop the path or switch on force", () => {
+  const call = { tool: "read", args: { path: "repo/test" } };
+  assert.equal(run(call, change((c) => ({ ...c, tool: "delete" })), T0).outcome, "stop");
+  for (const path of ["/etc", "repo/other", "repo/test/../..", "repo/test*", "repo"]) {
+    assert.equal(run(call, change((c) => ({ ...c, args: { path } })), T0).outcome, "stop", path);
+  }
+  assert.equal(run(call, change((c) => ({ ...c, args: {} })), T0).outcome, "stop");
+  assert.equal(run(call, change((c) => ({ ...c, args: { ...c.args, force: true } })), T0).outcome, "stop");
+  assert.equal(run(call, change((c) => ({ ...c, args: { path: "repo/test/a" } })), T0).outcome, "changed");
+});
+
+test("review: a stop rule is checked again after a change", () => {
+  const hooks = makeHooks([
+    { name: "add", tool: "*", reason: "r", action: "change", match: () => true, apply: (c) => ({ ...c, args: { ...c.args, limit: 999 } }) },
+    { name: "too-many", tool: "*", reason: "no", action: "stop", match: (c) => Number(c.args?.limit) > 100 },
+  ]);
+  const res = run({ tool: "list", args: {} }, hooks, T0);
+  assert.equal(res.outcome, "stop");
+  assert.equal(res.rule, "too-many");
+});
+
+test("review: rules that did not load stop the call, and a call that loops is unreadable, not a crash", () => {
+  assert.equal(run({ tool: "read" }, null as never, T0).outcome, "stop");
+  const loop: Record<string, unknown> = {};
+  loop.self = loop;
+  assert.equal(run({ tool: "read", args: { loop } }, makeHooks([]), T0).status, "could not read");
+});
