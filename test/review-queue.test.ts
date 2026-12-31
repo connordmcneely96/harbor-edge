@@ -71,3 +71,28 @@ test("limits defaults to asking and queueText stays <= 14 lines", () => {
   assert.ok(text.split("\n").length <= MAX_PHONE_LINES);
   assert.match(text, /more$/);
 });
+
+test("review: who is asking must be said; a bare name or an unmarked agent clears nothing", () => {
+  const q = merge([{ name: "s", items: [{ id: "x", what: "X", whoMayDecide: ["Connor", "Claude"] }] }], T0);
+  assert.equal(clear(q, "x", "Claude").ok, false);
+  assert.equal(clear(q, "x", { name: "Claude" }).ok, false);
+  assert.equal(clear(q, "x", { name: "Connor", kind: "person" }).ok, true);
+});
+
+test("review: one thing from two sources keeps the oldest date, the known undo and only the shared deciders", () => {
+  const q = merge([
+    { name: "a", items: [{ id: "p", what: "P", createdAt: T0, whoMayDecide: ["Connor", "Kurt"] }] },
+    { name: "b", items: [{ id: "p", what: "P", createdAt: T0 - 5, howToUndo: "Revert it", risk: "medium", whoMayDecide: ["connor"] }] },
+  ], T0);
+  const i = q.items[0]!;
+  assert.deepEqual([i.createdAt, i.howToUndo, i.risk, i.whoMayDecide], [T0 - 5, "Revert it", "medium", ["Connor"]]);
+});
+
+test("review: nothing found, could not read and an empty list stay apart", () => {
+  const none = merge([{ name: "cards", status: "nothing found" }], T0);
+  assert.equal(none.status, "nothing found");
+  assert.deepEqual(none.unreadableSources, []);
+  const bad = merge([{ name: "cards", error: "timeout" }], T0);
+  assert.equal(bad.status, "could not read");
+  assert.match(queueText(bad), /^Could not read: cards\nNothing in the rest\. The list is not complete\.$/);
+});

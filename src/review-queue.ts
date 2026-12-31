@@ -109,6 +109,10 @@ function cleanText(v: unknown, maxLen = 180): string {
     .slice(0, maxLen);
 }
 
+function namesOf(v: unknown): string[] {
+  return Array.isArray(v) ? [...new Set(v.map((w) => cleanText(w, 80)).filter(Boolean))] : [];
+}
+
 function placedReasonOf(item: Pick<QueueItem, "stopsWork" | "deadlineAt" | "risk">): PlacedReason {
   if (item.stopsWork) return "stops other work";
   if (item.deadlineAt !== null) return "has a deadline";
@@ -154,6 +158,7 @@ export function merge(sources: unknown, now: number, viewer?: string | null): Re
     }
     const src = rawSource as QueueSource;
     const srcName = cleanText(src.name, 80) || "unnamed source";
+    if (src.status === "nothing found" && !src.error && src.items === undefined) continue;
     if (src.status === "could not read" || src.error || !Array.isArray(src.items)) {
       unreadableSources.push(srcName);
       continue;
@@ -177,7 +182,19 @@ export function merge(sources: unknown, now: number, viewer?: string | null): Re
           existing.deadlineAt =
             existing.deadlineAt === null ? item.deadlineAt : Math.min(existing.deadlineAt, item.deadlineAt);
         }
-        if (item.risk === "high") existing.risk = "high";
+        if (item.risk === "high" || (item.risk === "medium" && existing.risk === "low")) existing.risk = item.risk;
+        if (typeof item.createdAt === "number" && Number.isFinite(item.createdAt)) {
+          existing.createdAt = existing.createdAt === null ? item.createdAt : Math.min(existing.createdAt, item.createdAt);
+        }
+        if (existing.yesDoes === "not on record") existing.yesDoes = cleanText(item.yesDoes, 160) || "not on record";
+        if (existing.howToUndo === "not on record") existing.howToUndo = cleanText(item.howToUndo, 160) || "not on record";
+        const may = namesOf(item.whoMayDecide);
+        // Two sources that disagree on who may decide: only the people both name.
+        if (existing.whoMayDecide.length === 0) existing.whoMayDecide = may;
+        else if (may.length > 0) {
+          const low = new Set(may.map((m) => m.toLowerCase()));
+          existing.whoMayDecide = existing.whoMayDecide.filter((w) => low.has(w.toLowerCase()));
+        }
         if (existing.proof === "no proof given" && typeof item.proof === "string" && item.proof.trim()) {
           existing.proof = cleanText(item.proof, 200);
         }
@@ -194,9 +211,7 @@ export function merge(sources: unknown, now: number, viewer?: string | null): Re
         typeof item.createdAt === "number" && Number.isFinite(item.createdAt) ? item.createdAt : null;
       const proof =
         typeof item.proof === "string" && item.proof.trim() ? cleanText(item.proof, 200) : "no proof given";
-      const whoMayDecide = Array.isArray(item.whoMayDecide)
-        ? [...new Set(item.whoMayDecide.map((w) => cleanText(w, 80)).filter(Boolean))]
-        : [];
+      const whoMayDecide = namesOf(item.whoMayDecide);
       const stopsWork = item.stopsWork === true;
       const normalized: QueueItem = {
         id,
@@ -233,7 +248,7 @@ export function merge(sources: unknown, now: number, viewer?: string | null): Re
   });
 
   return {
-    status: items.length === 0 && unreadableSources.length === 0 ? "nothing found" : "ok",
+    status: items.length > 0 ? "ok" : unreadableSources.length > 0 ? "could not read" : "nothing found",
     items,
     unreadableSources: [...new Set(unreadableSources)].sort(),
     skippedPrivateCount,
@@ -265,10 +280,10 @@ export function clear(
   }
   const actor: Actor =
     typeof who === "string"
-      ? { name: cleanText(who, 80), kind: "person" }
+      ? { name: cleanText(who, 80) } // a bare name does not say who is asking
       : { name: cleanText(who?.name, 80), kind: who?.kind, isAgent: who?.isAgent };
   if (!actor.name) return { ok: false, reason: "no person named", queue: list };
-  if (actor.kind === "agent" || actor.isAgent === true || /\bagent\b/i.test(actor.name)) {
+  if (actor.kind !== "person" || actor.isAgent === true || /\bagent\b/i.test(actor.name)) {
     return { ok: false, reason: "only a person may clear a line", queue: list };
   }
   const target = list.items.find((i) => i.id === id);
@@ -286,13 +301,13 @@ export function clear(
 
 /** Format at most 14 lines for a phone, listing unread sources at the top and how many more wait. */
 export function queueText(list: ReviewQueue): string {
-  if (!list || list.status === "could not read") return "could not read queue";
+  if (!list || (list.status === "could not read" && list.unreadableSources.length === 0)) return "could not read queue";
   const lines: string[] = [];
   if (list.unreadableSources.length > 0) {
     lines.push(`Could not read: ${list.unreadableSources.join(", ")}`);
   }
   if (list.items.length === 0) {
-    lines.push("nothing found waiting for a person.");
+    lines.push(list.unreadableSources.length > 0 ? "Nothing in the rest. The list is not complete." : "nothing found waiting for a person.");
     return lines.slice(0, MAX_PHONE_LINES).join("\n");
   }
   lines.push(`Waiting for a person: ${list.items.length}`);
