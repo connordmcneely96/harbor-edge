@@ -26291,7 +26291,8 @@ export function factsFrom(i: FactsIn): Facts & { leftOut: number } {
       { id: "gemini-agent", name: "Gemini", why: "Woken by a mention." },
       { id: "antigravity", name: "Antigravity", why: "Code hand-offs for Gemini." },
     ],
-    sets: lld ? { lld: { model: lld.model, harness: null, skills: [], tools: [] } } : {},
+    // Claude builds on the plan: that much Harbor knows. Its model is picked per run, so it stays "not on record".
+    sets: { ...(lld ? { lld: { model: lld.model, harness: null, skills: [], tools: [] } } : {}), claude: { model: null, harness: "claude", skills: [], tools: [] } },
   };
 }
 HARBOR_EOF

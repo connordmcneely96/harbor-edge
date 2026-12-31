@@ -276,7 +276,7 @@ test("card: before, after, pays, undo; a costly choice always says a person deci
 test("card: refusals keep their own words (unknown agent, no record, not checked, odd input, two at once)", () => {
   const f = withRuntime(facts({ status: { "mcp:ok": "ready" } }), "not-checked");
   assert.match(card(f, "nobody", { addSkills: ["skill:clock-in"] }).reasons[0]!, /not on record/);
-  assert.match(card(f, "claude", { addSkills: ["skill:clock-in"] }).reasons[0]!, /not on record/);
+  assert.match(card(f, "grok-chief", { addSkills: ["skill:clock-in"] }).reasons[0]!, /not on record/);
   assert.match(card(f, "lld", { harness: "grok" }).reasons[0]!, /not been checked/);
   assert.equal(card(withRuntime(facts(), "ready"), "lld", { harness: "grok" }).state, "needs-person"); // ready: offered, but an unknown payer means a person decides
   assert.match(card(facts(), "lld", { harness: "grok" }).reasons[0]!, /bake-off/);
