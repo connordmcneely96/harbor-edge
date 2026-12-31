@@ -8,6 +8,7 @@
 
 import { trackerId, parseTrackerId } from "./sprints";
 import { scrub } from "./attempts";
+import { stepsText } from "./build-steps";
 
 export interface ExplainSql { exec(query: string, ...bindings: unknown[]): { toArray(): Record<string, unknown>[] } }
 
@@ -55,7 +56,22 @@ export function resolveRef(sql: ExplainSql, ref: unknown, defaultRepo = ""): { c
 const END: Record<string, string> = { confirmed: "worked", refused: "refused by GitHub", unknown: "no answer", submitted: "no answer yet" };
 
 /** The explanation lines for one ref, as text. `space` is the Space the question was asked in (for a private card). */
-export function explain(sql: ExplainSql, ref: unknown, opts: { space?: string | null; defaultRepo?: string } = {}): string {
+export function explain(sql: ExplainSql, ref: unknown, opts: { space?: string | null; defaultRepo?: string; withSteps?: boolean } = {}): string {
+  const text = explainLines(sql, ref, opts);
+  if (!opts.withSteps || text.startsWith("Nothing found")) return text;
+  return `${text}\n${stepsOf(sql, ref, opts)}`;
+}
+
+/** The steps block for a ref already past the privacy gate in explainLines (same checks, repeated: fail closed). */
+function stepsOf(sql: ExplainSql, ref: unknown, opts: { space?: string | null; defaultRepo?: string }): string {
+  try {
+    const f = resolveRef(sql, ref, opts.defaultRepo ?? "");
+    const priv = !!f.card?.private || (f.issue != null && read(sql, "SELECT 1 AS p FROM task_flags WHERE issue = ? AND private = 1", f.issue).length > 0);
+    return stepsText(sql, { tid: f.card?.tid ?? null, itemId: f.card?.id ?? null, repo: f.repo, issue: f.issue, private: priv });
+  } catch { return "Steps: could not read."; }
+}
+
+function explainLines(sql: ExplainSql, ref: unknown, opts: { space?: string | null; defaultRepo?: string }): string {
   const found = resolveRef(sql, ref, opts.defaultRepo ?? "");
   const missing = `Nothing found for that ID. ${NOT_ON_RECORD}.`;
   if (!found.card && found.issue == null) return missing;
