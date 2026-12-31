@@ -413,10 +413,10 @@ export function decideByVote(sql: HoldSql, holdId: number, answerId: number, vot
   try {
     if (answerId !== 1 && answerId !== 2) return refuse("Refused: unknown button.");
     const list = names(admins).map((s) => s.toLowerCase());
-    if (!list.length) return refuse("Refused: HARBOR_ADMINS is empty, so nobody can release or drop.");
+    if (!list.length) return refuse("Refused: No admin is set, so nobody can release or drop.");
     if (voter.agent) return refuse("Refused: an agent cannot release or drop.");
     if (!list.includes(String(voter.id).toLowerCase()) && !(voter.name && list.includes(voter.name.toLowerCase()))) {
-      return refuse("Refused: only the people in HARBOR_ADMINS can release or drop.");
+      return refuse("Refused: only a person who may approve or merge here can release or drop.");
     }
     const by: HoldIdentity = { id: voter.id, kind: "person", signedIn: true };
     const d = (answerId === 1 ? release : drop)(sql, holdId, by, [voter.id], now);
@@ -432,7 +432,7 @@ export function holdStatusLine(sql: HoldSql, admins: unknown, now = Date.now()):
     expireHolds(sql, now);
     const n = Number(sql.exec("SELECT COUNT(*) AS n FROM held_messages WHERE state = 'held'").toArray()[0]?.n);
     if (!Number.isSafeInteger(n) || n < 0) return "Held for a person: could not read the count.";
-    return "Held for a person: " + n + "." + (n > 0 && noAdmins(admins) ? " HARBOR_ADMINS is empty, so nobody can release them." : "");
+    return "Held for a person: " + n + "." + (n > 0 && noAdmins(admins) ? " No admin is set, so nobody can release them." : "");
   } catch {
     return "Held for a person: could not read the count.";
   }
@@ -441,5 +441,5 @@ export function holdStatusLine(sql: HoldSql, admins: unknown, now = Date.now()):
 /** The text of the line in #team. No buttons are offered when nobody could press them. */
 export function heldNotice(g: Pick<Gate, "row" | "failed">, admins: unknown): string {
   const base = g.row ? heldLine(g.row) : "Held for a person: Harbor could not record it, so it did not run.";
-  return base + (noAdmins(admins) ? " HARBOR_ADMINS is empty, so nobody can release it." : " Only the people in HARBOR_ADMINS can press Release or Drop.");
+  return base + (noAdmins(admins) ? " No admin is set, so nobody can release it." : " Only a person who may approve or merge here can press Release or Drop.");
 }

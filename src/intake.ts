@@ -3323,7 +3323,7 @@ export class IntakeBrain extends DurableObject<Env> {
       this.standup().replace(/^\n?/, ""),
       flagsLine(openFlags(this.ctx.storage.sql)),
       missesLine(this.ctx.storage.sql),
-      holdStatusLine(this.ctx.storage.sql, this.env.HARBOR_ADMINS), // runway 112
+      holdStatusLine(this.ctx.storage.sql, this.holdAdmins()), // runway 112
       `Cards waiting for ✅: ${n("posted")} · specs waiting for approval: ${n("spec")} · queued for a lane: ${n("queued")}. Lane limit ${this.maxOpenPerLane()}, daily intake cap ${this.dailyCap()}.`,
       await this.deployLine(),
       await this.backupLine(),
@@ -6071,6 +6071,9 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   }
   // ── runway 112: planted orders wait for a person (the rules are in hold.ts) ──
 
+  /** Who may release: HARBOR_ADMINS, and while that is empty the people who may merge. Both are lists only a person edits. */
+  private holdAdmins(): string { return this.env.HARBOR_ADMINS?.trim() ? this.env.HARBOR_ADMINS : this.env.MERGE_MEMBERS ?? ""; }
+
   /** True = held; the caller skips the source. Never throws and never lets a source through on a failure. The held text is never kept. */
   private async holdOutside(c: Candidate, log: string[]): Promise<boolean> {
     try {
@@ -6084,10 +6087,10 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       const space = c.privateSpace ?? (await this.digestSpace()); // a private save is answered in its own space only
       let line = await this.ctx.storage.get<string>(`holdline:${key}`);
       if (!line) {
-        line = ((await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: heldNotice(g, this.env.HARBOR_ADMINS), actingMode: "direct" })) as { message: { id: string } }).message.id;
+        line = ((await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: heldNotice(g, this.holdAdmins()), actingMode: "direct" })) as { message: { id: string } }).message.id;
         await this.ctx.storage.put(`holdline:${key}`, line);
       }
-      if (row && !noAdmins(this.env.HARBOR_ADMINS) && !(await this.ctx.storage.get(`holdbtn:${key}`))) {
+      if (row && !noAdmins(this.holdAdmins()) && !(await this.ctx.storage.get(`holdbtn:${key}`))) {
         const question = "Release or drop this held item?";
         const poll = ((await this.harbor("POST", `/v1/spaces/${space}/messages`, { threadRoot: line, body: `${question}\n1. Release\n2. Drop`, poll: { question, answers: HOLD_BUTTONS.map((text, i) => ({ text, emoji: i ? "🗑️" : "✅" })), durationHours: BUTTON_HOURS }, actingMode: "direct" })) as { message: { id: string } }).message.id;
         await this.ctx.storage.put(`holdpoll:${poll}`, { holdId: row.id });
@@ -6107,7 +6110,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       const { message } = (await this.harbor("GET", `/v1/spaces/${spaceId}/messages/${messageId}`)) as { message: Msg & { threadRoot?: string } };
       const agents = await this.agentIds(); // cannot tell who is an agent: nobody is released
       for (const id of (message.poll?.votes ?? []).find((v) => v.answerId === answerId)?.memberIds ?? []) {
-        const d = decideByVote(this.ctx.storage.sql, hp.holdId, answerId, { id, name: await this.nameOf(id), agent: agents.has(id) }, this.env.HARBOR_ADMINS);
+        const d = decideByVote(this.ctx.storage.sql, hp.holdId, answerId, { id, name: await this.nameOf(id), agent: agents.has(id) }, this.holdAdmins());
         if (d.changed && answerId === 1) await this.schedule("daily");
         if (d.changed || d.refused) await this.say(spaceId, message.threadRoot ?? messageId, d.message);
       }

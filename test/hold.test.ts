@@ -530,7 +530,7 @@ test("Release makes the source come back once, also when tapped twice; the secon
 });
 
 test("an agent, a stranger and an empty HARBOR_ADMINS are all refused, and the hold stays held", async () => {
-  for (const [admins, voter, why] of [["m-connor", "a-grok", /agent/], ["m-connor", "m-kurt", /HARBOR_ADMINS/], ["", "m-connor", /empty/]] as const) {
+  for (const [admins, voter, why] of [["m-connor", "a-grok", /agent/], ["m-connor", "m-kurt", /approve or merge/], ["", "m-connor", /No admin is set/]] as const) {
     const x = brainWith({ HARBOR_ADMINS: admins });
     await x.brain.holdOutside(cand(), []);
     x.vote([{ answerId: 1, memberIds: [voter] }]);
@@ -612,4 +612,9 @@ test("each check can fail: an admin name match releases, a second press does not
   const b = decideByVote(x.sql, id, 1, { id: "m-9", name: "Connor", agent: false }, "connor", T0);
   assert.equal(b.changed, false);
   assert.match(heldNotice({ row: a.row, failed: false }, "connor"), /Released/);
+});
+
+test("with no HARBOR_ADMINS the people who may merge can release, and nobody else", async () => {
+  const x = brainWith({ HARBOR_ADMINS: "", MERGE_MEMBERS: "m-connor" });
+  assert.equal(x.brain.holdAdmins(), "m-connor");
 });

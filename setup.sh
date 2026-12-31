@@ -9797,7 +9797,7 @@ export class IntakeBrain extends DurableObject<Env> {
       this.standup().replace(/^\n?/, ""),
       flagsLine(openFlags(this.ctx.storage.sql)),
       missesLine(this.ctx.storage.sql),
-      holdStatusLine(this.ctx.storage.sql, this.env.HARBOR_ADMINS), // runway 112
+      holdStatusLine(this.ctx.storage.sql, this.holdAdmins()), // runway 112
       `Cards waiting for ✅: ${n("posted")} · specs waiting for approval: ${n("spec")} · queued for a lane: ${n("queued")}. Lane limit ${this.maxOpenPerLane()}, daily intake cap ${this.dailyCap()}.`,
       await this.deployLine(),
       await this.backupLine(),
@@ -12545,6 +12545,9 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   }
   // ── runway 112: planted orders wait for a person (the rules are in hold.ts) ──
 
+  /** Who may release: HARBOR_ADMINS, and while that is empty the people who may merge. Both are lists only a person edits. */
+  private holdAdmins(): string { return this.env.HARBOR_ADMINS?.trim() ? this.env.HARBOR_ADMINS : this.env.MERGE_MEMBERS ?? ""; }
+
   /** True = held; the caller skips the source. Never throws and never lets a source through on a failure. The held text is never kept. */
   private async holdOutside(c: Candidate, log: string[]): Promise<boolean> {
     try {
@@ -12558,10 +12561,10 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       const space = c.privateSpace ?? (await this.digestSpace()); // a private save is answered in its own space only
       let line = await this.ctx.storage.get<string>(`holdline:${key}`);
       if (!line) {
-        line = ((await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: heldNotice(g, this.env.HARBOR_ADMINS), actingMode: "direct" })) as { message: { id: string } }).message.id;
+        line = ((await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: heldNotice(g, this.holdAdmins()), actingMode: "direct" })) as { message: { id: string } }).message.id;
         await this.ctx.storage.put(`holdline:${key}`, line);
       }
-      if (row && !noAdmins(this.env.HARBOR_ADMINS) && !(await this.ctx.storage.get(`holdbtn:${key}`))) {
+      if (row && !noAdmins(this.holdAdmins()) && !(await this.ctx.storage.get(`holdbtn:${key}`))) {
         const question = "Release or drop this held item?";
         const poll = ((await this.harbor("POST", `/v1/spaces/${space}/messages`, { threadRoot: line, body: `${question}\n1. Release\n2. Drop`, poll: { question, answers: HOLD_BUTTONS.map((text, i) => ({ text, emoji: i ? "🗑️" : "✅" })), durationHours: BUTTON_HOURS }, actingMode: "direct" })) as { message: { id: string } }).message.id;
         await this.ctx.storage.put(`holdpoll:${poll}`, { holdId: row.id });
@@ -12581,7 +12584,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       const { message } = (await this.harbor("GET", `/v1/spaces/${spaceId}/messages/${messageId}`)) as { message: Msg & { threadRoot?: string } };
       const agents = await this.agentIds(); // cannot tell who is an agent: nobody is released
       for (const id of (message.poll?.votes ?? []).find((v) => v.answerId === answerId)?.memberIds ?? []) {
-        const d = decideByVote(this.ctx.storage.sql, hp.holdId, answerId, { id, name: await this.nameOf(id), agent: agents.has(id) }, this.env.HARBOR_ADMINS);
+        const d = decideByVote(this.ctx.storage.sql, hp.holdId, answerId, { id, name: await this.nameOf(id), agent: agents.has(id) }, this.holdAdmins());
         if (d.changed && answerId === 1) await this.schedule("daily");
         if (d.changed || d.refused) await this.say(spaceId, message.threadRoot ?? messageId, d.message);
       }
@@ -17507,10 +17510,10 @@ export function decideByVote(sql: HoldSql, holdId: number, answerId: number, vot
   try {
     if (answerId !== 1 && answerId !== 2) return refuse("Refused: unknown button.");
     const list = names(admins).map((s) => s.toLowerCase());
-    if (!list.length) return refuse("Refused: HARBOR_ADMINS is empty, so nobody can release or drop.");
+    if (!list.length) return refuse("Refused: No admin is set, so nobody can release or drop.");
     if (voter.agent) return refuse("Refused: an agent cannot release or drop.");
     if (!list.includes(String(voter.id).toLowerCase()) && !(voter.name && list.includes(voter.name.toLowerCase()))) {
-      return refuse("Refused: only the people in HARBOR_ADMINS can release or drop.");
+      return refuse("Refused: only a person who may approve or merge here can release or drop.");
     }
     const by: HoldIdentity = { id: voter.id, kind: "person", signedIn: true };
     const d = (answerId === 1 ? release : drop)(sql, holdId, by, [voter.id], now);
@@ -17526,7 +17529,7 @@ export function holdStatusLine(sql: HoldSql, admins: unknown, now = Date.now()):
     expireHolds(sql, now);
     const n = Number(sql.exec("SELECT COUNT(*) AS n FROM held_messages WHERE state = 'held'").toArray()[0]?.n);
     if (!Number.isSafeInteger(n) || n < 0) return "Held for a person: could not read the count.";
-    return "Held for a person: " + n + "." + (n > 0 && noAdmins(admins) ? " HARBOR_ADMINS is empty, so nobody can release them." : "");
+    return "Held for a person: " + n + "." + (n > 0 && noAdmins(admins) ? " No admin is set, so nobody can release them." : "");
   } catch {
     return "Held for a person: could not read the count.";
   }
@@ -17535,7 +17538,7 @@ export function holdStatusLine(sql: HoldSql, admins: unknown, now = Date.now()):
 /** The text of the line in #team. No buttons are offered when nobody could press them. */
 export function heldNotice(g: Pick<Gate, "row" | "failed">, admins: unknown): string {
   const base = g.row ? heldLine(g.row) : "Held for a person: Harbor could not record it, so it did not run.";
-  return base + (noAdmins(admins) ? " HARBOR_ADMINS is empty, so nobody can release it." : " Only the people in HARBOR_ADMINS can press Release or Drop.");
+  return base + (noAdmins(admins) ? " No admin is set, so nobody can release it." : " Only a person who may approve or merge here can press Release or Drop.");
 }
 HARBOR_EOF
 
