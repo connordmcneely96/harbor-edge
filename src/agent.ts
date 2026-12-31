@@ -93,6 +93,11 @@ export function command(body: string, selfName = ""): "pause" | "resume" | "stat
   return text === "pause" || text === "resume" || text === "status" ? text : null;
 }
 
+/** "@LLD Agent waiting" (runway 134, part 2): why each waiting build waits. Only reads, so an agent may ask too. */
+export function waitingCommand(body: string, selfName = ""): boolean {
+  return /^(?:why )?waiting[.!?]?$/i.test(withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "));
+}
+
 /** "@LLD Agent target 1a2b3c4d…9f8e7d harbor-edge" → a repo command. IDs keep their "…". */
 /** Run one command per ID, in order, and answer with one line each. */
 async function eachId(ids: string[], run: (id: string) => Promise<string>): Promise<string> {
@@ -101,7 +106,7 @@ async function eachId(ids: string[], run: (id: string) => Promise<string>): Prom
   return out.join("\n");
 }
 
-export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "decisions" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | { kind: "reassign"; taskId: string; engine: "gemini" | "claude" | "grok" } | { kind: "miss"; text: string } | { kind: "misses" } | { kind: "clockin" } | { kind: "followup"; op: "check" | "list" | "cancel"; text: string } | { kind: "scoreboard" } | { kind: "fleet" } | { kind: "explain"; id: string } | null {
+export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "decisions" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | { kind: "reassign"; taskId: string; engine: "gemini" | "claude" | "grok" } | { kind: "miss"; text: string } | { kind: "misses" } | { kind: "lessons" } | { kind: "fleet" } | { kind: "clockin" } | { kind: "followup"; op: "check" | "list" | "cancel"; text: string } | { kind: "scoreboard" } | { kind: "explain"; id: string } | null {
   let text = withoutSelf(body, selfName);
   // Drop "harbor"/"please" only as whole words, so a repo named "harbor-edge" survives.
   text = text.replace(/`/g, " ").trim().replace(/^(?:(?:harbor|please)\s+)+/i, "").replace(/\s+please$/i, "").trim().replace(/\s+/g, " ");
@@ -112,6 +117,7 @@ export function repoCommand(body: string, selfName = ""): { kind: "target"; id: 
   if (t) return { kind: "trace", id: t[1]! };
   if (/^(?:clock in|briefing)[.!?]?$/i.test(text)) return { kind: "clockin" }; // runway 264
   if (/^misses[.!?]?$/i.test(text)) return { kind: "misses" }; // runway 77
+  if (/^lessons[.!?]?$/i.test(text)) return { kind: "lessons" }; // runway 206
   const fu = text.match(/^check back\s+(.+)$/i);
   if (fu) return { kind: "followup", op: "check", text: fu[1]! }; // runway 105
   if (/^follow-?ups[.!?]?$/i.test(text)) return { kind: "followup", op: "list", text: "" };
@@ -491,6 +497,7 @@ export class AgentBrain extends DurableObject<Env> {
           rc.kind === "repos" ? await intake.reposLine()
           : rc.kind === "clockin" ? (this.agents.has(inv.trigger.authorId) ? await intake.briefingText({ id: inv.trigger.authorId, name: who }) : "The briefing is for agents. Your list is on the Bridge.")
           : rc.kind === "followup" ? await intake.followupCommand(rc.op, rc.text, spaceId, threadRootId, { id: inv.trigger.authorId, name: who, agent: this.agents.has(inv.trigger.authorId), admin: !!this.env.HARBOR_ADMINS && this.mayResume(inv.trigger.authorId, who) })
+          : rc.kind === "lessons" ? intake.lessonsLine()
           : rc.kind === "scoreboard" ? await intake.scoreboard()
           : rc.kind === "fleet" ? await this.fleetReply(intake.fleetCheck.bind(intake))
           : rc.kind === "explain" ? await intake.explain(rc.id, inv.conversation?.spaceId ?? null)
@@ -507,6 +514,7 @@ export class AgentBrain extends DurableObject<Env> {
       }
       const ea = everyappCommand(inv.trigger.body, selfName);
       if (ea) return void (await say(ea));
+      if (waitingCommand(inv.trigger.body, selfName)) return void (await say((await intake.waitingNow()).text));
       const cmd = command(inv.trigger.body, selfName);
       if (cmd) {
         await this.loadNames();

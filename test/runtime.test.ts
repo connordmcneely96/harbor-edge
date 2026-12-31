@@ -126,6 +126,146 @@ export default { async test() {
   assert.equal(plainWords("_a_ @b"), "a b");
 } };`));
 
+test("the silence watch stores its state and reads Harbor's own tables in a real Durable Object", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { silenceWatch, silenceLine } from "./src/silence.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.st = state.storage; this.sql = state.storage.sql; }
+  async run() {
+    const now = Date.UTC(2026, 11, 31, 12), day = 86400000, alerts = [];
+    this.sql.exec("CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, at INTEGER)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS health (at INTEGER, version TEXT, status INTEGER, ms INTEGER)");
+    this.sql.exec("INSERT INTO deliveries (id, at) VALUES ('a', ?)", now - 3 * day);
+    for (let i = 0; i < 6; i++) this.sql.exec("INSERT INTO health (at, version, status, ms) VALUES (?, 'v', 503, 5)", now - i * 1000);
+    await this.st.put("silence:since", now - 30 * day);
+    await this.st.put("lastRun", { at: new Date(now - day).toISOString(), ms: 1, log: [] });
+    const io = () => ({ id: "x", get: (k) => this.st.get(k), put: async (k, v) => void (v === undefined ? await this.st.delete(k) : await this.st.put(k, v)), paused: async () => false,
+      lastHook: () => { const n = this.sql.exec("SELECT MAX(at) AS at FROM deliveries").toArray()[0]?.at; return n == null ? null : Number(n); },
+      errorRows: (since) => this.sql.exec("SELECT at, status FROM health WHERE status >= 500 AND at >= ?", since).toArray().map((r) => ({ at: Number(r.at), status: Number(r.status) })),
+      deployedAt: () => null, alert: async (a) => void alerts.push(a.title) });
+    const [a, b] = await Promise.all([silenceWatch(io(), now), silenceWatch(io(), now)]);
+    assert.deepEqual([a.ran, b.ran].sort(), [false, true]);
+    await silenceWatch(io(), now + 60000); // a later watch over the same stored state
+    assert.deepEqual(alerts.sort(), ["Harbor is failing requests", "No word from GitHub for two days"]);
+    assert.match(silenceLine(await this.st.get("silence:last")), /late: GitHub webhook; not seen yet: morning standup, Sunday numbers/);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
+
+test("the night watch decides, stores and starts in Cloudflare's own runtime", () => inWorkerd(`import assert from "node:assert/strict";
+import { watcher, dispatcherFingerprint } from "./src/wake-on-change.ts";
+export default { async test() {
+  const mem = new Map(), starts = [], alerts = [];
+  const io = (fp, fail) => ({ get: async (k) => mem.get(k), put: async (k, v) => void mem.set(k, structuredClone(v)),
+    look: async () => { if (fail) throw new Error("down"); return { fingerprint: fp, waiting: true }; },
+    start: async () => void starts.push(1), alert: async (t) => void alerts.push(t) });
+  const w = watcher(), H = 3600000;
+  const fp = dispatcherFingerprint([{ number: 1, labels: [{ name: "ready" }] }], [{ number: 2, head: { sha: "a" } }], false);
+  await w(io(fp), 0); const after1 = starts.length; // first run: the six-hour net has never fired
+  await w(io(fp), 1 * H); assert.equal(starts.length, after1);
+  await w(io(fp + "x"), 2 * H); assert.equal(starts.length, after1 + 1);
+  const [a, b] = await Promise.all([w(io(fp + "y"), 3 * H), w(io(fp + "y"), 3 * H)]);
+  assert.equal(starts.length, after1 + 2); assert.ok(a.started !== b.started);
+} };`));
+
+test("the waiting read and its one ring run in Cloudflare's own runtime", () => inWorkerd(`import assert from "node:assert/strict";
+import { readWaiting, ringOnce, waitingReply } from "./src/ticket-graph.ts";
+export default { async test() {
+  const get = async (p) => { if (p.includes("labels=train")) return [{ number: 1, state: "open", title: "a", body: "Depends on: o/other#2, #3", labels: [{ name: "train" }] }]; if (p.endsWith("/issues/3")) throw new Error("GitHub GET → 502"); return { number: 2, state: "open" }; };
+  const r = await readWaiting(get, ["o/harbor-edge", "o/other"]);
+  assert.match(waitingReply(r), /^harbor-edge#1 a: Could not read #3/);
+  const m = new Map(), store = { get: async (k) => m.get(k), put: async (k, v) => { m.set(k, v); } }, rung = [], memo = {};
+  await Promise.all([ringOnce(memo, store, ["x: #1"], async (b) => { rung.push(b); }), ringOnce(memo, store, ["x: #1"], async (b) => { rung.push(b); })]);
+  assert.deepEqual(rung, ["x: #1"]);
+  assert.deepEqual((await readWaiting(async () => { throw new Error("down"); }, ["o/a"])).blind, ["o/a"]);
+} };`));
+
+test("the roster guard's naming runs in Cloudflare's own runtime (unicode rules, storage marks, no throw)", () => inWorkerd(`import assert from "node:assert/strict";
+import { scanUnplanned, dailyUnplanned } from "./src/roster-guard.ts";
+import { SEATED_RECORDS } from "./src/agent-records.ts";
+export default { async test() {
+  const NOW = Date.parse("2026-12-31T12:00:00Z"), m = new Map(), said = [];
+  const sql = { exec: (q) => ({ toArray: () => (/sqlite_master/.test(q) ? [{ n: 1 }] : /FROM attempts/.test(q) ? [{ repo: "o/r", issue: 5, agent: " Cod​ex ", at: NOW - 10 }, { repo: "o/r", issue: 6, agent: "Claude", at: NOW - 10 }] : []) }) };
+  const s = scanUnplanned(sql, SEATED_RECORDS, NOW);
+  assert.deepEqual(s.found.map((f) => f.agentId), ["codex"]);
+  const store = { get: async (k) => m.get(k), put: async (k, v) => void m.set(k, v) };
+  const run = () => dailyUnplanned({ store, sql, records: SEATED_RECORDS, now: NOW, day: "d", post: async (x) => void said.push(x) });
+  await Promise.all([run(), run()]);
+  assert.equal(said.length, 1);
+  assert.equal(scanUnplanned({ exec: () => { throw new Error("x"); } }, SEATED_RECORDS, NOW).state, "could not read");
+} };`));
+
+test("questions are stored, sent once, read back and counted in a real Durable Object's SQL (runway 156)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { askBlocked, askRate, hearAskReply, sendDue } from "./src/ask-batch.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.sql = state.storage.sql; }
+  async run() {
+    const at = (h, m = 0) => Date.UTC(2026, 11, 29, h + 6, m), posts = [], pings = [];
+    const ports = { post: async (space, root, body) => { posts.push([space, root, body]); return "m" + posts.length; }, ping: async (p) => { pings.push(p); }, teamSpace: async () => "T", isPerson: async (id) => id === "ann" };
+    const q = (t) => t + " a) yes b) no (suggested: b because it is safer)";
+    assert.equal(askRate(this.sql, 3, at(9)), "not on record");
+    assert.equal(await askBlocked(this.sql, ports, { space: "S1", root: "R1", private: false }, { by: "Grok", task: "t", question: q("Ship it?") }, at(9)), true);
+    assert.equal(await askBlocked(this.sql, ports, { space: "S2", root: "R2", private: false }, { by: "Gemini", task: "t", question: q(" ship IT?? ") }, at(9)), true);
+    assert.equal(await askBlocked(this.sql, ports, { space: "S3", root: "R3", private: false }, { by: "Grok", task: "t", question: "free words only?" }, at(9)), false);
+    await Promise.all([sendDue(this.sql, ports, at(12)), sendDue(this.sql, ports, at(12))]);
+    assert.equal(posts.length, 1); assert.equal(pings.length, 1); assert.match(posts[0][2], /1\\. Ship it\\?/);
+    assert.equal(await hearAskReply(this.sql, { messageId: "x1", authorId: "bot", body: "1a", spaceId: "T", threadRootId: "m1" }, ports, at(12, 1)), "not a person");
+    assert.equal(await hearAskReply(this.sql, { messageId: "x2", authorId: "ann", body: "1b", spaceId: "T", threadRootId: "m1" }, ports, at(12, 2)), "answered");
+    assert.deepEqual(posts.slice(1).map((p) => [p[0], p[1]]), [["S1", "R1"], ["S2", "R2"]]);
+    assert.equal(askRate(this.sql, 2, at(12, 3)), 0.5);
+    assert.equal(askRate(this.sql, 0, at(12, 3)), "no merges yet");
+    assert.equal(askRate(this.sql, null, at(12, 3)), "could not read");
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
+
+test("a progress note and a review are stored once, newest wins, and private stays hidden in a real Durable Object's SQL (runway 205)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { hearNote, hearReview, noteFor, adviceFor, writeNote, writeReview, ensureNotes } from "./src/progress-note.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.sql = state.storage.sql; }
+  run() {
+    const s = this.sql, T0 = Date.UTC(2026, 11, 31);
+    s.exec("CREATE TABLE items (id TEXT, space_id TEXT, root_id TEXT, issue INTEGER, issue_repo TEXT)");
+    s.exec("CREATE TABLE pulls (repo TEXT, pr INTEGER, item_id TEXT)");
+    s.exec("INSERT INTO items VALUES ('c1','S','R1',7,'o/Repo')"); s.exec("INSERT INTO pulls VALUES ('o/Repo',9,'c1')");
+    const mk = (goal) => writeNote({ goal, next: "n", done: [{ what: "w", evidence: "https://x.example/1" }] }).text;
+    const m = (body, id, at, priv) => ({ spaceId: "S", threadRootId: "R1", messageId: id, body, private: !!priv, at });
+    assert.equal(hearNote(s, m(mk("new"), "b", T0), T0 + 5), "kept");
+    assert.equal(hearNote(s, m(mk("old"), "a", T0 - 9), T0 + 6), "older");
+    assert.equal(hearNote(s, m(mk("new"), "b", T0), T0 + 7), "kept");
+    assert.equal(s.exec("SELECT COUNT(*) AS n FROM task_notes").toArray()[0].n, 1);
+    const v = noteFor(s, "o/repo", 7); assert.deepEqual([v.state, v.goal, v.done[0].evidence], ["found", "new", "https://x.example/1"]);
+    const r = writeReview([{ claim: "c", verdict: "holds" }]).text;
+    assert.equal(hearReview(s, m(r, "r1", T0), T0 + 8), "kept"); assert.equal(adviceFor(s, "o/Repo", 7).state, "found");
+    assert.equal(hearReview(s, m("review: fine, merge", "r2", T0 + 1), T0 + 9), "not a review");
+    s.exec("DELETE FROM task_notes"); assert.equal(hearNote(s, m(mk("secret"), "p", T0, true), T0 + 10), "kept");
+    assert.equal(noteFor(s, "o/Repo", 7).state, "none");
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
+
+test("kept draft pairs are stored, de-duplicated and capped in a real Durable Object's SQL", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { noteFirstDraft, keepApproved, lessonsText, MAX_PAIRS } from "./src/draft-pairs.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.sql = state.storage.sql; }
+  run() {
+    const spec = (n, d) => ({ title: "Spec " + n, description: d, acceptance: ["a"], evidence: ["b"], out_of_scope: [] });
+    const w = { approvedBy: "Connor", card: "H-AAAAAA", privateSpace: false, at: Date.UTC(2026, 11, 31) };
+    assert.equal(lessonsText(this.sql).startsWith("📚 No lesson yet: no edited specs"), true);
+    for (let n = 1; n <= MAX_PAIRS + 1; n++) {
+      assert.equal(noteFirstDraft(this.sql, "i" + n, spec(n, "one"), false, n), "kept");
+      assert.equal(keepApproved(this.sql, "i" + n, spec(n, "two"), w).result, "kept");
+    }
+    noteFirstDraft(this.sql, "i202", spec(202, "one"), false, 1);
+    assert.equal(keepApproved(this.sql, "i202", spec(202, "one"), w).result, "unchanged");
+    const n = this.sql.exec("SELECT COUNT(*) AS n FROM draft_pairs").toArray()[0].n;
+    assert.equal(n, MAX_PAIRS);
+    assert.equal(this.sql.exec("SELECT COUNT(*) AS n FROM draft_pairs WHERE instr(draft, 'Spec 1' || char(10)) = 1").toArray()[0].n, 0);
+    assert.equal(this.sql.exec("SELECT COUNT(*) AS n FROM draft_pairs WHERE instr(draft, 'Spec 2' || char(10)) = 1").toArray()[0].n, 1);
+    assert.match(lessonsText(this.sql), /\\d+ lessons? from 200 kept pairs/);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
+
 test("the fleet check answers inside Cloudflare's own runtime, and an unreadable store or list never throws", () => inWorkerd(`import assert from "node:assert/strict";
 import { fleetReply } from "./src/fleet-check.ts";
 export default { async test() {
