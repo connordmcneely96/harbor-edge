@@ -25,7 +25,7 @@ test("no record is never an all clear, and a check with nothing to look at says 
   assert.match(page(audit([{ what: "odd" }])), /1 events could not be read/);
   assert.equal(ans([e("started"), e("finished")], "excuse"), "can't tell");
   assert.equal(ans([e("started", { task: undefined })], "half"), "can't tell");
-  const p = page(audit([e("started"), e("finished")])); assert.match(p, /Nothing found in what could be checked/); assert.match(p, /10 can't tell/);
+  const p = page(audit([e("started"), e("finished")])); assert.match(p, /Nothing found in 1 of 11 checks/); assert.match(p, /10 can't tell/);
 });
 test("private work shows no title or link, worst three come first, odd names stay on one line", () => {
   const p = page(audit([e("started", { private: true, task: "SECRET", link: "https://x.y/SECRET" })])); assert.ok(!p.includes("SECRET")); assert.match(p, /a private item/);

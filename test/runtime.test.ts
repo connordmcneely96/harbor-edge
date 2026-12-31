@@ -612,6 +612,157 @@ export default { async test() {
   io.fetch = async () => { throw new TypeError("no network"); };
   assert.match(plainAnswer(await complaintsFor("Acme", { ...io, stops: { get: async () => undefined, put: async () => {} } })), /could not read either place/);
 } };`));
+
+test("a correction is kept once and counted per hour in a real Durable Object's SQL, and a broken store stops nothing (runway 148, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { hearClaim } from "./src/delivery-words.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.sql = state.storage.sql; }
+  async run() {
+    const T0 = Date.parse("2026-12-31T12:00:00Z"), posts = []; let now = T0;
+    const f = { repo: "o/r", number: 12, url: "https://github.com/o/r/pull/12", state: "open", head: "a".repeat(40), mergedAt: null, private: false, checks: "green", liveAt: null };
+    const io = { now: () => now, sql: this.sql, isMe: async () => false, isAgent: async () => true, isPrivate: async () => false, repoOf: async () => "o/r", facts: async () => f, post: async (s, r, b) => void posts.push(b) };
+    const m = (id) => ({ messageId: id, authorId: "a", body: "merged #12", spaceId: "s", threadRootId: "t" });
+    assert.equal(await hearClaim(io, m("1")), "replied");
+    assert.equal(await hearClaim(io, m("1")), "already answered");
+    await Promise.all([hearClaim(io, m("2")), hearClaim(io, m("2"))]);
+    assert.equal(posts.length, 2);
+    for (let i = 3; i <= 6; i++) await hearClaim(io, m(String(i)));
+    assert.equal(await hearClaim(io, m("7")), "hourly limit");
+    now = T0 + 3600000;
+    assert.equal(await hearClaim(io, m("8")), "replied");
+    assert.equal(await hearClaim({ ...io, sql: { exec() { throw new Error("down"); } } }, m("9")), "failed quietly");
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
+
+test("connection scope stores, changes at once and checks in a real Durable Object (runway 162, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { openConnection, cutServer, scopeRefusal, readScope, spaceRefs, parseScopeCommand } from "./src/connection-scope.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.st = state.storage; }
+  async run() {
+    const sp = spaceRefs([{ id: "o", name: "General", kind: "channel" }, { id: "p", name: "Mine", kind: "channel", members: ["a"] }, { id: "d", name: "dm", kind: "direct", members: ["a"] }], ["mine"]);
+    const admin = { id: "a", admin: true, agent: false }, now = Date.now(), cmd = (s) => parseScopeCommand("let __proto__ read " + s + " for 1 day", ["__proto__"]);
+    assert.equal(await scopeRefusal(this.st, "__proto__", sp, "p", "read", now) !== null, true);
+    const rs = await Promise.all(["General", "Mine", "dm"].map((s) => openConnection(this.st, admin, cmd(s), sp, now, false)));
+    assert.ok(rs.every((r) => r.includes("🔓")), rs.join("|"));
+    assert.equal((await readScope(this.st, "__proto__")).entries.length, 3);
+    assert.equal(await scopeRefusal(this.st, "__proto__", sp, "p", "read", now + 1), null);
+    assert.equal(await scopeRefusal(this.st, "__proto__", sp, "o", "read", now + 86400000) !== null, true);
+    await cutServer(this.st, admin, "__proto__", now + 2);
+    assert.match(await scopeRefusal(this.st, "__proto__", sp, "o", "read", now + 3), /was cut/);
+    await this.st.put("connscope:v1:__proto__", "junk");
+    assert.match(await scopeRefusal(this.st, "__proto__", sp, "o", "read", now + 3), /could not be read/);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
+
+test("link reasons are kept in a real Durable Object's SQL, read from real headers, and a down table never throws (runway 183, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { pageFault, fetchFault, recordReason, dueRetries, markRetried, reasonsLine, sortError } from "./src/link-errors.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.sql = state.storage.sql; }
+  run() {
+    const t0 = Date.UTC(2026, 11, 31, 12);
+    const res = new Response("slow down", { status: 429, headers: { "Retry-After": "120" } });
+    const sorted = sortError({ ...pageFault(res, "", "slow down"), url: "https://a.example/x" }, t0);
+    assert.equal(sorted.reason, "too_many_requests"); assert.equal(sorted.retryAt, t0 + 120000);
+    const r = recordReason(this.sql, { key: "url:https://a.example/x", url: "https://a.example/x", sorted, now: t0 });
+    assert.equal(r.retryAt, t0 + 120000);
+    assert.equal(dueRetries(this.sql, t0 + 119999).length, 0);
+    assert.equal(dueRetries(this.sql, t0 + 120000).length, 1);
+    assert.ok(markRetried(this.sql, "url:https://a.example/x"));
+    assert.match(reasonsLine(this.sql, t0), /1 too many requests/);
+    assert.deepEqual(fetchFault(new DOMException("x", "AbortError")), { timedOut: true });
+    const down = { exec() { throw new Error("down"); } };
+    assert.doesNotThrow(() => recordReason(down, { key: "k", url: "u", sorted, now: t0 }));
+    assert.match(reasonsLine(down, t0), /could not read/);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
+
+test("the write watch stores, reads and survives a failed save in a real Durable Object's SQL", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { watchWrite, watchHook, writeWatchLine, failedSaves } from "./src/write-gate.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.sql = state.storage.sql; }
+  run() {
+    const t0 = Date.UTC(2026, 11, 31);
+    assert.match(writeWatchLine(this.sql, t0), /not on record yet/);
+    watchWrite(this.sql, "POST", "/repos/o/r/issues/3/comments", { body: "words" }, t0);
+    watchWrite(this.sql, "POST", "/repos/o/r/hooks", {}, t0);
+    watchWrite(this.sql, "PATCH", "/repos/o/r/issues/3", { state: "closed" }, t0);
+    watchHook(this.sql, { signature: "ok" }, t0); watchHook(this.sql, { signature: "failed" }, t0);
+    const line = writeWatchLine(this.sql, t0 + 1);
+    assert.match(line, /3 writes seen this week, 1 no rule names/);
+    assert.match(line, /1 let in, 1 dropped/);
+    assert.equal(JSON.stringify([...this.sql.exec("SELECT * FROM write_watch").toArray()]).includes("words"), false);
+    this.sql.exec("DROP TABLE write_watch");
+    assert.doesNotThrow(() => watchWrite(this.sql, "POST", "/repos/o/r/issues", {}, t0)); // the table comes back; nothing throws
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
+
+test("fifty sprint approvals at once all stay in a real Durable Object, an old map moves once, a cut-off save is settled, and an unreadable map is never replaced (runway 165, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { changeMap, readMap, sprintHistory, logLine, empty } from "./src/state-writes.ts";
+export class T extends DurableObject {
+  async run() {
+    const s = this.ctx.storage, ap = (by) => ({ by, at: "2026-12-31T00:00:00.000Z", title: "T" });
+    await s.put("sprints:approved", { old1: ap("a"), old2: { by: "b", at: new Date(0), x: undefined }, junk: "text" });
+    const all = await Promise.all(Array.from({ length: 50 }, (_, i) => changeMap(s, "approved", () => ({ set: { ["s" + i]: ap("p" + i) } }), "p" + i, "approved")));
+    assert.ok(all.every((r) => r.state === "saved"), JSON.stringify(all.find((r) => r.state !== "saved")));
+    const r = await readMap(s, "approved"); assert.ok(r.ok);
+    assert.equal(Object.keys(r.data).length, 52); assert.equal(r.store.version, 51); assert.equal(r.store.log.length, 51); // the old map moved once, as version 1
+    assert.equal(Object.keys(await s.get("sprints:approved")).length, 3); // the old key is left as it was
+    const cut = logLine(empty(), { id: "c1", version: 0, who: "w", at: 1, source: "t", set: { z: ap("z") } });
+    await s.put("sprints:confirmed:log", cut.store);
+    const settled = await readMap(s, "confirmed"); assert.ok(settled.ok && settled.store.version === 1 && "z" in settled.data);
+    assert.equal((await changeMap(s, "confirmed", () => ({ set: { y: ap("y") } }), "y", "t")).state, "saved");
+    await s.put("sprints:broken", "garbage");
+    assert.equal((await changeMap(s, "broken", () => ({ set: { a: ap("a") } }), "a", "t")).state, "not saved");
+    assert.equal(await s.get("sprints:broken:log"), undefined); assert.equal(await s.get("sprints:broken"), "garbage");
+    assert.match(await sprintHistory(s, "s7"), /Could not read the broken history, so this may be incomplete/);
+    assert.match(await sprintHistory(s, "s7"), /by p7/);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("sw")).run(), "ok"); } };`, true));
+
+test("the agent time report runs in Cloudflare's own runtime, and a bad record never throws", () => inWorkerd(`import assert from "node:assert/strict";
+import { agentTime, agentTimeText } from "./src/usage-tips.ts";
+export default { async test() {
+  const now = Date.UTC(2026, 11, 31, 12);
+  const ok = agentTimeText(agentTime({ runs: [{ agent: "claude", id: "a", start: now - 7200000, end: null }, { agent: "<@x>", id: "b", start: now - 7200000, end: now - 3600000 }], tries: [], known: ["grok"], now }));
+  assert.match(ok, /still open or not on record/);
+  assert.match(ok, /not idle/);
+  assert.doesNotMatch(ok, /[<>@]/);
+  assert.match(agentTimeText(agentTime({ runs: null, tries: null, now })), /Could not read/);
+  assert.match(agentTimeText(agentTime({ runs: [], tries: [], now })), /Nothing found/);
+} };`));
+
+test("a failed alert is kept, tried again once, listed without private words and set aside, in a real Durable Object's SQL and Cloudflare's own runtime (runway 192, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { ensureResends, keep, keepFailed, tick, tryAgain, dropOne, listSetAside, noticeTick, watchSend, sendOne, deadLetterCommand } from "./src/dead-letter.ts";
+import { notify } from "./src/notify.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.sql = state.storage.sql; }
+  async run() {
+    const t0 = Date.UTC(2026, 11, 31), env = { NTFY_TOPIC: "t", NTFY_TOKEN: "x", TELEGRAM_BOT_TOKEN: "b", TELEGRAM_CHAT_ID: "c" }, a = { level: "high", title: "Build failed", body: "x" };
+    ensureResends(this.sql); ensureResends(this.sql); // twice is fine
+    const seen = [];
+    await notify(env, a, watchSend(seen, async (r) => new URL(r.url).hostname === "api.telegram.org" ? new Response("{}") : new Response("no", { status: 429, headers: { "retry-after": "10" } })));
+    assert.equal(keepFailed(this.sql, "a1", a, seen, t0, 0.5).length, 1);
+    assert.equal(keepFailed(this.sql, "a1", a, seen, t0, 0.5)[0].endsWith("already kept"), true); // two events at once: one row
+    const sent = [], deps = { send: async (row, payload) => { sent.push(row.place); await sendOne(env, row.place, JSON.parse(payload), async () => new Response("ok")); } };
+    assert.deepEqual(await tick(this.sql, t0 + 5000, 0.5, deps), { sent: 0, failed: 0 });
+    assert.deepEqual(await tick(this.sql, t0 + 10000, 0.5, deps), { sent: 1, failed: 0 });
+    assert.deepEqual(sent, ["ntfy"]);
+    const kp = keep(this.sql, { key: "p", place: "post", kind: "post", payload: "{}", meant: "SECRETWORDS", dest: "d", private: true }, { status: 400 }, t0, 0);
+    assert.equal(kp, "set aside"); const id = Number(this.sql.exec("SELECT id FROM resends WHERE key = ?", "p").toArray()[0].id); assert.equal(listSetAside(this.sql, t0).includes("SECRETWORDS"), false);
+    assert.match(tryAgain(this.sql, id, t0), /will be sent again/); assert.match(tryAgain(this.sql, id, t0), /already waiting/);
+    assert.match(dropOne(this.sql, id, t0), /cleared/);
+    keep(this.sql, { key: "q", place: "ntfy", kind: "alert", payload: "{}", meant: "m", dest: "ntfy" }, { status: 401 }, t0, 0);
+    const told = []; assert.equal(await noticeTick(this.sql, t0, async (t) => void told.push(t)), "sent"); assert.equal(told.length, 1);
+    assert.deepEqual(deadLetterCommand("drop 12"), { op: "drop", id: 12 });
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
 test("the box check reads a workflow and compares weeks in Cloudflare's own runtime (runway 151, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
 import { readBox, boxText, weeklyBox } from "./src/box-report.ts";
 export default { async test() {
