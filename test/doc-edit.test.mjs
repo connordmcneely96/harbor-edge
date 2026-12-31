@@ -104,3 +104,18 @@ test("break cases: empty input and missing file", () => {
     );
   });
 });
+
+test("review: a file that is not plain text is refused, a script stays runnable, overlapping text is twice", async () => {
+  const { chmodSync, statSync } = await import("node:fs");
+  const dir = mkdtempSync(join(tmpdir(), "doc-edit-r-"));
+  try {
+    const bin = join(dir, "a.md"), sh = join(dir, "run.sh"), dup = join(dir, "b.md");
+    writeFileSync(bin, Buffer.from([0x68, 0x69, 0xff, 0xfe]));
+    assert.equal(propose(bin, [{ old: "hi", new: "yo" }], { allow: [dir] }).status, "could not read");
+    writeFileSync(sh, "echo hi\n"); chmodSync(sh, 0o755);
+    const done = apply(propose(sh, [{ old: "hi", new: "yo" }], { allow: [dir] }).proposal, { allow: [dir] });
+    assert.deepEqual([done.ok, statSync(sh).mode & 0o777], [true, 0o755]);
+    writeFileSync(dup, "aaa");
+    assert.equal(propose(dup, [{ old: "aa", new: "b" }], { allow: [dir] }).ok, false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

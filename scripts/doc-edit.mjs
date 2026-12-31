@@ -3,6 +3,7 @@
 // Pure local file operations. No network, no model.
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -10,6 +11,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -77,6 +79,14 @@ export function resolveAllowedPath(filePath, allowDirs) {
   return { ok: false, status: "refused", reason: "path (or symlink target) is outside allowed folders" };
 }
 
+/** The text of a file, or null when its bytes are not plain UTF-8 text: read as text, such a file would lose bytes, and so would its copy. */
+function readText(path) {
+  const bytes = readFileSync(path);
+  const text = bytes.toString("utf8");
+  return Buffer.from(text, "utf8").equals(bytes) ? text : null;
+}
+const NOT_TEXT = { ok: false, status: "could not read", reason: "not plain UTF-8 text; not touched" };
+
 function countOccurrences(haystack, needle) {
   if (!needle) return 0;
   let count = 0;
@@ -85,7 +95,7 @@ function countOccurrences(haystack, needle) {
     const idx = haystack.indexOf(needle, pos);
     if (idx === -1) break;
     count++;
-    pos = idx + needle.length;
+    pos = idx + 1; // "aa" is in "aaa" twice
   }
   return count;
 }
@@ -123,10 +133,11 @@ export function propose(filePath, edits, opts = {}) {
   if (!checked.ok) return checked;
   let content;
   try {
-    content = readFileSync(checked.path, "utf8");
+    content = readText(checked.path);
   } catch {
     return { ok: false, status: "could not read", reason: "could not read file" };
   }
+  if (content === null) return NOT_TEXT;
   const beforeSha256 = sha256(content);
   const updated = computeUpdated(content, edits);
   if (!updated.ok) return { ok: false, status: "refused", reason: updated.reason };
@@ -146,6 +157,7 @@ function writeAtomic(targetPath, content, tmpTag) {
   const tmpPath = join(dirname(targetPath), `.doc-edit-tmp-${process.pid}-${tmpTag}`);
   try {
     writeFileSync(tmpPath, content, "utf8");
+    chmodSync(tmpPath, statSync(targetPath).mode & 0o777); // a script stays runnable
     renameSync(tmpPath, targetPath);
   } catch (err) {
     try {
@@ -174,10 +186,11 @@ export function apply(proposal, opts = {}) {
   if (!checked.ok) return checked;
   let current;
   try {
-    current = readFileSync(checked.path, "utf8");
+    current = readText(checked.path);
   } catch {
     return { ok: false, status: "could not read", reason: "could not read file" };
   }
+  if (current === null) return NOT_TEXT;
   const currentHash = sha256(current);
   if (currentHash !== proposal.beforeSha256) {
     return { ok: false, status: "refused", reason: "file changed after the proposal; not touched" };
@@ -231,10 +244,11 @@ export function undo(receipt, opts = {}) {
   if (!checked.ok) return checked;
   let current;
   try {
-    current = readFileSync(checked.path, "utf8");
+    current = readText(checked.path);
   } catch {
     return { ok: false, status: "could not read", reason: "could not read file" };
   }
+  if (current === null) return NOT_TEXT;
   if (sha256(current) !== receipt.after) {
     return { ok: false, status: "refused", reason: "file changed after receipt; undo refused" };
   }
