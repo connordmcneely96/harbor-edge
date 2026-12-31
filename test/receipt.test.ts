@@ -307,3 +307,172 @@ test("a check that says some failed is never listed as verified, however the run
   }
   assert.equal(tierOf("src/webauthn.ts"), "sign-in, secrets, money, .github/, gates or data");
 });
+
+// ---- Part 2 (#436): the receipt of a pull request ----
+import { RECEIPT_EVERY_MS, bodySection, pullReceiptText, pullEvidenceLine, receiptDue, runRecords } from "../src/receipt.ts";
+
+const SHA = "a".repeat(40);
+const cr = (name: string, conclusion: string | null, o: Record<string, unknown> = {}) => ({ name, status: conclusion ? "completed" : "in_progress", conclusion, head_sha: SHA, started_at: "2026-12-30T10:00:00Z", completed_at: "2026-12-30T10:01:00Z", html_url: "https://github.com/o/r/runs/1", ...o });
+const BODY = "## Changed\n- Added the receipt\n\n## Passed\n- all tests pass\n\n## Remains\n- deploy by a person\n";
+
+test("a body claiming all tests pass with a red check shows the red check", () => {
+  const t = pullReceiptText({ sha: SHA, title: "T", body: BODY, files: [{ filename: "src/a.ts" }], runs: [cr("test", "failure"), cr("typecheck", "success")] });
+  assert.match(t, /Evidence: none \(0\/4\), "test" is failing/);
+  assert.doesNotMatch(field(t, "Verified"), /all tests pass/);
+  assert.match(field(t, "Not verified"), /failed: test/);
+  assert.match(field(t, "Not verified"), /body says: all tests pass/);
+});
+test("an empty body gives not-given lines, and nothing is invented", () => {
+  for (const body of ["", null, undefined, 5]) {
+    const t = pullReceiptText({ sha: SHA, title: "", body, files: [], runs: [] });
+    assert.equal(field(t, "Changed"), "not given");
+    assert.equal(field(t, "Needs a person"), "not given");
+    assert.equal(field(t, "Verified"), "not given");
+    assert.equal(field(t, "Files"), "not given");
+    assert.match(t, /Evidence: none \(0\/4\), nothing on record\.$/);
+  }
+  assert.doesNotThrow(() => pullReceiptText(undefined as never));
+});
+test("unread, nothing found and not on record stay three answers", () => {
+  const unread = pullReceiptText({ sha: SHA, body: "", files: null, runs: null });
+  assert.match(unread, /Evidence: could not read the checks\.$/);
+  assert.match(field(unread, "Risks"), /files could not be read; the checks could not be read/);
+  assert.equal(field(unread, "Risk tier"), "not given");
+  assert.match(pullEvidenceLine([], SHA), /nothing on record/);
+  assert.match(pullEvidenceLine([cr("test", null)], SHA), /still running/);
+  assert.match(pullEvidenceLine([cr("test", "success")], SHA, true), /could not read all/);
+});
+test("a rename counts both paths; .github/ is the highest tier", () => {
+  const t = pullReceiptText({ sha: SHA, files: [{ filename: "docs/new.md", previous_filename: ".github/workflows/x.yml" }], runs: [] });
+  assert.equal(field(t, "Risk tier"), TOP);
+  assert.equal(field(pullReceiptText({ sha: SHA, files: [{ filename: ".github/a.yml" }], runs: [] }), "Risk tier"), TOP);
+  assert.equal(field(pullReceiptText({ sha: SHA, files: [{ filename: "README.md" }], runs: [] }), "Risk tier"), RISK_TIERS[0]);
+});
+test("only check runs of the exact commit count; a red one of another commit does not", () => {
+  const other = cr("test", "failure", { head_sha: "b".repeat(40) });
+  assert.doesNotMatch(pullEvidenceLine([other, cr("test", "success")], SHA), /failing/);
+  assert.match(pullEvidenceLine([cr("test", "failure")], SHA), /failing/);
+  assert.deepEqual(runRecords([other], SHA).records, []);
+  assert.match(pullEvidenceLine([cr("test", "success", { head_sha: undefined })], SHA), /nothing on record/);
+});
+test("every bad conclusion is red; neutral and skipped are not proof; a missing time never hides a red", () => {
+  for (const c of ["failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale", "surprise"]) assert.match(pullEvidenceLine([cr("ci", c)], SHA), /failing/, c);
+  assert.match(pullEvidenceLine([cr("ci", "skipped")], SHA), /nothing on record/);
+  assert.match(pullEvidenceLine([cr("ci", "failure", { completed_at: "garbage", started_at: null })], SHA), /failing/);
+  assert.match(pullEvidenceLine([cr("ci", "success"), cr("ci", "failure", { completed_at: "2026-12-30T10:05:00Z" })], SHA), /failing/);
+});
+test("odd names, markup and mentions cannot get into the message", () => {
+  const t = pullReceiptText({ sha: SHA, title: "@everyone [x](http://e.com) <b>", body: "## Changed\n- @here `x` **y** https://e.com", files: [{ filename: "a‮\n@b.md" }], runs: [cr("t\u0000e@st\n", "success")] });
+  checkText(t.split("\n").slice(0, 9).join("\n"));
+  assert.equal(t.split("\n").length, 10);
+});
+test("body parts: headings, bold labels and inline text; a sentence is not a heading", () => {
+  assert.deepEqual(bodySection("**Changed:** a thing\n**Passed:** x\n", "Changed"), ["a thing"]);
+  assert.deepEqual(bodySection("Changed: one\nPassed: two\nRemains: three", "Remains"), ["three"]);
+  assert.deepEqual(bodySection("Passed with evidence\n- a\n", "Passed"), null);
+  assert.equal(bodySection("Changed files are many, see the diff", "Changed"), null);
+  assert.equal(bodySection(BODY, "Missing"), null);
+  assert.deepEqual(bodySection(BODY, "Remains"), ["deploy by a person"]);
+  assert.deepEqual(bodySection("## Changed\n- a\n## Other\n- b", "Changed"), ["a"]);
+});
+test("the same commit never makes two receipts; a new one waits an hour, to the millisecond", () => {
+  const t0 = 1_000_000;
+  assert.equal(receiptDue(undefined, SHA, t0), true);
+  assert.equal(receiptDue({ sha: SHA, at: t0 }, SHA, t0 + 10 * RECEIPT_EVERY_MS), false);
+  assert.equal(receiptDue({ sha: SHA.toUpperCase(), at: t0 }, SHA, t0 + 10 * RECEIPT_EVERY_MS), false);
+  assert.equal(receiptDue({ sha: "b", at: t0 }, SHA, t0 + RECEIPT_EVERY_MS - 1), false);
+  assert.equal(receiptDue({ sha: "b", at: t0 }, SHA, t0 + RECEIPT_EVERY_MS), true);
+  assert.equal(receiptDue({ sha: "b", at: t0 }, SHA, t0 - 1), false); // a clock a little back
+  assert.equal(receiptDue({ sha: "b", at: t0 }, SHA, t0 - 2 * RECEIPT_EVERY_MS), true);
+  for (const bad of [null, "x", 3, {}, { sha: "b" }, { sha: "b", at: NaN }]) assert.equal(receiptDue(bad, SHA, t0), true);
+  assert.equal(receiptDue(undefined, "", t0), false);
+  assert.equal(receiptDue(undefined, SHA, NaN), false);
+});
+test("it runs the same in Cloudflare's runtime (workerd)", async () => {
+  const { build } = await import("esbuild");
+  const { mkdtempSync, rmSync, writeFileSync, readFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const root = fileURLToPath(new URL("../", import.meta.url));
+  const out = await build({ stdin: { contents: `import assert from "node:assert/strict";
+import { pullReceiptText, receiptDue } from "./src/receipt.ts";
+export default { async test() {
+  const t = pullReceiptText({ sha: "abc", title: "x", body: "## Passed\\n- ok", files: [{ filename: "a.md", previous_filename: ".github/x" }], runs: [{ name: "test", status: "completed", conclusion: "failure", head_sha: "abc" }] });
+  assert.match(t, /failing/); assert.match(t, /Risk tier: sign-in/);
+  assert.equal(receiptDue({ sha: "abc", at: 1 }, "abc", 5e9), false);
+} };`, resolveDir: root, loader: "ts" }, bundle: true, format: "esm", write: false, external: ["node:*"] });
+  const date = /compatibility_date = "([^"]+)"/.exec(readFileSync(join(root, "wrangler.toml"), "utf8"))![1]!, dir = mkdtempSync(join(tmpdir(), "harbor-rc-"));
+  try {
+    writeFileSync(join(dir, "w.mjs"), out.outputFiles[0]!.text);
+    writeFileSync(join(dir, "c.capnp"), `using Workerd = import "/workerd/workerd.capnp";
+const config :Workerd.Config = (services = [(name = "main", worker = (modules = [(name = "w", esModule = embed "w.mjs")], compatibilityDate = "${date}", compatibilityFlags = ["nodejs_compat"]))]);`);
+    execFileSync(join(root, "node_modules/.bin/workerd"), ["test", join(dir, "c.capnp")], { stdio: "pipe", timeout: 60_000 });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---- the receipt in the thread: one message, never blocking it ----
+import { DatabaseSync } from "node:sqlite";
+import { IntakeBrain } from "../src/intake.ts";
+
+function world(gh: (m: string, p: string) => Promise<unknown>) {
+  const db = new DatabaseSync(":memory:"), kv = new Map<string, unknown>(), said: string[] = [];
+  const sql = { exec: (q: string, ...a: unknown[]) => { const st = db.prepare(q); if (/^\s*SELECT/i.test(q)) return { toArray: () => st.all(...(a as never[])) }; st.run(...(a as never[])); return { toArray: () => [] }; } };
+  const store = { sql, get: async (k: string) => kv.get(k), put: async (k: string, v: unknown) => void kv.set(k, v), delete: async (k: string) => void kv.delete(k), list: async () => new Map(), setAlarm: async () => {}, getAlarm: async () => null };
+  const b = new IntakeBrain({ blockConcurrencyWhile: (fn: () => unknown) => fn(), storage: store } as never, { AGENT_KEY: "k", AGENT_ORG: "o", INTAKE_GH_TOKEN: "t", INTAKE_GH_REPO: "o/r", BUILD_REPOS: "o/r", APEX_DOMAIN: "s.e.com" } as never) as any;
+  b.say = async (_s: string, _r: string, text: string) => void said.push(text); b.digestSpace = async () => "s"; b.harbor = async () => ({}); b.stallSweep = async () => {}; b.sprintsNote = async () => {}; b.gardenUpdate = async () => {};
+  b.alert = async () => []; b.whyRed = async () => ({ cause: "unread", where: "" }); b.gh = gh;
+  db.prepare("INSERT INTO items (id, title, status, issue, issue_repo, space_id, root_id) VALUES ('a','T','promoted',1,'o/r','s','r')").run();
+  db.prepare("INSERT INTO pulls (repo, pr, item_id, url, state, checks, head, updated_at) VALUES ('o/r',5,'a','u','open','','',0)").run();
+  const suite = (sha: string, conclusion = "success", delivery = "") => b.onGitHub("check_suite", delivery, { action: "completed", repository: { full_name: "o/r" }, check_suite: { id: 1, conclusion, head_sha: sha, app: { slug: "github-actions" }, pull_requests: [{ number: 5 }] } });
+  return { b, said, kv, suite };
+}
+const goodGh = async (_m: string, p: string): Promise<unknown> => {
+  if (/\/files/.test(p)) return [{ filename: "src/a.ts" }];
+  if (/check-runs/.test(p)) return { total_count: 1, check_runs: [cr("test", "success", { head_sha: p.split("/commits/")[1]!.split("/")[0] })] };
+  return { title: "Add it (runway 1)", body: BODY };
+};
+
+test("ready for review: one message holds the receipt and the evidence line, and the same commit never makes two", async () => {
+  const w = world(goodGh);
+  await w.suite("c1"); await w.suite("c1");
+  assert.equal(w.said.length, 1);
+  assert.match(w.said[0]!, /ready for review\.\n\nChange receipt\nObjective: Add it/);
+  assert.match(w.said[0]!, /Evidence: no-errors/);
+  assert.match(w.said[0]!, /ID `/);
+});
+test("two events at once make one receipt; a new commit within the hour gets the plain line", async () => {
+  const w = world(goodGh);
+  await Promise.all([w.suite("c1"), w.suite("c9")]); // different commits at the same moment
+  assert.equal(w.said.filter((x) => x.includes("Change receipt")).length, 1);
+  assert.equal(w.said.length, 2);
+  await w.suite("c2");
+  assert.equal(w.said.length, 3);
+  assert.doesNotMatch(w.said[2]!, /Change receipt/);
+  assert.match(w.said[2]!, /Checks passed/);
+  (w.kv.get("receipt:o/r#5") as { at: number }).at -= RECEIPT_EVERY_MS;
+  await w.suite("c3");
+  assert.match(w.said[3]!, /Change receipt/);
+});
+test("a throw, a refusal or a failed store never stops the message", async () => {
+  for (const gh of [async () => { throw new Error("down"); }, async () => ({}), async () => null]) {
+    const w = world(gh as never);
+    await w.suite("c1");
+    assert.equal(w.said.length, 1);
+    assert.match(w.said[0]!, /Checks passed/);
+    assert.doesNotMatch(w.said[0]!, /Evidence: (no-errors|verified)/);
+  }
+  const w = world(goodGh); (w.b as any).ctx.storage.put = async () => { throw new Error("full"); };
+  await w.suite("c1");
+  assert.equal(w.said.length, 1); assert.match(w.said[0]!, /Checks passed/);
+  const r = world(goodGh); await r.suite("c1", "failure");
+  assert.match(r.said[0]!, /Checks failure/); assert.doesNotMatch(r.said[0]!, /Change receipt/);
+});
+test("unreadable GitHub is said as unread, not as none or zero", async () => {
+  const w = world(async () => { throw new Error("403"); });
+  await w.suite("c1");
+  assert.match(w.said[0]!, /Checks passed/);
+  const x = world(async (_m, p) => (/check-runs/.test(p) ? Promise.reject(new Error("x")) : goodGh("GET", p)));
+  await x.suite("c1");
+  assert.match(x.said[0]!, /Evidence: could not read the checks\./);
+});

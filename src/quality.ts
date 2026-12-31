@@ -1,3 +1,5 @@
+import { costView, type CostView } from "./cost-per-pass";
+
 /**
  * Quality beside health (runway 102, and the numbers of 37): not "is Harbor up" but "is the work any good". Plain counts from
  * GitHub's pull requests and Harbor's own log of tries. Nothing is estimated: a number nobody recorded is said to be missing.
@@ -40,4 +42,16 @@ export function weekMessage(now: Quality | null, before: Quality | null, spend: 
     now.tasks ? `- Needed more than one try: ${now.reworked} of ${now.tasks} tasks.` : "- Tries per task: none on record this week.",
     `- Model spend Harbor can see: $${spend.usd.toFixed(2)} for ${spend.calls} calls. Builds run on subscriptions, so a price per merged change isn't known.`,
   ].join("\n");
+}
+
+/** Engines that build on a subscription (AGENTS.md: builds run on subscriptions): no price, so "on the plan", never $0. */
+const PLAN_ENGINES = new Set(["claude", "grok", "gemini", "antigravity"]);
+/**
+ * Cost per passed build from the attempts Harbor already logs (nothing new is measured). The log holds no dollars,
+ * so a plan engine is "on the plan" and any other engine's cost is "not recorded". Same window as qualityOf.
+ */
+export function costsOf(tries: { repo: string; issue: number; agent?: string; at: number; outcome: string }[], end: number, days = 28): CostView[] {
+  const from = end - days * DAY;
+  const runs = tries.filter((t) => t.at > from && t.at <= end).map((t) => ({ agent: t.agent, build: `${String(t.repo).toLowerCase()}#${t.issue}`, outcome: t.outcome, plan: PLAN_ENGINES.has(String(t.agent ?? "").toLowerCase()) }));
+  return costView(runs);
 }
