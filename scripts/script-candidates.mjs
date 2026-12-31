@@ -86,11 +86,13 @@ export function findCandidates(runs, opts = {}) {
       ? opts.windowDays
       : 30;
   const groups = new Map();
+  const unreadable = new Map(); // runs of a routine whose steps are not there: counted, never left out in silence
+  let lost = 0;
   for (const [i, raw] of runs.entries()) {
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) { lost++; continue; }
     const routine = cleanName(raw.routine, "unknown");
     const steps = stepListOf(raw);
-    if (!steps) continue;
+    if (!steps) { unreadable.set(routine, (unreadable.get(routine) ?? 0) + 1); continue; }
     const tools = toolListOf(raw);
     if (!groups.has(routine)) groups.set(routine, []);
     groups.get(routine).push({
@@ -104,7 +106,7 @@ export function findCandidates(runs, opts = {}) {
       cost: readCost(raw),
     });
   }
-  if (groups.size === 0) return { status: "not on record", routines: [] };
+  if (groups.size === 0) return { status: "not on record", routines: [], unreadableRuns: lost + [...unreadable.values()].reduce((a, b) => a + b, 0) };
 
   const routines = [];
   for (const [routine, list] of [...groups.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
@@ -115,7 +117,8 @@ export function findCandidates(runs, opts = {}) {
     }
     const sorted = [...counts.values()].sort((a, b) => b.length - a.length);
     const top = sorted[0];
-    const ratio = top.length / list.length;
+    const unread = unreadable.get(routine) ?? 0;
+    const ratio = top.length / (list.length + unread); // a run nobody can read is not a run that was alike
     const different = list.filter((r) => r.sig !== top[0].sig);
     const pricedRuns = list.filter((r) => r.cost !== null).length;
     let status;
@@ -126,9 +129,10 @@ export function findCandidates(runs, opts = {}) {
       routine,
       status,
       runs: list.length,
+      unreadableRuns: unread,
       matchingRuns: top.length,
       alikeRatio: ratio,
-      alikeText: `${top.length}/${list.length} (${Math.round(ratio * 100)}%)`,
+      alikeText: `${top.length}/${list.length + unread} (${Math.floor(ratio * 100)}%)`,
       costKnown: pricedRuns > 0,
       costPerMonth: monthlyCostText(list, windowDays),
       steps: top[0].steps,
@@ -137,7 +141,7 @@ export function findCandidates(runs, opts = {}) {
       different: different.map((d) => ({ id: d.id, steps: d.steps, tools: d.tools })),
     });
   }
-  return { status: "ok", routines };
+  return { status: "ok", routines, unreadableRuns: lost + [...unreadable.values()].reduce((a, b) => a + b, 0) };
 }
 
 export function formatReport(report) {
@@ -148,7 +152,7 @@ export function formatReport(report) {
   for (const r of report.routines) {
     lines.push(
       `${r.routine} [${r.status}]`,
-      `  runs: ${r.runs}, alike: ${r.alikeText}, cost: ${r.costPerMonth}, rule: ${r.ruleCheck}`,
+      `  runs: ${r.runs}${r.unreadableRuns ? ` (and ${r.unreadableRuns} that could not be read)` : ""}, alike: ${r.alikeText}, cost: ${r.costPerMonth}, rule: ${r.ruleCheck}`,
       `  steps: ${r.steps.join(" -> ")}`,
     );
     if (r.different.length) {

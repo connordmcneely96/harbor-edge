@@ -63,3 +63,10 @@ test("break cases: empty input, bad input, and odd routine names", () => {
   const report = findCandidates(runs);
   assert.doesNotMatch(report.routines[0].routine, /[\n‮]/);
 });
+
+test("review: runs nobody can read are counted, so ten good ones out of fifty are not 100% alike", () => {
+  const runs = [...Array.from({ length: 10 }, () => ({ routine: "d", steps: ["a"] })), ...Array.from({ length: 40 }, () => ({ routine: "d" })), null];
+  const rep = findCandidates(runs), r = rep.routines[0];
+  assert.deepEqual([r.status, r.unreadableRuns, r.alikeText, rep.unreadableRuns], ["not alike enough", 40, "10/50 (20%)", 41]);
+  assert.match(formatReport(rep), /40 that could not be read/);
+});
