@@ -37,6 +37,7 @@ import { anyWake, mcpPostSpace, type WakeInvocation, type MailBinding } from "./
 import { DOOR_PREFIX, doorKey, doorProbeResponse, doorReplies, doorRequest, doorResponse, finishAnswered, isDoorDiscovery } from "./door";
 import { agentOf, intakeOf } from "./tenant";
 import { buildCatalog } from "./catalog";
+import { MAX_WATCH_BODY, readCapped } from "./seat-rights";
 import { mcpServers, tokenVar } from "./mcp";
 
 export { AgentBrain, IntakeBrain, OrbitContainer, OpenWebUIContainer };
@@ -245,6 +246,8 @@ const worker = {
     if (denied) return denied;
 
     if (url.pathname === "/_edge/db") return dbProbe(request, env);
+
+    watchSeat(request, env, ctx, url); // 107: watch only; never changes the call or the answer
 
     // 640C: the agent-key door, for MCP clients with no header field (src/door.ts). Org host only.
     if (isDoorDiscovery(url.pathname)) return new Response("Not found", { status: 404 });
@@ -905,6 +908,36 @@ async function withOrgSlug(request: Request): Promise<Request> {
 }
 
 // ── proxy ───────────────────────────────────────────────────────────────────
+
+// ── Seat gate, watching only (runway 107, part 2) ───────────────────────────────────────────────────────────────────────────
+const seatMembers = new Map<string, { member: Member | null; until: number }>();
+/** Asks the seat gate about an agent's call after the response is on its way. All in waitUntil; the call itself is untouched. */
+function watchSeat(request: Request, env: Env, ctx: ExecutionContext, url: URL): void {
+  try {
+    if (!env.AGENT_ORG || url.hostname !== `${env.AGENT_ORG}.${env.APEX_DOMAIN}` || !(url.pathname === "/mcp" || url.pathname.startsWith("/v1/"))) return;
+    const auth = request.headers.get("Authorization") ?? "";
+    if (!/^Bearer \S+$/.test(auth) || request.headers.get("Upgrade")) return;
+    const method = request.method, hasBody = request.body !== null && method !== "GET" && method !== "HEAD";
+    const length = Number(request.headers.get("Content-Length"));
+    const tooBig = hasBody && length > MAX_WATCH_BODY;
+    // A copy of the stream, read up to the limit and then dropped; Rowboat gets the original whole.
+    const text = hasBody && !tooBig ? readCapped(request.clone().body!, MAX_WATCH_BODY) : Promise.resolve<string | null | undefined>(hasBody ? null : undefined);
+    const headers = request.headers, path = url.pathname;
+    ctx.waitUntil((async () => {
+      const got = await text.catch(() => null);
+      const digest = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(auth)))].map((b) => b.toString(16).padStart(2, "0")).join("");
+      let hit = seatMembers.get(digest);
+      if (!hit || hit.until < Date.now()) {
+        const member = await memberOf(new Request(request.url, { headers }), env, url);
+        if (seatMembers.size > 200) seatMembers.clear();
+        hit = { member: member && isAgent(member) ? member : null, until: Date.now() + (member ? 60_000 : 5_000) };
+        seatMembers.set(digest, hit);
+      }
+      if (!hit.member) return; // not an agent's key (or not known): a person is never checked
+      await intakeOf(env).seatGate({ agent: true, who: hit.member.displayName ?? "", method, path, ...(got === null ? { skipped: true } : got === undefined ? {} : { body: got }) });
+    })().catch(() => {}));
+  } catch { /* watching never stops the call */ }
+}
 
 async function proxyToHarbor(request: Request, env: Env, url: URL): Promise<Response> {
   const isUpgrade = request.headers.get("Upgrade")?.toLowerCase() === "websocket";
