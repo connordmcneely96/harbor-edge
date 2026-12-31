@@ -10,6 +10,20 @@ export function sceneState(bridge, progress) {
   return { tide, lit: needsYou(bridge).total > 0 && !bridge?.paused, boats: Math.min(3, (bridge?.building ?? []).filter((x) => !x.failed && !x.blocked).length) };
 }
 
+/** The tide part of the Bridge (runway 32): up to two short lines and the flags. Unreadable or not known shows nothing, never a low tide or 0. A flag with no https proof is dropped here too. */
+export function tideView(t) {
+  const none = { voyage: null, flag: null, calm: false, flags: [] };
+  try {
+    if (!t || typeof t !== "object") return none;
+    const https = (u) => { try { const x = new URL(String(u)); return x.protocol === "https:" && !x.username && !x.password ? x.href : null; } catch { return null; } };
+    const flags = (Array.isArray(t.flags) ? t.flags : []).map((f) => ({ title: String(f?.title ?? "").slice(0, 80), proof: https(f?.proof), at: Number(f?.at) || 0 })).filter((f) => f.title && f.proof);
+    const newest = [...flags].sort((a, b) => b.at - a.at)[0] ?? null;
+    const voyage = typeof t.lines?.voyage === "string" && t.lines.voyage ? t.lines.voyage.slice(0, 140) : null;
+    const calm = t.tide?.state === "calm" && !newest;
+    return { voyage, flag: newest, calm, flags };
+  } catch { return none; }
+}
+
 /** Everything that waits on a person, counted once each. */
 export function needsYou(d) {
   const decide = (d?.queue?.cards || 0) + (d?.queue?.specs || 0), failed = d?.builds?.failed || 0, stopped = d?.builds?.blocked || 0;
