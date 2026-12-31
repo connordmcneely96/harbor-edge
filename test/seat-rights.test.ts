@@ -104,3 +104,108 @@ describe("odd inputs", () => {
   });
   test("classify never needs a record", () => assert.deepEqual(classify("GET", "/v1/spaces"), { kind: "right", right: "read" }));
 });
+
+// ── Part 2: watching only ──
+import { SEAT_GATE, MAX_WATCH_BODY, readCapped, watchCall, watchLabel, watchLine, type WatchStore } from "../src/seat-rights.ts";
+import { SEATED_RECORDS } from "../src/agent-records.ts";
+
+/** A store that behaves like Durable Object storage: sorted keys, transactions one at a time. */
+function fake(opts: { failList?: boolean; failPut?: boolean } = {}): WatchStore & { m: Map<string, unknown> } {
+  const m = new Map<string, unknown>();
+  let chain: Promise<unknown> = Promise.resolve();
+  return {
+    m,
+    async list(o) { if (opts.failList) throw new Error("storage down"); return new Map([...m].filter(([k]) => k.startsWith(o.prefix)).sort(([a], [b]) => (a < b ? -1 : 1)).slice(0, o.limit ?? 1e9)) as never; },
+    async delete(keys) { for (const k of keys) m.delete(k); },
+    transaction(fn) {
+      const run = chain.then(() => fn({ get: async (k) => { await Promise.resolve(); return m.get(k) as never; }, put: async (k, v) => { if (opts.failPut) throw new Error("write failed"); await Promise.resolve(); m.set(k, v); } }));
+      chain = run.catch(() => {});
+      return run;
+    },
+  };
+}
+const NOW = Date.UTC(2026, 11, 30, 12, 0, 0);
+const call = (o: Partial<Parameters<typeof watchCall>[1]> = {}) => ({ agent: true, who: "Claude", method: "POST", path: "/v1/spaces/s1/messages", body: JSON.stringify({ body: "hi", actingMode: "direct" }), ...o });
+
+describe("watching", () => {
+  test("it only watches", () => assert.equal(SEAT_GATE, "watch"));
+  test("all six agents have a record and may post", () => {
+    for (const n of ["Claude", "Grok", "Gemini", "Antigravity", "LLD Agent", "Hermes"]) assert.equal(rightOf(n), "post", n);
+    assert.equal(SEATED_RECORDS.length, 6);
+  });
+  test("a post passes and is not listed; a delete is listed", async () => {
+    const s = fake();
+    await watchCall(s, call(), NOW);
+    assert.equal(await watchLine(s, NOW), "Seat watch (7 days, watching only, nothing refused): none would have been refused.");
+    await watchCall(s, call({ method: "DELETE", path: "/v1/spaces/s1/messages/m1", body: undefined }), NOW);
+    assert.match(await watchLine(s, NOW), /1 call would have been refused: Claude DELETE \/v1\/spaces\/\*\/messages\/\* ×1\./);
+  });
+  test("a person is never checked", async () => {
+    const s = fake();
+    await watchCall(s, call({ agent: false, method: "DELETE" }), NOW);
+    assert.equal(s.m.size, 0);
+  });
+  test("two at once add up; a restart (new reader, same store) sees them", async () => {
+    const s = fake();
+    await Promise.all([1, 2, 3, 4, 5].map(() => watchCall(s, call({ method: "DELETE", body: undefined }), NOW)));
+    assert.match(await watchLine(s, NOW), /5 calls would have been refused: .* ×5\./);
+  });
+  test("a seat with no record is marked, not hidden", async () => {
+    const s = fake();
+    await watchCall(s, call({ who: "Stranger Bot" }), NOW);
+    assert.match(await watchLine(s, NOW), /Stranger Bot \(no record\) POST/);
+  });
+  test("big bodies are counted as not checked, apart from none", async () => {
+    const s = fake();
+    await watchCall(s, call({ skipped: true, body: undefined }), NOW);
+    const line = await watchLine(s, NOW);
+    assert.match(line, /none would have been refused · 1 not checked \(body over 64 KB\)/);
+  });
+  test("a failing store is 'could not read', never 'none'; a failing write is counted, never thrown", async () => {
+    assert.match(await watchLine(fake({ failList: true }), NOW), /could not read the log/);
+    const s = fake({ failPut: true });
+    await assert.doesNotReject(watchCall(s, call({ method: "DELETE" }), NOW));
+    const s2 = fake();
+    await watchCall(s2, call({ method: "DELETE" }), Number.NaN);
+    assert.match(await watchLine(s2, Date.now()), /1 could not be checked/);
+  });
+  test("the seven day edge: 6d23h is in, 8 days is out", async () => {
+    const s = fake();
+    await watchCall(s, call({ method: "DELETE" }), NOW - (7 * 24 - 1) * 3_600_000);
+    await watchCall(s, call({ method: "DELETE", path: "/v1/old" }), NOW - 8 * 24 * 3_600_000);
+    const line = await watchLine(s, NOW);
+    assert.match(line, /1 call would/);
+    assert.doesNotMatch(line, /old/);
+    assert.match(await watchLine(s, NOW + 2 * 24 * 3_600_000), /none would have been refused/);
+  });
+  test("odd names cannot break the line", async () => {
+    const s = fake();
+    await watchCall(s, call({ who: "[x](#member:1) `@everyone`\n:::🤖", method: "DELETE" }), NOW);
+    await watchCall(s, call({ who: "", method: "DELETE", path: "/v1/%zz" }), NOW);
+    await watchCall(s, call({ who: undefined as never, method: "PUT", path: 5 as never }), NOW);
+    const line = await watchLine(s, NOW);
+    assert.doesNotMatch(line, /[@`\[\]\n]/);
+    assert.match(line, /unnamed/);
+    assert.match(line, /path not readable/);
+  });
+  test("labels hide ids", () => {
+    assert.equal(watchLabel("delete", "/v1/spaces/8f3c-1234/messages/abc9"), "DELETE /v1/spaces/*/messages/*");
+    assert.equal(watchLabel("post", "/mcp"), "POST /mcp");
+  });
+  test("a body is read up to the limit, then dropped", async () => {
+    const stream = (n: number) => new Response(new Uint8Array(n)).body!;
+    assert.equal((await readCapped(stream(10), MAX_WATCH_BODY))!.length, 10);
+    assert.equal(await readCapped(stream(MAX_WATCH_BODY + 1), MAX_WATCH_BODY), null);
+    assert.equal((await readCapped(stream(MAX_WATCH_BODY), MAX_WATCH_BODY))!.length, MAX_WATCH_BODY);
+    assert.equal(await readCapped(stream(0), MAX_WATCH_BODY), "");
+  });
+  test("a copy read for the check leaves the original whole (5 MB)", async () => {
+    const big = new Uint8Array(5 * 1024 * 1024).map((_, i) => i % 251);
+    const req = new Request("https://x.test/v1/spaces/s/assets", { method: "POST", body: big });
+    const copy = readCapped(req.clone().body!, MAX_WATCH_BODY);
+    const got = new Uint8Array(await req.arrayBuffer());
+    assert.equal(await copy, null);
+    assert.equal(got.byteLength, big.byteLength);
+    assert.ok(got.every((b, i) => b === big[i]));
+  });
+});
