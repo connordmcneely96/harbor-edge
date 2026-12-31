@@ -119,9 +119,9 @@ function canReadNote(note: SavedNote, reader: string | null): boolean {
   return owner === reader.toLowerCase();
 }
 
-/** Weeks start on Monday 00:00 UTC (the epoch is a Thursday, so shift by four days): a Wednesday evening in Texas is still the same week. */
+/** Weeks start on Sunday 00:00 UTC (the epoch is a Thursday, so shift by three days): on Sunday, when the post says "ready", a new five really is. */
 function weekBucket(now: number): number {
-  return Math.floor((now - 4 * DAY_MS) / WEEK_MS);
+  return Math.floor((now - 3 * DAY_MS) / WEEK_MS);
 }
 
 function meaningfulWords(text: string): string[] {
@@ -567,7 +567,7 @@ async function currentQuestion(d: QuizDeps, who: QuizWho, s: Session): Promise<{
 function finish(s: Session): string {
   const bits = [`That's the week: ${s.right} right, ${s.wrong} wrong.`];
   if (s.wrong) bits.push("What was wrong comes back in a week; what was right in two, then four, then eight.");
-  if (s.dropped) bits.push(`${s.dropped} note${s.dropped === 1 ? " was" : "s were"} deleted, so dropped.`);
+  if (s.dropped) bits.push(`${s.dropped} note${s.dropped === 1 ? " was" : "s were"} dropped: deleted, or private and not for this Space.`);
   return bits.join(" ");
 }
 
@@ -586,8 +586,10 @@ export async function runQuiz(d: QuizDeps, who: QuizWho, cmd: QuizOp, eventId = 
 }
 
 async function step(d: QuizDeps, who: QuizWho, id: string, cmd: QuizOp, eventId: string): Promise<string> {
-  const hist = parse<QuizHistory>(await d.store.get(histKey(id))) ?? {};
-  let s = parse<Session>(await d.store.get(sessKey(id)));
+  // Nothing kept yet is an empty record. Something kept that can't be read is not: starting over would wipe it.
+  const kept = async <T>(k: string): Promise<T | null> => { const v = await d.store.get(k); if (v === undefined || v === null) return null; const o = parse<T>(v); if (!o) throw new Error(`${k.split(":")[1]} record can't be read`); return o; };
+  const hist = (await kept<QuizHistory>(histKey(id))) ?? {};
+  let s = await kept<Session>(sessKey(id));
   if (s && eventId && s.lastEvent === eventId && s.lastReply) return s.lastReply; // the same event twice (a restart): same answer, nothing counted twice
   const save = async (reply: string) => {
     if (s) { s.lastEvent = eventId || null; s.lastReply = reply; await d.store.put(sessKey(id), JSON.stringify(s)); }

@@ -176,7 +176,7 @@ test("proof: a note deleted mid-week is dropped and counted; all deleted ends th
   const store = mem();
   await runQuiz(deps(cards(2), store), who("a"), { op: "start" }, "1");
   const r = await runQuiz(deps([card(1, { status: "deleted" }), card(2)], store), who("a"), { op: "answer", text: "x" }, "2");
-  assert.match(r, /Not quite.*That's the week: 0 right, 1 wrong\..*1 note was deleted, so dropped/s);
+  assert.match(r, /Not quite.*That's the week: 0 right, 1 wrong\..*1 note was dropped/s);
   assert.match(await runQuiz(deps([card(1, { status: "deleted" })], mem()), who("z"), { op: "start" }, "3"), /Nothing found.*1 deleted/);
 });
 
@@ -271,11 +271,11 @@ test("odd names: a note called __proto__ and control characters keep their own r
   assert.ok(Object.prototype.hasOwnProperty.call(hist.entries, "__proto__")); // kept, not lost to the prototype
 });
 
-test("fault fixed: weeks start Monday, so a Wednesday evening is the same week as Thursday", () => {
+test("fault fixed: weeks start Sunday, so a Wednesday evening is the same week as Thursday, and Sunday's post means a new five", () => {
   const a = pickNotes(sampleNotes(3), {}, Date.UTC(2026, 11, 23, 23), "r"); // Wed 23 Dec 23:00 UTC
   const b = pickNotes(sampleNotes(3), a.history, Date.UTC(2026, 11, 24, 1), "r"); // Thu 01:00 UTC
   assert.equal(a.weekId, b.weekId);
-  assert.notEqual(pickNotes([], {}, Date.UTC(2026, 11, 28, 0)).weekId, pickNotes([], {}, Date.UTC(2026, 11, 27, 23)).weekId);
+  assert.notEqual(pickNotes([], {}, Date.UTC(2026, 11, 27, 0)).weekId, pickNotes([], {}, Date.UTC(2026, 11, 26, 23)).weekId);
 });
 
 test("parsing: quiz commands", () => {
@@ -286,4 +286,10 @@ test("parsing: quiz commands", () => {
   assert.equal(quizCommand("quiz me about trains"), null);
   assert.equal(quizCommand(""), null);
   assert.equal(notesFromRows([{ id: "" }, { id: "k", card: null }], who("a")).unreadable, 1);
+});
+test("review: a record that can't be read stops the quiz and is not wiped", async () => {
+  const m = new Map<string, unknown>([["quiz:hist:p1", "{broken"]]);
+  const d = { store: { get: async (k: string) => m.get(k), put: async (k: string, v: unknown) => void m.set(k, v) }, now: Date.UTC(2026, 11, 30), rows: async () => [] };
+  assert.match(await runQuiz(d, { id: "p1", agent: false, admin: false, spaceId: "S", spacePrivate: false }, { op: "start" }), /Could not read or save/);
+  assert.equal(m.get("quiz:hist:p1"), "{broken");
 });
