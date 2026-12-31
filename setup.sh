@@ -6694,6 +6694,13 @@ export function quizIntent(body: string, selfName = ""): ReturnType<typeof quizC
   return quizCommand(withoutSelf(body, selfName));
 }
 
+/** Runway 153, part 2: "must I look at #12", "must I look at harbor-edge#12", "… #12 in harbor-edge". Kept apart from repoCommand's type. */
+export function lookIntent(body: string, selfName = ""): { pr: number; repo?: string } | null {
+  const m = /^(?:must|do|should) (?:i|we) (?:look at|check|read|review) (?:(?:pr |pull request |pull )?([\w.-]+(?:\/[\w.-]+)?)?#|(?:pr |pull request |pull ))\s*(\d{1,7})(?: in ([\w./-]+?))?[?.! ]*$/i.exec(withoutSelf(body, selfName));
+  const repo = m?.[1] ?? m?.[3];
+  return m ? { pr: Number(m[2]), ...(repo ? { repo } : {}) } : null;
+}
+
 /** Commands that decide something. Agents may ask, read and draft; only a person approves, skips, picks a repo or starts work. */
 export function decides(action: string, body: string, selfName = ""): boolean {
   if (["build", "skip", "run", "resume"].includes(action)) return true; // pausing is the safe direction: anyone may
@@ -7043,6 +7050,11 @@ export class AgentBrain extends DurableObject<Env> {
         else if (action === "run") reply = await intake.runNow(who, spaceId, threadRootId);
         else reply = await intake.setPaused(action === "pause", who);
         return void (await say(reply));
+      }
+      const lk = lookIntent(inv.trigger.body, selfName);
+      if (lk) {
+        await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body: await intake.mustLook(lk.pr, lk.repo), actingMode: "direct" });
+        return void (await this.report(inv.id, { state: "done" }));
       }
       const rc = repoCommand(inv.trigger.body, selfName);
       if (rc) {
@@ -8921,6 +8933,7 @@ import { BudgetError, ROUTER_VERSION, assertDataRule, dataRulesLine, extractJson
 import { alertChannels, alertsLine, notify, telegramChats, telegramDiagnose, type Alert } from "./notify";
 import { newVapid, pushText, sendPush, type PushSub, type VapidKeys } from "./push";
 import { checksWord, layOut, type PullFile } from "./review";
+import { needsOf } from "./verdict-line"; // runway 153, part 2
 import { BREAKER_KEY, SPRINTS, alertFor, ask as breakerAskOne, breakerStatusLine, guarded, loadBreakers, modelName, report as breakerReportOne, retryAt, saveBreakers, type Verdict } from "./breaker-use";
 import type { Breakers } from "./breaker";
 import { promptHasNote, reuseKey, sqlReuseStore, withReuse, type ReuseStore } from "./answer-reuse";
@@ -12707,11 +12720,26 @@ export class IntakeBrain extends DurableObject<Env> {
       state: p.merged ? "merged" : p.state === "closed" ? "closed" : p.draft ? "draft" : "open", conflicts: p.mergeable === false && !p.merged,
       add: p.additions, del: p.deletions, files: p.changed_files, more: Math.max(0, p.changed_files - files.length), secret,
       checks: { word: checks ? checksWord(runs) : "unknown", runs: runs.map((r) => ({ name: r.name, state: r.status !== "completed" ? "running" : r.conclusion, url: r.html_url })) },
-      chapters: layOut(files, { secret }), first: lookFirst(files), sha: p.head.sha,
+      chapters: layOut(files, { secret }), first: lookFirst(files), needs: needsOf(files, Math.max(0, p.changed_files - files.length)), sha: p.head.sha,
       // Notes go to the builder on this pull request's own branch, so it must be open and come from this repo.
       fix: { open: p.state === "open" && p.head.repo?.full_name?.toLowerCase() === repo.toLowerCase(), ...this.lastFix(repo, pr, p.head.sha) },
       ...(mayMerge(this.env.MERGE_MEMBERS, memberId) && p.state === "open" ? { merge: { sha: p.head.sha, block: mergeBlock(repo, p as unknown as MergePull, files, checks ? runs : null) } } : {}),
     };
+  }
+
+  /** Runway 153, part 2: must a person look at this pull request? Words for chat; never throws. */
+  async mustLook(pr: number, named?: string): Promise<string> {
+    try {
+      // The same number exists in more than one repo, so it is never guessed.
+      const seen = [...new Set(this.ctx.storage.sql.exec("SELECT repo FROM pulls WHERE pr = ?", pr).toArray().map((r) => String(r.repo)))].filter((r) => this.buildRepos().includes(r));
+      const repo = named ? this.matchRepo(named) : seen.length === 1 ? seen[0]! : null;
+      if (!repo) return named ? "Harbor only reads pull requests in its own build repos. `@LLD Agent repos` lists them." : `#${pr} is in more than one repo, or none I know. Say which: \`must I look at harbor-edge#${pr}\`.`;
+      const files = (await this.gh("GET", `/repos/${repo}/pulls/${pr}/files?per_page=100`)) as PullFile[];
+      const p = (await this.gh("GET", `/repos/${repo}/pulls/${pr}`)) as { changed_files?: number; base?: { repo?: { private?: boolean } } };
+      if (p.base?.repo?.private !== false) return `#${pr} is in a private repo, so its file names stay out of the thread. Open it in Harbor.`;
+      const n = needsOf(files, typeof p.changed_files === "number" ? Math.max(0, p.changed_files - files.length) : 0);
+      return n ? `#${pr}: ${n.line}. It blocks nothing; a person still merges.` : `I could not check #${pr}. Look on GitHub.`;
+    } catch { return `I could not read #${pr}, so I can't say. Look on GitHub.`; }
   }
 
   /** The last notes sent on a pull request, and whether a newer commit has come since. */
@@ -42459,6 +42487,49 @@ export function mustAsk(files: unknown, facts: DiffFacts = {}): MustAsk {
     if (!test && Array.isArray(lines)) for (const l of lines) for (const [what, re] of LINES) if (re.test(l)) add(what, f);
   }
   return { ask: reasons.length > 0, reasons };
+}
+
+export interface Look { ask: boolean; line: string }
+const plain = (s: string) => s.replace(/[\u0000-\u001f\u007f`*_\[\]<>|]/g, "?").slice(0, 80);
+/** "Needs a person: …" or "Nothing here always needs a person". `unread` = files nobody read (a long list is cut): they count as needing a person. Never throws; no answer is `null`, never "nothing". */
+export function lookLine(files: unknown, facts: DiffFacts = {}, unread = 0): Look {
+  const n = Number.isInteger(unread) && unread > 0 ? unread : 0;
+  const m = mustAsk(files, facts), items = m.reasons.map((r) => `${plain(r.what)} (${plain(r.file)})`);
+  if (n) items.push(`${n} file${n === 1 ? "" : "s"} not read`);
+  if (!items.length) return { ask: false, line: "Nothing here always needs a person" };
+  const shown = items.slice(0, 3).join("; "), more = items.length - 3;
+  return { ask: true, line: `Needs a person: ${shown}${more > 0 ? `, and ${more} more` : ""}` };
+}
+/** Added lines per file, from GitHub's patches. A file with no patch has no entry: "lines not known", not "no lines". */
+export function addedFrom(files: { filename: string; patch?: string }[]): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const f of files) if (typeof f?.patch === "string") out[f.filename] = f.patch.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++")).map((l) => l.slice(1));
+  return out;
+}
+/*
+ * setup.sh carries a copy of every src file, so nearly every change touches it. When each changed line in it is also a
+ * changed line of another file here, it is only that copy, and the file itself says nothing. Anything else in it still asks.
+ */
+const END = ["HARBOR", "EOF"].join("_"); // in two pieces, so this file can be embedded itself
+export function onlyCopies(files: { filename: string; patch?: string }[]): boolean {
+  const lines = (p: string, sign: "+" | "-") => p.split("\n").filter((l) => l.startsWith(sign) && !l.startsWith(sign.repeat(3))).map((l) => l.slice(1));
+  const setup = files.find((f) => f.filename === "setup.sh");
+  if (typeof setup?.patch !== "string") return false; // not shown by GitHub: not known, so it asks
+  const others = files.filter((f) => /^(?:src\/.+|wrangler\.toml|package\.json|tsconfig\.json)$/.test(f.filename));
+  if (others.some((f) => typeof f.patch !== "string")) return false;
+  for (const sign of ["+", "-"] as const) {
+    const left = new Map<string, number>();
+    for (const f of others) for (const l of lines(f.patch!, sign)) left.set(l, (left.get(l) ?? 0) + 1);
+    for (const l of lines(setup.patch, sign)) {
+      if (!l || l === END || (l.endsWith(` <<'${END}'`) && /^cat > src\/[\w./-]+ <<'\w+'$/.test(l)) || /^mkdir -p src\/[\w./-]+$/.test(l)) continue;
+      const n = left.get(l) ?? 0; if (!n) return false; left.set(l, n - 1);
+    }
+  }
+  return true;
+}
+/** For a pull request's files. `more` = files GitHub listed but we did not fetch. A throw here is `null` ("could not check"), never "nothing". */
+export function needsOf(files: { filename: string; patch?: string }[], more = 0): Look | null {
+  try { const own = onlyCopies(files) ? files.filter((f) => f.filename !== "setup.sh") : files; return lookLine(own.map((f) => f.filename), { added: addedFrom(own) }, more); } catch { return null; }
 }
 HARBOR_EOF
 

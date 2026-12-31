@@ -22,6 +22,10 @@ It can't clone the repo or run the tests, so it has two ways:
 ## Is a command allowed?
 `node scripts/allowed-commands.mjs "git push"` prints `allowed`, `ask` or `never` and why, on one line (exit 0, 1, 2). Never: any `git push`, `git reset --hard`, `git clean`, `git branch -D`, `git checkout .`, `git restore .`, and reading `.env`, `.env.*`, `secrets/` or credentials. The answer guides; the command gate still decides. `npm test` checks the builder's tool list in `claude.yml` against it; wider entries are listed in the pull request for Connor, and only a new one fails.
 
+## A job of more than one sitting
+Keep a rounds log: `node scripts/rounds.mjs start rounds.md`, then `add` after each round.
+A fresh agent runs `brief` first (14 lines, open notes first). Details: `docs/rounds.md`.
+
 ## What stays the same for all
 - Read `AGENTS.md`. One change per patch. Say what was tested and what was not.
 - Not in a patch: `.github/`, `setup.sh`, `wrangler.toml`, `harbor.config.env`, `scripts/dispatch.mjs`, secrets. Say what is needed there and Claude or Connor does it.

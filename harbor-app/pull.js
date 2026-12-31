@@ -48,6 +48,10 @@ export function pullBody(d, merge, send) {
   fact("Size", `${d.files} file${d.files === 1 ? "" : "s"}, ${d.add} added, ${d.del} removed`);
   if (d.by) fact("By", d.by);
   box.append(facts);
+  try { // one quiet line; if this part fails the screen still opens
+    const n = d.needs, line = n === undefined ? null : n && typeof n.line === "string" ? n.line : "Could not check whether this needs a person";
+    if (line) { const q = el("p", "hint needs", line); q.dataset.needs = n?.ask ? "yes" : n ? "no" : "unknown"; box.prepend(q); }
+  } catch { /* the line is a help, never a gate */ }
   const here = d.state === "open" && d.merge && merge; // only people on the merge list are sent `merge`
   if (here) box.append(mergeBox(d, merge, tag));
   const lead = d.state === "open" && (!here || d.merge.block);
