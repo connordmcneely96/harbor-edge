@@ -260,3 +260,175 @@ export function errorBurst(events: unknown, now: number, limit: number): BurstOu
 
   return { status: "ok", count, limit, badTimeCount, mostCommon, alarm };
 }
+
+// ── Part 2 (#501): the half-hourly watch. The Worker passes `WatchIO`; everything else is decided here. ──────────────────
+
+export interface WatchAlert { level: "high" | "normal"; fyi?: true; title: string; body: string }
+export interface WatchIO {
+  /** One name for this watch, so two at once on the same storage run one after the other. */
+  id: string;
+  get(key: string): Promise<unknown>;
+  put(key: string, value: unknown): Promise<void>;
+  paused(): Promise<boolean>;
+  /** Latest webhook time: a number, null = none on record. Throws = could not read. */
+  lastHook(): number | null;
+  /** Times of app requests that failed (status 500+) at or after `since`. Throws = could not read. */
+  errorRows(since: number): { at: number; status: number }[];
+  /** When this version went live, or null when unknown. */
+  deployedAt(): number | null;
+  alert(a: WatchAlert): Promise<unknown>;
+}
+
+interface WatchedRule extends SilenceRuleInput {
+  key: string;
+  /** A pause stops it, so while paused it is never late. */
+  stoppable: boolean;
+}
+const HOOK = "GitHub webhook";
+export const WATCHED: readonly WatchedRule[] = [
+  { key: "intake", name: "daily intake", intervalMs: DAY_MS, graceMs: 6 * HOUR_MS, stoppable: true },
+  { key: "standup", name: "morning standup", intervalMs: DAY_MS, graceMs: 6 * HOUR_MS, stoppable: true },
+  { key: "numbers", name: "Sunday numbers", intervalMs: 7 * DAY_MS, graceMs: DAY_MS, stoppable: true },
+  // The monthly backup has its own alert (35 days, backupLate): it is not watched here.
+  { key: "hook", name: HOOK, intervalMs: 2 * DAY_MS, stoppable: false },
+];
+export const BURST_LIMIT = 5;
+export const FIRST_DAY_MS = DAY_MS;
+/** Right after a deploy the health check (src/health.ts) speaks for failed requests, so this one waits: one fault, one alarm. */
+export const DEPLOY_QUIET_MS = 20 * MINUTE_MS;
+
+/** A time that is there, absent (null: not on record) or unreadable (the word "bad"). */
+type Read = number | null | "bad";
+
+async function readTimes(io: WatchIO, now: number): Promise<Record<string, Read>> {
+  const out: Record<string, Read> = {};
+  const safe = async (key: string, f: () => Promise<Read> | Read) => { try { out[key] = await f(); } catch { out[key] = "bad"; } };
+  await safe("intake", async () => {
+    const v = (await io.get("lastRun")) as { at?: unknown; log?: unknown } | undefined;
+    if (v === undefined || v === null) return null;
+    if (typeof v !== "object" || typeof v.at !== "string") return "bad";
+    if (Array.isArray(v.log) && typeof v.log[0] === "string" && v.log[0].startsWith("skipped")) return null; // a paused day is not a run
+    const t = Date.parse(v.at);
+    return Number.isFinite(t) ? t : "bad";
+  });
+  await safe("standup", async () => {
+    const v = (await io.get("standup:last")) as { sent?: unknown; at?: unknown } | undefined;
+    if (v === undefined || v === null) return null;
+    if (typeof v !== "object" || Array.isArray(v)) return "bad";
+    if (v.sent !== true) return null; // claimed, not said
+    return typeof v.at === "number" && Number.isFinite(v.at) ? v.at : "bad";
+  });
+  await safe("numbers", async () => {
+    // The week's name is stored, not its time: the time is when the watch first saw that week named.
+    const week = await io.get("quality:week");
+    if (week === undefined || week === null) return null;
+    if (typeof week !== "string" || !week) return "bad";
+    const seen = (await io.get("silence:numbers")) as { week?: unknown; at?: unknown } | undefined;
+    if (seen && seen.week === week && typeof seen.at === "number" && Number.isFinite(seen.at)) return seen.at;
+    await io.put("silence:numbers", { week, at: now });
+    return now;
+  });
+  await safe("hook", () => io.lastHook());
+  return out;
+}
+
+const busy = new Set<string>();
+
+export interface WatchOutcome { ran: boolean; why?: string; alarms: SilenceAlarm[]; burst: BurstOutput | null }
+
+/** Run the silence checks once. Never throws. Alarms are marked in storage before they are said, so a restart cannot say one twice. */
+export async function silenceWatch(io: WatchIO, now: number): Promise<WatchOutcome> {
+  if (busy.has(io.id)) return { ran: false, why: "another watch is running", alarms: [], burst: null };
+  busy.add(io.id);
+  try {
+    return await silenceWatchOnce(io, now);
+  } catch (err) {
+    return { ran: false, why: `failed: ${String(err).slice(0, 100)}`, alarms: [], burst: null };
+  } finally {
+    busy.delete(io.id);
+  }
+}
+
+async function silenceWatchOnce(io: WatchIO, now: number): Promise<WatchOutcome> {
+  const prev = ((await io.get("silence:state")) ?? {}) as SilenceState;
+  const prevState = prev && typeof prev === "object" && !Array.isArray(prev) ? prev : {};
+  const paused = await io.paused();
+  let pausedAt = (await io.get("silence:pausedAt")) as number | undefined;
+  if (paused) { pausedAt = now; await io.put("silence:pausedAt", now); }
+
+  // The first day this watch exists rings nothing. Later deploys do not reset it: Harbor is deployed most days, so a day of
+  // quiet after each one would mean it never rings.
+  let since = (await io.get("silence:since")) as number | undefined;
+  if (typeof since !== "number" || !Number.isFinite(since)) { since = now; await io.put("silence:since", since); }
+  const dep = io.deployedAt();
+  const settling = now < since + FIRST_DAY_MS;
+  const burstQuiet = settling || (dep !== null && Number.isFinite(dep) && now >= dep && now < dep + DEPLOY_QUIET_MS);
+
+  const times = await readTimes(io, now);
+  const watched = WATCHED.filter((r) => !(paused && r.stoppable));
+  const unreadable = watched.filter((r) => times[r.key] === "bad").map((r) => r.name);
+  const rules = watched.filter((r) => times[r.key] !== "bad").map(({ key: _k, stoppable: _s, ...rule }) => rule);
+  const events: SilenceEvent[] = [];
+  for (const r of watched) {
+    const t = times[r.key];
+    if (typeof t === "number") events.push({ name: r.name, time: t });
+    // A pause stopped it: the clock starts again from the last time the watch saw the pause.
+    if (r.stoppable && typeof pausedAt === "number" && pausedAt <= now && !paused) events.push({ name: r.name, time: pausedAt });
+  }
+  const out = check(rules, events, now, prevState);
+  const alarms = settling ? [] : out.alarms;
+  if (out.status === "ok" && !settling) {
+    await io.put("silence:state", { ...prevState, ...out.state });
+    if (!paused && pausedAt !== undefined) await io.put("silence:pausedAt", undefined);
+  }
+
+  // Error rows health already keeps.
+  let burst: BurstOutput | null = null;
+  let burstBad = false;
+  try {
+    const rows = io.errorRows(now - BURST_WINDOW_MS);
+    burst = errorBurst(rows.map((r) => ({ name: "error", level: "error", error: `HTTP ${r.status}`, time: r.at })), now, BURST_LIMIT);
+    if (burst.alarm && !burstQuiet) {
+      const newest = Math.max(...rows.map((r) => r.at));
+      const told = (await io.get("silence:burst")) as number | undefined;
+      if (typeof told === "number" && told >= newest) burst = { ...burst, alarm: null }; // this burst was already said
+      else await io.put("silence:burst", newest);
+    } else if (burstQuiet) burst = { ...burst, alarm: null };
+  } catch { burstBad = true; }
+
+  await io.put("silence:last", {
+    at: now,
+    paused,
+    settling,
+    results: out.results.map((r) => ({ name: r.name, status: r.status })),
+    unreadable,
+    burst: burstBad ? "could not read" : burst?.status ?? "could not read",
+  } satisfies LastWatch);
+
+  for (const a of alarms) {
+    await io.alert(a.kind === "recovered"
+      ? { level: "normal", fyi: true, title: `${a.rule} is back`, body: "It ran again." }
+      : a.rule === HOOK ? { level: "normal", title: "No word from GitHub for two days", body: "Normal if nobody worked in that time. If somebody did, Harbor's GitHub webhook has stopped: look at its last deliveries on GitHub." }
+      : { level: "high", title: a.message.charAt(0).toUpperCase() + a.message.slice(1), body: a.kind === "reminder" ? "Still not seen after another day. Ask @LLD Agent status." : "It should have run and has not. Ask @LLD Agent status." }).catch(() => undefined);
+  }
+  if (burst?.alarm) await io.alert({ level: "high", title: "Harbor is failing requests", body: `${burst.alarm.count} failed in 10 minutes (${burst.alarm.mostCommon}).` }).catch(() => undefined);
+  return { ran: true, alarms, burst };
+}
+
+interface LastWatch { at: number; paused: boolean; settling: boolean; results: { name: string; status: RuleStatus }[]; unreadable: string[]; burst: string }
+
+/** The one line for "@LLD Agent status". */
+export function silenceLine(last: unknown): string {
+  const l = last as Partial<LastWatch> | null | undefined;
+  if (!l || typeof l !== "object" || !Array.isArray(l.results)) return "Silence watch: not checked yet.";
+  const names = (s: RuleStatus) => l.results!.filter((r) => r.status === s).map((r) => r.name);
+  const late = [...names("late"), ...names("silent")], never = names("never seen");
+  const parts: string[] = [];
+  if (late.length) parts.push(`late: ${late.join(", ")}`);
+  if (never.length) parts.push(`not seen yet: ${never.join(", ")}`);
+  if (Array.isArray(l.unreadable) && l.unreadable.length) parts.push(`could not read: ${l.unreadable.join(", ")}`);
+  if (l.paused) parts.push("paused, so what a pause stops is not watched");
+  if (l.burst === "could not read") parts.push("errors could not be read");
+  if (!parts.length) parts.push(`all on time (${l.results.length})`);
+  return `Silence watch: ${parts.join("; ")}.`;
+}

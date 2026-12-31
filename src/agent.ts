@@ -93,6 +93,11 @@ export function command(body: string, selfName = ""): "pause" | "resume" | "stat
   return text === "pause" || text === "resume" || text === "status" ? text : null;
 }
 
+/** "@LLD Agent waiting" (runway 134, part 2): why each waiting build waits. Only reads, so an agent may ask too. */
+export function waitingCommand(body: string, selfName = ""): boolean {
+  return /^(?:why )?waiting[.!?]?$/i.test(withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "));
+}
+
 /** "@LLD Agent target 1a2b3c4d…9f8e7d harbor-edge" → a repo command. IDs keep their "…". */
 /** Run one command per ID, in order, and answer with one line each. */
 async function eachId(ids: string[], run: (id: string) => Promise<string>): Promise<string> {
@@ -507,6 +512,7 @@ export class AgentBrain extends DurableObject<Env> {
       }
       const ea = everyappCommand(inv.trigger.body, selfName);
       if (ea) return void (await say(ea));
+      if (waitingCommand(inv.trigger.body, selfName)) return void (await say((await intake.waitingNow()).text));
       const cmd = command(inv.trigger.body, selfName);
       if (cmd) {
         await this.loadNames();
