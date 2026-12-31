@@ -741,7 +741,7 @@ describe("the installed app (runway 296)", () => {
 });
 
 // Runway 297: the harbor picture says only what the numbers say.
-import { heroWords, horizon, needsYou, sceneState, tideView, waterline } from "../harbor-app/scene.js";
+import { dawn, heroWords, horizon, needsYou, sceneState, skyColour, tideView, waterline } from "../harbor-app/scene.js";
 
 describe("the harbor at the top of the Bridge (runway 297)", () => {
   const d = (x = {}) => ({ queue: { cards: 0, specs: 0 }, builds: { failed: 0, blocked: 0 }, building: [], ...x });
@@ -769,6 +769,14 @@ describe("the harbor at the top of the Bridge (runway 297)", () => {
   test("the horizon has a light for every minute of the day, with no jump at midnight", () => {
     for (let h = 0; h < 24; h += 0.25) for (const v of horizon(h)) assert.ok(v >= 0 && v <= 0.7, `${h}`);
     assert.deepEqual(horizon(0), horizon(23.999).map((v) => Math.round(v * 1e6) / 1e6));
+  });
+  test("the sky's colour follows progress, and an unknown progress claims nothing", () => {
+    const far = (a, b) => Math.hypot(...a.map((v, k) => v - b[k]));
+    for (let p = 0; p <= 1; p += 0.01) for (const v of dawn(p)) assert.ok(v >= 0 && v <= 1, `${p}`);
+    for (let p = 0; p < 0.96; p += 0.05) assert.ok(far(dawn(p), dawn(p + 0.05)) > 0.03, `five per cent must show at ${p}`);
+    assert.deepEqual(dawn(7), dawn(1)); assert.deepEqual(dawn(NaN), dawn(0));
+    assert.ok(far(skyColour(0.5, 0), skyColour(0.5, 12)) < far(skyColour(0.25, 12), skyColour(0.75, 12)), "the clock must not hide the progress");
+    assert.deepEqual(skyColour(null, 9), horizon(9));
   });
   test("it rests, stops off screen, and is hidden from screen readers because the words say it", () => {
     const js = readFileSync(new URL("../harbor-app/scene.js", import.meta.url), "utf8"), html = readFileSync(new URL("../harbor-app/index.html", import.meta.url), "utf8");

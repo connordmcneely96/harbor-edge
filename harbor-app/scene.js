@@ -1,5 +1,6 @@
 // The harbor at the top of the Bridge (runway 297 / 649O). It is a picture of real state, not decoration:
-//   water level = how much of the Harbor MVP is built · the beacon is lit = something needs you · a boat = a build under way.
+//   water level, the colour of the sky and the paint on the boats = how much of the Harbor MVP is built (night at 0%, sunrise
+//   at 100%) · the beacon is lit = something needs you · a boat = a build under way.
 // Every fact it shows is also written in words beside it. One WebGL drawing, no library. It settles to stillness after a
 // short while, stops when it is off screen, and draws a single still picture when motion is turned down.
 
@@ -49,7 +50,7 @@ export function heroWords(d) {
 
 const VERT = "attribute vec2 a;void main(){gl_Position=vec4(a,0.,1.);}";
 const FRAG = `precision highp float;
-uniform vec2 S;uniform float T,W,L,B,R,G;uniform vec3 H;
+uniform vec2 S;uniform float T,W,L,B,R,G,P;uniform vec3 H;
 float h1(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
 float ns(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(h1(i),h1(i+vec2(1,0)),f.x),mix(h1(i+vec2(0,1)),h1(i+vec2(1,1)),f.x),f.y);}
 float bx(vec2 p,vec2 c,vec2 b,float r){vec2 d=abs(p-c)-b+r;return length(max(d,0.))+min(max(d.x,d.y),0.)-r;}
@@ -58,7 +59,7 @@ const float K=2.7,X=22.,Y=34.;
 vec3 boat(vec3 c,vec2 p,float x,float s){
   vec2 q=(p-vec2(x,W+sin(T*.9+x)*1.2))/s;
   float hull=max(max(abs(q.x-.5)-15.-q.y*.55,q.y-8.),-q.y-3.),cab=bx(q,vec2(-3.,11.),vec2(5.,4.),1.),mast=bx(q,vec2(5.,16.),vec2(.7,10.),.3);
-  c=mix(c,vec3(.075,.13,.17),on(min(min(hull,cab),mast)*s));
+  c=mix(c,vec3(.075,.13,.17),on(min(cab,mast)*s));c=mix(c,mix(vec3(.075,.13,.17),vec3(.86,.38,.22),P),on(hull*s));c=mix(c,vec3(.93,.95,.92),P*on(max(hull,abs(q.y-6.2)-.9)*s));
   c=mix(c,vec3(1.,.83,.45),on(bx(q,vec2(-3.,11.5),vec2(2.8,1.3),.3)*s));
   float l=length(q-vec2(5.,27.));return c+vec3(1.,.5,.3)*(on((l-1.3)*s)+.35*exp(-l*l*.02));
 }
@@ -103,8 +104,21 @@ export function horizon(hour) {
   const i = stops.findIndex(([h]) => h > hour), [h0, a] = stops[i - 1], [h1, b] = stops[i], t = (hour - h0) / (h1 - h0);
   return a.map((v, k) => v + (b[k] - v) * t);
 }
-/** Waterline height in px: from the foot of the piers to just under the lamp. */
-export const waterline = (tide) => 56 + 32 * Math.min(1, Math.max(0, tide ?? 0));
+/** The colour the MVP has earned: deep night, teal, violet, coral, gold sunrise. */
+export function dawn(built) {
+  const p = Math.min(1, Math.max(0, Number.isFinite(built) ? built : 0));
+  const stops = [[0, [0.07, 0.15, 0.25]], [0.25, [0.08, 0.32, 0.36]], [0.5, [0.4, 0.24, 0.46]], [0.75, [0.76, 0.35, 0.27]], [1, [0.92, 0.66, 0.3]]];
+  const i = Math.max(1, stops.findIndex(([at]) => at >= p)), [p0, a] = stops[i - 1], [p1, b] = stops[i], t = (p - p0) / (p1 - p0);
+  return a.map((v, k) => v + (b[k] - v) * t);
+}
+/** What is drawn: progress picks the colour, the clock only how bright it is. Not known: the clock alone, so nothing is claimed. */
+export function skyColour(built, hour) {
+  if (built == null || !Number.isFinite(built)) return horizon(hour);
+  const light = 0.88 - 0.12 * Math.cos((hour / 24) * 2 * Math.PI);
+  return dawn(built).map((v) => v * light);
+}
+/** Waterline height in px: from low on the piers to just under the lamp. */
+export const waterline = (tide) => 40 + 48 * Math.min(1, Math.max(0, tide ?? 0));
 
 const LIVE_MS = 20_000; // then it eases to a stop, to spare the battery
 export function createScene(canvas, { still = false } = {}) {
@@ -118,14 +132,15 @@ export function createScene(canvas, { still = false } = {}) {
   gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
   const a = gl.getAttribLocation(prog, "a"); gl.enableVertexAttribArray(a); gl.vertexAttribPointer(a, 2, gl.FLOAT, false, 0, 0);
-  const u = Object.fromEntries(["S", "T", "W", "L", "B", "R", "G", "H"].map((n) => [n, gl.getUniformLocation(prog, n)]));
-  let want = { tide: 0, lit: 0, boats: 0 }, now = { tide: 0, lit: 0 }, first = true, clock = 0, last = 0, woke = performance.now(), seen = true, raf = 0, lost = false;
+  const u = Object.fromEntries(["S", "T", "W", "L", "B", "R", "G", "H", "P"].map((n) => [n, gl.getUniformLocation(prog, n)]));
+  let want = { tide: 0, lit: 0, boats: 0, known: false }, now = { tide: 0, lit: 0 }, first = true, clock = 0, last = 0, woke = performance.now(), seen = true, raf = 0, lost = false;
   const size = () => { const r = Math.min(devicePixelRatio || 1, 1.5), w = canvas.clientWidth, h = canvas.clientHeight; const W = Math.round(w * r), H = Math.round(h * r); if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; } gl.viewport(0, 0, W, H); return [w, h, r]; };
   function draw() {
     const [w, h, r] = size(); if (!w || lost) return;
     const d = new Date(), hour = d.getHours() + d.getMinutes() / 60;
     gl.uniform2f(u.S, w, h); gl.uniform1f(u.R, r); gl.uniform1f(u.T, clock + 40); gl.uniform1f(u.W, waterline(now.tide)); gl.uniform1f(u.L, now.lit); gl.uniform1f(u.B, want.boats);
-    gl.uniform1f(u.G, hour < 6 || hour > 18.5 ? 1 : 0); gl.uniform3fv(u.H, horizon(hour));
+    gl.uniform1f(u.G, (hour < 6 || hour > 18.5 ? 1 : 0) * (want.known ? 1 - now.tide * 0.8 : 1)); gl.uniform1f(u.P, want.known ? now.tide : 0);
+    gl.uniform3fv(u.H, skyColour(want.known ? now.tide : null, hour));
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
   function frame(t) {
@@ -149,7 +164,7 @@ export function createScene(canvas, { still = false } = {}) {
   document.addEventListener("visibilitychange", () => { if (!document.hidden) wake(); });
   canvas.addEventListener("webglcontextlost", () => { lost = true; canvas.hidden = true; });
   return {
-    set(s) { const next = { tide: s.tide ?? 0, lit: s.lit ? 1 : 0, boats: s.boats }; if (first || still) now = { tide: next.tide, lit: next.lit }; const same = !first && JSON.stringify(next) === JSON.stringify(want); want = next; first = false; if (!same) wake(); },
+    set(s) { const next = { tide: s.tide ?? 0, lit: s.lit ? 1 : 0, boats: s.boats, known: s.tide != null }; if (first || still) now = { tide: next.tide, lit: next.lit }; const same = !first && JSON.stringify(next) === JSON.stringify(want); want = next; first = false; if (!same) wake(); },
     wake,
   };
 }
