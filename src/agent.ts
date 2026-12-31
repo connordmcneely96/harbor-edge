@@ -28,6 +28,7 @@
  * team threads are private, so they never go to Gemini's free tier (632B). The
  * reply counts against the agent's weekly cap (AGENT_WEEKLY_USD).
  */
+import { PLAN_NOT_ON_RECORD, usageIntent } from "./usage-week";
 import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
 import type { Env } from "./worker";
@@ -527,6 +528,8 @@ export class AgentBrain extends DurableObject<Env> {
       const qz = action === "chat" ? quizIntent(inv.trigger.body, selfName) : null;
       if (qz) await this.loadNames(); // who is an agent must be known before anything is stored
       if (qz) return void (await say(await intake.quizReply(qz, { id: inv.trigger.authorId, agent: this.agents.has(inv.trigger.authorId), admin: this.mayResume(inv.trigger.authorId, this.names.get(inv.trigger.authorId) ?? "someone") }, spaceId, inv.id)));
+      const ug = action === "chat" ? usageIntent(withoutSelf(inv.trigger.body, selfName)) : null; // runway 76: counts only, never a percent of a plan
+      if (ug) return void (await say(ug === "plan" ? PLAN_NOT_ON_RECORD : await intake.usageReply()));
       if (action === "chat" && boxIntent(inv.trigger.body, selfName)) return void (await say(await intake.boxCheck().catch(() => "📦 Box check: could not read the workflow.")));
       // Runway 89: "trust <agent> <1-4>". Before the rest, and it refuses an agent itself, on record.
       if (action === "chat") {
