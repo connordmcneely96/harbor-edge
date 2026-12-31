@@ -151,16 +151,16 @@ describe("the Bridge with the tide part (runway 32)", () => {
   }
   test("a merged live pull request becomes a flag with its proof; no new calls; a fix too; private titles are not used", async () => {
     const { b, sql, calls } = brain();
-    sql.exec("INSERT INTO pulls (repo, pr, item_id, url, state, updated_at) VALUES ('o/r', 7, 'secret-card', 'https://github.com/o/r/pull/7', 'merged', ?)", NOW - H);
-    sql.exec("INSERT INTO pulls (repo, pr, item_id, url, state, updated_at) VALUES ('o/r', 8, 'x', 'https://github.com/o/r/pull/8', 'open', ?)", NOW - H);
+    sql.exec("INSERT INTO pulls (repo, pr, item_id, url, state, updated_at) VALUES ('o/harbor-edge', 7, 'secret-card', 'https://github.com/o/harbor-edge/pull/7', 'merged', ?)", NOW - H);
+    sql.exec("INSERT INTO pulls (repo, pr, item_id, url, state, updated_at) VALUES ('o/harbor-edge', 8, 'x', 'https://github.com/o/r/pull/8', 'open', ?)", NOW - H);
     const d = (await b.bridge()).tide as ReturnType<typeof tideReport>;
     assert.equal(calls(), 0);
-    assert.deepEqual(d.flags!.map((x) => x.proof), ["https://github.com/o/r/pull/7"]); assert.equal(d.tide!.state, "known");
+    assert.deepEqual(d.flags!.map((x) => x.proof), ["https://github.com/o/harbor-edge/pull/7"]); assert.equal(d.tide!.state, "known");
     assert.equal(d.voyages, null); // list not held: not known, not an empty list
     assert.doesNotMatch(JSON.stringify(d), /secret-card/);
   });
   test("a restart in the middle changes nothing: the same facts give the same part", async () => {
-    const mk = () => { const { b, sql } = brain(); sql.exec("INSERT INTO pulls (repo, pr, item_id, url, state, updated_at) VALUES ('o/r', 7, 'c', 'https://github.com/o/r/pull/7', 'merged', ?)", NOW - H); return b; };
+    const mk = () => { const { b, sql } = brain(); sql.exec("INSERT INTO pulls (repo, pr, item_id, url, state, updated_at) VALUES ('o/harbor-edge', 7, 'c', 'https://github.com/o/harbor-edge/pull/7', 'merged', ?)", NOW - H); return b; };
     assert.deepEqual((await mk().bridge()).tide, (await mk().bridge()).tide);
   });
   test("when the tide part throws, the Bridge still loads", async () => {
@@ -168,5 +168,13 @@ describe("the Bridge with the tide part (runway 32)", () => {
     sql.exec("DROP TABLE fixes"); // only the tide part reads it
     const d = await b.bridge();
     assert.equal(d.tide, null); assert.ok(d.queue); assert.ok(d.builds);
+  });
+  test("review: only Harbor's own merges count as live; a real title wins; a fix that never merged is no result", async () => {
+    const { b, sql } = brain();
+    b.ghSnapshot = { merges: { "o/harbor-edge": [{ pr: 7, url: "https://github.com/o/harbor-edge/pull/7", at: NOW - H, title: "Real title" }], "o/other": [{ pr: 9, url: "https://github.com/o/other/pull/9", at: NOW - H, title: "Elsewhere" }] }, access: {} };
+    sql.exec("INSERT INTO pulls (repo, pr, item_id, url, state, updated_at) VALUES ('o/harbor-edge', 7, 'c', 'https://github.com/o/harbor-edge/pull/7', 'merged', ?)", NOW - H);
+    sql.exec("INSERT INTO fixes (repo, pr, sha, at, who, member, n, told) VALUES ('o/harbor-edge', 50, 's', ?, 'w', 'm', 1, 0)", NOW - H);
+    const d = (await b.bridge()).tide as ReturnType<typeof tideReport>;
+    assert.deepEqual(d.flags!.map((x) => x.title), ["Real title"]);
   });
 });

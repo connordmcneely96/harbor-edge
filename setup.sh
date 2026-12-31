@@ -14684,16 +14684,17 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   /** Runway 32: the Bridge's tide part, from what Harbor already holds. Null when it cannot be made; the Bridge never waits on it failing. */
   private async tidePart(): Promise<TideReport | null> {
     try {
-      const sql = this.ctx.storage.sql, live = Date.parse(this.env.CF_VERSION_METADATA?.timestamp ?? ""), facts: Fact[] = [], seen = new Set<string>();
+      const sql = this.ctx.storage.sql, up = Date.parse(this.env.CF_VERSION_METADATA?.timestamp ?? ""), facts: Fact[] = [], seen = new Set<string>();
       const pr = (repo: string, n: number, url: string, at: number, title?: string) => {
         const id = `${repo.toLowerCase()}#${n}`;
         if (seen.has(id) || !Number.isFinite(at) || at <= 0) return;
         seen.add(id);
-        facts.push({ id, kind: Number.isFinite(live) && at <= live ? "live" : "merged", at, proof: url, title: title || `Pull request #${n} in ${repo.split("/")[1] ?? repo}` });
+        facts.push({ id, kind: /\/harbor-edge$/i.test(repo) && Number.isFinite(up) && at <= up ? "live" : "merged", at, proof: url, title: title || `Pull request #${n} in ${repo.split("/")[1] ?? repo}` });
       };
-      for (const r of sql.exec("SELECT repo, pr, url, updated_at FROM pulls WHERE state = 'merged'").toArray()) pr(String(r.repo), Number(r.pr), String(r.url), Number(r.updated_at));
+      // Harbor's own deploy time says what is live here and nothing about other repos. Titles first: the pull records hold none.
       for (const [repo, list] of Object.entries(this.ghSnapshot.merges)) for (const m of list) pr(repo, m.pr, m.url, m.at, m.title);
-      for (const r of sql.exec("SELECT repo, pr, at FROM fixes").toArray()) if (/^[\w.-]+\/[\w.-]+$/.test(String(r.repo))) facts.push({ id: `fix:${r.repo}#${r.pr}`, kind: "fixed", at: Number(r.at), proof: `https://github.com/${r.repo}/pull/${r.pr}`, title: `Fix on pull request #${r.pr}` });
+      for (const r of sql.exec("SELECT repo, pr, url, updated_at FROM pulls WHERE state = 'merged' AND updated_at > ? ORDER BY updated_at DESC LIMIT 300", Date.now() - 60 * 86_400_000).toArray()) pr(String(r.repo), Number(r.pr), String(r.url), Number(r.updated_at));
+      for (const r of sql.exec("SELECT repo, pr, at FROM fixes WHERE told = 1").toArray()) if (seen.has(`${String(r.repo).toLowerCase()}#${r.pr}`) && /^[\w.-]+\/[\w.-]+$/.test(String(r.repo))) facts.push({ id: `fix:${r.repo}#${r.pr}`, kind: "fixed", at: Number(r.at), proof: `https://github.com/${r.repo}/pull/${r.pr}`, title: `Fix on pull request #${r.pr}` });
       // The sprint list is read only when it is already held and fresh: this part never makes a call to GitHub. Otherwise voyages are "not known" (null).
       let sprints: unknown = null;
       if (this.sprintFile && Date.now() - this.sprintFile.at < SPRINT_LIST_TTL) {
