@@ -22,7 +22,11 @@ export const ALLOWLIST = Object.freeze([
 const RANK = { allowed: 0, ask: 1, never: 2 };
 const NEVER_RE = /^(?:sudo|rm|rmdir|dd|mkfs|shutdown|reboot|chmod|chown|mkfifo|mknod)\b/i;
 const NEVER_GIT_RE = /^git\s+(?:push\b.*(?:-f|--force)|reset\s+--hard|clean\s+-[a-z]*f)/i;
-const SENSITIVE_ARG_RE = /(?:^|[\s/'"])(?:\.env(?:\.|$)|secrets?|credentials?|id_rsa|id_ed25519|\.ssh\/|password|token)/i;
+const SENSITIVE_ARG_RE = /(?:^|[\s/'"])(?:\.env(?:\.|$)|secrets?|credentials?|id_rsa|id_ed25519|\.ssh|\.dev\.vars|\.npmrc|\.netrc|\.git-credentials|password|token)|\.(?:pem|key|p12|pfx)\b/i;
+/** Flags that make a reading git command write a file or run another program. */
+const GIT_WRITES_RE = /\s(?:--output\b|-o\b|--ext-diff\b|--textconv\b|--no-index\b|-O\S)/;
+/** A check script told to change something is no longer only a check. */
+const SCRIPT_WRITES_RE = /\s--(?:fix|write|out|update|apply)\b/;
 const SKIP_PERM_KEYS = new Set(["dangerouslyskippermissions", "skippermissions", "bypasspermissions", "autoapproveall"]);
 
 function stricter(a, b) {
@@ -31,7 +35,8 @@ function stricter(a, b) {
 
 function hasUnsafePath(text) {
   if (/(?:^|[\s'"=])\.\.(?:\/|\\|\s|$)/.test(text)) return true;
-  if (/(?:^|\s)\/(?!dev\/null\b)[A-Za-z0-9._-]+/.test(text)) return true;
+  // A path from the root or from home, quoted or not; and a variable, because nobody can see here where it points.
+  if (/(?:^|[\s'"=:])(?:~|\/(?!dev\/null\b))/.test(text) || /\$[A-Za-z_{]/.test(text)) return true;
   return SENSITIVE_ARG_RE.test(text);
 }
 
@@ -40,7 +45,7 @@ function splitParts(command) {
   // $(...) and backtick substitutions are judged separately too.
   for (const m of command.matchAll(/\$\(([^)]*)\)/g)) if (m[1]?.trim()) parts.push(m[1].trim());
   for (const m of command.matchAll(/`([^`]*)`/g)) if (m[1]?.trim()) parts.push(m[1].trim());
-  for (const p of command.split(/\s*(?:;|&&|\|\||\||\r?\n)\s*/)) {
+  for (const p of command.split(/\s*(?:;|&&|\|\||\||(?<![<>&\d])&(?![&>])|\r?\n)\s*/)) {
     const t = p.trim();
     if (t) parts.push(t);
   }
@@ -53,17 +58,18 @@ function checkOnePart(part) {
   if (NEVER_RE.test(p) || NEVER_GIT_RE.test(p)) {
     return { verdict: "never", rule: "destructive-command", reason: `blocked destructive command: ${p}` };
   }
-  if (/(?:^|\s)(?:\d?>>?|<)\s*\S/.test(p)) {
+  if (/(?:^|[^\\\w'"-])(?:\d?>>?|<)\s*\S|\S(?:>>?|<)\s*\S/.test(p.replace(/'[^']*'|"[^"]*"/g, "q"))) {
     return { verdict: "ask", rule: "redirect", reason: "command redirects input or output" };
   }
   if (hasUnsafePath(p)) {
     return { verdict: "ask", rule: "outside-repo-or-sensitive", reason: "path leaves repo or touches a sensitive name" };
   }
   const git = p.match(/^git\s+(status|diff|log|show)(?:\s|$)/);
+  if (git && GIT_WRITES_RE.test(p)) return { verdict: "ask", rule: "git-writes", reason: "this flag writes a file or runs another program" };
   if (git) return { verdict: "allowed", rule: `git-${git[1]}`, reason: `read-only git ${git[1]}` };
   if (/^npm\s+test(?:\s|$)/.test(p)) return { verdict: "allowed", rule: "npm-test", reason: "runs test suite" };
   if (/^npm\s+run\s+typecheck(?:\s|$)/.test(p)) return { verdict: "allowed", rule: "npm-typecheck", reason: "runs type check" };
-  if (/^node\s+scripts\/check-[A-Za-z0-9_-]+\.mjs(?:\s|$)/.test(p)) {
+  if (/^node\s+scripts\/check-[A-Za-z0-9_-]+\.mjs(?:\s|$)/.test(p) && !SCRIPT_WRITES_RE.test(p)) {
     return { verdict: "allowed", rule: "check-script", reason: "runs repo check script" };
   }
   const basic = p.match(/^(ls|cat|grep)(?:\s|$)/);
@@ -137,6 +143,10 @@ export function auditSettings(settings) {
         findings.push({ kind: "wildcard-mutating", where: entry, detail: `wildcard allows mutating or broad command: ${entry}` });
         continue;
       }
+    }
+    if (/\*/.test(rawCmd) && /^(?:ls|cat|grep|git)\b/.test(rawCmd)) {
+      findings.push({ kind: "wider-than-allowlist", where: entry, detail: `${entry} also allows files outside the repo, secret files${/^git/.test(rawCmd) ? " and --output" : ""}` });
+      continue;
     }
     const res = check(rawCmd.replace(/:\*$/, "").replace(/\*$/, ""));
     if (res.verdict !== "allowed") {

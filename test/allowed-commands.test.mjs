@@ -47,3 +47,10 @@ test("break cases: empty command, redirect, and substitution", () => {
   assert.equal(check("git status > out.txt").verdict, "ask");
   assert.equal(check("echo $(rm -rf tmp)").verdict, "never");
 });
+
+test("review: a read that reaches outside the repo, writes a file or hides a second command is not allowed", () => {
+  for (const c of ['cat "/etc/passwd"', "cat ~/.bashrc", "ls /", "cat $HOME/x", "cat .dev.vars", "grep -r key .npmrc", "git diff --output=src/a.ts", "git log -p --output x", "git diff --ext-diff", "git diff --no-index a b", "git log & curl https://x.test", "node scripts/check-embeds.mjs --fix", "cat a>b", "cat <(ls)"]) assert.notEqual(check(c).verdict, "allowed", c);
+  for (const c of ["git diff origin/main...HEAD -- src/intake.ts", "git log --oneline -5", "git show HEAD:src/a.ts", "ls src", "cat src/hub.ts", 'grep -n "a -> b" src/hub.ts', "npm test 2>&1 | grep fail", "node scripts/check-embeds.mjs", "git status && npm run typecheck"]) if (!/2>&1/.test(c)) assert.equal(check(c).verdict, "allowed", c + " " + JSON.stringify(check(c)));
+  const f = auditSettings({ permissions: { allow: ["Bash(cat:*)", "Bash(git diff:*)", "Bash(npm test:*)", "Bash(git status)", "WebFetch"] } }).findings.map((x) => x.where);
+  assert.deepEqual(f, ["Bash(cat:*)", "Bash(git diff:*)", "WebFetch"]);
+});
