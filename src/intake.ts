@@ -120,6 +120,7 @@ import { HOLD_BUTTONS, decideByVote, gateOutside, getHold, listHolds, heldNotice
 import { heldLineToday, heldMailLine, mailRef, markRead as markMailRead, pendingCards, processMail, rulesFrom as mailRules, type Mail } from "./mail-gate";
 import { saveAndCheck, sameMeaning, sayResult } from "./read-back";
 import { changeMap, readMap, sprintHistory, type Kv, type SprintMap } from "./state-writes"; // runway 165, part 2
+import { dropReceipt, ensureDocReceipts, listReceipts, recordChange, undo as undoReceipt } from "./doc-receipt";
 import { dropOne, ensureResends, keep, keepFailed, listSetAside, noticeTick, sendOne, tick as resendTick, tryAgain, watchSend, type Place, type Seen } from "./dead-letter";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet, ROUNDUP_HOUR, roundup } from "./later";
 import { costsOf, qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
@@ -1751,7 +1752,7 @@ export class IntakeBrain extends DurableObject<Env> {
     if (!path) return;
     const props: Record<string, string> = { status };
     for (const [k, v] of Object.entries(extra)) props[k] = k === "spec" ? yamlLink(v) : yamlString(v);
-    await this.putFile(this.knowledgeRepo(), path, (prev) => (prev ? setProps(prev, props) : ""), `Garden: ${path.split("/").pop()} → ${status}`)
+    await this.putFile(this.knowledgeRepo(), path, (prev) => (prev ? setProps(prev, props) : ""), `Garden: ${path.split("/").pop()} → ${status}`, { by: "Harbor (card moved on)", approvedBy: String(this.ctx.storage.sql.exec("SELECT approved_by FROM items WHERE id = ?", itemId).toArray()[0]?.approved_by ?? "") })
       .catch((err) => console.error(JSON.stringify({ msg: "garden update failed", error: String(err).slice(0, 200) })));
   }
 
@@ -6363,7 +6364,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     return text ? JSON.parse(text) : {};
   }
 
-  private async putFile(repo: string, path: string, update: (prev: string | null) => string, message: string): Promise<void> {
+  private async putFile(repo: string, path: string, update: (prev: string | null) => string, message: string, receipt?: { by: string; approvedBy: string }): Promise<void> {
     let prev: string | null = null;
     let sha: string | undefined;
     try {
@@ -6375,7 +6376,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     }
     const next = update(prev);
     if (prev !== null && next === prev) return; // nothing changed: no empty commit (the main guard would flag it)
-    await this.gh("PUT", `/repos/${repo}/contents/${path}`, { message, content: b64(next), ...(sha ? { sha } : {}) });
+    const kept = receipt && prev !== null ? await this.keepReceipt(`${repo}:${path}`, prev, next, receipt) : 0; // runway 194: no receipt, no change
+    try { await this.gh("PUT", `/repos/${repo}/contents/${path}`, { message, content: b64(next), ...(sha ? { sha } : {}) }); } catch (err) { if (kept) dropReceipt(this.ctx.storage.sql, kept); throw err; }
   }
 
   /** Runway 209: who routes a kind the table does not know. One call, inside the spend cap and the breaker; a failure is "a person decides". */
@@ -6773,6 +6775,27 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   }
   /** Night watch: the weekly card. Awaited by watch() with its own catch, so it never stops the rest. */
   async complaintsWeekly(): Promise<void> { await runWeekly(this.complaintsIO()); }
+  // ── a receipt and a way back for a kept page (runway 194, part 2) ─────────────────────────────────────────────────
+  /** 0 = the receipt could not be kept: the change is not made. The table is made on first use. */
+  private async keepReceipt(page: string, before: string, after: string, who: { by: string; approvedBy: string }): Promise<number> {
+    const sql = this.ctx.storage.sql;
+    try { ensureDocReceipts(sql); } catch { throw new Error("The receipt could not be kept. Nothing was changed."); }
+    const r = await recordChange(sql, { page, spaceId: null, private: false, ...who, before, after }, Date.now());
+    if (!r.ok) throw new Error(r.reason);
+    return r.id;
+  }
+  /** `@LLD Agent receipts` / `undo <n>`. Never throws. */
+  async docReceipts(c: { op: "list" } | { op: "undo"; id: number | null }, person: boolean, who: string, spaceId: string): Promise<string> {
+    try {
+      const sql = this.ctx.storage.sql; ensureDocReceipts(sql);
+      if (c.op === "list") return listReceipts(sql, spaceId, Date.now());
+      const split = (page: string) => ({ repo: page.slice(0, page.indexOf(":")), path: page.slice(page.indexOf(":") + 1) });
+      return await undoReceipt(sql, c.id, { who, person, spaceId, now: Date.now(),
+        read: async (page) => { const { repo, path } = split(page); try { return fromB64(((await this.gh("GET", `/repos/${repo}/contents/${path}`)) as { content: string }).content); } catch (err) { if (String(err).includes("→ 404")) return null; throw err; } },
+        write: async (page, text) => { const { repo, path } = split(page); await this.putFile(repo, path, () => text, `Undo: ${path.split("/").pop()} put back by ${who}`); } });
+    } catch { return "Could not read the receipts. That is not the same as none on record."; }
+  }
+
   /** Runway 205, part 2: an agent's progress note or review form in a thread (src/progress-note.ts). Keeps it; never replies; never throws. */
   private async hearProgress(r: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string; createdAt?: number }): Promise<void> {
     try {
