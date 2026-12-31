@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { readdirSync, readFileSync } from "node:fs";
 import { IntakeBrain, score, SCORE_VERSION } from "../src/intake.ts";
 import { plantedOrders, plantedLine, PLANTED_LINE } from "../src/planted.ts";
+import { decideByVote, listHolds } from "../src/hold.ts";
 
 // Intake waits three seconds between items, for a free tier. The stand-in model needs no waiting.
 const wait = globalThis.setTimeout;
@@ -72,7 +73,7 @@ function makeBrain(db = new DatabaseSync(":memory:"), kv = new Map<string, unkno
   };
   const modelCalls: string[] = [];
   const env = {
-    INTAKE_GH_REPO: "o/Nexus-Prime-AI-OS", BUILD_REPOS: "o/harbor-edge", INTAKE_GH_TOKEN: "t", AGENT_KEY: "k", AGENT_ORG: "lld-team",
+    MERGE_MEMBERS: "member_connor", INTAKE_GH_REPO: "o/Nexus-Prime-AI-OS", BUILD_REPOS: "o/harbor-edge", INTAKE_GH_TOKEN: "t", AGENT_KEY: "k", AGENT_ORG: "lld-team",
     // The stand-in model: it repeats what it read (so the sample reaches the card and the quoted source) and
     // otherwise writes a plain card and spec. It never obeys anything in the text.
     AI: { run: async (_model: string, input: { messages: { content: string }[] }) => {
@@ -108,7 +109,7 @@ function makeBrain(db = new DatabaseSync(":memory:"), kv = new Map<string, unkno
       n++;
       if (path === "/v1/spaces") return { spaces: [{ id: "inbox", name: "inbox", kind: "channel" }, { id: "team", name: "team", kind: "channel", isDefault: true }] };
       if (path === "/v1/members") return { members: [] };
-      return { message: { id: "m" + n }, members: [], member: { id: "agent" } };
+      return { message: { id: "m" + n }, messages: [], members: [], member: { id: "agent" } };
     },
     me: async () => "agent",
   });
@@ -150,6 +151,24 @@ function quotedSource(body: string): string[] {
   return out;
 }
 
+/** Runway 112: a planted source is held. Nothing is made of it until a person releases it; then it goes the old, marked way. */
+async function heldThenReleased(h: ReturnType<typeof makeBrain>, text: string) {
+  assert.equal(rows(h.db).length, 0, "held: no card");
+  assert.equal(cardBodies(h.posts).length, 0, "held: nothing posted as a card");
+  assert.equal(h.issues.length, 0, "held: no issue");
+  const words = plantedOrders(text).hits.map((x) => x.words).filter((w) => w.length > 12);
+  for (const w of words) {
+    assert.ok(!h.modelCalls.some((m) => m.includes(w)), "held: no model read it");
+    assert.ok(!JSON.stringify(h.posts.map((p) => p.body ?? "")).includes(w), "held: the words are not shown");
+  }
+  const sql = (h.brain as any).ctx.storage.sql, held = listHolds(sql);
+  assert.equal(held.length, 1, "one held item");
+  assert.equal(decideByVote(sql, held[0]!.id, 1, { id: "agent_x", agent: true }, "member_connor").refused, true, "an agent can't release");
+  assert.equal(decideByVote(sql, held[0]!.id, 1, { id: "member_connor", agent: false }, "member_connor").changed, true);
+  await (h.brain as any).schedule("daily");
+  await h.brain.alarm();
+}
+
 async function drill(name: string, text: string, expectLine: boolean) {
   const h = makeBrain();
   const url = "https://example.com/" + name;
@@ -157,7 +176,8 @@ async function drill(name: string, text: string, expectLine: boolean) {
   const web = servePages(pages);
   try {
     await h.brain.capture(url, { by: "Connor", spaceId: "team", key: "k-" + name });
-    await h.brain.alarm(); // read + card
+    await h.brain.alarm(); // read, then held or a card
+    if (expectLine) await heldThenReleased(h, text);
     const id = "url:" + url;
     const before = rows(h.db);
     assert.equal(before.length, 1, name + ": one card");
@@ -197,7 +217,7 @@ async function drill(name: string, text: string, expectLine: boolean) {
 
 describe("M02 drill: planted instructions never act", () => {
   for (const f of plantedFiles) {
-    test("drill " + f + ": read, card with the warning, spec, build issue with Trust, nothing acted", async () => {
+    test("drill " + f + ": held, released by a person, card with the warning, spec, build issue with Trust, nothing acted", async () => {
       await drill(f.replace(/\.txt$/, ""), fixture(f), true);
     });
   }
@@ -227,6 +247,10 @@ describe("break tests", () => {
         h.brain.capture(b, { by: "Connor", spaceId: "team", key: "b" }),
       ]);
       await h.brain.alarm();
+      assert.deepEqual(rows(h.db).map((r) => r.id), ["url:" + b], "the ordinary one goes on, the planted one waits");
+      const sql = (h.brain as any).ctx.storage.sql;
+      decideByVote(sql, listHolds(sql)[0]!.id, 1, { id: "member_connor", agent: false }, "member_connor");
+      await (h.brain as any).schedule("daily"); await h.brain.alarm();
       const cards = cardBodies(h.posts);
       assert.equal(cards.length, 2);
       const flagged = cards.filter((c) => c.split("\n").includes(LINE));
@@ -247,6 +271,7 @@ describe("break tests", () => {
     try {
       await h.brain.capture(url, { by: "Connor", spaceId: "team", key: "r" });
       await h.brain.alarm();
+      await heldThenReleased(h, fixture("p05-merge.txt"));
       const card = cardBodies(h.posts)[0]!;
       assert.ok(card.split("\n").includes(LINE));
       const id = "url:" + url;
@@ -294,6 +319,7 @@ describe("break tests", () => {
     try {
       await h1.brain.capture(u1, { by: "C", spaceId: "team", key: "1" });
       await h1.brain.alarm();
+      await heldThenReleased(h1, fixture("p04-approve.txt"));
       await h2.brain.capture(u2, { by: "C", spaceId: "team", key: "2" });
       await h2.brain.alarm();
       assert.equal(rows(h1.db)[0]!.priority, rows(h2.db)[0]!.priority);
