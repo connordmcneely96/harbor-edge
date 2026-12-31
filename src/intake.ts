@@ -115,6 +115,7 @@ import { failedCheck, parseTrustCommand, trustCommand, trustLadder, trustRows, t
 import { answeredText, fixComment, strayed, lookFirst, notesProblem, type FixNote } from "./fix";
 import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
 import { silenceLine, silenceWatch } from "./silence";
+import { tideReport, type Fact, type TideReport } from "./tide";
 import { ensureHealth, KEEP_MS as HEALTH_KEEP_MS, lookDue, ROLLBACK_PATH, ROWS_MAX, verdict, type Hit } from "./health";
 import { logFor, noteOf, recordPullFiles, recordRun } from "./work-log";
 import { pullReceiptText, receiptDue } from "./receipt";
@@ -3134,6 +3135,7 @@ export class IntakeBrain extends DurableObject<Env> {
       ...(await this.hubLines()),
       seats: await this.seatReport(),
       loopStopped,
+      tide: await this.tidePart(),
       flags: openFlags(this.ctx.storage.sql).map((t) => ({ repo: t.repo, issue: t.number, title: t.private ? null : t.title, kinds: t.kinds, since: t.since })),
     };
     this.bridgeCache = { at: Date.now(), data };
@@ -6516,6 +6518,29 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       const line = weekLine([...rows.values()].flat());
       return line ? "\n" + line : "";
     } catch { return ""; }
+  }
+
+  /** Runway 32: the Bridge's tide part, from what Harbor already holds. Null when it cannot be made; the Bridge never waits on it failing. */
+  private async tidePart(): Promise<TideReport | null> {
+    try {
+      const sql = this.ctx.storage.sql, live = Date.parse(this.env.CF_VERSION_METADATA?.timestamp ?? ""), facts: Fact[] = [], seen = new Set<string>();
+      const pr = (repo: string, n: number, url: string, at: number, title?: string) => {
+        const id = `${repo.toLowerCase()}#${n}`;
+        if (seen.has(id) || !Number.isFinite(at) || at <= 0) return;
+        seen.add(id);
+        facts.push({ id, kind: Number.isFinite(live) && at <= live ? "live" : "merged", at, proof: url, title: title || `Pull request #${n} in ${repo.split("/")[1] ?? repo}` });
+      };
+      for (const r of sql.exec("SELECT repo, pr, url, updated_at FROM pulls WHERE state = 'merged'").toArray()) pr(String(r.repo), Number(r.pr), String(r.url), Number(r.updated_at));
+      for (const [repo, list] of Object.entries(this.ghSnapshot.merges)) for (const m of list) pr(repo, m.pr, m.url, m.at, m.title);
+      for (const r of sql.exec("SELECT repo, pr, at FROM fixes").toArray()) if (/^[\w.-]+\/[\w.-]+$/.test(String(r.repo))) facts.push({ id: `fix:${r.repo}#${r.pr}`, kind: "fixed", at: Number(r.at), proof: `https://github.com/${r.repo}/pull/${r.pr}`, title: `Fix on pull request #${r.pr}` });
+      // The sprint list is read only when it is already held and fresh: this part never makes a call to GitHub. Otherwise voyages are "not known" (null).
+      let sprints: unknown = null;
+      if (this.sprintFile && Date.now() - this.sprintFile.at < SPRINT_LIST_TTL) {
+        const { states, src } = await this.sprintStates(), known = src.pulls !== null && Object.keys(src.live ?? {}).length > 0, names = new Map(src.list.groups);
+        sprints = src.list.sprints.filter((s) => s.status !== "skip" && states[s.id] !== "skip").map((s) => ({ id: s.id, goal: names.get(s.group) ?? s.group, name: s.title, live: known ? states[s.id] === "done" : undefined }));
+      }
+      return tideReport({ facts, sprints, now: Date.now() });
+    } catch { return null; }
   }
 }
 const receiptBusy = new Set<string>();

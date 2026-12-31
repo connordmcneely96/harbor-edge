@@ -8276,6 +8276,7 @@ import { failedCheck, parseTrustCommand, trustCommand, trustLadder, trustRows, t
 import { answeredText, fixComment, strayed, lookFirst, notesProblem, type FixNote } from "./fix";
 import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
 import { silenceLine, silenceWatch } from "./silence";
+import { tideReport, type Fact, type TideReport } from "./tide";
 import { ensureHealth, KEEP_MS as HEALTH_KEEP_MS, lookDue, ROLLBACK_PATH, ROWS_MAX, verdict, type Hit } from "./health";
 import { logFor, noteOf, recordPullFiles, recordRun } from "./work-log";
 import { pullReceiptText, receiptDue } from "./receipt";
@@ -11295,6 +11296,7 @@ export class IntakeBrain extends DurableObject<Env> {
       ...(await this.hubLines()),
       seats: await this.seatReport(),
       loopStopped,
+      tide: await this.tidePart(),
       flags: openFlags(this.ctx.storage.sql).map((t) => ({ repo: t.repo, issue: t.number, title: t.private ? null : t.title, kinds: t.kinds, since: t.since })),
     };
     this.bridgeCache = { at: Date.now(), data };
@@ -14677,6 +14679,29 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       const line = weekLine([...rows.values()].flat());
       return line ? "\n" + line : "";
     } catch { return ""; }
+  }
+
+  /** Runway 32: the Bridge's tide part, from what Harbor already holds. Null when it cannot be made; the Bridge never waits on it failing. */
+  private async tidePart(): Promise<TideReport | null> {
+    try {
+      const sql = this.ctx.storage.sql, live = Date.parse(this.env.CF_VERSION_METADATA?.timestamp ?? ""), facts: Fact[] = [], seen = new Set<string>();
+      const pr = (repo: string, n: number, url: string, at: number, title?: string) => {
+        const id = `${repo.toLowerCase()}#${n}`;
+        if (seen.has(id) || !Number.isFinite(at) || at <= 0) return;
+        seen.add(id);
+        facts.push({ id, kind: Number.isFinite(live) && at <= live ? "live" : "merged", at, proof: url, title: title || `Pull request #${n} in ${repo.split("/")[1] ?? repo}` });
+      };
+      for (const r of sql.exec("SELECT repo, pr, url, updated_at FROM pulls WHERE state = 'merged'").toArray()) pr(String(r.repo), Number(r.pr), String(r.url), Number(r.updated_at));
+      for (const [repo, list] of Object.entries(this.ghSnapshot.merges)) for (const m of list) pr(repo, m.pr, m.url, m.at, m.title);
+      for (const r of sql.exec("SELECT repo, pr, at FROM fixes").toArray()) if (/^[\w.-]+\/[\w.-]+$/.test(String(r.repo))) facts.push({ id: `fix:${r.repo}#${r.pr}`, kind: "fixed", at: Number(r.at), proof: `https://github.com/${r.repo}/pull/${r.pr}`, title: `Fix on pull request #${r.pr}` });
+      // The sprint list is read only when it is already held and fresh: this part never makes a call to GitHub. Otherwise voyages are "not known" (null).
+      let sprints: unknown = null;
+      if (this.sprintFile && Date.now() - this.sprintFile.at < SPRINT_LIST_TTL) {
+        const { states, src } = await this.sprintStates(), known = src.pulls !== null && Object.keys(src.live ?? {}).length > 0, names = new Map(src.list.groups);
+        sprints = src.list.sprints.filter((s) => s.status !== "skip" && states[s.id] !== "skip").map((s) => ({ id: s.id, goal: names.get(s.group) ?? s.group, name: s.title, live: known ? states[s.id] === "done" : undefined }));
+      }
+      return tideReport({ facts, sprints, now: Date.now() });
+    } catch { return null; }
   }
 }
 const receiptBusy = new Set<string>();
@@ -23793,11 +23818,11 @@ const WEIGHT: Record<string, number> = { live: 10, fixed: 6, seen: 4 };
 const SCALE = 20;
 const isResultKind = (k: unknown): k is string => typeof k === "string" && Object.prototype.hasOwnProperty.call(WEIGHT, k);
 
-interface Read { results: Fact[]; skipped: number }
+interface Read { results: Fact[]; /** Every result, rolled back or not: what was earned stays earned (flags). */ earned: Fact[]; skipped: number }
 /** Reads the facts once: drops repeats, unreadable rows and rolled back results. Never throws. */
 function read(facts: unknown): Read | null {
   if (!Array.isArray(facts)) return null;
-  const seen = new Set<string>(), undone = new Set<string>(), results: Fact[] = [];
+  const seen = new Set<string>(), undone = new Set<string>(), results: Fact[] = [], earned: Fact[] = [];
   let skipped = 0;
   for (const raw of facts) {
     const f = raw as Partial<Fact> | null;
@@ -23805,9 +23830,9 @@ function read(facts: unknown): Read | null {
     if (f.kind === "rollback") { if (typeof f.of === "string" && f.of) undone.add(f.of); else skipped++; continue; }
     if (seen.has(f.id)) continue;
     seen.add(f.id);
-    if (isResultKind(f.kind) && f.rolledBack !== true) results.push(f as Fact);
+    if (isResultKind(f.kind)) { earned.push(f as Fact); if (f.rolledBack !== true) results.push(f as Fact); }
   }
-  return { results: results.filter((f) => !undone.has(f.id)), skipped };
+  return { results: results.filter((f) => !undone.has(f.id)), earned, skipped };
 }
 
 export type Tide =
@@ -23887,23 +23912,45 @@ export function watches(results: unknown, opts: WatchOpts): Watch | { state: "no
   return { state: "known", days: n, running: true, line: `${n} ${n === 1 ? "day" : "days"} on watch` };
 }
 
-export interface Flag { id: string; kind: string; title: string; proof: string }
+export interface Flag { id: string; kind: string; title: string; proof: string; at: number }
 const proofOf = (p: unknown): string | null => {
   if (typeof p !== "string") return null;
   try { const u = new URL(p.trim()); return u.protocol === "https:" && u.hostname && !u.username && !u.password ? u.href : null; } catch { return null; }
 };
-/** At most three things to be proud of in the last 7 days, each with its proof link. No proof, no flag. */
+/** At most three things to be proud of in the last 7 days, each with its proof link. No proof, no flag. A later rollback takes none away: what was earned stays earned (it lowers the tide only). */
 export function flags(facts: unknown, now: number): Flag[] | null {
   const r = read(facts);
   if (!r || typeof now !== "number" || !Number.isFinite(now)) return null;
   const out: (Flag & { w: number; at: number })[] = [];
-  for (const f of r.results) {
+  for (const f of r.earned) {
     const age = now - f.at, proof = proofOf(f.proof);
     if (age < -SKEW || age >= 7 * DAY || !proof) continue;
     out.push({ id: f.id, kind: f.kind, title: clean(f.title) || `A ${f.kind} result`, proof, w: WEIGHT[f.kind]!, at: f.at });
   }
   out.sort((a, b) => b.w - a.w || b.at - a.at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  return out.slice(0, 3).map(({ id, kind, title, proof }) => ({ id, kind, title, proof }));
+  return out.slice(0, 3).map(({ id, kind, title, proof, at }) => ({ id, kind, title, proof, at }));
+}
+
+export interface TideReport {
+  tide: Tide | null; voyages: Voyage[] | null; watches: ReturnType<typeof watches> | null; flags: Flag[] | null;
+  /** At most two short lines for under the picture. "Not known" gives none of its own. */
+  lines: { voyage: string | null; flag: { title: string; proof: string } | null; calm: boolean };
+}
+/** Closest to done: the most live of its sprints, with some still left. A voyage with nothing live, or nothing left, is not named. */
+function closest(v: Voyage[] | null): string | null {
+  let best: Voyage | null = null;
+  for (const x of v ?? []) if (x.live > 0 && x.left > 0 && (!best || x.live / x.total > best.live / best.total)) best = x;
+  return best ? best.line : null;
+}
+/** The Bridge's tide part. Each piece stands alone: one that cannot be read is null, never 0, and never stops the others. */
+export function tideReport(i: { facts: unknown; sprints: unknown; now: number; tz?: string }): TideReport {
+  const safe = <T>(fn: () => T): T | null => { try { return fn(); } catch { return null; } };
+  const input = i ?? ({} as { facts: unknown; sprints: unknown; now: number; tz?: string });
+  const t = safe(() => tide(input.facts, input.now)), v = safe(() => voyages(input.sprints)), fl = safe(() => flags(input.facts, input.now));
+  const results = safe(() => (Array.isArray(input.facts) ? (input.facts as Partial<Fact>[]).filter((f) => f && isResultKind(f.kind) && typeof f.at === "number").map((f) => f.at as number) : null));
+  const w = safe(() => watches(results, { tz: input.tz ?? "America/Chicago", now: input.now }));
+  const newest = fl && fl.length ? [...fl].sort((a, b) => b.at - a.at || (a.id < b.id ? -1 : 1))[0]! : null;
+  return { tide: t, voyages: v, watches: w, flags: fl, lines: { voyage: closest(v), flag: newest ? { title: newest.title, proof: newest.proof } : null, calm: t?.state === "calm" } };
 }
 HARBOR_EOF
 
