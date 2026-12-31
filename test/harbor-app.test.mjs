@@ -816,6 +816,14 @@ describe("Builds board stage labels and blocked questions (runway 90, part 2)", 
   });
 });
 
+test("signed out: what this browser kept is removed and nothing stays readable; the deck's Back and Next stop at the ends", () => {
+  const js = readFileSync("harbor-app/app.js", "utf8"), css = readFileSync("harbor-app/app.css", "utf8"), deck = readFileSync("harbor-app/deck.js", "utf8");
+  assert.match(js, /status === 401\) \{ signedOut\(\);/);
+  assert.match(js, /for \(const k of \[STORE, PROGRESS\]\) try \{ localStorage\.removeItem\(k\)/);
+  assert.match(css, /\.signed-out :is\(\.screen,\.tabs\)\{visibility:hidden\}/);
+  assert.match(deck, /prev\.disabled = i <= 0; next\.disabled = i >= items\.length - 1/);
+});
+
 describe("Bridge agentRows (#328)", () => {
   test("waiting (⏸) before working (🛠), thread link preferred over GitHub, no link stays plain text", () => {
     const rows = agentRows({

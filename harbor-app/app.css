@@ -108,6 +108,7 @@ button,summary,.chip,.tabs a{user-select:none;-webkit-user-select:none}
 .foot a{display:inline-grid;align-items:center;min-height:44px}
 .foot{display:flex;justify-content:space-between;gap:8px;align-items:center;font:500 .8125rem var(--sans);color:var(--muted);margin-top:14px;padding-top:4px;border-top:1px solid var(--line)}
 .gate[hidden]{display:none}
+.signed-out :is(.screen,.tabs){visibility:hidden}.signed-out dialog{display:none}
 .gate{position:fixed;inset:0;z-index:30;display:grid;place-items:center;padding:16px;background:rgba(5,12,18,.8)}
 .gate-card{max-width:360px;padding:20px;display:grid;gap:12px;text-align:center}
 .gate-card h2{font:600 1.3125rem/1.25 var(--sans);margin:0}
@@ -481,6 +482,7 @@ html[data-way="forward"]{--from:28px;--to:-28px}html[data-way="back"]{--from:-28
 .deck-link{display:inline-grid;place-items:center;min-height:44px;font:600 .9375rem var(--sans);text-decoration:none}
 .deck-nav{flex:none;display:flex;align-items:center;justify-content:space-between;padding:4px 18px calc(12px + env(safe-area-inset-bottom))}
 .deck-nav .btn-ghost{min-width:76px;cursor:pointer}
+.deck-nav .btn-ghost:disabled{opacity:.4;cursor:default}
 .deck-count{margin:0;font:500 .875rem var(--sans);font-variant-numeric:tabular-nums;color:var(--muted)}
 .rich{font-size:.9375rem;line-height:1.5;overflow-wrap:anywhere}
 .rich p,.rich ul,.rich ol{margin:0 0 10px}.rich>:last-child{margin-bottom:0}

@@ -363,7 +363,7 @@ export function createChat({ api: host, apex, org, $, sheet, decide = async () =
     if (attachments.some((a) => a.status === "uploading")) { $("chat-status").textContent = "Wait for the upload to finish."; return; }
     const input = $("chat-input"), mySeq = viewSeq;
     const body = composeMessage(input.value, people, attachments, hostName, cur.space);
-    if (!body) return;
+    if (!body) return input.focus(); // nothing to send yet: put the cursor where the words go
     sending = true; $("chat-send").disabled = true;
     const r = await post(`${base()}/messages`, { ...(cur.root ? { threadRoot: cur.root } : {}), body, actingMode: "direct" });
     sending = false;
