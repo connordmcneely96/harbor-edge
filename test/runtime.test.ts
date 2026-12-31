@@ -125,3 +125,14 @@ export default { async test() {
   assert.match(reviewBrief(orderFrom("**Goal:** g"), [{ filename: "src/a.ts", patch: "+x" }]), /Goal: g/);
   assert.equal(plainWords("_a_ @b"), "a b");
 } };`));
+
+test("the fleet check answers inside Cloudflare's own runtime, and an unreadable store or list never throws", () => inWorkerd(`import assert from "node:assert/strict";
+import { fleetReply } from "./src/fleet-check.ts";
+export default { async test() {
+  const ok = fleetReply({ exec: () => ({ toArray: () => [] }) }, ["Claude"], Date.UTC(2026, 11, 31));
+  assert.match(ok, /^Fleet check: 6 agents/);
+  assert.match(ok, /week: no use on record/);
+  const down = fleetReply({ exec: () => { throw new Error("down"); } }, null, Date.UTC(2026, 11, 31));
+  assert.match(down, /Room members: could not read/);
+  assert.match(fleetReply({ exec: () => ({ toArray: () => [] }) }, null, NaN), /could not read the agent records/);
+} };`));

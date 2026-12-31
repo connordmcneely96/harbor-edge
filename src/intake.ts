@@ -2989,6 +2989,12 @@ export class IntakeBrain extends DurableObject<Env> {
     }, now).catch((err) => console.error(JSON.stringify({ msg: "follow-ups failed", error: String(err).slice(0, 200) })));
   }
 
+  /** "@LLD Agent check fleet" (runway 173, part 2): reads only; members = agent names in the room, or null when unread. */
+  async fleetCheck(members: string[] | null): Promise<string> {
+    const { fleetReply } = await import("./fleet-check");
+    return fleetReply(this.ctx.storage.sql, members, Date.now());
+  }
+
   /** "@LLD Agent scoreboard" (runway 57, part 2): merged, reworked and dropped per engine, from stored records only. */
   async scoreboard(): Promise<string> {
     const { scoreboardText } = await import("./scoreboard");
