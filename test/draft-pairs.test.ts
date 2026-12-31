@@ -1,6 +1,7 @@
 // Draft pairs: what a person changes in a draft becomes a test case (runway 206, part 1).
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { asCase, changes, lessons, pair, LESSON_MIN, type Pair } from "../src/draft-pairs.ts";
 
 const meta = (o: Record<string, unknown> = {}) => ({ kind: "reply", drafter: "agent", approver: "connor", at: 1_700_000_000_000, origin: "team-space", ...o });
@@ -143,5 +144,150 @@ describe("asCase", () => {
   test("no input is null, not an empty string; an unreadable pair is null", () => {
     assert.equal(asCase(mk("a", "b"))!.input, null);
     assert.equal(asCase({} as Pair), null);
+  });
+});
+
+// ---- part 2: kept in Harbor's own table ---------------------------------------------------------------
+import { DatabaseSync } from "node:sqlite";
+import { keepApproved, lessonsText, noteFirstDraft, specText, MAX_PAIRS, type Sql } from "../src/draft-pairs.ts";
+
+const handle = (db: DatabaseSync): Sql => ({
+  exec: (q: string, ...b: unknown[]) => {
+    const st = db.prepare(q);
+    const rows = /^\s*(select|pragma)/i.test(q) ? (st.all(...(b as never[])) as Record<string, unknown>[]) : (st.run(...(b as never[])), []);
+    return { toArray: () => rows };
+  },
+});
+const broken: Sql = { exec: () => { throw new Error("disk full"); } };
+const spec = (title: string, extra: Record<string, unknown> = {}) => ({ title, description: "Add a route.", acceptance: ["It answers 200"], evidence: ["npm test output"], out_of_scope: [], ...extra });
+const who = (o: Record<string, unknown> = {}) => ({ approvedBy: "Connor", card: "H-AAAAAA", privateSpace: false, at: 1_700_000_000_000, ...o });
+const count = (db: DatabaseSync, t: string) => Number((db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get() as { n: number }).n);
+
+describe("kept pairs", () => {
+  test("approved with no revise, or revised back to the same text, makes no pair", () => {
+    const db = new DatabaseSync(":memory:"), sql = handle(db);
+    assert.equal(keepApproved(sql, "i1", spec("A"), who()).result, "not-revised");
+    assert.equal(noteFirstDraft(sql, "i1", spec("A"), false, 1), "kept");
+    assert.equal(keepApproved(sql, "i1", spec("A"), who()).result, "unchanged");
+    assert.equal(count(db, "draft_pairs"), 0);
+  });
+  test("a revised spec makes one pair; the same approval twice is still one", () => {
+    const db = new DatabaseSync(":memory:"), sql = handle(db);
+    noteFirstDraft(sql, "i1", spec("A"), false, 1);
+    assert.equal(noteFirstDraft(sql, "i1", spec("A second"), false, 2), "already"); // the first draft wins
+    assert.equal(keepApproved(sql, "i1", spec("A", { description: "Add a route and a test." }), who()).result, "kept");
+    noteFirstDraft(sql, "i1", spec("A"), false, 3); // revised again after the approval, back to the first text
+    assert.equal(keepApproved(sql, "i1", spec("A", { description: "Add a route and a test." }), who()).result, "again");
+    assert.equal(count(db, "draft_pairs"), 1);
+    const row = db.prepare("SELECT drafter, approver, kind FROM draft_pairs").get() as Record<string, string>;
+    assert.deepEqual({ ...row }, { drafter: "Spec writer", approver: "Connor", kind: "spec" });
+  });
+  test("the approver comes from the record, with the typed-approval note removed", () => {
+    const db = new DatabaseSync(":memory:"), sql = handle(db);
+    noteFirstDraft(sql, "i1", spec("A"), false, 1);
+    keepApproved(sql, "i1", spec("B"), who({ approvedBy: 'Kurt (typed "now")' }));
+    assert.equal((db.prepare("SELECT approver FROM draft_pairs").get() as { approver: string }).approver, "Kurt");
+  });
+  test("a private card keeps nothing, at either step", () => {
+    const db = new DatabaseSync(":memory:"), sql = handle(db);
+    assert.equal(noteFirstDraft(sql, "p1", spec("A"), true, 1), "private");
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'draft_first'").get()!.n, 0); // not even a table was made
+    noteFirstDraft(sql, "p1", spec("A"), false, 1); // even if a first draft were somehow on record
+    const r = keepApproved(sql, "p1", spec("B"), who({ privateSpace: true }));
+    assert.equal(r.result, "refused");
+    assert.match(r.reason ?? "", /private Space/);
+    assert.equal(count(db, "draft_pairs"), 0);
+  });
+  test("a key in the text is refused and nothing is kept", () => {
+    const db = new DatabaseSync(":memory:"), sql = handle(db);
+    assert.equal(noteFirstDraft(sql, "k1", spec("A", { description: "use ghp_abcdefghijklmnop1234" }), false, 1), "unreadable");
+    noteFirstDraft(sql, "k2", spec("A"), false, 1);
+    assert.equal(keepApproved(sql, "k2", spec("A", { description: "token: abcdefgh12345678" }), who()).result, "refused");
+    assert.equal(count(db, "draft_pairs"), 0);
+  });
+  test("a failure to save is an answer, never a throw", () => {
+    assert.equal(noteFirstDraft(broken, "i", spec("A"), false, 1), "failed");
+    assert.equal(keepApproved(broken, "i", spec("A"), who()).result, "failed");
+    assert.match(lessonsText(broken), /Could not read/);
+  });
+  test("empty and odd input is not a pair, and not a throw", () => {
+    const db = new DatabaseSync(":memory:"), sql = handle(db);
+    for (const bad of [null, undefined, "", 5, {}, { title: "" }, { title: "  " }, []]) assert.equal(specText(bad), null);
+    for (const bad of [null, {}, { title: "" }]) assert.equal(noteFirstDraft(sql, "e", bad, false, 1), "unreadable");
+    noteFirstDraft(sql, "e", spec("A"), false, 1);
+    assert.equal(keepApproved(sql, "e", {}, who()).result, "refused");
+    noteFirstDraft(sql, "e2", spec("A"), false, 1);
+    assert.equal(keepApproved(sql, "e2", spec("B"), who({ approvedBy: "" })).result, "refused");
+    assert.equal(keepApproved(sql, "e3", spec("B"), who({ at: Number.NaN })).result, "not-revised");
+    noteFirstDraft(sql, "e3", spec("A"), false, 1);
+    assert.equal(keepApproved(sql, "e3", spec("B"), who({ at: Number.NaN })).result, "refused");
+    assert.equal(count(db, "draft_pairs"), 0);
+  });
+  test("a restart in the middle keeps the first draft; a clock of 0 is refused, not stored", () => {
+    const db = new DatabaseSync(":memory:");
+    noteFirstDraft(handle(db), "r1", spec("A"), false, 1);
+    const after = handle(db); // a new handle on the same storage
+    assert.equal(keepApproved(after, "r1", spec("B"), who()).result, "kept");
+    noteFirstDraft(after, "r2", spec("A"), false, 1);
+    assert.equal(keepApproved(after, "r2", spec("B"), who({ at: 0 })).result, "refused");
+  });
+  test("names with odd characters, quotes and emoji are stored and read back", () => {
+    const db = new DatabaseSync(":memory:"), sql = handle(db);
+    noteFirstDraft(sql, "o1", spec("Zoë's \"route\" 🚢; DROP TABLE draft_pairs;--"), false, 1);
+    assert.equal(keepApproved(sql, "o1", spec("Zoë's route 🚢"), who({ approvedBy: "Ñandú O'Neil 🚀", card: "H-ÄÄÄÄÄÄ" })).result, "kept");
+    assert.equal(count(db, "draft_pairs"), 1);
+    assert.match(lessonsText(sql), /No lesson yet: 1 pair kept/);
+  });
+  test("pair 201 pushes out the first", () => {
+    const db = new DatabaseSync(":memory:"), sql = handle(db);
+    for (let n = 1; n <= MAX_PAIRS + 1; n++) {
+      noteFirstDraft(sql, `c${n}`, spec(`Spec number ${n}`), false, n);
+      assert.equal(keepApproved(sql, `c${n}`, spec(`Spec number ${n}`, { description: `Changed ${n}` }), who({ at: n })).result, "kept");
+    }
+    assert.equal(count(db, "draft_pairs"), MAX_PAIRS);
+    const ids = (db.prepare("SELECT draft FROM draft_pairs ORDER BY seq").all() as { draft: string }[]).map((r) => r.draft);
+    assert.ok(!ids.some((d) => d.startsWith("Spec number 1\n")), "the oldest is gone");
+    assert.ok(ids.some((d) => d.startsWith("Spec number 2\n")) && ids.some((d) => d.startsWith("Spec number 201\n")));
+  });
+});
+
+describe("lessons answer", () => {
+  test("nothing kept, fewer than three, three or more, and could not read are four answers", () => {
+    const db = new DatabaseSync(":memory:"), sql = handle(db);
+    assert.match(lessonsText(sql), /No lesson yet: no edited specs are kept so far \(0 pairs\)/);
+    const edit = (n: number) => { noteFirstDraft(sql, `l${n}`, spec(`Thing ${n}`, { description: "Add a route." }), false, n); keepApproved(sql, `l${n}`, spec(`Thing ${n}`, { description: "Add a route with auth." }), who({ card: `H-00000${n}`, at: n })); };
+    edit(1); edit(2);
+    assert.match(lessonsText(sql), /No lesson yet: 2 pairs kept/);
+    edit(3);
+    const t = lessonsText(sql);
+    assert.match(t, /1 lesson from 3 kept pairs/);
+    assert.match(t, /"\(nothing\)" → "with auth"|→ "with auth": 3 times \(H-000001, H-000002, H-000003\)/);
+    assert.match(t, /Nothing changes by itself/);
+    assert.match(lessonsText(broken), /Could not read/);
+  });
+  test("a stored row that cannot be read is counted, not turned into a pair or a zero", () => {
+    const db = new DatabaseSync(":memory:"), sql = handle(db);
+    noteFirstDraft(sql, "x", spec("A"), false, 1);
+    keepApproved(sql, "x", spec("B"), who());
+    db.exec("UPDATE draft_pairs SET approver = drafter");
+    assert.match(lessonsText(sql), /1 could not be read/);
+  });
+});
+
+describe("the command", () => {
+  test("`lessons` is a command, and agent.ts answers it with the module (not a promise of one)", async () => {
+    const { repoCommand } = await import("../src/agent.ts");
+    const { readFileSync } = await import("node:fs");
+    assert.deepEqual(repoCommand("lessons", "LLD Agent"), { kind: "lessons" });
+    assert.deepEqual(repoCommand("[@LLD Agent](#member:m_1) lessons!", "LLD Agent"), { kind: "lessons" });
+    assert.equal(repoCommand("lessons learned from the trip", "LLD Agent"), null);
+    assert.match(readFileSync(new URL("../src/agent.ts", import.meta.url), "utf8"), /rc\.kind === "lessons" \? intake\.lessonsLine\(\)/);
+    assert.match(readFileSync(new URL("../src/intake.ts", import.meta.url), "utf8"), /lessonsText\(this\.ctx\.storage\.sql\)/);
+  });
+  test("a throw in the keeping step cannot stop an approval or a revise", () => {
+    const src = readFileSync(new URL("../src/intake.ts", import.meta.url), "utf8");
+    const body = src.slice(src.indexOf("private draftPairNote"), src.indexOf("lessonsLine()"));
+    assert.match(body, /try \{[\s\S]*\} catch/);
+    assert.doesNotMatch(body, /await /); // nothing un-awaited or awaited that could hang the approval
   });
 });

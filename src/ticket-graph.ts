@@ -1,5 +1,7 @@
 // Runway 134, part 1: tickets that wait for each other, and one first look.
-// Pure code: no network, no model, no clock. Nothing in Harbor calls it yet.
+// Pure code: no model, no clock. Part 2 (bottom of the file) reads GitHub only through a function it is handed.
+
+import { pullFor } from "./live";
 
 export type TicketState = "open" | "done" | "dropped";
 export type TriageState = "needs-info" | "ready" | "needs-person" | "duplicate" | "wont-do";
@@ -136,7 +138,8 @@ export function readBlockedBy(text: unknown): number[] | null {
   if (typeof text !== "string") return null;
   const clean = stripQuoted(text);
   const found = new Set<number>();
-  const add = (s: string) => { for (const m of s.matchAll(/#(\d{1,15})\b/g)) { const n = Number(m[1]); if (Number.isSafeInteger(n) && n > 0) found.add(n); } };
+  // "owner/repo#12" is a ticket in another repo, not #12 here (part 1 read it as #12: fixed in part 2).
+  const add = (s: string) => { for (const m of s.matchAll(/(?<![\w./-])#(\d{1,15})\b/g)) { const n = Number(m[1]); if (Number.isSafeInteger(n) && n > 0) found.add(n); } };
   for (const m of clean.matchAll(/^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?depends on:?(?:\*\*)?:?[ \t]*(.*)$/gim)) add(m[1]);
   for (const m of clean.matchAll(/\bblocked by[ \t]+(#\d+(?:[ \t]*(?:,|and|&)[ \t]*#\d+)*)/gi)) add(m[1]);
   return [...found].sort(cmp);
@@ -182,11 +185,175 @@ export function whyWaiting(ticket: Ticket, tickets: Ticket[]): string {
   if (circle && circle.kind === "circle") return `Needs a person: it is in a circle with ${nums(circle.tickets.filter((n) => n !== ticket.number))}.`;
   const open = bl.filter((b) => by.get(b)!.state !== "done");
   if (open.length) return `Waiting for ${nums(open)}.`;
-  return "Ready: nothing is blocking it.";
+  return NOTHING_BLOCKS;
 }
 
 function nums(ns: number[]): string {
   const s = [...ns].sort(cmp);
   const shown = s.slice(0, 3).map((n) => `#${n}`).join(", ");
   return s.length > 3 ? `${shown} and ${s.length - 3} more` : shown;
+}
+
+/** Blockers named as "owner/repo#12" on a "Depends on:" line. They live in another repo and are looked up there. */
+export function readOtherRepoBlockers(text: unknown): Array<{ repo: string; number: number }> {
+  if (typeof text !== "string") return [];
+  const out = new Map<string, { repo: string; number: number }>();
+  for (const line of stripQuoted(text).matchAll(/^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?depends on:?(?:\*\*)?:?[ \t]*(.*)$/gim))
+    for (const m of line[1].matchAll(/(?<![\w./-])([\w.-]{1,100}\/[\w.-]{1,100})#(\d{1,15})\b/g)) {
+      const n = Number(m[2]);
+      if (Number.isSafeInteger(n) && n > 0) out.set(`${m[1].toLowerCase()}#${n}`, { repo: m[1].toLowerCase(), number: n });
+    }
+  return [...out.values()];
+}
+
+// ── Runway 134, part 2: what each waiting train issue waits for. Reads and shows; scripts/dispatch.mjs still decides. ──
+
+export interface RawIssue { number: number; state?: string; state_reason?: string | null; title?: string | null; body?: unknown; labels?: Array<{ name?: string } | string>; pull_request?: unknown }
+/** A looked-up ticket: the issue, null = GitHub says it does not exist, "unread" = could not ask. Three answers, never merged. */
+export type Found = RawIssue | null | "unread";
+export interface WaitRow { repo: string; number: number; title: string | null; line: string }
+export interface WaitRead { rows: WaitRow[]; /** repos that could not be read at all */ blind: string[]; /** numbers only: circles, dropped or missing blockers */ alerts: string[] }
+
+const NOTHING_BLOCKS = "Ready: nothing is blocking it.";
+const hasLabel = (i: RawIssue, name: string) => (i.labels ?? []).some((l) => (typeof l === "string" ? l : l?.name) === name);
+/** Same rule as dispatch.mjs: only "closed as completed" is done. Any other close means it will not be done. */
+const stateOf = (i: RawIssue): TicketState => (i.state !== "closed" ? "open" : i.state_reason === "completed" ? "done" : "dropped");
+const MAX_LOOKUPS = 40;
+
+/** A title for a phone line: one line, no markup, no mentions, no control or direction characters, 50 characters. */
+export function plainTitle(t: unknown): string | null {
+  if (typeof t !== "string") return null;
+  const s = t.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069`*_\[\]<>|\\]/g, " ").replace(/@/g, "@\u200b").replace(/\s+/g, " ").trim();
+  if (!s) return null;
+  const cp = Array.from(s);
+  return cp.length > 50 ? `${cp.slice(0, 49).join("")}…` : s;
+}
+
+/** The waiting lines for one repo's open train issues. `rows` holds only issues with no builder and no pull request yet. */
+export function waitingLines(repo: string, open: RawIssue[], found: Map<string, Found>, isPrivate: (n: number) => boolean = () => false, back: (n: number) => boolean = () => false): { rows: WaitRow[]; alerts: string[] } {
+  const here = repo.toLowerCase();
+  const tickets: Ticket[] = [];
+  const seen = new Set<number>();
+  const foundAt = (r: string, n: number): Found | undefined => found.get(`${r.toLowerCase()}#${n}`);
+  for (const i of open) if (!seen.has(i.number)) { seen.add(i.number); tickets.push({ number: i.number, state: "open", blockedBy: [] }); }
+  const local = new Map<number, number[]>(), unread = new Map<number, string[]>(), extra = new Map<number, Array<{ ref: string; st: "open" | "done" | "dropped" | "missing" | "unread" }>>();
+  const mine = (n: number) => tickets.find((t) => t.number === n)!;
+  const asTicket = (n: number, f: RawIssue) => { if (!seen.has(n)) { seen.add(n); tickets.push({ number: n, state: stateOf(f), blockedBy: [] }); } };
+  for (const i of open) {
+    const want = readBlockedBy(i.body ?? "");
+    if (want === null) { unread.set(i.number, ["its description"]); continue; }
+    const ok: number[] = [];
+    for (const b of want) {
+      if (seen.has(b) && open.some((o) => o.number === b)) { ok.push(b); continue; }
+      const f = foundAt(here, b);
+      if (f === undefined || f === "unread" || (f && f.pull_request)) { unread.set(i.number, [...(unread.get(i.number) ?? []), `#${b}`]); continue; }
+      if (f === null) { ok.push(b); continue; } // not in the list: problems() calls it missing
+      asTicket(b, f); ok.push(b);
+    }
+    local.set(i.number, ok);
+    for (const o of readOtherRepoBlockers(i.body ?? "")) {
+      const ref = `${o.repo}#${o.number}`;
+      if (o.repo === here) { // a spelled-out link to this repo is a local blocker
+        const f = foundAt(here, o.number);
+        if (f === undefined || f === "unread" || (f && f.pull_request)) unread.set(i.number, [...(unread.get(i.number) ?? []), `#${o.number}`]);
+        else { if (f) asTicket(o.number, f); ok.push(o.number); }
+        continue;
+      }
+      const f = foundAt(o.repo, o.number);
+      extra.set(i.number, [...(extra.get(i.number) ?? []), { ref, st: f === undefined || f === "unread" || (f !== null && !!f.pull_request) ? "unread" : f === null ? "missing" : stateOf(f) }]);
+    }
+  }
+  for (const [n, ok] of local) mine(n).blockedBy = [...new Set(ok)];
+  const probs = problems(tickets), alerts: string[] = [];
+  const waiting = open.filter((i) => !hasLabel(i, "building") && !i.pull_request && !back(i.number)); // back = its pull request is open: it started and returned
+  const names = new Set(waiting.map((i) => i.number));
+  for (const p of probs) {
+    if (p.kind === "circle" && p.tickets.some((n) => names.has(n))) alerts.push(`${here.split("/")[1]}: ${nums(p.tickets)} wait for each other`);
+    else if ((p.kind === "missing" || p.kind === "dropped") && names.has(p.ticket)) alerts.push(`${here.split("/")[1]}: #${p.ticket} waits for #${p.blocker}, which ${p.kind === "missing" ? "does not exist" : "was dropped"}`);
+    else if (p.kind === "self" && names.has(p.ticket)) alerts.push(`${here.split("/")[1]}: #${p.ticket} waits for itself`);
+  }
+  for (const [n, list] of extra) if (names.has(n)) for (const e of list) if (e.st === "missing" || e.st === "dropped") alerts.push(`${here.split("/")[1]}: #${n} waits for ${e.ref}, which ${e.st === "missing" ? "does not exist" : "was dropped"}`);
+  const rows: WaitRow[] = waiting.map((i) => {
+    const base = whyWaiting(mine(i.number), tickets), ex = extra.get(i.number) ?? [], bad = unread.get(i.number) ?? [];
+    let line = base;
+    if (base.startsWith("Needs a person")) line = base;
+    else if (bad.length || ex.some((e) => e.st === "unread")) line = `Could not read ${[...bad, ...ex.filter((e) => e.st === "unread").map((e) => e.ref)].join(", ")}, so it is not known what it waits for.`;
+    else if (ex.some((e) => e.st === "missing")) line = `Needs a person: blocker ${ex.filter((e) => e.st === "missing").map((e) => e.ref).join(", ")} does not exist.`;
+    else if (ex.some((e) => e.st === "dropped")) line = `Needs a person: blocker ${ex.filter((e) => e.st === "dropped").map((e) => e.ref).join(", ")} was dropped.`;
+    else if (ex.some((e) => e.st === "open")) {
+      const refs = ex.filter((e) => e.st === "open").map((e) => e.ref).join(", ");
+      line = base.startsWith("Waiting for ") ? `${base.slice(0, -1)} and ${refs}.` : `Waiting for ${refs}.`;
+    }
+    if (hasLabel(i, "needs-human")) line = "Needs a person: the dispatcher took it out of the queue.";
+    else if (line === NOTHING_BLOCKS) line = hasLabel(i, "ready") ? "Ready: it starts when a slot is free." : "Not queued: it has no ready label, so it is built in an agent's own app or waits for a yes.";
+    return { repo, number: i.number, title: isPrivate(i.number) ? null : plainTitle(i.title), line };
+  }).sort((a, b) => a.number - b.number);
+  return { rows, alerts };
+}
+
+/** Reads each repo's open train issues and their blockers through `get` (GitHub GET). A repo it cannot read is `blind`, never empty. */
+export async function readWaiting(get: (path: string) => Promise<unknown>, repos: string[], isPrivate: (repo: string, n: number) => boolean = () => false): Promise<WaitRead> {
+  const out: WaitRead = { rows: [], blind: [], alerts: [] };
+  const gone = (e: unknown) => /\b(404|410)\b/.test(String(e));
+  await Promise.all([...new Set(repos.map((r) => r.toLowerCase()))].map(async (repo) => {
+    try {
+      const open: RawIssue[] = [];
+      for (let page = 1; page <= 5; page++) {
+        const got = await get(`/repos/${repo}/issues?state=open&labels=train&per_page=100&page=${page}`);
+        if (!Array.isArray(got)) throw new Error("not a list");
+        open.push(...(got as RawIssue[]).filter((i) => i && typeof i.number === "number" && !i.pull_request));
+        if (got.length < 100) break;
+        if (page === 5) throw new Error("too many to read");
+      }
+      const found = new Map<string, Found>(), need: Array<[string, number]> = [];
+      const inList = new Set(open.map((i) => i.number));
+      for (const i of open) {
+        for (const b of readBlockedBy(i.body ?? "") ?? []) if (!inList.has(b)) need.push([repo, b]);
+        for (const o of readOtherRepoBlockers(i.body ?? "")) need.push([o.repo, o.number]);
+      }
+      let looked = 0;
+      for (const [r, n] of need) {
+        const key = `${r}#${n}`;
+        if (found.has(key)) continue;
+        if (r !== repo && !repos.some((x) => x.toLowerCase() === r)) { found.set(key, "unread"); continue; } // not a repo Harbor reads
+        if (++looked > MAX_LOOKUPS) { found.set(key, "unread"); continue; }
+        try { found.set(key, (await get(`/repos/${r}/issues/${n}`)) as RawIssue); }
+        catch (e) { found.set(key, gone(e) ? null : "unread"); }
+      }
+      // An issue whose pull request is open has started and come back. If the pull requests can't be read, that is said beside the list.
+      let pulls: { number: number; body?: string | null; head?: { ref?: string } }[] = [];
+      try { const got = await get(`/repos/${repo}/pulls?state=open&per_page=100`); if (!Array.isArray(got)) throw new Error("not a list"); pulls = got; } catch { out.blind.push(repo); }
+      const r = waitingLines(repo, open, found, (n) => isPrivate(repo, n), (n) => pullFor(n, pulls) !== null);
+      out.rows.push(...r.rows); out.alerts.push(...r.alerts);
+    } catch { out.blind.push(repo); }
+  }));
+  out.rows.sort((a, b) => a.repo.localeCompare(b.repo) || a.number - b.number);
+  out.alerts.sort();
+  return out;
+}
+
+/** The answer to "@LLD Agent waiting": at most 14 lines. "Could not read" and "nothing waits" are different sentences. */
+export function waitingReply(r: WaitRead): string {
+  const short = (repo: string) => repo.split("/")[1] ?? repo;
+  const note = r.blind.length ? `Could not read ${r.blind.map(short).join(" and ")} on GitHub.` : "";
+  if (!r.rows.length) return r.blind.length ? `${note} So it is not known what is waiting there.` : "Nothing is waiting: every open train issue has started.";
+  const room = 14 - (note ? 1 : 0), many = r.rows.length > room, take = many ? room - 1 : room;
+  const lines = r.rows.slice(0, take).map((w) => `${short(w.repo)}#${w.number}${w.title ? ` ${w.title}` : ""}: ${w.line}`);
+  if (many) lines.push(`and ${r.rows.length - take} more.`);
+  if (note) lines.push(note);
+  return lines.join("\n");
+}
+
+/** Rings once per distinct set of problems, across two events at once and a restart. `ring` failing leaves it to try again. */
+export async function ringOnce(memo: { last?: string }, store: { get(k: string): Promise<unknown>; put(k: string, v: string): Promise<unknown> }, alerts: string[], ring: (body: string) => Promise<unknown>): Promise<boolean> {
+  const key = [...new Set(alerts)].sort().join("\n");
+  if (!key) { if (memo.last) { memo.last = undefined; await store.put("waiting:rung", "").catch(() => {}); } return false; } // cleared: the same trouble later rings again
+  if (memo.last === key) return false; // set before the first await: a second event at once sees it
+  const before = memo.last; memo.last = key;
+  try {
+    if ((await store.get("waiting:rung")) === key) return false;
+    await ring(key.split("\n").slice(0, 8).join("\n"));
+    await store.put("waiting:rung", key);
+    return true;
+  } catch (err) { memo.last = before; throw err; }
 }
