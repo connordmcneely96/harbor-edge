@@ -88,3 +88,46 @@ export function mustAsk(files: unknown, facts: DiffFacts = {}): MustAsk {
   }
   return { ask: reasons.length > 0, reasons };
 }
+
+export interface Look { ask: boolean; line: string }
+const plain = (s: string) => s.replace(/[\u0000-\u001f\u007f`*_\[\]<>|]/g, "?").slice(0, 80);
+/** "Needs a person: …" or "Nothing here always needs a person". `unread` = files nobody read (a long list is cut): they count as needing a person. Never throws; no answer is `null`, never "nothing". */
+export function lookLine(files: unknown, facts: DiffFacts = {}, unread = 0): Look {
+  const n = Number.isInteger(unread) && unread > 0 ? unread : 0;
+  const m = mustAsk(files, facts), items = m.reasons.map((r) => `${plain(r.what)} (${plain(r.file)})`);
+  if (n) items.push(`${n} file${n === 1 ? "" : "s"} not read`);
+  if (!items.length) return { ask: false, line: "Nothing here always needs a person" };
+  const shown = items.slice(0, 3).join("; "), more = items.length - 3;
+  return { ask: true, line: `Needs a person: ${shown}${more > 0 ? `, and ${more} more` : ""}` };
+}
+/** Added lines per file, from GitHub's patches. A file with no patch has no entry: "lines not known", not "no lines". */
+export function addedFrom(files: { filename: string; patch?: string }[]): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const f of files) if (typeof f?.patch === "string") out[f.filename] = f.patch.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++")).map((l) => l.slice(1));
+  return out;
+}
+/*
+ * setup.sh carries a copy of every src file, so nearly every change touches it. When each changed line in it is also a
+ * changed line of another file here, it is only that copy, and the file itself says nothing. Anything else in it still asks.
+ */
+const END = ["HARBOR", "EOF"].join("_"); // in two pieces, so this file can be embedded itself
+export function onlyCopies(files: { filename: string; patch?: string }[]): boolean {
+  const lines = (p: string, sign: "+" | "-") => p.split("\n").filter((l) => l.startsWith(sign) && !l.startsWith(sign.repeat(3))).map((l) => l.slice(1));
+  const setup = files.find((f) => f.filename === "setup.sh");
+  if (typeof setup?.patch !== "string") return false; // not shown by GitHub: not known, so it asks
+  const others = files.filter((f) => /^(?:src\/.+|wrangler\.toml|package\.json|tsconfig\.json)$/.test(f.filename));
+  if (others.some((f) => typeof f.patch !== "string")) return false;
+  for (const sign of ["+", "-"] as const) {
+    const left = new Map<string, number>();
+    for (const f of others) for (const l of lines(f.patch!, sign)) left.set(l, (left.get(l) ?? 0) + 1);
+    for (const l of lines(setup.patch, sign)) {
+      if (!l || l === END || (l.endsWith(` <<'${END}'`) && /^cat > src\/[\w./-]+ <<'\w+'$/.test(l)) || /^mkdir -p src\/[\w./-]+$/.test(l)) continue;
+      const n = left.get(l) ?? 0; if (!n) return false; left.set(l, n - 1);
+    }
+  }
+  return true;
+}
+/** For a pull request's files. `more` = files GitHub listed but we did not fetch. A throw here is `null` ("could not check"), never "nothing". */
+export function needsOf(files: { filename: string; patch?: string }[], more = 0): Look | null {
+  try { const own = onlyCopies(files) ? files.filter((f) => f.filename !== "setup.sh") : files; return lookLine(own.map((f) => f.filename), { added: addedFrom(own) }, more); } catch { return null; }
+}

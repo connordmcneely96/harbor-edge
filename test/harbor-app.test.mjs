@@ -944,3 +944,13 @@ test("the crew tap opens the sheet but falls back to asking when the sheet throw
   assert.match(js, /try \{ setupSheet\(id, name, then\); \} catch \{ then\(\); \}/);
   assert.doesNotMatch(js, /\.innerHTML\s*=/);
 });
+
+describe("pull screen: why a person must look (runway 153, part 2)", () => {
+  const src = readFileSync(new URL("../harbor-app/pull.js", import.meta.url), "utf8");
+  test("the line is one quiet hint, built with text, and a failure can't stop the screen", () => {
+    assert.match(src, /try \{[^]*d\.needs[^]*catch/);
+    assert.match(src, /Could not check whether this needs a person/);
+    assert.match(src, /n === undefined \? null/); // an older server says nothing; "could not check" is its own answer
+    assert.doesNotMatch(src, /needs[^\n]*innerHTML/);
+  });
+});
