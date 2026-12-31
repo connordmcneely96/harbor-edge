@@ -497,6 +497,7 @@ export function costCommand(text: string): CostAsk | null {
   const m = /^cost of \[?([A-Za-z0-9._#/-]{1,64})\]?(?:#(\d{1,7}))?$/i.exec(t);
   if (!m) return null;
   const target = (m[2] ? `${m[1]}#${m[2]}` : m[1]).toLowerCase();
+  if (!/[\d#-]/.test(target)) return null; // "cost of living" is a question for the agent, not a card
   return /^this week$/i.test(target) ? { kind: "week" } : { kind: "card", target };
 }
 

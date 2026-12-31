@@ -263,3 +263,8 @@ test("158.2 a throw in the ledger never stops the spend row beside it", () => {
   assert.doesNotThrow(() => recordCall(bad, "lld", { model: M, tokensIn: 1 }, NOW));
   assert.doesNotThrow(() => ensureCostLedger(db()));
 });
+
+test("review: an ordinary question about cost is left to the agent", () => {
+  for (const q of ["cost of living", "cost of steel", "what is the cost of this", "cost of a new pump"]) assert.equal(costCommand(q), null, q);
+  assert.deepEqual(costCommand("cost of H-7D6VKE"), { kind: "card", target: "h-7d6vke" }); assert.deepEqual(costCommand("cost of #12"), { kind: "card", target: "#12" });
+});
