@@ -206,7 +206,11 @@ export function isComplaint(post: ReadPost | { text?: string } | null | undefine
 
 /** Group complaints by theme; requires at least 2 distinct people per theme. */
 export function themes(input: ReadPost[] | ReadPostsResult): ThemesResult {
-  const read = Array.isArray(input) ? readPosts(input) : input;
+  // Part 2 fix: a list of already-read posts was sent back through readPosts, which wants "public: true" they no longer carry, so every one was dropped as not public.
+  const isRead = (p: unknown): p is ReadPost => !!p && typeof p === "object" && typeof (p as ReadPost).authorKey === "string" && Number.isFinite((p as ReadPost).dateMs) && typeof (p as ReadPost).text === "string" && typeof (p as ReadPost).link === "string";
+  const read: ReadPostsResult | null | undefined = !Array.isArray(input) ? input
+    : input.length > 0 && input.every(isRead) ? { status: "ok", posts: input as ReadPost[], counts: { ...NO_COUNTS, input: input.length, kept: input.length } }
+    : readPosts(input);
   if (!read || read.status === "could not read") {
     return { status: "could not read", themes: [], singlePersonCount: 0, unreadCount: 0, notComplaintsCount: 0 };
   }
@@ -215,7 +219,7 @@ export function themes(input: ReadPost[] | ReadPostsResult): ThemesResult {
   if (posts.length === 0) {
     return { status: "nothing found", themes: [], singlePersonCount: 0, unreadCount, notComplaintsCount: 0 };
   }
-  const buckets = new Map<ThemeName, { people: Set<string>; newestMs: number; newestDate: string; quotes: ThemeQuote[] }>();
+  const buckets = new Map<ThemeName, { people: Set<string>; newestMs: number; newestDate: string; quotes: ThemeQuote[]; quoted: Set<string> }>();
   let notComplaintsCount = 0;
   for (const post of posts) {
     if (isComplaint(post).verdict !== "yes") {
@@ -226,7 +230,7 @@ export function themes(input: ReadPost[] | ReadPostsResult): ThemesResult {
       if (!rule.re.test(post.text)) continue;
       let b = buckets.get(rule.theme);
       if (!b) {
-        b = { people: new Set(), newestMs: post.dateMs, newestDate: post.date, quotes: [] };
+        b = { people: new Set(), newestMs: post.dateMs, newestDate: post.date, quotes: [], quoted: new Set() };
         buckets.set(rule.theme, b);
       }
       b.people.add(post.authorKey);
@@ -234,7 +238,8 @@ export function themes(input: ReadPost[] | ReadPostsResult): ThemesResult {
         b.newestMs = post.dateMs;
         b.newestDate = post.date;
       }
-      if (b.quotes.length < MAX_QUOTES_PER_THEME && !b.quotes.some((q) => q.link === post.link)) {
+      if (b.quotes.length < MAX_QUOTES_PER_THEME && !b.quoted.has(post.authorKey) && !b.quotes.some((q) => q.link === post.link)) { // part 2 fix: two quotes from two people, not one loud person twice
+        b.quoted.add(post.authorKey);
         b.quotes.push({ text: shortenQuote(post.text), link: post.link });
       }
     }

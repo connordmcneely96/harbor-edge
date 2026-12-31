@@ -38,6 +38,7 @@ import { LISTING_START, approveTool, checkTool, gateFor, gateStates, gateStatus,
 import { renderSkill, renderSkills, skillsIntent } from "./skills";
 import { appSend, orbitMcpUrl, type AppsEnv, missingFor } from "./apps";
 import { intakeOf } from "./tenant";
+import { parseComplaints } from "./complaint-read";
 import { guarded, isBreakerOpen, mcpName, modelName } from "./breaker-use";
 
 const INSTANCE = "harbor-primary";
@@ -103,6 +104,9 @@ export function rulesCommand(body: string, selfName = ""): { decline: string | n
   const m = /^rules(?:\s+(?:decline|no)(?:\s+([a-z0-9]{1,12}))?)?[.!?]?$/i.exec(withoutSelf(body, selfName).replace(/`/g, "").trim().replace(/\s+/g, " "));
   return m ? { decline: /\s(?:decline|no)\b/i.test(m[0]) ? (m[1] ?? "") : null } : null;
 }
+
+/** "@LLD Agent complaints about <tool>" (runway 79, part 2), or "complaints weekly on|off …". */
+export function complaintsCommand(body: string, selfName = "") { return parseComplaints(withoutSelf(body, selfName)); }
 
 /** "@LLD Agent my list" (runway 181, part 2): the one list of what waits for a person. Only reads, so an agent may ask too. */
 export function listCommand(body: string, selfName = ""): boolean {
@@ -525,6 +529,8 @@ export class AgentBrain extends DurableObject<Env> {
       }
       const ea = everyappCommand(inv.trigger.body, selfName);
       if (ea) return void (await say(ea));
+      const cc = complaintsCommand(inv.trigger.body, selfName);
+      if (cc) { await this.loadNames(); return void (await say(await intake.complaintsCommand(cc, { person: !this.agents.has(inv.trigger.authorId) && this.mayResume(inv.trigger.authorId, this.names.get(inv.trigger.authorId) ?? "someone") }, spaceId).catch(() => "Could not read the complaints. That is not the same as nothing found."))); }
       if (listCommand(inv.trigger.body, selfName)) { await this.loadNames(); return void (await say(await intake.myList({ id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "someone", agent: this.agents.has(inv.trigger.authorId) }).catch(() => "Could not read the list. That is not the same as nothing waiting."))); }
       if (waitingCommand(inv.trigger.body, selfName)) return void (await say((await intake.waitingNow()).text));
       const rl = rulesCommand(inv.trigger.body, selfName); // runway 127, part 2
