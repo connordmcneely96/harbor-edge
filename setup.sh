@@ -25693,6 +25693,8 @@ cat > src/big-ask.ts <<'HARBOR_EOF'
 // clock (the caller passes the time in ms), no setting. Part 2 keeps the requests and is called by Harbor; it blocks nothing yet.
 // Words in "why" are the agent's own and are only ever shown, never read as an approval.
 
+import { cardLines, cardOfTarget, cardTarget, looksLikeSecret, looksLikeSpend, moneyShort, spendCard, termsOf, YES_LASTS_MS } from "./spend-stop";
+
 export type Level = 1 | 2 | 3;
 
 export const ASK_TTL_MS = 24 * 3_600_000;
@@ -25842,6 +25844,7 @@ export function holds(req: BigRequest, action: unknown, target: unknown, now: un
   if (normalAction(action) !== req.action) return { holds: false, reason: "other-action" };
   if (target !== req.target) return { holds: false, reason: "target-changed" };
   if (now >= req.expiresAt) return { holds: false, reason: "expired" };
+  if (req.action === "spend" && now >= d.at + YES_LASTS_MS) return { holds: false, reason: "expired" }; // a money yes lasts 15 minutes (runway 170)
   return { holds: true };
 }
 
@@ -25856,11 +25859,19 @@ export function clean(v: unknown, max = 120): string {
 /** At most ten short lines for a phone. Every field is the agent's data, shown as such. */
 export function cardText(req: BigRequest): string {
   const r = (req ?? {}) as Partial<BigRequest>;
+  const sc = r.action === "spend" ? cardOfTarget(r.target) : null;
   const exp = typeof r.expiresAt === "number" && Number.isFinite(r.expiresAt) && Math.abs(r.expiresAt) <= 8.64e15
     ? new Date(r.expiresAt).toISOString().replace(".000Z", "Z") : "not on record";
   const status = r.decision
     ? `${r.decision.yes === true ? "Yes" : "No"} by ${clean(r.decision.who, 60)}`
     : "Waiting for a person";
+  if (sc) return [
+    `Money request. Agent: ${clean(r.agent, 60)}`,
+    ...cardLines(sc).map((l) => clean(l, 200)),
+    `Agent says why: "${clean(r.why, 160)}"`,
+    "Harbor never pays. A person pays it at the shop. A yes fits this card only, once, for 15 minutes.",
+    `Status: ${status}`,
+  ].join("\n");
   return [
     `Level ${r.level === 1 || r.level === 2 ? r.level : 3} request`,
     `Agent: ${clean(r.agent, 60)}`,
@@ -25926,14 +25937,12 @@ export function stateOf(req: BigRequest, usedAt: number | null, now: number): As
   return now >= req.expiresAt ? "too late" : "waiting";
 }
 
+export const SECRET_NO = "Refused: that has what looks like a card number, account or address. Nothing was stored. Never send those: a person types them at the shop.";
 /** What an agent may not even ask for. A refusal is an answer, never a card. */
 export function refusal(action: unknown, target: unknown, why: unknown): string | null {
   const act = normalAction(action), tgt = typeof target === "string" ? target.normalize("NFKC") : "";
   if (/(^|-)(and|then)(-|$)|[,&+;]/.test(act)) return "One thing at a time: ask for one action, then ask again for the next.";
   if (act === "delete" && /\b(api[ -]?keys?|keys?|tokens?|secrets?|credentials?|passwords?)\b/i.test(tgt)) return "Refused: an agent may not delete a key, token or secret. A person does that.";
-  if ((act === "spend" || act === "pay") && !/(?:[$€£]\s?\d|\d(?:[.,]\d+)*\s?(?:usd|eur|gbp|dollars?|euros?|pounds?|cents?)\b)/i.test(`${tgt} ${typeof why === "string" ? why : ""}`)) {
-    return "Refused: no price is named. A call with no known price is not treated as free. Say how much, as in \"spend on <thing> $5: why\".";
-  }
   return null;
 }
 
@@ -25944,13 +25953,25 @@ export interface AskText { action: string; target: string; why: string }
 export async function bigAsk(host: AskHost, from: Asker, ask: AskText, space: string, root: string): Promise<string> {
   try {
     if (!from.agent) return "Only an agent asks this way. A person just decides on the card.";
+    if (looksLikeSecret(ask.action, ask.target, ask.why)) return SECRET_NO; // before anything is stored, shown or logged
     const no = refusal(ask.action, ask.target, ask.why);
     if (no) return no;
     if (ask.target.length > 300 || ask.why.length > 600) return "Too long. Name the target in under 300 characters and the why in under 600.";
-    if (!ensureAsks(host.sql)) return "Could not record the request. That is not the same as a no. Ask again later.";
     const now = host.now();
-    const req = request(from.name, ask.action, ask.why, ask.target, now);
-    const label = `${clean(req.action, 40)} on ${clean(req.target, 80)}`;
+    let { action, target } = ask, money = "";
+    const act = normalAction(action);
+    // Money (runway 170): spend/pay, and any other level-3 ask that looks like it costs money, becomes an exact money card or says what is missing.
+    if (act === "spend" || act === "pay" || (levelOf(act) === 3 && !LEVELS.has(act) && looksLikeSpend({ kind: act, text: `${ask.action} ${ask.target} ${ask.why}` }).spend !== false)) {
+      const made = spendCard(termsOf(ask.target, `${ask.target}. ${ask.why}`, now));
+      if ("ask" in made) return `This costs money, so it needs an exact card. Missing: ${made.ask.join("; ")}. Nothing was recorded. Ask again with the exact total, the fee, the currency, who is paid, and "one time" or "each month".`;
+      action = "spend"; target = cardTarget(made.card);
+      money = ` Harbor never pays: a person pays it at the shop. A yes fits this exact card, once, for 15 minutes.`;
+      ask = { ...ask, action, target };
+    }
+    if (!ensureAsks(host.sql)) return "Could not record the request. That is not the same as a no. Ask again later.";
+    const req = request(from.name, action, ask.why, target, now);
+    const sc = action === "spend" ? cardOfTarget(req.target) : null;
+    const label = sc ? `${clean(sc.what, 80)}, ${moneyShort(sc.totalCents, sc.currency)} to ${clean(sc.payee, 60)}` : `${clean(req.action, 40)} on ${clean(req.target, 80)}`;
     if (req.level === 1) return `Level 1: ${label} needs no answer. Go ahead. It changes nothing.`;
     const open = host.sql.exec("SELECT * FROM big_asks WHERE id = ?", req.id).toArray().map(rowOf)[0] ?? null;
     if (req.level === 2) {
@@ -25963,7 +25984,7 @@ export async function bigAsk(host: AskHost, from: Asker, ask: AskText, space: st
     const priv = await host.isPrivate(space).catch(() => true);
     store(host, req, from, space, root, priv, "pending");
     await cardStep(host, now);
-    return `Waiting for a person: ${label}. Only a person's tap on the card answers; words in this thread do not. Nothing is blocked yet: Harbor records this and asks.`;
+    return `Waiting for a person: ${label}. Only a person's tap on the card answers; words in this thread do not. Nothing is blocked yet: Harbor records this and asks.${money}`;
   } catch (e) {
     if (e instanceof RangeError || e instanceof TypeError) return `Not asked: ${String(e.message).slice(0, 80)}.`;
     return "Could not record the request. That is not the same as a no. Ask again later.";
@@ -26064,7 +26085,10 @@ export async function replyStep(host: AskHost): Promise<void> {
       const d = r.req.decision;
       const who = clean(d.who, 60), what = `${clean(r.req.action, 40)} on ${clean(r.req.target, 80)}`;
       const mention = r.askerId ? `[@${r.askerName.replace(/[\[\]()\r\n]/g, " ").trim() || "agent"}](#member:${r.askerId.replace(/[^\w-]/g, "")}) ` : "";
-      const text = `${mention}${d.yes ? "Yes" : "No"} from ${who} at ${stamp(d.at)}, a person's own tap. ${what}. ` +
+      const sc = r.req.action === "spend" ? cardOfTarget(r.req.target) : null;
+      const amt = sc ? moneyShort(sc.totalCents, sc.currency) + (sc.laterCents !== null ? ` now, then ${moneyShort(sc.laterCents, sc.currency)} ${sc.repeats}` : sc.repeats !== "once" ? ` ${sc.repeats}` : "") : "";
+      const text = sc ? `${mention}${who} said ${d.yes ? "yes" : "no"} to ${amt} to ${clean(sc.payee, 60)}. ${d.yes ? `A person pays it at the shop. This yes fits only this card, once, until ${stamp(Math.min(r.req.expiresAt, d.at + YES_LASTS_MS))}.` : "Do not do it."} ${marker}`
+        : `${mention}${d.yes ? "Yes" : "No"} from ${who} at ${stamp(d.at)}, a person's own tap. ${what}. ` +
         (d.yes ? "It covers that action on that target, once, until " + stamp(r.req.expiresAt) + ". A yes does not mean you have seen it: say so when you act." : "Do not do it.") + ` ${marker}`;
       try { await host.post(r.space, r.root, text); host.sql.exec("UPDATE big_asks SET reply = 'sent' WHERE id = ?", r.req.id); } catch { /* stays "sending": the next pass looks before it sends again */ }
     }
@@ -30268,6 +30292,8 @@ const WORDS: [RegExp, string][] = [
   [/\b(?:save|store|add|enter)\b.{0,20}\b(?:card|payment method|billing details)\b/i, "a card saved for later"],
   [/(?:[$€£]\s?\d[\d.,]*|\b\d[\d.,]*\s?(?:usd|eur|gbp|dollars?|euros?))\s*(?:\/|per|a|an|each)\s*(?:mo\b|month|yr\b|year|week|user|seat)/i, "a repeating charge"],
 ];
+/** A time `Date` can show. Without this a huge finite number made `cardLines` throw (part 1 fault). */
+const inRange = (v: unknown): boolean => typeof v === "number" && Number.isFinite(v) && Math.abs(v) <= 8.64e15;
 const cents = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 
 /** When in doubt it is a spend: a false stop costs a tap, a missed one costs money. */
@@ -30303,9 +30329,9 @@ export function spendCard(a: Action | null | undefined): { card: Card } | { ask:
   if (!["once", "weekly", "monthly", "yearly"].includes(a?.repeats as string)) ask.push("if it is one time or repeats");
   const later = a?.laterCents !== undefined;
   if (later && !cents(a?.laterCents)) ask.push("what it costs later");
-  if (later && !Number.isFinite(a?.laterFrom)) ask.push("when the later price starts");
+  if (later && !inRange(a?.laterFrom)) ask.push("when the later price starts");
   if (a?.repeats !== "once" && a?.totalCents === 0 && !later) ask.push("what it costs after the free part");
-  if (!Number.isFinite(a?.holdsUntil)) ask.push("until when the price holds");
+  if (!inRange(a?.holdsUntil)) ask.push("until when the price holds");
   if (ask.length) return { ask };
   const c = { what, payee, totalCents: a!.totalCents!, feeCents: a!.feeCents!, currency, repeats: a!.repeats!, laterCents: later ? a!.laterCents! : null, laterFrom: later ? a!.laterFrom! : null, holdsUntil: a!.holdsUntil! };
   return { card: { ...c, seal: seal(c) } };
@@ -30338,6 +30364,96 @@ export function mayPay(card: Card | null | undefined, yes: Yes | null | undefine
   if (!Array.isArray(used)) return no("it can't be told if the yes was used before");
   if (used.includes(yes.id)) return no("the yes was already used");
   return { may: true, words: "a person may press pay", uses: yes.id };
+}
+
+// ── Part 2: the words an agent writes become a card; card numbers are refused (runway 170, part 2) ──
+const NO_MINOR = /^(?:JPY|KRW|VND|CLP|ISK|XAF|XOF)$/;
+const symbolOf: Record<string, string> = { USD: "$", EUR: "€", GBP: "£" };
+/** "$20.00" for the three common symbols, else "20.00 CAD". */
+export function moneyShort(n: number, currency: string): string {
+  const s = symbolOf[currency];
+  return s && !NO_MINOR.test(currency) ? s + money(n, currency).split(" ")[0] : money(n, currency);
+}
+
+const luhn = (d: string): boolean => { let sum = 0, dbl = false; for (let i = d.length - 1; i >= 0; i--) { let n = d.charCodeAt(i) - 48; if (dbl) { n *= 2; if (n > 9) n -= 9; } sum += n; dbl = !dbl; } return sum % 10 === 0; };
+const LABELLED = /\b(?:card|account|acct|routing|iban|cvv|cvc|sort ?code)\b\s*(?:(?:number|num|no|nr|#|is|:|=|code)\b\.?\s*)+[:=#]?\s*\d[\d -]{5,}/i; // six digits or more: "card #637" is a pull request
+const OTHER_SECRET: RegExp[] = [
+  /\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,4})?\b/, // IBAN
+  /\bcv[vc]\s*:?\s*\d{3,4}\b/i,
+  /\b(?:exp(?:iry|ires)?|valid thru)\b\s*:?\s*\d{1,2}\s*[/-]\s*\d{2,4}/i,
+  // A street: plain words only for the unmistakable kinds, a capital letter for the rest ("PR 5 fix it the right way" is no address).
+  /\b\d{1,6}\s+(?:(?!(?:the|a|an|to|of|in|on|for|and|or|per|more|other)\b)[\p{L}\d.'-]+\s+){1,3}(?:street|road|avenue|lane|boulevard|blvd)\b/iu,
+  /\b\d{1,6}\s+(?:\p{Lu}[\p{L}\d.'-]*\s+){1,3}(?:St|Rd|Ave|Ln|Drive|Dr|Court|Ct|Way|Place|Pl)\b/u,
+  /\b(?:billing|shipping|home|mailing|street) address\b\s*(?:is|:)/i,
+  /\bp\.?o\.? box\s*\d+/i,
+  /[\w.+-]+@[\w-]+\.[\w.-]+/, // an email address
+];
+/** True when the text holds what looks like a card number, an account, an address or an email. Says nothing about which part, so it can't repeat it. */
+export function looksLikeSecret(...parts: unknown[]): boolean {
+  for (const p of parts) {
+    if (typeof p !== "string") continue;
+    const t = p.normalize("NFKC").replace(/[\p{Cf}\p{Cc}]/gu, (c) => (c === "\n" || c === "\t" ? " " : "")).replace(/\b\d{4}-\d{2}-\d{2}\b/g, "a date");
+    for (const m of t.matchAll(/(?<![\d.,$€£])\d(?:[ -]?\d){12,18}(?!\d)/g)) {
+      const digits = m[0].replace(/\D/g, "");
+      if (digits.length >= 13 && digits.length <= 19 && (/[ -]/.test(m[0]) || luhn(digits))) return true;
+    }
+    if (LABELLED.test(t) || OTHER_SECRET.some((re) => re.test(t))) return true;
+  }
+  return false;
+}
+
+const AMT = String.raw`(?:([$€£])\s?(\d[\d,]{0,14})(?:\.(\d{1,2}))?|(\d[\d,]{0,14})(?:\.(\d{1,2}))?\s?(usd|eur|gbp|dollars?|euros?|pounds?|[a-z]{3}\b))`;
+interface Raw { int: string; frac: string; sym: string; unit: string }
+const rawAt = (t: string, before: string, after = ""): Raw | null => {
+  const m = new RegExp(before + AMT + after, "i").exec(t);
+  return m ? { sym: m[1] ?? "", int: (m[2] ?? m[4] ?? "").replace(/,/g, ""), frac: m[3] ?? m[5] ?? "", unit: (m[6] ?? "").toUpperCase() } : null;
+};
+const CODES = /\b(USD|EUR|GBP|CAD|AUD|NZD|CHF|JPY|KRW|SEK|NOK|DKK|MXN|INR|BRL|PLN|CZK|SGD|HKD|ZAR|CNY)\b/i;
+/** What an agent wrote, read into the Action fields. A field that isn't plainly there stays missing, so `spendCard` asks for it. Never guesses a total. */
+export function termsOf(what: string, text: string, now: number): Action {
+  const t = text.normalize("NFKC").replace(/\s+/g, " ");
+  const sep = String.raw`\s*(?:is|of|:|=)?\s*`;
+  const total = rawAt(t, String.raw`\btotal\b(?:\s+(?:charged|today|now|due))*${sep}`) ?? rawAt(t, "", String.raw`\s*(?:today|now|due now|up ?front)\b`);
+  const feeAmt = rawAt(t, String.raw`\bfees?\b${sep}`);
+  const noFee = /\bno (?:extra |other )?fees?\b|\bfees?\s*(?:is|of|:|=)?\s*(?:none|nil|zero)\b|\bwithout (?:a |any )?fees?\b|\bfee[- ]free\b/i.test(t);
+  const later = rawAt(t, String.raw`\b(?:then|later|after(?: that)?|afterwards)\b\s*:?\s*`);
+  const code = CODES.exec(t)?.[1]?.toUpperCase();
+  const sym = [total, feeAmt, later].map((r) => r?.sym).find(Boolean);
+  const unit = [total, feeAmt, later].map((r) => r?.unit).find(Boolean);
+  const currency = code ?? (sym === "€" ? "EUR" : sym === "£" ? "GBP" : sym === "$" ? "USD" : unit && /^(?:USD|DOLLARS?)$/.test(unit) ? "USD" : unit && /^(?:EUR|EUROS?)$/.test(unit) ? "EUR" : unit && /^(?:GBP|POUNDS?)$/.test(unit) ? "GBP" : unit && /^[A-Z]{3}$/.test(unit) ? unit : undefined);
+  const conv = (r: Raw | null): number | undefined => {
+    if (!r || !/^\d{1,13}$/.test(r.int)) return undefined;
+    const n = NO_MINOR.test(currency ?? "") ? (r.frac ? NaN : Number(r.int)) : Number(r.int) * 100 + Number((r.frac + "0").slice(0, 2));
+    return Number.isSafeInteger(n) ? n : undefined;
+  };
+  const kinds = new Set<string>();
+  if (/\bone[- ]?time\b|\bonce\b|\bsingle payment\b/i.test(t)) kinds.add("once");
+  if (/\b(?:each|every|a|per) month\b|\bmonthly\b|\/ ?mo(?:nth)?\b/i.test(t)) kinds.add("monthly");
+  if (/\b(?:each|every|a|per) (?:year|yr)\b|\b(?:yearly|annual(?:ly)?)\b|\/ ?(?:yr|year)\b/i.test(t)) kinds.add("yearly");
+  if (/\b(?:each|every|a|per) week\b|\bweekly\b|\/ ?wk\b/i.test(t)) kinds.add("weekly");
+  const iso = /\b(?:from|starting|starts|on)\s+(\d{4})-(\d{2})-(\d{2})\b/i.exec(t), days = /\b(?:after|in)\s+(\d{1,3})\s+(day|week)s?\b/i.exec(t);
+  let laterFrom: number | undefined;
+  if (iso) { const d = Date.UTC(+iso[1]!, +iso[2]! - 1, +iso[3]!); if (new Date(d).toISOString().startsWith(`${iso[1]}-${iso[2]}-${iso[3]}`)) laterFrom = d; }
+  else if (days) laterFrom = now + Number(days[1]) * (days[2]!.toLowerCase() === "week" ? 7 : 1) * 86_400_000;
+  const laterCents = conv(later);
+  const payee = /\b(?:payee|paid to|pay(?:ing)? to|payable to|merchant)\b\s*(?:is|:|=)?\s*([^,;\n]{1,80})/i.exec(t)?.[1]?.split(/\s+(?:total|fee|one[- ]?time|once|each|every|monthly|yearly|weekly)\b/i)[0]?.replace(/[.\s]+$/, "");
+  const a: Action = { text: what, payee, totalCents: conv(total), currency, holdsUntil: now + YES_LASTS_MS };
+  a.feeCents = feeAmt ? conv(feeAmt) : noFee ? 0 : undefined;
+  if (kinds.size === 1) a.repeats = [...kinds][0] as Action["repeats"];
+  if (laterCents !== undefined) { a.laterCents = laterCents; if (laterFrom !== undefined) a.laterFrom = laterFrom; }
+  return a;
+}
+/** The card's terms as one string, without the clock: the same terms are the same target, a new total is a new one. */
+export const cardTarget = (c: Card): string => JSON.stringify([c.what, c.payee, c.totalCents, c.feeCents, c.currency, c.repeats, c.laterCents, c.laterFrom]);
+/** The card a target stands for, or null when it is not one (never a guess). */
+export function cardOfTarget(target: unknown): Card | null {
+  try {
+    const v: unknown = JSON.parse(String(target));
+    if (!Array.isArray(v) || v.length !== 8) return null;
+    const [text, payee, totalCents, feeCents, currency, repeats, laterCents, laterFrom] = v as [string, string, number, number, string, Action["repeats"], number | null, number | null];
+    const r = spendCard({ text, payee, totalCents, feeCents, currency, repeats, holdsUntil: 0, ...(laterCents === null ? {} : { laterCents, laterFrom: laterFrom ?? undefined }) });
+    return "card" in r && cardTarget(r.card) === String(target) ? r.card : null;
+  } catch { return null; }
 }
 HARBOR_EOF
 
