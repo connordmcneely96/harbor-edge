@@ -568,3 +568,12 @@ describe("foreman part 2: beside the Worker's own code", () => {
     await (IntakeBrain.prototype as unknown as { foremanTick: (n: number) => Promise<void> }).foremanTick.call(dead, 1);
   });
 });
+
+test("review: a plan nobody starts in a week frees its place, and one with a person says how to end it", async () => {
+  const x = world(), id = planId(await say(x.h, { op: "plan", request: "never started" }));
+  await foremanTick(x.h, 1000 + 7 * 86_400_000); assert.match(await say(x.h, { op: "plans" }), new RegExp(id));
+  await foremanTick(x.h, 1001 + 7 * 86_400_000); assert.equal(await say(x.h, { op: "plans" }), "No open plans.");
+  const y = await started();
+  await foremanTick(y.h, 10 * 86_400_000);
+  assert.match(y.w.posts.at(-1)!, /goes to a person: no answer[\s\S]*stop plan/);
+});

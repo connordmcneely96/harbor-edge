@@ -25703,6 +25703,9 @@ export function seat(agents: { id: string; name: string }[], assignee: string): 
   const hits = want === "" ? [] : agents.filter((a) => engine(a.name).includes(want));
   return hits.length === 1 ? hits[0]! : hits.length ? "many" : "none";
 }
+/** A plan with a person's job stays open until it is stopped, and only three may be open. */
+const overTo = (id: string): string => `The plan waits. When it is settled, say \`@LLD Agent stop plan ${id}\`.`;
+const PROPOSED_KEEP_MS = 7 * 86_400_000;
 const plain = (s: string): string => s.replace(/[\[\]()\p{C}]/gu, "").replace(/\s+/g, " ").trim().slice(0, 40) || "agent";
 /** Words from outside never mention or wake anyone, and never close the code block they sit in. */
 const quiet = (v: unknown, max = FIELD_MAX): string => {
@@ -25814,7 +25817,7 @@ export async function advance(h: ForemanHost, id: string, now: number): Promise<
     if (typeof s === "string") {
       const why = s === "none" ? `no ${plain(job.assignee ?? "engine")} in the room` : `more than one ${plain(job.assignee ?? "engine")} in the room`;
       save(h, id, { ...again.plan, jobs: again.plan.jobs.map((x) => (x.id === job.id ? { ...x, state: "person" as const, why } : x)) }, now);
-      await h.post(sp, root, `🧭 Job ${quiet(job.id, 40)} goes to a person: ${why}.`).catch(() => null);
+      await h.post(sp, root, `🧭 Job ${quiet(job.id, 40)} goes to a person: ${why}. ${overTo(id)}`).catch(() => null);
       return `Job ${quiet(job.id, 40)} goes to a person: ${why}.`;
     }
     const go = start(again.plan, job.id, now);
@@ -25875,6 +25878,8 @@ function answers(body: string): (Record<string, unknown> | null)[] {
 export async function foremanTick(h: ForemanHost, now: number): Promise<void> {
   ensureForeman(h.sql);
   if (await h.paused()) return;
+  // A plan nobody started in a week is old: it must not keep one of the three places.
+  h.sql.exec("UPDATE foreman_plans SET status = 'closed', updated_at = ? WHERE status = 'proposed' AND created_at < ?", now, now - PROPOSED_KEEP_MS);
   for (const r of rows(h, "SELECT id FROM foreman_plans WHERE status = 'running'")) {
     try { await tickOne(h, String(r.id), now); } catch (err) { console.error(JSON.stringify({ msg: "foreman tick failed", error: String(err).slice(0, 200) })); }
   }
@@ -25913,7 +25918,7 @@ async function tickOne(h: ForemanHost, id: string, now: number): Promise<void> {
     person = `Job ${quiet(j.id, 40)} goes to a person: ${why}.`;
   }
   save(h, id, p, now, top);
-  if (person) await h.post(sp, root, `🧭 ${person}`).catch(() => null);
+  if (person) await h.post(sp, root, `🧭 ${person} ${overTo(id)}`).catch(() => null);
   await advance(h, id, now); // posts a sent-back job again, hands out the next one, or finishes
 }
 HARBOR_EOF
