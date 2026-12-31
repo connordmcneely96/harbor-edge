@@ -3,6 +3,7 @@
 // Part 2 (below) wires it: POST /_mail/hook. An email can never approve, merge, spend, deploy or delete, and Harbor never answers one.
 
 import { plantedOrders } from "./planted";
+import { readCapped } from "./seat-rights";
 import { gateOutside, getHold, heldLine, type HoldSql } from "./hold";
 
 export const TOLERANCE_MS = 5 * 60 * 1000;
@@ -291,6 +292,7 @@ export function cardsFor(mails: Mail[], rules: Rules, seen: Set<string> = new Se
 // and nothing opens an attachment. Harbor never answers an email.
 
 export const MAX_BODY_BYTES = 256 * 1024;
+export const HARD_MAX_BYTES = 8 * 1024 * 1024;
 /** Cards one day of mail may make. The day is the UTC day. */
 export const MAIL_CARDS_PER_DAY = 20;
 const DAY_MS = 86_400_000;
@@ -445,6 +447,13 @@ export function markRead(sql: HoldSql, ref: string, now: number): void {
   sql.exec("UPDATE mail_seen SET body = '' WHERE state = 'card' AND used = 1 AND at < ?", now - 30 * DAY_MS).toArray();
 }
 
+/** Held mail of a day that gets its own line. A stranger's flood must not fill the team's thread; the rest is only in the held list. */
+export const HELD_LINES_PER_DAY = 5;
+export function heldLineToday(sql: HoldSql, now: number): "line" | "last" | "quiet" {
+  const n = Number(sql.exec("SELECT COUNT(*) AS n FROM mail_seen WHERE state = 'held' AND at >= ?", Math.floor(now / DAY_MS) * DAY_MS).toArray()[0]?.n);
+  return !Number.isSafeInteger(n) || n < HELD_LINES_PER_DAY ? "line" : n === HELD_LINES_PER_DAY ? "last" : "quiet";
+}
+
 /** One line for the shared screen: the source, the kinds, the reason. Never the mail's words. */
 export function heldMailLine(sql: HoldSql, holdId: number, reason: string, now: number): string {
   const row = getHold(sql, holdId, now);
@@ -463,8 +472,10 @@ export async function mailHook(request: Request, env: MailEnv, accept: Accept, n
   const secret = env?.MAIL_HOOK_SECRET;
   if (typeof secret !== "string" || !secret.trim()) return new Response("not found", { status: 404 });
   if (request.method !== "POST") return new Response("POST only", { status: 405, headers: { allow: "POST" } });
-  let raw: string;
-  try { raw = await request.text(); } catch { return new Response("could not read the body", { status: 400 }); }
+  let raw: string | null;
+  // Far past any real mail nothing is read or checked: an unsigned giant could otherwise use up the memory.
+  try { raw = request.body ? await readCapped(request.body, HARD_MAX_BYTES) : ""; } catch { return new Response("could not read the body", { status: 400 }); }
+  if (raw === null) return new Response("too large", { status: 413 });
   let v: Verified;
   try { v = await verify(request.headers, raw, secret, now); } catch { return new Response("try again", { status: 503, headers: { "retry-after": "60" } }); }
   if (!v.ok) return new Response("bad signature", { status: 401 });

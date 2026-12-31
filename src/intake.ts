@@ -109,7 +109,7 @@ import { engineOf, extractPatch, refusePatch } from "./patch";
 import { PLANTED_LINE, plantedLine, plantedOrders } from "./planted";
 import { bridgeView, cardItems, collect, holdItems, merge as mergeQueue, myListText, pullItems, questionItems, signInItems, type QueueSource } from "./review-queue";
 import { HOLD_BUTTONS, decideByVote, gateOutside, getHold, listHolds, heldNotice, holdStatusLine, noAdmins } from "./hold";
-import { heldMailLine, mailRef, markRead as markMailRead, pendingCards, processMail, rulesFrom as mailRules, type Mail } from "./mail-gate";
+import { heldLineToday, heldMailLine, mailRef, markRead as markMailRead, pendingCards, processMail, rulesFrom as mailRules, type Mail } from "./mail-gate";
 import { saveAndCheck, sameMeaning, sayResult } from "./read-back";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet, ROUNDUP_HOUR, roundup } from "./later";
 import { costsOf, qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
@@ -6596,7 +6596,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       const holdId = r.outcome === "held" ? r.holdId : r.outcome === "duplicate" && r.state === "held" ? r.holdId : null;
       const why = r.outcome === "held" || r.outcome === "duplicate" ? r.reason : "";
       if (holdId !== null && !(await this.ctx.storage.get(`mailline:${ref}`))) {
-        await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: heldMailLine(sql, holdId, why, now), actingMode: "direct" });
+        const say = heldLineToday(sql, now);
+        if (say !== "quiet") await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: heldMailLine(sql, holdId, why, now) + (say === "last" ? " More held mail today joins the list without a line here." : ""), actingMode: "direct" });
         await this.ctx.storage.put(`mailline:${ref}`, now);
       }
     } catch (err) { console.error(JSON.stringify({ msg: "mail side effect failed", error: String(err).slice(0, 160) })); }

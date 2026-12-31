@@ -401,3 +401,13 @@ test("odd input never throws: empty, odd ids, names with odd characters, unknown
   const p = parseMail(JSON.stringify({ id: "z", from: "ann@example.com", authenticated: "true" }));
   assert.equal(p.ok && p.mail.authenticated, false); // only a real true counts
 });
+
+test("review: a flood of held mail gives five lines a day, one that says so, then none; a giant body is refused unread", async () => {
+  const { heldLineToday, HARD_MAX_BYTES, HELD_LINES_PER_DAY } = await import("../src/mail-gate.ts");
+  const at = (n: unknown) => heldLineToday({ exec: () => ({ toArray: () => [{ n }] }) } as never, 0);
+  assert.deepEqual([1, HELD_LINES_PER_DAY - 1, HELD_LINES_PER_DAY, HELD_LINES_PER_DAY + 1].map(at), ["line", "line", "last", "quiet"]);
+  assert.equal(at(NaN), "line");
+  let asked = 0;
+  const r = await mailHook(new Request("https://x.y/_mail/hook", { method: "POST", body: "x".repeat(HARD_MAX_BYTES + 1) }), { MAIL_HOOK_SECRET: "s" }, async () => { asked++; return { outcome: "card" }; }, 0);
+  assert.deepEqual([r.status, asked], [413, 0]);
+});
