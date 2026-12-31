@@ -3598,12 +3598,15 @@ function getHeader(headers: Record<string, string | undefined> | null | undefine
   return null;
 }
 
+const FAR_SECS = 30 * 86_400;
+/** Longer than this and a person hears about it instead of Harbor waiting. */
+export const LONGEST_WAIT_MS = 86_400_000;
+
 function parseRetryAfter(value: string | null, nowMs: number): number | null {
   if (!value) return null;
   if (/^\d+$/.test(value)) {
     const secs = Number(value);
-    if (!Number.isFinite(secs) || secs < 0) return nowMs;
-    return nowMs + secs * 1000;
+    return nowMs + Math.min(secs, FAR_SECS) * 1000; // an endless number is a very long wait, not "now"
   }
   const parsedDate = Date.parse(value);
   if (Number.isNaN(parsedDate)) return null;
@@ -3626,7 +3629,7 @@ function isBadUrl(url: string | undefined): boolean {
  * Classify why a link could not be read from status, headers, and initial text.
  * Never guesses: uncertain cases return "not_sure".
  */
-export function sortError(facts: ErrorFacts | null | undefined, now: number = Date.now()): SortedError {
+export function sortError(facts: ErrorFacts | null | undefined, now: number): SortedError {
   const f: ErrorFacts = facts && typeof facts === "object" ? facts : {};
   const status = typeof f.status === "number" ? f.status : null;
   const title = typeof f.title === "string" ? f.title : "";
@@ -3641,6 +3644,12 @@ export function sortError(facts: ErrorFacts | null | undefined, now: number = Da
   }
   if (f.timedOut || code === "ETIMEDOUT" || code === "ABORT_ERR" || code === "TIMEOUT" || status === 408 || status === 504) {
     return { reason: "timed_out", status, retryAt: null, detail: "The request timed out." };
+  }
+  if (code === "ENOTFOUND") {
+    return { reason: "not_found", status, retryAt: null, detail: "There is no site at this address." };
+  }
+  if (/^(?:ECONNREFUSED|ECONNRESET|EPIPE|CERT_HAS_EXPIRED|UND_ERR_SOCKET)$/.test(code)) {
+    return { reason: "broken_at_their_end", status, retryAt: null, detail: "The site refused or dropped the connection." };
   }
   if (status === 404 || status === 410) {
     return { reason: "not_found", status, retryAt: null, detail: `Page returned HTTP ${status}.` };
@@ -3657,11 +3666,15 @@ export function sortError(facts: ErrorFacts | null | undefined, now: number = Da
   if (status === 401) {
     return { reason: "needs_sign_in", status, retryAt: null, detail: "Site requires sign-in (HTTP 401)." };
   }
-  if (CHALLENGE_RE.test(`${title} ${text.slice(0, 4000)}`)) {
+  // A long page that only talks about captchas is a page, not a block.
+  if (/^\s*(?:just a moment|attention required|access denied)\b/i.test(title) || (text.trim().length < 1500 && CHALLENGE_RE.test(`${title} ${text}`))) {
     return { reason: "blocked_by_site", status, retryAt: null, detail: "Site showed a challenge or bot-block page." };
   }
-  if (status === 403) {
-    return { reason: "blocked_by_site", status, retryAt: null, detail: "Site blocked access (HTTP 403)." };
+  if (status === 403 && isSignInWall(title, text)) {
+    return { reason: "needs_sign_in", status, retryAt: null, detail: "Site asks for a sign-in (HTTP 403)." };
+  }
+  if (status === 403 || status === 451 || status === 999) {
+    return { reason: "blocked_by_site", status, retryAt: null, detail: `Site blocked access (HTTP ${status}).` };
   }
   if (status === 200 && isSignInWall(title, text)) {
     return { reason: "needs_sign_in", status, retryAt: null, detail: "HTTP 200 page is a sign-in wall." };
@@ -3669,7 +3682,7 @@ export function sortError(facts: ErrorFacts | null | undefined, now: number = Da
   if (status !== null && status >= 500 && status <= 599) {
     return { reason: "broken_at_their_end", status, retryAt: null, detail: `Site returned HTTP ${status}.` };
   }
-  if (status === 200 && text.trim().length === 0) {
+  if (status === 200 && typeof f.text === "string" && text.trim().length === 0) {
     return { reason: "no_text_in_file", status, retryAt: null, detail: "Page returned HTTP 200 with no readable text." };
   }
   return { reason: "not_sure", status, retryAt: null, detail: "Could not tell why this link could not be read." };
@@ -3682,8 +3695,9 @@ export type NextAction =
   | { action: "ask_person"; reason: string };
 
 function hasUntriedReader(tried: string[], options: { availableReaders?: string[] }): boolean {
+  if (!Array.isArray(tried)) return false; // not known what was tried: going on could go round for ever
   const available = Array.isArray(options.availableReaders) ? options.availableReaders : [];
-  const triedSet = new Set(Array.isArray(tried) ? tried : []);
+  const triedSet = new Set(tried);
   return available.some((r) => !triedSet.has(r));
 }
 
@@ -3693,15 +3707,17 @@ function hasUntriedReader(tried: string[], options: { availableReaders?: string[
  */
 export function whatNext(
   reasonOrSorted: LinkErrorReason | SortedError,
-  tried: string[] = [],
-  options: { availableReaders?: string[]; now?: number } = {},
+  tried: string[],
+  options: { availableReaders?: string[]; now: number },
 ): NextAction {
   const reason: LinkErrorReason = typeof reasonOrSorted === "string" ? reasonOrSorted : reasonOrSorted.reason;
   const rawRetryAt = typeof reasonOrSorted === "string" ? null : reasonOrSorted.retryAt;
-  const now = typeof options.now === "number" ? options.now : Date.now();
+  const now = options.now;
 
   if (reason === "too_many_requests") {
-    const retryAt = rawRetryAt === null ? now + 60_000 : rawRetryAt < now ? now : rawRetryAt;
+    if (!Number.isFinite(now)) return { action: "ask_person", reason: "Rate limited, and the time is not known." };
+    const retryAt = rawRetryAt === null || !Number.isFinite(rawRetryAt) ? now + 60_000 : rawRetryAt < now ? now : rawRetryAt;
+    if (retryAt - now > LONGEST_WAIT_MS) return { action: "ask_person", reason: "The site asks to wait longer than a day." };
     return { action: "wait", retryAt, reason: "Rate limited; wait until the allowed time." };
   }
   if (reason === "blocked_by_site") return { action: "stop", reason: "Blocked by the site; do not try another reader." };
@@ -3761,7 +3777,8 @@ export interface NumberToCheck {
   line: number;
 }
 
-const NUMBER_RE = /(?:[$€£]\s*\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?%|\b\d{4}-\d{2}-\d{2}\b|\b\d[\d,]*(?:\.\d+)?\b)/g;
+// Also numbers glued to letters (10mm, M12) and a minus sign: a lost minus is a wrong number.
+const NUMBER_RE = /(?:(?<![\p{L}\p{N})])[-−–+±]\s?)?(?:[$€£]\s*)?\d+(?:[.,:/-]\d+)*(?:\s?%)?/gu;
 
 /**
  * Extract numbers from scanned text for a person to verify against the picture.
