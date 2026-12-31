@@ -634,3 +634,24 @@ export class T extends DurableObject { constructor(state, env) { super(state, en
     return "ok";
   } }
 export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
+
+test("connection scope stores, changes at once and checks in a real Durable Object (runway 162, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { openConnection, cutServer, scopeRefusal, readScope, spaceRefs, parseScopeCommand } from "./src/connection-scope.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.st = state.storage; }
+  async run() {
+    const sp = spaceRefs([{ id: "o", name: "General", kind: "channel" }, { id: "p", name: "Mine", kind: "channel", members: ["a"] }, { id: "d", name: "dm", kind: "direct", members: ["a"] }], ["mine"]);
+    const admin = { id: "a", admin: true, agent: false }, now = Date.now(), cmd = (s) => parseScopeCommand("let __proto__ read " + s + " for 1 day", ["__proto__"]);
+    assert.equal(await scopeRefusal(this.st, "__proto__", sp, "p", "read", now) !== null, true);
+    const rs = await Promise.all(["General", "Mine", "dm"].map((s) => openConnection(this.st, admin, cmd(s), sp, now, false)));
+    assert.ok(rs.every((r) => r.includes("🔓")), rs.join("|"));
+    assert.equal((await readScope(this.st, "__proto__")).entries.length, 3);
+    assert.equal(await scopeRefusal(this.st, "__proto__", sp, "p", "read", now + 1), null);
+    assert.equal(await scopeRefusal(this.st, "__proto__", sp, "o", "read", now + 86400000) !== null, true);
+    await cutServer(this.st, admin, "__proto__", now + 2);
+    assert.match(await scopeRefusal(this.st, "__proto__", sp, "o", "read", now + 3), /was cut/);
+    await this.st.put("connscope:v1:__proto__", "junk");
+    assert.match(await scopeRefusal(this.st, "__proto__", sp, "o", "read", now + 3), /could not be read/);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
