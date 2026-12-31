@@ -52,6 +52,9 @@ export const DEFAULT_LEASE_MS = 15 * 60_000;
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const text = (v: unknown): boolean => typeof v === "string" && v.trim() !== "";
 const isKind = (v: unknown): v is Kind => typeof v === "string" && (KINDS as readonly string[]).includes(v);
+/** The same engine however it is written: "Grok " and "grok" are one, or the builder could check its own work under a capital letter. */
+const engine = (s: unknown): string => String(s ?? "").normalize("NFKC").replace(/\p{C}/gu, "").trim().toLowerCase();
+const among = (list: readonly string[], name: unknown): boolean => list.some((x) => engine(x) === engine(name));
 /** A name safe to put on one line. */
 const shown = (s: unknown): string => {
   const t = String(s).replace(/[\p{C}\p{Z}]+/gu, " ").trim();
@@ -130,7 +133,7 @@ export function planProblem(plan: unknown): string[] {
     if (job.kind !== "check") continue;
     const up = builders(byId, job);
     if (up.length === 0) p.push(`${shown(job.id)}: a check must come after a build`);
-    else if (job.assignee && up.some((b) => b.assignee === job.assignee)) p.push(`${shown(job.id)}: the checker is the builder`);
+    else if (job.assignee && up.some((b) => engine(b.assignee) === engine(job.assignee))) p.push(`${shown(job.id)}: the checker is the builder`);
   }
   return p;
 }
@@ -184,7 +187,7 @@ export function plan(request: unknown): PlanResult {
   }
   // Checking never goes to the builder.
   by.check.avoid = by.build.assignee ? [by.build.assignee] : [];
-  const checker = engines.check.find((e) => !by.check.avoid.includes(e));
+  const checker = engines.check.find((e) => !among(by.check.avoid, e));
   if (checker) by.check.assignee = checker;
   else { by.check.state = "person"; by.check.why = engines.check.length ? "the only checker is the builder" : "no engine for check"; }
   const out: Plan = { id: rid, jobs };
@@ -240,7 +243,7 @@ export function handBack(job: Job, result: unknown, now: number = NaN): HandBack
   const missing = resultProblem(job.kind, result);
   if (missing.length === 0) {
     const r = result as Record<string, unknown>;
-    if (job.kind === "check" && job.avoid.includes(String(r.by).trim())) {
+    if (job.kind === "check" && among(job.avoid, r.by)) {
       return { job: { ...job, state: "person", why: "the checker is the builder", seen: key ? [...job.seen, key] : job.seen }, verdict: "person", missing: ["by: the checker is the builder"] };
     }
     const done: Job = { ...job, state: "done", result: r, seen: key ? [...job.seen, key] : job.seen };

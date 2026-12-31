@@ -276,3 +276,11 @@ describe("stateOf", () => {
     assert.ok(Math.max(...s.split("\n").map((l) => l.length)) < 260);
   });
 });
+
+test("review: the builder can't check its own work under another spelling", () => {
+  const p = made({ engines: { build: ["grok"], check: ["Grok ", "claude"] } });
+  assert.equal(job(p, "check").assignee, "claude");
+  const c: Job = { ...job(p, "check"), state: "running", startedAt: 1, input: { patch: "p", spec: "s" } };
+  for (const by of ["Grok", " GROK", "gr\u200bok"]) assert.equal(handBack(c, { ...GOOD.check, by }).verdict, "person", by);
+  assert.equal(handBack(c, GOOD.check).verdict, "accepted");
+});
