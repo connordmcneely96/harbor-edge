@@ -6569,6 +6569,7 @@ import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId,
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 import { engineOf, extractPatch, refusePatch } from "./patch";
 import { PLANTED_LINE, plantedLine, plantedOrders } from "./planted";
+import { HOLD_BUTTONS, decideByVote, gateOutside, getHold, heldNotice, holdStatusLine, noAdmins } from "./hold";
 import { saveAndCheck, sameMeaning, sayResult } from "./read-back";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet, ROUNDUP_HOUR, roundup } from "./later";
 import { qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
@@ -7491,6 +7492,7 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     // Over the daily cap waits for the next run: the inbox marker has already moved past it, so it would never be seen again.
     for (const c of (await this.ctx.storage.get<Candidate[]>("intake:left")) ?? []) add(c);
+    await this.addReleased(add, log); // runway 112: a held source a person released
     log.push(`candidates: ${candidates.length}`);
     if (!candidates.length) return;
     const over = candidates.slice(this.dailyCap());
@@ -7511,6 +7513,7 @@ export class IntakeBrain extends DurableObject<Env> {
     for (const [i, c] of batch.entries()) {
       // Decision guard: a source we couldn't read (only a link, a login wall, an empty page) never becomes a card.
       await this.enrich(c).catch(() => {});
+      if (c.source !== "idea" && (await this.holdOutside(c, log))) continue; // runway 112: planted orders wait for a person
       c.facts = await this.sourceFacts(c).catch(() => null);
       // 638Y: a sign-in page, an app shell (CSS/JS only) or an uploaded file is not content, unless the person said what it is.
       const unseen = c.facts && ["sign-in-wall", "code-dump", "upload"].includes(c.facts.kind) && substance(c.note ?? "").length < 40;
@@ -9794,6 +9797,7 @@ export class IntakeBrain extends DurableObject<Env> {
       this.standup().replace(/^\n?/, ""),
       flagsLine(openFlags(this.ctx.storage.sql)),
       missesLine(this.ctx.storage.sql),
+      holdStatusLine(this.ctx.storage.sql, this.env.HARBOR_ADMINS), // runway 112
       `Cards waiting for ✅: ${n("posted")} · specs waiting for approval: ${n("spec")} · queued for a lane: ${n("queued")}. Lane limit ${this.maxOpenPerLane()}, daily intake cap ${this.dailyCap()}.`,
       await this.deployLine(),
       await this.backupLine(),
@@ -12008,6 +12012,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
 
   /** A vote went through the gateway: act on it if a person tapped a card's button. */
   async onVote(spaceId: string, messageId: string, answerId: number): Promise<void> {
+    if (await this.onHoldVote(spaceId, messageId, answerId)) return; // runway 112
     const sp = await this.ctx.storage.get<SpecPoll>(`specpoll:${messageId}`);
     if (sp) {
       const { message } = (await this.harbor("GET", `/v1/spaces/${spaceId}/messages/${messageId}`)) as { message: Msg };
@@ -12538,6 +12543,63 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     if (prev !== null && next === prev) return; // nothing changed: no empty commit (the main guard would flag it)
     await this.gh("PUT", `/repos/${repo}/contents/${path}`, { message, content: b64(next), ...(sha ? { sha } : {}) });
   }
+  // ── runway 112: planted orders wait for a person (the rules are in hold.ts) ──
+
+  /** True = held; the caller skips the source. Never throws and never lets a source through on a failure. The held text is never kept. */
+  private async holdOutside(c: Candidate, log: string[]): Promise<boolean> {
+    try {
+      const g = gateOutside(this.ctx.storage.sql, { source: "message", text: `${c.title}\n${c.text}`, link: c.url, hiddenOrders: c.hidden }, Date.now());
+      if (!g.held) return false;
+      log.push(`held ${c.id}${g.failed ? " (store failed)" : ""}`);
+      const row = g.row;
+      if (row) await this.ctx.storage.put(`holdcand:${row.id}`, { id: c.id, source: c.source, url: c.url, title: "", author: "", text: "", ...(c.privateSpace ? { privateSpace: c.privateSpace } : {}), ...(c.by ? { by: c.by } : {}), ...(c.note ? { note: c.note } : {}) } satisfies Candidate);
+      if (row && row.state !== "held") return true;
+      const key = row ? String(row.id) : `x:${c.id}`;
+      const space = c.privateSpace ?? (await this.digestSpace()); // a private save is answered in its own space only
+      let line = await this.ctx.storage.get<string>(`holdline:${key}`);
+      if (!line) {
+        line = ((await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: heldNotice(g, this.env.HARBOR_ADMINS), actingMode: "direct" })) as { message: { id: string } }).message.id;
+        await this.ctx.storage.put(`holdline:${key}`, line);
+      }
+      if (row && !noAdmins(this.env.HARBOR_ADMINS) && !(await this.ctx.storage.get(`holdbtn:${key}`))) {
+        const question = "Release or drop this held item?";
+        const poll = ((await this.harbor("POST", `/v1/spaces/${space}/messages`, { threadRoot: line, body: `${question}\n1. Release\n2. Drop`, poll: { question, answers: HOLD_BUTTONS.map((text, i) => ({ text, emoji: i ? "🗑️" : "✅" })), durationHours: BUTTON_HOURS }, actingMode: "direct" })) as { message: { id: string } }).message.id;
+        await this.ctx.storage.put(`holdpoll:${poll}`, { holdId: row.id });
+        await this.ctx.storage.put(`holdbtn:${key}`, poll);
+      }
+    } catch (err) {
+      log.push(`hold line failed: ${String(err).slice(0, 120)}`); // the source stays held; the next run tries the line again
+    }
+    return true;
+  }
+
+  /** A tap on Release or Drop. True when the message is a held-item poll. */
+  private async onHoldVote(spaceId: string, messageId: string, answerId: number): Promise<boolean> {
+    const hp = await this.ctx.storage.get<{ holdId: number }>(`holdpoll:${messageId}`);
+    if (!hp) return false;
+    try {
+      const { message } = (await this.harbor("GET", `/v1/spaces/${spaceId}/messages/${messageId}`)) as { message: Msg & { threadRoot?: string } };
+      const agents = await this.agentIds(); // cannot tell who is an agent: nobody is released
+      for (const id of (message.poll?.votes ?? []).find((v) => v.answerId === answerId)?.memberIds ?? []) {
+        const d = decideByVote(this.ctx.storage.sql, hp.holdId, answerId, { id, name: await this.nameOf(id), agent: agents.has(id) }, this.env.HARBOR_ADMINS);
+        if (d.changed && answerId === 1) await this.schedule("daily");
+        if (d.changed || d.refused) await this.say(spaceId, message.threadRoot ?? messageId, d.message);
+      }
+    } catch { /* nothing is released on an error */ }
+    return true;
+  }
+
+  /** Released holds come back as candidates (kept in storage, so a restart in the middle loses nothing). */
+  private async addReleased(add: (c: Candidate) => void, log: string[]): Promise<void> {
+    try {
+      for (const [k, c] of await this.ctx.storage.list<Candidate>({ prefix: "holdcand:" })) {
+        const row = getHold(this.ctx.storage.sql, Number(k.slice(9)));
+        if (!row || row.state === "dropped" || row.state === "expired" || this.ctx.storage.sql.exec("SELECT 1 FROM items WHERE id = ?", c.id).toArray().length) await this.ctx.storage.delete(k);
+        else if (row.state === "released") await this.addLinks(c.url, add, { note: c.note, privateSpace: c.privateSpace, by: c.by }); // read again; the released hold lets it pass
+      }
+    } catch (err) { log.push(`released holds not read: ${String(err).slice(0, 120)}`); }
+  }
+
 }
 
 // ── Not live yet (637J) ─────────────────────────────────────────────────────
@@ -17066,6 +17128,8 @@ export interface HoldInput {
   sourceId?: string;
   /** Stable delivery id. Without it, the source link or id identifies the delivery. */
   deliveryId?: string;
+  /** The source hid orders where people do not see them (a page comment). Held unless a team member sent it. */
+  hiddenOrders?: boolean;
 }
 
 export interface HeldMessage {
@@ -17143,8 +17207,8 @@ export function shouldHold(text: unknown, from: unknown): boolean {
     if (!plantedOrders(text).planted) return false;
     return !teamPerson(from);
   } catch {
-    // An unreadable identity is an outside sender.
-    return plantedOrders(text).planted;
+    // An unreadable identity is an outside sender. Text that cannot be scanned is held too (it never passes on a throw).
+    try { return plantedOrders(text).planted; } catch { return true; }
   }
 }
 
@@ -17294,7 +17358,7 @@ export function hold(sql: HoldSql, input: HoldInput, now = Date.now()): HoldResu
   const before = find();
   if (before) return { held: true, duplicate: true, row: before };
 
-  if (!shouldHold(input.text, input.from)) return { held: false, duplicate: false, row: null };
+  if (!(input.hiddenOrders === true ? !teamPerson(input.from) : shouldHold(input.text, input.from))) return { held: false, duplicate: false, row: null };
 
   if (leaks(ref, input.text) || leaks(delivery, input.text)) {
     throw new Error("hold: source reference contains the message; use a separate link or id");
@@ -17407,6 +17471,71 @@ export function heldLine(row: (Pick<HeldMessage, "source" | "reference" | "kinds
     row.state === "expired" ? "Expired, not run" : "Held for a person";
   const shown = reference ? source + " " + reference.replace(/@/g, "") : source;
   return status + ": " + shown + ". Orders found: " + (kinds.length ? kinds.join(", ") : "unknown") + ".";
+}
+
+// ── Runway 112, part 2: the wiring helpers. intake.ts calls these; each one fails closed. ──
+
+const names = (setting: unknown): string[] => (typeof setting === "string" ? setting : "").split(",").map((s) => s.trim()).filter(Boolean);
+export const noAdmins = (setting: unknown): boolean => names(setting).length === 0;
+
+export interface Gate { held: boolean; duplicate: boolean; row: HeldMessage | null; failed: boolean }
+
+/**
+ * Asks shouldHold first. Ordinary text passes. A throw anywhere in the hold (a full store, a bad link) means held, never passed:
+ * then `row` is null and `failed` is true. A hold a person already released lets the source through, once.
+ */
+export function gateOutside(sql: HoldSql, input: HoldInput, now = Date.now()): Gate {
+  let planted: boolean;
+  try { planted = input.hiddenOrders === true || shouldHold(input.text, input.from); } catch { planted = true; }
+  if (!planted) return { held: false, duplicate: false, row: null, failed: false };
+  try {
+    ensureHolds(sql);
+    const r = hold(sql, input, now);
+    if (r.duplicate && r.row?.state === "released") return { held: false, duplicate: true, row: r.row, failed: false };
+    return { ...r, failed: false };
+  } catch {
+    return { held: true, duplicate: false, row: null, failed: true };
+  }
+}
+
+export interface HoldVoter { id: string; name?: string; agent: boolean }
+export const HOLD_BUTTONS = ["Release", "Drop"] as const;
+
+/** Answer 1 releases, answer 2 drops. Only a person listed in HARBOR_ADMINS counts; an empty list means nobody. Never throws. */
+export function decideByVote(sql: HoldSql, holdId: number, answerId: number, voter: HoldVoter, admins: unknown, now = Date.now()): HoldDecision & { refused: boolean } {
+  const refuse = (message: string) => ({ changed: false, state: null, message, row: null, refused: true });
+  try {
+    if (answerId !== 1 && answerId !== 2) return refuse("Refused: unknown button.");
+    const list = names(admins).map((s) => s.toLowerCase());
+    if (!list.length) return refuse("Refused: HARBOR_ADMINS is empty, so nobody can release or drop.");
+    if (voter.agent) return refuse("Refused: an agent cannot release or drop.");
+    if (!list.includes(String(voter.id).toLowerCase()) && !(voter.name && list.includes(voter.name.toLowerCase()))) {
+      return refuse("Refused: only the people in HARBOR_ADMINS can release or drop.");
+    }
+    const by: HoldIdentity = { id: voter.id, kind: "person", signedIn: true };
+    const d = (answerId === 1 ? release : drop)(sql, holdId, by, [voter.id], now);
+    return { ...d, refused: d.message.startsWith("Refused") };
+  } catch {
+    return refuse("Refused: Harbor could not record the answer. Nothing ran.");
+  }
+}
+
+/** One status line. "Could not read" is its own answer, never 0. */
+export function holdStatusLine(sql: HoldSql, admins: unknown, now = Date.now()): string {
+  try {
+    expireHolds(sql, now);
+    const n = Number(sql.exec("SELECT COUNT(*) AS n FROM held_messages WHERE state = 'held'").toArray()[0]?.n);
+    if (!Number.isSafeInteger(n) || n < 0) return "Held for a person: could not read the count.";
+    return "Held for a person: " + n + "." + (n > 0 && noAdmins(admins) ? " HARBOR_ADMINS is empty, so nobody can release them." : "");
+  } catch {
+    return "Held for a person: could not read the count.";
+  }
+}
+
+/** The text of the line in #team. No buttons are offered when nobody could press them. */
+export function heldNotice(g: Pick<Gate, "row" | "failed">, admins: unknown): string {
+  const base = g.row ? heldLine(g.row) : "Held for a person: Harbor could not record it, so it did not run.";
+  return base + (noAdmins(admins) ? " HARBOR_ADMINS is empty, so nobody can release it." : " Only the people in HARBOR_ADMINS can press Release or Drop.");
 }
 HARBOR_EOF
 
