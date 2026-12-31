@@ -151,3 +151,10 @@ test("empty input and odd names do not break levelOf or answer", () => {
   const ok = answer(r, { kind: "person", name: "Ünḯcødé 😀" }, true, T0 + 1);
   assert.equal(ok.ok, true);
 });
+
+test("review: a request that ran out can be asked again; one still open can't be doubled", () => {
+  const T = 1_000_000, a = request("grok", "merge", "w", "pr 12 at abc", T), later = request("grok", "merge", "w", "pr 12 at abc", T + ASK_TTL_MS);
+  assert.deepEqual(register([a], request("grok", "merge", "w", "pr 12 at abc", T + ASK_TTL_MS - 1)), [a]);
+  assert.deepEqual(register([a], later), [later]);
+  assert.equal(answer(later, { kind: "person", name: "Connor" }, true, T + ASK_TTL_MS + 1).ok, true);
+});

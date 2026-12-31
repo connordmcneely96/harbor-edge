@@ -104,9 +104,10 @@ export function request(agent: unknown, action: unknown, why: unknown, target: u
   };
 }
 
-/** Keep one request per id: the one already on record wins. */
+/** Keep one request per id: the one already on record wins, until it has run out. Then the new one takes its place, or it could never be asked again. */
 export function register(open: readonly BigRequest[], req: BigRequest): BigRequest[] {
-  return open.some((r) => r.id === req.id) ? [...open] : [...open, req];
+  if (open.some((r) => r.id === req.id && r.expiresAt > req.createdAt)) return [...open];
+  return [...open.filter((r) => r.id !== req.id), req];
 }
 
 export type Refusal = "agent" | "unknown-sender" | "late" | "already-answered" | "bad-time" | "bad-request";
