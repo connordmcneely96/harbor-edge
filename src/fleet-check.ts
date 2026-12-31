@@ -299,7 +299,8 @@ export function fleetText(records: AgentRecord[], week: UsageRow[] | null, membe
     if (report.status === "nothing found") return "Fleet check: nothing found. No agents are listed.";
     const byId = new Map(records.map((r) => [r.id, r] as const));
     const ranked = report.rows.map((row, i) => ({ row, i, s: score(row) })).sort((a, b) => b.s - a.s || a.i - b.i);
-    const head = `Fleet check: ${ranked.length} agent${ranked.length === 1 ? "" : "s"}, worst first. Room members: ${members === null ? "could not read" : `${members.length} agent${members.length === 1 ? "" : "s"}`}. Nothing was changed.`;
+    const none = [...(ranked.every((x) => x.row.owner === "not on record") ? ["owner"] : []), "last use"]; // said once, not on every line
+    const head = `Fleet check: ${ranked.length} agent${ranked.length === 1 ? "" : "s"}, worst first. Room members: ${members === null ? "could not read" : `${members.length} agent${members.length === 1 ? "" : "s"}`}. Nothing was changed.${none.length ? ` Not on record for any agent: ${none.join(", ")}.` : ""}`;
     const room = (rec: AgentRecord | undefined): string => {
       if (members === null) return "in room: could not read";
       const hit = rec && members.some((m) => { try { return answersTo(rec, m); } catch { return false; } });
@@ -314,7 +315,7 @@ export function fleetText(records: AgentRecord[], week: UsageRow[] | null, membe
       const rec = byId.get(row.id);
       const bad = row.findings.filter((f) => (WEIGHT[f.kind] ?? 0) > 0).map((f) => shown(f.detail));
       const tools = rec && ((rec.mcp?.length ?? 0) + (rec.skills?.length ?? 0)) ? `${(rec.mcp?.length ?? 0) + (rec.skills?.length ?? 0)} listed` : "not on record";
-      return `• ${shown(row.name)}: owner ${row.owner === "not on record" ? "not on record" : shown(row.owner)} · tools ${tools} · last use not on record · ${use(rec)} · ${room(rec)}${bad.length ? ` · ⚠ ${bad.join("; ")}` : ""}`;
+      return `• ${shown(row.name)}: ${none.includes("owner") ? "" : `owner ${shown(row.owner)} · `}tools ${tools} · ${use(rec)} · ${room(rec)}${bad.length ? ` · ⚠ ${bad.join("; ")}` : ""}`;
     });
     const room12 = FLEET_MAX_LINES - 2; // the head and the "rest" line
     const out = [head, ...(lines.length > room12 ? lines.slice(0, room12) : lines)];
@@ -328,6 +329,7 @@ export function fleetText(records: AgentRecord[], week: UsageRow[] | null, membe
 /** For the Worker: reads this week's use from the stored records, then answers. A failed read of the week is "could not read", never 0. */
 export function fleetReply(sql: UsageSql, members: string[] | null, now: number): string {
   let week: UsageRow[] | null = null;
-  try { week = usageWeek(sql, now); } catch { week = null; }
+  try { sql.exec("SELECT 1 AS n FROM sqlite_master LIMIT 1").toArray(); week = usageWeek(sql, now); } // usageWeek turns a failed read into an empty week, so ask first
+  catch { week = null; }
   return fleetText(SEATED_RECORDS, week, Array.isArray(members) ? members.filter((m) => typeof m === "string") : null, now);
 }

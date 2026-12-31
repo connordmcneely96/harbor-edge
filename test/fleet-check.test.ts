@@ -116,7 +116,7 @@ test("part 2: no use on record is not unused; a week's use shows; the three answ
   const text = fleetText(SEATED_RECORDS, week, ["Claude", "Grok Bot"], NOW);
   assert.doesNotMatch(text, /unused|0 runs/i);
   assert.match(text, /Claude: .*week: 3 runs/);
-  assert.match(text, /Grok: .*owner not on record · tools not on record · last use not on record · week: no use on record/);
+  assert.match(text, /Not on record for any agent: owner, last use\.\n[^]*• Grok: tools not on record · week: no use on record/);
   assert.match(text, /Hermes: .*not in the members list/);
   assert.match(fleetText(SEATED_RECORDS, null, [], NOW), /week: could not read/);
   assert.doesNotMatch(fleetText(SEATED_RECORDS, null, [], NOW), /week: 0|no use on record/);
@@ -161,7 +161,8 @@ test("part 2: it only reads — records are untouched, and a read that throws or
   const ok = fleetReply({ exec: (q: string) => { made.push(q); return { toArray: () => [] }; } }, ["Claude"], NOW);
   assert.ok(made.every((q) => /^\s*SELECT/i.test(q)), "only SELECTs");
   assert.match(ok, /Fleet check: 6 agents/);
-  assert.match(fleetReply(sql, null, NOW), /Room members: could not read/); // usageWeek swallows a failed read: the answer still comes
+  assert.match(fleetReply(sql, null, NOW), /Room members: could not read[^]*week: could not read/);
+  assert.doesNotMatch(fleetReply(sql, null, NOW), /no use on record/); // a failed read is not an empty week
   assert.match(fleetReply(sql, ["Claude", 7 as never, null as never], NOW), /Fleet check: 6 agents/);
   assert.match(fleetReply({ exec: () => { throw 1; } }, "x" as never, Number.NaN), /could not read the agent records/);
   assert.equal(JSON.stringify(SEATED_RECORDS), before);
