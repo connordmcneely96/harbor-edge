@@ -114,7 +114,7 @@ export async function undo(sql: DocSql, id: number | null, x: UndoCtx): Promise<
   if (!kept.ok) return kept.reason;
   // Two undos at once: one claims it, the other is told plainly.
   let claimed = false;
-  try { claimed = (sql.exec("UPDATE doc_receipts SET undone_by = -1 WHERE id = ? AND undone_by IS NULL", id).rowsWritten ?? 0) === 1; } catch { return "Could not read the receipts. Nothing was changed."; }
+  try { claimed = (sql.exec("UPDATE doc_receipts SET undone_by = -1 WHERE id = ? AND undone_by IS NULL", id).rowsWritten ?? 0) > 0; } catch { return "Could not read the receipts. Nothing was changed."; }
   if (!claimed) return `Receipt #${id} was already undone or is being undone now. Nothing was changed.`;
   const release = (): void => { try { sql.exec("UPDATE doc_receipts SET undone_by = NULL WHERE id = ?", id); } catch { /* it stays marked: refused, never doubled */ } };
   const mine = await recordChange(sql, { page: row.page, spaceId: row.spaceId, private: row.private, by: x.who, approvedBy: x.who, before: now, after: row.before }, x.now);
