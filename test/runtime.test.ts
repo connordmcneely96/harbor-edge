@@ -125,3 +125,19 @@ export default { async test() {
   assert.match(reviewBrief(orderFrom("**Goal:** g"), [{ filename: "src/a.ts", patch: "+x" }]), /Goal: g/);
   assert.equal(plainWords("_a_ @b"), "a b");
 } };`));
+
+test("the night watch decides, stores and starts in Cloudflare's own runtime", () => inWorkerd(`import assert from "node:assert/strict";
+import { watcher, dispatcherFingerprint } from "./src/wake-on-change.ts";
+export default { async test() {
+  const mem = new Map(), starts = [], alerts = [];
+  const io = (fp, fail) => ({ get: async (k) => mem.get(k), put: async (k, v) => void mem.set(k, structuredClone(v)),
+    look: async () => { if (fail) throw new Error("down"); return { fingerprint: fp, waiting: true }; },
+    start: async () => void starts.push(1), alert: async (t) => void alerts.push(t) });
+  const w = watcher(), H = 3600000;
+  const fp = dispatcherFingerprint([{ number: 1, labels: [{ name: "ready" }] }], [{ number: 2, head: { sha: "a" } }], false);
+  await w(io(fp), 0); const after1 = starts.length; // first run: the six-hour net has never fired
+  await w(io(fp), 1 * H); assert.equal(starts.length, after1);
+  await w(io(fp + "x"), 2 * H); assert.equal(starts.length, after1 + 1);
+  const [a, b] = await Promise.all([w(io(fp + "y"), 3 * H), w(io(fp + "y"), 3 * H)]);
+  assert.equal(starts.length, after1 + 2); assert.ok(a.started !== b.started);
+} };`));

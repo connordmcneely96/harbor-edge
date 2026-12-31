@@ -197,3 +197,117 @@ describe("week", () => {
     assert.equal(w.looks, 2); // exactly 7 days ago is out, now is in, the future is out
   });
 });
+
+// ---- runway 193, part 2: the night watch ------------------------------------------------------
+import { SAFETY_NET_MS, dispatcherFingerprint, savedStarts, watcher, type WatchIO } from "../src/wake-on-change.ts";
+
+const H = 3_600_000, T0 = at("2026-12-31T00:00:00");
+const issue = (n: number, ...labels: string[]) => ({ number: n, labels: labels.map((name) => ({ name })) });
+const pr = (n: number, sha: string) => ({ number: n, head: { sha } });
+
+/** A fake world: GitHub's state, a store that survives a "restart" (the same Map with a new watcher), and a count of starts. */
+function world() {
+  const mem = new Map<string, unknown>(), w = { issues: [issue(1, "ready")] as unknown[], pulls: [pr(9, "a")] as unknown[], down: false, starts: 0, failStart: false, alerts: [] as string[] };
+  const io = (): WatchIO => ({
+    get: async (k) => mem.get(k), put: async (k, v) => void mem.set(k, JSON.parse(JSON.stringify(v))),
+    look: async () => { if (w.down) throw new Error("GitHub down"); return { fingerprint: dispatcherFingerprint(w.issues, w.pulls, false), waiting: w.issues.length > 0 }; },
+    start: async () => { if (w.failStart) throw new Error("HTTP 502"); w.starts++; },
+    alert: async (t) => void w.alerts.push(t),
+  });
+  return { mem, w, io, fresh: () => watcher() };
+}
+
+describe("the night watch", () => {
+  test("a new ready label starts it on the next watch; a comment alone does not", async () => {
+    const { w, io, fresh } = world(), run = fresh();
+    await run(io(), T0); // first look: baseline (and the never-started net)
+    const base = w.starts;
+    await run(io(), T0 + 0.5 * H); assert.equal(w.starts, base);
+    w.issues = [...w.issues]; // a comment changes nothing the dispatcher looks at (comments are not in the look)
+    await run(io(), T0 + 1 * H); assert.equal(w.starts, base);
+    w.issues = [issue(1, "ready"), issue(2, "ready")];
+    const r = await run(io(), T0 + 1.5 * H);
+    assert.equal(w.starts, base + 1); assert.equal(r.started, true);
+    await run(io(), T0 + 2 * H); assert.equal(w.starts, base + 1);
+  });
+  test("a label change on the same issue and a new PR head count; label order and times do not", () => {
+    const a = dispatcherFingerprint([issue(1, "ready", "train")], [pr(2, "x")], false);
+    assert.equal(a, dispatcherFingerprint([issue(1, "train", "ready")], [pr(2, "x")], false));
+    assert.notEqual(a, dispatcherFingerprint([issue(1, "building", "train")], [pr(2, "x")], false));
+    assert.notEqual(a, dispatcherFingerprint([issue(1, "ready", "train")], [pr(2, "y")], false));
+    assert.notEqual(a, dispatcherFingerprint([issue(1, "ready", "train")], [pr(2, "x")], true));
+    assert.equal(dispatcherFingerprint([{ ...issue(1, "ready"), updated_at: "1", comments: 3 }], [], false), dispatcherFingerprint([{ ...issue(1, "ready"), updated_at: "2", comments: 9 }], [], false));
+  });
+  test("empty input is a fingerprint; a list that is not a list is a failed look, never an empty one", () => {
+    assert.equal(typeof dispatcherFingerprint([], [], false), "string");
+    assert.throws(() => dispatcherFingerprint({ message: "rate limited" }, [], false), /could not be read/);
+    assert.throws(() => dispatcherFingerprint([], null, false), /could not be read/);
+    assert.throws(() => dispatcherFingerprint([], [{ number: 1 }], false), /pull request could not be read/);
+    assert.throws(() => dispatcherFingerprint([{ number: 1, labels: [{}] }], [], false), /label could not be read/);
+  });
+  test("a name with odd characters, quotes and unicode, is kept apart from its lookalike", () => {
+    const f = (l: string) => dispatcherFingerprint([issue(1, l)], [], false);
+    assert.notEqual(f('a","b'), f("a,b")); assert.notEqual(f("ready"), f("réady")); assert.notEqual(f("ready"), f("ready​"));
+  });
+  test("GitHub down three times starts it anyway, says so once; a fourth failure stays quiet", async () => {
+    const { w, io, fresh } = world(); await fresh()(io(), T0); const base = w.starts;
+    w.down = true;
+    for (let i = 1; i <= 2; i++) { await watcher()(io(), T0 + i * 0.5 * H); assert.equal(w.starts, base); assert.equal(w.alerts.length, 0); } // a restart between each
+    await watcher()(io(), T0 + 1.5 * H); assert.equal(w.starts, base + 1); assert.equal(w.alerts.length, 1);
+    await watcher()(io(), T0 + 2 * H); await watcher()(io(), T0 + 2.5 * H);
+    assert.equal(w.starts, base + 1); assert.equal(w.alerts.length, 1);
+  });
+  test("a failed look is not 'no change': two failures then a good look keep the count honest", async () => {
+    const { w, io, fresh } = world(), run = fresh(); await run(io(), T0); const base = w.starts;
+    w.down = true; await run(io(), T0 + 0.5 * H); await run(io(), T0 + 1 * H);
+    w.down = false; await run(io(), T0 + 1.5 * H);
+    w.down = true; await run(io(), T0 + 2 * H); await run(io(), T0 + 2.5 * H);
+    assert.equal(w.starts, base); assert.equal(w.alerts.length, 0); // 2 + 2, never 3 in a row
+  });
+  test("six hours with no change start it once, at the edge and not before", async () => {
+    const { w, io, fresh } = world(), run = fresh(); await run(io(), T0); const base = w.starts; // the first start is at T0
+    await run(io(), T0 + SAFETY_NET_MS - 1); assert.equal(w.starts, base);
+    await run(io(), T0 + SAFETY_NET_MS); assert.equal(w.starts, base + 1);
+    await run(io(), T0 + SAFETY_NET_MS + 0.5 * H); assert.equal(w.starts, base + 1);
+  });
+  test("the net does not start it when nothing is waiting", async () => {
+    const { w, io, fresh } = world(); w.issues = []; const run = fresh();
+    await run(io(), T0); await run(io(), T0 + 7 * H); assert.equal(w.starts, 0);
+  });
+  test("two watches at once start it once", async () => {
+    const { w, io, fresh } = world(), run = fresh(); await run(io(), T0); const base = w.starts;
+    w.issues = [issue(1, "ready"), issue(3, "ready")];
+    const [a, b] = await Promise.all([run(io(), T0 + H), run(io(), T0 + H)]);
+    assert.equal(w.starts, base + 1); assert.deepEqual([a.started, b.started].sort(), [false, true]);
+  });
+  test("a start that fails is owed again on the next watch, and a restart in the middle loses nothing", async () => {
+    const { w, io, fresh } = world(); await fresh()(io(), T0); const base = w.starts;
+    w.issues = [issue(1, "ready"), issue(4, "ready")]; w.failStart = true;
+    const r = await fresh()(io(), T0 + H); assert.equal(r.startFailed, true); assert.match(r.outcome, /^failed/);
+    w.failStart = false; await fresh()(io(), T0 + 1.5 * H); assert.equal(w.starts, base + 1);
+  });
+  test("saved state that cannot be read starts it and begins again; it is not 'no state'", async () => {
+    const { w, mem, io, fresh } = world(); mem.set("nightwatch:state", { woken: 5, fails: "x" });
+    const r = await fresh()(io(), T0); assert.equal(w.starts, 1); assert.equal(r.started, true);
+    await fresh()(io(), T0 + 0.5 * H); assert.equal(w.starts, 1);
+  });
+  test("a start that never changes the world still counts a saved start per skipped look", async () => {
+    const { w, io, fresh } = world(), run = fresh(); await run(io(), T0);
+    for (let i = 1; i <= 4; i++) await run(io(), T0 + i * 0.5 * H);
+    const s = savedStarts(await io().get("nightwatch:log"), T0 + 3 * H);
+    assert.deepEqual(s, { saved: 4, looks: 5 });
+  });
+  test("saved starts: not on record, unreadable and zero are three answers; only the last seven days count", async () => {
+    assert.equal(savedStarts(undefined, T0), "none");
+    assert.equal(savedStarts({ nope: 1 }, T0), "unreadable");
+    assert.equal(savedStarts([{ at: "x" }], T0), "unreadable");
+    assert.deepEqual(savedStarts([], T0), { saved: 0, looks: 0 });
+    const old = { at: T0 - 8 * 86_400_000, action: "quiet", look: "ok", started: false, waiting: true };
+    assert.deepEqual(savedStarts([old, { ...old, at: T0 - 1000 }], T0), { saved: 1, looks: 1 });
+    assert.deepEqual(savedStarts([{ ...old, at: T0 - 7 * 86_400_000 }], T0), { saved: 0, looks: 0 }); // exactly 7 days ago is out
+  });
+  test("a store or log that throws never stops the watch", async () => {
+    const { w, io, fresh } = world(), bad: WatchIO = { ...io(), put: async () => { throw new Error("disk full"); }, alert: async () => { throw new Error("push down"); } };
+    await fresh()(bad, T0); assert.equal(w.starts, 1);
+  });
+});
