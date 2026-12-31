@@ -61,18 +61,25 @@ export function weekChart(weeks) {
 const share = (n, of) => (of ? `${Math.round((100 * n) / of)}%` : "–");
 const span = (h) => (h == null ? "–" : h < 1 ? `${Math.max(1, Math.round(h * 60))} min` : h < 48 ? `${h} h` : `${Math.round(h / 24)} days`);
 /** How good the work is (102), beside how much of it there is: four numbers for the last four weeks, each with the four before. */
-export function qualityRows(q, before) {
+/** Questions asked for each merged pull request (156). A word stays a word: "not on record" is never shown as 0. */
+export function askRow(rate) {
+  if (rate === undefined) return [];
+  const v = typeof rate === "number" && Number.isFinite(rate) ? String(rate) : typeof rate === "string" && rate ? rate[0].toUpperCase() + rate.slice(1, 40) : "Could not read";
+  return [["Questions to you per merge", v, ""]];
+}
+export function qualityRows(q, before, rate) {
   const was = (x) => (before?.settled ? `${x} before` : "");
   return [
     ["Used of what was finished", share(q.merged, q.settled), was(share(before?.merged, before?.settled))],
     ["Opened to merged, half within", span(q.hours), was(span(before?.hours))],
     ["Needed more than one try", q.tasks ? `${q.reworked} of ${q.tasks}` : "None on record", ""],
     ["Undone after the merge", String(q.undone), was(String(before?.undone ?? 0))],
+    ...askRow(rate),
   ];
 }
-export function qualityList(q, before) {
+export function qualityList(q, before, rate) {
   const box = el("div", "quality"), dl = el("dl", "facts flat"); box.append(el("p", "quality-h", "How the work went, last four weeks"));
-  for (const [k, v, w] of qualityRows(q, before)) { const r = el("div"), dd = el("dd", "", v); if (w) dd.append(el("span", "quality-was", w)); r.append(el("dt", "", k), dd); dl.append(r); }
+  for (const [k, v, w] of qualityRows(q, before, rate)) { const r = el("div"), dd = el("dd", "", v); if (w) dd.append(el("span", "quality-was", w)); r.append(el("dt", "", k), dd); dl.append(r); }
   box.append(dl); return box;
 }
 
@@ -127,7 +134,7 @@ export function renderProgress(p, { card, line, stale = false }) {
     const kids = mvps.map((g) => projectRow(g));
     if (p?.weeks?.length) kids.push(weekChart(p.weeks));
     else if (p) kids.push(el("p", "hint", "Merges a week: unknown. GitHub could not be read."));
-    if (p?.quality) kids.push(qualityList(p.quality, p.qualityBefore));
+    if (p?.quality) kids.push(qualityList(p.quality, p.qualityBefore, p.asksPerMerge));
     try { const c = p && "costs" in p ? costList(p.costs) : null; if (c) kids.push(c); } catch { /* the cost lines never stop the card */ }
     if (p?.backups?.length) kids.push(backupBox(p.backups));
     kids.push(el("p", "fresh", p ? `${stale ? "Offline. " : ""}${freshness(p)}` : "Can't read the sprint list right now."));

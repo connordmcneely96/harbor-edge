@@ -1,6 +1,9 @@
-// Runway 137, part 1: an issue becomes a pull request along fixed steps. Pure: no network, no model,
-// no clock (the caller passes `at`). Nothing in Harbor calls this yet. State is plain JSON, so it
-// survives a restart.
+// Runway 137, part 1: an issue becomes a pull request along fixed steps. The state machine (start, next, history) is
+// pure: no network, no model, no clock (the caller passes `at`). State is plain JSON, so it survives a restart.
+// Part 2 (bottom of the file): `stepsText` reads what Harbor already stores, read-only, and shows each step for
+// `@LLD Agent explain`. It adds no table and writes nothing; it never throws.
+
+import { parseStage } from "./stage-store";
 
 export const STEPS = ["filed", "claimed", "building", "returned", "pull request open", "checks green", "approved", "merged"] as const;
 export type Step = (typeof STEPS)[number] | "blocked" | "dropped";
@@ -88,4 +91,103 @@ export function next(state: BuildState, event: BuildEvent): Next {
   }
   if (to === "merged" && (!state.approved || state.approved !== state.commit)) return refuse(state, `on "${at}": no approval for the current commit`);
   return move(state, ev, to);
+}
+
+// ── Part 2: the steps of one build, from records Harbor already keeps ─────────────────────────────────────────────
+
+export interface StepsSql { exec(query: string, ...bindings: unknown[]): { toArray(): Record<string, unknown>[] } }
+export interface StepsFor { tid: string | null; itemId: string | null; repo: string | null; issue: number | null; private: boolean }
+export type Fact = { type: string; at?: number; name?: string; kind?: "person" | "agent"; commit?: string };
+export const NOT_RECORDED = "not on record";
+export const COULD_NOT_READ = "could not read";
+export const APPROVAL_NOT_KEPT = "not kept: the person who merges approves";
+
+const usableAt = (v: unknown): number | undefined => { const n = typeof v === "bigint" ? Number(v) : typeof v === "number" ? v : v == null || v === "" ? NaN : Number(v); return Number.isFinite(n) && n > 0 ? n : undefined; };
+const lcs = (v: unknown) => String(v ?? "").toLowerCase();
+const short = (c: string) => c.replace(/[^\w.-]/g, "").slice(0, 7);
+/** One safe word-line: no markup, mentions, line breaks, or secrets-looking runs; short. Empty means "no name". */
+const clean = (v: unknown, max = 30) => String(v ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/[\[\]<>`@*_~|\\]/g, "").replace(/\b[A-Za-z0-9+/_-]{32,}/g, "(hidden)").replace(/\s+/g, " ").trim().slice(0, max);
+const when = (at: number | undefined) => { if (at === undefined) return "time not on record"; const d = new Date(at); return Number.isNaN(d.getTime()) ? "time not on record" : `${d.toISOString().slice(0, 10)} ${d.toISOString().slice(11, 16)} UTC`; };
+
+/** Read one table: `rows` null means it could not be read (not "empty"). A table that was never made is empty. */
+function look(sql: StepsSql, table: string, q: string, ...b: unknown[]): Record<string, unknown>[] | null {
+  try { return sql.exec(q, ...b).toArray(); } catch { /* fall through */ }
+  try { return sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", table).toArray().length ? null : []; } catch { return null; }
+}
+
+/** Replay facts through the part 1 rules. Gaps and refusals never drop a fact; they are kept as loose facts. */
+export function replay(facts: Fact[], filed: { at?: number; name?: string } | null): { state: BuildState; shown: Map<Step, { at?: number; by?: Actor; note?: string }> } {
+  const who = (f: { name?: string; kind?: "person" | "agent" }): Actor => ({ kind: f.kind === "person" ? "person" : "agent", name: clean(f.name) || NOT_RECORDED });
+  let state = start(filed?.at ?? 0, who({ name: filed?.name, kind: "agent" }));
+  const loose = new Map<Step, { at?: number; by?: Actor; note?: string }>();
+  let i = 0;
+  for (const f of facts) {
+    const id = `${f.type}:${f.commit ?? ""}:${i++}`;
+    const r = next(state, { id, type: f.type, at: f.at ?? 0, actor: who(f), ...(f.commit ? { commit: f.commit } : {}) });
+    if (r.ok) { state = r.state; continue; }
+    const step = GOES[f.type];
+    if (step) loose.set(step, { at: f.at, by: who(f), note: f.type === "merge" && /approv/.test(r.reason) ? `no approval on record for ${f.commit ? "commit " + short(f.commit) : "this commit"}` : undefined });
+  }
+  const shown = new Map<Step, { at?: number; by?: Actor; note?: string }>();
+  // Checks that ran before the pull request's latest commit are for an older commit: not shown as green.
+  const lastOpen = state.log.map((e) => e.step).lastIndexOf("pull request open");
+  state.log.forEach((e, i) => { if (e.step !== "filed" && !(e.step === "checks green" && i < lastOpen)) shown.set(e.step, { at: usableAt(e.at), by: e.by }); });
+  for (const [k, v] of loose) if (!shown.has(k)) shown.set(k, v);
+  // An approval a new commit took away: the log has it, the state does not.
+  if (state.step !== "merged" && !state.approved && state.log.some((e) => e.step === "approved") && state.log.at(-1)!.step !== "approved") {
+    const e = [...state.log].reverse().find((x) => x.step === "approved")!;
+    shown.set("approved", { at: usableAt(e.at), by: e.by, note: `gone: a new commit${state.commit ? " (" + short(state.commit) + ")" : ""} came after it` });
+  }
+  if (state.step === "merged" && !state.approved) shown.set("merged", { ...(shown.get("merged") ?? {}), note: `no approval on record for ${state.commit ? "commit " + short(state.commit) : "this commit"}` });
+  return { state, shown };
+}
+
+/** The steps of one build as text lines. Read-only; a failure inside is an answer ("could not read"), never a throw. */
+export function stepsText(sql: StepsSql, a: StepsFor): string {
+  try {
+    const bad = new Set<string>();
+    const get = (src: string, table: string, q: string, ...b: unknown[]) => { const r = look(sql, table, q, ...b); if (r === null) { bad.add(src); return []; } return r; };
+    const repoOk = (r: Record<string, unknown>) => !a.repo || !r.repo || lcs(r.repo) === a.repo;
+    const trace = (stage: string) => (a.tid ? usableAt(get("trace", "trace_events", "SELECT MIN(at) AS at FROM trace_events WHERE tid = ? AND stage = ?", a.tid, stage)[0]?.at) : undefined);
+    const filedAt = trace("issue"), prAt = trace("pr"), mergedAt = trace("merged");
+    const hub = a.issue == null ? [] : get("hub", "hub", "SELECT repo, state FROM hub WHERE issue = ?", a.issue).filter(repoOk);
+    const tries = a.issue == null ? [] : get("attempts", "attempts", "SELECT repo, agent, at, outcome FROM attempts WHERE issue = ? ORDER BY at", a.issue).filter(repoOk);
+    const pulls = a.itemId ? get("pulls", "pulls", "SELECT repo, pr, state, head, updated_at FROM pulls WHERE item_id = ? ORDER BY CASE state WHEN 'merged' THEN 0 WHEN 'open' THEN 1 ELSE 2 END, updated_at DESC", a.itemId) : [];
+    const pull = pulls.find((p) => p.state === "merged" || p.state === "open");
+    const stg = pull ? get("stages", "pr_stages", "SELECT head_sha, stage_json, last_clean_at, updated_at FROM pr_stages WHERE repo = ? AND pr = ?", lcs(pull.repo), Number(pull.pr))[0] : undefined;
+    let stage: ReturnType<typeof parseStage> = null;
+    if (stg) stage = parseStage(stg.stage_json);
+
+    const builder = clean(tries.find((t) => clean(t.agent) && lcs(t.agent) !== "unknown")?.agent, 24) || "Claude";
+    const facts: Fact[] = [];
+    if (hub.length) { facts.push({ type: "claim", name: builder, kind: "agent" }, { type: "build", name: builder, kind: "agent" }); }
+    const done = tries.find((t) => t.outcome === "worked");
+    if (done) facts.push({ type: "return", at: usableAt(done.at), name: clean(done.agent, 24), kind: "agent" });
+    const head = clean(pull?.head, 64) || undefined;
+    const checked = clean(stg?.head_sha, 64) || undefined;
+    if (pull && head) {
+      facts.push({ type: "open_pr", at: prAt, name: builder, kind: "agent", commit: checked ?? head });
+      if (stage && (stage.kind === "ready" || stage.kind === "done") && checked) facts.push({ type: "checks_green", at: usableAt(stg!.last_clean_at), name: "checks", kind: "agent", commit: checked });
+      if (checked && checked !== head) facts.push({ type: "commit", at: usableAt(pull.updated_at), name: builder, kind: "agent", commit: head });
+      if (pull.state === "merged") facts.push({ type: "merge", at: mergedAt ?? usableAt(pull.updated_at), name: stage?.kind === "done" ? stage.mergedBy : undefined, kind: "person", commit: head });
+    }
+    const { state, shown } = replay(facts, filedAt !== undefined ? { at: filedAt, name: "Harbor" } : null);
+    // A merge with no usable head is still a merge Harbor saw.
+    if (pull?.state === "merged" && !shown.has("merged")) shown.set("merged", { at: mergedAt ?? usableAt(pull.updated_at), by: stage?.kind === "done" ? { kind: "person", name: clean(stage.mergedBy) || NOT_RECORDED } : undefined, note: "no approval on record for this commit" });
+
+    const sources: Record<string, string[]> = { filed: ["trace"], claimed: ["hub"], building: ["hub"], returned: ["attempts"], "pull request open": ["pulls", "trace"], "checks green": ["pulls", "stages"], approved: [], merged: ["pulls", "stages", "trace"] };
+    // Harbor stores no approval of a pull request: the person who merges gives it. So a missing one is not a fault of this merge.
+    const m = shown.get("merged"); if (m?.note?.startsWith("no approval on record")) shown.set("merged", { ...m, note: undefined });
+    const lines = STEPS.map((step) => {
+      const s = step === "filed" ? (filedAt !== undefined ? { at: filedAt, by: { kind: "agent" as const, name: "Harbor" }, note: undefined } : undefined) : shown.get(step);
+      if (!s && step === "approved") return `approved · ${APPROVAL_NOT_KEPT}`;
+      if (!s) return `${step} · ${sources[step]!.some((x) => bad.has(x)) ? COULD_NOT_READ : NOT_RECORDED}`;
+      const by = !s.by || s.by.name === NOT_RECORDED ? "who not on record" : a.private ? (s.by.kind === "person" ? "by a person" : "by an agent") : `by ${s.by.name}`;
+      return `${step} · ${when(s.at)} · ${by}${s.note ? ` · ${s.note}` : ""}`;
+    });
+    const tail = state.step === "dropped" || state.step === "blocked" ? [`now: ${state.step}`] : [];
+    return ["Steps:", ...lines, ...tail].join("\n");
+  } catch {
+    return `Steps: ${COULD_NOT_READ}.`;
+  }
 }
