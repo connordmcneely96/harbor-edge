@@ -346,6 +346,43 @@ type = "durable-object"
 storage = "sqlite"
 HARBOR_EOF
 
+cat > src/within.ts <<'HARBOR_EOF'
+// A call that never answers must not hold up everything behind it (31 Dec: one did, and Harbor filed no build for the rest of the evening).
+// No network and no model here. "No answer" is its own outcome: it never means refused, and never means done.
+
+/** How long Harbor waits for one answer from GitHub. */
+export const ANSWER_MS = 45_000;
+/** The chat runs in a container that may have to wake up first. */
+export const CHAT_MS = 90_000;
+/** A pass over the build queue that has run longer than this is given up, so the next one may start. */
+export const PASS_MS = 4 * 60_000;
+
+export class NoAnswer extends Error {}
+
+/** The promise, or NoAnswer after `ms`. The late answer is ignored; it can still have happened, so a caller asks before it tries again. */
+export async function within<T>(work: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  work.catch(() => {}); // a failure after the wait is over is nobody's unhandled error
+  try {
+    return await Promise.race([work, new Promise<never>((_, no) => { timer = setTimeout(() => no(new NoAnswer(`${what}: no answer in ${Math.round(ms / 1000)} seconds`)), ms); })]);
+  } finally { clearTimeout(timer); }
+}
+
+/** One pass at a time, but a stuck pass is not waited for for ever. `run` starts one; `stuck` hears when one was given up. */
+export class OnePass {
+  private now: { at: number; work: Promise<void> } | null = null;
+  async go(run: () => Promise<void>, stuck: (since: number) => void = () => {}, clock: () => number = Date.now, ms = PASS_MS): Promise<void> {
+    const cur = this.now;
+    if (cur && clock() - cur.at < ms) return cur.work;
+    if (cur) stuck(cur.at);
+    const mine = { at: clock(), work: Promise.resolve() };
+    this.now = mine;
+    mine.work = run().finally(() => { if (this.now === mine) this.now = null; }); // an old pass that ends late never clears the new one
+    return mine.work;
+  }
+}
+HARBOR_EOF
+
 cat > src/worker.ts <<'HARBOR_EOF'
 /**
  * Harbor edge gateway: a reverse proxy Worker in front of the Harbor container.
@@ -1499,8 +1536,10 @@ HARBOR_EOF
 
 cat > src/cost-split.ts <<'HARBOR_EOF'
 // What a run cost, split into its parts (runway 158, part 1, #420).
-// Pure code: no network, no model, no storage, no clock read.
+// Pure code: no network, no model, no clock read. The ledger below reads and writes only the SQL handed to it.
 // The caller passes prices and dates in.
+
+import { privateTask } from "./attempts";
 
 export const PART_NAMES = ["freshInput", "cachedInput", "output", "helpers"] as const;
 export type CostPartName = (typeof PART_NAMES)[number];
@@ -1908,6 +1947,189 @@ export function splitText(split: CostSplit | null | undefined): string {
     }
   }
   return lines.slice(0, 5).join("\n");
+}
+
+// ── The ledger (runway 158, part 2) ──────────────────────────────────────────
+// One row per model call Harbor's own agents make. Counts only: no prompt, no answer, no title. Every value is a
+// number or a pick from a fixed list; a card id and a model name must match a strict pattern or they are dropped.
+// A count nobody reported is NULL ("not on record"), never 0. Kept 30 days. Everything here is best-effort: a failure
+// returns false / a plain sentence and never reaches the message, build or post that sits beside it.
+
+export interface CostSql {
+  exec(query: string, ...bindings: unknown[]): { toArray(): Record<string, unknown>[] };
+}
+/** What a call leaves behind. Counts as the provider reported them; null = not reported. */
+export interface CallNote {
+  model?: string | null;
+  tokensIn?: number | null;
+  tokensOut?: number | null;
+  cachedIn?: number | null;
+  card?: string | null;
+  /** Set when the call worked on a private Space's card: its cost is told only in that Space. */
+  space?: string | null;
+}
+export const COST_AGENTS = ["intake", "sprint", "spec", "lld"] as const;
+export const COST_KEEP_MS = 30 * 86_400_000;
+export const WEEK_MS = 7 * 86_400_000;
+/** Builds on these plans have no dollar figure on record. */
+export const PLAN_ENGINES = ["claude", "grok", "gemini", "antigravity"] as const;
+export const PLAN_WORDS = "on a plan, no price on record";
+/** When the Workers AI prices in `models.ts` were read (its comment: Cloudflare pricing page, Oct 2026). */
+export const PRICE_DATE = "Oct 2026";
+const LINES_MAX = 12;
+
+const MODEL_RE = /^[A-Za-z0-9@._:/-]{1,80}$/;
+const CARD_RE = /^[A-Za-z0-9._#/-]{1,64}$/;
+const SPACE_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** Plain, serialisable note of a call, from a reply that carries token counts. Holds no text. */
+export function callNote(done: { model?: unknown; tokensIn?: unknown; tokensOut?: unknown; cachedIn?: unknown } | null | undefined, card?: string | null, space?: string | null): CallNote {
+  const n = (v: unknown): number | null => (typeof v === "number" ? readTokens(v) : null);
+  return { model: typeof done?.model === "string" ? done.model : null, tokensIn: n(done?.tokensIn), tokensOut: n(done?.tokensOut), cachedIn: n(done?.cachedIn), card: card ?? null, space: space ?? null };
+}
+
+/** The price book for Workers AI: [input, output] per million. Cached input is priced as fresh (no discount is on record). */
+export function bookFrom(prices: Record<string, [number, number]>, date = PRICE_DATE): PriceBook {
+  const models: Record<string, ModelPrice> = {};
+  for (const k of Object.keys(prices)) {
+    const [i, o] = prices[k];
+    models[k] = { freshInputPerMillion: i, cachedInputPerMillion: i, outputPerMillion: o };
+  }
+  return { date, models };
+}
+
+export function ensureCostLedger(sql: CostSql): void {
+  sql.exec("CREATE TABLE IF NOT EXISTS cost_calls (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, agent TEXT NOT NULL, model TEXT, card TEXT, fresh INTEGER, reused INTEGER, output INTEGER, space TEXT)");
+  sql.exec("CREATE INDEX IF NOT EXISTS cost_calls_at ON cost_calls (at)");
+}
+
+/** Write one row. Returns false (and writes nothing) when it cannot; never throws. */
+export function recordCall(sql: CostSql, agent: string, note: CallNote | null | undefined, now = Date.now()): boolean {
+  try {
+    if (!Number.isFinite(now) || !isRecord(note ?? null)) return false;
+    const a = (COST_AGENTS as readonly string[]).includes(agent) ? agent : "other";
+    const model = typeof note!.model === "string" && MODEL_RE.test(note!.model) ? note!.model : null;
+    const card = typeof note!.card === "string" && CARD_RE.test(note!.card) ? note!.card.toLowerCase() : null;
+    const space = typeof note!.space === "string" && SPACE_RE.test(note!.space) ? note!.space : note!.space ? "unreadable" : null; // a space we cannot name still keeps the row private
+    const tin = typeof note!.tokensIn === "number" ? readTokens(note!.tokensIn) : null;
+    const out = typeof note!.tokensOut === "number" ? readTokens(note!.tokensOut) : null;
+    let reused = typeof note!.cachedIn === "number" ? readTokens(note!.cachedIn) : null;
+    if (tin !== null && reused !== null && reused > tin) reused = null; // a reuse count bigger than the input is not a count we can trust
+    const fresh = tin === null ? null : tin - (reused ?? 0); // reuse unknown: all input shows as fresh, and the reused line says "not on record"
+    ensureCostLedger(sql);
+    sql.exec("INSERT INTO cost_calls (at, agent, model, card, fresh, reused, output, space) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", Math.floor(now), a, model, card, fresh, reused, out, space);
+    sql.exec("DELETE FROM cost_calls WHERE at < ?", now - COST_KEEP_MS);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export type CostAsk = { kind: "week" } | { kind: "card"; target: string };
+
+/** "cost this week" / "cost of <card>" / "cost of repo#12", after the agent's name is dropped. Anything else: null. */
+export function costCommand(text: string): CostAsk | null {
+  const t = String(text ?? "").replace(/`/g, " ").trim().replace(/\s+/g, " ").replace(/[.!?]+$/, "");
+  if (/^cost (?:of )?this week$/i.test(t)) return { kind: "week" };
+  const m = /^cost of \[?([A-Za-z0-9._#/-]{1,64})\]?(?:#(\d{1,7}))?$/i.exec(t);
+  if (!m) return null;
+  const target = (m[2] ? `${m[1]}#${m[2]}` : m[1]).toLowerCase();
+  if (!/[\d#-]/.test(target)) return null; // "cost of living" is a question for the agent, not a card
+  return /^this week$/i.test(target) ? { kind: "week" } : { kind: "card", target };
+}
+
+interface Row { agent: string; model: string | null; card: string | null; fresh: number | null; reused: number | null; output: number | null; space: string | null }
+
+function mergeSplits(name: string, splits: CostSplit[]): CostSplit {
+  const parts: CostPart[] = PART_NAMES.map((part) => {
+    const ps = splits.map((s) => s.parts.find((p) => p.part === part)!).filter((p) => p.tokens !== null);
+    if (!ps.length) return { part, label: PART_LABELS[part], tokens: null, cents: null, dollars: null, status: "not on record" as const };
+    const priced = ps.filter((p) => p.cents !== null);
+    const cents = priced.length ? priced.reduce((n, p) => n + (p.cents as number), 0) : null;
+    const unknown = ps.some((p) => p.status === "price not known");
+    return { part, label: PART_LABELS[part], tokens: ps.reduce((n, p) => n + (p.tokens as number), 0), cents, dollars: cents === null ? null : cents / 100, status: unknown ? ("price not known" as const) : ("ok" as const) };
+  });
+  const priced = parts.filter((p) => p.cents !== null);
+  const totalCents = priced.length ? priced.reduce((n, p) => n + (p.cents as number), 0) : null;
+  const incomplete = splits.some((s) => s.incomplete);
+  return {
+    status: "ok", runName: name, priceDate: splits.find((s) => s.priceDate)?.priceDate ?? null, parts, totalCents,
+    totalDollars: totalCents === null ? null : totalCents / 100, incomplete,
+    unknownModels: [...new Set(splits.flatMap((s) => s.unknownModels))].sort(), helpersCounted: 0,
+    totalText: totalCents === null ? "price not known" : (incomplete ? "at least " : "") + money(totalCents),
+  };
+}
+
+/** The reply for either command, at most 12 lines. Never throws; "could not read" is not "nothing found". */
+export function costReport(sql: CostSql, ask: CostAsk, book: PriceBook, ctx: { now?: number; spaceId?: string | null } = {}): string {
+  try {
+    const now = Number.isFinite(ctx.now) ? (ctx.now as number) : Date.now();
+    const space = ctx.spaceId ?? null;
+    const week = ask.kind === "week";
+    const target = ask.kind === "card" ? ask.target : "";
+    const label = week ? "this week" : cleanName(target, "that card");
+    ensureCostLedger(sql);
+    const all = sql.exec("SELECT agent, model, card, fresh, reused, output, space FROM cost_calls WHERE at >= ? AND at <= ?" + (week ? "" : " AND card = ?"), ...(week ? [now - WEEK_MS, now] : [now - COST_KEEP_MS, now, target])).toArray() as unknown as Row[];
+    const hidden = all.filter((r) => r.space && (week || r.space !== space)).length;
+    const rows = all.filter((r) => !r.space || (!week && r.space === space));
+    const lines: string[] = [];
+    // Builds on a plan: no price on record, never $0. From the attempt log, counts and agent names only.
+    const plan = planBuilds(sql, ask, now);
+    if (!rows.length) {
+      if (hidden && week && !plan.lines.length) return "Cost this week: nothing found outside private Spaces, which are left out.";
+      if (hidden && !plan.lines.length) return `Cost of ${label}: not shown here. It belongs to a private Space; ask in that Space.`;
+      if (!plan.lines.length) return `Cost of ${label}: nothing found. No model call on record${week ? " this week" : ""}.`;
+      return [`Cost of ${label}:`, ...plan.lines, ...(hidden ? ["Private Spaces are left out."] : [])].slice(0, LINES_MAX).join("\n");
+    }
+    const byModel = new Map<string, Row[]>();
+    for (const r of rows) { const k = r.model ?? ""; byModel.set(k, [...(byModel.get(k) ?? []), r]); }
+    const splits = [...byModel.entries()].map(([model, rs]) => {
+      const sum = (f: (r: Row) => number | null): number | undefined => { const v = rs.map(f).filter((x): x is number => x !== null); return v.length ? v.reduce((a, b) => a + b, 0) : undefined; };
+      return splitCost({ name: label, ...(model ? { model } : {}), freshInputTokens: sum((r) => r.fresh), cachedInputTokens: sum((r) => r.reused), outputTokens: sum((r) => r.output) }, book);
+    });
+    const merged = mergeSplits(label, splits);
+    const calls = rows.length;
+    const noCounts = rows.filter((r) => r.fresh === null && r.output === null).length;
+    const noReuse = rows.filter((r) => r.fresh !== null && r.reused === null).length;
+    if (merged.parts.every((p) => p.status === "not on record")) {
+      lines.push(`Cost of ${label}: not on record. ${calls} call${calls === 1 ? "" : "s"}, none with a token count.`);
+    } else {
+      lines.push(...splitText(merged).split("\n"));
+      lines[0] = "Cost of " + lines[0];
+      const re = merged.parts.find((p) => p.part === "cachedInput")!;
+      if (re.tokens === null) lines.push("Reused input: not on record");
+      else if (noReuse) lines.push(`Reused input: not on record for ${noReuse} of ${calls} calls`);
+      if (noCounts && noCounts < calls) lines.push(`${noCounts} of ${calls} calls had no token count.`);
+      lines.push(`${calls} call${calls === 1 ? "" : "s"}, by ${[...new Set(rows.map((r) => r.agent))].sort().join(", ")}.`);
+    }
+    lines.push(...plan.lines);
+    if (hidden) lines.push("Private Spaces are left out.");
+    return lines.slice(0, LINES_MAX).join("\n");
+  } catch {
+    return "Could not read the cost record. That is not the same as nothing found.";
+  }
+}
+
+function planBuilds(sql: CostSql, ask: CostAsk, now: number): { lines: string[] } {
+  try {
+    let rows: Record<string, unknown>[];
+    if (!sql.exec("SELECT 1 AS n FROM sqlite_master WHERE type = 'table' AND name = 'attempts'").toArray().length) return { lines: [] }; // no table yet = no build on record, which is not a failed read
+    if (ask.kind === "week") {
+      rows = sql.exec("SELECT repo, issue, agent FROM attempts WHERE at >= ? AND at <= ?", now - WEEK_MS, now).toArray();
+    } else {
+      const m = /^(.*)#(\d{1,7})$/.exec(ask.target);
+      if (!m) return { lines: [] };
+      rows = sql.exec("SELECT repo, issue, agent FROM attempts WHERE issue = ?", Number(m[2])).toArray().filter((r) => !m[1] || String(r.repo).toLowerCase().split("/").pop() === m[1] || String(r.repo).toLowerCase() === m[1]);
+    }
+    if (!rows.length) return { lines: [] };
+    rows = rows.filter((r) => !privateTask(sql, String(r.repo), Number(r.issue))); // a private task's build is never counted here
+    const by = new Map<string, number>();
+    for (const r of rows) { const a = String(r.agent ?? "").toLowerCase().replace(/[^a-z0-9_-]+/g, "").slice(0, 24); if ((PLAN_ENGINES as readonly string[]).includes(a)) by.set(a, (by.get(a) ?? 0) + 1); }
+    if (!by.size) return { lines: [] };
+    return { lines: [`Builds: ${[...by.entries()].sort((x, y) => y[1] - x[1] || x[0].localeCompare(y[0])).map(([a, n]) => `${a} ${n}`).join(", ")}: ${PLAN_WORDS}`] };
+  } catch {
+    return { lines: ["Builds: could not read the attempt record. That is not the same as none."] };
+  }
 }
 HARBOR_EOF
 
@@ -6836,6 +7058,7 @@ cat > src/agent.ts <<'HARBOR_EOF'
  * team threads are private, so they never go to Gemini's free tier (632B). The
  * reply counts against the agent's weekly cap (AGENT_WEEKLY_USD).
  */
+import { callNote, costCommand } from "./cost-split"; // runway 158, part 2
 import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
 import type { Env } from "./worker";
@@ -7443,6 +7666,8 @@ export class AgentBrain extends DurableObject<Env> {
       if (ak) { await this.loadNames(); return void (await say(await intake.bigAsk({ id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "", agent: this.agents.has(inv.trigger.authorId) }, ak, spaceId, threadRootId).catch(() => "Could not record that request. That is not the same as a no. Ask again later."))); }
       if (waitingCommand(inv.trigger.body, selfName)) return void (await say((await intake.waitingNow()).text));
       if (agentTimeCommand(inv.trigger.body, selfName)) return void (await say(await intake.agentTimeWeek()));
+      const cs = costCommand(withoutSelf(inv.trigger.body, selfName)); // runway 158, part 2: read only
+      if (cs) return void (await say(await intake.costReply(cs, spaceId)));
       if (freeModelsCommand(inv.trigger.body, selfName)) return void (await say(await intake.freeModels()));
       const rl = rulesCommand(inv.trigger.body, selfName); // runway 127, part 2
       if (rl) return void (await say(rl.decline !== null && !this.mayResume(inv.trigger.authorId, this.names.get(inv.trigger.authorId) ?? "someone") ? `Only ${this.env.HARBOR_ADMINS} can turn a proposal down.` : await intake.rulesNow(rl.decline)));
@@ -7718,7 +7943,7 @@ export class AgentBrain extends DurableObject<Env> {
     }
     try {
       const out = await guarded(intake, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: system }, ...history], 1200));
-      await intake.spendRecord(r.agent, out.usd);
+      await intake.spendRecord(r.agent, out.usd, callNote(out));
       return out.text;
     } catch (err) {
       if (err instanceof BudgetError) return "AI Gateway's spend limit was reached, so I can't answer right now.";
@@ -9287,6 +9512,8 @@ import { buildStandup, centralDateLabel, centralDay, centralHour, inClaimOrder, 
 import { drain, enqueue, enqueueMerge, ensureInbox, openCount, prune, step, timerKey, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
 import { usageWeek } from "./usage-week";
+import { bookFrom, callNote, costReport, recordCall, type CallNote, type CostAsk } from "./cost-split"; // runway 158, part 2
+import { PRICES as MODEL_PRICES } from "./models";
 import { addRecord as addHookRecord, hookLine, type HookRecord } from "./tool-hook";
 import { agentOfPull, attemptsFor, closedIssues, creditAttempt, engineOfIssues, ensureAttempts, handoffRecord, privateTask, recordAttempt } from "./attempts";
 import { agentTime, agentTimeLine, agentTimeText } from "./usage-tips";
@@ -9341,6 +9568,7 @@ import { askItems, bridgeView, cardItems, collect, holdItems, merge as mergeQueu
 import { HOLD_BUTTONS, decideByVote, gateOutside, getHold, listHolds, heldNotice, holdStatusLine, noAdmins } from "./hold";
 import { heldLineToday, heldMailLine, mailRef, markRead as markMailRead, pendingCards, processMail, rulesFrom as mailRules, type Mail } from "./mail-gate";
 import { saveAndCheck, sameMeaning, sayResult } from "./read-back";
+import { ANSWER_MS, CHAT_MS, OnePass, within } from "./within";
 import { changeMap, readMap, sprintHistory, type Kv, type SprintMap } from "./state-writes"; // runway 165, part 2
 import { dropOne, ensureResends, keep, keepFailed, listSetAside, noticeTick, sendOne, tick as resendTick, tryAgain, watchSend, type Place, type Seen } from "./dead-letter";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet, ROUNDUP_HOUR, roundup } from "./later";
@@ -10724,7 +10952,7 @@ export class IntakeBrain extends DurableObject<Env> {
       read.insights.length ? `Insights:\n${read.insights.map((x) => `- ${x}`).join("\n")}` : "",
     ].filter(Boolean).join("\n");
     const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You return strict JSON. /no_think" }, { role: "user", content: prompt }], 1500));
-    this.spendRecord(r.agent, out.usd);
+    this.spendRecord(r.agent, out.usd, callNote(out, c.id, c.privateSpace));
     this.watchModel(r, prompt, out.usd, !!c.privateSpace);
     this.traceEvent(c.id, "model", `${r.task}/${r.agent}`, encodeRunModel({ asked: r.model }));
     const card = { ...extractJson<Partial<Card>>(out.text), summary: read.summary, insights: read.insights } as Card;
@@ -10798,7 +11026,7 @@ export class IntakeBrain extends DurableObject<Env> {
       call: async () => {
         await this.spendCheck(r.agent);
         const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You return strict JSON. /no_think" }, { role: "user", content: user }], 700));
-        this.spendRecord(r.agent, out.usd);
+        this.spendRecord(r.agent, out.usd, callNote(out, c.id, c.privateSpace));
         this.watchModel(r, user, out.usd, !!c.privateSpace);
         this.traceEvent(c.id, "model", `${r.task}/${r.agent}`, encodeRunModel({ asked: r.model }));
         const j = extractJson<{ summary?: string; insights?: string[] }>(out.text); // throws on a cut-off or non-JSON reply: not kept
@@ -10831,8 +11059,9 @@ export class IntakeBrain extends DurableObject<Env> {
     if (used >= cap) throw new BudgetError(`the ${agent} agent's weekly model budget ($${cap.toFixed(2)}) is used up`);
   }
 
-  spendRecord(agent: Agent, usd: number): void {
+  spendRecord(agent: Agent, usd: number, call?: CallNote): void {
     countCall(this.ctx.storage.sql, Date.now()); // runway 71: never throws
+    if (call) recordCall(this.ctx.storage.sql, agent, call); // runway 158: counts only; never throws, so it cannot stop the spend row below
     this.ctx.storage.sql.exec(
       "INSERT INTO spend (week, agent, usd, calls) VALUES (?, ?, ?, 1) ON CONFLICT(week, agent) DO UPDATE SET usd = usd + excluded.usd, calls = calls + 1",
       isoWeek(), agent, usd,
@@ -11065,7 +11294,7 @@ export class IntakeBrain extends DurableObject<Env> {
       { role: "system", content: "You return strict JSON. /no_think" },
       { role: "user", content: `${prompt}\n\nReply with ONE JSON object matching this JSON schema, and nothing else:\n${JSON.stringify(SPRINT_SCHEMA)}` },
     ], 6000));
-    this.spendRecord(r.agent, out.usd);
+    this.spendRecord(r.agent, out.usd, callNote(out));
     this.watchModel(r, prompt, out.usd, false);
     type Story = { title: string; lane: Lane; moscow: "Must" | "Should" | "Could"; user_story: string; acceptance_criteria: string[]; required_evidence: string[]; data_contracts: string; node_ids: string[]; reuse: string; effort: Effort };
     const parsed = extractJson<{ goal?: string; summary?: string; delta_matrix?: { source: string; pattern: string; subsystem: string; complexity: string; synergy: number }[]; stories?: Partial<Story>[] }>(out.text);
@@ -11412,24 +11641,19 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.hubSweep();
   }
 
-  private hubRunning: Promise<void> | null = null;
+  private hubPass = new OnePass();
 
   /** One pass at a time: list Claude's invocations, file new builds, and report the ones in flight. */
   async hubSweep(): Promise<void> {
     if (!this.env.HUB_AGENT_KEY_CLAUDE || !this.env.AGENT_ORG || !this.env.INTAKE_GH_TOKEN) return;
-    if (this.hubRunning) return this.hubRunning;
-    this.hubRunning = this.hubSweepOnce()
+    return this.hubPass.go(() => this.hubSweepOnce()
       .then((outcome) => this.hubNote(outcome))
       .catch(async (err) => {
         // A failed pass is never silent: it shows in "@LLD Agent status" and tries again in a few minutes.
         console.error(JSON.stringify({ msg: "hub sweep failed", error: String(err).slice(0, 200) }));
         await this.hubNote(`failed: ${String(err).slice(0, 160)}`);
         await this.hubRecheck();
-      })
-      .finally(() => {
-        this.hubRunning = null;
-      });
-    return this.hubRunning;
+      }), (since) => console.error(JSON.stringify({ msg: "a hub pass never ended; starting a new one", since: new Date(since).toISOString() })));
   }
 
   /** The last hub pass, for "status" (same idea as the activity line). */
@@ -15545,14 +15769,13 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
 
   private async harbor(method: string, path: string, body?: unknown, key = this.env.AGENT_KEY): Promise<unknown> {
     const host = `${this.env.AGENT_ORG}.${this.env.APEX_DOMAIN}`;
-    const res = await getContainer(this.env.HARBOR, INSTANCE).fetch(
+    const [res, text] = await within(getContainer(this.env.HARBOR, INSTANCE).fetch(
       new Request(`https://${host}${path}`, {
         method,
         headers: { authorization: `Bearer ${key}`, "content-type": "application/json", "x-forwarded-host": host, "x-forwarded-proto": "https" },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       }),
-    );
-    const text = await res.text();
+    ).then(async (x) => [x, await x.text()] as const), CHAT_MS, `Harbor ${method} ${path}`);
     if (!res.ok) throw new Error(`Harbor ${method} ${path} → ${res.status} ${text.slice(0, 200)}`);
     if (method === "POST" && path.endsWith("/messages")) await this.roomKick().catch(() => {}); // Harbor's own posts belong in the room too
     return text ? JSON.parse(text) : {};
@@ -15574,7 +15797,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     catch (err) { logWrite(this.ctx.storage.sql, method, path, outcomeOf(err)); throw err; }
   }
   private async ghCall(method: string, path: string, body?: unknown): Promise<unknown> {
-    const res = await fetch(`https://api.github.com${path}`, {
+    const [res, text] = await within(fetch(`https://api.github.com${path}`, {
       method,
       headers: {
         authorization: `Bearer ${this.env.INTAKE_GH_TOKEN}`, accept: "application/vnd.github+json",
@@ -15582,8 +15805,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
         ...(body === undefined ? {} : { "content-type": "application/json" }),
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    });
-    const text = await res.text();
+    }).then(async (x) => [x, await x.text()] as const), ANSWER_MS, `GitHub ${method} ${path}`);
     if (!res.ok) throw new Error(`GitHub ${method} ${path} → ${res.status} ${text.slice(0, 200)}`);
     return text ? JSON.parse(text) : {};
   }
@@ -16281,6 +16503,11 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       try { tries = sql.exec("SELECT repo, issue, agent, at, outcome FROM attempts WHERE at >= ?", now - 7 * 86_400_000).toArray().filter((t) => !privateTask(sql, String(t.repo), Number(t.issue))).map((t) => ({ agent: String(t.agent), at: Number(t.at), outcome: String(t.outcome) })); } catch { tries = null; }
       return (short ? agentTimeLine : agentTimeText)(agentTime({ runs, tries, known: [...new Set(AGENT_RECORDS.map((r) => r.engine)), "antigravity"], now }));
     } catch { return "Could not read Harbor's record of runs and tries. That is not the same as none."; }
+  }
+
+  /** Runway 158, part 2: `cost this week` / `cost of <card>`. Never throws; a private card is told only in its own Space. */
+  costReply(ask: CostAsk, spaceId?: string | null): string {
+    try { return costReport(this.ctx.storage.sql, ask, bookFrom(MODEL_PRICES), { spaceId: spaceId ?? null }); } catch { return "Could not read the cost record. That is not the same as nothing found."; }
   }
 
   /** Runway 141: the night check from Harbor's own tables. Never throws; private work is never named. */
@@ -36402,7 +36629,8 @@ export function costUsd(model: string, tokensIn: number, tokensOut: number): num
 export class BudgetError extends Error {}
 
 type ChatMsg = { role: "system" | "user" | "assistant"; content: string };
-export type Completion = { text: string; usd: number; model: string };
+/** tokensIn/tokensOut/cachedIn are what the provider reported; null = not reported (never a guess, never 0). */
+export type Completion = { text: string; usd: number; model: string; tokensIn?: number | null; tokensOut?: number | null; cachedIn?: number | null };
 
 /** Workers AI, through AI Gateway unless AI_GATEWAY is "off". */
 export async function workersAI(env: Env, r: Route, messages: ChatMsg[], maxTokens = 1200): Promise<Completion> {
@@ -36420,7 +36648,10 @@ export async function workersAI(env: Env, r: Route, messages: ChatMsg[], maxToke
   const text = stripThinking(typeof raw === "string" ? raw : JSON.stringify(raw));
   const inTok = Number(out.usage?.prompt_tokens ?? 0) || Math.ceil(messages.reduce((n, m) => n + m.content.length, 0) / 4);
   const outTok = Number(out.usage?.completion_tokens ?? 0) || Math.ceil(text.length / 4);
-  return { text, usd: costUsd(r.model, inTok, outTok), model: r.model };
+  const said = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
+  const u = out.usage as Record<string, any> | undefined;
+  const cachedIn = said(u?.prompt_tokens_details?.cached_tokens ?? u?.cached_tokens);
+  return { text, usd: costUsd(r.model, inTok, outTok), model: r.model, tokensIn: said(u?.prompt_tokens), tokensOut: said(u?.completion_tokens), cachedIn };
 }
 
 /** Gemini, for PUBLIC content only. Through AI Gateway when CF_AIG_TOKEN and CF_ACCOUNT_ID are set. */

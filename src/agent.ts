@@ -28,6 +28,7 @@
  * team threads are private, so they never go to Gemini's free tier (632B). The
  * reply counts against the agent's weekly cap (AGENT_WEEKLY_USD).
  */
+import { callNote, costCommand } from "./cost-split"; // runway 158, part 2
 import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
 import type { Env } from "./worker";
@@ -635,6 +636,8 @@ export class AgentBrain extends DurableObject<Env> {
       if (ak) { await this.loadNames(); return void (await say(await intake.bigAsk({ id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "", agent: this.agents.has(inv.trigger.authorId) }, ak, spaceId, threadRootId).catch(() => "Could not record that request. That is not the same as a no. Ask again later."))); }
       if (waitingCommand(inv.trigger.body, selfName)) return void (await say((await intake.waitingNow()).text));
       if (agentTimeCommand(inv.trigger.body, selfName)) return void (await say(await intake.agentTimeWeek()));
+      const cs = costCommand(withoutSelf(inv.trigger.body, selfName)); // runway 158, part 2: read only
+      if (cs) return void (await say(await intake.costReply(cs, spaceId)));
       if (freeModelsCommand(inv.trigger.body, selfName)) return void (await say(await intake.freeModels()));
       const rl = rulesCommand(inv.trigger.body, selfName); // runway 127, part 2
       if (rl) return void (await say(rl.decline !== null && !this.mayResume(inv.trigger.authorId, this.names.get(inv.trigger.authorId) ?? "someone") ? `Only ${this.env.HARBOR_ADMINS} can turn a proposal down.` : await intake.rulesNow(rl.decline)));
@@ -910,7 +913,7 @@ export class AgentBrain extends DurableObject<Env> {
     }
     try {
       const out = await guarded(intake, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: system }, ...history], 1200));
-      await intake.spendRecord(r.agent, out.usd);
+      await intake.spendRecord(r.agent, out.usd, callNote(out));
       return out.text;
     } catch (err) {
       if (err instanceof BudgetError) return "AI Gateway's spend limit was reached, so I can't answer right now.";

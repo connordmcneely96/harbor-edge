@@ -793,3 +793,25 @@ export default { async test() {
   await weeklyBox(async () => text.replace("timeout-minutes: 5", "x: 1"), store, async (l) => told.push(l));
   assert.equal(told.length, 1);
 } };`));
+test("the cost ledger writes and reads Durable Object SQL, and Workers AI token counts pass on, in Cloudflare's own runtime (runway 158, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { recordCall, costReport, bookFrom } from "./src/cost-split.ts";
+import { workersAI, route, PRICES } from "./src/models.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.sql = state.storage.sql; }
+  async run() {
+    const now = Date.now(), book = bookFrom(PRICES), m = Object.keys(PRICES)[0];
+    assert.equal(recordCall(this.sql, "intake", { model: m, tokensIn: 1000, tokensOut: 100, cachedIn: 400, card: "c1" }, now), true);
+    assert.equal(recordCall(this.sql, "lld", { model: m, tokensIn: 1000, tokensOut: 100, card: "c1" }, now), true);
+    assert.equal(recordCall(this.sql, "intake", { model: m, tokensIn: 5, tokensOut: 5, card: "p1", space: "sp1" }, now), true);
+    const t = costReport(this.sql, { kind: "card", target: "c1" }, book, { now });
+    assert.match(t, /Reused input: not on record for 1 of 2 calls/); assert.ok(t.split("\\n").length <= 12);
+    assert.match(costReport(this.sql, { kind: "card", target: "p1" }, book, { now, spaceId: "other" }), /not shown here/);
+    assert.match(costReport(this.sql, { kind: "card", target: "p1" }, book, { now, spaceId: "sp1" }), /Cost of/);
+    const env = { AI: { run: async () => ({ response: "hi", usage: { prompt_tokens: 50, completion_tokens: 3, prompt_tokens_details: { cached_tokens: 20 } } }) } };
+    const done = await workersAI(env, route("lld.answer", {}), [{ role: "user", content: "x" }]);
+    assert.deepEqual([done.tokensIn, done.tokensOut, done.cachedIn], [50, 3, 20]);
+    const bare = await workersAI({ AI: { run: async () => ({ response: "hi" }) } }, route("lld.answer", {}), [{ role: "user", content: "x" }]);
+    assert.deepEqual([bare.tokensIn, bare.cachedIn], [null, null]);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
