@@ -7708,7 +7708,8 @@ import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, 
 import { usageWeek } from "./usage-week";
 import { agentOfPull, attemptsFor, closedIssues, creditAttempt, engineOfIssues, ensureAttempts, handoffRecord, recordAttempt } from "./attempts";
 import { ASK_TEXT, claimAsk, closingReason, ensureMisses, fillMiss, missIssueText, missText, missesLine, missesList, pickReason, recordMiss } from "./misses";
-import { HANDOFF_RULE, HANDOFF_RULES_VERSION, hearHandoff } from "./handoff-line";
+import { HANDOFF_RULE, HANDOFF_RULES_VERSION, hearHandoff, readLine } from "./handoff-line";
+import { askBlocked, askRate, hearAskReply, sendDue, type AskPorts, type Source as AskSource } from "./ask-batch"; // runway 156
 import { clearSilence, closeFlag, closeNoRecord, closeSilence, ensureFlags, flagsLine, KIND_WORDS, fromTeam, hasRecord, isRecordComment, mayCloseFlag, openFlags, parseCloseCommand, raiseFlag, raiseSilence } from "./task-flags";
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
 import { mayPost, parseRoomPost, renderRoom, ROOM_TITLE, roomTarget, type RoomComment, type RoomMember, type RoomMessage } from "./room";
@@ -10014,6 +10015,7 @@ export class IntakeBrain extends DurableObject<Env> {
     try {
       if (!reply?.messageId || !reply.spaceId || !reply.threadRootId || !reply.authorId || typeof reply.body !== "string") return "";
       await this.hearHandoffLine(reply); // runway 204 part 2: never throws, never holds the tape up
+      await this.hearAskReply(reply); // runway 156: "1b 2a" in a question message's thread; never throws
       const key = `tape:${reply.messageId}`;
       const held = this as unknown as { tapeHeld?: Set<string> };
       held.tapeHeld ??= new Set<string>();
@@ -10053,7 +10055,11 @@ export class IntakeBrain extends DurableObject<Env> {
       const priv = await this.isPrivateSpace(r.spaceId).catch(() => true); // can't tell: treat as private
       await hearHandoff(this.ctx.storage.sql, { spaceId: r.spaceId, threadRootId: r.threadRootId, body: r.body, private: priv }, {
         reply: (body) => this.harbor("POST", `/v1/spaces/${encodeURIComponent(r.spaceId)}/messages`, { threadRoot: r.threadRootId, body, actingMode: "direct" }),
-        ping: (title, body) => this.alert({ level: "high", title, body, url: this.webUrl() }),
+        ping: async (title, body) => { // runway 156: a question with lettered answers and a suggestion is batched; free words keep this ping
+          const l = readLine(r.body);
+          if (l.ok && l.state === "blocked" && (await this.askBlocked({ space: r.spaceId, root: r.threadRootId, private: priv }, l.by, l.task, l.question))) return;
+          await this.alert({ level: "high", title, body, url: this.webUrl() });
+        },
       }, Date.now());
     } catch { /* a hand-over line never stops the message */ }
   }
@@ -10089,6 +10095,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const asked = inv.answers && !extractPatch(inv.trigger.body) ? this.ctx.storage.sql.exec("SELECT repo, issue FROM hub WHERE id = ? AND state = 'waiting'", inv.answers).toArray()[0] : undefined;
       if (asked) {
         await call("POST", `/v1/agent/invocations/${inv.id}/ack`);
+        await this.hearAskReply({ messageId: inv.trigger.messageId, authorId: inv.trigger.authorId, body: inv.trigger.body, spaceId: inv.conversation.spaceId, threadRootId: inv.conversation.threadRootId }); // runway 156
         try {
           const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; displayName: string }[] };
           const who = members.find((m) => m.id === inv.trigger.authorId)?.displayName ?? "someone";
@@ -10507,7 +10514,8 @@ export class IntakeBrain extends DurableObject<Env> {
     const why = v.reason === "no_pr" ? "finished without opening a PR" : v.reason === "budget_exhausted" ? "stopped: budget used up" : "stopped as blocked";
     const here = !priv || String(item.space_id ?? "") === String(item.origin_space);
     if (item.space_id && item.root_id) await this.say(String(item.space_id), String(item.root_id), `⏸ The builder ${why} (${short} [#${item.issue}](${issueUrl})).${here ? ` ${question ? `Question: ${cell(question)}` : `${NO_QUESTION}.`}` : ""} Read its note, then comment \`@claude\` on the issue to retry, or close the issue. · ID \`${tid}\``).catch(() => {});
-    if (first) await this.alert({ level: "high", title: `Build needs you: ${tid}`, body: priv ? `A private build in ${short}: the builder ${why}. Open its Space.` : `${String(item.title ?? "A Harbor build")} in ${short}: the builder ${why}. ${said}`, url: priv ? undefined : issueUrl || v.job || undefined }).catch(() => []);
+    const asked = first && !!question && (await this.askBlocked(priv ? { space: String(item.origin_space), ...(here && item.root_id ? { root: String(item.root_id) } : {}), private: true } : { ...(item.space_id && item.root_id ? { space: String(item.space_id), root: String(item.root_id) } : {}), private: false }, "Claude builder", String(item.title ?? ""), question)); // runway 156
+    if (first && !asked) await this.alert({ level: "high", title: `Build needs you: ${tid}`, body: priv ? `A private build in ${short}: the builder ${why}. Open its Space.` : `${String(item.title ?? "A Harbor build")} in ${short}: the builder ${why}. ${said}`, url: priv ? undefined : issueUrl || v.job || undefined }).catch(() => []);
   }
 
   /**
@@ -10890,7 +10898,7 @@ export class IntakeBrain extends DurableObject<Env> {
   /** For the progress card on the Bridge (294): counts only, no sprint text. */
   async sprintProgress(): Promise<Record<string, unknown>> {
     const { states, src, rule } = await this.sprintStates();
-    return { rule, at: new Date(src.at).toISOString(), github: src.builds !== null && src.pulls !== null, ...progressOf(src.list, states, src.weeks), quality: this.quality(src.rows, 28), qualityBefore: this.quality(src.rows, 28, 28), costs: this.costs(), backups: await this.backups() };
+    return { rule, at: new Date(src.at).toISOString(), github: src.builds !== null && src.pulls !== null, ...progressOf(src.list, states, src.weeks), quality: this.quality(src.rows, 28), asksPerMerge: askRate(this.ctx.storage.sql, this.quality(src.rows, 28)?.merged ?? null, Date.now()), qualityBefore: this.quality(src.rows, 28, 28), costs: this.costs(), backups: await this.backups() };
   }
   /** The last `days`, ending `ago` days back. Null when GitHub could not be read: unknown is not zero. */
   private quality(rows: PullRow[] | null | undefined, days: number, ago = 0): Quality | null {
@@ -11330,6 +11338,7 @@ export class IntakeBrain extends DurableObject<Env> {
       else if (Number(r.until) <= now && !Number(r.told)) { this.ctx.storage.sql.exec("UPDATE snoozes SET told = 1 WHERE member = ? AND item = ?", m, id); due.set(m, [...(due.get(m) ?? []), waiting.get(id)!]); }
     }
     await this.deliverFollowups(now); // runway 105: dated follow-ups
+    await this.sendAsks(now); // runway 156: set-time questions; never throws
     const subs = await this.pushSubs();
     for (const [m, titles] of due) await this.pushTo(backAlert(titles, home), subs.filter((s) => s.memberId === m)).catch(() => null);
     await this.eveningRoundup(home, now).catch((err) => console.error(JSON.stringify({ msg: "round-up failed", error: String(err).slice(0, 200) })));
@@ -13978,6 +13987,31 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   private async crossCheck(space: string, root: string, repo: string, pr: number, head: string, item: Record<string, unknown>): Promise<void> {
     if (await this.paused()) return;
     await crossCheckGreen(this.crossIO(), { repo, pr, head, space, root, issue: item.issue == null ? null : Number(item.issue), issueRepo: item.issue_repo == null ? null : String(item.issue_repo) });
+  }
+
+  // ── runway 156: questions asked together (src/ask-batch.ts holds the rules). Each of these never throws. ──
+  private askPorts(): AskPorts {
+    return {
+      post: async (space, root, body) => ((await this.harbor("POST", `/v1/spaces/${encodeURIComponent(space)}/messages`, { ...(root ? { threadRoot: root } : {}), body, actingMode: "direct" })) as { message: { id: string } }).message.id,
+      ping: (p) => this.alert({ level: p.alone ? "high" : "normal", title: p.title, body: p.body, ...(p.private ? {} : { url: this.webUrl() }) }),
+      teamSpace: () => this.digestSpace(),
+      isPerson: async (id) => {
+        try {
+          if (id === (await this.me())) return false;
+          const m = ((await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; kind?: string; ownerId?: string; agentKind?: string }[] }).members.find((x) => x.id === id);
+          return m ? !(m.kind === "agent" || m.ownerId || m.agentKind) : null;
+        } catch { return null; }
+      },
+    };
+  }
+  private askBlocked(src: AskSource, by: string, task: string, question: string): Promise<boolean> {
+    return askBlocked(this.ctx.storage.sql, this.askPorts(), src, { by, task, question }, Date.now()).catch(() => false);
+  }
+  private async sendAsks(now: number): Promise<void> {
+    try { const r = await sendDue(this.ctx.storage.sql, this.askPorts(), now); if ("error" in r) console.error(JSON.stringify({ msg: "ask send failed", error: r.error })); } catch { /* the tick goes on */ }
+  }
+  private async hearAskReply(r: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string }): Promise<void> {
+    try { await hearAskReply(this.ctx.storage.sql, r, this.askPorts(), Date.now()); } catch { /* a reply is never stopped by this */ }
   }
 }
 const receiptBusy = new Set<string>();
@@ -20028,7 +20062,9 @@ HARBOR_EOF
 cat > src/ask-batch.ts <<'HARBOR_EOF'
 // Runway 156, part 1: questions for a person, asked together.
 // Pure code. No network, no model, no clock: the caller passes the time in.
-// Nothing in Harbor calls this yet.
+// Part 2 (below) stores, sends and reads; src/intake.ts calls it.
+
+import { scrub, type AttemptSql } from "./attempts";
 
 export const MAX_PER_MESSAGE = 6;
 export const NO_MERGES = "no merges yet";
@@ -20100,7 +20136,8 @@ export function addAsk(list: readonly Ask[], input: AskInput): AddResult {
   if (!Number.isInteger(input.suggested) || input.suggested < 0 || input.suggested >= answers.length) return bad("the suggested answer is not one of the answers");
   const why = clean(input.why);
   if (!why) return bad("why it suggests that answer is missing");
-  if (input.deadline !== undefined && !Number.isFinite(input.deadline)) return bad("the deadline is not a time");
+  // Part 2 fix: a finite number past the Date range (8.64e15) passed here and then made batchText throw.
+  if (input.deadline !== undefined && !(Number.isFinite(input.deadline) && Math.abs(input.deadline) <= 8.64e15)) return bad("the deadline is not a time");
   if (input.stuck !== undefined && !Array.isArray(input.stuck)) return bad("what is stuck must be a list");
   if (input.stopsWork !== undefined && typeof input.stopsWork !== "boolean") return bad("stopsWork must be true or false");
   const stuck = uniqText((input.stuck ?? []).map(clean).filter(Boolean));
@@ -20283,6 +20320,295 @@ export function asksPerMerge(asks: unknown, merges: unknown): number | typeof NO
   if (merges === 0) return NO_MERGES;
   const sent = asks.filter((a) => a && typeof a === "object" && typeof (a as Ask).sentAt === "number").length;
   return sent / merges;
+}
+
+// ── Part 2: store the asks, send them together, read the answers back ─────────────────────────────────────────────────────
+// Storage is the Durable Object's SQLite (the caller passes it in, so tests run it on node:sqlite); the three effects
+// (post a message, one phone ping, who is a person) are ports. Nothing here throws to its caller.
+
+export const TEAM = "team";
+export const TZ = "America/Chicago";
+/** 8:00, 12:00 and 17:00 in Texas. */
+export const BATCH_TIMES = [8 * 60, 12 * 60, 17 * 60];
+/** An ask due within two hours rings at once. */
+export const NEAR_MS = 2 * 3_600_000;
+/** A set-time message goes out only within this long after the set time (the tick runs every five minutes). */
+export const GRACE_MS = 30 * 60_000;
+/** A send that claimed its slot but never recorded a message id is given up after this long, so a question is never lost. */
+export const STUCK_CLAIM_MS = 15 * 60_000;
+export const RATE_DAYS = 28;
+export const NOT_ON_RECORD = "not on record";
+export const TEAM_RULES: Rules = { tz: TZ, sendTimes: BATCH_TIMES, nearMs: NEAR_MS };
+
+export function ensureAsks(sql: AttemptSql): void {
+  sql.exec("CREATE TABLE IF NOT EXISTS asks (id TEXT NOT NULL, scope TEXT NOT NULL, json TEXT NOT NULL, sent_at INTEGER, state TEXT NOT NULL DEFAULT 'open', answer TEXT, PRIMARY KEY (id, scope))");
+  sql.exec("CREATE TABLE IF NOT EXISTS ask_origins (id TEXT NOT NULL, scope TEXT NOT NULL, space TEXT NOT NULL, root TEXT NOT NULL, PRIMARY KEY (id, scope, space, root))");
+  sql.exec("CREATE TABLE IF NOT EXISTS ask_batches (space TEXT NOT NULL, msg TEXT NOT NULL, scope TEXT NOT NULL, ids TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (space, msg))");
+  sql.exec("CREATE TABLE IF NOT EXISTS ask_claims (key TEXT PRIMARY KEY, at INTEGER NOT NULL, done INTEGER NOT NULL DEFAULT 0)");
+  sql.exec("CREATE TABLE IF NOT EXISTS ask_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL)");
+}
+
+export interface AskPorts {
+  /** Post in `space` (in thread `root` when given). Resolves to the new message's id; rejects when it was not posted. */
+  post(space: string, root: string | null, body: string): Promise<string>;
+  /** One phone ping. `alone` = one question that cannot wait. A private ping must carry no question words. */
+  ping(p: { title: string; body: string; alone: boolean; private: boolean }): Promise<unknown>;
+  teamSpace(): Promise<string>;
+  /** true = a person, false = an agent or Harbor itself, null = could not tell (counts as no). */
+  isPerson(memberId: string): Promise<boolean | null>;
+}
+export interface Source { space?: string; root?: string; private: boolean }
+
+const scopeOf = (src: Source): string | null => (src.private ? src.space || null : TEAM);
+const num = (v: unknown): number | null => (v === null || v === undefined ? null : Number.isFinite(Number(v)) ? Number(v) : null);
+
+function loadOpen(sql: AttemptSql, scope: string): Ask[] {
+  return sql.exec("SELECT id, json, sent_at FROM asks WHERE scope = ? AND state = 'open' ORDER BY rowid", scope).toArray().map((r) => {
+    const a = JSON.parse(String(r.json)) as Ask, s = num(r.sent_at);
+    delete a.sentAt;
+    return s === null ? a : { ...a, sentAt: s };
+  });
+}
+function save(sql: AttemptSql, scope: string, a: Ask): void {
+  const { sentAt: _s, ...rest } = a;
+  sql.exec("INSERT INTO asks (id, scope, json) VALUES (?,?,?) ON CONFLICT(id, scope) DO UPDATE SET json = excluded.json", a.id, scope, JSON.stringify(rest));
+}
+
+export type Filed = { ok: true; added: boolean; ask: Ask; scope: string } | { ok: false; error: string };
+
+/**
+ * Keep one ask. A private Space's ask is kept under that Space and nowhere else; everything else is the team's. Words are
+ * made safe first (no @, no secrets, no markup). The same question again, from anyone, is one ask. Synchronous, so two
+ * events at once cannot both write. Never throws.
+ */
+export function fileAsk(sql: AttemptSql, src: Source, input: AskInput, now: number): Filed {
+  try {
+    if (!Number.isFinite(now)) return { ok: false, error: "the time is not a time" };
+    if (!src || typeof src !== "object") return { ok: false, error: "no source given" };
+    const scope = scopeOf(src);
+    if (!scope) return { ok: false, error: "a private ask needs its Space" };
+    if (!input || typeof input !== "object") return { ok: false, error: "no ask given" };
+    ensureAsks(sql);
+    const safe: AskInput = {
+      ...input,
+      by: scrub(input.by, 60),
+      question: scrub(input.question, 300),
+      answers: Array.isArray(input.answers) ? input.answers.map((x) => scrub(x, 80)) : (input.answers as never),
+      why: scrub(input.why, 120),
+      ...(Array.isArray(input.stuck) ? { stuck: input.stuck.map((x) => scrub(x, 80)) } : {}),
+    };
+    // A question that was answered before and comes again is a new ask.
+    const key = askKey(safe.question);
+    if (key && sql.exec("SELECT 1 AS n FROM asks WHERE id = ? AND scope = ? AND state <> 'open'", key, scope).toArray().length) {
+      sql.exec("DELETE FROM asks WHERE id = ? AND scope = ?", key, scope);
+      sql.exec("DELETE FROM ask_origins WHERE id = ? AND scope = ?", key, scope);
+    }
+    const r = addAsk(loadOpen(sql, scope), safe);
+    if (!r.ok) return { ok: false, error: r.error };
+    save(sql, scope, r.ask);
+    if (src.space && src.root) sql.exec("INSERT OR IGNORE INTO ask_origins (id, scope, space, root) VALUES (?,?,?,?)", r.ask.id, scope, src.space, src.root);
+    sql.exec("INSERT OR IGNORE INTO ask_meta (k, v) VALUES ('since', ?)", now);
+    return { ok: true, added: r.added, ask: r.ask, scope };
+  } catch (e) {
+    return { ok: false, error: `could not keep the ask: ${String(e).slice(0, 120)}` };
+  }
+}
+
+/** Minutes since the latest set time today in `tz`, or null when none has come yet today. */
+export function sinceSetTime(now: number, rules: Pick<Rules, "tz" | "sendTimes">): number | null {
+  const here = localParts(now, rules.tz), past = rules.sendTimes.filter((t) => t <= here.minute);
+  return past.length ? here.minute - Math.max(...past) : null;
+}
+/** One key per local day and set time, so a restart in the same slot finds the send already made. */
+export function slotKey(now: number, rules: Pick<Rules, "tz" | "sendTimes">): string {
+  const here = localParts(now, rules.tz), times = [...rules.sendTimes].sort((a, b) => a - b), past = times.filter((t) => t <= here.minute);
+  return past.length ? `${here.day}:${past[past.length - 1]}` : `${here.day - 1}:${times[times.length - 1]}`;
+}
+
+const near = (a: Ask, now: number, rules: Rules) => a.stopsWork || (a.deadline !== undefined && a.deadline - now <= rules.nearMs);
+
+/** Take the one-time claim for a key. A claim never finished within STUCK_CLAIM_MS is taken over. Synchronous. */
+function claim(sql: AttemptSql, key: string, now: number): boolean {
+  const old = sql.exec("SELECT at, done FROM ask_claims WHERE key = ?", key).toArray()[0];
+  if (old) {
+    if (Number(old.done) || now - Number(old.at) < STUCK_CLAIM_MS) return false;
+    sql.exec("UPDATE ask_claims SET at = ? WHERE key = ?", now, key);
+    return true;
+  }
+  sql.exec("INSERT INTO ask_claims (key, at, done) VALUES (?,?,0)", key, now);
+  return true;
+}
+const unclaim = (sql: AttemptSql, key: string) => { try { sql.exec("DELETE FROM ask_claims WHERE key = ? AND done = 0", key); } catch { /* nothing to give back */ } };
+
+export interface Sent { messages: number; asks: number }
+
+/**
+ * Send what is due. One ask that stops all work, or is due within two hours, goes alone at once. The rest go together in one
+ * message, only within half an hour after 8:00, 12:00 or 17:00 Texas time, at most six, once per slot even after a restart.
+ * A private Space's asks go only into that Space. `aloneOnly` (used right after an ask is filed) never sends the set-time message.
+ * One ping per message. A post that fails leaves its asks unsent for the next tick; a ping that fails never undoes a post.
+ */
+export async function sendDue(sql: AttemptSql, ports: AskPorts, now: number, opts: { aloneOnly?: boolean; rules?: Rules } = {}): Promise<Sent | { error: string }> {
+  const out: Sent = { messages: 0, asks: 0 };
+  try {
+    ensureAsks(sql);
+    const rules = opts.rules ?? TEAM_RULES;
+    const scopes = sql.exec("SELECT DISTINCT scope FROM asks WHERE state = 'open' AND sent_at IS NULL").toArray().map((r) => String(r.scope));
+    for (const scope of scopes) {
+      try {
+        const last = num(sql.exec("SELECT v FROM ask_meta WHERE k = ?", `last:${scope}`).toArray()[0]?.v);
+        const r = batch(loadOpen(sql, scope), now, { ...rules, ...(last !== null ? { lastBatchAt: last } : {}) });
+        if (!r.ok) return { error: r.error };
+        const inWindow = (sinceSetTime(now, rules) ?? Infinity) * 60_000 <= GRACE_MS;
+        const priv = scope !== TEAM;
+        let space: string | null = null;
+        for (const msg of r.messages) {
+          const alone = near(msg[0]!, now, rules);
+          if (!alone && (opts.aloneOnly || !inWindow)) continue;
+          const key = alone ? `alone:${scope}:${msg[0]!.id}` : `batch:${scope}:${slotKey(now, rules)}`;
+          if (!claim(sql, key, now)) continue;
+          let id: string;
+          try {
+            space ??= priv ? scope : await ports.teamSpace();
+            const head = alone ? "⏸ One question that cannot wait:" : `Questions for you (${msg.length}${r.waiting.length ? `, ${r.waiting.length} more wait for the next time` : ""}). Reply in this thread like "1b 2a".`;
+            id = await ports.post(space, null, `${head}\n\n${batchText(msg)}`);
+            if (typeof id !== "string" || !id) throw new Error("no message id");
+          } catch { unclaim(sql, key); continue; }
+          const keep = space!;
+          for (const a of msg) sql.exec("UPDATE asks SET sent_at = ? WHERE id = ? AND scope = ? AND sent_at IS NULL", now, a.id, scope);
+          sql.exec("INSERT OR REPLACE INTO ask_batches (space, msg, scope, ids, at) VALUES (?,?,?,?,?)", keep, id, scope, JSON.stringify(msg.map((a) => a.id)), now);
+          sql.exec("UPDATE ask_claims SET done = 1 WHERE key = ?", key);
+          if (!alone) sql.exec("INSERT INTO ask_meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v", `last:${scope}`, now);
+          out.messages++; out.asks += msg.length;
+          try {
+            await ports.ping(alone
+              ? { title: "⏸ A question cannot wait", body: priv ? "Open the thread in your Space to answer." : scrub(msg[0]!.question, 200), alone: true, private: priv }
+              : { title: `${msg.length} question${msg.length === 1 ? "" : "s"} for you`, body: priv ? "Open your Space to answer." : `Reply "1b 2a" in the #team thread. First: ${scrub(msg[0]!.question, 120)}`, alone: false, private: priv });
+          } catch { /* the message is out; a failed ping must not undo it */ }
+        }
+      } catch { /* one scope's trouble never stops the others */ }
+    }
+    return out;
+  } catch (e) {
+    return { error: `could not send: ${String(e).slice(0, 120)}` };
+  }
+}
+
+/** A question, kept and (when it cannot wait) sent now. Resolves true when it is an ask now. Never throws. */
+export async function fileAndSend(sql: AttemptSql, ports: AskPorts, src: Source, input: AskInput, now: number): Promise<boolean> {
+  const f = fileAsk(sql, src, input, now);
+  if (!f.ok) return false;
+  await sendDue(sql, ports, now, { aloneOnly: true });
+  return true;
+}
+
+// ── turn a blocked question into an ask, only when it really has the answers ─────────────────────────────────────────────
+
+export interface Offer { question: string; answers: string[]; suggested: number; why: string; stopsWork: boolean; deadline?: number }
+
+const STOPS = /\b(stops? all work|all work (?:is |has )?(?:stopped|blocked)|nothing (?:can|will) (?:go on|proceed|continue|move))\b/i;
+const DEADLINE = /\bdeadline:?\s*(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z)/i;
+
+/**
+ * Read lettered answers and a suggestion out of a question: "Which key? a) old b) new (suggested: b because it is shorter)".
+ * Needs two to four answers lettered a, b, c, d in order AND a suggestion with its reason. Anything else is free words:
+ * null, and the caller keeps the question's own ping. Never makes an answer up.
+ */
+export function offerOf(text: unknown): Offer | null {
+  const s = clean(text);
+  if (!s) return null;
+  // "(suggested: b because …)" may be followed by other words; without brackets the reason runs to the end.
+  const sug = /\(\s*suggested\s*:?\s*([a-d])\b[\s,:;.–—-]*([^)]*)\)/i.exec(s) ?? /\bsuggested\s*:?\s*([a-d])\b[\s,:;.–—-]*(.*)$/i.exec(s);
+  if (!sug || !clean(sug[2])) return null;
+  const body = s.slice(0, sug.index), marks = [...body.matchAll(/(?:^|\s)([a-d])\)\s+/gi)];
+  if (marks.length < 2 || marks.length > 4 || marks.some((m, i) => m[1]!.toLowerCase() !== LETTERS[i])) return null;
+  const question = clean(body.slice(0, marks[0]!.index));
+  const answers = marks.map((m, i) => clean(body.slice(m.index! + m[0].length, i + 1 < marks.length ? marks[i + 1]!.index : undefined)));
+  const suggested = LETTERS.indexOf(sug[1]!.toLowerCase());
+  if (!question || suggested >= answers.length || answers.some((a) => !a)) return null;
+  const d = DEADLINE.exec(s), deadline = d ? Date.parse(d[1]!) : NaN;
+  return { question, answers, suggested, why: clean(sug[2]), stopsWork: STOPS.test(s), ...(Number.isFinite(deadline) ? { deadline } : {}) };
+}
+
+/** A blocked build or hand-over line. True = kept as an ask; false = free words, the caller keeps its own ping as now. */
+export async function askBlocked(sql: AttemptSql, ports: AskPorts, src: Source, b: { by: string; task: string; question: string }, now: number): Promise<boolean> {
+  const o = offerOf(b.question);
+  if (!o) return false;
+  return fileAndSend(sql, ports, src, { by: b.by || "An agent", question: o.question, answers: o.answers, suggested: o.suggested, why: o.why, stuck: b.task ? [b.task] : [], stopsWork: o.stopsWork, ...(o.deadline !== undefined ? { deadline: o.deadline } : {}) }, now);
+}
+
+// ── hear a reply ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+export interface Reply { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string }
+export type Heard = "not ours" | "not a person" | "answered" | "left the batch" | "nothing to read" | "said not understood" | "failed";
+
+/**
+ * A person's reply. In a set-time message's thread: "1b 2a" is read with readAnswers and each answer goes to the thread its
+ * question came from; what was not understood is said once. In a question's own thread: that question leaves the batch.
+ * An agent's reply, or one from someone who cannot be told apart from an agent, answers nothing. Never throws.
+ */
+export async function hearAskReply(sql: AttemptSql, m: Reply, ports: AskPorts, now: number): Promise<Heard> {
+  try {
+    if (!m || typeof m.body !== "string" || !m.spaceId || !m.threadRootId || !m.messageId || !m.authorId) return "not ours";
+    ensureAsks(sql);
+    const bt = sql.exec("SELECT scope, ids FROM ask_batches WHERE space = ? AND msg = ?", m.spaceId, m.threadRootId).toArray()[0];
+    const own = bt ? [] : sql.exec("SELECT o.id AS id, o.scope AS scope FROM ask_origins o JOIN asks a ON a.id = o.id AND a.scope = o.scope WHERE o.space = ? AND o.root = ? AND a.state = 'open'", m.spaceId, m.threadRootId).toArray();
+    if (!bt && !own.length) return "not ours";
+    if ((await ports.isPerson(m.authorId)) !== true) return "not a person";
+
+    if (!bt) {
+      for (const o of own) sql.exec("UPDATE asks SET state = 'thread' WHERE id = ? AND scope = ? AND state = 'open'", o.id, o.scope);
+      return "left the batch";
+    }
+    const scope = String(bt.scope), ids = JSON.parse(String(bt.ids)) as string[];
+    const rows = ids.map((id) => sql.exec("SELECT json, state FROM asks WHERE id = ? AND scope = ?", id, scope).toArray()[0]);
+    if (rows.some((r) => !r)) return "failed";
+    const asks = rows.map((r) => JSON.parse(String(r!.json)) as Ask), read = readAnswers(m.body, asks);
+    let answered = 0;
+    const failed: string[] = [], lost: string[] = [];
+    for (const [i, r] of read.readings.entries()) {
+      if (r.state !== "answered" || String(rows[i]!.state) !== "open") continue;
+      const a = asks[i]!;
+      sql.exec("UPDATE asks SET state = 'answered', answer = ? WHERE id = ? AND scope = ? AND state = 'open'", `${r.letter}) ${a.answers[r.choice]}`, a.id, scope);
+      const origins = sql.exec("SELECT space, root FROM ask_origins WHERE id = ? AND scope = ?", a.id, scope).toArray();
+      let told = 0;
+      for (const o of origins) {
+        try { await ports.post(String(o.space), String(o.root), `✅ Answer to "${scrub(a.question, 160)}": ${r.letter}) ${scrub(a.answers[r.choice], 120)}`); told++; } catch { /* counted below */ }
+      }
+      if (origins.length && !told) { sql.exec("UPDATE asks SET state = 'open', answer = NULL WHERE id = ? AND scope = ?", a.id, scope); failed.push(String(i + 1)); } else answered++;
+      if (!origins.length) lost.push(String(i + 1));
+    }
+    const bad = read.readings.flatMap((r, i) => (r.state === NOT_UNDERSTOOD && String(rows[i]!.state) === "open" ? [String(i + 1)] : []));
+    const parts: string[] = [];
+    if (bad.length) parts.push(`I did not understand the answer to ${bad.join(", ")}`);
+    if (read.unread.length) parts.push(`I could not read: ${read.unread.slice(0, 5).map((x) => scrub(x, 20)).join(" ")}`);
+    if (failed.length) parts.push(`I could not pass on ${failed.join(", ")}; reply again`);
+    if (lost.length) parts.push(`${lost.join(", ")} had no thread to go back to, so the answer stays here`);
+    if (parts.length && claim(sql, `unread:${m.spaceId}:${m.messageId}`, now)) {
+      try { await ports.post(m.spaceId, m.threadRootId, `${parts.join(". ")}. Reply like "1b 2a".`); sql.exec("UPDATE ask_claims SET done = 1 WHERE key = ?", `unread:${m.spaceId}:${m.messageId}`); } catch { unclaim(sql, `unread:${m.spaceId}:${m.messageId}`); }
+      return answered ? "answered" : "said not understood";
+    }
+    return answered ? "answered" : "nothing to read";
+  } catch {
+    return "failed";
+  }
+}
+
+// ── the Bridge row ───────────────────────────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Questions asked per merged pull request, last RATE_DAYS. Four different answers: a number; "no merges yet"; "not on record"
+ * (nothing was ever kept, so 0 would be a guess); "could not read" (GitHub or the table). `merges` null = GitHub could not be read.
+ */
+export function askRate(sql: AttemptSql, merges: unknown, now: number): number | typeof NO_MERGES | typeof NOT_ON_RECORD | typeof COULD_NOT_READ {
+  try {
+    if (typeof merges !== "number" || !Number.isFinite(now)) return COULD_NOT_READ;
+    ensureAsks(sql);
+    if (sql.exec("SELECT 1 AS n FROM ask_meta WHERE k = 'since'").toArray().length === 0) return NOT_ON_RECORD;
+    const sent = sql.exec("SELECT sent_at FROM asks WHERE sent_at IS NOT NULL AND sent_at > ? AND sent_at <= ?", now - RATE_DAYS * 86_400_000, now).toArray().map((r) => ({ sentAt: Number(r.sent_at) }));
+    const v = asksPerMerge(sent, merges);
+    return typeof v === "number" ? Math.round(v * 100) / 100 : v;
+  } catch { return COULD_NOT_READ; }
 }
 HARBOR_EOF
 

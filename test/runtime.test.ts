@@ -125,3 +125,27 @@ export default { async test() {
   assert.match(reviewBrief(orderFrom("**Goal:** g"), [{ filename: "src/a.ts", patch: "+x" }]), /Goal: g/);
   assert.equal(plainWords("_a_ @b"), "a b");
 } };`));
+
+test("questions are stored, sent once, read back and counted in a real Durable Object's SQL (runway 156)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { askBlocked, askRate, hearAskReply, sendDue } from "./src/ask-batch.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.sql = state.storage.sql; }
+  async run() {
+    const at = (h, m = 0) => Date.UTC(2026, 11, 29, h + 6, m), posts = [], pings = [];
+    const ports = { post: async (space, root, body) => { posts.push([space, root, body]); return "m" + posts.length; }, ping: async (p) => { pings.push(p); }, teamSpace: async () => "T", isPerson: async (id) => id === "ann" };
+    const q = (t) => t + " a) yes b) no (suggested: b because it is safer)";
+    assert.equal(askRate(this.sql, 3, at(9)), "not on record");
+    assert.equal(await askBlocked(this.sql, ports, { space: "S1", root: "R1", private: false }, { by: "Grok", task: "t", question: q("Ship it?") }, at(9)), true);
+    assert.equal(await askBlocked(this.sql, ports, { space: "S2", root: "R2", private: false }, { by: "Gemini", task: "t", question: q(" ship IT?? ") }, at(9)), true);
+    assert.equal(await askBlocked(this.sql, ports, { space: "S3", root: "R3", private: false }, { by: "Grok", task: "t", question: "free words only?" }, at(9)), false);
+    await Promise.all([sendDue(this.sql, ports, at(12)), sendDue(this.sql, ports, at(12))]);
+    assert.equal(posts.length, 1); assert.equal(pings.length, 1); assert.match(posts[0][2], /1\\. Ship it\\?/);
+    assert.equal(await hearAskReply(this.sql, { messageId: "x1", authorId: "bot", body: "1a", spaceId: "T", threadRootId: "m1" }, ports, at(12, 1)), "not a person");
+    assert.equal(await hearAskReply(this.sql, { messageId: "x2", authorId: "ann", body: "1b", spaceId: "T", threadRootId: "m1" }, ports, at(12, 2)), "answered");
+    assert.deepEqual(posts.slice(1).map((p) => [p[0], p[1]]), [["S1", "R1"], ["S2", "R2"]]);
+    assert.equal(askRate(this.sql, 2, at(12, 3)), 0.5);
+    assert.equal(askRate(this.sql, 0, at(12, 3)), "no merges yet");
+    assert.equal(askRate(this.sql, null, at(12, 3)), "could not read");
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
