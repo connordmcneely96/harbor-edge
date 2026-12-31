@@ -122,6 +122,7 @@ import {
   stoppedAtClaims, stoppedAtPlan, stoppedAtTaggedTasks, taggedSnapshotFromRound,
   type EngineId, type Lane as AutopilotLane, type MergedPlan, type PlanningRound,
 } from "./sprint-autopilot";
+import { onGreen as crossCheckGreen, sweep as crossCheckSweep, type CrossIO } from "./cross-check";
 import { firstAnswers, planningAskStep, seatsFrom, type AskIO, type AskState } from "./planning-ask";
 import { NO_QUESTION, PRIVATE_BLOCKED_LABEL, claimBlockedAlert, clipQuestion, extractBlockedQuestion, questionKey, readBoardStage, readStageRow, recordStageBlock, recordStageCheck, recordStageMerged, recordStageUnblock } from "./stage-store";
 
@@ -4171,6 +4172,7 @@ export class IntakeBrain extends DurableObject<Env> {
         if (!ok) await this.trustCheck(repo, ref.number, String(suite.head_sha ?? ""), suite.head_branch, why!.cause); // runway 89: the machine failing lowers nobody
         const receipt = ok ? await this.receiptFor(repo, ref.number, String(suite.head_sha ?? "")) : ""; // 152: the receipt replaces the longer text, in the same one message
         await tell(item, `${ok ? "🟢 Checks passed" : `🔴 Checks ${suite.conclusion ?? "failed"}`} on [PR #${ref.number}](${row.url})${ok ? " — ready for review." : ` — ${redText(why!)}`}${receipt}`);
+        if (ok && item?.space_id && item.root_id) try { const p = this.crossCheck(String(item.space_id ?? ""), String(item.root_id), repo, ref.number, String(suite.head_sha ?? ""), item).catch(() => {}); this.ctx.waitUntil(p); } catch { /* runway 66: advice only; a fault here never stops the lines below */ }
         await this.alert(ok
           ? { level: "high", title: `PR #${ref.number} ready for review`, body: `${String(item?.title ?? "A Harbor build")} passed its checks in ${repo.split("/")[1]}.`, url: String(row.url) }
           : { level: "high", title: why!.cause === "environment" ? `The check machine failed: PR #${ref.number}` : `Build checks ${suite.conclusion ?? "failed"}: PR #${ref.number}`, body: `${String(item?.title ?? "A Harbor build")} in ${repo.split("/")[1]}: ${redText(why!)}`, url: String(row.url) });
@@ -4251,6 +4253,7 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.stallSweep().catch((err) => console.error(JSON.stringify({ msg: "stall sweep failed", error: String(err).slice(0, 200) })));
     // Builds approved from a card are not train issues: this reads GitHub for them and tells the team once if one failed.
     await this.syncBuilds([], true).catch((err) => console.error(JSON.stringify({ msg: "build sync failed", error: String(err).slice(0, 200) })));
+    await crossCheckSweep(this.crossIO()).catch(() => {}); // runway 66
     await this.backupLate();
     const repo = this.knowledgeRepo(); // Harbor's own repo holds the dispatcher
     let outcome = "nothing waiting";
@@ -6266,6 +6269,28 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       }
       return renderCheck(text);
     } catch { return "I could not check that just now. Nothing was changed."; }
+  }
+
+  /** Runway 66: the outside calls for src/cross-check.ts. */
+  private crossIO(): CrossIO {
+    return {
+      sql: this.ctx.storage.sql as unknown as CrossIO["sql"], now: () => Date.now(), gh: (path) => this.gh("GET", path),
+      members: async () => ((await this.harbor("GET", "/v1/members")) as { members: TrainMember[] }).members,
+      post: async (space, root, body) => {
+        const sent = (await this.harbor("POST", `/v1/spaces/${space}/messages`, { threadRoot: root, body, actingMode: "direct" })) as { message?: { id: string }; invocations?: WakeInvocation[] };
+        await this.wakeFor(sent.invocations ?? []).catch(() => {});
+        return { id: sent.message?.id };
+      },
+      thread: async (space, root) => {
+        const page = (await this.harbor("GET", `/v1/spaces/${space}/threads/${encodeURIComponent(root)}?limit=200`)) as { messages?: (Msg & { deletedAt?: string })[] };
+        if (!page || !Array.isArray(page.messages)) throw new Error("thread unreadable");
+        return page.messages.filter((m) => !m.deletedAt).map((m) => ({ id: m.id, memberId: m.author?.memberId ?? "", body: m.body }));
+      },
+    };
+  }
+  private async crossCheck(space: string, root: string, repo: string, pr: number, head: string, item: Record<string, unknown>): Promise<void> {
+    if (await this.paused()) return;
+    await crossCheckGreen(this.crossIO(), { repo, pr, head, space, root, issue: item.issue == null ? null : Number(item.issue), issueRepo: item.issue_repo == null ? null : String(item.issue_repo) });
   }
 }
 const receiptBusy = new Set<string>();
