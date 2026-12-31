@@ -11,7 +11,7 @@ const hdrs = (id: string, ts: number, sig: string) => ({ "svix-id": id, "svix-ti
 const sec = (ms: number) => Math.floor(ms / 1000);
 
 const RULES: Rules = { senders: ["ann@example.com"], attachmentKinds: ["pdf", "png"] };
-const mail = (o: Partial<Mail> = {}): Mail => ({ id: "m1", from: { name: "Ann", address: "ann@example.com" }, to: "harbor+idea@x.dev", subject: "Hello", text: "A plain thought.", date: "2026-12-31T10:00:00Z", ...o });
+const mail = (o: Partial<Mail> = {}): Mail => ({ id: "m1", from: { name: "Ann", address: "ann@example.com" }, to: "harbor+idea@x.dev", subject: "Hello", text: "A plain thought.", date: "2026-12-31T10:00:00Z", authenticated: true, ...o });
 
 test("verify: good signature passes, several signatures in one header", async () => {
   const body = '{"a":1}';
@@ -191,4 +191,10 @@ test("cardsFor: the same message id twice is one card; held mail makes none", ()
   const seen = new Set(["m1"]);
   assert.equal(cardsFor([mail()], RULES, seen).cards.length, 0);
   assert.equal(cardsFor([], RULES).cards.length, 0);
+});
+
+test("review: a known address that nobody checked, or that failed its checks, is held", () => {
+  const rules = { senders: ["ann@example.com"], attachmentKinds: [] };
+  assert.equal(sort(mail(), rules).verdict, "accept");
+  assert.deepEqual([sort(mail({ authenticated: undefined }), rules), sort(mail({ authenticated: false }), rules)].map((v) => [v.verdict, /not checked|did not pass/.test(v.reason)]), [["hold", true], ["hold", true]]);
 });

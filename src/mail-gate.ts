@@ -72,6 +72,8 @@ export interface Mail {
   /** ISO date string from the mail. */
   date?: string;
   attachments?: { name?: string; type?: string }[];
+  /** True only when the mail service says the sender's domain passed its checks (DMARC, or SPF or DKIM in line with From). Anyone can write any From address. */
+  authenticated?: boolean;
 }
 export interface Rules {
   /** Lower-case addresses we know. Empty means nobody is known. */
@@ -206,6 +208,8 @@ export function sort(mail: Mail, rules: Rules): Verdict {
 
   const known = new Set((rules?.senders ?? []).map(norm));
   if (!known.has(address)) return { verdict: "hold", reason: "sender not on the list" };
+
+  if (mail.authenticated !== true) return { verdict: "hold", reason: mail.authenticated === false ? "the sender's address did not pass its checks" : "the sender's address was not checked" };
 
   const okKinds = new Set((rules?.attachmentKinds ?? []).map((k) => norm(k).replace(/^\./, "")));
   for (const a of mail.attachments ?? []) {
