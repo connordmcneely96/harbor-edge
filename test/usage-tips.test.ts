@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { agentTime, agentTimeText, analyzeUsage, DAY_MS, MIN_RUNS, WEEK_MS } from "../src/usage-tips.ts";
+import { agentTime, agentTimeLine, agentTimeText, analyzeUsage, DAY_MS, MIN_RUNS, WEEK_MS } from "../src/usage-tips.ts";
 import { agentTimeCommand } from "../src/agent.ts";
 import { IntakeBrain } from "../src/intake.ts";
 
@@ -166,4 +166,12 @@ test("a table that does not exist yet is 'nothing found'; a read that throws is 
   assert.match(t, /Could not read/);
   assert.doesNotMatch(t, /Nothing found/);
   await assert.doesNotReject(() => (IntakeBrain.prototype as any).agentTimeWeek.call({ get ctx() { throw new Error("no ctx"); } }, NOW));
+});
+
+test("review: Sunday gets one line, and it never says idle or zero for what isn't known", () => {
+  const at = (o: object) => agentTimeLine(agentTime({ runs: [], tries: [], now: NOW, ...o }));
+  assert.equal(at({ runs: null, tries: null }), "Agents' time this week: could not be read.");
+  assert.match(at({}), /nothing on record\. That does not mean they were idle/);
+  assert.match(at({ runs: [run("claude", "a", 4, 1), run("grok", "b", 3, null)] }), /^Agents' time this week: claude 3\.0h, 1 run · grok time not on record, 1 run\./);
+  assert.equal(at({ runs: ["a", "b", "c", "d", "e"].map((x) => run(x, x, 4, 1)) }).split("\n").length, 1);
 });

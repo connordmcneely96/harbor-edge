@@ -8905,7 +8905,7 @@ import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, 
 import { usageWeek } from "./usage-week";
 import { addRecord as addHookRecord, hookLine, type HookRecord } from "./tool-hook";
 import { agentOfPull, attemptsFor, closedIssues, creditAttempt, engineOfIssues, ensureAttempts, handoffRecord, privateTask, recordAttempt } from "./attempts";
-import { agentTime, agentTimeText } from "./usage-tips";
+import { agentTime, agentTimeLine, agentTimeText } from "./usage-tips";
 import { declineProposal, monthlyNote, ruleStep, rulesReply, type AgentsRead } from "./rule-from-mistake";
 import { ASK_TEXT, claimAsk, closingReason, ensureMisses, fillMiss, missIssueText, missText, missesLine, missesList, pickReason, recordMiss } from "./misses";
 import { HANDOFF_RULE, HANDOFF_RULES_VERSION, hearHandoff, readLine } from "./handoff-line";
@@ -12158,7 +12158,7 @@ export class IntakeBrain extends DurableObject<Env> {
       // Sunday evening in Texas is already Monday, a new week, in UTC: the spend is the week that just ended.
       const s = this.ctx.storage.sql.exec("SELECT COALESCE(SUM(usd), 0) AS usd, COALESCE(SUM(calls), 0) AS calls FROM spend WHERE week = ?", isoWeek(new Date(Date.now() - 86_400_000))).toArray()[0], spent = { usd: Number(s?.usd ?? 0), calls: Number(s?.calls ?? 0) };
       const rm = await this.rulesMonth(); // runway 127: once a month, the rules nobody needs
-      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: weekMessage(this.quality(rows, 7), this.quality(rows, 7, 7), spent) + (await this.manualWeek()) + this.watchWeek() + this.freeWeek() + rm.text + "\n\n" + (await this.agentTimeWeek()), actingMode: "direct" }).catch((err) => this.maybeSaid(key, week, err));
+      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: weekMessage(this.quality(rows, 7), this.quality(rows, 7, 7), spent) + (await this.manualWeek()) + this.watchWeek() + this.freeWeek() + rm.text + "\n" + (await this.agentTimeWeek(Date.now(), true)), actingMode: "direct" }).catch((err) => this.maybeSaid(key, week, err));
       await this.ctx.storage.put(key, week);
       await rm.done();
       log.push("weekly: posted the week in numbers");
@@ -15670,7 +15670,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     return renderLinks(sprint, atlasLinks(this.ctx.storage.sql, sprint));
   }
   /** Runway 142, part 2: per agent, the last 7 days (runs, time, pull requests, failures). Counts only, private work left out; a read that fails says so. Never throws. */
-  async agentTimeWeek(now = Date.now()): Promise<string> {
+  async agentTimeWeek(now = Date.now(), short = false): Promise<string> {
     try {
       const sql = this.ctx.storage.sql;
       let runs: { agent: string; id: string; start: number; end: number | null }[] | null = [], tries: { agent: string; at: number; outcome: string }[] | null = [];
@@ -15688,7 +15688,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
         }
       } catch { runs = null; }
       try { tries = sql.exec("SELECT repo, issue, agent, at, outcome FROM attempts WHERE at >= ?", now - 7 * 86_400_000).toArray().filter((t) => !privateTask(sql, String(t.repo), Number(t.issue))).map((t) => ({ agent: String(t.agent), at: Number(t.at), outcome: String(t.outcome) })); } catch { tries = null; }
-      return agentTimeText(agentTime({ runs, tries, known: [...new Set(AGENT_RECORDS.map((r) => r.engine)), "antigravity"], now }));
+      return (short ? agentTimeLine : agentTimeText)(agentTime({ runs, tries, known: [...new Set(AGENT_RECORDS.map((r) => r.engine)), "antigravity"], now }));
     } catch { return "Could not read Harbor's record of runs and tries. That is not the same as none."; }
   }
 }
@@ -19790,6 +19790,14 @@ export function agentTimeText(res: AgentTime): string {
   if (res.tips.length) lines.push("One thing to change:", ...res.tips.map((t) => `- ${t.tip}`));
   else if (res.status === "ok" && res.rows.length) lines.push(`No tip: fewer than ${MIN_RUNS} runs behind any pattern.`);
   return lines.length > 14 ? [...lines.slice(0, 13), `and ${lines.length - 13} more`].join("\n") : lines.join("\n");
+}
+
+/** One line for the Sunday numbers; the whole list is `agent time`. */
+export function agentTimeLine(res: AgentTime): string {
+  if (res.status === "could_not_read") return "Agents' time this week: could not be read.";
+  if (!res.rows.length) return "Agents' time this week: nothing on record. That does not mean they were idle.";
+  const one = (r: AgentTimeRow) => `${r.agent} ${r.ms === null ? "time not on record" : span(r.ms)}${r.runs === null ? "" : `, ${r.runs} run${r.runs === 1 ? "" : "s"}`}${r.failed ? `, ${r.failed} failed` : ""}`;
+  return `Agents' time this week: ${res.rows.slice(0, 3).map(one).join(" · ")}${res.rows.length > 3 ? ` · and ${res.rows.length - 3} more` : ""}.${res.tips[0] ? ` ${res.tips[0].tip}` : ""} (\`@LLD Agent agent time\` has the rest.)`;
 }
 HARBOR_EOF
 cat > src/usage-week.ts <<'HARBOR_EOF'

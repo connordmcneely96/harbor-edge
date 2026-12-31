@@ -431,3 +431,11 @@ export function agentTimeText(res: AgentTime): string {
   else if (res.status === "ok" && res.rows.length) lines.push(`No tip: fewer than ${MIN_RUNS} runs behind any pattern.`);
   return lines.length > 14 ? [...lines.slice(0, 13), `and ${lines.length - 13} more`].join("\n") : lines.join("\n");
 }
+
+/** One line for the Sunday numbers; the whole list is `agent time`. */
+export function agentTimeLine(res: AgentTime): string {
+  if (res.status === "could_not_read") return "Agents' time this week: could not be read.";
+  if (!res.rows.length) return "Agents' time this week: nothing on record. That does not mean they were idle.";
+  const one = (r: AgentTimeRow) => `${r.agent} ${r.ms === null ? "time not on record" : span(r.ms)}${r.runs === null ? "" : `, ${r.runs} run${r.runs === 1 ? "" : "s"}`}${r.failed ? `, ${r.failed} failed` : ""}`;
+  return `Agents' time this week: ${res.rows.slice(0, 3).map(one).join(" · ")}${res.rows.length > 3 ? ` · and ${res.rows.length - 3} more` : ""}.${res.tips[0] ? ` ${res.tips[0].tip}` : ""} (\`@LLD Agent agent time\` has the rest.)`;
+}
