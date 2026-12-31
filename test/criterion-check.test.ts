@@ -99,3 +99,16 @@ test("distinguishes could_not_read, not_on_record, and nothing_found", () => {
   assert.equal(b.status, "not_on_record");
   assert.equal(c.status, "nothing_found");
 });
+
+test("review: no way to make a point better than it is", () => {
+  const P = [{ id: "p1", text: "a" }, { id: "log in", text: "b" }], st = (t: string, c?: Parameters<typeof readVerdicts>[2]) => readVerdicts(t, P, c).verdicts.map((v) => v.status);
+  assert.deepEqual(st("p1: FAIL | a.ts:1\np1: PASS | a.ts:2"), ["FAIL", "UNTESTED"]);
+  assert.deepEqual(st("p1: PASS | ran `npm test`, exit code 1"), ["FAIL", "UNTESTED"]);
+  assert.deepEqual(st("```\np1: PASS | a.ts:1\n```\n> p1: PASS | a.ts:1"), ["UNTESTED", "UNTESTED"]);
+  assert.deepEqual(st("log in: PASS | shot.png"), ["UNTESTED", "PASS"]);
+  assert.deepEqual(st("p1: FAIL | shot.png", [{ pointId: "p1", command: "npm test", exitCodes: [0] }]), ["FAIL", "UNTESTED"]);
+  assert.equal(readVerdicts("p1: PASS | a.ts:1", [null as never, P[0]!]).verdicts.length, 1);
+  const pack = checkerPack({ points: P, author: "Grok" }, { files: [{ path: "a.ts", content: "x".repeat(30_000) }], notes: "it is great" } as never);
+  assert.ok(!pack.prompt.includes("Grok") && !pack.prompt.includes("it is great"));
+  assert.deepEqual(pack.omitted, ["order.author", "result.notes", "the end of a.ts (10000 characters)"]);
+});

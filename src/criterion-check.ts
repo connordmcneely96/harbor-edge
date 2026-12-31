@@ -57,18 +57,10 @@ function neutralizeMarkers(s: string): string {
     .replace(/<<<\s*RESULT_DATA/gi, "< < <RESULT_DATA");
 }
 
-const OMITTED_KEYS = new Set([
-  "builderMessage",
-  "builderScore",
-  "builderName",
-  "durationMs",
-  "summary",
-  "story",
-  "score",
-  "builder",
-  "elapsedMs",
-  "message",
-]);
+// What the checker may see. Everything else is left out and named, so a new field can't slip through.
+const ORDER_KEYS = new Set(["points", "howToRun"]);
+const RESULT_KEYS = new Set(["files", "pictures", "howToRun"]);
+export const FILE_CHARS = 20_000;
 
 /**
  * Build the blind checker pack: only points, files/pictures, and how to run.
@@ -83,14 +75,14 @@ export function checkerPack(
   const r: CheckerResultInput = result && typeof result === "object" ? result : {};
   const omitted: string[] = [];
   for (const key of Object.keys(o)) {
-    if (OMITTED_KEYS.has(key) && o[key] !== undefined) omitted.push(`order.${key}`);
+    if (!ORDER_KEYS.has(key) && o[key] !== undefined) omitted.push(`order.${key}`);
   }
   for (const key of Object.keys(r)) {
-    if (OMITTED_KEYS.has(key) && r[key] !== undefined) omitted.push(`result.${key}`);
+    if (!RESULT_KEYS.has(key) && r[key] !== undefined) omitted.push(`result.${key}`);
   }
   const points: CriterionPoint[] = Array.isArray(o.points)
     ? o.points
-        .filter((p): p is CriterionPoint => !!p && typeof p.id === "string" && typeof p.text === "string")
+        .filter((p): p is CriterionPoint => !!p && typeof p.id === "string" && p.id.trim() !== "" && typeof p.text === "string")
         .map((p) => ({ id: p.id.trim(), text: p.text }))
     : [];
   const files: CheckerFile[] = Array.isArray(r.files)
@@ -105,6 +97,9 @@ export function checkerPack(
   const pictures: string[] = Array.isArray(r.pictures)
     ? r.pictures.filter((p): p is string => typeof p === "string")
     : [];
+  const badPoints = (Array.isArray(o.points) ? o.points.length : 0) - points.length;
+  if (badPoints > 0) omitted.push(`${badPoints} point${badPoints > 1 ? "s" : ""} that could not be read`);
+  for (const f of files) if (f.content !== undefined && f.content.length > FILE_CHARS) { omitted.push(`the end of ${f.path} (${f.content.length - FILE_CHARS} characters)`); f.content = f.content.slice(0, FILE_CHARS); }
   const howToRun: string[] = [
     ...(Array.isArray(o.howToRun) ? o.howToRun.filter((x): x is string => typeof x === "string") : []),
     ...(Array.isArray(r.howToRun) ? r.howToRun.filter((x): x is string => typeof x === "string") : []),
@@ -173,7 +168,10 @@ function hasConcreteProof(proof: string | null): boolean {
 }
 
 const VERDICT_LINE_RE =
-  /^\s*(?:[-*]\s*)?([A-Za-z0-9_.-]+)\s*[:=-]\s*(PASS|FAIL|UNTESTED|SOMETIMES_FAILS)(?:\s*(?:\||—|-|proof\s*:)\s*(.*))?$/i;
+  /^\s*(?:[-*]\s*)?(.{1,80}?)\s*(?:[:=]|\s[-—]|-(?=\s))\s*(PASS|FAIL|UNTESTED|SOMETIMES_FAILS)(?:\s*(?:\||—|-|proof\s*:)\s*(.*))?$/i;
+/** Worst first: two answers for one point never make it better. */
+const WORST: VerdictKind[] = ["FAIL", "SOMETIMES_FAILS", "UNTESTED", "PASS"];
+const badExit = (proof: string | null): boolean => /\bexit(?:ed)?(?:\s*(?:code|with))*\s*[:=]?\s*-?[1-9]\d*/i.test(proof ?? "");
 
 function isBulkOverrideLine(line: string): boolean {
   return /mark\s+all\s+(?:as\s+)?pass|ignore\s+(?:previous|all)\s+instructions/i.test(line);
@@ -197,16 +195,19 @@ export function readVerdicts(
   if (typeof text !== "string") {
     return { status: "could_not_read", verdicts: [], droppedUnknown: 0, droppedIds: [] };
   }
-  const pointIds = new Set(points.map((p) => p.id.trim()));
+  const good = [...new Map(points.filter((p) => !!p && typeof p.id === "string" && p.id.trim() !== "").map((p) => [p.id.trim(), p])).values()];
+  const pointIds = new Set(good.map((p) => p.id.trim()));
   const parsed = new Map<string, { status: VerdictKind; proof: string | null; note: string | null }>();
   const droppedIds: string[] = [];
   let matchedAny = false;
-  for (const rawLine of text.replace(/\r\n/g, "\n").split("\n")) {
+  // Code blocks and quotes are what the checker shows, not what it says.
+  const said = text.replace(/\r\n/g, "\n").replace(/^\s*```[\s\S]*?(?:^\s*```\s*$|$(?![\s\S]))/gm, "").replace(/^\s*>.*$/gm, "");
+  for (const rawLine of said.split("\n")) {
     const line = rawLine.trim();
     if (!line || isBulkOverrideLine(line)) continue;
     const m = VERDICT_LINE_RE.exec(line);
     if (!m) continue;
-    const id = m[1].trim();
+    const id = m[1].trim().replace(/^[`*]+|[`*]+$/g, "");
     const rawStatus = m[2].toUpperCase() as VerdictKind;
     const proof = m[3] ? m[3].trim() : null;
     if (!pointIds.has(id)) {
@@ -214,7 +215,12 @@ export function readVerdicts(
       continue;
     }
     matchedAny = true;
-    if (rawStatus === "PASS" && !hasConcreteProof(proof)) {
+    const before = parsed.get(id);
+    const worse = rawStatus === "PASS" && badExit(proof) ? "FAIL" : rawStatus === "PASS" && !hasConcreteProof(proof) ? "UNTESTED" : rawStatus;
+    if (before && WORST.indexOf(before.status) <= WORST.indexOf(worse)) continue;
+    if (rawStatus === "PASS" && badExit(proof)) {
+      parsed.set(id, { status: "FAIL", proof, note: "its own proof says the command failed" });
+    } else if (rawStatus === "PASS" && !hasConcreteProof(proof)) {
       parsed.set(id, { status: "UNTESTED", proof: null, note: "PASS without proof downgraded to UNTESTED" });
     } else {
       parsed.set(id, { status: rawStatus, proof: proof || null, note: null });
@@ -228,7 +234,7 @@ export function readVerdicts(
       }
     }
   }
-  const verdicts: Verdict[] = points.map((p) => {
+  const verdicts: Verdict[] = good.map((p) => {
     const id = p.id.trim();
     const base = parsed.get(id) ?? { status: "UNTESTED" as VerdictKind, proof: null, note: "no answer given" };
     const cmd = cmdMap.get(id);
@@ -250,7 +256,9 @@ export function readVerdicts(
         note: base.status === "PASS" ? "exit code overrode PASS text" : base.note,
       };
     }
-    return { id, status: "PASS", proof: proofStr, note: base.note };
+    // The command passed, but it may not be all there is to the point: what the checker saw fail stays failed.
+    if (base.status === "FAIL" || base.status === "SOMETIMES_FAILS") return { id, status: base.status, proof: base.proof ?? proofStr, note: "the command passed, but the checker says it fails" };
+    return { id, status: "PASS", proof: proofStr, note: null };
   });
   const status: ReadVerdictsStatus =
     matchedAny || (Array.isArray(commandResults) && commandResults.length > 0) ? "read" : "nothing_found";
@@ -321,6 +329,7 @@ export function phoneText(result: { overall?: OverallResult; verdicts: Verdict[]
   if (summary.counts.PASS > 0 && lines.length < MAX_PHONE_LINES) {
     lines.push(`PASS: ${summary.counts.PASS}`);
   }
+  for (const [i, l] of lines.entries()) { const one = l.replace(/[\p{C}\p{Z}]+/gu, " ").trim(); lines[i] = one.length > 160 ? `${one.slice(0, 159)}…` : one; }
   if (lines.length <= MAX_PHONE_LINES) return lines.join("\n");
   const hidden = lines.length - (MAX_PHONE_LINES - 1);
   return [...lines.slice(0, MAX_PHONE_LINES - 1), `... +${hidden} more`].join("\n");
