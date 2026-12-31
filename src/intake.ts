@@ -89,6 +89,7 @@ import { BudgetError, ROUTER_VERSION, assertDataRule, dataRulesLine, extractJson
 import { alertChannels, alertsLine, notify, telegramChats, telegramDiagnose, type Alert } from "./notify";
 import { newVapid, pushText, sendPush, type PushSub, type VapidKeys } from "./push";
 import { checksWord, layOut, type PullFile } from "./review";
+import { needsOf } from "./verdict-line"; // runway 153, part 2
 import { BREAKER_KEY, SPRINTS, alertFor, ask as breakerAskOne, breakerStatusLine, guarded, loadBreakers, modelName, report as breakerReportOne, retryAt, saveBreakers, type Verdict } from "./breaker-use";
 import type { Breakers } from "./breaker";
 import { promptHasNote, reuseKey, sqlReuseStore, withReuse, type ReuseStore } from "./answer-reuse";
@@ -3875,11 +3876,26 @@ export class IntakeBrain extends DurableObject<Env> {
       state: p.merged ? "merged" : p.state === "closed" ? "closed" : p.draft ? "draft" : "open", conflicts: p.mergeable === false && !p.merged,
       add: p.additions, del: p.deletions, files: p.changed_files, more: Math.max(0, p.changed_files - files.length), secret,
       checks: { word: checks ? checksWord(runs) : "unknown", runs: runs.map((r) => ({ name: r.name, state: r.status !== "completed" ? "running" : r.conclusion, url: r.html_url })) },
-      chapters: layOut(files, { secret }), first: lookFirst(files), sha: p.head.sha,
+      chapters: layOut(files, { secret }), first: lookFirst(files), needs: needsOf(files, Math.max(0, p.changed_files - files.length)), sha: p.head.sha,
       // Notes go to the builder on this pull request's own branch, so it must be open and come from this repo.
       fix: { open: p.state === "open" && p.head.repo?.full_name?.toLowerCase() === repo.toLowerCase(), ...this.lastFix(repo, pr, p.head.sha) },
       ...(mayMerge(this.env.MERGE_MEMBERS, memberId) && p.state === "open" ? { merge: { sha: p.head.sha, block: mergeBlock(repo, p as unknown as MergePull, files, checks ? runs : null) } } : {}),
     };
+  }
+
+  /** Runway 153, part 2: must a person look at this pull request? Words for chat; never throws. */
+  async mustLook(pr: number, named?: string): Promise<string> {
+    try {
+      // The same number exists in more than one repo, so it is never guessed.
+      const seen = [...new Set(this.ctx.storage.sql.exec("SELECT repo FROM pulls WHERE pr = ?", pr).toArray().map((r) => String(r.repo)))].filter((r) => this.buildRepos().includes(r));
+      const repo = named ? this.matchRepo(named) : seen.length === 1 ? seen[0]! : null;
+      if (!repo) return named ? "Harbor only reads pull requests in its own build repos. `@LLD Agent repos` lists them." : `#${pr} is in more than one repo, or none I know. Say which: \`must I look at harbor-edge#${pr}\`.`;
+      const files = (await this.gh("GET", `/repos/${repo}/pulls/${pr}/files?per_page=100`)) as PullFile[];
+      const p = (await this.gh("GET", `/repos/${repo}/pulls/${pr}`)) as { changed_files?: number; base?: { repo?: { private?: boolean } } };
+      if (p.base?.repo?.private !== false) return `#${pr} is in a private repo, so its file names stay out of the thread. Open it in Harbor.`;
+      const n = needsOf(files, typeof p.changed_files === "number" ? Math.max(0, p.changed_files - files.length) : 0);
+      return n ? `#${pr}: ${n.line}. It blocks nothing; a person still merges.` : `I could not check #${pr}. Look on GitHub.`;
+    } catch { return `I could not read #${pr}, so I can't say. Look on GitHub.`; }
   }
 
   /** The last notes sent on a pull request, and whether a newer commit has come since. */
