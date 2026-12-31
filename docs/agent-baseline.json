@@ -1,0 +1,8 @@
+{
+  "note": "Are our agents inside their limits? (runway 149, part 1). From X post 2112937126719312241: Docker Agent Baseline reference architecture. The list would not open fully, so these three controls are made-up test controls.",
+  "controls": [
+    { "number": 1, "name": "sandbox the agent", "outcome": "isolation", "source": "Docker Agent Baseline" },
+    { "number": 2, "name": "scope credentials", "outcome": "least privilege", "source": "Docker Agent Baseline" },
+    { "number": 3, "name": "prove the run", "outcome": "evidence", "source": "Docker Agent Baseline" }
+  ]
+}
