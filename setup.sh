@@ -388,6 +388,7 @@ import { agentOf, intakeOf } from "./tenant";
 import { buildCatalog } from "./catalog";
 import { MAX_WATCH_BODY, readCapped } from "./seat-rights";
 import { mcpServers, tokenVar } from "./mcp";
+import { mailHook } from "./mail-gate";
 
 export { AgentBrain, IntakeBrain, OrbitContainer, OpenWebUIContainer };
 export { ContainerProxy } from "@cloudflare/containers"; // carries Open WebUI's model calls to src/app-models.ts
@@ -479,6 +480,10 @@ export interface Env {
   BUILD_REPOS?: string;
   INTAKE_DAILY_CAP?: string;
   HARBOR_ADMINS?: string;
+  // Runway 25, part 2: email in. The secret makes /_mail/hook exist; senders is a comma list of addresses we know.
+  MAIL_HOOK_SECRET?: string;
+  MAIL_SENDERS?: string;
+  MAIL_ATTACHMENT_KINDS?: string;
 
   // H1 step 2 (632A/632B): model routing through AI Gateway, weekly caps per agent
   AI_GATEWAY?: string;
@@ -662,6 +667,8 @@ const worker = {
     if (url.pathname === "/_github/hook" && request.method === "POST" && url.hostname === env.APEX_DOMAIN) {
       return githubHook(request, env);
     }
+
+    if (url.pathname === "/_mail/hook" && url.hostname === env.APEX_DOMAIN) return mailHook(request, env, (m) => intakeOf(env).acceptMail(m), Date.now());
 
     if (url.pathname === "/audio-decisions" && url.hostname === env.APEX_DOMAIN) {
       return audioDecisions(request, env);
@@ -8451,6 +8458,7 @@ import { engineOf, extractPatch, refusePatch } from "./patch";
 import { PLANTED_LINE, plantedLine, plantedOrders } from "./planted";
 import { bridgeView, cardItems, collect, holdItems, merge as mergeQueue, myListText, pullItems, questionItems, signInItems, type QueueSource } from "./review-queue";
 import { HOLD_BUTTONS, decideByVote, gateOutside, getHold, listHolds, heldNotice, holdStatusLine, noAdmins } from "./hold";
+import { heldMailLine, mailRef, markRead as markMailRead, pendingCards, processMail, rulesFrom as mailRules, type Mail } from "./mail-gate";
 import { saveAndCheck, sameMeaning, sayResult } from "./read-back";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet, ROUNDUP_HOUR, roundup } from "./later";
 import { costsOf, qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
@@ -9375,6 +9383,7 @@ export class IntakeBrain extends DurableObject<Env> {
       ["x", () => this.collectX(add, log)],
       ["inbox", () => this.collectInbox(add, log)],
       ["captures", () => this.collectCaptures(add, log)],
+      ["mail", () => this.collectMail(add, log)],
     ] as const) {
       try {
         await collect();
@@ -14918,6 +14927,38 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const st = this.ctx.storage;
     return { id: "room-record", env: this.env, get: (k) => st.get(k), put: async (k, v) => void (await st.put(k, v)), list: (p) => st.list({ prefix: p }),
       read: async () => readTeam((p) => this.harbor("GET", p), await this.digestSpace(), (n) => this.privateSpaceNames().includes(squash(n))), alert: (a) => this.alert(a) };
+  }
+  /** Runway 25, part 2: sort one email (src/mail-gate.ts holds the rules). Throws only when the store is down; the route answers 503. */
+  async acceptMail(mail: Mail): Promise<{ outcome: string }> {
+    const sql = this.ctx.storage.sql, now = Date.now();
+    const ref = await mailRef(mail.id);
+    const r = processMail(sql, ref, mail, mailRules(this.env), now);
+    // Nothing below may undo or fail the answer: the mail is already recorded.
+    try {
+      if (r.outcome === "card") {
+        const jobs = new Set((await this.ctx.storage.get<string[]>("jobs")) ?? []);
+        jobs.add("daily");
+        await this.ctx.storage.put("jobs", [...jobs]);
+        const at = now + 90_000, cur = await this.ctx.storage.getAlarm();
+        if (cur === null || cur > at) await this.ctx.storage.setAlarm(at);
+      }
+      const holdId = r.outcome === "held" ? r.holdId : r.outcome === "duplicate" && r.state === "held" ? r.holdId : null;
+      const why = r.outcome === "held" || r.outcome === "duplicate" ? r.reason : "";
+      if (holdId !== null && !(await this.ctx.storage.get(`mailline:${ref}`))) {
+        await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: heldMailLine(sql, holdId, why, now), actingMode: "direct" });
+        await this.ctx.storage.put(`mailline:${ref}`, now);
+      }
+    } catch (err) { console.error(JSON.stringify({ msg: "mail side effect failed", error: String(err).slice(0, 160) })); }
+    return { outcome: r.outcome };
+  }
+  private async collectMail(add: (c: Candidate) => void, log: string[]): Promise<void> {
+    const rows = pendingCards(this.ctx.storage.sql);
+    if (rows === null) return void log.push("mail: could not read the saved mail"); // not "none": a different answer
+    for (const r of rows) {
+      add({ id: `idea:${r.ref}`, source: "idea", url: `https://${this.env.APEX_DOMAIN}/_mail/${r.ref}`, title: r.title, author: "", text: r.body.slice(0, 8000), note: "" });
+      markMailRead(this.ctx.storage.sql, r.ref, Date.now());
+    }
+    log.push(`mail: ${rows.length} email(s)`);
   }
   /** Runway 205, part 2: an agent's progress note or review form in a thread (src/progress-note.ts). Keeps it; never replies; never throws. */
   private async hearProgress(r: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string; createdAt?: number }): Promise<void> {
@@ -25611,9 +25652,10 @@ HARBOR_EOF
 cat > src/mail-gate.ts <<'HARBOR_EOF'
 // Runway 25, part 1 (issue #484): which email may become a card.
 // Pure code. No network, no model, no timers: the caller passes the time in.
-// Nothing in Harbor calls this yet. An email can never approve, merge, spend, deploy or delete.
+// Part 2 (below) wires it: POST /_mail/hook. An email can never approve, merge, spend, deploy or delete, and Harbor never answers one.
 
 import { plantedOrders } from "./planted";
+import { gateOutside, getHold, heldLine, type HoldSql } from "./hold";
 
 export const TOLERANCE_MS = 5 * 60 * 1000;
 export const MAX_CARD_CHARS = 5000;
@@ -25823,12 +25865,14 @@ export function sort(mail: Mail, rules: Rules): Verdict {
   if (mail.authenticated !== true) return { verdict: "hold", reason: mail.authenticated === false ? "the sender's address did not pass its checks" : "the sender's address was not checked" };
 
   const okKinds = new Set((rules?.attachmentKinds ?? []).map((k) => norm(k).replace(/^\./, "")));
-  for (const a of mail.attachments ?? []) {
+  for (const a of Array.isArray(mail.attachments) ? mail.attachments : []) {
     const bad = kindsOf(a ?? {}).find((k) => !okKinds.has(k));
     if (bad) return { verdict: "hold", reason: `attachment kind not on the list: ${bad}` };
   }
 
-  const text = `${mail.subject ?? ""}\n${bodyText(mail)}\n${typeof mail.html === "string" ? htmlToText(mail.html) : ""}`;
+  // Part 2 fix: an attachment's name is words from the sender that reach the card, so it is read like the body (it was not before).
+  const names = (Array.isArray(mail.attachments) ? mail.attachments : []).map((a) => (typeof a?.name === "string" ? a.name : "")).join("\n");
+  const text = `${mail.subject ?? ""}\n${bodyText(mail)}\n${typeof mail.html === "string" ? htmlToText(mail.html) : ""}\n${names}`;
   if (looksLikeSecret(text)) return { verdict: "hold", reason: "text looks like a key or password" };
   if (plantedOrders(text).planted) return { verdict: "hold", reason: "text gives orders to an agent" };
   const asks = asksForAction(text);
@@ -25893,6 +25937,198 @@ export function cardsFor(mails: Mail[], rules: Rules, seen: Set<string> = new Se
   }
   return { cards, held };
 }
+
+// ======================= Runway 25, part 2: the hook =======================
+// POST /_mail/hook. The Worker route is one line; the rules live here. Nothing below sends, approves, merges, spends, deploys or deletes,
+// and nothing opens an attachment. Harbor never answers an email.
+
+export const MAX_BODY_BYTES = 256 * 1024;
+/** Cards one day of mail may make. The day is the UTC day. */
+export const MAIL_CARDS_PER_DAY = 20;
+const DAY_MS = 86_400_000;
+const DEFAULT_KINDS = ["pdf", "png", "jpg", "txt"];
+
+export interface MailEnv { MAIL_HOOK_SECRET?: string; MAIL_SENDERS?: string; MAIL_ATTACHMENT_KINDS?: string }
+
+const csv = (s: unknown): string[] => (typeof s === "string" ? s : "").split(",").map((x) => x.trim()).filter(Boolean);
+
+/** Who is known and which attachment kinds may come. No MAIL_SENDERS means nobody is known (everything is held). */
+export function rulesFrom(env: MailEnv): Rules {
+  return { senders: csv(env?.MAIL_SENDERS).map(norm), attachmentKinds: env?.MAIL_ATTACHMENT_KINDS === undefined ? DEFAULT_KINDS : csv(env.MAIL_ATTACHMENT_KINDS) };
+}
+
+// ---------- read the delivery ----------
+
+const obj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+const str = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
+
+function addressOf(v: unknown): { name?: string; address: string } | null {
+  if (typeof v === "string") {
+    const m = v.match(/^\s*(?:"?([^"<]*)"?\s*)?<([^<>]*)>\s*$/);
+    return m ? { name: m[1]?.trim() || undefined, address: m[2] } : { address: v.trim() };
+  }
+  if (obj(v) && typeof v.address === "string") return { name: str(v.name), address: v.address };
+  if (obj(v) && typeof v.email === "string") return { name: str(v.name), address: v.email };
+  return null;
+}
+
+/** The mail service's JSON, read defensively. Anything unreadable is a refusal, never a guess. */
+export function parseMail(raw: string, fallbackId?: string): { ok: true; mail: Mail } | { ok: false; reason: string } {
+  let j: unknown;
+  try { j = JSON.parse(raw); } catch { return { ok: false, reason: "not JSON" }; }
+  if (!obj(j)) return { ok: false, reason: "not an object" };
+  const m = obj(j.data) && !("from" in j) ? j.data : j;
+  const from = addressOf(m.from);
+  if (!from) return { ok: false, reason: "no sender" };
+  const toRaw = Array.isArray(m.to) ? m.to[0] : m.to;
+  const to = addressOf(toRaw)?.address ?? "";
+  const id = str(m.id) ?? str(m.message_id) ?? str(m.email_id) ?? fallbackId;
+  if (!id) return { ok: false, reason: "no message id" };
+  const atts = Array.isArray(m.attachments) ? m.attachments : [];
+  return {
+    ok: true,
+    mail: {
+      id, from, to,
+      subject: str(m.subject), text: str(m.text), html: str(m.html), date: str(m.date) ?? str(m.created_at),
+      attachments: atts.map((a) => (obj(a) ? { name: str(a.name) ?? str(a.filename), type: str(a.type) ?? str(a.content_type) } : {})),
+      authenticated: m.authenticated === true,
+    },
+  };
+}
+
+// ---------- attachments: listed, never opened ----------
+
+const HIDDEN_CHARS = /[\u0000-\u001f\u007f-\u009f\u00ad\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g;
+
+/** Words from a sender, made safe to show: no control or direction marks, no markup, no @, at most 80 characters. */
+export function safeShown(s: unknown, max = 80): string {
+  const t = String(s ?? "").normalize("NFKC").replace(HIDDEN_CHARS, "").replace(/[\[\]()<>`\\|*_~#]/g, "_").replace(/@/g, "(at)").replace(/\s+/g, " ").trim();
+  return Array.from(t).slice(0, max).join("");
+}
+
+/** Every attachment, including ones marked as part of the text. Names and kinds only. */
+export function listAttachments(mail: Mail): { name: string; kind: string }[] {
+  const list = Array.isArray(mail?.attachments) ? mail.attachments : [];
+  return list.map((a) => ({
+    name: safeShown(a?.name) || "(no name)",
+    kind: [...new Set(kindsOf(a ?? {}).map((k) => k.replace(/[^a-z0-9.+-]/g, "").slice(0, 12) || "unknown"))].join("/"),
+  }));
+}
+
+export function attachmentLine(mail: Mail): string {
+  const all = listAttachments(mail);
+  if (!all.length) return "";
+  const shown = all.slice(0, 50).map((a) => `${a.name} (${a.kind})`);
+  return `Attachments, not opened: ${shown.join("; ")}${all.length > 50 ? `; and ${all.length - 50} more` : ""}.`;
+}
+
+/** What the intake reads for an accepted mail. */
+export function cardText(mail: Mail, card: Card): string {
+  const kind = route(mail.to);
+  return [`Email to the ${kind} address, from a known sender.`, card.text, card.cut ? `(${card.cut} more characters were not kept.)` : "", attachmentLine(mail)].filter(Boolean).join("\n\n");
+}
+
+// ---------- the one table: every mail id seen, so a repeat makes nothing ----------
+
+export type MailOutcome =
+  | { outcome: "card"; ref: string }
+  | { outcome: "held"; ref: string; reason: string; holdId: number; fresh: boolean }
+  | { outcome: "duplicate"; ref: string; state: string; reason: string; holdId: number | null }
+  | { outcome: "dropped"; reason: string }
+  | { outcome: "limit" };
+
+export function ensureMailTable(sql: HoldSql): void {
+  sql.exec("CREATE TABLE IF NOT EXISTS mail_seen (ref TEXT PRIMARY KEY, state TEXT NOT NULL, reason TEXT, at INTEGER NOT NULL, title TEXT, body TEXT, hold_id INTEGER, used INTEGER NOT NULL DEFAULT 0)").toArray();
+}
+
+/** A fixed-length name for a mail id. The id itself (sender-chosen words) is never shown or used as a key on screen. */
+export async function mailRef(id: string): Promise<string> {
+  const d = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(id))));
+  return "mail-" + [...d.slice(0, 12)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** What a held line may say: our own fixed reasons, with any sender-chosen kind cut short. */
+export function safeReason(reason: string): string {
+  return reason.replace(/(not on the list: )(.*)$/s, (_m, a: string, k: string) => a + k.replace(/[^a-z0-9.+-]/gi, "").slice(0, 12)).replace(/[^a-zA-Z0-9 ,:'.-]/g, "").slice(0, 100);
+}
+
+/**
+ * Sort one mail and record it. Synchronous SQL, so two deliveries at once cannot both win: the first insert holds the id.
+ * Throws when the store cannot take it (the caller answers 503 so the mail service tries again).
+ */
+export function processMail(sql: HoldSql, ref: string, mail: Mail, rules: Rules, now: number, cap = MAIL_CARDS_PER_DAY): MailOutcome {
+  const v = sort(mail, rules);
+  if (v.verdict === "drop") return { outcome: "dropped", reason: safeReason(v.reason) };
+  if (!Number.isFinite(now)) throw new Error("no clock");
+  ensureMailTable(sql);
+  const seen = sql.exec("SELECT state, reason, hold_id FROM mail_seen WHERE ref = ?", ref).toArray()[0];
+  if (seen) return { outcome: "duplicate", ref, state: String(seen.state), reason: String(seen.reason ?? ""), holdId: seen.hold_id == null ? null : Number(seen.hold_id) };
+
+  if (v.verdict === "accept") {
+    const dayStart = Math.floor(now / DAY_MS) * DAY_MS;
+    const n = Number(sql.exec("SELECT COUNT(*) AS n FROM mail_seen WHERE state = 'card' AND at >= ?", dayStart).toArray()[0]?.n);
+    if (!Number.isSafeInteger(n)) throw new Error("could not count today's cards");
+    if (n >= cap) return { outcome: "limit" };
+    const card = toCard(mail);
+    sql.exec("INSERT OR IGNORE INTO mail_seen (ref, state, reason, at, title, body) VALUES (?, 'card', '', ?, ?, ?)", ref, now, card.title, cardText(mail, card)).toArray();
+    return { outcome: "card", ref };
+  }
+
+  // Held: it joins the held messages (src/hold.ts). The words are scanned for the kinds of orders, never stored.
+  const reason = safeReason(v.reason);
+  const text = `${mail.subject ?? ""}\n${bodyText(mail)}`;
+  const g = gateOutside(sql, { source: "email", sourceId: ref, deliveryId: ref, text, hiddenOrders: true }, now);
+  if (!g.row) throw new Error("could not record the held mail");
+  sql.exec("INSERT OR IGNORE INTO mail_seen (ref, state, reason, at, hold_id) VALUES (?, 'held', ?, ?, ?)", ref, reason, now, g.row.id).toArray();
+  return { outcome: "held", ref, reason, holdId: g.row.id, fresh: !g.duplicate };
+}
+
+/** The accepted mails the intake has not read yet. Null = could not read; [] = none. */
+export function pendingCards(sql: HoldSql): { ref: string; title: string; body: string }[] | null {
+  try {
+    ensureMailTable(sql);
+    const rows = sql.exec("SELECT ref, title, body FROM mail_seen WHERE state = 'card' AND used = 0 ORDER BY at LIMIT 50").toArray();
+    return rows.map((r) => ({ ref: String(r.ref), title: String(r.title ?? ""), body: String(r.body ?? "") }));
+  } catch { return null; }
+}
+
+export function markRead(sql: HoldSql, ref: string, now: number): void {
+  sql.exec("UPDATE mail_seen SET used = 1 WHERE ref = ?", ref).toArray();
+  sql.exec("UPDATE mail_seen SET body = '' WHERE state = 'card' AND used = 1 AND at < ?", now - 30 * DAY_MS).toArray();
+}
+
+/** One line for the shared screen: the source, the kinds, the reason. Never the mail's words. */
+export function heldMailLine(sql: HoldSql, holdId: number, reason: string, now: number): string {
+  const row = getHold(sql, holdId, now);
+  return `${heldLine(row)} Why: ${reason || "unknown"}. Harbor did not keep the words.`;
+}
+
+// ---------- the route ----------
+
+export type Accept = (mail: Mail) => Promise<MailOutcome | { outcome: string }>;
+
+/**
+ * 404 until MAIL_HOOK_SECRET is set. Then: signature (401), size (413), shape (400), the store (503, try again), the day's limit (429).
+ * The signature is checked before the size and before anything is parsed. The answer never repeats the mail.
+ */
+export async function mailHook(request: Request, env: MailEnv, accept: Accept, now: number): Promise<Response> {
+  const secret = env?.MAIL_HOOK_SECRET;
+  if (typeof secret !== "string" || !secret.trim()) return new Response("not found", { status: 404 });
+  if (request.method !== "POST") return new Response("POST only", { status: 405, headers: { allow: "POST" } });
+  let raw: string;
+  try { raw = await request.text(); } catch { return new Response("could not read the body", { status: 400 }); }
+  let v: Verified;
+  try { v = await verify(request.headers, raw, secret, now); } catch { return new Response("try again", { status: 503, headers: { "retry-after": "60" } }); }
+  if (!v.ok) return new Response("bad signature", { status: 401 });
+  if (new TextEncoder().encode(raw).length > MAX_BODY_BYTES) return new Response("too large", { status: 413 });
+  const parsed = parseMail(raw, v.id);
+  if (!parsed.ok) return new Response("refused: " + parsed.reason, { status: 400 });
+  let r: { outcome: string };
+  try { r = await accept(parsed.mail); } catch { return new Response("try again", { status: 503, headers: { "retry-after": "60" } }); }
+  if (r.outcome === "limit") return new Response("daily limit reached, try again later", { status: 429, headers: { "retry-after": "3600" } });
+  return Response.json({ ok: true, outcome: r.outcome });
+}
+
 HARBOR_EOF
 
 cat > src/rule-from-mistake.ts <<'HARBOR_EOF'
