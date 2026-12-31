@@ -185,10 +185,11 @@ function maskQuoted(s: string): string {
 
 function twoJobs(job: CharterLine[]): CharterLine | null {
   for (const l of job) {
-    const t = maskQuoted(l.text);
+    const t = maskQuoted(l.text.slice(0, 1000)); // a job is a sentence; a long line made this quadratic (part 2)
     const re = /\band\b|&(?!\w)/gi;
     let m: RegExpExecArray | null;
-    while ((m = re.exec(t))) {
+    let seen = 0;
+    while (seen++ < 40 && (m = re.exec(t))) {
       const left = t.slice(0, m.index);
       const right = t.slice(m.index + m[0].length);
       if (!left.trim() || !right.trim()) continue;
@@ -212,6 +213,7 @@ const CHECKABLE = /\d|`[^`]+`|https?:\/\/|[\w.-]+\/[\w./-]+|\b[\w-]+\.(?:md|ts|m
 
 const WAITS = /\b(?:waits?|waiting)\s+(?:for|on)\s+(?:a\s+|the\s+)?(?:person|human|owner|connor)\b|\b(?:person|human|owner)\s+(?:approves|decides|does it|must approve)\b|\bneeds?\s+(?:a\s+)?(?:person|human)\b/i;
 const MAY = /\b(?:may|can|could|will|shall|is allowed to|allowed to|free to|gets to)\s+(?:\w+\s+){0,2}?(send|spend|publish|delete|merge|deploy)\b|\b(?:auto-?merges?|merges?\s+(?:by itself|on its own|without)|self-?merges?)\b/i;
+const WAITS_OR_APPROVES = /\b(?:person|human|owner|connor)\b/i;
 const NEGATED_WAIT = /\b(?:never|not|no need to|without|doesn't|does not|won't|will not)\s+(?:\w+\s+){0,2}?wait/i;
 
 // ---- state ----
@@ -316,7 +318,9 @@ export function checkCharter(input: unknown): CharterCheck {
     const t = raw.trim();
     if (!t) return;
     const m = MAY.exec(t);
-    if (m && !/\b(?:never|not|n't|nobody|no one)\b/i.test(t.slice(0, m.index + m[0].length))) {
+    // "A person approves before it can merge" is the rule working, not a breach (part 2).
+    const guarded = /\b(?:before|until|unless|after a (?:person|human|owner)|only (?:when|if|after) (?:a|the) (?:person|human|owner))\b/i.test(t.slice(0, m?.index ?? 0)) && WAITS_OR_APPROVES.test(t);
+    if (m && !guarded && !/\b(?:never|not|n't|nobody|no one)\b/i.test(t.slice(0, m.index + m[0].length))) {
       add(i + 1, `fails: the charter may ${(m[1] ?? "merge").toLowerCase()}`);
     }
   });
@@ -419,4 +423,90 @@ export function rosterCheck(input: unknown): RosterFinding[] {
     out.push({ what: "more than six on one project", agents: names, project: group[0].project, text: `more than six on one project: ${group[0].project} has ${group.length} (${names.join(", ")})` });
   }
   return out;
+}
+
+// ---- the answer in Rowboat (runway 87, part 2) ----
+// "@LLD Agent check charter" + the charter, or as a reply to it; "@LLD Agent check roster".
+// Pure: the Worker reads the message and the files, this turns text into at most 14 short lines. A charter's words are data.
+
+export const MAX_ANSWER_LINES = 14;
+/** Past this a paste is refused unread: a charter is a page, not a book. It is never "ready" and never "0 findings". */
+export const MAX_CHARTER_CHARS = 20_000;
+export const MAX_ROSTER_FILES = 20;
+export const CHARTER_DIR = "docs/charters";
+
+export const CHARTER_USAGE = [
+  "To check a charter, send it with the words **@LLD Agent check charter** (in the same message, or reply to the message that holds it).",
+  "A charter needs: one job, what it never does (three lines), what good looks like, where it stops, and the state file.",
+  "**@LLD Agent check roster** checks the charters on record.",
+].join("\n");
+
+export type CharterRequest = { kind: "check"; text: string } | { kind: "roster" } | null;
+
+/** Parse the command. The text after the words is data and is never read as another command. */
+export function charterRequest(body: unknown, selfName = ""): CharterRequest {
+  if (typeof body !== "string") return null;
+  let t = clean(body.replace(/\r\n?/g, "\n")).trimStart();
+  const esc = selfName.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (esc) t = t.replace(new RegExp(`^@?${esc.replace(/\s+/g, "\\s+")}\\b[\\s,:;-]*`, "i"), "");
+  else t = t.replace(/^@\S+(?:\s+Agent)?\b[\s,:;-]*/i, "");
+  t = t.replace(/^(?:please\s+)+/i, "");
+  const cc = /^(?:agent\s+)?check\s+charter\b[ \t]*[:\-–—]?[ \t]*([\s\S]*)$/i.exec(t);
+  if (cc) return { kind: "check", text: cc[1] };
+  if (/^(?:agent\s+)?check\s+roster[\s.!?]*$/i.test(t)) return { kind: "roster" };
+  return null;
+}
+
+/** A line shown to people: one line, no mention can ping anyone, no control characters, bounded. */
+export function safeLine(s: string, max = 100): string {
+  const one = clean(String(s)).replace(/\s+/g, " ").trim().replace(/@/g, "@​").replace(/[`*_~]/g, "");
+  return one.length > max ? one.slice(0, max - 1) + "…" : one;
+}
+
+/** Never more than 14 lines: what does not fit is counted, not dropped silently. */
+export function fitLines(head: string[], rows: string[], tail: string[] = []): string {
+  const room = MAX_ANSWER_LINES - head.length - tail.length;
+  const shown = rows.length <= room ? rows : rows.slice(0, Math.max(0, room - 1));
+  const more = rows.length - shown.length;
+  return [...head, ...shown, ...(more > 0 ? [`…and ${more} more.`] : []), ...tail].join("\n");
+}
+
+export function renderCheck(input: unknown): string {
+  if (typeof input !== "string" || !input.trim()) return CHARTER_USAGE;
+  if (input.length > MAX_CHARTER_CHARS) {
+    return `I didn't read it: ${input.length.toLocaleString("en-US")} characters is over the ${MAX_CHARTER_CHARS.toLocaleString("en-US")} limit. A charter is one page. Nothing was checked.`;
+  }
+  const r = checkCharter(input);
+  const who = r.name ? ` for ${safeLine(r.name, 40)}` : "";
+  if (r.ok) return `✅ Charter${who} is ready. All parts are there. A person still decides whether to hire it.`;
+  return fitLines([`⚠️ Charter${who} is not ready: ${r.findings.length} to fix.`], r.findings.map((f) => `- ${safeLine(f.text, 110)}`));
+}
+
+export interface CharterFile { id: string; text: string | null }
+
+/**
+ * files: what was found in docs/charters/ — null when the folder could not be read (not "empty"),
+ * [] when there is none; a file with text null could not be read.
+ */
+export function renderRoster(agents: { id: string; name: string }[], files: CharterFile[] | null): string {
+  if (files === null) return "I could not read docs/charters/ just now, so I checked nothing. Try again in a minute.";
+  if (!files.length) return "No charters on record: docs/charters/ has none yet. Nothing to check.";
+  const byId = new Map(files.map((f) => [f.id.toLowerCase(), f]));
+  const known = agents.filter((a) => byId.has(a.id.toLowerCase()));
+  const unreadable = known.filter((a) => byId.get(a.id.toLowerCase())!.text === null).map((a) => safeLine(a.name, 30));
+  const entries = known.filter((a) => byId.get(a.id.toLowerCase())!.text !== null).map((a) => ({ name: a.name, text: byId.get(a.id.toLowerCase())!.text as string }));
+  const missing = agents.filter((a) => !byId.has(a.id.toLowerCase())).map((a) => safeLine(a.name, 30));
+  const strays = files.filter((f) => !agents.some((a) => a.id.toLowerCase() === f.id.toLowerCase())).length;
+  const head = [`Roster: ${entries.length} charter${entries.length === 1 ? "" : "s"} checked of ${agents.length} agent${agents.length === 1 ? "" : "s"}.`];
+  const rows: string[] = rosterCheck(entries.filter((e) => e.text.length <= MAX_CHARTER_CHARS)).map((f) => `- ⚠️ ${safeLine(f.text, 110)}`); // shared faults first: they must not be cut
+  for (const e of entries) {
+    const big = e.text.length > MAX_CHARTER_CHARS;
+    const r = big ? null : checkCharter(e.text);
+    rows.push(big ? `- ${safeLine(e.name, 30)}: too long to read, not checked` : r!.ok ? `- ${safeLine(e.name, 30)}: ready` : `- ${safeLine(e.name, 30)}: ${r!.findings.length} to fix (${safeLine(r!.findings[0].text, 70)})`);
+  }
+  const tail: string[] = [];
+  if (unreadable.length) tail.push(`Could not read: ${unreadable.join(", ")}.`);
+  if (missing.length) tail.push(`Not on record: ${missing.join(", ")}.`);
+  if (strays) tail.push(`${strays} file${strays === 1 ? "" : "s"} in the folder match no agent and were skipped.`);
+  return fitLines(head, rows, tail);
 }

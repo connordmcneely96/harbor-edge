@@ -270,3 +270,121 @@ test("break: a name with odd characters", () => {
   const y = line({ task: "t", state: "working", by: "Grok | Claude", file: "f", at: "1" });
   assert.deepEqual((whoHolds([x, y], "f") as { names: string[] }).names, ['Gr"ok', "Grok | Claude"]);
 });
+
+// ---- Part 2: hear a line in a thread ----
+import { DatabaseSync } from "node:sqlite";
+import { hearHandoff, blockedNow, ensureHandoffs, timeOf, HANDOFF_RULE, type HearEffects } from "../src/handoff-line.ts";
+import { ensureFlags } from "../src/task-flags.ts";
+import type { AttemptSql } from "../src/attempts.ts";
+
+const wrap = (d: DatabaseSync): AttemptSql => ({
+  exec: (q, ...b) => {
+    const st = d.prepare(q);
+    if (/^\s*SELECT/i.test(q)) return { toArray: () => st.all(...(b as never[])) as Record<string, unknown>[] };
+    st.run(...(b as never[]));
+    return { toArray: () => [] };
+  },
+});
+const mem = () => { const sql = wrap(new DatabaseSync(":memory:")); ensureHandoffs(sql); return sql; };
+const fx = (over: Partial<HearEffects> = {}) => {
+  const said: string[] = [], pings: string[][] = [];
+  const e: HearEffects = { reply: async (t) => { said.push(t); }, ping: async (a, b) => { pings.push([a, b]); }, ...over };
+  return { e, said, pings };
+};
+const msg = (body: string, extra: Record<string, unknown> = {}) => ({ spaceId: "s1", threadRootId: "r1", body, private: false, ...extra });
+const blocked = (over: Record<string, unknown> = {}) => line({ task: "harbor-edge#437", state: "blocked", by: "Claude", file: "src/a.ts", at: "2026-12-30T10:00:00Z", question: "Which key?", answerer: "Connor", ...over } as never);
+const T = 1_000;
+
+test("part 2: a blocked line shows its question once and pings once; the same question again is silent", async () => {
+  const sql = mem(), { e, said, pings } = fx();
+  assert.equal(await hearHandoff(sql, msg(blocked()), e, T), "blocked pinged");
+  assert.equal(await hearHandoff(sql, msg(blocked({ at: "2026-12-30T11:00:00Z" })), e, T), "blocked already told");
+  assert.equal(said.length, 1); assert.match(said[0]!, /Which key\?/); assert.equal(pings.length, 1);
+  assert.equal(await hearHandoff(sql, msg(blocked({ question: "A different one?", at: "2026-12-30T12:00:00Z" })), e, T), "blocked pinged");
+  assert.equal(pings.length, 2);
+});
+
+test("part 2: a line quoted, fenced, among prose, empty or broken is left alone with no reply", async () => {
+  const sql = mem(), { e, said, pings } = fx(), l = blocked();
+  for (const b of [`> ${l}`, "```\n" + l + "\n```", `Here it is: ${l}`, `${l}\nthanks`, "", "   ", "handoff", "handoff | task=\"x\"", l.replace("blocked", "stuck")])
+    assert.equal(await hearHandoff(sql, msg(b), e, T), "unreadable", b);
+  assert.equal(await hearHandoff(sql, null as never, e, T), "unreadable");
+  assert.deepEqual([said, pings], [[], []]);
+  assert.deepEqual(blockedNow(sql), []); // nothing stored: "none blocked" here is a real look, not a guess
+});
+
+test("part 2: an old line posted late does not replace a newer one", async () => {
+  const sql = mem(), { e } = fx();
+  await hearHandoff(sql, msg(line({ task: "t#1", state: "working", by: "A", file: "f", at: "2026-12-30T12:00:00Z" })), e, T);
+  assert.equal(await hearHandoff(sql, msg(line({ task: "t#1", state: "ready", by: "A", file: "f", at: "2026-12-30T11:00:00Z" })), e, T), "older");
+  assert.equal(await hearHandoff(sql, msg(blocked({ task: "t#1", at: "2026-12-30T10:00:00Z" })), e, T), "older"); // an old blocked does not ping either
+  assert.equal((sql.exec("SELECT state FROM handoff_lines").toArray()[0] as { state: string }).state, "working");
+  assert.equal(await hearHandoff(sql, msg(line({ task: "t#1", state: "ready", by: "A", file: "f", at: "2026-12-30T12:00:00Z" })), e, T), "kept"); // exactly equal: replaces
+  assert.equal((sql.exec("SELECT state FROM handoff_lines").toArray()[0] as { state: string }).state, "ready");
+});
+
+test("part 2: a private Space's line stays there: its ping has no words and its question is not listed", async () => {
+  const sql = mem(), { e, said, pings } = fx();
+  await hearHandoff(sql, msg(blocked({ question: "Is the layoff list ready?" }), { private: true, spaceId: "priv" }), e, T);
+  assert.match(said[0]!, /layoff/); // said back in the same thread only
+  assert.doesNotMatch(pings.flat().join(" "), /layoff/);
+  assert.equal(blockedNow(sql)![0]!.question, null);
+  // the same task in a shared Space is its own record and is not touched by the private one
+  await hearHandoff(sql, msg(line({ task: "harbor-edge#437", state: "working", by: "A", file: "src/a.ts", at: "2026-12-30T12:00:00Z" })), e, T);
+  assert.equal(said.length, 1);
+});
+
+test("part 2: two at once on one file at the same moment is one quiet note, never a ping, and not repeated", async () => {
+  const sql = mem(), { e, said, pings } = fx();
+  const mk = (by: string, at = "2026-12-30T12:00:00Z") => msg(line({ task: `t-${by}`, state: "working", by, file: "src/x.ts", at }));
+  assert.equal(await hearHandoff(sql, mk("Grok"), e, T), "kept");
+  assert.equal(await hearHandoff(sql, mk("Claude"), e, T), "two at once noted");
+  assert.equal(await hearHandoff(sql, mk("Claude"), e, T), "kept"); // a second delivery of the same line
+  assert.equal(said.length, 1); assert.match(said[0]!, /Grok and Claude/); assert.equal(pings.length, 0);
+  // one moment apart is not two at once
+  const sql2 = mem(), f2 = fx();
+  await hearHandoff(sql2, mk("Grok", "2026-12-30T12:00:00Z"), f2.e, T);
+  assert.equal(await hearHandoff(sql2, mk("Claude", "2026-12-30T12:00:01Z"), f2.e, T), "kept");
+  assert.equal(f2.said.length, 0);
+});
+
+test("part 2: a restart in the middle keeps the once-only record; a failed send is tried again, not lost", async () => {
+  const d = new DatabaseSync(":memory:"); let sql = wrap(d); ensureHandoffs(sql);
+  const down = fx({ reply: async () => { throw new Error("down"); } });
+  assert.equal(await hearHandoff(sql, msg(blocked()), down.e, T), "failed");
+  const ok = fx();
+  sql = wrap(d); ensureHandoffs(sql); // the constructor runs again
+  assert.equal(await hearHandoff(sql, msg(blocked()), ok.e, T), "blocked pinged"); // redelivery after the failure
+  sql = wrap(d); ensureHandoffs(sql);
+  assert.equal(await hearHandoff(sql, msg(blocked()), ok.e, T), "blocked already told");
+  assert.equal(ok.said.length, 1);
+});
+
+test("part 2: odd names cannot inject a mention or markup, and a storage fault never throws", async () => {
+  const sql = mem(), { e, said } = fx();
+  await hearHandoff(sql, msg(blocked({ by: "@everyone `x` [a](http://e)\nnext", question: "Ok? @here <b>" })), e, T);
+  assert.doesNotMatch(said[0]!, /[@`\[\]<>\n]/);
+  const broken = { exec: () => { throw new Error("disk"); } } as AttemptSql;
+  assert.equal(await hearHandoff(broken, msg(blocked()), fx().e, T), "failed");
+  assert.equal(blockedNow(broken), null); // could not look is not an empty list
+});
+
+test("part 2: a day that does not exist is not a time (31 February used to roll over to 3 March)", () => {
+  assert.equal(timeOf("2026-02-31T10:00:00Z"), null);
+  assert.equal(timeOf("2026-02-28T23:59:00Z"), Date.parse("2026-02-28T23:59:00Z"));
+  assert.equal(timeOf("2028-02-29T00:00:00Z"), Date.parse("2028-02-29T00:00:00Z"));
+  assert.equal(timeOf("2026-13-01T00:00:00Z"), null);
+  assert.equal(timeOf(""), null);
+});
+
+test("part 2: the briefing sentence names the line format", () => {
+  assert.match(HANDOFF_RULE, /handoff \| task=/);
+  assert.ok(!HANDOFF_RULE.includes("\n"));
+});
+
+test("part 2: a throw in the new table never stops the flags table", () => {
+  const d = new DatabaseSync(":memory:"), real = wrap(d);
+  const sql: AttemptSql = { exec: (q, ...b) => { if (/handoff_/.test(q)) throw new Error("no"); return real.exec(q, ...b); } };
+  ensureFlags(sql);
+  assert.equal(real.exec("SELECT COUNT(*) AS n FROM task_flags").toArray()[0]!.n, 0);
+});
