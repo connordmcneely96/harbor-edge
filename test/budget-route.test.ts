@@ -316,3 +316,10 @@ describe("watch: what a cheaper model would have cost (runway 182, part 2)", () 
     assert.equal(a.watched, 1);
   });
 });
+
+test("review: rows older than sixty days leave the watch log; newer ones stay", () => {
+  const db = new DatabaseSync(":memory:"), sql = { exec: (q: string, ...b: unknown[]) => ({ toArray: () => { const st = db.prepare(q); return /^\s*select/i.test(q) ? st.all(...(b as never[])) as Record<string, unknown>[] : (st.run(...(b as never[])), []); } }) };
+  const day = 86_400_000, t0 = 100 * day, row = (now: number): WatchInput => ({ now, week: "w", task: "card", agent: "a", text: "hi", used: "@cf/openai/gpt-oss-20b", data: "private", priv: false, usd: 0.001, spentUsd: 0, capUsd: 5 });
+  for (const t of [t0, t0 + 30 * day, t0 + 61 * day]) assert.equal(noteWatch(sql, row(t)), true);
+  assert.deepEqual(sql.exec("SELECT at FROM model_watch ORDER BY at").toArray().map((r) => r.at), [t0 + 30 * day, t0 + 61 * day]);
+});

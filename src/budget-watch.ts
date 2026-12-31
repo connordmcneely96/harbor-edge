@@ -11,6 +11,7 @@ type Sql = { exec(query: string, ...bindings: unknown[]): { toArray(): Record<st
 
 export const MIN_JOBS = 20;
 export const WINDOW_DAYS = 14;
+export const KEEP_DAYS = 60;
 const DAY_MS = 86_400_000;
 /** Pinned rules for the watch. Changing one changes what "would have moved" means, so say so in the PR. */
 export const WATCH_RULES: ClassifyRules = { easyMaxChars: 1200, easyMaxSteps: 1, hardMinChars: 20_000, hardMinSteps: 5 };
@@ -88,6 +89,7 @@ export function noteWatch(sql: Sql, i: WatchInput): boolean {
     ensureWatch(sql);
     sql.exec("INSERT INTO model_watch (at, week, task, agent, kind, used, would, answer, why, moved, saved_usd, shared) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       i.now, tidy(i.week, 16), tidy(i.task, 40), tidy(i.agent, 40), r.kind, r.used, r.would, r.answer, r.why, r.moved ? 1 : 0, r.savedUsd, i.priv ? 0 : 1);
+    sql.exec("DELETE FROM model_watch WHERE at < ?", i.now - KEEP_DAYS * DAY_MS); // the Sunday line reads two weeks; the rest only grows
     return true;
   } catch { return false; }
 }
