@@ -17,13 +17,13 @@ function withTmp(fn) {
 
 test("proof: a second run writes nothing and an edit makes a second file", () => {
   withTmp((dir) => {
-    const msgs = [{ id: "1", number: 1, date: "2026-12-30", title: "Alpha", space: "team", text: "first text" }];
+    const msgs = [{ id: "1", number: 1, date: "2026-12-30", title: "Alpha", space: "team", private: false, text: "first text" }];
     const r1 = recordMessages(msgs, dir);
     assert.equal(r1.written, 1);
     const r2 = recordMessages(msgs, dir);
     assert.equal(r2.written, 0);
     assert.equal(r2.unchanged, 1);
-    const edited = [{ id: "1", number: 1, date: "2026-12-30", title: "Alpha", space: "team", text: "second text" }];
+    const edited = [{ id: "1", number: 1, date: "2026-12-30", title: "Alpha", space: "team", private: false, text: "second text" }];
     const r3 = recordMessages(edited, dir);
     assert.equal(r3.written, 1);
     const mdFiles = readdirSync(dir).filter((f) => f.endsWith(".md")).sort();
@@ -34,7 +34,7 @@ test("proof: a second run writes nothing and an edit makes a second file", () =>
 
 test("proof: one changed letter on disk is found", () => {
   withTmp((dir) => {
-    const msgs = [{ id: "2", number: 2, date: "2026-12-30", title: "Check", space: "team", text: "exact body" }];
+    const msgs = [{ id: "2", number: 2, date: "2026-12-30", title: "Check", space: "team", private: false, text: "exact body" }];
     recordMessages(msgs, dir);
     const f = readdirSync(dir).find((x) => x.endsWith(".md"));
     writeFileSync(join(dir, f), "exact bodz", "utf8");
@@ -50,7 +50,7 @@ test("proof: a private message or secret-bearing message is never written to a f
     const msgs = [
       { id: "p1", date: "2026-12-30", title: "Private", space: "ops", private: true, text: "secret note" },
       { id: "d1", date: "2026-12-30", title: "DM", space: "dm-1", dm: true, text: "hi" },
-      { id: "s1", date: "2026-12-30", title: "Keyed", space: "team", text: `token ${secret}` },
+      { id: "s1", date: "2026-12-30", title: "Keyed", space: "team", private: false, text: `token ${secret}` },
     ];
     const r = recordMessages(msgs, dir);
     assert.equal(r.written, 0);
@@ -73,7 +73,7 @@ test("proof: a title with slashes and two dots stays in the folder", () => {
 
 test("proof: a missing file makes the counts differ", () => {
   withTmp((dir) => {
-    const msgs = [{ id: "m1", number: 1, date: "2026-12-30", title: "One", space: "team", text: "hello" }];
+    const msgs = [{ id: "m1", number: 1, date: "2026-12-30", title: "One", space: "team", private: false, text: "hello" }];
     recordMessages(msgs, dir);
     const f = readdirSync(dir).find((x) => x.endsWith(".md"));
     unlinkSync(join(dir, f));
@@ -89,5 +89,21 @@ test("states: nothing found, could not read, not on record", () => {
     assert.equal(recordMessages([], dir).status, "nothing found");
     assert.equal(recordMessages(null, dir).status, "could not read");
     assert.equal(check(join(dir, "nope"), []).status, "not on record");
+  });
+});
+
+test("review: a lost hand-over is found even when an edited one has two files", () => {
+  withTmp((dir) => {
+    const m = (id, text) => ({ id, number: id, date: "2026-12-30", title: "T" + id, space: "team", private: false, text });
+    recordMessages([m("1", "a")], dir); recordMessages([m("1", "b")], dir); // two files for one hand-over
+    const c = check(dir, [m("1", "b"), m("2", "never copied")]);
+    assert.equal(c.ok, false); assert.deepEqual(c.notCopied, ["2"]);
+    recordMessages([m("2", "never copied")], dir); assert.equal(check(dir, [m("1", "b"), m("2", "never copied")]).ok, true);
+  });
+});
+test("review: no word on who may read it, or no text, means it is left out and counted", () => {
+  withTmp((dir) => {
+    const r = recordMessages([{ id: "1", space: "ops", text: "hush" }, { id: "2", space: "team", visibility: "shared" }], dir);
+    assert.deepEqual([r.written, r.skippedUnreadableSpace, r.skippedUnreadableText], [0, 1, 1]);
   });
 });

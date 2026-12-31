@@ -87,14 +87,17 @@ export function classifySpace(msg) {
   const spaceName = typeof msg.space === "string" ? msg.space.trim()
     : typeof msg.spaceId === "string" ? msg.spaceId.trim() : "";
   if (!spaceName) return "unreadable-space";
-  if (msg.visibility && msg.visibility !== "open" && msg.visibility !== "public" && msg.visibility !== "shared") {
-    return "unreadable-space";
-  }
-  return "ok";
+  // Shared must be said, not assumed: a message that does not say who may read it is left out.
+  const said = [msg.visibility, msg.spaceVisibility].filter((v) => v !== undefined && v !== null && v !== "");
+  if (said.some((v) => v !== "open" && v !== "public" && v !== "shared")) return "unreadable-space";
+  const shared = said.length > 0 || msg.private === false || msg.isPrivate === false || msg.spacePrivate === false;
+  return shared ? "ok" : "unreadable-space";
 }
 
+const textOf = (m) => (typeof m.text === "string" ? m.text : typeof m.body === "string" ? m.body : null);
+
 function emptySkipped() {
-  return { private: 0, dm: 0, unreadableSpace: 0 };
+  return { private: 0, dm: 0, unreadableSpace: 0, unreadableText: 0 };
 }
 
 function readIndex(outDir) {
@@ -115,7 +118,7 @@ function readIndex(outDir) {
 function summary(status, extra = {}) {
   return {
     status, written: 0, unchanged: 0, withheld: 0,
-    skippedPrivate: 0, skippedDm: 0, skippedUnreadableSpace: 0, ...extra,
+    skippedPrivate: 0, skippedDm: 0, skippedUnreadableSpace: 0, skippedUnreadableText: 0, ...extra,
   };
 }
 
@@ -136,7 +139,7 @@ export function recordMessages(messages, outDir, _opts = {}) {
   }
 
   let written = 0, unchanged = 0, withheldCount = 0;
-  let skippedPrivate = 0, skippedDm = 0, skippedUnreadableSpace = 0;
+  let skippedPrivate = 0, skippedDm = 0, skippedUnreadableSpace = 0, skippedUnreadableText = 0;
   let indexDirty = false;
 
   for (const [idx, msg] of messages.entries()) {
@@ -146,7 +149,8 @@ export function recordMessages(messages, outDir, _opts = {}) {
     if (cls === "unreadable-space") { skippedUnreadableSpace += 1; continue; }
 
     const id = String(msg.id ?? msg.number ?? idx + 1).trim();
-    const text = typeof msg.text === "string" ? msg.text : typeof msg.body === "string" ? msg.body : "";
+    const text = textOf(msg);
+    if (text === null) { skippedUnreadableText += 1; continue; } // no words read is not an empty hand-over
     const hash = sha256(text);
     const date = msg.date ?? msg.postedAt;
 
@@ -184,11 +188,11 @@ export function recordMessages(messages, outDir, _opts = {}) {
     indexDirty = true;
   }
 
-  index.skipped = { private: skippedPrivate, dm: skippedDm, unreadableSpace: skippedUnreadableSpace };
+  index.skipped = { private: skippedPrivate, dm: skippedDm, unreadableSpace: skippedUnreadableSpace, unreadableText: skippedUnreadableText };
   if (indexDirty || !existsSync(join(outDir, INDEX_FILE))) {
     writeFileSync(join(outDir, INDEX_FILE), JSON.stringify(index, null, 2) + "\n", "utf8");
   }
-  return { status: "ok", written, unchanged, withheld: withheldCount, skippedPrivate, skippedDm, skippedUnreadableSpace };
+  return { status: "ok", written, unchanged, withheld: withheldCount, skippedPrivate, skippedDm, skippedUnreadableSpace, skippedUnreadableText };
 }
 
 function emptyCheck(status) {
@@ -224,18 +228,23 @@ export function check(outDir, messages) {
   // One expected file per eligible message id (latest text).
   const eligible = messages.filter((m) => {
     if (classifySpace(m) !== "ok") return false;
-    const text = typeof m.text === "string" ? m.text : typeof m.body === "string" ? m.body : "";
-    return !findSecretKind(text);
+    const text = textOf(m);
+    return text !== null && !findSecretKind(text);
   });
   const eligibleCount = eligible.length;
+  // Each hand-over needs its own copy, word for word. Counting files is not enough: an edited one has two and would cover for a lost one.
+  const good = new Set(matching);
+  const copied = new Set(index.entries.filter((e) => good.has(e.file)).map((e) => `${e.id}\n${e.sha256}`));
+  const notCopied = [...messages.entries()].filter(([, m]) => eligible.includes(m)).filter(([i, m]) => !copied.has(`${String(m.id ?? m.number ?? i + 1).trim()}\n${sha256(textOf(m))}`)).map(([i, m]) => String(m.id ?? m.number ?? i + 1).trim());
 
-  const ok = missing.length === 0 && changed.length === 0 && extra.length === 0 && matching.length >= eligibleCount;
+  const ok = missing.length === 0 && changed.length === 0 && extra.length === 0 && notCopied.length === 0;
   return {
     ok,
     status: ok ? "ok" : "mismatch",
-    missing, changed, extra, matching,
+    missing, changed, extra, matching, notCopied,
     counts: {
       expected: eligibleCount,
+      notCopied: notCopied.length,
       onDisk: diskFiles.length,
       matching: matching.length,
       missing: missing.length,
