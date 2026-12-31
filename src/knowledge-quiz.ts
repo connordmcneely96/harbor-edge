@@ -89,6 +89,8 @@ const STOP_WORDS = new Set([
   "who", "will", "with", "you", "your",
 ]);
 
+const NEGATIONS = new Set(["not", "no", "never", "none", "without"]);
+
 const own = (o: object, k: string): boolean => Object.prototype.hasOwnProperty.call(o, k);
 
 function cleanText(v: unknown, maxLen = 240): string {
@@ -125,8 +127,8 @@ function meaningfulWords(text: string): string[] {
   return [...new Set(
     cleanText(text, 1000)
       .toLowerCase()
-      .split(/[^a-z0-9]+/)
-      .filter((w) => w.length >= 2 && !STOP_WORDS.has(w)),
+      .split(/[^\p{L}\p{N}]+/u)
+      .filter((w) => (w.length >= 2 || /\p{N}/u.test(w)) && !STOP_WORDS.has(w)),
   )];
 }
 
@@ -274,6 +276,11 @@ export function pickNotes(
       skippedRecentCount++;
       continue;
     }
+    // A right answer earns its rest: not before its date. An hour's slack, so a quiz sent at the same time each week is not "early".
+    if (typeof e?.dueAt === "number" && Number.isFinite(e.dueAt) && e.dueAt > now + DAY_MS / 24) {
+      skippedRecentCount++;
+      continue;
+    }
     candidates.push(note);
   }
 
@@ -363,6 +370,9 @@ export function grade(answer: unknown, question: QuizQuestion | null | undefined
   const matchedWords = question.keywords.filter((w) => given.has(w));
   const missingWords = question.keywords.filter((w) => !given.has(w));
   const ratio = matchedWords.length / question.keywords.length;
+  // A wrong number or a lost "not" turns a fact around, however many other words match: a person looks.
+  const turned = missingWords.some((w) => /\p{N}/u.test(w) || NEGATIONS.has(w)) || [...given].some((w) => NEGATIONS.has(w) && !question.keywords.includes(w));
+  if (turned && matchedWords.length > 0) return { status: "ok", result: "can't tell", answer: expected, needsMark: true, matchedWords, missingWords };
   if (ratio >= 0.7 || (question.keywords.length <= 2 && matchedWords.length === question.keywords.length)) {
     return { status: "ok", result: "right", answer: expected, needsMark: false, matchedWords, missingWords };
   }

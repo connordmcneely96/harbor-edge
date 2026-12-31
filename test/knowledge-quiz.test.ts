@@ -105,3 +105,19 @@ test("break cases: empty input, bad input, incomplete note, odd characters", () 
   assert.ok(odd);
   assert.doesNotMatch(odd.noteId, /[\n‮]/);
 });
+
+// Review of #534.
+import * as quiz from "../src/knowledge-quiz.ts";
+test("review: a right answer rests until its date, then comes back", () => {
+  const T = Date.UTC(2026, 11, 27, 12), notes = [{ id: "a", what: "A", keyFact: "Harbor runs on Cloudflare" }];
+  const h1 = quiz.next({}, notes[0]!, "right", T).history, h2 = quiz.next(h1, notes[0]!, "right", T + 2 * quiz.WEEK_MS).history; // now four weeks
+  const at = (w: number) => quiz.pickNotes(notes, h2, T + w * quiz.WEEK_MS).notes.length;
+  assert.deepEqual([at(3), at(4), at(5), at(6)], [0, 0, 0, 1]);
+});
+test("review: a wrong number or a lost 'not' is never graded right; words outside a to z count", () => {
+  const q = quiz.makeQuestion({ id: "a", what: "Limit", keyFact: "The free plan does not allow more than 5 builds each day" })!;
+  assert.equal(quiz.grade("free plan does not allow more than 5 builds each day", q).result, "right");
+  assert.equal(quiz.grade("free plan does not allow more than 50 builds each day", q).result, "can't tell");
+  assert.equal(quiz.grade("free plan does allow more than 5 builds each day", q).result, "can't tell");
+  assert.ok(quiz.makeQuestion({ id: "b", what: "Ж", keyFact: "Гавань открыта" }));
+});
