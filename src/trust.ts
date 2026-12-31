@@ -465,11 +465,13 @@ export function trustCommand(ladder: Ladder, body: unknown, actorId: string, mem
   if (now.kind === "unreadable") return `${name}'s level is on record but can't be read (${now.reason}), so nothing changed.`;
   const from = now.level;
   if (cmd.level === from) return `${name} is already at ${words(from)}.`;
-  const by: TrustMember = { id: actor.id, kind: actor.kind ?? "" };
+  // Same rule as the rest of Harbor: whoever is not marked as an agent is a person. The actor was checked above.
+  const kindOf = (m: TeamMember) => (isAgentMember(m) ? "agent" : "person");
+  const by: TrustMember = { id: actor.id, kind: kindOf(actor) };
   const r = cmd.level > from
     ? ladder.raise(target.id, cmd.level, by, `set by ${plain(actor.displayName) || actor.id} with the trust command`,
-        members.filter((m) => !isAgentMember(m) && sameAdmin(admins, m)).map((m) => ({ id: m.id, kind: m.kind ?? "" })))
-    : ladder.lower(target.id, cmd.level, by, `set by ${plain(actor.displayName) || actor.id} with the trust command`, members.map((m) => ({ id: m.id, kind: isAgentMember(m) ? "agent" : (m.kind ?? "") })));
+        members.filter((m) => !isAgentMember(m) && sameAdmin(admins, m)).map((m) => ({ id: m.id, kind: kindOf(m) })))
+    : ladder.lower(target.id, cmd.level, by, `set by ${plain(actor.displayName) || actor.id} with the trust command`, members.map((m) => ({ id: m.id, kind: kindOf(m) })));
   if (!r.ok) return refuse(r.reason);
   return `${name} ${cmd.level > from ? "raised" : "lowered"} from ${words(from)} to ${words(r.level)}, by ${plain(actor.displayName) || actor.id}. It is recorded only; it does not yet stop or allow anything.`;
 }
