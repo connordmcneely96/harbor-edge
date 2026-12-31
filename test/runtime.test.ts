@@ -435,3 +435,28 @@ export class T extends DurableObject {
     return "ok";
   } }
 export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("w")).run(), "ok"); } };`, true));
+
+test("the foreman keeps plans in a real Durable Object's SQL, posts a job once, reads answers and survives a restart's replay (runway 23, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { runForeman, foremanTick } from "./src/foreman.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.sql = state.storage.sql; }
+  async run() {
+    const thread = [], posts = [], agents = [{ id: "g", name: "Gemini" }, { id: "c", name: "Claude" }, { id: "k", name: "Grok" }];
+    const h = { sql: this.sql, paused: async () => false, isPrivate: async () => false, agents: async () => agents, loopStopped: async () => false,
+      thread: async () => thread, post: async (s, r, body) => { posts.push(body); thread.push({ id: "m" + posts.length, authorId: "me", offset: thread.length + 1, body }); return "m" + posts.length; } };
+    const at = { spaceId: "S", rootId: "R" }, ann = { id: "p", name: "Ann", agent: false };
+    const made = await runForeman(h, { op: "plan", request: "add a thing" }, at, ann, 1000);
+    const id = /Plan \`([a-z0-9]+)\`/.exec(made)[1];
+    assert.equal(posts.length, 0);
+    await Promise.all([runForeman(h, { op: "start", id }, at, ann, 1001), runForeman(h, { op: "start", id }, at, ann, 1001)]);
+    assert.equal(posts.length, 1);
+    thread.push({ id: "a1", authorId: "g", offset: thread.length + 1, body: "\`\`\`json\\n" + JSON.stringify({ job: id + ":scout", findings: "f", source: "s" }) + "\\n\`\`\`" });
+    await Promise.all([foremanTick(h, 2000), foremanTick(h, 2000)]);
+    await foremanTick(h, 2001); // the same thread read again, as after a restart
+    assert.equal(posts.length, 2);
+    assert.match(posts[1], /:spec\`/);
+    assert.match(await runForeman(h, { op: "plans" }, at, ann, 2002), /accepted: stands on spec \\(with claude\\)/);
+    assert.match(await runForeman(h, { op: "start", id: "nope" }, at, ann, 2003), /not on record/);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("f")).run(), "ok"); } };`, true));
