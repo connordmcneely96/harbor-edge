@@ -428,3 +428,164 @@ test("an unreadable stored level is read as level 1 and cannot be raised", () =>
   assert.equal(f.t.agentMayDo(A, "routine"), "no");
   assert.equal(f.t.raise(A, 2, alice, "good", [alice]).ok, false);
 });
+
+// ── Part 2 (runway 89, #434) ──
+import { failedCheck, findAgent, parseTrustCommand, trustCommand, trustRows, type TeamMember } from "../src/trust.ts";
+
+const people: TeamMember[] = [
+  { id: "m-con", displayName: "Connor", kind: "person" },
+  { id: "m-kurt", displayName: "Kurt", kind: "person" },
+  { id: "m-cl", displayName: "Claude", kind: "agent", agentKind: "claude" },
+  { id: "m-gr", displayName: "Grok Bot", kind: "agent", ownerId: "m-con" },
+];
+const cmd = (f: ReturnType<typeof fixture>, body: string, who: string, admins: string | undefined | null = "Connor") => trustCommand(f.t, body, who, people, admins ?? undefined);
+
+test("part 2 proof: an agent cannot raise itself or another, and the refusal is on record", () => {
+  const f = fixture();
+  assert.match(cmd(f, "@LLD Agent trust Claude 2", "m-cl")!, /^Refused: an agent cannot/);
+  assert.match(cmd(f, "@LLD Agent trust Grok Bot 2", "m-cl")!, /^Refused/);
+  assert.equal(f.t.level("m-cl"), 1);
+  assert.equal(f.t.level("m-gr"), 1);
+  assert.equal(f.t.refusals("m-cl").length, 1);
+  assert.equal(f.t.refusals("m-gr")[0]!.who, "m-cl");
+  assert.equal(f.t.record("m-cl").kind, "none"); // a refusal sets nothing
+});
+
+test("part 2: only a listed person raises; a person not listed is refused; no list means nobody", () => {
+  const f = fixture();
+  assert.match(cmd(f, "@LLD Agent trust Claude 2", "m-kurt")!, /not on the allowed list/);
+  assert.match(cmd(f, "@LLD Agent trust Claude 2", "m-con", null)!, /nobody is allowed/);
+  assert.match(cmd(f, "@LLD Agent trust Claude 2", "m-con", "")!, /^Refused/);
+  assert.match(cmd(f, "@LLD Agent trust Claude 2", "m-con")!, /raised from level 1.*to level 2.*does not yet stop or allow/);
+  assert.equal(f.t.level("m-cl"), 2);
+  assert.match(cmd(f, "trust Claude 4", "m-con")!, /one step at a time/); // 2 -> 4 refused
+  assert.match(cmd(f, "@LLD Agent trust Claude 2", "m-con")!, /already at level 2/);
+  assert.match(cmd(f, "@LLD Agent trust Claude 1", "m-kurt")!, /lowered from level 2.*to level 1/); // any person may lower
+  assert.equal(f.t.refusals("m-cl").length, 4);
+  assert.equal(cmd(f, "@LLD Agent status", "m-con"), null);
+});
+
+test("part 2: odd, empty and unknown input never changes a level or throws", () => {
+  const f = fixture();
+  for (const b of ["", "   ", "trust", "trust 2", "trust Claude", "trust Claude 5", "trust Claude 0", "trust Claude 2.5", "x".repeat(500)]) assert.equal(cmd(f, b, "m-con"), null, b);
+  for (const b of [undefined, null, 7, {}] as unknown[]) assert.equal(parseTrustCommand(b), null);
+  assert.match(cmd(f, "trust Nobody 2", "m-con")!, /No agent called "Nobody" is on record/);
+  assert.match(cmd(f, "trust Kurt 2", "m-con")!, /No agent called "Kurt"/); // a person is not an agent
+  assert.match(cmd(f, "trust ‮claude​ 2", "m-con")!, /No agent called/); // hidden characters never match by look-alike
+  assert.equal(cmd(f, "trust `<b>@x</b>`\n\u0000 2", "m-con"), null); // two lines is not a command
+  assert.match(cmd(f, "trust `<b>@x</b>` 2", "m-con")!, /No agent called "bx\/b"/);
+  assert.match(cmd(f, "trust Claude 2", "m-ghost")!, /^Refused: Harbor can't tell who is asking/); // asker not in the member list
+  assert.equal(findAgent("grok bot", people), people[3]);
+  assert.equal(findAgent("x", [...people, { id: "x2", displayName: "CLAUDE", kind: "agent" }, ]), "none");
+  assert.equal(findAgent("claude", [...people, { id: "x2", displayName: "CLAUDE", kind: "agent" }]), "many");
+  assert.deepEqual(parseTrustCommand("@LLD Agent trust Chief of Staff, Grok to level 3."), { agent: "Chief of Staff, Grok", level: 3 });
+  assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM trust_events").get()!.n, 0);
+});
+
+test("part 2 proof: the screen opens when no level was ever set, and three answers stay three", () => {
+  const f = fixture();
+  const rows = trustRows(f.t, people);
+  assert.deepEqual(rows.map((r) => [r.name, r.state, r.level]), [["Claude", "none", 1], ["Grok Bot", "none", 1]]);
+  assert.match(rows[0]!.words, /never set/);
+  assert.equal(rows[0]!.since, null);
+  f.t.raise("m-cl", 2, alice, "ok", [alice]);
+  const set = trustRows(f.t, people)[0]!;
+  assert.deepEqual([set.state, set.level, set.since, set.who], ["set", 2, new Date(T0).toISOString(), "person-a"]);
+  f.db.prepare("UPDATE trust_events SET to_level = 9").run();
+  const bad = trustRows(f.t, people)[0]!;
+  assert.deepEqual([bad.state, bad.level], ["unreadable", null]); // not 1, not "none"
+  assert.equal(f.t.record("m-cl").kind, "unreadable");
+  assert.deepEqual(trustRows(f.t, []), []);
+});
+
+test("part 2 proof: a restart keeps the level", () => {
+  const dir = mkdtempSync(join(tmpdir(), "trust-"));
+  try {
+    const f = fixture(join(dir, "t.db"));
+    f.t.raise("m-cl", 2, alice, "ok", [alice]);
+    f.db.close();
+    const g = fixture(join(dir, "t.db"));
+    assert.equal(g.t.level("m-cl"), 2);
+    const r = g.t.record("m-cl");
+    assert.equal(r.kind, "set");
+    g.db.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+const bad = (f: ReturnType<typeof fixture>, id: string, cause: "change" | "environment" | "unread" = "change", branch = "claude/issue-1") =>
+  failedCheck(f.t, { branch, members: people, cause, eventId: id });
+
+test("part 2 proof: a machine failure lowers nobody; an unread cause counts for nothing", () => {
+  const f = fixture();
+  f.up(3, "m-cl");
+  for (let i = 0; i < 5; i++) assert.equal(bad(f, `e${i}`, "environment").verdict, "machine");
+  for (let i = 5; i < 10; i++) assert.equal(bad(f, `e${i}`, "unread").verdict, "unread");
+  assert.equal(f.t.level("m-cl"), 3);
+  assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM trust_events WHERE type = 'result'").get()!.n, 0);
+  // and a machine failure between two real ones does not make the second one the first
+  assert.equal(bad(f, "a").verdict, "counted");
+  assert.equal(bad(f, "m", "environment").verdict, "machine");
+  const r = bad(f, "b");
+  assert.equal(r.verdict, "lowered");
+});
+
+test("part 2 proof: two failures lower once, with one line; a repeat of the same event counts once", () => {
+  const f = fixture();
+  f.up(3, "m-cl");
+  assert.equal(bad(f, "pr1:abc").verdict, "counted");
+  assert.equal(bad(f, "pr1:abc").verdict, "duplicate"); // the same webhook twice
+  assert.equal(f.t.level("m-cl"), 3);
+  const second = bad(f, "pr2:def");
+  assert.equal(second.verdict, "lowered");
+  assert.match(second.line!, /Claude moved from level 3.*to level 2.*two builds failed/);
+  assert.equal(bad(f, "pr3:123").verdict, "counted");
+  assert.equal(f.t.level("m-cl"), 2); // not twice
+  assert.equal(f.t.history("m-cl").filter((h) => h.to < h.from).length, 1);
+});
+
+test("part 2: failures count only inside one week; the edge is the same as the weekly summary", () => {
+  const f = fixture();
+  f.up(3, "m-cl");
+  bad(f, "old");
+  f.time.now = T0 + TRUST_WEEK_MS; // exactly seven days later: the first no longer counts
+  assert.equal(bad(f, "edge").verdict, "counted");
+  assert.equal(f.t.level("m-cl"), 3);
+  f.time.now += TRUST_WEEK_MS - 1; // one millisecond inside the week of the second
+  assert.equal(bad(f, "inside").verdict, "lowered");
+  assert.equal(f.t.level("m-cl"), 2);
+});
+
+test("part 2: only an agent's own branch counts, and an unclear agent is not guessed", () => {
+  const f = fixture();
+  f.up(3, "m-cl");
+  for (const branch of ["feature/x", "", undefined, 5, "main"]) assert.equal(failedCheck(f.t, { branch, members: people, cause: "change", eventId: "x" }).verdict, "not-an-agent-branch");
+  assert.equal(bad(f, "x", "change", "gemini/issue-4").verdict, "unknown-agent"); // no Gemini member
+  assert.equal(f.t.level("m-cl"), 3);
+  assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM trust_events WHERE type = 'result'").get()!.n, 0);
+});
+
+test("part 2: two events at once, and a write beaten by another, are never lost or doubled", () => {
+  const f = fixture();
+  f.up(3, "m-cl");
+  bad(f, "one");
+  f.hooks.beforeInsert = () => { f.t.recordResult("m-gr", "build", "worked"); f.t.recordResult("m-cl", "build", "worked", "other"); };
+  const r = bad(f, "two");
+  assert.ok(["counted", "lowered"].includes(r.verdict));
+  assert.equal(f.t.level("m-cl") >= 2, true);
+});
+
+test("part 2: the screen's three answers stay three (levels not sent, can't be read, never set)", async () => {
+  const { trustLines } = await import("../harbor-app/agents.js");
+  assert.equal(trustLines(undefined), null); // an older Harbor: nothing drawn
+  assert.match(trustLines(null)![0]!.text, /can't read/);
+  assert.match(trustLines([])![0]!.text, /No agents are on record/);
+  const f = fixture();
+  const none = trustLines(trustRows(f.t, people))![0]!;
+  assert.match(none.text, /Level 1: drafts only \(default, never set\)/);
+  assert.deepEqual(none.meta, ["Never set by anyone"]);
+  f.t.raise("m-cl", 2, alice, "ok", [alice]);
+  assert.deepEqual(trustLines(trustRows(f.t, people))![0]!.meta, ["since 2026-12-30", "set by person-a"]);
+  f.db.prepare("UPDATE trust_events SET to_level = 9").run();
+  assert.equal(trustLines(trustRows(f.t, people))![0]!.text, "Level can't be read");
+  assert.doesNotThrow(() => trustLines([null, 5, { name: "x", state: "set", since: "nope" }] as never));
+});

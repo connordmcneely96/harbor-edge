@@ -4297,6 +4297,9 @@ export function trustLadder(sql: AttemptSql, clock: () => number = () => Date.no
     UNIQUE(agent, event_id)
   )`);
   sql.exec("CREATE INDEX IF NOT EXISTS trust_events_agent_key ON trust_events(agent_key)");
+  sql.exec(`CREATE TABLE IF NOT EXISTS trust_refusals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT NOT NULL, who TEXT NOT NULL, asked INTEGER NOT NULL, at INTEGER NOT NULL, reason TEXT NOT NULL
+  )`);
 
   const rows = (q: string, ...a: unknown[]): Row[] => sql.exec(q, ...a).toArray();
 
@@ -4460,14 +4463,16 @@ export function trustLadder(sql: AttemptSql, clock: () => number = () => Date.no
 
       // Every change of level starts the counts again for every kind of work.
       const last = rows(
-        "SELECT streak FROM trust_events " +
+        "SELECT streak, at FROM trust_events " +
         "WHERE agent = ? AND type = 'result' AND work = ? " +
         "AND version > COALESCE((SELECT MAX(version) FROM trust_events " +
         "WHERE agent = ? AND type IN ('raise', 'lower', 'auto-lower')), 0) " +
         "ORDER BY version DESC LIMIT 1",
         a, kind, a,
       )[0];
-      const previous = last ? Number(last.streak) : 0;
+      // Two failures lower only when they fall in the same week: an old failure does not count towards today's.
+      const fresh = last && at - Number(last.at) < TRUST_WEEK_MS;
+      const previous = fresh ? Number(last.streak) : 0;
       const streak = outcome === "worked" ? 0 : (Number.isFinite(previous) && previous >= 0 ? previous : 1) + 1;
       let e: Entry = { type: "result", to: before.level, who: "Harbor", why: "", work: kind, outcome, streak, eventId: id };
       if (streak >= FAILURES_TO_LOWER) {
@@ -4530,7 +4535,150 @@ export function trustLadder(sql: AttemptSql, clock: () => number = () => Date.no
     return a ? mayDo(state(a).level, action) : "no";
   }
 
-  return { level, raise, lower, recordResult, history, weeklySummary, agentMayDo };
+  /**
+   * What is on record for one agent. "none" (a level was never set: the agent is at 1 by default), "unreadable" (a row is there
+   * but its level cannot be read) and "set" are three different answers; none of them is turned into another.
+   */
+  function record(agent: string): TrustRecord {
+    const a = nameOf(agent);
+    if (!a) return { kind: "unreadable", reason: "a valid agent name is required" };
+    let list: Row[];
+    try {
+      list = rows(
+        "SELECT from_level, to_level, who, at, why FROM trust_events WHERE agent = ? AND type IN ('raise','lower','auto-lower') ORDER BY version DESC LIMIT 1",
+        a,
+      );
+      const s = state(a);
+      if (s.corrupt) return { kind: "unreadable", reason: "the stored level cannot be read" };
+      if (!list.length) return { kind: "none", level: 1 };
+      const r = list[0]!;
+      const at = Number(r.at);
+      if (!Number.isFinite(at) || Math.abs(at) > 8_640_000_000_000_000) return { kind: "unreadable", reason: "the stored time cannot be read" };
+      return { kind: "set", level: s.level, since: new Date(at).toISOString(), who: String(r.who), why: String(r.why) };
+    } catch (err) {
+      return { kind: "unreadable", reason: "the record could not be read" };
+    }
+  }
+
+  /** A refused request to change a level stays on record (its own table, never the level log). */
+  function noteRefusal(agent: string, who: string, asked: number, reason: string): boolean {
+    const a = nameOf(agent), w = nameOf(who), at = time();
+    if (!a || !w || at === null) return false;
+    try {
+      sql.exec("INSERT INTO trust_refusals (agent, who, asked, at, reason) VALUES (?, ?, ?, ?, ?)", a, w, Number.isInteger(asked) ? asked : 0, at, String(reason).slice(0, 300));
+      return true;
+    } catch { return false; }
+  }
+  function refusals(agent: string): { who: string; asked: number; when: string; reason: string }[] {
+    const a = nameOf(agent);
+    if (!a) return [];
+    return rows("SELECT who, asked, at, reason FROM trust_refusals WHERE agent = ? ORDER BY id", a)
+      .map((r) => ({ who: String(r.who), asked: Number(r.asked), when: new Date(Number(r.at)).toISOString(), reason: String(r.reason) }));
+  }
+
+  return { level, record, raise, lower, recordResult, history, weeklySummary, agentMayDo, noteRefusal, refusals };
+}
+
+export type TrustRecord =
+  | { kind: "none"; level: 1 }
+  | { kind: "unreadable"; reason: string }
+  | { kind: "set"; level: TrustLevel; since: string; who: string; why: string };
+export type Ladder = ReturnType<typeof trustLadder>;
+
+// ── Part 2 (runway 89, #434): the command, the Agents screen and the two-failures rule ──
+// The level is shown and recorded here. Nothing yet stops or allows work because of it.
+
+export interface TeamMember { id: string; displayName?: string; kind?: string; ownerId?: unknown; agentKind?: unknown }
+const isAgentMember = (m: TeamMember) => m.kind === "agent" || Boolean(m.ownerId) || Boolean(m.agentKind);
+/** Words from a member's name for a reply or the screen: no markup, no mentions, no line breaks, short. */
+export const plain = (v: unknown): string => String(v ?? "").normalize("NFC").replace(HIDDEN_ALL, " ").replace(/[`*_<>[\]()@|~\\]/g, "").replace(/\s+/g, " ").trim().slice(0, 60);
+const words = (n: TrustLevel) => `level ${n}, ${TRUST_LEVELS[n]}`;
+const sameAdmin = (admins: string | undefined, m: TeamMember) => {
+  const list = (admins ?? "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+  return list.includes(m.id.toLowerCase()) || (!!m.displayName && list.includes(m.displayName.toLowerCase()));
+};
+
+/** "@LLD Agent trust <agent> <1-4>". The agent's name may hold spaces; the level is the last word. */
+export function parseTrustCommand(body: unknown): { agent: string; level: TrustLevel } | null {
+  if (typeof body !== "string" || body.length > 400) return null;
+  const m = /^\s*(?:@[^\s@]+(?:\s+agent)?\s+)?(?:agent\s+)?trust\s+(.+?)\s+(?:to\s+)?(?:level\s+)?([1-4])\s*[.!]?\s*$/i.exec(body.trim());
+  if (!m) return null;
+  const agent = m[1]!.replace(/^@/, "").trim();
+  return agent ? { agent, level: Number(m[2]) as TrustLevel } : null;
+}
+
+/** An agent member by display name or id (look-alike spellings fold together). Zero or several matches is not a match. */
+export function findAgent(token: string, members: readonly TeamMember[]): TeamMember | "none" | "many" {
+  if (HIDDEN.test(token)) return "none"; // a name with hidden or direction-changing characters is never matched by look-alike
+  const t = fold(token.trim());
+  const hit = members.filter((m) => isAgentMember(m) && (fold(m.id) === t || (m.displayName ? fold(m.displayName) === t : false)));
+  return hit.length === 1 ? hit[0]! : hit.length ? "many" : "none";
+}
+
+/** Run the command for a message. Null when the message is not a trust command. Who asked comes from the member list, never from the text. */
+export function trustCommand(ladder: Ladder, body: unknown, actorId: string, members: readonly TeamMember[], admins: string | undefined): string | null {
+  const cmd = parseTrustCommand(body);
+  if (!cmd) return null;
+  const actor = members.find((m) => m.id === actorId);
+  const target = findAgent(cmd.agent, members);
+  if (target === "none") return `No agent called "${plain(cmd.agent) || "(blank)"}" is on record, so nothing changed.`;
+  if (target === "many") return `More than one agent answers to "${plain(cmd.agent)}", so nothing changed. Use its member id.`;
+  const name = plain(target.displayName) || plain(target.id);
+  const refuse = (reason: string) => {
+    ladder.noteRefusal(target.id, actor?.id ?? String(actorId), cmd.level, reason);
+    return `Refused: ${reason}. This is on record; ${name} stays at ${words(ladder.level(target.id))}.`;
+  };
+  if (!actor) return refuse("Harbor can't tell who is asking");
+  if (isAgentMember(actor)) return refuse("an agent cannot set the level of an agent, itself or another");
+  const now = ladder.record(target.id);
+  if (now.kind === "unreadable") return `${name}'s level is on record but can't be read (${now.reason}), so nothing changed.`;
+  const from = now.level;
+  if (cmd.level === from) return `${name} is already at ${words(from)}.`;
+  const by: TrustMember = { id: actor.id, kind: actor.kind ?? "" };
+  const r = cmd.level > from
+    ? ladder.raise(target.id, cmd.level, by, `set by ${plain(actor.displayName) || actor.id} with the trust command`,
+        members.filter((m) => !isAgentMember(m) && sameAdmin(admins, m)).map((m) => ({ id: m.id, kind: m.kind ?? "" })))
+    : ladder.lower(target.id, cmd.level, by, `set by ${plain(actor.displayName) || actor.id} with the trust command`, members.map((m) => ({ id: m.id, kind: isAgentMember(m) ? "agent" : (m.kind ?? "") })));
+  if (!r.ok) return refuse(r.reason);
+  return `${name} ${cmd.level > from ? "raised" : "lowered"} from ${words(from)} to ${words(r.level)}, by ${plain(actor.displayName) || actor.id}. It is recorded only; it does not yet stop or allow anything.`;
+}
+
+export interface TrustRow { id: string; name: string; state: "none" | "set" | "unreadable"; level: TrustLevel | null; words: string; since: string | null; who: string | null }
+/** One row per agent for the Agents screen. A level never set says so; it is not shown as a set 1. */
+export function trustRows(ladder: Ladder, members: readonly TeamMember[]): TrustRow[] {
+  return members.filter(isAgentMember).map((m) => {
+    const r = ladder.record(m.id), name = plain(m.displayName) || plain(m.id);
+    if (r.kind === "unreadable") return { id: m.id, name, state: "unreadable", level: null, words: "can't be read", since: null, who: null };
+    if (r.kind === "none") return { id: m.id, name, state: "none", level: 1, words: `${TRUST_LEVELS[1]} (default, never set)`, since: null, who: null };
+    return { id: m.id, name, state: "set", level: r.level, words: TRUST_LEVELS[r.level], since: r.since, who: plain(r.who) };
+  });
+}
+
+const BRANCH = /^(claude|grok|gemini|antigravity|codex|jules)[/-]/i;
+export type CheckVerdict = "lowered" | "counted" | "machine" | "unread" | "not-an-agent-branch" | "unknown-agent" | "duplicate" | "refused";
+/**
+ * A red check on an agent's branch. Only a failure of the change counts: the machine failing, or a cause nobody could read, lowers
+ * nobody. Two in a week lower one step (trustLadder does it); the result carries the one #team line when it did.
+ */
+export function failedCheck(
+  ladder: Ladder,
+  a: { branch: unknown; members: readonly TeamMember[]; cause: "environment" | "change" | "unread"; eventId: string },
+): { verdict: CheckVerdict; line?: string } {
+  if (a.cause === "environment") return { verdict: "machine" };
+  if (a.cause !== "change") return { verdict: "unread" };
+  const b = BRANCH.exec(typeof a.branch === "string" ? a.branch : "");
+  if (!b) return { verdict: "not-an-agent-branch" };
+  const token = b[1]!.toLowerCase();
+  const hit = a.members.filter((m) => isAgentMember(m) && (m.displayName ?? "").toLowerCase().includes(token));
+  if (hit.length !== 1) return { verdict: "unknown-agent" };
+  const m = hit[0]!, before = ladder.level(m.id);
+  const r = ladder.recordResult(m.id, "build", "failed", a.eventId);
+  if (!r.ok) return { verdict: "refused" };
+  if (r.duplicate) return { verdict: "duplicate" };
+  if (r.changed && r.level < before) {
+    return { verdict: "lowered", line: `⬇️ ${plain(m.displayName) || plain(m.id)} moved from ${words(before)} to ${words(r.level)}: two builds failed their checks in a week. A person can raise it again with \`@LLD Agent trust\`.` };
+  }
+  return { verdict: "counted" };
 }
 HARBOR_EOF
 cat > src/task-shape.ts <<'HARBOR_EOF'
@@ -6575,6 +6723,7 @@ import { qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
 import { KEY_FIX, ensureOutbox, keyRefused, logWrite, once, outboxLine, outcomeOf, unsettled } from "./outbox";
 import { claimLine, forJudging } from "./claims";
 import { redText, whyRed, type Job, type Why } from "./red";
+import { failedCheck, parseTrustCommand, trustCommand, trustLadder, trustRows, type TeamMember, type TrustRow } from "./trust";
 import { answeredText, fixComment, strayed, lookFirst, notesProblem, type FixNote } from "./fix";
 import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
 import { ensureHealth, KEEP_MS as HEALTH_KEEP_MS, lookDue, ROLLBACK_PATH, ROWS_MAX, verdict, type Hit } from "./health";
@@ -10136,7 +10285,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const tries = (() => { try { return this.ctx.storage.sql.exec("SELECT repo, issue, agent, at, outcome, why FROM attempts ORDER BY at DESC, rowid DESC LIMIT 12").toArray(); } catch { return []; } })();
     const data = {
       at: new Date(now).toISOString(), paused: paused ? { by: paused.by, at: paused.at } : null, blind,
-      runs: list, held, crew: crewOf(list, held, seats), usage: usageWeek(this.ctx.storage.sql, now),
+      runs: list, held, crew: crewOf(list, held, seats), usage: usageWeek(this.ctx.storage.sql, now), trust: await this.trustForScreen(),
       tries: tries.map((t) => ({ repo: String(t.repo), issue: Number(t.issue), agent: String(t.agent), at: Number(t.at), outcome: String(t.outcome), why: String(t.why), title: hidden(String(t.repo), Number(t.issue)) ? null : [...titles].find(([k]) => k.toLowerCase() === `${t.repo}#${t.issue}`)?.[1] ?? null })),
     };
     if (!blind.length) this.liveCache = { at: now, data };
@@ -10593,7 +10742,7 @@ export class IntakeBrain extends DurableObject<Env> {
     }
 
     if (event === "check_suite" && payload.action === "completed") {
-      const suite = payload.check_suite as { id?: number | string; conclusion?: string; head_sha?: string; app?: { slug?: string }; pull_requests?: { number: number }[] };
+      const suite = payload.check_suite as { id?: number | string; conclusion?: string; head_sha?: string; head_branch?: string; app?: { slug?: string }; pull_requests?: { number: number }[] };
       if (suite.app?.slug !== "github-actions") return "other app";
       for (const ref of suite.pull_requests ?? []) {
         const row = this.ctx.storage.sql.exec("SELECT * FROM pulls WHERE repo = ? AND pr = ?", repo, ref.number).toArray()[0];
@@ -10605,6 +10754,7 @@ export class IntakeBrain extends DurableObject<Env> {
         const item = this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ?", row.item_id).toArray()[0];
         const ok = suite.conclusion === "success";
         const why = ok ? null : await this.whyRed(repo, ref.number, String(suite.head_sha ?? ""));
+        if (!ok) await this.trustCheck(repo, ref.number, String(suite.head_sha ?? ""), suite.head_branch, why!.cause); // runway 89: the machine failing lowers nobody
         await tell(item, `${ok ? "🟢 Checks passed" : `🔴 Checks ${suite.conclusion ?? "failed"}`} on [PR #${ref.number}](${row.url})${ok ? " — ready for review." : ` — ${redText(why!)}`}`);
         await this.alert(ok
           ? { level: "high", title: `PR #${ref.number} ready for review`, body: `${String(item?.title ?? "A Harbor build")} passed its checks in ${repo.split("/")[1]}.`, url: String(row.url) }
@@ -12537,6 +12687,34 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const next = update(prev);
     if (prev !== null && next === prev) return; // nothing changed: no empty commit (the main guard would flag it)
     await this.gh("PUT", `/repos/${repo}/contents/${path}`, { message, content: b64(next), ...(sha ? { sha } : {}) });
+  }
+
+  // ── Trust ladder (runway 89, part 2, src/trust.ts): shown and recorded only; nothing stops or allows work because of it ──
+  private async trustTeam(): Promise<TeamMember[]> {
+    return ((await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: TeamMember[] }).members;
+  }
+  /** `@LLD Agent trust <agent> <level>`. Null when the text is not that command. Who asked is read from the member list, not the text. */
+  async trustCommand(body: string, actorId: string): Promise<string | null> {
+    try {
+      if (!parseTrustCommand(body)) return null;
+      return trustCommand(trustLadder(this.ctx.storage.sql), body, actorId, await this.trustTeam(), this.env.HARBOR_ADMINS);
+    } catch (err) {
+      console.error(JSON.stringify({ msg: "trust command failed", error: String(err).slice(0, 200) }));
+      return "Harbor could not read or save the trust level just now, so nothing changed. Try again in a moment.";
+    }
+  }
+  /** One row per agent for the Agents screen; null when it can't be read (never an empty list that looks like "no agents"). */
+  private async trustForScreen(): Promise<TrustRow[] | null> {
+    try { return trustRows(trustLadder(this.ctx.storage.sql), await this.trustTeam()); } catch { return null; }
+  }
+  /** A red check: counts against the agent's branch only when the change failed. Never throws into the webhook that called it. */
+  private async trustCheck(repo: string, pr: number, sha: string, branch: unknown, cause: Why["cause"]): Promise<void> {
+    try {
+      const r = failedCheck(trustLadder(this.ctx.storage.sql), { branch, members: await this.trustTeam(), cause, eventId: `${repo.toLowerCase()}#${pr}:${sha}` });
+      if (r.line) await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: r.line, actingMode: "direct" });
+    } catch (err) {
+      console.error(JSON.stringify({ msg: "trust: a failed check was not counted", error: String(err).slice(0, 200) }));
+    }
   }
 }
 

@@ -50,3 +50,18 @@ export default { async test() {
   assert.equal(check({ who: "Grok", method: "POST", path: "//V1/spaces/s/messages", body: '{"body":"x"}' }).ok, true);
   assert.equal(check({ who: "Grok", method: "POST", path: "/v1/spaces/s/MERGE", body: "{}" }).ok, false);
 } };`));
+
+test("the trust ladder's names, levels and command run in Cloudflare's own runtime", () => inWorkerd(`import assert from "node:assert/strict";
+import { trustLadder, trustCommand, trustRows, parseTrustCommand, failedCheck } from "./src/trust.ts";
+export default { async test() {
+  // A tiny in-memory stand-in for the Durable Object's SQLite: it only has to answer "nothing stored" and take writes.
+  const sql = { exec: () => ({ toArray: () => [] }) };
+  const t = trustLadder(sql, () => 1_800_000_000_000);
+  const members = [{ id: "m-p", displayName: "Connor", kind: "person" }, { id: "m-a", displayName: "Claude", kind: "agent" }];
+  assert.deepEqual(parseTrustCommand("@LLD Agent trust Claude 3"), { agent: "Claude", level: 3 });
+  assert.equal(parseTrustCommand("trust \\u202Eclaude 3")?.level, 3); // parsed; the hidden mark is refused when matched
+  assert.match(trustCommand(t, "trust \\u202Eclaude 3", "m-p", members, "Connor"), /No agent called/);
+  assert.match(trustCommand(t, "trust Claude 2", "m-a", members, "Connor"), /^Refused: an agent cannot/);
+  assert.deepEqual(trustRows(t, members).map((r) => [r.name, r.state, r.level]), [["Claude", "none", 1]]);
+  assert.equal(failedCheck(t, { branch: "claude/issue-1", members, cause: "environment", eventId: "e" }).verdict, "machine");
+} };`));
