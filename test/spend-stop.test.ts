@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { cardLines, looksLikeSpend, mayPay, money, spendCard, YES_LASTS_MS, type Action, type Card, type Yes } from "../src/spend-stop.ts";
+import { cardLines, cardOfTarget, cardTarget, looksLikeSecret, moneyShort, termsOf, looksLikeSpend, mayPay, money, spendCard, YES_LASTS_MS, type Action, type Card, type Yes } from "../src/spend-stop.ts";
 
 const A: Action = { text: "Domain for a year", payee: "Shop", totalCents: 2000, feeCents: 100, currency: "usd", repeats: "once", holdsUntil: 10_000_000 };
 const card = (o: Partial<Action> = {}): Card => { const r = spendCard({ ...A, ...o }); assert.ok("card" in r, JSON.stringify(r)); return r.card; };
@@ -41,4 +41,28 @@ test("two uses of one yes: one passes", () => {
   const used: string[] = []; let n = 0;
   for (let i = 0; i < 2; i++) { const r = mayPay(card(), yes(), 2000, used); if (r.may) { used.push(r.uses); n++; } }
   assert.equal(n, 1);
+});
+
+test("part 1 fault: a later date Date can't show asks again, and cardLines never throws", () => {
+  const r = spendCard({ ...A, laterCents: 100, laterFrom: 1e20 }); assert.ok("ask" in r && r.ask.includes("when the later price starts"));
+  assert.ok("ask" in spendCard({ ...A, holdsUntil: 1e20 }));
+});
+test("termsOf reads only what is plainly written; the rest stays missing", () => {
+  const t = (s: string) => termsOf("x", s, 0);
+  assert.deepEqual([t("total $20.00, fee $1.00, payee Shop, one time")].map((a) => [a.totalCents, a.feeCents, a.currency, a.payee, a.repeats])[0], [2000, 100, "USD", "Shop", "once"]);
+  assert.equal(t("it costs about 20").totalCents, undefined);
+  assert.equal(t("total 500 JPY, no fee, payee Shop, once").totalCents, 500);
+  assert.equal(t("total €5.5 each month and one time").repeats, undefined); // two answers = none
+  assert.equal(t("total 1.999 USD").totalCents, undefined);
+  assert.equal(t("total $0.07 USD").totalCents, 7);
+  assert.equal(t("").payee, undefined);
+});
+test("looksLikeSecret: card, account, address yes; prices and plain words no", () => {
+  for (const s of ["4242 4242 4242 4242", "4242424242424242", "card number is 1111 2222", "IBAN GB82 WEST 1234 5698 7654 32", "10 Downing Street", "me@x.io"]) assert.equal(looksLikeSecret(s), true, s);
+  for (const s of ["total $1,234,567.89", "Domain for a year", "20.00 USD per month", "", 5, null, "order 12345"]) assert.equal(looksLikeSecret(s), false, String(s));
+});
+test("cardOfTarget only gives back a card the target really is", () => {
+  const c = card(); assert.equal(cardOfTarget(cardTarget(c))?.seal, spendCard({ ...A, holdsUntil: 0 }) && (cardOfTarget(cardTarget(c)) as Card).seal);
+  for (const bad of ["", "x", "[]", "[1,2,3,4,5,6,7,8]", cardTarget(c).replace("2000", "-1"), null]) assert.equal(cardOfTarget(bad), null, String(bad));
+  assert.equal(moneyShort(2000, "USD"), "$20.00"); assert.equal(moneyShort(2000, "CAD"), "20.00 CAD");
 });
