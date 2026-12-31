@@ -516,3 +516,10 @@ test("a throw or a failed post in the new part never stops the caller", async ()
   assert.equal(await onGreen(io, green()), "failed");
   assert.equal(await sweep(io), "failed");
 });
+
+test("review: the result never says 'needs work' and 'next: clean' together", async () => {
+  for (const [body, next] of [["P1: FAIL | src/a.ts:3 breaks", "send back"], ["P1: PASS", "needs a person"], ["P1: PASS | ran `npm test` exit 0", "clean"]] as const) {
+    const { w, io } = await asked(); answerWith(w, body); w.now += H; await sweep(io);
+    assert.match(w.posts.at(-1)!.body, new RegExp(`Next: ${next}\\.`), body);
+  }
+});

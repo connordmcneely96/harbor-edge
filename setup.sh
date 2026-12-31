@@ -31259,7 +31259,9 @@ async function settle(io: CrossIO, r: Row): Promise<void> {
     const vr = mergeVerdicts(mine.map((m) => readVerdicts(typeof m.body === "string" ? m.body : null, points)));
     const ov = overall(vr.verdicts, { changedLines: Number(ord.lines) || 0, largeChange: files.length >= 25 });
     const said = vr.status === "not_on_record" ? "The issue has no Proof part, so there were no points to check." : vr.status === "could_not_read" ? "Could not read the answer." : vr.status === "nothing_found" ? "The answer had no line for any point." : "";
-    const step = nextStep(round, rv.findings);
+    let step = nextStep(round, rv.findings);
+    // "clean" next to "needs work" would say two things at once: a failed point goes back, a missing proof goes to a person.
+    if (step === "clean" && points && ov.status !== "pass") step = ov.counts.FAIL && round < MAX_ROUNDS ? "send back" : "needs a person";
     setState(io, r, "answered", rv.status);
     const note = reviewNote({ reviewer: String(r.engine), round, findings: rv.findings, dropped: rv.dropped, counts: rv.counts, status: rv.status, step });
     await tell(io, { space, root }, `${said ? `${said}\n` : ""}${phoneText({ overall: ov, verdicts: vr.verdicts })}\n\n${note}`);
