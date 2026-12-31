@@ -1,4 +1,5 @@
 // A made-up Harbor for looking at the app (runway 72). Every name, number and link here is invented: no real message, plan or key.
+import { bridgeView, cardItems, merge as mergeQueue, pullItems } from "../../src/review-queue.ts";
 import { mergesByWeek, progressOf } from "../../src/sprint-list.ts";
 import { layOut } from "../../src/review.ts";
 import { buildCatalog } from "../../src/catalog.ts";
@@ -18,11 +19,17 @@ const pull = { repo, pr: 12, state: "open", url: `https://github.com/${repo}/pul
 const run = (number, title, state, done, x = {}) => ({ repo, number, title, state, steps: ["Read the rules", "Write it", "Tests", "Open the pull request"].map((text, i) => ({ done: i < done, text })), run: "7", startedAt: now - H, updatedAt: now - H / 6, took: null, pull: null, open: true, link: `https://github.com/${repo}/issues/${number}`, ...x });
 
 /** What each address answers. A path the app asks for and this doesn't know is a finding, not a silent blank. */
+// Runway 181: the one list of what waits, made by the real code from made-up rows.
+const waiting = bridgeView(mergeQueue([
+  { name: "cards", status: "ok", items: cardItems([{ id: "H-3AAAAA", kind: "spec", title: "Morning summary from real records", link: "/acme/s/sp1/t/r3", since: null }, { id: "H-1AAAAA", kind: "card", title: "One briefing call for every agent, so nobody starts cold", link: "/acme/s/sp1/t/r1", since: now - 72 * H }, { id: "H-9AAAAA", kind: "card", title: "Hidden" }], (r) => r.id === "H-9AAAAA") },
+  { name: "pull requests", status: "ok", items: pullItems([{ repo, pr: 12, url: `https://github.com/${repo}/pull/12`, state: "open", checks: "success", updated_at: now - 3 * H }]) },
+], now, null));
 export const world = {
   "/api/v1/bridge": { at: now, you: "Sam", youId: "u1", later: {}, back: [], repos: [{ id: repo, name: "tide-table", open: true }], github: {}, sprints: {}, paused: null, deploy: { at: now - 9 * H, line: "🟢 Live: every merged change is deployed." }, lanes: { engine: 1, ui: 0, limit: 2 }, spend: { usd: 0.42, cap: 20, perAgent: { "Tide Agent": { usd: 0.42, cap: 10, calls: 212 } } }, review: { open: 1, mergedToday: 4 }, queue: { cards: 2, specs: 1, queued: 0 }, alerts: { channels: ["ntfy"] },
     decide: [{ ...card("H-3AAAAA", "Morning summary from real records"), kind: "spec", link: "/acme/s/sp1/t/r3", polls: ["p3"], message: null, since: null }, { ...card("H-1AAAAA", "One briefing call for every agent, so nobody starts cold"), kind: "card", read: "page", link: "/acme/s/sp1/t/r1", polls: ["p1"], message: "c1", source: "https://example.com/a", since: now - 72 * H }],
     building: [card("H-4AAAAA", "Vendor the design pack", { blocked: { reason: "It needs one answer" }, issue: `https://github.com/${repo}/issues/4` })], pulls: [pull],
     builds: { onDeck: [], building: [card("H-4AAAAA", "Vendor the design pack", { blocked: { reason: "blocked", question: "Should the pack keep its own fonts, or use the ones Harbor already has?" }, issue: `https://github.com/${repo}/issues/4` })], review: [card("H-5AAAAA", "Stuck flags and an attempt log", { pull: { pr: 12, url: pull.url, state: "open", checks: "success" }, stage: { kind: "watching", label: "Watching 2/3" } })], shipped: [card("H-6AAAAA", "Quiet hours", { pull: { pr: 9, url: pull.url, state: "merged", at: now - 30 * H }, stage: { kind: "done", label: "Done", mergedBy: "sam" } })], failed: 0, blocked: 1, shippedWeek: 1 },
+    waiting,
     apps: [{ name: "Free chat", url: "https://chat.example.com", what: "Ask a free model" }] },
   "/api/v1/sprints/progress": progress,
   "/api/v1/sprints": { ...list, rule: "live", live: true, broken: {}, states: byId, builds: {}, pulls: {}, approved: {}, confirmed: {}, at, progress },

@@ -97,11 +97,11 @@ const KIND = { card: "Card", spec: "Spec", "pull request": "Pull request", "held
  */
 export function waitingView(d, now = Date.now(), left = (x) => x) {
   const w = d?.waiting;
-  if (!w || typeof w !== "object" || !Array.isArray(w.items)) return { ok: false, legacy: d?.waiting === undefined, lines: [], n: 0, atLeast: false, unreadable: [], notOnRecord: [] };
+  if (!w || typeof w !== "object" || !Array.isArray(w.items)) return { ok: false, legacy: d?.waiting === undefined, lines: [], n: 0, hidden: 0, atLeast: false, unreadable: [], notOnRecord: [] };
   const later = d.later && typeof d.later === "object" ? d.later : {};
   const lines = left(w.items.filter((x) => x && !(Object.hasOwn(later, x.id) && later[x.id] > now)));
   const unreadable = Array.isArray(w.unreadable) ? w.unreadable : [];
-  return { ok: true, legacy: false, lines, n: lines.length, atLeast: unreadable.length > 0, unreadable, notOnRecord: Array.isArray(w.notOnRecord) ? w.notOnRecord : [] };
+  return { ok: true, legacy: false, lines, n: lines.length, hidden: Number.isInteger(w.hidden) && w.hidden > 0 ? w.hidden : 0, atLeast: unreadable.length > 0, unreadable, notOnRecord: Array.isArray(w.notOnRecord) ? w.notOnRecord : [] };
 }
 export const waitingWord = (v) => (v.ok ? `${v.atLeast ? "at least " : ""}${v.n}` : "could not read");
 const queueView = (d) => waitingView(d, Date.now(), (l) => (deck ? deck.left(l) : l));
@@ -117,8 +117,9 @@ function renderHero(raw) {
   const v = queueView(raw);
   if (v.ok && (v.n || v.atLeast)) {
     const kinds = Object.entries(v.lines.reduce((m, x) => ({ ...m, [x.kind]: (m[x.kind] || 0) + 1 }), {})).map(([k, c]) => `${c} ${(KIND[k] || k).toLowerCase()}${c === 1 ? "" : "s"}`);
-    w = { ...w, head: `${v.atLeast ? `At least ${v.n}` : v.n} ${v.n === 1 && !v.atLeast ? "needs" : "need"} you`, sub: v.atLeast ? `Could not read: ${v.unreadable.join(", ")}.${kinds.length ? ` Found: ${kinds.join(", ")}.` : ""}` : `${kinds.join(", ")}.` };
-  } else if (!v.ok && !v.legacy) w = { ...w, head: "Can’t see the list", sub: "Harbor couldn’t read what is waiting. That is not the same as nothing waiting." };
+    w = { ...w, head: `${v.atLeast ? `At least ${v.n}` : v.n} ${v.n === 1 && !v.atLeast ? "needs" : "need"} you`, sub: v.atLeast ? `Could not read: ${v.unreadable.join(", ")}.${kinds.length ? ` Found: ${kinds.join(", ")}.` : ""}` : `${kinds.join(", ")}.${v.hidden ? ` ${v.hidden} more in a private Space.` : ""}` };
+  } else if (v.ok && v.hidden) w = { ...w, head: `${v.hidden} ${v.hidden === 1 ? "waits" : "wait"} in a private Space`, sub: "Nothing else needs you. Open the Space to see it." };
+  else if (!v.ok && !v.legacy) w = { ...w, head: "Can’t see the list", sub: "Harbor couldn’t read what is waiting. That is not the same as nothing waiting." };
   set("hero-line", w.head); set("hero-sub", w.sub);
   const go = $("hero-go"); go.hidden = !w.go; if (w.go) { go.textContent = w.go.label; go.dataset.to = w.go.to; }
   const s = sceneState(d, progress), t = $("tide");
@@ -205,10 +206,11 @@ export function render(d, { stale = false, updating = false } = {}) {
     if (!v.ok) empty(dl, "Could not read what waits for you. That is not the same as nothing waiting.");
     if (v.unreadable.length) empty(dl, `Could not read: ${v.unreadable.join(", ")}. The count is ${waitingWord(v)}.`);
     if (v.notOnRecord.length) empty(dl, `Not on record: ${v.notOnRecord.join(", ")}.`);
+    if (v.hidden) empty(dl, `${v.hidden} more ${v.hidden === 1 ? "waits" : "wait"} in a private Space. Open that Space to see it.`);
     for (const x of v.lines) {
-      const mine = x.kind === "card" || x.kind === "spec";
-      row(dl, { href: waitHref(x), deck: mine ? x.id : undefined, chat: mine ? chatHref(x.link) : undefined, tag: KIND[x.kind] || "Item", tagClass: x.kind === "spec" ? "spec" : x.kind === "card" ? "" : "blocked", title: x.what,
-        meta: [`Placed here: ${x.placedBy}`, `Why you: ${x.why}`, `A yes: ${x.yesDoes}`, `Undo: ${x.howToUndo}`, x.sources?.length > 1 ? `Seen by ${x.sources.length} sources` : "", (d.back ?? []).includes(x.id) ? "back from later" : ""] });
+      const mine = x.kind === "card" || x.kind === "spec", old = mine ? (d.decide || []).find((y) => y.id === x.id) : null; // what the row said before 181 stays
+      row(dl, { href: waitHref(x), deck: mine ? x.id : undefined, chat: mine ? chatHref(x.link) : undefined, tag: x.kind === "card" && old?.priority ? old.priority : KIND[x.kind] || "Item", tagClass: x.kind === "spec" ? "spec" : x.kind === "card" ? old?.priority || "" : "blocked", title: x.what,
+        meta: [old?.id, old?.lane ? `${old.lane} lane` : "", old?.session || "", old?.shipped ? `part built in ${old.shipped.repo} #${old.shipped.pr}` : READ[old?.read] || "", (d.back ?? []).includes(x.id) ? "" : waitedLine(x.createdAt), `Placed here: ${x.placedBy}`, `Why you: ${x.why}`, `A yes: ${x.yesDoes}`, `Undo: ${x.howToUndo}`, x.sources?.length > 1 ? `Seen by ${x.sources.length} sources` : "", (d.back ?? []).includes(x.id) ? "back from later" : ""] });
     }
   } else for (const x of deck ? deck.left(mine.decide) : mine.decide || []) {
     // 8 Nov: work that already merged is flagged so it can be skipped; every row says how long it has waited.
@@ -255,13 +257,12 @@ export function render(d, { stale = false, updating = false } = {}) {
   set("asof", `${updating ? "Updating · " : stale ? "Offline · " : ""}as of ${hhmm(new Date(d.at))}${d.you ? ` · ${d.you}` : ""}`);
   $("app").setAttribute("aria-busy", "false");
   renderBuilds(d, { stale });
-  const wv = queueView(d), tab = $("tab-badge");
+  const wv = queueView(d), tab = $("bridge-badge"); // the Builds tab keeps its own badge
   if (wv.ok && tab) { // one count: the tab, the hero and the list all read waitingView
-    tab.hidden = !wv.n && !wv.atLeast; tab.textContent = `${wv.n}${wv.atLeast ? "+" : ""}`;
-    tab.classList.toggle("fail", !!(d.builds?.failed));
-    tab.setAttribute("aria-label", `${waitingWord(wv)} need${wv.n === 1 && !wv.atLeast ? "s" : ""} you`);
+    tab.hidden = !wv.n && !wv.atLeast && !wv.hidden; tab.textContent = `${wv.n + wv.hidden}${wv.atLeast ? "+" : ""}`;
+    tab.setAttribute("aria-label", `${wv.atLeast ? "at least " : ""}${wv.n + wv.hidden} waiting for you`);
   }
-  if (!stale) navigator.setAppBadge?.(wv.ok ? wv.n : toDecide).catch(() => {}); // the app icon, where the system shows a count
+  if (!stale) navigator.setAppBadge?.(wv.ok ? wv.n + wv.hidden : toDecide).catch(() => {}); // the app icon, where the system shows a count
 }
 
 // ── Builds (638R): pre-approved work as a board. On a phone the columns swipe; the stage chips follow. ────────

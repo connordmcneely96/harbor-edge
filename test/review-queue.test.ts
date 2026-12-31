@@ -116,6 +116,7 @@ test("181-2: a private item is never in the shared list, the agent's list or ano
   // a private item that names an owner shows to that owner only, even with odd characters in the name
   const owned = merge([{ name: "s", items: [{ id: "p", what: "SECRET", private: true, owner: "Zoë <b>O'Neil</b>" }] }], T0, "zoë <b>o'neil</b>");
   assert.equal(owned.items.length, 1);
+  assert.equal(bridgeView(owned).hidden, 1, "a private item is counted, never shown");
   assert.equal(bridgeView(owned).items.length, 0, "the Bridge view drops private even when the viewer owns it");
   assert.equal(merge([{ name: "s", items: [{ id: "p", what: "SECRET", private: true, owner: "Zoë" }] }], T0, "Zoe").items.length, 0);
 });

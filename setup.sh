@@ -2306,8 +2306,9 @@ export function signInItems(names: unknown): RawQueueItem[] {
 }
 
 /** The list as the Bridge carries it: no private item, no owner, plain data only. */
-export function bridgeView(list: ReviewQueue): { status: ReviewQueue["status"]; items: QueueItem[]; unreadable: string[]; notOnRecord: string[] } {
-  return { status: list.status, items: list.items.filter((i) => !i.private), unreadable: list.unreadableSources, notOnRecord: list.notOnRecord };
+export function bridgeView(list: ReviewQueue): { status: ReviewQueue["status"]; items: QueueItem[]; unreadable: string[]; notOnRecord: string[]; hidden: number } {
+  const items = list.items.filter((i) => !i.private); // `hidden` says how many private ones wait, and nothing else about them
+  return { status: list.status, items, unreadable: list.unreadableSources, notOnRecord: list.notOnRecord, hidden: list.skippedPrivateCount + list.items.length - items.length };
 }
 
 /**
@@ -2332,8 +2333,9 @@ export function queueText(list: ReviewQueue): string {
     lines.push(`Could not read: ${list.unreadableSources.join(", ")}`);
   }
   if ((list.notOnRecord ?? []).length > 0) lines.push(`Not on record: ${list.notOnRecord.join(", ")}`);
+  if (list.skippedPrivateCount > 0) lines.push(`${list.skippedPrivateCount} more in a private Space, not shown here.`);
   if (list.items.length === 0) {
-    lines.push(list.unreadableSources.length > 0 ? "Nothing in the rest. The list is not complete." : "nothing found waiting for a person.");
+    if (!list.skippedPrivateCount) lines.push(list.unreadableSources.length > 0 ? "Nothing in the rest. The list is not complete." : "nothing found waiting for a person.");
     return lines.slice(0, MAX_PHONE_LINES).join("\n");
   }
   lines.push(`Waiting for a person: ${countWord(list)}`);
