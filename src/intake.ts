@@ -107,6 +107,7 @@ import { grokbotFeedRoute } from "./fetch-grokbot-templates";
 import { nemotronRoutingRoute } from "./nemo-nemotron-routing";
 import { orbitRoute } from "./orbit-mcp";
 import { appSend, orbitMcpUrl, type AppsEnv } from "./apps";
+import { dueRetries, fetchFault, markRetried, nextRetryAt, pageFault, reasonsLine, recordReason, sortError, type ErrorFacts } from "./link-errors";
 import { factsBlock, githubFacts, githubTarget, pageFacts, type SourceFacts } from "./source-facts";
 import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId, randomToken, refreshTokens, sprintItem, sprintsBase, trackerId, type SprintStatus, type SprintsTokens } from "./sprints";
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
@@ -622,6 +623,7 @@ export class IntakeBrain extends DurableObject<Env> {
   /** Per run: the threads that saved links, and which links couldn't be read. */
   private captureReports: { spaceId: string; rootId: string; ids: string[] }[] = [];
   private unreadableIds: string[] = [];
+  private faults = new Map<string, ErrorFacts>(); // runway 183: what the reader saw of a page, by candidate id
   private promoting = new Set<string>();
   private cache = new Map<string, { at: number; value: unknown }>();
   private plan: Plan | null = null;
@@ -697,6 +699,7 @@ export class IntakeBrain extends DurableObject<Env> {
   }
 
   async alarm(): Promise<void> {
+    await this.linkRetries().catch((err) => console.error(JSON.stringify({ msg: "link retries failed", error: String(err).slice(0, 200) })));
     await this.drainInbox().catch((err) => console.error(JSON.stringify({ msg: "inbox drain failed", error: String(err).slice(0, 200) })));
     const queued = (await this.ctx.storage.get<string[]>("jobs")) ?? ["daily"];
     await this.ctx.storage.put("jobs", []);
@@ -1392,7 +1395,9 @@ export class IntakeBrain extends DurableObject<Env> {
       // An error page or a file (video, image, PDF) is not the item's content: leave it thin so no card is made.
       const type = (res.headers.get("content-type") ?? "").toLowerCase();
       if (!res.ok || (type && !/text\/|html|xml|json/.test(type))) {
-        await res.body?.cancel().catch(() => {});
+        const peek = res.ok ? "" : await res.text().then((t) => t.slice(0, 3000)).catch(() => "");
+        if (res.ok) await res.body?.cancel().catch(() => {});
+        this.seen(link, pageFault(res, esc(peek.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1]?.trim() ?? ""), esc(peek.replace(/<(script|style)[\s\S]*?<\/\1>/gi, " ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " "))));
         return none;
       }
       const html = (await res.text()).slice(0, 400_000);
@@ -1400,8 +1405,10 @@ export class IntakeBrain extends DurableObject<Env> {
       const text = esc(html.replace(/<(script|style|noscript|svg)[\s\S]*?<\/\1>/gi, " ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ")).slice(0, 20_000);
       // Comments never reach the model or the card; an order hidden in one is still worth a warning.
       const hidden = plantedOrders((html.match(/<!--[\s\S]*?(?:-->|$)/g) ?? []).join("\n")).planted;
+      this.seen(link, pageFault(res, title, text));
       return { title, text, ...(hidden ? { hidden: true as const } : {}) };
-    } catch {
+    } catch (err) {
+      this.seen(link, fetchFault(err));
       return none;
     }
   }
@@ -1439,13 +1446,16 @@ export class IntakeBrain extends DurableObject<Env> {
   /** One line per unreadable link, where its card would have gone (private ones back to their space). */
   private async tellUnreadable(items: Candidate[]): Promise<void> {
     const bySpace = new Map<string, Candidate[]>();
+    const why = this.unreadableWhy(items);
+    await this.armRetry().catch(() => {});
     for (const c of items) {
+      if (why.get(c.id) === null) continue; // a retry is waiting and said so already
       const sp = c.privateSpace ?? (await this.digestSpace());
       bySpace.set(sp, [...(bySpace.get(sp) ?? []), c]);
     }
     for (const [sp, list] of bySpace) {
       await this.harbor("POST", `/v1/spaces/${sp}/messages`, {
-        body: `📭 I couldn't read ${list.length === 1 ? "this link" : `${list.length} links`}, so no card was made:\n${list.map((c) => `- ${c.url}`).join("\n")}\n\nSave it again with one sentence about what it is (🔖 then reply \`@LLD Agent save this — <what it's about>\`), or paste the text.`,
+        body: `📭 I couldn't read ${list.length === 1 ? "this link" : `${list.length} links`}, so no card was made:\n${list.map((c) => `- ${c.url}${why.get(c.id) ? ` — ${why.get(c.id)}` : ""}`).join("\n")}\n\nSave it again with one sentence about what it is (🔖 then reply \`@LLD Agent save this — <what it's about>\`), or paste the text.`,
         actingMode: "direct",
       });
     }
@@ -3454,6 +3464,7 @@ export class IntakeBrain extends DurableObject<Env> {
       this.standup().replace(/^\n?/, ""),
       flagsLine(openFlags(this.ctx.storage.sql)),
       missesLine(this.ctx.storage.sql),
+      reasonsLine(this.ctx.storage.sql, Date.now()), // runway 183
       holdStatusLine(this.ctx.storage.sql, this.holdAdmins()), // runway 112
       askLine(this.ctx.storage.sql, Date.now()), // runway 21, part 2
       `Cards waiting for ✅: ${n("posted")} · specs waiting for approval: ${n("spec")} · queued for a lane: ${n("queued")}. Lane limit ${this.maxOpenPerLane()}, daily intake cap ${this.dailyCap()}.`,
@@ -6895,6 +6906,49 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       if (op.kind === "hear") return await hearClaim(io, op.reply);
       return op.ask.kind === "where" ? await answerWhere(io, op.ask) : "Could not read that.";
     } catch { return asking ? "Could not read that. That is not the same as nothing found." : "failed quietly"; }
+  }
+  /** Runway 183: keep what the reader saw of a link (the key is the candidate id). */
+  private seen(link: string, fault: ErrorFacts): void {
+    try { this.faults.set(`url:${normalizeUrl(link)}`, fault); } catch { /* no key, no record */ }
+  }
+  /** Runway 183: why each unreadable link failed. Id → sentence; null = say nothing; no entry = keep today's sentence. */
+  private unreadableWhy(items: Candidate[]): Map<string, string | null> {
+    const out = new Map<string, string | null>();
+    for (const c of items) {
+      const fault = this.faults.get(c.id);
+      if (!fault) continue;
+      try {
+        const now = Date.now();
+        const r = recordReason(this.ctx.storage.sql, { key: c.id, url: c.url, sorted: sortError({ ...fault, url: c.url }, now), now, private: !!c.privateSpace, spaceId: c.privateSpace, by: c.by, note: c.note });
+        out.set(c.id, r.line);
+      } catch { /* the old sentence stands */ }
+    }
+    return out;
+  }
+  /** Runway 183: wake for the earliest wait that is not over. */
+  private async armRetry(): Promise<void> {
+    const t = nextRetryAt(this.ctx.storage.sql);
+    if (t === null) return;
+    const at = Math.max(t, Date.now() + 1000);
+    const cur = await this.ctx.storage.getAlarm();
+    if (cur === null || cur > at) await this.ctx.storage.setAlarm(at);
+  }
+  /** Runway 183: links whose wait is over are saved again, once (the key is the link), and read by the next run. */
+  private async linkRetries(): Promise<void> {
+    const due = dueRetries(this.ctx.storage.sql, Date.now());
+    for (const d of due) {
+      this.ctx.storage.sql.exec(
+        "INSERT INTO captures (key, body, note, by, space_id, private, at, used) VALUES (?,?,?,?,?,?,?,0) ON CONFLICT(key) DO UPDATE SET used = 0, at = excluded.at",
+        `retry:${d.key}`, d.url, d.note, d.by, d.spaceId, d.private ? 1 : 0, Date.now(),
+      );
+      markRetried(this.ctx.storage.sql, d.key);
+    }
+    if (due.length) {
+      const jobs = new Set((await this.ctx.storage.get<string[]>("jobs")) ?? []);
+      jobs.add("daily");
+      await this.ctx.storage.put("jobs", [...jobs]);
+    }
+    await this.armRetry();
   }
 }
 const receiptBusy = new Set<string>();

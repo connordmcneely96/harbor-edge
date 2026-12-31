@@ -72,3 +72,10 @@ test("review: nothing handed over is not an empty page, an article about captcha
   assert.equal(whatNext("timed_out", null as unknown as string[], { availableReaders: ["a"], now: 0 }).action, "stop");
   assert.deepEqual(numbersToCheck("bore 10mm, M12, -5.5 bar, 12:30, $1,200.50, 95 %, 2026-12-31").map((n) => n.value), ["10", "12", "-5.5", "12:30", "$1,200.50", "95 %", "2026-12-31"]);
 });
+
+test("part 2: their server failing waits, but another reader comes first", () => {
+  const now = 1_000;
+  assert.equal(whatNext("broken_at_their_end", [], { availableReaders: [], now }).action, "wait");
+  assert.equal(whatNext("broken_at_their_end", ["a"], { availableReaders: ["a", "b"], now }).action, "try_next_reader");
+  assert.equal(whatNext("broken_at_their_end", [], { now: NaN }).action, "ask_person");
+});
