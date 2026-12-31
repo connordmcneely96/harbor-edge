@@ -66,3 +66,8 @@ test("cardOfTarget only gives back a card the target really is", () => {
   for (const bad of ["", "x", "[]", "[1,2,3,4,5,6,7,8]", cardTarget(c).replace("2000", "-1"), null]) assert.equal(cardOfTarget(bad), null, String(bad));
   assert.equal(moneyShort(2000, "USD"), "$20.00"); assert.equal(moneyShort(2000, "CAD"), "20.00 CAD");
 });
+
+test("review: ordinary requests aren't taken for a card number or an address", () => {
+  for (const x of ["PR 5 fix it the right way", "card #637", "card #1234", "2 people take their place", "backup from 2026-12-31 2027-01-05", "3 checks on the main road map", "5 files in good order", "account 12"]) assert.equal(looksLikeSecret(x), false, x);
+  for (const x of ["221 Baker Street", "221 baker street", "1119 Skyline St", "10 Downing Way", "card number 123456", "4242 4242 4242 4242", "4242424242424242"]) assert.equal(looksLikeSecret(x), true, x);
+});

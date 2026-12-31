@@ -109,12 +109,14 @@ export function moneyShort(n: number, currency: string): string {
 }
 
 const luhn = (d: string): boolean => { let sum = 0, dbl = false; for (let i = d.length - 1; i >= 0; i--) { let n = d.charCodeAt(i) - 48; if (dbl) { n *= 2; if (n > 9) n -= 9; } sum += n; dbl = !dbl; } return sum % 10 === 0; };
-const LABELLED = /\b(?:card|account|acct|routing|iban|cvv|cvc|sort ?code)\b\s*(?:(?:number|num|no|nr|#|is|:|=|code)\b\.?\s*)+[:=#]?\s*\d[\d -]{2,}/i;
+const LABELLED = /\b(?:card|account|acct|routing|iban|cvv|cvc|sort ?code)\b\s*(?:(?:number|num|no|nr|#|is|:|=|code)\b\.?\s*)+[:=#]?\s*\d[\d -]{5,}/i; // six digits or more: "card #637" is a pull request
 const OTHER_SECRET: RegExp[] = [
   /\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,4})?\b/, // IBAN
   /\bcv[vc]\s*:?\s*\d{3,4}\b/i,
   /\b(?:exp(?:iry|ires)?|valid thru)\b\s*:?\s*\d{1,2}\s*[/-]\s*\d{2,4}/i,
-  /\b\d{1,6}\s+(?:[\p{L}\d.'-]+\s+){1,4}(?:street|st|road|rd|avenue|ave|lane|ln|drive|dr|boulevard|blvd|court|ct|way|place|pl)\b/iu,
+  // A street: plain words only for the unmistakable kinds, a capital letter for the rest ("PR 5 fix it the right way" is no address).
+  /\b\d{1,6}\s+(?:(?!(?:the|a|an|to|of|in|on|for|and|or|per|more|other)\b)[\p{L}\d.'-]+\s+){1,3}(?:street|road|avenue|lane|boulevard|blvd)\b/iu,
+  /\b\d{1,6}\s+(?:\p{Lu}[\p{L}\d.'-]*\s+){1,3}(?:St|Rd|Ave|Ln|Drive|Dr|Court|Ct|Way|Place|Pl)\b/u,
   /\b(?:billing|shipping|home|mailing|street) address\b\s*(?:is|:)/i,
   /\bp\.?o\.? box\s*\d+/i,
   /[\w.+-]+@[\w-]+\.[\w.-]+/, // an email address
@@ -123,7 +125,7 @@ const OTHER_SECRET: RegExp[] = [
 export function looksLikeSecret(...parts: unknown[]): boolean {
   for (const p of parts) {
     if (typeof p !== "string") continue;
-    const t = p.normalize("NFKC").replace(/[\p{Cf}\p{Cc}]/gu, (c) => (c === "\n" || c === "\t" ? " " : ""));
+    const t = p.normalize("NFKC").replace(/[\p{Cf}\p{Cc}]/gu, (c) => (c === "\n" || c === "\t" ? " " : "")).replace(/\b\d{4}-\d{2}-\d{2}\b/g, "a date");
     for (const m of t.matchAll(/(?<![\d.,$€£])\d(?:[ -]?\d){12,18}(?!\d)/g)) {
       const digits = m[0].replace(/\D/g, "");
       if (digits.length >= 13 && digits.length <= 19 && (/[ -]/.test(m[0]) || luhn(digits))) return true;
