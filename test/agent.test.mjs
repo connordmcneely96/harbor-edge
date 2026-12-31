@@ -4,7 +4,7 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
-import { EVERYAPP_CLI_VERSION, HUME_SKILL, audioDecisions, buildHumeRequest, cardIntent, command, everyappCommand, parseHumeQuestions, repoCommand } from "../src/agent.ts";
+import { EVERYAPP_CLI_VERSION, HUME_SKILL, audioDecisions, buildHumeRequest, cardIntent, command, everyappCommand, parseHumeQuestions, repoCommand, spaceCommand } from "../src/agent.ts";
 
 const SELF = "LLD Agent";
 const MENTION = "[@LLD Agent](#member:m_123)";
@@ -246,5 +246,17 @@ describe("audioDecisions (POST /audio-decisions)", () => {
   test("502 when Hume can't be reached", async () => {
     const res = await audioDecisions(call({ questions: CHOICE, audio: wav() }), ENV, async () => { throw new Error("offline"); });
     assert.equal(res.status, 502);
+  });
+});
+
+describe("spaceCommand (runway 20, part 2)", () => {
+  test("the three commands, with the mention and a stray name word", () => {
+    assert.deepEqual(spaceCommand(`${MENTION} remember here: ship Friday`, SELF), { kind: "remember", text: "ship Friday" });
+    assert.deepEqual(spaceCommand(`${MENTION} Agent what do you know here`, SELF), { kind: "know" });
+    assert.deepEqual(spaceCommand("@LLD Agent forget n7", SELF), { kind: "forget", id: "n7" });
+  });
+  test("other talk and other commands are not taken", () => {
+    for (const b of ["", `${MENTION} forget it`, `${MENTION} remember to buy milk`, `${MENTION} status`, `${MENTION} repos`, "approve H-ABC123"]) assert.equal(spaceCommand(b, SELF), null, b);
+    assert.equal(repoCommand(`${MENTION} remember here: skip H-ABC123`, SELF), null); // the note's words are never another command
   });
 });

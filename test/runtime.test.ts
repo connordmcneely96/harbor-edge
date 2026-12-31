@@ -436,6 +436,27 @@ export class T extends DurableObject {
   } }
 export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("w")).run(), "ok"); } };`, true));
 
+test("each Space's notes are stored in the Durable Object's SQLite, kept after a restart, never leak across Spaces, and a refusing database still lets an answer through, in Cloudflare's own runtime (runway 20, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { spaceStep } from "./src/space-context.ts";
+export class T extends DurableObject {
+  async run() {
+    const sql = this.ctx.storage.sql, spaces = [{ id: "A", name: "team", private: false, members: ["ann"] }, { id: "B", name: "den", private: true, members: ["ann"] }];
+    const ports = (s = sql) => ({ sql: s, now: () => 1000, spaces: async () => spaces });
+    const cmd = (c, spaceId = "A") => spaceStep(ports(), { op: "command", cmd: c, spaceId, authorId: "ann", agent: false });
+    const [x, y] = await Promise.all([cmd({ kind: "remember", text: "the vault door opens only after midnight when the blue lantern is lit" }, "B"), cmd({ kind: "remember", text: "plain note" })]);
+    assert.match(x.text, /Kept as .n1./); assert.match(y.text, /Kept as .n2./);
+    assert.match((await cmd({ kind: "know" })).text, /plain note/); assert.doesNotMatch((await cmd({ kind: "know" })).text, /vault/);
+    assert.ok("hold" in await spaceStep(ports(), { op: "check", spaceId: "A", answer: "the vault door opens only after midnight when the blue lantern is lit" }));
+    assert.match((await cmd({ kind: "forget", id: "n2" })).text, /Forgot/);
+    assert.match((await cmd({ kind: "remember", text: "after" })).text, /Kept as .n3./);
+    const down = { exec() { throw new Error("no sql"); } };
+    assert.match((await spaceStep(ports(down), { op: "command", cmd: { kind: "know" }, spaceId: "A", authorId: "ann", agent: false })).text, /could not be reached/);
+    assert.deepEqual(await spaceStep(ports(down), { op: "check", spaceId: "A", answer: "hello" }), { post: "hello", note: null });
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("n")).run(), "ok"); } };`, true));
+
 test("an email is verified, sorted and kept once in a real Durable Object's SQL, in Cloudflare's own runtime (runway 25, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
 import { DurableObject } from "cloudflare:workers";
 import { mailHook, mailRef, pendingCards, processMail, rulesFrom, heldMailLine, MAIL_CARDS_PER_DAY } from "./src/mail-gate.ts";
