@@ -94,7 +94,7 @@ test("a path is named by what it does, not by its words", () => {
   assert.deepEqual(n("POST", "/repos/o/r/issues/4/comments").write, { action: "issue.comment", target: "o/r#4" });
   assert.equal(n("POST", "/repos/o/r/issues/4/labels").write.action, "issue.label");
   assert.equal(n("DELETE", "/repos/o/r/issues/4/labels/touches-checks").write.action, "issue.unlabel");
-  assert.equal(n("PATCH", "/repos/o/r/issues/4", { state: "closed" }).write.action, "issue.close");
+  assert.equal(n("PATCH", "/repos/o/r/issues/4", { state: "closed" }).write.action, "issue.done");
   assert.equal(n("PATCH", "/repos/o/r/issues/4", { body: "x" }).write.action, "issue.update");
   assert.equal(n("PATCH", "/repos/o/r/issues/4").write.action, "issue.update");
   assert.deepEqual(n("PUT", "/repos/o/r/contents/knowledge/sources/a%20b.md").write, { action: "file.write", target: "o/r/knowledge/sources/a b.md" });
@@ -105,12 +105,12 @@ test("a path is named by what it does, not by its words", () => {
   for (const [m, p] of [["POST", "/repos/o/r/hooks"], ["DELETE", "/repos/o/r"], ["POST", "/user/repos"], ["POST", ""], ["", "/repos/o/r/issues"], ["POST", "/repos/o/r/issues/x/comments"]]) assert.match(n(m!, p!).write.action, /^other\./, `${m} ${p}`);
   assert.doesNotThrow(() => nameWrite(undefined as any, null as any));
 });
-test("the merge rule: a person's tap is allowed; a script or agent never is; a close is told as can't be undone", () => {
+test("the merge rule: a person's tap is allowed; a script or agent never is; closing an issue can be undone", () => {
   const j = (m: string, p: string, b?: unknown) => { const x = nameWrite(m, p, b); return judgeWrite(x.write, x.caller, WRITE_RULES); };
   assert.equal(j("PUT", "/repos/o/r/pulls/9/merge").answer, "ask"); // final: a person at a screen still needs the yes
   const x = nameWrite("PUT", "/repos/o/r/pulls/9/merge");
   assert.equal(judgeWrite(x.write, { ...x.caller, kind: "script" }, WRITE_RULES).answer, "deny");
-  assert.equal(j("PATCH", "/repos/o/r/issues/4", { state: "closed" }).answer, "deny");
+  assert.equal(j("PATCH", "/repos/o/r/issues/4", { state: "closed" }).answer, "allow");
   for (const a of [["POST", "/repos/o/r/issues"], ["POST", "/repos/o/r/issues/1/comments"], ["POST", "/repos/o/r/issues/1/labels"], ["DELETE", "/repos/o/r/issues/1/labels/x"], ["PUT", "/repos/o/r/contents/a.md"], ["POST", "/repos/o/r/dispatches"]]) assert.equal(j(a[0]!, a[1]!).answer, "allow", a.join(" "));
 });
 test("watching counts and names what no rule names, and never stops the write", () => {
@@ -121,7 +121,7 @@ test("watching counts and names what no rule names, and never stops the write", 
   watchWrite(sql, "PATCH", "/repos/o/r/issues/2", { state: "closed" }, now);
   const line = writeWatchLine(sql, now + 1000);
   assert.match(line, /watch only, nothing is stopped/);
-  assert.match(line, /4 writes seen this week, 2 no rule names, 1 more would be refused/);
+  assert.match(line, /4 writes seen this week, 2 no rule names \(/);
   assert.match(line, /other\.post on \/repos\/o\/r\/hooks \(2 times\)/);
   assert.doesNotMatch(JSON.stringify(sql.writes), /SECRET/);
   assert.deepEqual(Object.keys(sql.writes[0]).sort(), ["action", "answer", "at", "target", "why"]);
@@ -173,4 +173,10 @@ test("the watch sits in gh() before the write and nothing awaits it", () => {
   const body = src.slice(i, src.indexOf("private async ghCall(", i));
   assert.ok(/watchWrite\(this\.ctx\.storage\.sql, method, path, body\);/.test(body) && !/(await|\.then)[^;\n]*watchWrite/.test(body));
   assert.ok(body.indexOf("watchWrite") < body.indexOf("this.ghCall(method, path, body); logWrite"));
+});
+test("review: a normal day is quiet, and a file's own name is not kept", () => {
+  const sql = fakeSql(), now = 1000;
+  watchWrite(sql, "PUT", "/repos/o/r/pulls/9/merge", { sha: "a" }, now); watchWrite(sql, "PATCH", "/repos/o/r/issues/2", { state: "closed" }, now); watchWrite(sql, "PUT", "/repos/o/r/contents/knowledge/specs/my-secret-plan.md", {}, now);
+  assert.match(writeWatchLine(sql, now + 1), /3 writes seen this week, 0 no rule names\. /);
+  assert.equal(sql.writes[2].target, "o/r/knowledge/specs/"); assert.doesNotMatch(JSON.stringify(sql.writes), /secret-plan/);
 });

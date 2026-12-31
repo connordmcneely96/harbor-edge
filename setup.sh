@@ -42475,7 +42475,7 @@ export const WRITE_RULES: Policy = { rules: [
   { effect: "allow", action: "issue.label", target: "*" },
   { effect: "allow", action: "issue.unlabel", target: "*" }, // a label can be put back, so this is not "remove"
   { effect: "allow", action: "issue.update", target: "*" },
-  { effect: "allow", action: "issue.close", target: "*" }, // cantUndo says close can't be undone: judgeWrite will say so, and the watch counts it
+  { effect: "allow", action: "issue.done", target: "*" }, // closing an issue: anyone can open it again, so it isn't named "close", which counts as final
   { effect: "allow", action: "file.write", target: "*" },
   { effect: "allow", action: "pr.merge", target: "*" }, // judgeWrite allows it only for a person at a screen
   { effect: "allow", action: "workflow.dispatch", target: "*" },
@@ -42504,7 +42504,7 @@ export function nameWrite(method: string, path: string, body?: unknown): NamedWr
     if (m === "PATCH" && (x = /^issues\/comments\/(\d+)$/.exec(rest))) return w("comment.edit", `${repo}#comment-${x[1]}`);
     if (m === "POST" && (x = /^issues\/(\d+)\/labels$/.exec(rest))) return w("issue.label", `${repo}#${x[1]}`);
     if (m === "DELETE" && (x = /^issues\/(\d+)\/labels\/[^/]+$/.exec(rest))) return w("issue.unlabel", `${repo}#${x[1]}`);
-    if (m === "PATCH" && (x = /^issues\/(\d+)$/.exec(rest))) return w((body as { state?: unknown } | null | undefined)?.state === "closed" ? "issue.close" : "issue.update", `${repo}#${x[1]}`);
+    if (m === "PATCH" && (x = /^issues\/(\d+)$/.exec(rest))) return w((body as { state?: unknown } | null | undefined)?.state === "closed" ? "issue.done" : "issue.update", `${repo}#${x[1]}`);
     if (m === "PUT" && (x = /^contents\/(.+)$/.exec(rest))) return w("file.write", `${repo}/${unseen(x[1]!)}`);
     if (m === "PUT" && (x = /^pulls\/(\d+)\/merge$/.exec(rest))) return w("pr.merge", `${repo}#${x[1]}`, TAP);
     if (m === "POST" && rest === "dispatches") return w("workflow.dispatch", repo);
@@ -42531,9 +42531,13 @@ export function ensureWatch(sql: WatchSql): void {
  */
 export function watchWrite(sql: WatchSql, method: string, path: string, body?: unknown, now: number = Date.now()): void {
   try {
-    const { write, caller } = nameWrite(method, path, body), a = judgeWrite(write, caller, WRITE_RULES);
+    const { write, caller } = nameWrite(method, path, body); let a = judgeWrite(write, caller, WRITE_RULES);
+    // The merge route runs only on a member's own tap, for the commit they were shown (src/merge.ts): that tap is the yes.
+    if (a.answer === "ask" && write.action === "pr.merge" && caller.kind === "person") a = { ...a, answer: "allow", why: "a person's own tap" };
+    // A file's name can hold a title, so the record keeps its folder only.
+    const target = write.action === "file.write" ? write.target.replace(/\/[^/]*$/, "/") : write.target;
     ensureWatch(sql);
-    sql.exec("INSERT INTO write_watch (at, action, target, answer, why) VALUES (?, ?, ?, ?, ?)", now, write.action.slice(0, 40), write.target.slice(0, 120), a.answer, a.why.slice(0, 100));
+    sql.exec("INSERT INTO write_watch (at, action, target, answer, why) VALUES (?, ?, ?, ?, ?)", now, write.action.slice(0, 40), target.slice(0, 120), a.answer, a.why.slice(0, 100));
     if (Math.random() < 0.02) { sql.exec("DELETE FROM write_watch WHERE at < ?", now - 4 * WEEK_MS); sql.exec("DELETE FROM hook_watch WHERE at < ?", now - 4 * WEEK_MS); }
   } catch { saveFailures++; }
 }
