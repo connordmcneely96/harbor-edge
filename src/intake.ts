@@ -104,6 +104,7 @@ import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Qui
 import { costsOf, qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
 import { KEY_FIX, ensureOutbox, keyRefused, logWrite, once, outboxLine, outcomeOf, unsettled } from "./outbox";
 import { claimLine, forJudging } from "./claims";
+import { cardLine, compact, scan, weekLine } from "./manual-work";
 import { redText, whyRed, type Job, type Why } from "./red";
 import { failedCheck, parseTrustCommand, trustCommand, trustLadder, trustRows, type TeamMember, type TrustRow } from "./trust";
 import { answeredText, fixComment, strayed, lookFirst, notesProblem, type FixNote } from "./fix";
@@ -1612,6 +1613,7 @@ export class IntakeBrain extends DurableObject<Env> {
         originLine(this.ctx.storage.sql.exec("SELECT task FROM items WHERE id = ?", c.id).toArray()[0]?.task),
         plantedLine(c.title, c.text) || (c.hidden ? PLANTED_LINE : ""), // #272: one line when the source gives orders to bots
         claimLine(c), // #271
+        await this.manualLine(c), // 210: one line when the post describes hand work
         "",
         card.summary,
         card.insights.length ? "\n" + card.insights.map((i) => `- ${i}`).join("\n") : "",
@@ -3265,7 +3267,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const got = await this.recentPulls(3), rows = got && (got.flatMap(([, r]) => r) as PullRow[]);
       // Sunday evening in Texas is already Monday, a new week, in UTC: the spend is the week that just ended.
       const s = this.ctx.storage.sql.exec("SELECT COALESCE(SUM(usd), 0) AS usd, COALESCE(SUM(calls), 0) AS calls FROM spend WHERE week = ?", isoWeek(new Date(Date.now() - 86_400_000))).toArray()[0], spent = { usd: Number(s?.usd ?? 0), calls: Number(s?.calls ?? 0) };
-      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: weekMessage(this.quality(rows, 7), this.quality(rows, 7, 7), spent), actingMode: "direct" }).catch((err) => this.maybeSaid(key, week, err));
+      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: weekMessage(this.quality(rows, 7), this.quality(rows, 7, 7), spent) + (await this.manualWeek()), actingMode: "direct" }).catch((err) => this.maybeSaid(key, week, err));
       await this.ctx.storage.put(key, week);
       log.push("weekly: posted the week in numbers");
     } finally { this.proposing.delete("n" + week); }
@@ -6333,6 +6335,23 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   private async crossCheck(space: string, root: string, repo: string, pr: number, head: string, item: Record<string, unknown>): Promise<void> {
     if (await this.paused()) return;
     await crossCheckGreen(this.crossIO(), { repo, pr, head, space, root, issue: item.issue == null ? null : Number(item.issue), issueRepo: item.issue_repo == null ? null : String(item.issue_repo) });
+  }
+  /** 210 part 2: hand-work line for a card, from the text already read. Never throws; "" when none, private or unread. Kept per item, so a repeat or a restart counts once. */
+  private async manualLine(c: Candidate): Promise<string> {
+    try {
+      const hits = scan({ text: c.text, url: c.url, author: c.author, private: dataClass(c) === "public" && !c.privateSpace && c.source !== "idea" ? false : true });
+      if (!hits?.length) return "";
+      await this.ctx.storage.put(`manual:${isoWeek()}:${c.id}`, compact(hits)).catch(() => {});
+      return cardLine(hits[0]);
+    } catch { return ""; }
+  }
+  /** The Sunday line; "" when fewer than three, or when the week's record cannot be read (never a 0). */
+  private async manualWeek(): Promise<string> {
+    try {
+      const rows = await this.ctx.storage.list<unknown[]>({ prefix: `manual:${isoWeek(new Date(Date.now() - 86_400_000))}:` });
+      const line = weekLine([...rows.values()].flat());
+      return line ? "\n" + line : "";
+    } catch { return ""; }
   }
 }
 const receiptBusy = new Set<string>();

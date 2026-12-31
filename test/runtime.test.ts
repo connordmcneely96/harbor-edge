@@ -125,3 +125,23 @@ export default { async test() {
   assert.match(reviewBrief(orderFrom("**Goal:** g"), [{ filename: "src/a.ts", patch: "+x" }]), /Goal: g/);
   assert.equal(plainWords("_a_ @b"), "a b");
 } };`));
+
+test("the hand-work line is found, kept per item in Durable Object storage and counted once, in Cloudflare's own runtime (210)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { scan, cardLine, compact, weekLine } from "./src/manual-work.ts";
+export class T extends DurableObject {
+  async run() {
+    const link = "https://example.com/p/1", s = this.ctx.storage;
+    for (const who of ["a", "b", "c"]) {
+      const hits = scan({ text: "I copy this into a sheet every day.", url: link, author: who, private: false });
+      assert.match(cardLine(hits[0]), /copying/);
+      await s.put("manual:2026-W53:i-" + who, compact(hits)); await s.put("manual:2026-W53:i-" + who, compact(hits)); // a repeat is the same key
+    }
+    assert.equal(scan({ text: "I copy this into a sheet.", url: link, private: true }), null);
+    const rows = await s.list({ prefix: "manual:2026-W53:" });
+    assert.equal(rows.size, 3);
+    assert.match(weekLine([...rows.values()].flat()), /copying \\(3 people\\)/);
+    assert.equal(weekLine([...(await s.list({ prefix: "manual:2026-W52:" })).values()].flat()), "");
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("m")).run(), "ok"); } };`, true));
