@@ -341,3 +341,11 @@ test("part 2: the roster finds two agents with one job, and stays inside 14 line
   assert.match(r, /same job/);
   assert.ok(lineCount(r) <= MAX_ANSWER_LINES, r);
 });
+
+test("agent.ts reaches it with the line breaks kept, before a pasted 'build' or 'approve' could be read as an order", async () => {
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("../src/agent.ts", import.meta.url), "utf8");
+  const at = src.indexOf("intake.charterReply(");
+  assert.ok(at > 0 && at < src.indexOf("instructionIntent(inv.trigger.body") && at < src.indexOf("cardIntent(inv.trigger.body"));
+  assert.doesNotMatch(src.slice(at, at + 160), /withoutSelf/); // it joins all lines into one
+});

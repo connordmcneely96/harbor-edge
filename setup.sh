@@ -5201,6 +5201,11 @@ export class AgentBrain extends DurableObject<Env> {
         await this.loadNames();
         return void (await say(await this.toolGateAnswer(tg, servers.find((x) => x.name === tg.server)!, inv.trigger.authorId, threadRootId)));
       }
+      // Runway 87: "check charter" / "check roster". Before the rest: a pasted charter may say "build" or "approve", and those are never orders.
+      if (action === "chat") {
+        const cr = await intake.charterReply(inv.trigger.body.replace(/^\s*\[@[^\]]+\]\(#member:[^)]+\)[ \t]*/, ""), spaceId, threadRootId, selfName);
+        if (cr !== null) return void (await say(cr));
+      }
       // People decide. An agent can mention this agent too (Grok and Gemini, 22 Dec), so its words never approve or start anything.
       if (decides(action, inv.trigger.body, selfName)) {
         await this.loadNames();
