@@ -44,6 +44,18 @@ export const AGENT_RECORDS: AgentRecord[] = [
   { id: "antigravity", names: ["Antigravity"], engine: "gemini", reach: "api", pays: "own-runtime", harness: null, skills: null, mcp: null, work: ["code"], secret: "ANTIGRAVITY_API_KEY", rights: ["read", "draft", "post"] },
 ];
 
+/**
+ * Agents in the room that Harbor never starts or wakes, so they stay out of AGENT_RECORDS (wake, train, catalog and the payment
+ * rules read that list). They exist only so the seat gate (src/seat-rights.ts) knows them. Rights match what they do today:
+ * the LLD Agent answers in threads from the Worker, and Hermes is a seated agent that posts. A fact nobody confirmed is `null`.
+ */
+export const SEAT_ONLY_RECORDS: AgentRecord[] = [
+  { id: "lld-agent", names: ["LLD Agent"], engine: "workers-ai", reach: "poll", pays: null, harness: null, skills: null, mcp: null, work: null, rights: ["read", "draft", "post"] },
+  { id: "hermes", names: ["Hermes"], engine: "hermes", reach: "poll", pays: null, harness: null, skills: null, mcp: null, work: null, rights: ["read", "draft", "post"] },
+];
+/** Every agent in the room: the four Harbor reaches plus the two seat-only ones. */
+export const SEATED_RECORDS: AgentRecord[] = [...AGENT_RECORDS, ...SEAT_ONLY_RECORDS];
+
 const SECRET_NAME = /^[A-Z][A-Z0-9_]{2,}$/;
 const KEY_SHAPES = [/\b(?:sk|pk|xai|ghp|gho|github_pat|AIza|crsr|glpat|xox[bap])[-_][A-Za-z0-9_-]{8,}/, /\bBearer\s+\S{8,}/i, /\b[A-Za-z0-9+/_-]{32,}={0,2}(?![A-Za-z0-9])/];
 
@@ -84,6 +96,7 @@ export function assertRecords(records: AgentRecord[]): AgentRecord[] {
   return records;
 }
 assertRecords(AGENT_RECORDS);
+assertRecords(SEATED_RECORDS);
 
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 /** Whole-word, case-insensitive: does a display name answer to one of the record's names? */
