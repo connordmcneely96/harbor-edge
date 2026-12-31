@@ -776,3 +776,25 @@ export default { async test() {
   await weeklyBox(async () => text.replace("timeout-minutes: 5", "x: 1"), store, async (l) => told.push(l));
   assert.equal(told.length, 1);
 } };`));
+
+test("the scoring sheet is sealed and compared in Cloudflare's own runtime (same fingerprint as Node)", async () => {
+  const { createHash } = await import("node:crypto");
+  const pts = ["`npm test` passes with the new cases", "The file `src/a.ts` exports a function named `x`", "The reply lists what failed in at most 10 lines"];
+  const mod = await import("../src/rubric.ts");
+  const r = mod.sheetFor(pts, "builder", 1000);
+  assert.ok(r.ok && r.sheet.sealed);
+  const want = r.ok ? r.sheet.sealed!.fingerprint : "";
+  assert.match(want, /^[0-9a-f]{64}$/);
+  assert.equal(mod.sha256("naïve 日本語 😀"), createHash("sha256").update("naïve 日本語 😀").digest("hex"));
+  await inWorkerd(`import assert from "node:assert/strict";
+import { sheetFor, pointsFromIssue } from "./src/rubric.ts";
+export default { async test() {
+  const pts = ${JSON.stringify(pts)};
+  const r = sheetFor(pts, "builder", 1000);
+  assert.equal(r.sheet.sealed.fingerprint, ${JSON.stringify(want)});
+  assert.deepEqual(r.sheet.rubric.items.map((i) => i.weight), [34, 33, 33]);
+  const r2 = sheetFor(pts.map((p, i) => (i === 1 ? p.replace("exports", "imports") : p)), "builder", 1000);
+  assert.notEqual(r2.sheet.sealed.fingerprint, r.sheet.sealed.fingerprint);
+  assert.equal(pointsFromIssue("x"), null);
+} };`);
+});
