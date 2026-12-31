@@ -89,13 +89,36 @@ function renderApps(apps) {
   $("apps-wrap").hidden = !ok.length;
 }
 
+const KIND = { card: "Card", spec: "Spec", "pull request": "Pull request", "held message": "Held", question: "Question", "expired sign-in": "Sign-in" };
+/**
+ * Runway 181: the one list of what waits for this person, as the Bridge, the tab badge and the hero all count it.
+ * ok:false = Harbor could not read the list (never "nothing"); atLeast = some source could not be read.
+ * What this person put off (`later`) stays out until it is due; `left` drops what was just decided here.
+ */
+export function waitingView(d, now = Date.now(), left = (x) => x) {
+  const w = d?.waiting;
+  if (!w || typeof w !== "object" || !Array.isArray(w.items)) return { ok: false, legacy: d?.waiting === undefined, lines: [], n: 0, atLeast: false, unreadable: [], notOnRecord: [] };
+  const later = d.later && typeof d.later === "object" ? d.later : {};
+  const lines = left(w.items.filter((x) => x && !(Object.hasOwn(later, x.id) && later[x.id] > now)));
+  const unreadable = Array.isArray(w.unreadable) ? w.unreadable : [];
+  return { ok: true, legacy: false, lines, n: lines.length, atLeast: unreadable.length > 0, unreadable, notOnRecord: Array.isArray(w.notOnRecord) ? w.notOnRecord : [] };
+}
+export const waitingWord = (v) => (v.ok ? `${v.atLeast ? "at least " : ""}${v.n}` : "could not read");
+const queueView = (d) => waitingView(d, Date.now(), (l) => (deck ? deck.left(l) : l));
+const waitHref = (x) => (/^https:/.test(x.link || "") ? x.link : x.link && (x.kind === "card" || x.kind === "spec") ? nativeHref(x.link) : null);
+
 let scene = null, progress = null, allDecide = false, shown = {};
 /** The top of the Bridge: what needs you, in words, and the harbor drawn from the same numbers. */
 function renderHero(raw) {
   let d = awake(raw); // without what this person put off
   const kept = deck ? (d.decide?.length ?? 0) - deck.left(d.decide).length : 0; // just decided here, still on its way
   if (kept && d.queue) d = { ...d, queue: { ...d.queue, cards: Math.max(0, d.queue.cards - kept) } };
-  const w = heroWords(d);
+  let w = heroWords(d);
+  const v = queueView(raw);
+  if (v.ok && (v.n || v.atLeast)) {
+    const kinds = Object.entries(v.lines.reduce((m, x) => ({ ...m, [x.kind]: (m[x.kind] || 0) + 1 }), {})).map(([k, c]) => `${c} ${(KIND[k] || k).toLowerCase()}${c === 1 ? "" : "s"}`);
+    w = { ...w, head: `${v.atLeast ? `At least ${v.n}` : v.n} ${v.n === 1 && !v.atLeast ? "needs" : "need"} you`, sub: v.atLeast ? `Could not read: ${v.unreadable.join(", ")}.${kinds.length ? ` Found: ${kinds.join(", ")}.` : ""}` : `${kinds.join(", ")}.` };
+  } else if (!v.ok && !v.legacy) w = { ...w, head: "Can’t see the list", sub: "Harbor couldn’t read what is waiting. That is not the same as nothing waiting." };
   set("hero-line", w.head); set("hero-sub", w.sub);
   const go = $("hero-go"); go.hidden = !w.go; if (w.go) { go.textContent = w.go.label; go.dataset.to = w.go.to; }
   const s = sceneState(d, progress), t = $("tide");
@@ -177,7 +200,17 @@ export function render(d, { stale = false, updating = false } = {}) {
   const dl = $("decide-rows"); dl.replaceChildren();
   deck?.settle(d.decide);
   const mine = awake(d);
-  for (const x of deck ? deck.left(mine.decide) : mine.decide || []) {
+  const v = queueView(d);
+  if (v.ok || !v.legacy) {
+    if (!v.ok) empty(dl, "Could not read what waits for you. That is not the same as nothing waiting.");
+    if (v.unreadable.length) empty(dl, `Could not read: ${v.unreadable.join(", ")}. The count is ${waitingWord(v)}.`);
+    if (v.notOnRecord.length) empty(dl, `Not on record: ${v.notOnRecord.join(", ")}.`);
+    for (const x of v.lines) {
+      const mine = x.kind === "card" || x.kind === "spec";
+      row(dl, { href: waitHref(x), deck: mine ? x.id : undefined, chat: mine ? chatHref(x.link) : undefined, tag: KIND[x.kind] || "Item", tagClass: x.kind === "spec" ? "spec" : x.kind === "card" ? "" : "blocked", title: x.what,
+        meta: [`Placed here: ${x.placedBy}`, `Why you: ${x.why}`, `A yes: ${x.yesDoes}`, `Undo: ${x.howToUndo}`, x.sources?.length > 1 ? `Seen by ${x.sources.length} sources` : "", (d.back ?? []).includes(x.id) ? "back from later" : ""] });
+    }
+  } else for (const x of deck ? deck.left(mine.decide) : mine.decide || []) {
     // 8 Nov: work that already merged is flagged so it can be skipped; every row says how long it has waited.
     row(dl, {
       href: nativeHref(x.link),
@@ -194,7 +227,7 @@ export function render(d, { stale = false, updating = false } = {}) {
     if (a.kind === "more" || a.kind === "error") empty(dl, a.title);
     else row(dl, { href: a.href, tag: a.tag, tagClass: a.tagClass, title: a.title, meta: [] });
   }
-  if (!dl.children.length) empty(dl, mine.put?.length ? "Nothing else waiting on you." : "Queue clear. Nothing waiting on you.");
+  if (!dl.children.length && v.ok) empty(dl, mine.put?.length ? "Nothing else waiting on you." : "Queue clear. Nothing waiting on you.");
   const later = deck ? deck.left(mine.put) : [], ll = $("later-rows"); ll.replaceChildren(); $("later-wrap").hidden = !later.length; $("later-n").textContent = String(later.length);
   for (const x of later) row(ll, { href: nativeHref(x.link), deck: x.id, tag: x.kind === "spec" ? "Spec" : x.priority || "Card", tagClass: x.kind === "spec" ? "spec" : x.priority, title: x.title || "(untitled)", meta: [`Back ${backWord(x.until)}`] });
 
@@ -222,7 +255,13 @@ export function render(d, { stale = false, updating = false } = {}) {
   set("asof", `${updating ? "Updating · " : stale ? "Offline · " : ""}as of ${hhmm(new Date(d.at))}${d.you ? ` · ${d.you}` : ""}`);
   $("app").setAttribute("aria-busy", "false");
   renderBuilds(d, { stale });
-  if (!stale) navigator.setAppBadge?.(toDecide).catch(() => {}); // the app icon, where the system shows a count
+  const wv = queueView(d), tab = $("tab-badge");
+  if (wv.ok && tab) { // one count: the tab, the hero and the list all read waitingView
+    tab.hidden = !wv.n && !wv.atLeast; tab.textContent = `${wv.n}${wv.atLeast ? "+" : ""}`;
+    tab.classList.toggle("fail", !!(d.builds?.failed));
+    tab.setAttribute("aria-label", `${waitingWord(wv)} need${wv.n === 1 && !wv.atLeast ? "s" : ""} you`);
+  }
+  if (!stale) navigator.setAppBadge?.(wv.ok ? wv.n : toDecide).catch(() => {}); // the app icon, where the system shows a count
 }
 
 // ── Builds (638R): pre-approved work as a board. On a phone the columns swipe; the stage chips follow. ────────
