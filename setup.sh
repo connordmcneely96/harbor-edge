@@ -26738,7 +26738,7 @@ export interface ToolResult {
 }
 
 export async function complaintsFor(tool: string, io: ReadIO): Promise<ToolResult> {
-  const reads = await Promise.all([readHackerNews(tool, io), readGitHubIssues(tool, io)].map((p) => p.catch((): PlaceRead => ({ place: "Hacker News", status: "could not read", why: "failed" }))));
+  const reads = await Promise.all([readHackerNews(tool, io), readGitHubIssues(tool, io)].map((p, i) => p.catch((): PlaceRead => ({ place: i ? "GitHub issues" : "Hacker News", status: "could not read", why: "failed" }))));
   const raw = reads.flatMap((r) => (r.status === "read" ? r.posts : []));
   const anyRead = reads.some((r) => r.status === "read");
   const kept = readPosts(raw);
@@ -27020,7 +27020,7 @@ export interface ToolResult {
 }
 
 export async function complaintsFor(tool: string, io: ReadIO): Promise<ToolResult> {
-  const reads = await Promise.all([readHackerNews(tool, io), readGitHubIssues(tool, io)].map((p) => p.catch((): PlaceRead => ({ place: "Hacker News", status: "could not read", why: "failed" }))));
+  const reads = await Promise.all([readHackerNews(tool, io), readGitHubIssues(tool, io)].map((p, i) => p.catch((): PlaceRead => ({ place: i ? "GitHub issues" : "Hacker News", status: "could not read", why: "failed" }))));
   const raw = reads.flatMap((r) => (r.status === "read" ? r.posts : []));
   const anyRead = reads.some((r) => r.status === "read");
   const kept = readPosts(raw);
