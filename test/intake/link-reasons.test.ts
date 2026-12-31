@@ -122,3 +122,10 @@ test("a private save keeps its space, and the status line names no link", () => 
   assert.deepEqual([d!.private, d!.spaceId], [true, "space-1"]);
   assert.doesNotMatch(reasonsLine(sql, NOW), /a\.example/);
 });
+
+test("review: a link saved again days later gets its tries back; a day-long wait doesn't", () => {
+  const sql = db(), at = (now: number) => recordReason(sql, { key: "k", url: "https://a.example/p", sorted: sortError({ status: 503, url: "https://a.example/p" }, now), now });
+  for (let i = 0; i < MAX_RETRIES; i += 1) { assert.notEqual(at(NOW + i * 86_400_000).retryAt, null); markRetried(sql, "k"); }
+  assert.equal(at(NOW + 3 * 86_400_000).retryAt, null);
+  assert.notEqual(at(NOW + 7 * 86_400_000).retryAt, null);
+});

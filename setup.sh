@@ -4046,8 +4046,9 @@ export function recordReason(sql: SqlLike, i: ReasonInput): { line: string | nul
   const line = cardLine(i.sorted.reason);
   if (!ensureReasonTable(sql)) return { line, retryAt: null };
   try {
-    const prev = sql.exec("SELECT tries FROM link_reasons WHERE key = ?", i.key).toArray()[0];
-    const tries = Number(prev?.tries ?? 0);
+    const prev = sql.exec("SELECT tries, at FROM link_reasons WHERE key = ?", i.key).toArray()[0];
+    // The longest wait is a day, so three days later it is a new save and starts again.
+    const tries = i.now - Number(prev?.at ?? 0) < 3 * LONGEST_WAIT_MS ? Number(prev?.tries ?? 0) : 0;
     const next = whatNext(i.sorted, [], { now: i.now });
     const retryAt = next.action === "wait" && tries < MAX_RETRIES ? next.retryAt : null;
     sql.exec(
