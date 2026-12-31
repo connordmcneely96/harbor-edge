@@ -178,3 +178,18 @@ export default { async test() {
   assert.deepEqual(rung, ["x: #1"]);
   assert.deepEqual((await readWaiting(async () => { throw new Error("down"); }, ["o/a"])).blind, ["o/a"]);
 } };`));
+
+test("the roster guard's naming runs in Cloudflare's own runtime (unicode rules, storage marks, no throw)", () => inWorkerd(`import assert from "node:assert/strict";
+import { scanUnplanned, dailyUnplanned } from "./src/roster-guard.ts";
+import { SEATED_RECORDS } from "./src/agent-records.ts";
+export default { async test() {
+  const NOW = Date.parse("2026-12-31T12:00:00Z"), m = new Map(), said = [];
+  const sql = { exec: (q) => ({ toArray: () => (/sqlite_master/.test(q) ? [{ n: 1 }] : /FROM attempts/.test(q) ? [{ repo: "o/r", issue: 5, agent: " Cod​ex ", at: NOW - 10 }, { repo: "o/r", issue: 6, agent: "Claude", at: NOW - 10 }] : []) }) };
+  const s = scanUnplanned(sql, SEATED_RECORDS, NOW);
+  assert.deepEqual(s.found.map((f) => f.agentId), ["codex"]);
+  const store = { get: async (k) => m.get(k), put: async (k, v) => void m.set(k, v) };
+  const run = () => dailyUnplanned({ store, sql, records: SEATED_RECORDS, now: NOW, day: "d", post: async (x) => void said.push(x) });
+  await Promise.all([run(), run()]);
+  assert.equal(said.length, 1);
+  assert.equal(scanUnplanned({ exec: () => { throw new Error("x"); } }, SEATED_RECORDS, NOW).state, "could not read");
+} };`));

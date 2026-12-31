@@ -57,6 +57,19 @@ export function waitingLines(w) {
   for (const b of Array.isArray(w.blind) ? w.blind : []) out.push({ tag: "Unread", tagClass: "blocked", name: `Could not read ${String(b).split("/")[1] ?? b}.`, meta: ["So this list may be incomplete."] });
   return out.length ? out : [{ tag: "", tagClass: "", name: "Nothing is waiting.", meta: ["Every open train issue has started."] }];
 }
+/**
+ * "Not on the plan" (runway 135, part 2): agents that acted in the last 7 days and are not on the roster. Three answers stay
+ * different: `undefined` = this Harbor does not send it (nothing shown), "could not read", and "none found".
+ */
+export function planLines(p) {
+  if (p === undefined) return null;
+  if (!p || typeof p !== "object" || (p.state !== "ok" && p.state !== "could not read")) return [{ name: "Could not read", meta: ["Harbor could not read who has been working."] }];
+  if (p.state === "could not read") return [{ name: "Could not read", meta: [typeof p.reason === "string" && p.reason ? p.reason : "Harbor could not read who has been working."] }];
+  const part = Array.isArray(p.sourcesFailed) && p.sourcesFailed.length ? [`Could not read: ${p.sourcesFailed.join(", ")}.`] : [];
+  const found = (Array.isArray(p.found) ? p.found : []).filter((f) => f && typeof f.agentId === "string");
+  if (!found.length) return [{ name: "None found", meta: ["Nobody outside the plan acted in the last 7 days.", ...part] }, ];
+  return [...found.map((f) => ({ name: f.agentId, meta: [`First seen: ${f.firstWhere}`, Number.isFinite(f.firstAt) ? `${span(Date.now() - f.firstAt)} ago` : "time not on record"] })), ...(part.length ? [{ name: "Partly read", meta: part }] : [])];
+}
 const title = (r) => r.title ?? "A private task";
 const place = (r) => `${r.repo.split("/")[1]} #${r.number}`;
 
@@ -147,6 +160,17 @@ export function createAgents({ api, apex, $, sheet, ask }) {
     sheet.open(place(r), box, { closed: () => { shown = null; } });
   }
 
+  function drawPlan(p) {
+    let wrap = $("agents-plan-wrap");
+    if (!wrap) {
+      const crewList = $("agents-crew")?.closest("section"); if (!crewList) return;
+      wrap = el("section", "list"); wrap.id = "agents-plan-wrap"; wrap.setAttribute("aria-labelledby", "h-plan");
+      const h = el("h2", "", "Not on the plan"), note = el("p", "hint", "Harbor only names them. It stops nobody."), ol = el("ol", "rows"); ol.id = "agents-plan";
+      wrap.append(h, note, ol); crewList.after(wrap);
+    }
+    const lines = planLines(p); wrap.hidden = !lines;
+    if (lines) $("agents-plan").replaceChildren(...lines.map((l) => line("", { tag: "", tagClass: "", name: l.name, meta: l.meta })));
+  }
   function drawTrust(trust) {
     let wrap = $("agents-trust-wrap");
     if (!wrap) {
@@ -204,6 +228,7 @@ export function createAgents({ api, apex, $, sheet, ask }) {
     $("agents-budget").replaceChildren(...budgetLis, ...usageLis);
     $("agents-budget-wrap").hidden = !rows.length && !use.length;
     try { drawWaiting(d.waiting); } catch { /* the waiting list never stops the rest of the screen */ }
+    try { drawPlan(d.notOnPlan); } catch { /* naming never stops the rest of the screen */ }
     try { drawTrust(d.trust); } catch { /* the levels never stop the rest of the screen */ }
     $("agents-status").textContent = stale ? "Offline. This is how it stood when last read." : d.blind.length ? `Harbor can't read ${d.blind.join(" and ")} right now, so work there may be missing.` : "";
     const x = shown && find(shown.key); if (x) shown.paint(x); // the steps move; a half-typed follow-up stays
