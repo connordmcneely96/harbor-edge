@@ -170,6 +170,7 @@ export function leakCheck(answer: string, book: Book, spaceId: string): LeakResu
 
 // ---- part 2: commands, storage, the answer's context and the leak check ------------------------------------------------------
 export const CONTEXT_MAX = 1500;
+export const NOTES_MAX = 300;
 export type SpaceCmd = { kind: "remember"; text: string } | { kind: "know" } | { kind: "forget"; id: string };
 
 /** The three commands, from the words after the mention. Anything else (also "forget it") is ordinary talk: null. */
@@ -221,6 +222,7 @@ function commandReply(p: SpacePorts, spaces: SpaceInfo[], req: Extract<SpaceRequ
       return `${why[r.reason] ?? "I could not keep that."} ${SAFE}`;
     }
     const n = r.note;
+    if (book.notes.filter((x) => x.spaceId === n.spaceId).length >= NOTES_MAX) return `This Space already keeps ${NOTES_MAX} notes. Forget one first with \`forget <id>\`. ${SAFE}`;
     p.sql.exec("INSERT INTO space_notes (space_id, who_id, who_kind, text, at, private) VALUES (?, ?, ?, ?, ?, ?)", n.spaceId, n.who.id, n.who.kind, n.text, n.at, 0);
     const id = Number(p.sql.exec("SELECT last_insert_rowid() AS id").toArray()[0]?.id);
     if (!Number.isInteger(id) || id < 1) return `I could not save that. ${SAFE}`;
@@ -260,7 +262,7 @@ function contextReply(p: SpacePorts, spaces: SpaceInfo[], req: Extract<SpaceRequ
     notes = notes.slice(0, -1); left++; // the oldest goes first, so the newest stay
   }
   if (!notes.length) return { block: "", note: `${left} saved note${left === 1 ? " was" : "s were"} left out (over ${CONTEXT_MAX} characters).` };
-  return { block, note: `Answered from ${notes.length} saved note${notes.length === 1 ? "" : "s"}${left ? `; ${left} left out (limit ${CONTEXT_MAX} characters)` : ""}. The search covered this Space's saved notes only, not tool output or this chat.` };
+  return { block, note: `Used ${notes.length} note${notes.length === 1 ? "" : "s"} saved in this Space${left ? `; ${left} left out (limit ${CONTEXT_MAX} characters)` : ""}.` };
 }
 
 function checkReply(p: SpacePorts, spaces: SpaceInfo[] | null, req: Extract<SpaceRequest, { op: "check" }>): SpaceReply {
@@ -271,8 +273,8 @@ function checkReply(p: SpacePorts, spaces: SpaceInfo[] | null, req: Extract<Spac
   const r = leakCheck(req.answer, book, req.spaceId);
   if (r.status === "clean") return { post: req.answer, note: null };
   if (r.status === "unreadable") return { hold: "I held this answer back: I could not check it against the saved notes of other Spaces. Ask again in a moment." };
-  const names = [...new Set(r.leaks.map((l) => (spaces ? shown(spaces.find((s) => s.id === l.spaceId)?.name ?? "") : "another Space")))];
-  return { hold: `🔒 I held this answer back: it repeated saved notes from ${names.length === 1 ? "the Space" : "the Spaces"} ${names.map((n) => `"${n}"`).join(", ")}. Nothing was posted from them.` };
+  const names = [...new Set(r.leaks.map((l) => (() => { const s = spaces?.find((x) => x.id === l.spaceId); return !s ? "another Space" : s.private ? "a private Space" : `"${shown(s.name)}"`; })()))];
+  return { hold: `🔒 I held this answer back: it repeated saved notes from ${names.join(", ")}. Nothing was posted from them.` };
 }
 
 /** The one entry. It never throws: storage down gives `{ text }` for a command, an empty block for an answer, and the answer itself to post. */

@@ -227,7 +227,7 @@ describe("spaceStep", () => {
     assert.match(await r.say("S-secret", "bob", "what do you know here"), /not open to you/);
     const leak = await r.go({ op: "check", spaceId: "S-team", answer: "Sure: the launch codename is Heron Falcon Eleven and the budget is nine thousand dollars, as noted." });
     assert.ok("hold" in leak); const h = (leak as { hold: string }).hold;
-    assert.match(h, /Connor's Space all/); assert.doesNotMatch(h, /Heron|codename|[*@]/); // names the Space (made safe), never the words
+    assert.match(h, /a private Space/); assert.doesNotMatch(h, /Connor/); // #team must not learn its name assert.doesNotMatch(h, /Heron|codename|[*@]/); // names the Space (made safe), never the words
     assert.deepEqual(await r.go({ op: "check", spaceId: "S-secret", answer: "the launch codename is Heron Falcon Eleven and the budget is nine thousand dollars" }), { post: "the launch codename is Heron Falcon Eleven and the budget is nine thousand dollars", note: null });
   });
 
@@ -284,7 +284,7 @@ describe("spaceStep", () => {
     const c = await r.ctx("S-team", "ann");
     assert.ok(c.block.length <= CONTEXT_MAX, String(c.block.length));
     assert.match(c.block, /note 5/); assert.doesNotMatch(c.block, /note 0/); // newest kept
-    assert.match(c.note!, /left out/); assert.match(c.note!, /not tool output or this chat/);
+    assert.match(c.note!, /left out/);
     const one = rig(); await one.say("S-team", "ann", "remember here: tiny");
     assert.doesNotMatch((await one.ctx("S-team", "ann")).note!, /left out/);
   });
@@ -311,7 +311,7 @@ describe("spaceStep", () => {
     const r = rig({ spaces: odd }); const secret = "the vault door opens only after midnight when the blue lantern is lit";
     await r.say("S-a", "ann", `remember here: ${secret}`);
     const h = ((await r.go({ op: "check", spaceId: "S-b", answer: secret })) as { hold: string }).hold;
-    assert.doesNotMatch(h, /[@`\[\]()‮\n]/.source ? /[@`[\]()‮]/ : /x/); assert.match(h, /everyone/);
+    assert.doesNotMatch(h, /[@`\[\]()‮\n]/.source ? /[@`[\]()‮]/ : /x/); assert.doesNotMatch(h, /everyone/); assert.match(h, /a private Space/);
     assert.match(await r.say("S-b", "ann", "remember here: 😀 @everyone `x` <b>"), /Kept/);
     assert.match(await r.say("S-b", "ann", "what do you know here"), /@​everyone/); // no live mention
   });
