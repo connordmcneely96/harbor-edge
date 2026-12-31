@@ -594,3 +594,21 @@ export class T extends DurableObject { constructor(state, env) { super(state, en
     return "ok";
   } }
 export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
+
+test("the complaints reader runs in Cloudflare's own runtime: timeout signal, 429 stop, parsed lists (runway 79, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
+import { complaintsFor, plainAnswer } from "./src/complaint-read.ts";
+export default { async test() {
+  const now = Date.parse("2026-12-31T12:00:00Z"), store = new Map(), signals = [];
+  const hit = (id, author, text) => ({ objectID: String(id), author, comment_text: text, created_at_i: Math.floor(now / 1000) - 3600 });
+  const io = { now: () => now, stops: { get: async (k) => store.get(k), put: async (k, v) => void store.set(k, v) },
+    fetch: async (url, init) => { signals.push(init.signal instanceof AbortSignal);
+      if (url.includes("algolia")) return Response.json({ hits: [hit(1, "a", "Acme is too expensive"), hit(2, "b", "Acme pricing is ridiculous, too expensive")] });
+      return new Response("stop", { status: 429, headers: { "retry-after": "60" } }); } };
+  const r = await complaintsFor("Acme", io);
+  assert.equal(r.card.status, "ok");
+  assert.deepEqual(signals, [true, true]);
+  assert.equal(store.get("complaints:stop:GitHub issues"), now + 60000);
+  assert.ok(r.places.some((p) => !p.read));
+  io.fetch = async () => { throw new TypeError("no network"); };
+  assert.match(plainAnswer(await complaintsFor("Acme", { ...io, stops: { get: async () => undefined, put: async () => {} } })), /could not read either place/);
+} };`));

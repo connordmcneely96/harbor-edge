@@ -39,6 +39,7 @@ import { renderSkill, renderSkills, skillsIntent } from "./skills";
 import { quizCommand } from "./knowledge-quiz";
 import { appSend, orbitMcpUrl, type AppsEnv, missingFor } from "./apps";
 import { intakeOf } from "./tenant";
+import { parseComplaints } from "./complaint-read";
 import { guarded, isBreakerOpen, mcpName, modelName } from "./breaker-use";
 import { parseSpaceCommand, type SpaceCmd } from "./space-context";
 
@@ -121,6 +122,9 @@ export function linksCommand(body: string, selfName = ""): string | null {
   const m = /^links for (.{1,80}?)[.!?]?$/i.exec(withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "));
   return m && !/https?:/i.test(m[1]!) ? m[1]!.trim() : null;
 }
+
+/** "@LLD Agent complaints about <tool>" (runway 79, part 2), or "complaints weekly on|off …". */
+export function complaintsCommand(body: string, selfName = "") { return parseComplaints(withoutSelf(body, selfName)); }
 
 /** "@LLD Agent my list" (runway 181, part 2): the one list of what waits for a person. Only reads, so an agent may ask too. */
 export function listCommand(body: string, selfName = ""): boolean {
@@ -571,6 +575,8 @@ export class AgentBrain extends DurableObject<Env> {
       if (ea) return void (await say(ea));
       const lf = linksCommand(inv.trigger.body, selfName); // runway 56, part 2
       if (lf) return void (await say(await intake.atlasLinksReply(lf)));
+      const cc = complaintsCommand(inv.trigger.body, selfName);
+      if (cc) { await this.loadNames(); return void (await say(await intake.complaintsCommand(cc, { person: !this.agents.has(inv.trigger.authorId) && this.mayResume(inv.trigger.authorId, this.names.get(inv.trigger.authorId) ?? "someone") }, spaceId).catch(() => "Could not read the complaints. That is not the same as nothing found."))); }
       if (listCommand(inv.trigger.body, selfName)) { await this.loadNames(); return void (await say(await intake.myList({ id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "someone", agent: this.agents.has(inv.trigger.authorId) }).catch(() => "Could not read the list. That is not the same as nothing waiting."))); }
       const ak = askCommand(inv.trigger.body, selfName); // runway 21, part 2
       if (ak) { await this.loadNames(); return void (await say(await intake.bigAsk({ id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "", agent: this.agents.has(inv.trigger.authorId) }, ak, spaceId, threadRootId).catch(() => "Could not record that request. That is not the same as a no. Ask again later."))); }

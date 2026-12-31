@@ -145,6 +145,7 @@ import { onGreen as crossCheckGreen, sweep as crossCheckSweep, type CrossIO } fr
 import { spaceStep, type SpaceReply, type SpaceRequest } from "./space-context";
 import { runQuiz, sundayPost, type QuizOp } from "./knowledge-quiz";
 import { countCall, callsSince, freeModelsText, freePool, freeWeekLine } from "./free-pool";
+import { answerComplaints, runWeekly, type ComplaintsRequest, type WeeklyIO } from "./complaint-read";
 import { readWaiting, ringOnce, waitingReply, type WaitRead } from "./ticket-graph";
 import { firstAnswers, planningAskStep, seatsFrom, type AskIO, type AskState } from "./planning-ask";
 import { NO_QUESTION, PRIVATE_BLOCKED_LABEL, claimBlockedAlert, clipQuestion, extractBlockedQuestion, questionKey, readBoardStage, readStageRow, recordStageBlock, recordStageCheck, recordStageMerged, recordStageUnblock } from "./stage-store";
@@ -4356,6 +4357,7 @@ export class IntakeBrain extends DurableObject<Env> {
    */
   async watch(): Promise<void> {
     await this.silenceCheck().catch(() => {}); // runway 185: it never stops the rest of the watch
+    await this.complaintsWeekly().catch((err) => console.error(JSON.stringify({ msg: "complaints weekly failed", error: String(err).slice(0, 200) }))); // runway 79: never stops the watch
     await recordNight(this.roomRecordIO(), Date.now()).catch(() => {}); // runway 68: the nightly copy; never throws, never stops the watch
     if (!this.env.INTAKE_GH_TOKEN || (await this.paused())) return;
     for (const u of unsettled(this.ctx.storage.sql).filter((x) => !x.told)) { // 39: said once, by a person settled
@@ -6673,6 +6675,17 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const st = this.ctx.storage;
     return { store: { get: (k: string) => st.get(k), put: (k: string, v: unknown) => st.put(k, v) }, now: Date.now(), rows: async () => { try { return st.sql.exec("SELECT id, url, title, card, status, origin_space FROM items").toArray(); } catch { return null; } } };
   }
+  /** Runway 79: complaints about other tools. Rules and words live in src/complaint-read.ts. */
+  private complaintsIO(): WeeklyIO {
+    const st = this.ctx.storage;
+    return { fetch: (u, i) => fetch(u, i), now: () => Date.now(), week: isoWeek(), get: <T>(k: string) => st.get<T>(k), put: (k, v) => st.put(k, v), stops: { get: (k) => st.get<number>(k), put: (k, v) => st.put(k, v) }, post: async (text) => void (await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: text, actingMode: "direct" })) };
+  }
+  async complaintsCommand(req: ComplaintsRequest, who: { person: boolean }, spaceId: string): Promise<string> {
+    const priv = req.kind === "weekly" && req.op === "on" ? await this.isPrivateSpace(spaceId).catch(() => true) : false; // can't tell: private
+    return answerComplaints(req, { person: who.person, private: priv }, this.complaintsIO());
+  }
+  /** Night watch: the weekly card. Awaited by watch() with its own catch, so it never stops the rest. */
+  async complaintsWeekly(): Promise<void> { await runWeekly(this.complaintsIO()); }
   /** Runway 205, part 2: an agent's progress note or review form in a thread (src/progress-note.ts). Keeps it; never replies; never throws. */
   private async hearProgress(r: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string; createdAt?: number }): Promise<void> {
     try {
