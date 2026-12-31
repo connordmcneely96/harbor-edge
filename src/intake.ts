@@ -129,7 +129,7 @@ import {
   stoppedAtClaims, stoppedAtPlan, stoppedAtTaggedTasks, taggedSnapshotFromRound,
   type EngineId, type Lane as AutopilotLane, type MergedPlan, type PlanningRound,
 } from "./sprint-autopilot";
-import { NotebookDesk } from "./notebook-fallback";
+import { NotebookDesk, pickNotes } from "./notebook-fallback";
 import { onGreen as crossCheckGreen, sweep as crossCheckSweep, type CrossIO } from "./cross-check";
 import { readWaiting, ringOnce, waitingReply, type WaitRead } from "./ticket-graph";
 import { firstAnswers, planningAskStep, seatsFrom, type AskIO, type AskState } from "./planning-ask";
@@ -5100,15 +5100,15 @@ export class IntakeBrain extends DurableObject<Env> {
       kv: { get: (k) => this.ctx.storage.get(k), put: (k, v) => this.ctx.storage.put(k, v) },
       now: () => Date.now(), configured: () => this.notebookOn(), title: this.env.NOTEBOOK_TITLE || "Harbor",
       dispatch: (op, payload) => this.notebook(op, payload),
-      readNotes: async () => {
-        const repo = this.knowledgeRepo(), out: { path: string; text: string }[] = [];
+      readNotes: async (question) => {
+        const repo = this.knowledgeRepo(), out: { path: string; text: string }[] & { unread?: number } = [], paths: string[] = [];
         for (const dir of ["knowledge", "knowledge/sources", "knowledge/specs"]) {
-          const list = (await this.gh("GET", `/repos/${repo}/contents/${dir}`)) as { type: string; path: string }[];
-          for (const f of list) if (f.type === "file" && /\.md$/i.test(f.path) && out.length < 40) {
-            const file = (await this.gh("GET", `/repos/${repo}/contents/${f.path}`)) as { content: string };
-            out.push({ path: f.path, text: fromB64(file.content).slice(0, 8000) });
-          }
+          const list = (await this.gh("GET", `/repos/${repo}/contents/${dir}`).catch((err) => { if (dir !== "knowledge" && /→ 404\b/.test(String(err))) return []; throw err; })) as { type: string; path: string }[];
+          for (const f of list) if (f.type === "file" && /\.md$/i.test(f.path)) paths.push(f.path);
         }
+        const take = pickNotes(paths, question, 40);
+        const read = await Promise.all(take.map(async (p) => ({ path: p, text: fromB64(((await this.gh("GET", `/repos/${repo}/contents/${p.split("/").map(encodeURIComponent).join("/")}`)) as { content: string }).content).slice(0, 8000) })));
+        out.push(...read); out.unread = paths.length - take.length;
         return out;
       },
       tell: (spaceId, rootId, text) => this.say(spaceId, rootId, text),

@@ -211,13 +211,13 @@ test("two events at once are both kept", async () => {
   assert.equal(s.events.length, 2); assert.equal(s.pending.length, 1);
 });
 
-test("unreadable history is not overwritten and not read as 'down'; empty is not on record", async () => {
+test("unreadable history is kept aside, never read as empty by accident, and not read as 'down'; empty is not on record", async () => {
   const { w, desk } = world();
   w.store.set("notebook-bridge", "garbage");
   assert.equal(readSaved("garbage").status, "could not read"); assert.equal(readSaved(undefined).status, "not on record");
   assert.match(await desk.ask("a question here", "S", "R", "me"), /Asking/);
   await desk.result({ op: "add", ok: false, text: "x" });
-  assert.equal(w.store.get("notebook-bridge"), "garbage");
+  assert.equal(w.store.get("notebook-bridge:unreadable"), "garbage");
   assert.equal(await desk.isDown(), false);
 });
 
@@ -260,4 +260,26 @@ test("a throw anywhere in the desk never stops the plain ask, and a failing disp
 test("odd characters: names with backticks, @ and unicode cannot break out of the reply", () => {
   const r = answerFromNotes("café `agents` @here", [{ path: "knowledge/we`ird @x.md", text: "café `agents` @here ping @channel" }]);
   assert.equal(r.found, true); assert.doesNotMatch(r.text, /@(?!​)/); assert.doesNotMatch(r.text.split("\n").slice(1).join(""), /`[^`]*`[^`]*`[^`]*`[^`]*`/);
+});
+
+test("review: a traceback that says logging is not a sign-in fault", async () => {
+  const { classifyFailure } = await import("../src/notebook-fallback.ts");
+  assert.equal(classifyFailure({ text: "File logging/__init__.py crashed" }), "broken");
+  assert.equal(classifyFailure({ text: "please log in again" }), "sign-in needed");
+});
+
+test("review: notes left unread are said; notes named like the question are read first", async () => {
+  const { answerFromNotes, pickNotes } = await import("../src/notebook-fallback.ts");
+  assert.match(answerFromNotes("zebra stripes", [{ path: "knowledge/a.md", text: "x" }], 34).text, /34 more were left unread/);
+  assert.doesNotMatch(answerFromNotes("zebra stripes", [{ path: "knowledge/a.md", text: "x" }]).text, /unread/);
+  assert.deepEqual(pickNotes(["k/2026-11-01-old.md", "k/2026-11-09-new.md", "k/2026-10-01-zebra.md"], "zebra stripes", 2), ["k/2026-10-01-zebra.md", "k/2026-11-09-new.md"]);
+});
+
+test("review: a history that can't be read is kept aside and recording goes on", async () => {
+  const { NotebookDesk, readSaved } = await import("../src/notebook-fallback.ts");
+  const m = new Map<string, unknown>([["notebook-bridge", "garbage"]]);
+  const desk = new NotebookDesk({ kv: { get: async (k) => m.get(k), put: async (k, v) => void m.set(k, v) }, now: () => 1e12, configured: () => true, title: "H", dispatch: async () => true, readNotes: async () => [], tell: async () => {}, team: async () => {} });
+  await desk.result({ op: "ask", ok: true });
+  assert.equal(m.get("notebook-bridge:unreadable"), "garbage");
+  assert.equal(readSaved(m.get("notebook-bridge")).saved.events.length, 1);
 });

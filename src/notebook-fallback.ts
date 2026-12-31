@@ -241,7 +241,7 @@ export function classifyFailure(i: { status?: number; auth?: boolean; text?: str
   const t = typeof i.text === "string" ? i.text.toLowerCase() : "";
   const s = typeof i.status === "number" ? i.status : 0;
   if (i.timedOut) return "no answer in time";
-  if (i.auth || s === 401 || s === 403 && !/rate|abuse|secondary/.test(t) || /sign.?in|log.?in|login|unauthori[sz]ed|auth(entication)? (failed|expired)|cookie/.test(t)) return "sign-in needed";
+  if (i.auth || s === 401 || s === 403 && !/rate|abuse|secondary/.test(t) || /\bsign[ -]?in\b|\blog[ -]?in\b|unauthori[sz]ed|auth(entication)? (failed|expired)|cookie/.test(t)) return "sign-in needed";
   if (s === 429 || /rate.?limit|too many requests|quota|throttl/.test(t)) return "rate limit";
   if (s === 404 || /not found|no such notebook|no notebook/.test(t)) return "not found";
   if (s === 400 || s === 422 || /bad question|invalid (question|request)|empty question|question (is )?(too long|empty)/.test(t)) return "bad question";
@@ -300,6 +300,12 @@ export const pendingKey = (spaceId: string, rootId: string): string => `${spaceI
 // ── the answer from the notes ──
 const STOP = new Set("the and for are but not you your what when where which who how why did does with from that this have has had was were will would could should about into than then them they there their can any all our out use using used ask tell please notebook".split(" "));
 
+/** Notes whose name shares words with the question first, then the newest: only so many are read. */
+export function pickNotes(paths: string[], question: string, max: number): string[] {
+  const ts = terms(question), score = (p: string) => ts.filter((t) => p.toLowerCase().includes(t)).length;
+  return [...paths].sort((a, b) => score(b) - score(a) || b.localeCompare(a)).slice(0, max);
+}
+
 function terms(q: string): string[] {
   const words = q.normalize("NFKC").toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length >= 3 && !STOP.has(w));
   return [...new Set(words)].slice(0, 12);
@@ -310,7 +316,7 @@ const safe = (s: string): string => s.replace(/@/g, "@​").replace(/`/g, "'");
  * Answer from notes Harbor has already read, with no model. Says where it came from and that the notebook is down.
  * `nothing found` is its own answer: never an invented one.
  */
-export function answerFromNotes(question: string, notes: Array<{ path: string; text: string }>): { found: boolean; text: string } {
+export function answerFromNotes(question: string, notes: Array<{ path: string; text: string }>, unread = 0): { found: boolean; text: string } {
   const head = "📄 The notebook is down, so this comes from the notes in `knowledge/` (not from the notebook; no audio).";
   const ts = terms(typeof question === "string" ? question : "");
   const hits: Array<{ path: string; score: number; lines: string[] }> = [];
@@ -327,7 +333,7 @@ export function answerFromNotes(question: string, notes: Array<{ path: string; t
   }
   hits.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path));
   const top = hits.filter((h) => h.score >= Math.min(2, ts.length)).slice(0, 3);
-  if (!top.length) return { found: false, text: `${head}\nNothing in the notes matches that question, so I have no answer. I won't guess.` };
+  if (!top.length) return { found: false, text: `${head}\n${unread > 0 ? `I read ${notes.length} notes and ${unread} more were left unread. Nothing in the ones I read` : "Nothing in the notes"} matches that question, so I have no answer. I won't guess.` };
   return { found: true, text: `${head}\n${top.map((h) => `- \`${safe(h.path)}\`:\n${h.lines.map((l) => `  > ${safe(l)}`).join("\n")}`).join("\n")}` };
 }
 
@@ -342,7 +348,7 @@ export interface DeskIO {
   configured(): boolean;
   title: string;
   dispatch(op: "ping" | "add" | "ask", payload: Record<string, unknown>): Promise<boolean>;
-  readNotes(): Promise<Array<{ path: string; text: string }>>;
+  readNotes(question: string): Promise<Array<{ path: string; text: string }> & { unread?: number }>;
   tell(spaceId: string, rootId: string, text: string): Promise<void>;
   team(text: string): Promise<void>;
 }
@@ -368,8 +374,10 @@ export class NotebookDesk {
     return run;
   }
   private async load(): Promise<{ s: Saved; writable: boolean }> {
-    const r = readSaved(await this.io.kv.get(KEY));
-    return { s: r.saved, writable: r.status !== "could not read" };
+    const raw = await this.io.kv.get(KEY), r = readSaved(raw);
+    // Unreadable is kept beside it for a person, and a new history starts. Otherwise nothing would ever be recorded again.
+    if (r.status === "could not read") await this.io.kv.put(`${KEY}:unreadable`, raw);
+    return { s: r.saved, writable: true };
   }
   private async save(s: Saved, writable: boolean): Promise<void> {
     if (writable) await this.io.kv.put(KEY, s);
@@ -389,13 +397,13 @@ export class NotebookDesk {
   }
 
   private async fallbackText(question: string): Promise<string> {
-    let notes: Array<{ path: string; text: string }>;
+    let notes: Array<{ path: string; text: string }> & { unread?: number };
     try {
-      notes = await this.io.readNotes();
+      notes = await this.io.readNotes(question);
     } catch (err) {
       return `📄 The notebook is down and I could not read the notes in \`knowledge/\` either (${cleanText(String(err), 120)}). Nothing to answer from.`;
     }
-    return answerFromNotes(question, notes).text;
+    return answerFromNotes(question, notes, notes.unread ?? 0).text;
   }
 
   private async announce(msg: string | null, flipped: boolean, s: Saved): Promise<Saved> {
