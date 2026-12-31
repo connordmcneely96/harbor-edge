@@ -602,7 +602,7 @@ test("agent.ts passes the words on: the mention list's agent becomes its id, and
 });
 
 test("a person whose record carries no kind can still raise a level; an agent named as admin can't", () => {
-  const { sql } = { sql: (() => { const db = new DatabaseSync(":memory:"); return { exec: (q: string, ...a: unknown[]) => { const s = db.prepare(q); return { toArray: () => (/^\s*(select|with)/i.test(q) ? s.all(...(a as never[])) : (s.run(...(a as never[])), [])) as Record<string, unknown>[] }; } } as unknown as AttemptSql; })() };
+  const { sql } = fixture();
   const team: TeamMember[] = [{ id: "01CON", displayName: "Connor" }, { id: "01GRK", displayName: "Grok Bot", ownerId: "01CON" }];
   assert.match(trustCommand(trustLadder(sql), "trust Grok Bot 2", "01CON", team, "01CON")!, /^Grok Bot raised from level 1/);
   assert.match(trustCommand(trustLadder(sql), "trust Grok Bot 3", "01GRK", team, "01GRK")!, /^Refused: an agent/);
