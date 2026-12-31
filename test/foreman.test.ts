@@ -1,6 +1,12 @@
 // The foreman hands out typed work (runway 23, part 1).
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { foremanCommand } from "../src/agent.ts";
+import { advance, foremanTick, runForeman, seat, ensureForeman, type ForemanHost, type ForemanOp } from "../src/foreman.ts";
 import { applyResult, handBack, jobProblem, plan, planProblem, resultProblem, start, stateOf, liveState, DEFAULT_LEASE_MS, type Job, type Plan } from "../src/foreman.ts";
 
 const made = (extra: Record<string, unknown> = {}): Plan => {
@@ -283,4 +289,291 @@ test("review: the builder can't check its own work under another spelling", () =
   const c: Job = { ...job(p, "check"), state: "running", startedAt: 1, input: { patch: "p", spec: "s" } };
   for (const by of ["Grok", " GROK", "gr\u200bok"]) assert.equal(handBack(c, { ...GOOD.check, by }).verdict, "person", by);
   assert.equal(handBack(c, GOOD.check).verdict, "accepted");
+});
+
+// ── Part 2 ──────────────────────────────────────────────────────────────────
+type TMsg = { id: string; authorId: string; offset: number; body: string };
+const AGENTS = [{ id: "g", name: "Gemini Agent" }, { id: "c", name: "Claude" }, { id: "k", name: "Grok Bot" }];
+function world(file = ":memory:", shared?: { thread: TMsg[]; posts: string[] }) {
+  const db = new DatabaseSync(file);
+  const w = { thread: shared?.thread ?? ([] as TMsg[]), posts: shared?.posts ?? ([] as string[]), paused: false, priv: false as boolean | null, agents: AGENTS as typeof AGENTS | null, loop: false as boolean | null, readable: true, postFails: false };
+  const h: ForemanHost = {
+    sql: { exec: (q: string, ...b: unknown[]) => { const st = db.prepare(q); const out = /^\s*select/i.test(q) ? (st.all(...(b as never[])) as Record<string, unknown>[]) : (st.run(...(b as never[])), []); return { toArray: () => out }; } },
+    paused: async () => w.paused, isPrivate: async () => { if (w.priv === null) throw new Error("x"); return w.priv; },
+    agents: async () => w.agents, loopStopped: async () => w.loop, thread: async () => (w.readable ? w.thread : null),
+    post: async (_s, _r, body) => { if (w.postFails) return null; w.posts.push(body); const id = "m" + w.posts.length; w.thread.push({ id, authorId: "me", offset: w.thread.length + 1, body }); return id; },
+  };
+  return { w, h, db };
+}
+const PERSON = { id: "p", name: "Ann", agent: false }, AT = { spaceId: "S", rootId: "R" };
+const say = (h: ForemanHost, op: ForemanOp, who = PERSON, at = AT, now = 1000) => runForeman(h, op, at, who, now);
+const planId = (t: string) => /Plan `([a-z0-9]+)`/.exec(t)![1]!;
+const reply = (w: ReturnType<typeof world>["w"], by: string, body: Record<string, unknown> | string) => w.thread.push({ id: "a" + w.thread.length, authorId: by, offset: w.thread.length + 1, body: typeof body === "string" ? body : "done\n```json\n" + JSON.stringify(body) + "\n```" });
+const started = async (x = world()) => { const t = await say(x.h, { op: "plan", request: "add a thing" }); const id = planId(t); await say(x.h, { op: "start", id }); return { ...x, id }; };
+
+describe("foreman part 2: commands", () => {
+  test("plan words are read; other talk is not", () => {
+    assert.deepEqual(foremanCommand("@LLD Agent plan: add a thing", "LLD Agent"), { op: "plan", request: "add a thing" });
+    assert.deepEqual(foremanCommand("[@LLD Agent](#member:x) Start plan `AB12` please".replace(" please", ""), "LLD Agent"), { op: "start", id: "ab12" });
+    assert.deepEqual(foremanCommand("plans", ""), { op: "plans" });
+    assert.deepEqual(foremanCommand("plan:", ""), { op: "plan", request: "" });
+    for (const t of ["plan a party", "start plan", "what is the plan", "", "plans for tomorrow"]) assert.equal(foremanCommand(t, ""), null, t);
+  });
+  test("a plan answers with jobs in order and starts nothing", async () => {
+    const x = world();
+    const t = await say(x.h, { op: "plan", request: "add a thing" });
+    assert.match(t, /1\. \*\*scout\*\* → gemini/); assert.match(t, /3\. \*\*build\*\* → grok/); assert.match(t, /never the builder/); assert.match(t, /Nothing starts until a person says `@LLD Agent start plan/);
+    assert.equal(x.w.posts.length, 0);
+    await foremanTick(x.h, 5000);
+    assert.equal(x.w.posts.length, 0, "a proposed plan is never ticked into life");
+  });
+  test("empty input, odd input and a plan that can't be read start nothing", async () => {
+    const x = world();
+    for (const r of ["", "   \n\t", "\u0000\u200b"]) assert.match(await say(x.h, { op: "plan", request: r }), /Say what the plan is for/);
+    assert.match(await say(x.h, { op: "plan", request: "x".repeat(1001) }), /longer than/);
+    assert.deepEqual(x.db.prepare("select * from foreman_plans").all(), []);
+    const ok = await started(x);
+    x.db.prepare("update foreman_plans set plan = ?, status = 'proposed'").run("{not json");
+    assert.match(await say(x.h, { op: "start", id: ok.id }), /can't be read.*Nothing was started/);
+    x.db.prepare("update foreman_plans set plan = ?").run(JSON.stringify({ id: "z", jobs: [{ id: "a", kind: "check", needs: [] }] }));
+    assert.match(await say(x.h, { op: "start", id: ok.id }), /can't be read/);
+    assert.equal(x.w.posts.length, 1, "only the first start posted");
+  });
+  test("not on record, could not read and none are three answers", async () => {
+    const x = world();
+    assert.equal(await say(x.h, { op: "plans" }), "No open plans.");
+    assert.match(await say(x.h, { op: "start", id: "nope" }), /not on record/);
+    x.w.priv = null;
+    const r = await say(x.h, { op: "plans" });
+    assert.match(r, /Could not tell/); assert.doesNotMatch(r, /No open plans/);
+    assert.match(await say(x.h, { op: "plan", request: "a" }), /Could not tell/);
+  });
+  test("one plan per thread, three open in all, stop frees a slot", async () => {
+    const x = world();
+    const a = planId(await say(x.h, { op: "plan", request: "one" }));
+    assert.match(await say(x.h, { op: "plan", request: "again" }), /already has plan/);
+    for (const r of ["r2", "r3"]) await say(x.h, { op: "plan", request: "x" }, PERSON, { spaceId: "S", rootId: r });
+    assert.match(await say(x.h, { op: "plan", request: "x" }, PERSON, { spaceId: "S", rootId: "r4" }), /3 plans are open/);
+    assert.match(await say(x.h, { op: "stop", id: a }), /stopped/);
+    assert.match(await say(x.h, { op: "plan", request: "x" }, PERSON, { spaceId: "S", rootId: "r4" }), /Nothing starts until/);
+  });
+  test("two plan commands at once make one plan", async () => {
+    const x = world();
+    const [a, b] = await Promise.all([say(x.h, { op: "plan", request: "same" }), say(x.h, { op: "plan", request: "same" })]);
+    assert.equal([a, b].filter((t) => /Nothing starts until/.test(t)).length, 1);
+    assert.equal(x.db.prepare("select count(*) n from foreman_plans").get()!.n, 1);
+  });
+  test("only a person starts; an agent is told so and nothing runs", async () => {
+    const x = world();
+    const id = planId(await say(x.h, { op: "plan", request: "go" }));
+    assert.match(await say(x.h, { op: "start", id }, { id: "g", name: "Gemini", agent: true }), /Only a person/);
+    assert.equal(x.w.posts.length, 0);
+  });
+  test("start in another thread is refused; start twice posts once", async () => {
+    const x = world();
+    const id = planId(await say(x.h, { op: "plan", request: "go" }));
+    assert.match(await say(x.h, { op: "start", id }, PERSON, { spaceId: "S", rootId: "other" }), /another thread/);
+    await Promise.all([say(x.h, { op: "start", id }), say(x.h, { op: "start", id })]);
+    assert.equal(x.w.posts.length, 1);
+    assert.match(x.w.posts[0]!, /^\[@Gemini Agent\]\(#member:g\) 🧭 Foreman job `[a-z0-9]+:scout` · try 1 \(step 1 of 5/);
+  });
+  test("paused means no new job, and a loop stop or an unreadable guard hands nothing out", async () => {
+    const x = world();
+    const id = planId(await say(x.h, { op: "plan", request: "go" }));
+    x.w.paused = true;
+    assert.match(await say(x.h, { op: "start", id }), /paused/);
+    assert.equal(x.w.posts.length, 0);
+    x.w.paused = false; x.w.loop = true;
+    assert.match(await say(x.h, { op: "start", id }), /loop guard has stopped/);
+    x.w.loop = null;
+    assert.match(await advance(x.h, id, 1000), /Could not read the loop guard/);
+    x.w.loop = false; x.w.agents = null;
+    assert.match(await advance(x.h, id, 1000), /Could not read who is in the room/);
+    assert.equal(x.w.posts.length, 0);
+    x.w.agents = AGENTS;
+    await foremanTick(x.h, 1000);
+    assert.equal(x.w.posts.length, 1);
+  });
+  test("pausing while a plan runs: an answer still counts nowhere new, and no next job goes out", async () => {
+    const x = await started();
+    x.w.paused = true;
+    reply(x.w, "g", { job: `${x.id}:scout`, ...GOOD.scout });
+    await foremanTick(x.h, 2000);
+    assert.match(await advance(x.h, x.id, 2000), /Paused/);
+    assert.equal(x.w.posts.length, 1);
+    x.w.paused = false;
+    await foremanTick(x.h, 2001);
+    assert.equal(x.w.posts.length, 2, "resumed: it goes on at the next job");
+  });
+  test("a private Space's plan is never listed in another Space", async () => {
+    const x = world();
+    x.w.priv = true;
+    await say(x.h, { op: "plan", request: "secret" }, PERSON, { spaceId: "PRIV", rootId: "R" });
+    x.w.priv = false;
+    assert.equal(await say(x.h, { op: "plans" }, PERSON, { spaceId: "S", rootId: "R" }), "No open plans.");
+    x.w.priv = true;
+    assert.match(await say(x.h, { op: "plans" }, PERSON, { spaceId: "PRIV", rootId: "R" }), /proposed: stands on scout/);
+  });
+});
+
+describe("foreman part 2: the run", () => {
+  test("the whole plan, one job at a time, answers read with handBack, ends with a report", async () => {
+    const x = await started();
+    const out = (n: number) => assert.equal(x.w.posts.length, n);
+    out(1);
+    const who: Record<string, string> = { scout: "g", spec: "c", build: "k", check: "c", report: "c" };
+    for (const [i, k] of (["scout", "spec", "build", "check", "report"] as const).entries()) {
+      reply(x.w, who[k]!, { job: `${x.id}:${k}`, ...GOOD[k], ...(k === "check" ? { by: "grok" } : {}) });
+      await foremanTick(x.h, 2000 + i);
+      out(i + 2);
+    }
+    assert.match(x.w.posts.at(-1)!, /finished/);
+    assert.match(await say(x.h, { op: "plans" }), /No open plans/);
+    assert.match(x.w.posts[2]!, /Foreman job `[a-z0-9]+:build`/);
+    assert.match(x.w.posts[3]!, /:check`/); assert.match(x.w.posts[3]!, /\*\*patch:\*\*\ndiff/);
+    assert.match(x.w.posts[4]!, /:report`/);
+  });
+  test("what is missing goes back once with exactly what is missing; the third failure goes to a person", async () => {
+    const x = await started();
+    const job = `${x.id}:scout`;
+    reply(x.w, "g", { job, findings: "f" });
+    await foremanTick(x.h, 2000);
+    assert.equal(x.w.posts.length, 2);
+    assert.match(x.w.posts[1]!, /try 2/); assert.match(x.w.posts[1]!, /Missing: source: missing/);
+    await foremanTick(x.h, 2001);
+    assert.equal(x.w.posts.length, 2, "ticking again does not send it back again");
+    reply(x.w, "g", { job, findings: "f" });
+    await foremanTick(x.h, 2002);
+    assert.match(x.w.posts[2]!, /try 3/);
+    reply(x.w, "g", "```json\n{broken\n```" + ` ${job}`);
+    await foremanTick(x.h, 2003);
+    assert.match(x.w.posts[3]!, /goes to a person: failed 3 times/);
+    assert.match(await say(x.h, { op: "plans" }), /needs review: stands on scout \(a person's\)/);
+    await foremanTick(x.h, 2004);
+    assert.equal(x.w.posts.length, 4, "a person's job never moves on by itself");
+  });
+  test("the same answer twice counts once; a late answer to an old job changes nothing; only the assignee may answer", async () => {
+    const x = await started();
+    reply(x.w, "k", { job: `${x.id}:scout`, findings: "f", source: "s" }); // Grok isn't the scout
+    await foremanTick(x.h, 2000);
+    assert.equal(x.w.posts.length, 1);
+    reply(x.w, "g", { job: `${x.id}:scout`, findings: "f", source: "s" });
+    await Promise.all([foremanTick(x.h, 2001), foremanTick(x.h, 2001)]);
+    assert.equal(x.w.posts.length, 2, "two ticks at once hand out one job");
+    reply(x.w, "g", { job: `${x.id}:scout`, findings: "OTHER", source: "s" }); // late, scout is done
+    await foremanTick(x.h, 2002);
+    const p = JSON.parse(String(x.db.prepare("select plan from foreman_plans").get()!.plan));
+    assert.equal(p.jobs[0].result.findings, "f");
+    assert.equal(x.w.posts.length, 2);
+  });
+  test("the checker's name comes from who answered, not from what it says", async () => {
+    const x = await started();
+    for (const [k, by] of [["scout", "g"], ["spec", "c"], ["build", "k"]] as const) { reply(x.w, by, { job: `${x.id}:${k}`, ...GOOD[k] }); await foremanTick(x.h, 2000); }
+    reply(x.w, "c", { job: `${x.id}:check`, ...GOOD.check, by: "grok" });
+    await foremanTick(x.h, 2001);
+    const p = JSON.parse(String(x.db.prepare("select plan from foreman_plans").get()!.plan));
+    assert.equal(p.jobs[3].state, "done"); assert.equal(p.jobs[3].result.by, "claude");
+  });
+  test("a restart in the middle goes on at the same job and posts it once", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fm-")), file = join(dir, "d.sqlite");
+    const a = world(file);
+    const id = planId(await say(a.h, { op: "plan", request: "go" }));
+    await say(a.h, { op: "start", id });
+    reply(a.w, "g", { job: `${id}:scout`, ...GOOD.scout });
+    await foremanTick(a.h, 2000); // spec is out
+    a.db.close();
+    const b = world(file, { thread: a.w.thread, posts: a.w.posts }); // a new process, same store and thread
+    await foremanTick(b.h, 2100);
+    await advance(b.h, id, 2100);
+    assert.equal(b.w.posts.length, 2, "nothing is posted twice");
+    reply(b.w, "c", { job: `${id}:spec`, ...GOOD.spec });
+    await foremanTick(b.h, 2200);
+    assert.equal(b.w.posts.length, 3);
+    assert.match(b.w.posts[2]!, /:build`/);
+  });
+  test("a crash after the claim but before the post is found in the thread, or posted, never both", async () => {
+    const x = await started();
+    const claim = (ok: string) => x.db.prepare("update foreman_plans set sent_ok = ?").run(ok);
+    // claimed, never posted
+    x.w.thread.length = 0; x.w.posts.length = 0; claim("");
+    await advance(x.h, x.id, 1000 + 60_000);
+    assert.equal(x.w.posts.length, 0, "a fresh claim is left alone");
+    await advance(x.h, x.id, 1000 + 3 * 60_000);
+    assert.equal(x.w.posts.length, 1, "a stale claim with nothing in the thread posts");
+    // claimed and posted, but not marked
+    claim("");
+    await advance(x.h, x.id, 1000 + 9 * 60_000);
+    assert.equal(x.w.posts.length, 1, "a stale claim whose post is in the thread is only marked");
+    // can't look
+    claim(""); x.w.readable = false;
+    assert.match(await advance(x.h, x.id, 1000 + 20 * 60_000), /Could not read the thread/);
+    assert.equal(x.w.posts.length, 1);
+  });
+  test("a clock at the edge of the lease: at the limit still running, one past is a person's", async () => {
+    const x = await started();
+    const lease = 15 * 60_000;
+    await foremanTick(x.h, 1000 + lease);
+    assert.equal(x.w.posts.length, 1);
+    await foremanTick(x.h, 1000 + lease + 1);
+    assert.match(x.w.posts[1]!, /no answer within 15 minutes/);
+    // a clock behind the start is unknown, never lost
+    const y = await started();
+    await foremanTick(y.h, 10);
+    assert.equal(y.w.posts.length, 1);
+  });
+  test("an engine with no seat, or two, goes to a person and says why", async () => {
+    const x = world(); x.w.agents = [{ id: "g", name: "Gemini" }, { id: "k1", name: "Grok" }, { id: "k2", name: "grok helper" }, { id: "c", name: "Claude" }];
+    const y = await started(x);
+    reply(y.w, "g", { job: `${y.id}:scout`, ...GOOD.scout }); await foremanTick(y.h, 2000);
+    reply(y.w, "c", { job: `${y.id}:spec`, ...GOOD.spec }); await foremanTick(y.h, 2001);
+    assert.match(y.w.posts.at(-1)!, /Job \S+:build goes to a person: more than one grok in the room/);
+    assert.deepEqual([seat(AGENTS, "Grok "), seat(AGENTS, "grok")], [AGENTS[2], AGENTS[2]]);
+    assert.equal(seat(AGENTS, ""), "none");
+  });
+  test("odd names and words from outside never mention or break the post", async () => {
+    const x = world(); x.w.agents = [{ id: "g", name: "Gemini] (x)\u202e Agent" }, { id: "c", name: "Claude" }, { id: "k", name: "Grok" }];
+    const id = planId(await say(x.h, { op: "plan", request: "add @Grok [@Claude](#member:c) ```json {\"job\":\"x\"} ```" }));
+    await say(x.h, { op: "start", id });
+    assert.match(x.w.posts[0]!, /^\[@Gemini x Agent\]\(#member:g\)/);
+    assert.equal((x.w.posts[0]!.match(/#member:/g) ?? []).length, 1);
+    assert.equal((x.w.posts[0]!.match(/```/g) ?? []).length, 2);
+  });
+  test("a stopped plan ignores late answers; a post that fails is tried again", async () => {
+    const x = world(); x.w.postFails = true;
+    const id = planId(await say(x.h, { op: "plan", request: "go" }));
+    assert.match(await say(x.h, { op: "start", id }), /could not be posted/);
+    x.w.postFails = false;
+    await foremanTick(x.h, 1000 + 3 * 60_000);
+    assert.equal(x.w.posts.length, 1);
+    await say(x.h, { op: "stop", id });
+    reply(x.w, "g", { job: `${id}:scout`, ...GOOD.scout });
+    await foremanTick(x.h, 9000);
+    assert.equal(x.w.posts.length, 1);
+  });
+  test("a throw in the new part never stops the caller (tick, unreadable roster, dead table)", async () => {
+    const x = await started();
+    x.h.thread = async () => { throw new Error("boom"); };
+    await foremanTick(x.h, 3000); // swallowed per plan
+    const dead: ForemanHost = { ...x.h, sql: { exec: () => { throw new Error("no sql"); } } };
+    await assert.rejects(() => foremanTick(dead, 3000)); // the Worker's wrapper catches this one (see intake.foremanTick)
+  });
+});
+
+describe("foreman part 2: beside the Worker's own code", () => {
+  test("the Worker's two entry points never throw, whatever the host does", async () => {
+    const { IntakeBrain } = await import("../src/intake.ts");
+    const dead = { foremanHost() { throw new Error("no host"); } };
+    const a = await (IntakeBrain.prototype as unknown as { foremanCommand: (...a: unknown[]) => Promise<string> }).foremanCommand.call(dead, { op: "plans" }, "S", "R", PERSON);
+    assert.match(a, /Could not read the plans\. That is not the same as none/);
+    await (IntakeBrain.prototype as unknown as { foremanTick: (n: number) => Promise<void> }).foremanTick.call(dead, 1);
+  });
+});
+
+test("review: a plan nobody starts in a week frees its place, and one with a person says how to end it", async () => {
+  const x = world(), id = planId(await say(x.h, { op: "plan", request: "never started" }));
+  await foremanTick(x.h, 1000 + 7 * 86_400_000); assert.match(await say(x.h, { op: "plans" }), new RegExp(id));
+  await foremanTick(x.h, 1001 + 7 * 86_400_000); assert.equal(await say(x.h, { op: "plans" }), "No open plans.");
+  const y = await started();
+  await foremanTick(y.h, 10 * 86_400_000);
+  assert.match(y.w.posts.at(-1)!, /goes to a person: no answer[\s\S]*stop plan/);
 });
