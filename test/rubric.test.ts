@@ -241,7 +241,7 @@ test("sheetFor: three points share 100; a vague one is named and left off; thirt
 test("seal on approval: stored once; one changed word on a pull request is caught; reorder and a ticked box are not", () => {
   const { sql } = db();
   assert.match(sealOnApproval(sql, "i1", P3, "builder", T0), /sealed: 3 points/);
-  assert.equal(sealOnApproval(sql, "i1", ["something else entirely here"], "builder", T0 + 5), "", "a second event changes nothing");
+  assert.equal(sealOnApproval(sql, "i1", P3, "builder", T0 + 5), "", "a second event changes nothing");
   assert.equal(compareToSeal(sql, "i1", P3).state, "same");
   assert.equal(compareToSeal(sql, "i1", [...P3].reverse()).state, "same");
   const body = `## Acceptance criteria\n${P3.map((p, i) => `- [${i ? " " : "x"}] ${p}`).join("\n")}\n\n## Evidence\n- x`;
@@ -351,3 +351,10 @@ test("answersFrom matches by the point's own text; an unknown id or UNTESTED is 
 });
 
 test("the table statement can run twice", () => { const { sql } = db(); sql.exec(RUBRIC_TABLE); sql.exec(RUBRIC_TABLE); });
+
+test("review: new points approved after a revise are the sealed ones, so the goal did not change", () => {
+  const db = new DatabaseSync(":memory:"), sql: Sql = { exec: (q, ...a) => { const st = db.prepare(q); if (/^\s*SELECT/i.test(q)) return { toArray: () => st.all(...(a as never[])) as Record<string, unknown>[] }; st.run(...(a as never[])); return { toArray: () => [] }; } };
+  const old = ["The list shows 5 rows", "The page returns 200"], neu = ["The list shows 9 rows", "The page returns 200"];
+  sealOnApproval(sql, "r1", old, "builder", 1000); assert.match(sealOnApproval(sql, "r1", neu, "builder", 2000), /sealed: 2 points/);
+  assert.equal(noteOnPull(sql, "r1", neu), ""); assert.match(noteOnPull(sql, "r1", old), /The goal changed/); assert.equal(sql.exec("SELECT sealed_at FROM rubrics").toArray()[0]!.sealed_at, 2000);
+});

@@ -24652,15 +24652,16 @@ export function pointsFromIssue(body: unknown): string[] | null {
   return lines.map((l) => /^\s*(?:[-*]|\d{1,2}[.)])\s+(?:\[[ xX]\]\s*)?(.+)$/.exec(l)?.[1]).filter((x): x is string => !!x).map(norm).filter(Boolean);
 }
 
-/** On approval. Never throws, never stops the approval. Returns a line for the card, or "". The first seal wins; a second event changes nothing. */
+/** On approval. Never throws, never stops the approval. Returns a line for the card, or "". The same points again change nothing. A person who approves new points (after a revise) seals those. */
 export function sealOnApproval(sql: Sql, itemId: string, points: unknown, builder: string, now: number): string {
   try {
     ensure(sql);
-    if (sql.exec("SELECT 1 FROM rubrics WHERE item_id = ?", itemId).toArray().length) return "";
+    const had = sql.exec("SELECT points FROM rubrics WHERE item_id = ?", itemId).toArray()[0];
     const r = sheetFor(points, builder, now);
     if (!r.ok) return `Scoring sheet: not made (${clip(r.errors.join("; "), 160)}). The approval goes on.`;
     const sh = r.sheet;
-    sql.exec("INSERT OR IGNORE INTO rubrics (item_id, state, points, vague, rubric, fingerprint, sealed_at) VALUES (?,?,?,?,?,?,?)", itemId, sh.state, JSON.stringify(sh.points), JSON.stringify(sh.vague), sh.rubric ? JSON.stringify(sh.rubric) : null, sh.sealed?.fingerprint ?? null, sh.sealed?.at ?? null);
+    if (had && String(had.points) === JSON.stringify(sh.points)) return "";
+    sql.exec("INSERT OR REPLACE INTO rubrics (item_id, state, points, vague, rubric, fingerprint, sealed_at) VALUES (?,?,?,?,?,?,?)", itemId, sh.state, JSON.stringify(sh.points), JSON.stringify(sh.vague), sh.rubric ? JSON.stringify(sh.rubric) : null, sh.sealed?.fingerprint ?? null, sh.sealed?.at ?? null);
     const named = sh.vague.length ? ` Too vague to score: ${sh.vague.map((v) => `"${clip(v, 60)}"`).join(", ")}.` : "";
     if (sh.state === "too many") return `Scoring sheet: too many points to score (${sh.points.length}; the limit is ${MAX_ITEMS}). Nothing sealed.`;
     if (sh.state === "nothing to score") return `Scoring sheet: no point is specific enough to score.${named}`;
