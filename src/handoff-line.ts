@@ -308,9 +308,9 @@ export function whoHolds(lines: unknown, file: unknown): HolderResult {
 // ── Part 2: hear a hand-over line in a thread, keep the latest per task, say what a person needs to know ──────────────────
 
 /** One sentence for the briefing, so agents start using the line. */
-export const HANDOFF_RULE = 'To hand over or say you are stuck, post one line alone in the task\'s thread: handoff | task="…" | state=working|ready|blocked|done | link="…" | next="…" | by="…" | file="…" | at="<ISO time>" (blocked adds | question="…" | answerer="…"; every value is a JSON string).';
+export const HANDOFF_RULE = 'To hand over or say you are stuck, post one line alone in the task\'s thread: handoff | task="…" | state=working|ready|blocked|done | link="…" | next="…" | by="…" | file="…" | at="<ISO time>" (blocked adds | question="…" | answerer="…"; every value is a JSON string). If you can name two to four answers, write the question like this and it goes in the next set of questions: Which key? a) the old one b) a new one (suggested: b because the old one runs out). Add "Deadline: <ISO time>Z" or "stops all work" only when that is true.';
 /** The rules version agents are told when this sentence is part of the rules. */
-export const HANDOFF_RULES_VERSION = "r1+h1";
+export const HANDOFF_RULES_VERSION = "r1+h2";
 
 export function ensureHandoffs(sql: AttemptSql): void {
   sql.exec("CREATE TABLE IF NOT EXISTS handoff_lines (task TEXT NOT NULL, space TEXT NOT NULL, line TEXT NOT NULL, state TEXT NOT NULL, file TEXT NOT NULL, by_name TEXT NOT NULL, at_ms INTEGER, private INTEGER NOT NULL DEFAULT 0, seen_at INTEGER NOT NULL, PRIMARY KEY (task, space))");
