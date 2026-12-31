@@ -1,5 +1,5 @@
 // 634D: the Harbor app (Bridge home) — install into the web build, its config, schedule and the data route's CORS.
-import { budgetRows } from "../harbor-app/agents.js";
+import { budgetRows, loadoutLines, partLine, cardLines } from "../harbor-app/agents.js";
 
 test("budgetRows: per-agent weekly budget, bar capped at 100", () => {
   const r = budgetRows({ perAgent: { a: { usd: 1, cap: 4, calls: 3 }, b: { usd: 5, cap: 4, calls: 1 }, c: { usd: 0, cap: 0 } } });
@@ -909,4 +909,30 @@ test("review: quick buttons are drawn again once the people list is in, and a th
   assert.match(js, /await loadMembers\(\);\s*if \(mySeq === viewSeq && cur\) \{ heading\(\); drawChips\(\);/);
   assert.match(js, /lastBridge\(\) \?\? bridgeNow; if \(!b\) return void askBridge\(\)/);
   assert.match(js, /if \(bridgeAsked\) return;/);
+});
+
+test("loadout sheet words: not on record, could not read and a real set stay apart; grey parts say why; a costly one says a person decides", () => {
+  assert.match(loadoutLines({ record: "not-on-record" })[0].text, /^Not on record/);
+  assert.equal(loadoutLines({ record: "not-on-record" }).find((l) => l.label === "Who pays").text, "not on record");
+  assert.match(loadoutLines({ record: "could-not-read" })[0].text, /could not read/);
+  assert.match(loadoutLines(undefined)[0].text, /could not read/);
+  const part = { name: "M", statusText: "Ready", payerText: "an API key" };
+  const set = loadoutLines({ record: "on-record", model: part, harness: null, skills: [], tools: [part], pays: "an API key" });
+  assert.deepEqual(set.map((l) => l.label), ["Model", "Runtime", "Skills", "Tools", "Who pays"]);
+  assert.equal(set[1].text, "not on record");
+  assert.equal(set[2].text, "none");
+  const grey = partLine({ ...part, pickable: false, reason: "needs set-up first" });
+  assert.ok(grey.grey && /Not available: needs set-up first/.test(grey.text));
+  assert.match(partLine({ ...part, pickable: true, needsPerson: true }).text, /A person decides/);
+  assert.equal(partLine({ ...part, pickable: true, needsPerson: false }).grey, false);
+  assert.match(cardLines({ state: "refused", reasons: ["x"] }).join(" "), /Nothing changed/);
+  assert.match(cardLines(null)[0], /Nothing changed/);
+  const lines = cardLines({ state: "needs-person", reasons: ["a", "A person decides."], before: "Now: x", after: "After: y", pays: "Pays: a → b", undo: "To undo: z", note: "Nothing here changes anything yet." });
+  assert.ok(lines.includes("Now: x") && lines.some((l) => /A person decides/.test(l)));
+});
+
+test("the crew tap opens the sheet but falls back to asking when the sheet throws", () => {
+  const js = readFileSync(new URL("../harbor-app/agents.js", import.meta.url), "utf8");
+  assert.match(js, /try \{ setupSheet\(id, name, then\); \} catch \{ then\(\); \}/);
+  assert.doesNotMatch(js, /\.innerHTML\s*=/);
 });

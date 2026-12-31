@@ -1,7 +1,7 @@
 // Runway 29c, part 1: the menu, choices, propose, diffText and undo.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { makeMenu, choices, propose, diffText, undo, looksSecret, type Menu, type LoadSet } from "../src/loadout.ts";
+import { makeMenu, choices, propose, diffText, undo, looksSecret, screen, card, factsFrom, type Menu, type LoadSet } from "../src/loadout.ts";
 
 const base = [
   { kind: "model", id: "m-plan", name: "Plan model", payer: "plan", tested: true },
@@ -176,4 +176,125 @@ test("review: a real model's long name is not a secret; random runs still are", 
     assert.equal(makeMenu([{ kind: "model", id, name: "A model", payer: "plan", tested: true }]).ok, true, id);
   }
   for (const s of ["wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEYabc1", "a1b2c3d4e5".repeat(4), "Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4QUJD"]) assert.equal(looksSecret(s), true, s);
+});
+
+// ── Part 2 ──
+const NOW = Date.UTC(2026, 11, 31, 12);
+// A tested runtime, so its "not checked" state is what greys it (no runtime has a bake-off record yet).
+const withRuntime = (f: ReturnType<typeof facts>, st: string) => ({ ...f, entries: [...(f.entries as object[]).map((e) => ((e as { id: string }).id === "grok" ? { ...e, tested: true } : e))], status: { ...(f.status as object), grok: st } });
+const facts = (over: Record<string, unknown> = {}) => ({
+  ...factsFrom({ routes: [{ task: "lld.answer", model: "@cf/google/gemma-3-12b-it" }], skills: [{ id: "clock-in", name: "clock-in" }], tools: [{ id: "mcp:ok", name: "ok", on: true, notSetUp: false }, { id: "mcp:off", name: "off", on: false, notSetUp: true }], seats: { grok: NOW - 1000, gemini: null }, now: NOW, routerVersion: "router-v3" }),
+  ...over,
+});
+
+test("part 1 fault: a retired skill the set still holds can be taken off", () => {
+  const r = propose({ ...set0, skills: ["old-skill"] }, { agent: "grok", by: person, removeSkills: ["old-skill"] }, menu());
+  assert.ok(r.status === "yes" && r.set.skills.length === 0);
+  assert.equal(propose(set0, { agent: "grok", by: person, removeSkills: ["old-skill"] }, menu()).status, "refused"); // not held, not on menu
+});
+
+test("screen: unknown agent is not on record, never free; unreadable is its own answer", () => {
+  const r = screen(facts({ sets: { lld: { model: "@cf/google/gemma-3-12b-it", harness: null, skills: [], tools: [] }, claude: { model: 5 } } }));
+  assert.ok(r.ok);
+  if (!r.ok) return;
+  const by = Object.fromEntries(r.agents.map((a) => [a.id, a]));
+  assert.equal(by["grok-chief"]!.record, "not-on-record");
+  assert.equal(by["grok-chief"]!.pays, "not on record");
+  assert.equal(by["claude"]!.record, "could-not-read");
+  assert.equal(by["claude"]!.pays, "could not read");
+  assert.equal(by["lld"]!.record, "on-record");
+  assert.match(by["lld"]!.pays, /unknown payer/);
+  assert.ok(!/free/.test(by["lld"]!.pays));
+});
+
+test("screen: runtime is Ready only if it answered lately, at the edge of the limit", () => {
+  const rt = (seats: Record<string, number | null>) => {
+    const r = screen(factsFrom({ routes: [], skills: [], tools: [], seats, now: NOW, routerVersion: "v" }));
+    assert.ok(r.ok);
+    return r.ok ? Object.fromEntries(r.menu.filter((p) => p.kind === "harness").map((p) => [p.id, p.status])) : {};
+  };
+  const week = 7 * 24 * 3_600_000;
+  assert.equal(rt({ grok: NOW - week }).grok, "ready"); // exactly at the limit
+  assert.equal(rt({ grok: NOW - week - 1 }).grok, "not-checked");
+  assert.equal(rt({ grok: NOW + 1 }).grok, "not-checked"); // a clock ahead is not an answer
+  assert.equal(rt({ grok: null }).grok, "not-checked");
+  assert.equal(rt({}).claude, "not-checked");
+});
+
+test("screen: a runtime that is not ready is grey with its reason; a tool that needs set-up too", () => {
+  const r = screen(withRuntime(facts({ status: { "mcp:off": "needs-setup", "mcp:ok": "ready" } }), "not-checked"));
+  assert.ok(r.ok);
+  if (!r.ok) return;
+  const lld = r.agents.find((a) => a.id === "lld")!;
+  const p = (id: string) => lld.parts.find((x) => x.id === id)!;
+  assert.equal(p("grok").pickable, false);
+  assert.match(p("grok").reason ?? "", /not been checked/);
+  assert.equal(p("mcp:off").pickable, false);
+  assert.match(p("mcp:off").reason ?? "", /set-up/);
+  assert.equal(p("mcp:ok").pickable, true);
+  assert.equal(p("mcp:ok").needsPerson, true); // can't say it is read-only: a person decides
+  assert.equal(p("skill:clock-in").pickable, true);
+  assert.equal(p("@cf/google/gemma-3-12b-it").pickable, false); // no bake-off record
+});
+
+test("screen: junk input says could not read, never throws; one odd part is left out of facts, not the screen", () => {
+  for (const bad of [null, undefined, 5, "x", [], {}, { entries: 5 }, { entries: [], agents: 5 }]) assert.equal(screen(bad).ok, false, JSON.stringify(bad));
+  const f = factsFrom({ routes: [{ task: "lld.answer", model: "sk-abcdefghijklmnopqrstuvwx" }], skills: [{ id: "a b", name: "x" }, { id: "é", name: "y" }, { id: "ok", name: "ok\u0000" }, { id: "fine", name: "日本語 skill" }], tools: [], seats: {}, now: NOW, routerVersion: "v" });
+  assert.ok(f.leftOut >= 3);
+  const r = screen(f);
+  assert.ok(r.ok);
+  assert.ok(!JSON.stringify(r).includes("sk-abc"));
+  assert.ok(r.ok && r.menu.some((p) => p.name === "日本語 skill"));
+  const empty = screen({ entries: [], agents: [], status: {}, sets: {} });
+  assert.ok(empty.ok && empty.agents.length === 0);
+});
+
+test("screen: a name or why with a secret never reaches the page", () => {
+  const r = screen(facts({ agents: [{ id: "lld", name: "token=abcdefgh", why: "Bearer abcdefgh12345" }] }));
+  assert.ok(r.ok);
+  assert.ok(!JSON.stringify(r).match(/abcdefgh/));
+});
+
+test("card: before, after, pays, undo; a costly choice always says a person decides; nothing is applied", () => {
+  const f = facts({ status: { "mcp:ok": "ready" } });
+  const c = card(f, "lld", { addTools: ["mcp:ok"] });
+  assert.equal(c.state, "needs-person");
+  assert.ok(c.reasons.includes("A person decides."));
+  assert.match(c.before, /^Now:/);
+  assert.match(c.after, /^After:.*ok/);
+  assert.match(c.pays, /^Pays:/);
+  assert.match(c.undo, /To undo/);
+  assert.match(c.note, /Nothing here changes anything yet/);
+  const safe = card(f, "lld", { addSkills: ["skill:clock-in"] });
+  assert.equal(safe.state, "card");
+  assert.ok(!/free/.test(safe.pays.split("→")[0]!)); // before is an unknown payer
+  const before = JSON.stringify(f);
+  card(f, "lld", { addSkills: ["skill:clock-in"] });
+  assert.equal(JSON.stringify(f), before, "facts are never changed");
+});
+
+test("card: refusals keep their own words (unknown agent, no record, not checked, odd input, two at once)", () => {
+  const f = withRuntime(facts({ status: { "mcp:ok": "ready" } }), "not-checked");
+  assert.match(card(f, "nobody", { addSkills: ["skill:clock-in"] }).reasons[0]!, /not on record/);
+  assert.match(card(f, "grok-chief", { addSkills: ["skill:clock-in"] }).reasons[0]!, /not on record/);
+  assert.match(card(f, "lld", { harness: "grok" }).reasons[0]!, /not been checked/);
+  assert.equal(card(withRuntime(facts(), "ready"), "lld", { harness: "grok" }).state, "needs-person"); // ready: offered, but an unknown payer means a person decides
+  assert.match(card(facts(), "lld", { harness: "grok" }).reasons[0]!, /bake-off/);
+  assert.match(card(f, "lld", { addSkills: ["skill:clock-in"], removeSkills: ["SKILL:clock-in"] }).reasons[0]!, /added and removed/);
+  assert.match(card(f, "lld", { addSkills: ["sk-abcdefghijklmnopqrstuvwx"] }).reasons[0]!, /not on the menu/);
+  assert.ok(!JSON.stringify(card(f, "lld", { addSkills: ["sk-abcdefghijklmnopqrstuvwx"] })).includes("sk-abc"));
+  assert.match(card(f, "lld", { agent: "claude", by: { kind: "agent", id: "lld" }, addSkills: ["skill:clock-in"] }).reasons[0] ?? "", /.*/); // the page's own "by" wins: a tap is a person
+  for (const bad of [null, 5, [], {}, "x"]) assert.equal(card(f, "lld", bad).state, "refused");
+  for (const a of [null, undefined, "", "   ", 5]) assert.equal(card(f, a, { addSkills: ["skill:clock-in"] }).state, "refused");
+  assert.equal(card(null, "lld", {}).state, "refused");
+  assert.equal(card({ ...f, sets: { lld: { model: 5 } } }, "lld", { addSkills: ["skill:clock-in"] }).reasons[0], "could not read this agent's set");
+});
+
+test("card: an agent name with odd characters is only matched, never echoed", () => {
+  const f = facts();
+  const c = card(f, "ghp_abcdefghijklmnopqrstuvwxyz0123", { addSkills: ["skill:clock-in"] });
+  assert.equal(c.state, "refused");
+  assert.ok(!JSON.stringify(c).includes("ghp_"));
+  assert.equal(card(f, "LLD", { addSkills: ["skill:clock-in"] }).state, "card"); // case does not matter
+  assert.equal(card(f, "__proto__", { addSkills: ["skill:clock-in"] }).state, "refused");
 });

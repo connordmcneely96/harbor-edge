@@ -6795,6 +6795,13 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const names = this.privateSpaceNames();
     return spaceStep({ sql: this.ctx.storage.sql, now: Date.now, spaces: async () => ((await this.harbor("GET", "/v1/spaces")) as { spaces: { id: string; name: string; kind: string; members?: unknown; memberIds?: unknown }[] }).spaces.map((s) => { const m = Array.isArray(s.members) ? s.members : s.memberIds; return { id: s.id, name: s.name, private: s.kind === "direct" || names.includes(squash(s.name)), members: Array.isArray(m) ? m.map((x) => (typeof x === "string" ? x : (x as { id?: string; memberId?: string } | null)?.memberId ?? (x as { id?: string } | null)?.id ?? "")).filter(Boolean) : null }; }) }, req);
   }
+
+  /** Runway 29c: when each seat last posted (a runtime "answered lately"). null = never, undefined = could not read. Read-only. */
+  async seatPosts(): Promise<Record<string, number | null | undefined>> {
+    const out: Record<string, number | null | undefined> = {};
+    for (const id of SEATS) out[id] = await this.seatRecord(id).then((r) => r.post?.at ?? null, () => undefined);
+    return out;
+  }
 }
 const receiptBusy = new Set<string>();
 

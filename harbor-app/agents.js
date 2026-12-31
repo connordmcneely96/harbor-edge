@@ -169,6 +169,29 @@ export function usageRows(usage) {
   }));
 }
 
+/** Runway 29c, part 2: words for the loadout sheet. Three answers stay apart: not on record, could not read, and a real set. */
+export function loadoutLines(a) {
+  if (!a || typeof a !== "object") return [{ label: "Set", text: "Harbor could not read this agent's set.", tone: "blocked" }];
+  const paid = (p) => (p.payerText === "unknown payer" ? "who pays is not on record" : `paid by ${p.payerText}`);
+  const one = (p) => (p ? `${p.name} (${p.statusText.toLowerCase()}, ${paid(p)})` : "not on record");
+  const many = (l) => (Array.isArray(l) && l.length ? l.map(one).join("; ") : "none");
+  if (a.record === "could-not-read") return [{ label: "Set", text: "Harbor could not read this agent's set. That is not the same as none.", tone: "blocked" }, { label: "Who pays", text: "could not read", tone: "blocked" }];
+  if (a.record !== "on-record") return [{ label: "Set", text: "Not on record. Harbor does not know what this agent runs on.", tone: "" }, { label: "Who pays", text: "not on record", tone: "" }];
+  return [{ label: "Model", text: one(a.model), tone: "" }, { label: "Runtime", text: one(a.harness), tone: "" }, { label: "Skills", text: many(a.skills), tone: "" }, { label: "Tools", text: many(a.tools), tone: "" }, { label: "Who pays", text: a.pays === "unknown payer" ? "not on record" : String(a.pays), tone: "" }];
+}
+/** A part's row on the sheet: grey with its reason, or tappable. A costly one always says a person decides. */
+export function partLine(p) {
+  const base = `${p.name}: ${p.statusText}, paid by ${p.payerText}`;
+  if (!p.pickable) return { text: `${base}. Not available: ${p.reason ?? "not allowed"}.`, grey: true };
+  return { text: p.needsPerson ? `${base}. A person decides.` : base, grey: false };
+}
+/** A card's words. Never says it was applied. */
+export function cardLines(c) {
+  if (!c || typeof c !== "object" || !Array.isArray(c.reasons)) return ["Harbor could not read the answer. Nothing changed."];
+  if (c.state === "refused") return [`Not offered: ${String(c.reasons[0] ?? "no reason given")}.`, "Nothing changed."];
+  return [c.before, c.after, c.pays, ...(c.state === "needs-person" ? [`${c.reasons.join(". ")}`] : []), c.undo, String(c.note ?? "Nothing changes by itself.")].filter(Boolean);
+}
+
 export function createAgents({ api, apex, $, sheet, ask }) {
   let data = null, budget = null, open = false, timer = 0, busy = false, shown = null; // shown: the run in the sheet
   const send = async (path, body) => {
@@ -224,6 +247,47 @@ export function createAgents({ api, apex, $, sheet, ask }) {
     sheet.open(place(r), box, { closed: () => { shown = null; } });
   }
 
+  // The set-up sheet (runway 29c, part 2). Read-only: it shows a card and applies nothing. Every failure here stays on the sheet.
+  async function getLoadout(query = "") {
+    const get = () => fetch(`${api}/api/v1/loadout${query}`, { credentials: "include", headers: { accept: "application/json" } });
+    let r = await get(); if (r.status === 401 && apex && (await mintSession(apex))) r = await get();
+    if (!r.ok) throw new Error("no answer"); return r.json();
+  }
+  function setupSheet(id, name, then) {
+    const box = el("div", "run loadout"), body = el("div", "loadout-body"), cardBox = el("div", "loadout-card"); cardBox.setAttribute("role", "status");
+    const ask = el("button", "btn-ghost loadout-ask", `Ask ${name} something`); ask.type = "button"; ask.addEventListener("click", then);
+    box.append(ask, body, cardBox, el("p", "hint", "Nothing here changes anything yet. A tap on a part shows a card; a person applies it somewhere else."));
+    body.append(el("p", "hint", "Reading…"));
+    sheet.open(`${name}: set-up`, box, {});
+    (async () => {
+      let j; try { j = await getLoadout(); } catch { body.replaceChildren(el("p", "hint", "Harbor could not read this. That is not the same as nothing set up.")); return; }
+      if (!j?.ok) { body.replaceChildren(el("p", "hint", "Harbor could not read this. That is not the same as nothing set up.")); return; }
+      const a = j.agents?.find((x) => x.id === id), kids = [];
+      for (const l of loadoutLines(a)) { const row = el("p", l.tone ? `hint ${l.tone}` : ""); row.append(el("b", "", `${l.label}: `), document.createTextNode(l.text)); kids.push(row); }
+      if (a?.why) kids.push(el("p", "hint", `Why it runs here: ${a.why}`));
+      if (a?.record === "on-record" && Array.isArray(a.parts)) {
+        for (const [kind, title] of [["model", "Models"], ["harness", "Runtimes"], ["skill", "Skills"], ["tool", "Tools"]]) {
+          const mine = a.parts.filter((p) => p.kind === kind); if (!mine.length) continue;
+          const d = el("details", "run-log"); d.append(el("summary", "", `${title} (${mine.length})`));
+          for (const p of mine) {
+            const l = partLine(p), b = el("button", `btn-ghost loadout-part${l.grey ? " grey" : ""}`, l.text); b.type = "button";
+            if (l.grey) b.setAttribute("aria-disabled", "true");
+            else b.addEventListener("click", async () => {
+              const q = `?agent=${encodeURIComponent(id)}&${kind === "model" || kind === "harness" ? kind : kind === "skill" ? "addSkills" : "addTools"}=${encodeURIComponent(p.id)}`;
+              cardBox.replaceChildren(el("p", "hint", "Reading…"));
+              try { const c = await getLoadout(q); cardBox.replaceChildren(el("h3", "", "Card"), ...cardLines(c?.card).map((t) => el("p", "", t))); } catch { cardBox.replaceChildren(el("p", "hint", "Harbor could not build the card. Nothing changed.")); }
+            });
+            d.append(b);
+          }
+          kids.push(d);
+        }
+        if (j.toolsRead === false) kids.push(el("p", "hint blocked", "Harbor could not read the tool list. That is not the same as no tools."));
+      }
+      body.replaceChildren(...kids);
+    })().catch(() => body.replaceChildren(el("p", "hint", "Harbor could not read this.")));
+  }
+  const openSetup = (id, name, then) => { try { setupSheet(id, name, then); } catch { then(); } }; // if this part throws, the old tap still works
+
   function drawPlan(p) {
     let wrap = $("agents-plan-wrap");
     if (!wrap) {
@@ -278,7 +342,7 @@ export function createAgents({ api, apex, $, sheet, ask }) {
       ...rest.map((r) => line("", { tag: STATE[r.state][0], tagClass: STATE[r.state][1], name: title(r), meta: [`Claude, ${place(r)}`, r.took ? `took ${r.took}` : "", `${span(Date.now() - r.updatedAt)} ago`], run: () => detail(r) })),
       ...d.held.map((h) => line("", { tag: "Handed over", tagClass: "open", name: h.title, meta: [`${h.engine[0].toUpperCase()}${h.engine.slice(1)}, ${place(h)}`, "works on its own side"], href: h.link })));
     $("agents-after-wrap").hidden = !after.children.length;
-    crew.replaceChildren(...d.crew.map((a) => line("", { tag: CREW[a.state][0], tagClass: CREW[a.state][1], name: NAME[a.id] ?? a.names[0], meta: [a.line, a.reach], run: () => ask(a.names[0]) })));
+    crew.replaceChildren(...d.crew.map((a) => line("", { tag: CREW[a.state][0], tagClass: CREW[a.state][1], name: NAME[a.id] ?? a.names[0], meta: [a.line, a.reach], run: () => openSetup(a.id, NAME[a.id] ?? a.names[0], () => ask(a.names[0])) })), line("", { tag: "Own", tagClass: "closed", name: "LLD Agent", meta: ["Harbor's own answers", "Set-up"], run: () => openSetup("lld", "LLD Agent", () => ask("LLD Agent")) }));
     tries.replaceChildren(...d.tries.map((t) => line("", { tag: TRY[t.outcome]?.[0] ?? t.outcome, tagClass: TRY[t.outcome]?.[1] ?? "", name: t.title ?? `#${t.issue}`, meta: [`${t.agent[0].toUpperCase()}${t.agent.slice(1)}, #${t.issue}`, t.outcome === "worked" ? "" : t.why, `${span(Date.now() - t.at)} ago`] })));
     $("agents-tries-wrap").hidden = !d.tries.length;
     const rows = budgetRows(budget);
