@@ -104,6 +104,7 @@ import { redText, whyRed, type Job, type Why } from "./red";
 import { answeredText, fixComment, strayed, lookFirst, notesProblem, type FixNote } from "./fix";
 import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
 import { ensureHealth, KEEP_MS as HEALTH_KEEP_MS, lookDue, ROLLBACK_PATH, ROWS_MAX, verdict, type Hit } from "./health";
+import { logFor, noteOf, recordPullFiles, recordRun } from "./work-log";
 import { crewOf, heldBy, newestRuns, pullFor, runOf, sayComment, sayProblem, type GhComment, type GhIssue, type Run } from "./live";
 import { HUB_LABEL, HUB_READ_ERROR, HUB_RECHECK_MS, apiBillingOn, buildHubLines, decideBilling, heartbeatDue, answerComment, hubCapabilities, hubIssue, hubProgress, needsYou, hubRepos, isAdmin, pickRepo, type HubInvocation, type HubLine, type HubRowInput, type HubSeatInput } from "./hub";
 import {
@@ -3650,7 +3651,9 @@ export class IntakeBrain extends DurableObject<Env> {
           const c = comments.find((x) => x.user?.login === "claude[bot]" && x.issue_url?.endsWith(`/issues/${r.number}`) && Date.parse(x.created_at ?? "") === r.startedAt);
           if (r.state === "done" && c && builderVerdict([c])?.state === "blocked") r.state = "blocked";
           const priv = hidden(repo, r.number);
-          runs.push({ ...r, ...(priv ? { steps: [] } : {}), title: priv ? null : titles.get(`${repo}#${r.number}`) ?? null, pull: pullFor(r.number, pulls), open: issues.find((i) => i.number === r.number)?.state === "open" });
+          try { recordRun(this.ctx.storage.sql, { ...r, agent: "claude", note: noteOf(c?.body) }, now); } catch { /* the log never stops the screen */ } // runway 63
+          runs.push({ ...r, log: logFor(this.ctx.storage.sql, repo, r.number, undefined, now), // the reader's Space is not known here: a private log stays hidden
+             ...(priv ? { steps: [] } : {}), title: priv ? null : titles.get(`${repo}#${r.number}`) ?? null, pull: pullFor(r.number, pulls), open: issues.find((i) => i.number === r.number)?.state === "open" });
         }
       } catch (err) {
         console.error(JSON.stringify({ msg: "agents screen can't read a repo", repo, error: String(err).slice(0, 200) }));
@@ -4247,6 +4250,7 @@ export class IntakeBrain extends DurableObject<Env> {
         files.push(...got);
         if (got.length < 100) break;
       }
+      recordPullFiles(this.ctx.storage.sql, repo, pr, files, Date.now()); // runway 63: never throws
       await checkRules({ gh: (m, p, b) => this.gh(m, p, b), get: (k) => this.ctx.storage.get(k), put: (k, v) => this.ctx.storage.put(k, v), priorTries: (r, n, p) => { try { return Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM attempts WHERE repo = ? AND issue = ? AND key != ?", r.toLowerCase(), n, `pr:${r.toLowerCase()}#${p}`).toArray()[0]?.n ?? 0); } catch { return 0; } } }, repo, pr, files).catch((err) => console.error(JSON.stringify({ msg: "loop rules failed", error: String(err).slice(0, 200) }))); // runway 130: report only
       const cut = files.length >= 3000, list = guardFindings(files), hit = list.length > 0 || cut; // GitHub lists at most 3000 files
       if (hit) await this.gh("POST", `/repos/${repo}/issues/${pr.number}/labels`, { labels: [GUARD_LABEL] });

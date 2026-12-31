@@ -6578,6 +6578,7 @@ import { redText, whyRed, type Job, type Why } from "./red";
 import { answeredText, fixComment, strayed, lookFirst, notesProblem, type FixNote } from "./fix";
 import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
 import { ensureHealth, KEEP_MS as HEALTH_KEEP_MS, lookDue, ROLLBACK_PATH, ROWS_MAX, verdict, type Hit } from "./health";
+import { logFor, noteOf, recordPullFiles, recordRun } from "./work-log";
 import { crewOf, heldBy, newestRuns, pullFor, runOf, sayComment, sayProblem, type GhComment, type GhIssue, type Run } from "./live";
 import { HUB_LABEL, HUB_READ_ERROR, HUB_RECHECK_MS, apiBillingOn, buildHubLines, decideBilling, heartbeatDue, answerComment, hubCapabilities, hubIssue, hubProgress, needsYou, hubRepos, isAdmin, pickRepo, type HubInvocation, type HubLine, type HubRowInput, type HubSeatInput } from "./hub";
 import {
@@ -10124,7 +10125,9 @@ export class IntakeBrain extends DurableObject<Env> {
           const c = comments.find((x) => x.user?.login === "claude[bot]" && x.issue_url?.endsWith(`/issues/${r.number}`) && Date.parse(x.created_at ?? "") === r.startedAt);
           if (r.state === "done" && c && builderVerdict([c])?.state === "blocked") r.state = "blocked";
           const priv = hidden(repo, r.number);
-          runs.push({ ...r, ...(priv ? { steps: [] } : {}), title: priv ? null : titles.get(`${repo}#${r.number}`) ?? null, pull: pullFor(r.number, pulls), open: issues.find((i) => i.number === r.number)?.state === "open" });
+          try { recordRun(this.ctx.storage.sql, { ...r, agent: "claude", note: noteOf(c?.body) }, now); } catch { /* the log never stops the screen */ } // runway 63
+          runs.push({ ...r, log: logFor(this.ctx.storage.sql, repo, r.number, undefined, now), // the reader's Space is not known here: a private log stays hidden
+             ...(priv ? { steps: [] } : {}), title: priv ? null : titles.get(`${repo}#${r.number}`) ?? null, pull: pullFor(r.number, pulls), open: issues.find((i) => i.number === r.number)?.state === "open" });
         }
       } catch (err) {
         console.error(JSON.stringify({ msg: "agents screen can't read a repo", repo, error: String(err).slice(0, 200) }));
@@ -10721,6 +10724,7 @@ export class IntakeBrain extends DurableObject<Env> {
         files.push(...got);
         if (got.length < 100) break;
       }
+      recordPullFiles(this.ctx.storage.sql, repo, pr, files, Date.now()); // runway 63: never throws
       await checkRules({ gh: (m, p, b) => this.gh(m, p, b), get: (k) => this.ctx.storage.get(k), put: (k, v) => this.ctx.storage.put(k, v), priorTries: (r, n, p) => { try { return Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM attempts WHERE repo = ? AND issue = ? AND key != ?", r.toLowerCase(), n, `pr:${r.toLowerCase()}#${p}`).toArray()[0]?.n ?? 0); } catch { return 0; } } }, repo, pr, files).catch((err) => console.error(JSON.stringify({ msg: "loop rules failed", error: String(err).slice(0, 200) }))); // runway 130: report only
       const cut = files.length >= 3000, list = guardFindings(files), hit = list.length > 0 || cut; // GitHub lists at most 3000 files
       if (hit) await this.gh("POST", `/repos/${repo}/issues/${pr.number}/labels`, { labels: [GUARD_LABEL] });
@@ -13980,7 +13984,7 @@ import { AGENT_RECORDS, looksLikeKey, type AgentRecord } from "./agent-records";
 
 export interface Step { done: boolean; text: string }
 export type RunState = "working" | "quiet" | "done" | "failed" | "blocked";
-export interface Run { repo: string; number: number; state: RunState; steps: Step[]; took: string | null; run: string | null; startedAt: number; updatedAt: number; title: string | null; link: string; pull: number | null; open: boolean }
+export interface Run { repo: string; number: number; state: RunState; steps: Step[]; took: string | null; run: string | null; startedAt: number; updatedAt: number; title: string | null; link: string; pull: number | null; open: boolean; log?: string }
 
 /** The one GitHub account the builder writes from. The repo is public, so a look-alike name must not count. */
 const BUILDER = "claude[bot]";
@@ -26372,7 +26376,7 @@ HARBOR_EOF
 cat > src/work-log.ts <<'HARBOR_EOF'
 // Work log (runway 63, part 1, #330): what each agent planned and did on a task.
 // Pure code plus SQL on the store passed in. Nothing calls it yet; part 2 wires it in.
-import { KEEP_MS, privateTask, scrub, type AttemptSql } from "./attempts";
+import { KEEP_MS, agentOfPull, closedIssues, privateTask, scrub, type AttemptSql } from "./attempts";
 
 export const WORK_KINDS = ["plan", "command", "file", "reason", "result"] as const;
 export type WorkKind = (typeof WORK_KINDS)[number];
@@ -26662,6 +26666,67 @@ export function logText(log: WorkLog | null | undefined, readerInSpace?: LogRead
     if (left) lines.push(left + (left === 1 ? " more step left out." : " more steps left out."));
     return lines.join("\n");
   } catch { return "could not read"; }
+}
+
+// ---- Part 2: what Harbor already sees goes in; nothing here asks an agent for more. Every function below swallows its own errors. ----
+
+export interface RunSeen {
+  repo: string; number: number; agent: string; startedAt: number; updatedAt: number;
+  state: "working" | "quiet" | "done" | "failed" | "blocked";
+  steps: { done: boolean; text: string }[]; took?: string | null; note?: string | null;
+}
+const RESULT: Record<string, string> = { done: "finished", failed: "stopped with an error", blocked: "stopped with a question", quiet: "stopped reporting" };
+
+/** The builder's hand-in note: its first sentence-like lines that are not part of the checklist or a heading. Null when there is none. */
+export function noteOf(body: unknown): string | null {
+  if (typeof body !== "string") return null;
+  let fenced = false;
+  const lines: string[] = [];
+  for (const l of body.split(/\r?\n/)) {
+    if (/^\s*```/.test(l)) { fenced = !fenced; continue; }
+    const t = l.trim();
+    if (fenced || !t || /^[-*] \[[ xX]\]/.test(t) || /^(\*\*Claude |#|---|\|)/.test(t)) continue;
+    lines.push(t);
+    if (lines.join(" ").length >= TEXT_MAX) break;
+  }
+  return lines.length ? lines.join(" ") : null;
+}
+
+/** One run: its checklist (plan), its result, and its hand-in note. The same run seen again adds nothing; a later run on the task goes after it. */
+export function recordRun(sql: AttemptSql, r: RunSeen, now = Date.now()): number {
+  try {
+    if (!r || !Number.isSafeInteger(r.number) || !validTime(r.startedAt)) return 0;
+    const task = r.repo + "#" + r.number, id = "run:" + r.startedAt;
+    let added = 0;
+    const put = (key: string, time: number, kind: WorkKind, text: string) => {
+      if (recordStep(sql, { key, task, agent: r.agent, time, kind, text }, now)) added++;
+    };
+    (r.steps ?? []).slice(0, LOG_MAX).forEach((s, i) => put(id + ":plan:" + i, r.startedAt + i, "plan", s.text));
+    if (RESULT[r.state] && validTime(r.updatedAt)) {
+      put(id + ":result", r.updatedAt, "result", RESULT[r.state] + (r.state === "done" && r.took ? " in " + r.took : ""));
+      if (r.note) put(id + ":note", r.updatedAt, "reason", r.note);
+    }
+    return added;
+  } catch { return 0; }
+}
+
+/** Files a pull request changes, as one step on the task the pull request closes (or its branch names). */
+export function recordPullFiles(sql: AttemptSql, repo: string, pr: { number: number; body?: string | null; head?: { ref?: string; sha?: string } },
+  files: { filename?: string }[], now = Date.now()): boolean {
+  try {
+    const n = closedIssues(pr.body)[0] ?? Number(/^claude\/issue-(\d+)-/.exec(pr.head?.ref ?? "")?.[1]);
+    const sha = pr.head?.sha;
+    if (!Number.isSafeInteger(n) || n < 1 || !sha || !Array.isArray(files) || !files.length) return false;
+    const names = files.map((f) => String(f?.filename ?? "")).filter(Boolean);
+    const shown = names.slice(0, 8).join(", ") + (names.length > 8 ? " and " + (names.length - 8) + " more" : "");
+    return recordStep(sql, { key: "files:" + sha, task: repo + "#" + n, agent: agentOfPull(pr.head?.ref), kind: "file",
+      text: names.length + (names.length === 1 ? " file changed: " : " files changed: ") + shown }, now);
+  } catch { return false; }
+}
+
+/** The text of one task's log for one reader. No reader given, or a private task of another Space: no words of it. */
+export function logFor(sql: AttemptSql, repo: string, issue: number, reader?: LogReader, now = Date.now()): string {
+  try { return logText(readLogFor(sql, repo + "#" + issue, now), reader); } catch { return "could not read"; }
 }
 HARBOR_EOF
 

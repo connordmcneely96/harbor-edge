@@ -50,3 +50,13 @@ export default { async test() {
   assert.equal(check({ who: "Grok", method: "POST", path: "//V1/spaces/s/messages", body: '{"body":"x"}' }).ok, true);
   assert.equal(check({ who: "Grok", method: "POST", path: "/v1/spaces/s/MERGE", body: "{}" }).ok, false);
 } };`));
+
+test("the work log's text step and writer behave in Cloudflare's own runtime", () => inWorkerd(`import assert from "node:assert/strict";
+import { logText, recordStep } from "./src/work-log.ts";
+export default { async test() {
+  const none = { exec() { throw new Error("store down"); } };
+  assert.equal(recordStep(none, { key: "k", task: "o/r#1", agent: "claude", kind: "plan", text: "x" }), false);
+  assert.equal(logText({ status: "unreadable", task: "", private: false, spaces: [], steps: [], leftOut: 0 }), "could not read");
+  const log = { status: "ok", task: "o/r#1", private: false, spaces: [], leftOut: 0, steps: [{ task: "o/r#1", agent: "claude", time: Date.UTC(2026, 11, 30), kind: "plan", text: "<img src=x> @everyone", private: false }] };
+  assert.doesNotMatch(logText(log), /[<>@]/);
+} };`));
