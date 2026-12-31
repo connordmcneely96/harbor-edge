@@ -47,7 +47,8 @@
  * that trains on prompts. Each agent has a weekly spend cap (AGENT_WEEKLY_USD).
  */
 import { RULES_VERSION, brief, briefText, clock, ensureBriefing, holding, notesSince, seenAt, shiftOf, waitingFor, type Agent as ClockAgent, type Answer as ClockAnswer, type Briefing, type Change, type Task as BriefTask } from "./briefing";
-import { AGENT_RECORDS, answersTo } from "./agent-records";
+import { AGENT_RECORDS, SEATED_RECORDS, answersTo } from "./agent-records";
+import { dailyUnplanned, noteAgentSeen, scanUnplanned } from "./roster-guard"; // runway 135, part 2
 import { check as seatCheck, SEAT_GATE, watchCall, watchLine } from "./seat-rights";
 import { BACKUP_RUN, backupLine, isLate, type BackupDrill } from "./backups";
 import { LABEL as GUARD_LABEL, comment as guardComment, findings as guardFindings, type PullFile as GuardFile } from "./guard";
@@ -2369,6 +2370,7 @@ export class IntakeBrain extends DurableObject<Env> {
     try {
       if (!reply?.messageId || !reply.spaceId || !reply.threadRootId || !reply.authorId || typeof reply.body !== "string") return "";
       await this.hearHandoffLine(reply); // runway 204 part 2: never throws, never holds the tape up
+      await this.noteAgentSpoke(reply); // runway 135 part 2: never throws
       const key = `tape:${reply.messageId}`;
       const held = this as unknown as { tapeHeld?: Set<string> };
       held.tapeHeld ??= new Set<string>();
@@ -3685,6 +3687,7 @@ export class IntakeBrain extends DurableObject<Env> {
       else if (Number(r.until) <= now && !Number(r.told)) { this.ctx.storage.sql.exec("UPDATE snoozes SET told = 1 WHERE member = ? AND item = ?", m, id); due.set(m, [...(due.get(m) ?? []), waiting.get(id)!]); }
     }
     await this.deliverFollowups(now); // runway 105: dated follow-ups
+    await this.unplannedDaily(now); // runway 135 part 2: never throws
     const subs = await this.pushSubs();
     for (const [m, titles] of due) await this.pushTo(backAlert(titles, home), subs.filter((s) => s.memberId === m)).catch(() => null);
     await this.eveningRoundup(home, now).catch((err) => console.error(JSON.stringify({ msg: "round-up failed", error: String(err).slice(0, 200) })));
@@ -3742,7 +3745,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const tries = (() => { try { return this.ctx.storage.sql.exec("SELECT repo, issue, agent, at, outcome, why FROM attempts ORDER BY at DESC, rowid DESC LIMIT 12").toArray(); } catch { return []; } })();
     const data = {
       at: new Date(now).toISOString(), paused: paused ? { by: paused.by, at: paused.at } : null, blind,
-      runs: list, held, crew: crewOf(list, held, seats), usage: usageWeek(this.ctx.storage.sql, now), trust: await this.trustForScreen(),
+      runs: list, held, crew: crewOf(list, held, seats), usage: usageWeek(this.ctx.storage.sql, now), trust: await this.trustForScreen(), notOnPlan: scanUnplanned(this.ctx.storage.sql, SEATED_RECORDS, now),
       tries: tries.map((t) => ({ repo: String(t.repo), issue: Number(t.issue), agent: String(t.agent), at: Number(t.at), outcome: String(t.outcome), why: String(t.why), title: hidden(String(t.repo), Number(t.issue)) ? null : [...titles].find(([k]) => k.toLowerCase() === `${t.repo}#${t.issue}`)?.[1] ?? null })),
     };
     if (!blind.length) this.liveCache = { at: now, data };
@@ -6333,6 +6336,27 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   private async crossCheck(space: string, root: string, repo: string, pr: number, head: string, item: Record<string, unknown>): Promise<void> {
     if (await this.paused()) return;
     await crossCheckGreen(this.crossIO(), { repo, pr, head, space, root, issue: item.issue == null ? null : Number(item.issue), issueRepo: item.issue_repo == null ? null : String(item.issue_repo) });
+  }
+  /** Runway 135, part 2: remember an agent's first message in a shared Space. Private Spaces and people are never recorded. Never throws. */
+  private async noteAgentSpoke(r: { authorId: string; spaceId: string }): Promise<void> {
+    try {
+      const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; name?: string; displayName?: string; kind?: string; ownerId?: string; agentKind?: string }[] };
+      const a = members.find((m) => m.id === r.authorId);
+      if (!a || !(a.kind === "agent" || a.ownerId || a.agentKind) || r.authorId === (await this.me())) return;
+      if (await this.isPrivateSpace(r.spaceId).catch(() => true)) return; // can't tell: treat as private
+      noteAgentSeen(this.ctx.storage.sql, a.displayName ?? a.name, await this.spaceName(r.spaceId), Date.now());
+    } catch { /* naming an agent never stops a message */ }
+  }
+
+  /** Runway 135, part 2: once a day, name an agent nobody planned in #team. Names it; stops nobody. Never throws. */
+  private async unplannedDaily(now: number): Promise<void> {
+    try {
+      if (!this.env.AGENT_KEY || !this.env.AGENT_ORG || (await this.paused())) return;
+      await dailyUnplanned({
+        store: this.ctx.storage as never, sql: this.ctx.storage.sql, records: SEATED_RECORDS, now, day: centralDay(now),
+        post: async (text) => { const space = await this.digestSpace(); await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: text, actingMode: "direct" }); },
+      });
+    } catch (err) { console.error(JSON.stringify({ msg: "unplanned check failed", error: String(err).slice(0, 200) })); }
   }
 }
 const receiptBusy = new Set<string>();

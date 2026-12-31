@@ -7692,7 +7692,8 @@ cat > src/intake.ts <<'HARBOR_EOF'
  * that trains on prompts. Each agent has a weekly spend cap (AGENT_WEEKLY_USD).
  */
 import { RULES_VERSION, brief, briefText, clock, ensureBriefing, holding, notesSince, seenAt, shiftOf, waitingFor, type Agent as ClockAgent, type Answer as ClockAnswer, type Briefing, type Change, type Task as BriefTask } from "./briefing";
-import { AGENT_RECORDS, answersTo } from "./agent-records";
+import { AGENT_RECORDS, SEATED_RECORDS, answersTo } from "./agent-records";
+import { dailyUnplanned, noteAgentSeen, scanUnplanned } from "./roster-guard"; // runway 135, part 2
 import { check as seatCheck, SEAT_GATE, watchCall, watchLine } from "./seat-rights";
 import { BACKUP_RUN, backupLine, isLate, type BackupDrill } from "./backups";
 import { LABEL as GUARD_LABEL, comment as guardComment, findings as guardFindings, type PullFile as GuardFile } from "./guard";
@@ -10014,6 +10015,7 @@ export class IntakeBrain extends DurableObject<Env> {
     try {
       if (!reply?.messageId || !reply.spaceId || !reply.threadRootId || !reply.authorId || typeof reply.body !== "string") return "";
       await this.hearHandoffLine(reply); // runway 204 part 2: never throws, never holds the tape up
+      await this.noteAgentSpoke(reply); // runway 135 part 2: never throws
       const key = `tape:${reply.messageId}`;
       const held = this as unknown as { tapeHeld?: Set<string> };
       held.tapeHeld ??= new Set<string>();
@@ -11330,6 +11332,7 @@ export class IntakeBrain extends DurableObject<Env> {
       else if (Number(r.until) <= now && !Number(r.told)) { this.ctx.storage.sql.exec("UPDATE snoozes SET told = 1 WHERE member = ? AND item = ?", m, id); due.set(m, [...(due.get(m) ?? []), waiting.get(id)!]); }
     }
     await this.deliverFollowups(now); // runway 105: dated follow-ups
+    await this.unplannedDaily(now); // runway 135 part 2: never throws
     const subs = await this.pushSubs();
     for (const [m, titles] of due) await this.pushTo(backAlert(titles, home), subs.filter((s) => s.memberId === m)).catch(() => null);
     await this.eveningRoundup(home, now).catch((err) => console.error(JSON.stringify({ msg: "round-up failed", error: String(err).slice(0, 200) })));
@@ -11387,7 +11390,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const tries = (() => { try { return this.ctx.storage.sql.exec("SELECT repo, issue, agent, at, outcome, why FROM attempts ORDER BY at DESC, rowid DESC LIMIT 12").toArray(); } catch { return []; } })();
     const data = {
       at: new Date(now).toISOString(), paused: paused ? { by: paused.by, at: paused.at } : null, blind,
-      runs: list, held, crew: crewOf(list, held, seats), usage: usageWeek(this.ctx.storage.sql, now), trust: await this.trustForScreen(),
+      runs: list, held, crew: crewOf(list, held, seats), usage: usageWeek(this.ctx.storage.sql, now), trust: await this.trustForScreen(), notOnPlan: scanUnplanned(this.ctx.storage.sql, SEATED_RECORDS, now),
       tries: tries.map((t) => ({ repo: String(t.repo), issue: Number(t.issue), agent: String(t.agent), at: Number(t.at), outcome: String(t.outcome), why: String(t.why), title: hidden(String(t.repo), Number(t.issue)) ? null : [...titles].find(([k]) => k.toLowerCase() === `${t.repo}#${t.issue}`)?.[1] ?? null })),
     };
     if (!blind.length) this.liveCache = { at: now, data };
@@ -13978,6 +13981,27 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   private async crossCheck(space: string, root: string, repo: string, pr: number, head: string, item: Record<string, unknown>): Promise<void> {
     if (await this.paused()) return;
     await crossCheckGreen(this.crossIO(), { repo, pr, head, space, root, issue: item.issue == null ? null : Number(item.issue), issueRepo: item.issue_repo == null ? null : String(item.issue_repo) });
+  }
+  /** Runway 135, part 2: remember an agent's first message in a shared Space. Private Spaces and people are never recorded. Never throws. */
+  private async noteAgentSpoke(r: { authorId: string; spaceId: string }): Promise<void> {
+    try {
+      const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; name?: string; displayName?: string; kind?: string; ownerId?: string; agentKind?: string }[] };
+      const a = members.find((m) => m.id === r.authorId);
+      if (!a || !(a.kind === "agent" || a.ownerId || a.agentKind) || r.authorId === (await this.me())) return;
+      if (await this.isPrivateSpace(r.spaceId).catch(() => true)) return; // can't tell: treat as private
+      noteAgentSeen(this.ctx.storage.sql, a.displayName ?? a.name, await this.spaceName(r.spaceId), Date.now());
+    } catch { /* naming an agent never stops a message */ }
+  }
+
+  /** Runway 135, part 2: once a day, name an agent nobody planned in #team. Names it; stops nobody. Never throws. */
+  private async unplannedDaily(now: number): Promise<void> {
+    try {
+      if (!this.env.AGENT_KEY || !this.env.AGENT_ORG || (await this.paused())) return;
+      await dailyUnplanned({
+        store: this.ctx.storage as never, sql: this.ctx.storage.sql, records: SEATED_RECORDS, now, day: centralDay(now),
+        post: async (text) => { const space = await this.digestSpace(); await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: text, actingMode: "direct" }); },
+      });
+    } catch (err) { console.error(JSON.stringify({ msg: "unplanned check failed", error: String(err).slice(0, 200) })); }
   }
 }
 const receiptBusy = new Set<string>();
@@ -19549,7 +19573,7 @@ cat > src/roster-guard.ts <<'HARBOR_EOF'
 /**
  * Roster guard (runway 135, part 1): a task goes only to an agent on the plan, in a role it holds.
  *
- * Pure rules: no network, no model, no clock. Nothing in Harbor calls this yet (part 2 connects it).
+ * Pure rules: no network, no model, no clock. Part 2 (bottom of this file) connects `unplanned` to what really happened.
  * Answers are never merged: "refused" carries one plain reason, and "could not read" is not "none".
  */
 
@@ -19557,7 +19581,8 @@ export const ROLES = ["planner", "builder", "checker", "scout", "reporter"] as c
 export type Role = (typeof ROLES)[number];
 
 export interface RosterEntry { id: string; role: string; engine: string; maxOpen: number }
-export interface Agent { id: string; role: Role; engine: string; maxOpen: number }
+/** role / maxOpen are null when the records do not say: "not on record" is an answer, never a guess. */
+export interface Agent { id: string; role: Role | null; engine: string; maxOpen: number | null }
 export interface Roster { readonly agents: ReadonlyMap<string, Agent> }
 
 /** A task as the guard needs it. For a checker task, builtBy is who built the work: null = nobody, undefined = not on record. */
@@ -19570,7 +19595,8 @@ export interface Seen { agentId: string; where: string; at: number }
 /** Same agent however it is written: case, spaces, look-alike unseen characters (zero-width, BOM, soft hyphen) and width forms. */
 export function normId(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
-  const s = raw.normalize("NFKC").replace(/[\p{Cf}\p{Cc}]/gu, "").replace(/\s+/gu, " ").trim().toLowerCase();
+  // whitespace first: a tab or newline between words is a space, not an unseen character to delete (part 2 fix)
+  const s = raw.normalize("NFKC").replace(/\s+/gu, " ").replace(/[\p{Cf}\p{Cc}]/gu, "").replace(/\s+/gu, " ").trim().toLowerCase();
   return s === "" ? null : s;
 }
 
@@ -19597,7 +19623,7 @@ export function makeRoster(entries: unknown): MadeRoster {
 
 export type Take =
   | { ok: true; agentId: string }
-  | { ok: false; reason: "not on the roster" | "wrong role" | "full" | "it would check its own work" | "task already held" | "cannot tell who built it" | "unreadable request" };
+  | { ok: false; reason: "not on the roster" | "wrong role" | "full" | "it would check its own work" | "task already held" | "cannot tell who built it" | "role or limit not on record" | "unreadable request" };
 
 /** Yes, or no with one reason. `open` is every task held now, by anyone. */
 export function mayTake(roster: Roster, agentId: unknown, task: Task, open: readonly Held[]): Take {
@@ -19606,6 +19632,7 @@ export function mayTake(roster: Roster, agentId: unknown, task: Task, open: read
   if (id === null || taskId === null || !Array.isArray(open)) return { ok: false, reason: "unreadable request" };
   const agent = roster.agents.get(id);
   if (!agent) return { ok: false, reason: "not on the roster" };
+  if (agent.role === null || agent.maxOpen === null) return { ok: false, reason: "role or limit not on record" };
   if (agent.role !== task.role) return { ok: false, reason: "wrong role" };
   if (task.role === "checker") {
     if (task.builtBy === undefined) return { ok: false, reason: "cannot tell who built it" };
@@ -19649,6 +19676,146 @@ export function unplanned(roster: Roster, seen: readonly Seen[]): { found: Unpla
     if (!cur || (at !== null && (cur.firstAt === null || at < cur.firstAt))) first.set(id, { agentId: id, firstWhere: s.where, firstAt: at });
   }
   return { found: [...first.values()], unreadable };
+}
+
+// ── Part 2: who really acted, and the daily naming ────────────────────────────────────────────────────────────────────
+
+export const WEEK_MS = 7 * 86_400_000;
+export interface SqlLike { exec(query: string, ...bindings: unknown[]): { toArray(): Record<string, unknown>[] } }
+/** The records this file needs; AgentRecord (src/agent-records.ts) fits. */
+export interface RecordLike { id: string; names: string[]; engine: string; work: string[] | null }
+
+/** Kinds of work (docs/delegation.md) that mean one role. A kind not listed here is not guessed. */
+const ROLE_OF_WORK: Record<string, Role> = { code: "builder", check: "checker", scout: "scout", research: "scout", digest: "reporter", spec: "planner" };
+
+const wholeWord = (name: string, text: string): boolean => {
+  const n = normId(name), t = normId(text);
+  return n !== null && t !== null && new RegExp(`(?<![\\p{L}\\p{N}])${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}])`, "u").test(t);
+};
+/** The record's id when the name is its id or answers to one of its names (whole word); else the name itself, cleaned. */
+export function resolveAgent(records: readonly RecordLike[], raw: unknown): string | null {
+  const id = normId(raw);
+  if (id === null) return null;
+  for (const r of records) if (normId(r.id) === id || r.names.some((n) => wholeWord(n, id))) return normId(r.id);
+  return id;
+}
+
+/** The roster of agents Harbor knows (the connection records). Role comes from the kinds of work only when they all mean one role; the limit is not in the records, so it is null. */
+export function rosterFromRecords(records: unknown): MadeRoster {
+  if (!Array.isArray(records)) return { ok: false, reason: "the agent records are not a list" };
+  if (records.length === 0) return { ok: false, reason: "the agent records are empty" };
+  const agents = new Map<string, Agent>();
+  for (const [i, r] of (records as Partial<RecordLike>[]).entries()) {
+    const id = normId(r?.id);
+    if (id === null) return { ok: false, reason: `record ${i + 1} has no readable id` };
+    if (agents.has(id)) return { ok: false, reason: `${id} is on the records twice` };
+    const roles = new Set((Array.isArray(r.work) ? r.work : []).map((w) => ROLE_OF_WORK[w]));
+    const role = roles.size === 1 && !roles.has(undefined as never) ? [...roles][0]! : null;
+    agents.set(id, { id, role, engine: typeof r.engine === "string" ? r.engine : "", maxOpen: null });
+  }
+  return { ok: true, roster: { agents } };
+}
+
+/** One plain line for a person or a thread: no mentions, markup, links or line breaks, short. */
+export function safeName(raw: unknown, max = 40): string {
+  const t = String(raw ?? "").normalize("NFKC").replace(/[\p{Cf}\p{Cc}]/gu, " ").replace(/[@#\[\]<>`*_~|\\:/]/g, "").replace(/\s+/g, " ").trim();
+  return t.length > max ? `${t.slice(0, max - 1).trimEnd()}…` : t;
+}
+
+export interface Scan {
+  /** "could not read" = the roster or every source failed; "ok" with an empty list = nothing found. */
+  state: "ok" | "could not read";
+  reason?: string;
+  found: Unplanned[];
+  /** Sources that could not be read this time (a partial answer, never "nothing"). */
+  sourcesFailed: string[];
+  unreadable: number;
+}
+
+const tableThere = (sql: SqlLike, t: string): boolean => sql.exec("SELECT 1 AS n FROM sqlite_master WHERE type = 'table' AND name = ?", t).toArray().length > 0;
+
+/**
+ * Who acted in the last seven days: builds (attempts), hand-overs (handoff_lines) and agent messages (seen_agents).
+ * Private work is left out entirely. A table that was never made is "nothing found"; one that fails to read is a failed source.
+ */
+export function actedLastWeek(sql: SqlLike, records: readonly RecordLike[], now: number): { seen: Seen[]; sourcesFailed: string[] } {
+  const seen: Seen[] = [], sourcesFailed: string[] = [], from = now - WEEK_MS;
+  const source = (name: string, table: string, query: string, make: (r: Record<string, unknown>) => Seen | null, ...b: unknown[]) => {
+    try {
+      if (!tableThere(sql, table)) return;
+      for (const r of sql.exec(query, ...b).toArray()) { const s = make(r); if (s) seen.push(s); }
+    } catch { sourcesFailed.push(name); }
+  };
+  const num = (v: unknown) => (typeof v === "number" ? v : Number(v));
+  source("builds", "attempts", "SELECT repo, issue, agent, at FROM attempts WHERE at >= ? AND at <= ?",
+    (r) => (privateBuild(sql, String(r.repo), num(r.issue)) ? null : { agentId: String(r.agent), where: `a build of ${safeName(r.repo, 60)} #${num(r.issue)}`, at: num(r.at) }), from, now);
+  source("hand-overs", "handoff_lines", "SELECT task, by_name, seen_at FROM handoff_lines WHERE private = 0 AND seen_at >= ? AND seen_at <= ?",
+    (r) => ({ agentId: String(r.by_name), where: `a hand-over of ${safeName(r.task, 60)}`, at: num(r.seen_at) }), from, now);
+  source("messages", "seen_agents", "SELECT agent, place, at FROM seen_agents WHERE at >= ? AND at <= ?",
+    (r) => ({ agentId: String(r.agent), where: `a message in ${safeName(r.place, 60)}`, at: num(r.at) }), from, now);
+  return { seen: seen.map((s) => ({ ...s, agentId: resolveAgent(records, s.agentId) ?? "" })), sourcesFailed };
+}
+function privateBuild(sql: SqlLike, repo: string, issue: number): boolean {
+  try { return sql.exec("SELECT 1 AS n FROM items WHERE issue = ? AND issue_repo = ? AND origin_space IS NOT NULL LIMIT 1", issue, repo).toArray().length > 0; }
+  catch { return true; } // can't tell: treat as private
+}
+
+/** The whole look: roster from the records, sources from the database, strangers named. Never throws. */
+export function scanUnplanned(sql: SqlLike, records: unknown, now: number): Scan {
+  try {
+    const made = rosterFromRecords(records);
+    if (!made.ok) return { state: "could not read", reason: made.reason, found: [], sourcesFailed: [], unreadable: 0 };
+    if (!Number.isFinite(now)) return { state: "could not read", reason: "the clock is not readable", found: [], sourcesFailed: [], unreadable: 0 };
+    const { seen, sourcesFailed } = actedLastWeek(sql, records as RecordLike[], now);
+    if (sourcesFailed.length === 3) return { state: "could not read", reason: "no record of work could be read", found: [], sourcesFailed, unreadable: 0 };
+    const out = unplanned(made.roster, seen);
+    return { state: "ok", found: out.found.map((f) => ({ ...f, agentId: safeName(f.agentId) || "(unreadable name)", firstWhere: safeName(f.firstWhere, 90) })), sourcesFailed, unreadable: out.unreadable };
+  } catch (e) {
+    return { state: "could not read", reason: safeName(String(e), 80), found: [], sourcesFailed: [], unreadable: 0 };
+  }
+}
+
+export interface Store { get(key: string): Promise<unknown>; put(key: string, value: unknown): Promise<void> }
+const chains = new WeakMap<object, Promise<unknown>>();
+
+/**
+ * Once a day: say each unknown agent once, ever, in #team. The day and the name are marked before the post, so two events at once
+ * or a restart in the middle say it once; a failed post takes the name back so the next day tries again. Returns the names said.
+ */
+export function dailyUnplanned(d: { store: Store; sql: SqlLike; records: unknown; now: number; day: string; post: (text: string) => Promise<void> }): Promise<string[]> {
+  const run = (chains.get(d.store) ?? Promise.resolve()).then(async () => {
+    if ((await d.store.get("unplanned:day")) === d.day) return [];
+    const scan = scanUnplanned(d.sql, d.records, d.now);
+    if (scan.state !== "ok") { await d.store.put("unplanned:last", { day: d.day, state: scan.state, reason: scan.reason ?? "" }); return []; } // try again at the next tick
+    await d.store.put("unplanned:day", d.day);
+    const said = new Set(Array.isArray(await d.store.get("unplanned:said")) ? ((await d.store.get("unplanned:said")) as string[]) : []);
+    const fresh = scan.found.filter((f) => !said.has(f.agentId));
+    if (!fresh.length) return [];
+    await d.store.put("unplanned:said", [...said, ...fresh.map((f) => f.agentId)].slice(-500));
+    try {
+      await d.post(`👀 An agent nobody planned: ${fresh.map((f) => `**${f.agentId}** (first seen: ${f.firstWhere})`).join("; ")}. It is not on the roster. I only name it; I stop nobody.`);
+    } catch {
+      await d.store.put("unplanned:said", [...said].slice(-500));
+      return [];
+    }
+    return fresh.map((f) => f.agentId);
+  });
+  chains.set(d.store, run.catch(() => undefined));
+  return run;
+}
+
+/** Remember that an agent spoke in a shared Space (first time only; private Spaces are never passed in). Never throws; true when a row was added. */
+export function noteAgentSeen(sql: SqlLike, agentName: unknown, place: unknown, at: number): boolean {
+  try {
+    const agent = safeName(agentName, 60), where = safeName(place, 60);
+    if (!agent || !where || !Number.isFinite(at)) return false;
+    sql.exec("CREATE TABLE IF NOT EXISTS seen_agents (agent TEXT NOT NULL, place TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (agent, place))");
+    sql.exec("DELETE FROM seen_agents WHERE at < ?", at - 2 * WEEK_MS);
+    const had = sql.exec("SELECT 1 AS n FROM seen_agents WHERE agent = ? AND place = ?", agent, where).toArray().length;
+    if (had) return false;
+    sql.exec("INSERT OR IGNORE INTO seen_agents (agent, place, at) VALUES (?,?,?)", agent, where, at);
+    return true;
+  } catch { return false; }
 }
 HARBOR_EOF
 
