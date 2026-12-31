@@ -2736,9 +2736,9 @@ export function whoHolds(lines: unknown, file: unknown): HolderResult {
 // ── Part 2: hear a hand-over line in a thread, keep the latest per task, say what a person needs to know ──────────────────
 
 /** One sentence for the briefing, so agents start using the line. */
-export const HANDOFF_RULE = 'To hand over or say you are stuck, post one line alone in the task\'s thread: handoff | task="…" | state=working|ready|blocked|done | link="…" | next="…" | by="…" | file="…" | at="<ISO time>" (blocked adds | question="…" | answerer="…"; every value is a JSON string).';
+export const HANDOFF_RULE = 'To hand over or say you are stuck, post one line alone in the task\'s thread: handoff | task="…" | state=working|ready|blocked|done | link="…" | next="…" | by="…" | file="…" | at="<ISO time>" (blocked adds | question="…" | answerer="…"; every value is a JSON string). If you can name two to four answers, write the question like this and it goes in the next set of questions: Which key? a) the old one b) a new one (suggested: b because the old one runs out). Add "Deadline: <ISO time>Z" or "stops all work" only when that is true.';
 /** The rules version agents are told when this sentence is part of the rules. */
-export const HANDOFF_RULES_VERSION = "r1+h1";
+export const HANDOFF_RULES_VERSION = "r1+h2";
 
 export function ensureHandoffs(sql: AttemptSql): void {
   sql.exec("CREATE TABLE IF NOT EXISTS handoff_lines (task TEXT NOT NULL, space TEXT NOT NULL, line TEXT NOT NULL, state TEXT NOT NULL, file TEXT NOT NULL, by_name TEXT NOT NULL, at_ms INTEGER, private INTEGER NOT NULL DEFAULT 0, seen_at INTEGER NOT NULL, PRIMARY KEY (task, space))");
@@ -5671,6 +5671,11 @@ export function command(body: string, selfName = ""): "pause" | "resume" | "stat
   return text === "pause" || text === "resume" || text === "status" ? text : null;
 }
 
+/** "@LLD Agent waiting" (runway 134, part 2): why each waiting build waits. Only reads, so an agent may ask too. */
+export function waitingCommand(body: string, selfName = ""): boolean {
+  return /^(?:why )?waiting[.!?]?$/i.test(withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "));
+}
+
 /** "@LLD Agent target 1a2b3c4d…9f8e7d harbor-edge" → a repo command. IDs keep their "…". */
 /** Run one command per ID, in order, and answer with one line each. */
 async function eachId(ids: string[], run: (id: string) => Promise<string>): Promise<string> {
@@ -5679,7 +5684,7 @@ async function eachId(ids: string[], run: (id: string) => Promise<string>): Prom
   return out.join("\n");
 }
 
-export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "decisions" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | { kind: "reassign"; taskId: string; engine: "gemini" | "claude" | "grok" } | { kind: "miss"; text: string } | { kind: "misses" } | { kind: "clockin" } | { kind: "followup"; op: "check" | "list" | "cancel"; text: string } | { kind: "scoreboard" } | { kind: "explain"; id: string } | null {
+export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "decisions" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | { kind: "reassign"; taskId: string; engine: "gemini" | "claude" | "grok" } | { kind: "miss"; text: string } | { kind: "misses" } | { kind: "lessons" } | { kind: "fleet" } | { kind: "clockin" } | { kind: "followup"; op: "check" | "list" | "cancel"; text: string } | { kind: "scoreboard" } | { kind: "explain"; id: string } | null {
   let text = withoutSelf(body, selfName);
   // Drop "harbor"/"please" only as whole words, so a repo named "harbor-edge" survives.
   text = text.replace(/`/g, " ").trim().replace(/^(?:(?:harbor|please)\s+)+/i, "").replace(/\s+please$/i, "").trim().replace(/\s+/g, " ");
@@ -5690,12 +5695,14 @@ export function repoCommand(body: string, selfName = ""): { kind: "target"; id: 
   if (t) return { kind: "trace", id: t[1]! };
   if (/^(?:clock in|briefing)[.!?]?$/i.test(text)) return { kind: "clockin" }; // runway 264
   if (/^misses[.!?]?$/i.test(text)) return { kind: "misses" }; // runway 77
+  if (/^lessons[.!?]?$/i.test(text)) return { kind: "lessons" }; // runway 206
   const fu = text.match(/^check back\s+(.+)$/i);
   if (fu) return { kind: "followup", op: "check", text: fu[1]! }; // runway 105
   if (/^follow-?ups[.!?]?$/i.test(text)) return { kind: "followup", op: "list", text: "" };
   const fc = text.match(/^cancel follow-?up\s+#?(\d+)[.!?]?$/i);
   if (fc) return { kind: "followup", op: "cancel", text: fc[1]! };
   if (/^scoreboard[.!?]?$/i.test(text)) return { kind: "scoreboard" }; // runway 57, part 2
+  if (/^(?:check fleet|fleet check)[.!?]?$/i.test(text)) return { kind: "fleet" }; // runway 173, part 2
   const ex = text.match(/^explain\s+(H-[A-Z0-9]{6}|(?:[\w.-]+\/[\w.-]+)?#\d+|(?:url|idea|yt|x):\S+?)[.!?]?$/i); // an ID, never "explain this"
   if (ex) return { kind: "explain", id: ex[1]! }; // runway 103
   const ms = text.match(/^miss\s*:\s*(.+)$/i);
@@ -6068,8 +6075,10 @@ export class AgentBrain extends DurableObject<Env> {
           rc.kind === "repos" ? await intake.reposLine()
           : rc.kind === "clockin" ? (this.agents.has(inv.trigger.authorId) ? await intake.briefingText({ id: inv.trigger.authorId, name: who }) : "The briefing is for agents. Your list is on the Bridge.")
           : rc.kind === "followup" ? await intake.followupCommand(rc.op, rc.text, spaceId, threadRootId, { id: inv.trigger.authorId, name: who, agent: this.agents.has(inv.trigger.authorId), admin: !!this.env.HARBOR_ADMINS && this.mayResume(inv.trigger.authorId, who) })
+          : rc.kind === "lessons" ? intake.lessonsLine()
           : rc.kind === "scoreboard" ? await intake.scoreboard()
-          : rc.kind === "explain" ? await intake.explain(rc.id, inv.conversation?.spaceId ?? null)
+          : rc.kind === "fleet" ? await this.fleetReply(intake.fleetCheck.bind(intake))
+          : rc.kind === "explain" ? await intake.explain(rc.id, inv.conversation?.spaceId ?? null, true)
           : rc.kind === "miss" || rc.kind === "misses" ? await intake.missCommand(rc.kind, rc.kind === "miss" ? rc.text : "", spaceId, threadRootId)
           : rc.kind === "decisions" ? renderDecisions(await intake.decisions(spaceId))
           : rc.kind === "trace" ? await intake.trace(rc.id)
@@ -6083,6 +6092,7 @@ export class AgentBrain extends DurableObject<Env> {
       }
       const ea = everyappCommand(inv.trigger.body, selfName);
       if (ea) return void (await say(ea));
+      if (waitingCommand(inv.trigger.body, selfName)) return void (await say((await intake.waitingNow()).text));
       const cmd = command(inv.trigger.body, selfName);
       if (cmd) {
         await this.loadNames();
@@ -6342,6 +6352,12 @@ export class AgentBrain extends DurableObject<Env> {
   private async self(): Promise<Member> {
     if (!this.me) this.me = ((await this.harbor("GET", "/v1/me")) as { member: Member }).member;
     return this.me;
+  }
+
+  /** Runway 173: read-only. An unread members list is passed on as null ("could not read"); a throw never stops the message. */
+  private async fleetReply(ask: (members: string[] | null) => Promise<string>): Promise<string> {
+    const members = await (this.harbor("GET", "/v1/members") as Promise<{ members?: Member[] }>).then((r) => Array.isArray(r?.members) ? r.members.filter((m) => m.ownerId || m.agentKind || m.kind === "agent").map((m) => String(m.displayName ?? "")) : null, () => null);
+    return Promise.resolve().then(() => ask(members)).catch(() => "Fleet check: could not read the agent records.");
   }
 
   private async loadNames(): Promise<void> {
@@ -7340,6 +7356,178 @@ export function errorBurst(events: unknown, now: number, limit: number): BurstOu
 
   return { status: "ok", count, limit, badTimeCount, mostCommon, alarm };
 }
+
+// ── Part 2 (#501): the half-hourly watch. The Worker passes `WatchIO`; everything else is decided here. ──────────────────
+
+export interface WatchAlert { level: "high" | "normal"; fyi?: true; title: string; body: string }
+export interface WatchIO {
+  /** One name for this watch, so two at once on the same storage run one after the other. */
+  id: string;
+  get(key: string): Promise<unknown>;
+  put(key: string, value: unknown): Promise<void>;
+  paused(): Promise<boolean>;
+  /** Latest webhook time: a number, null = none on record. Throws = could not read. */
+  lastHook(): number | null;
+  /** Times of app requests that failed (status 500+) at or after `since`. Throws = could not read. */
+  errorRows(since: number): { at: number; status: number }[];
+  /** When this version went live, or null when unknown. */
+  deployedAt(): number | null;
+  alert(a: WatchAlert): Promise<unknown>;
+}
+
+interface WatchedRule extends SilenceRuleInput {
+  key: string;
+  /** A pause stops it, so while paused it is never late. */
+  stoppable: boolean;
+}
+const HOOK = "GitHub webhook";
+export const WATCHED: readonly WatchedRule[] = [
+  { key: "intake", name: "daily intake", intervalMs: DAY_MS, graceMs: 6 * HOUR_MS, stoppable: true },
+  { key: "standup", name: "morning standup", intervalMs: DAY_MS, graceMs: 6 * HOUR_MS, stoppable: true },
+  { key: "numbers", name: "Sunday numbers", intervalMs: 7 * DAY_MS, graceMs: DAY_MS, stoppable: true },
+  // The monthly backup has its own alert (35 days, backupLate): it is not watched here.
+  { key: "hook", name: HOOK, intervalMs: 2 * DAY_MS, stoppable: false },
+];
+export const BURST_LIMIT = 5;
+export const FIRST_DAY_MS = DAY_MS;
+/** Right after a deploy the health check (src/health.ts) speaks for failed requests, so this one waits: one fault, one alarm. */
+export const DEPLOY_QUIET_MS = 20 * MINUTE_MS;
+
+/** A time that is there, absent (null: not on record) or unreadable (the word "bad"). */
+type Read = number | null | "bad";
+
+async function readTimes(io: WatchIO, now: number): Promise<Record<string, Read>> {
+  const out: Record<string, Read> = {};
+  const safe = async (key: string, f: () => Promise<Read> | Read) => { try { out[key] = await f(); } catch { out[key] = "bad"; } };
+  await safe("intake", async () => {
+    const v = (await io.get("lastRun")) as { at?: unknown; log?: unknown } | undefined;
+    if (v === undefined || v === null) return null;
+    if (typeof v !== "object" || typeof v.at !== "string") return "bad";
+    if (Array.isArray(v.log) && typeof v.log[0] === "string" && v.log[0].startsWith("skipped")) return null; // a paused day is not a run
+    const t = Date.parse(v.at);
+    return Number.isFinite(t) ? t : "bad";
+  });
+  await safe("standup", async () => {
+    const v = (await io.get("standup:last")) as { sent?: unknown; at?: unknown } | undefined;
+    if (v === undefined || v === null) return null;
+    if (typeof v !== "object" || Array.isArray(v)) return "bad";
+    if (v.sent !== true) return null; // claimed, not said
+    return typeof v.at === "number" && Number.isFinite(v.at) ? v.at : "bad";
+  });
+  await safe("numbers", async () => {
+    // The week's name is stored, not its time: the time is when the watch first saw that week named.
+    const week = await io.get("quality:week");
+    if (week === undefined || week === null) return null;
+    if (typeof week !== "string" || !week) return "bad";
+    const seen = (await io.get("silence:numbers")) as { week?: unknown; at?: unknown } | undefined;
+    if (seen && seen.week === week && typeof seen.at === "number" && Number.isFinite(seen.at)) return seen.at;
+    await io.put("silence:numbers", { week, at: now });
+    return now;
+  });
+  await safe("hook", () => io.lastHook());
+  return out;
+}
+
+const busy = new Set<string>();
+
+export interface WatchOutcome { ran: boolean; why?: string; alarms: SilenceAlarm[]; burst: BurstOutput | null }
+
+/** Run the silence checks once. Never throws. Alarms are marked in storage before they are said, so a restart cannot say one twice. */
+export async function silenceWatch(io: WatchIO, now: number): Promise<WatchOutcome> {
+  if (busy.has(io.id)) return { ran: false, why: "another watch is running", alarms: [], burst: null };
+  busy.add(io.id);
+  try {
+    return await silenceWatchOnce(io, now);
+  } catch (err) {
+    return { ran: false, why: `failed: ${String(err).slice(0, 100)}`, alarms: [], burst: null };
+  } finally {
+    busy.delete(io.id);
+  }
+}
+
+async function silenceWatchOnce(io: WatchIO, now: number): Promise<WatchOutcome> {
+  const prev = ((await io.get("silence:state")) ?? {}) as SilenceState;
+  const prevState = prev && typeof prev === "object" && !Array.isArray(prev) ? prev : {};
+  const paused = await io.paused();
+  let pausedAt = (await io.get("silence:pausedAt")) as number | undefined;
+  if (paused) { pausedAt = now; await io.put("silence:pausedAt", now); }
+
+  // The first day this watch exists rings nothing. Later deploys do not reset it: Harbor is deployed most days, so a day of
+  // quiet after each one would mean it never rings.
+  let since = (await io.get("silence:since")) as number | undefined;
+  if (typeof since !== "number" || !Number.isFinite(since)) { since = now; await io.put("silence:since", since); }
+  const dep = io.deployedAt();
+  const settling = now < since + FIRST_DAY_MS;
+  const burstQuiet = settling || (dep !== null && Number.isFinite(dep) && now >= dep && now < dep + DEPLOY_QUIET_MS);
+
+  const times = await readTimes(io, now);
+  const watched = WATCHED.filter((r) => !(paused && r.stoppable));
+  const unreadable = watched.filter((r) => times[r.key] === "bad").map((r) => r.name);
+  const rules = watched.filter((r) => times[r.key] !== "bad").map(({ key: _k, stoppable: _s, ...rule }) => rule);
+  const events: SilenceEvent[] = [];
+  for (const r of watched) {
+    const t = times[r.key];
+    if (typeof t === "number") events.push({ name: r.name, time: t });
+    // A pause stopped it: the clock starts again from the last time the watch saw the pause.
+    if (r.stoppable && typeof pausedAt === "number" && pausedAt <= now && !paused) events.push({ name: r.name, time: pausedAt });
+  }
+  const out = check(rules, events, now, prevState);
+  const alarms = settling ? [] : out.alarms;
+  if (out.status === "ok" && !settling) {
+    await io.put("silence:state", { ...prevState, ...out.state });
+    if (!paused && pausedAt !== undefined) await io.put("silence:pausedAt", undefined);
+  }
+
+  // Error rows health already keeps.
+  let burst: BurstOutput | null = null;
+  let burstBad = false;
+  try {
+    const rows = io.errorRows(now - BURST_WINDOW_MS);
+    burst = errorBurst(rows.map((r) => ({ name: "error", level: "error", error: `HTTP ${r.status}`, time: r.at })), now, BURST_LIMIT);
+    if (burst.alarm && !burstQuiet) {
+      const newest = Math.max(...rows.map((r) => r.at));
+      const told = (await io.get("silence:burst")) as number | undefined;
+      if (typeof told === "number" && told >= newest) burst = { ...burst, alarm: null }; // this burst was already said
+      else await io.put("silence:burst", newest);
+    } else if (burstQuiet) burst = { ...burst, alarm: null };
+  } catch { burstBad = true; }
+
+  await io.put("silence:last", {
+    at: now,
+    paused,
+    settling,
+    results: out.results.map((r) => ({ name: r.name, status: r.status })),
+    unreadable,
+    burst: burstBad ? "could not read" : burst?.status ?? "could not read",
+  } satisfies LastWatch);
+
+  for (const a of alarms) {
+    await io.alert(a.kind === "recovered"
+      ? { level: "normal", fyi: true, title: `${a.rule} is back`, body: "It ran again." }
+      : a.rule === HOOK ? { level: "normal", title: "No word from GitHub for two days", body: "Normal if nobody worked in that time. If somebody did, Harbor's GitHub webhook has stopped: look at its last deliveries on GitHub." }
+      : { level: "high", title: a.message.charAt(0).toUpperCase() + a.message.slice(1), body: a.kind === "reminder" ? "Still not seen after another day. Ask @LLD Agent status." : "It should have run and has not. Ask @LLD Agent status." }).catch(() => undefined);
+  }
+  if (burst?.alarm) await io.alert({ level: "high", title: "Harbor is failing requests", body: `${burst.alarm.count} failed in 10 minutes (${burst.alarm.mostCommon}).` }).catch(() => undefined);
+  return { ran: true, alarms, burst };
+}
+
+interface LastWatch { at: number; paused: boolean; settling: boolean; results: { name: string; status: RuleStatus }[]; unreadable: string[]; burst: string }
+
+/** The one line for "@LLD Agent status". */
+export function silenceLine(last: unknown): string {
+  const l = last as Partial<LastWatch> | null | undefined;
+  if (!l || typeof l !== "object" || !Array.isArray(l.results)) return "Silence watch: not checked yet.";
+  const names = (s: RuleStatus) => l.results!.filter((r) => r.status === s).map((r) => r.name);
+  const late = [...names("late"), ...names("silent")], never = names("never seen");
+  const parts: string[] = [];
+  if (late.length) parts.push(`late: ${late.join(", ")}`);
+  if (never.length) parts.push(`not seen yet: ${never.join(", ")}`);
+  if (Array.isArray(l.unreadable) && l.unreadable.length) parts.push(`could not read: ${l.unreadable.join(", ")}`);
+  if (l.paused) parts.push("paused, so what a pause stops is not watched");
+  if (l.burst === "could not read") parts.push("errors could not be read");
+  if (!parts.length) parts.push(`all on time (${l.results.length})`);
+  return `Silence watch: ${parts.join("; ")}.`;
+}
 HARBOR_EOF
 cat > src/evidence.ts <<'HARBOR_EOF'
 // Evidence is ranked, and work stops when it stops helping (runway 201).
@@ -7692,7 +7880,8 @@ cat > src/intake.ts <<'HARBOR_EOF'
  * that trains on prompts. Each agent has a weekly spend cap (AGENT_WEEKLY_USD).
  */
 import { RULES_VERSION, brief, briefText, clock, ensureBriefing, holding, notesSince, seenAt, shiftOf, waitingFor, type Agent as ClockAgent, type Answer as ClockAnswer, type Briefing, type Change, type Task as BriefTask } from "./briefing";
-import { AGENT_RECORDS, answersTo } from "./agent-records";
+import { AGENT_RECORDS, SEATED_RECORDS, answersTo } from "./agent-records";
+import { dailyUnplanned, noteAgentSeen, scanUnplanned } from "./roster-guard"; // runway 135, part 2
 import { check as seatCheck, SEAT_GATE, watchCall, watchLine } from "./seat-rights";
 import { BACKUP_RUN, backupLine, isLate, type BackupDrill } from "./backups";
 import { LABEL as GUARD_LABEL, comment as guardComment, findings as guardFindings, type PullFile as GuardFile } from "./guard";
@@ -7708,8 +7897,11 @@ import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, 
 import { usageWeek } from "./usage-week";
 import { agentOfPull, attemptsFor, closedIssues, creditAttempt, engineOfIssues, ensureAttempts, handoffRecord, recordAttempt } from "./attempts";
 import { ASK_TEXT, claimAsk, closingReason, ensureMisses, fillMiss, missIssueText, missText, missesLine, missesList, pickReason, recordMiss } from "./misses";
-import { HANDOFF_RULE, HANDOFF_RULES_VERSION, hearHandoff } from "./handoff-line";
+import { HANDOFF_RULE, HANDOFF_RULES_VERSION, hearHandoff, readLine } from "./handoff-line";
+import { askBlocked, askRate, hearAskReply, sendDue, type AskPorts, type Source as AskSource } from "./ask-batch"; // runway 156
+import { NOTE_RULE, hearNote, hearReview, progressFor } from "./progress-note";
 import { clearSilence, closeFlag, closeNoRecord, closeSilence, ensureFlags, flagsLine, KIND_WORDS, fromTeam, hasRecord, isRecordComment, mayCloseFlag, openFlags, parseCloseCommand, raiseFlag, raiseSilence } from "./task-flags";
+import { dispatcherFingerprint, failedBuilds, savedStarts, watcher } from "./wake-on-change";
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
 import { mayPost, parseRoomPost, renderRoom, ROOM_TITLE, roomTarget, type RoomComment, type RoomMember, type RoomMessage } from "./room";
 import { dailyRuns, starter, startAntigravity } from "./antigravity";
@@ -7730,6 +7922,7 @@ import { checkPull as checkRules, ruleStatusLine, KEY as RULES_KEY } from "./loo
 import { failureSignature, judge, loadThread, loopStatusLine, noteDone, noteFailure, stopLine, type LoopEvent, type LoopRole, type ThreadLoop } from "./loop-guard";
 import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
 import { craftRoute, scrapeRoute } from "./craft-anything";
+import { keepApproved, lessonsText, noteFirstDraft } from "./draft-pairs";
 import { buildTask, isTaskRecord, type TaskOrigin, type TaskRecord } from "./task-shape";
 import { proposalMessage, proposalOf, proposalUnread } from "./proposal";
 import { DEPLOYS, SPRINT_LIST_PATH, SPRINT_LIST_TTL, approvedLine, buildsByRunway, confirmedLine, liveUpTo, mergesByWeek, parseSprintList, progressOf, pullsByRunway, settle, stateNow, stillWaiting, whyNotApprovable, type DoneRule, type LiveUpTo, type SprintApproval, type SprintBuild, type SprintList, type SprintProgress, type SprintSource, type SprintState } from "./sprint-list";
@@ -7749,10 +7942,12 @@ import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Qui
 import { costsOf, qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
 import { KEY_FIX, ensureOutbox, keyRefused, logWrite, once, outboxLine, outcomeOf, unsettled } from "./outbox";
 import { claimLine, forJudging } from "./claims";
+import { cardLine, compact, scan, weekLine } from "./manual-work";
 import { redText, whyRed, type Job, type Why } from "./red";
 import { failedCheck, parseTrustCommand, trustCommand, trustLadder, trustRows, type TeamMember, type TrustRow } from "./trust";
 import { answeredText, fixComment, strayed, lookFirst, notesProblem, type FixNote } from "./fix";
 import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
+import { silenceLine, silenceWatch } from "./silence";
 import { ensureHealth, KEEP_MS as HEALTH_KEEP_MS, lookDue, ROLLBACK_PATH, ROWS_MAX, verdict, type Hit } from "./health";
 import { logFor, noteOf, recordPullFiles, recordRun } from "./work-log";
 import { pullReceiptText, receiptDue } from "./receipt";
@@ -7768,6 +7963,7 @@ import {
   type EngineId, type Lane as AutopilotLane, type MergedPlan, type PlanningRound,
 } from "./sprint-autopilot";
 import { onGreen as crossCheckGreen, sweep as crossCheckSweep, type CrossIO } from "./cross-check";
+import { readWaiting, ringOnce, waitingReply, type WaitRead } from "./ticket-graph";
 import { firstAnswers, planningAskStep, seatsFrom, type AskIO, type AskState } from "./planning-ask";
 import { NO_QUESTION, PRIVATE_BLOCKED_LABEL, claimBlockedAlert, clipQuestion, extractBlockedQuestion, questionKey, readBoardStage, readStageRow, recordStageBlock, recordStageCheck, recordStageMerged, recordStageUnblock } from "./stage-store";
 
@@ -9257,6 +9453,7 @@ export class IntakeBrain extends DurableObject<Env> {
         originLine(this.ctx.storage.sql.exec("SELECT task FROM items WHERE id = ?", c.id).toArray()[0]?.task),
         plantedLine(c.title, c.text) || (c.hidden ? PLANTED_LINE : ""), // #272: one line when the source gives orders to bots
         claimLine(c), // #271
+        await this.manualLine(c), // 210: one line when the post describes hand work
         "",
         card.summary,
         card.insights.length ? "\n" + card.insights.map((i) => `- ${i}`).join("\n") : "",
@@ -10010,10 +10207,13 @@ export class IntakeBrain extends DurableObject<Env> {
   }
 
   /** #314 (runway 94): show the tape. Under an agent's result in a train or hub thread, post once, in that same thread, the line naming numbers with no source. Blocks nothing, wakes nobody, never under a person's message or Harbor's own. */
-  async showTape(reply: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string }): Promise<string> {
+  async showTape(reply: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string; createdAt?: number }): Promise<string> {
     try {
       if (!reply?.messageId || !reply.spaceId || !reply.threadRootId || !reply.authorId || typeof reply.body !== "string") return "";
       await this.hearHandoffLine(reply); // runway 204 part 2: never throws, never holds the tape up
+      await this.noteAgentSpoke(reply); // runway 135 part 2: never throws
+      await this.hearAskReply(reply); // runway 156: "1b 2a" in a question message's thread; never throws
+      await this.hearProgress(reply); // runway 205 part 2: same
       const key = `tape:${reply.messageId}`;
       const held = this as unknown as { tapeHeld?: Set<string> };
       held.tapeHeld ??= new Set<string>();
@@ -10053,7 +10253,11 @@ export class IntakeBrain extends DurableObject<Env> {
       const priv = await this.isPrivateSpace(r.spaceId).catch(() => true); // can't tell: treat as private
       await hearHandoff(this.ctx.storage.sql, { spaceId: r.spaceId, threadRootId: r.threadRootId, body: r.body, private: priv }, {
         reply: (body) => this.harbor("POST", `/v1/spaces/${encodeURIComponent(r.spaceId)}/messages`, { threadRoot: r.threadRootId, body, actingMode: "direct" }),
-        ping: (title, body) => this.alert({ level: "high", title, body, url: this.webUrl() }),
+        ping: async (title, body) => { // runway 156: a question with lettered answers and a suggestion is batched; free words keep this ping
+          const l = readLine(r.body);
+          if (l.ok && l.state === "blocked" && (await this.askBlocked({ space: r.spaceId, root: r.threadRootId, private: priv }, l.by, l.task, l.question))) return;
+          await this.alert({ level: "high", title, body, url: this.webUrl() });
+        },
       }, Date.now());
     } catch { /* a hand-over line never stops the message */ }
   }
@@ -10089,6 +10293,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const asked = inv.answers && !extractPatch(inv.trigger.body) ? this.ctx.storage.sql.exec("SELECT repo, issue FROM hub WHERE id = ? AND state = 'waiting'", inv.answers).toArray()[0] : undefined;
       if (asked) {
         await call("POST", `/v1/agent/invocations/${inv.id}/ack`);
+        await this.hearAskReply({ messageId: inv.trigger.messageId, authorId: inv.trigger.authorId, body: inv.trigger.body, spaceId: inv.conversation.spaceId, threadRootId: inv.conversation.threadRootId }); // runway 156
         try {
           const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; displayName: string }[] };
           const who = members.find((m) => m.id === inv.trigger.authorId)?.displayName ?? "someone";
@@ -10507,7 +10712,8 @@ export class IntakeBrain extends DurableObject<Env> {
     const why = v.reason === "no_pr" ? "finished without opening a PR" : v.reason === "budget_exhausted" ? "stopped: budget used up" : "stopped as blocked";
     const here = !priv || String(item.space_id ?? "") === String(item.origin_space);
     if (item.space_id && item.root_id) await this.say(String(item.space_id), String(item.root_id), `⏸ The builder ${why} (${short} [#${item.issue}](${issueUrl})).${here ? ` ${question ? `Question: ${cell(question)}` : `${NO_QUESTION}.`}` : ""} Read its note, then comment \`@claude\` on the issue to retry, or close the issue. · ID \`${tid}\``).catch(() => {});
-    if (first) await this.alert({ level: "high", title: `Build needs you: ${tid}`, body: priv ? `A private build in ${short}: the builder ${why}. Open its Space.` : `${String(item.title ?? "A Harbor build")} in ${short}: the builder ${why}. ${said}`, url: priv ? undefined : issueUrl || v.job || undefined }).catch(() => []);
+    const asked = first && !!question && (await this.askBlocked(priv ? { space: String(item.origin_space), ...(here && item.root_id ? { root: String(item.root_id) } : {}), private: true } : { ...(item.space_id && item.root_id ? { space: String(item.space_id), root: String(item.root_id) } : {}), private: false }, "Claude builder", String(item.title ?? ""), question)); // runway 156
+    if (first && !asked) await this.alert({ level: "high", title: `Build needs you: ${tid}`, body: priv ? `A private build in ${short}: the builder ${why}. Open its Space.` : `${String(item.title ?? "A Harbor build")} in ${short}: the builder ${why}. ${said}`, url: priv ? undefined : issueUrl || v.job || undefined }).catch(() => []);
   }
 
   /**
@@ -10578,7 +10784,7 @@ export class IntakeBrain extends DurableObject<Env> {
    */
   async briefing(member: { id: string; name: string }, had: { version?: string | null; rules?: string | null } = {}, now = Date.now()): Promise<Briefing> {
     const b = await this.briefingBase(member, { ...had, rules: had.rules === HANDOFF_RULES_VERSION ? RULES_VERSION : "" }, now); // runway 204: rules carry the hand-over line
-    return { ...b, rulesVersion: HANDOFF_RULES_VERSION, ...(b.rules ? { rules: [...b.rules, HANDOFF_RULE] } : {}) };
+    return { ...b, rulesVersion: HANDOFF_RULES_VERSION, ...(b.rules ? { rules: [...b.rules, HANDOFF_RULE, NOTE_RULE] } : {}) };
   }
   private async briefingBase(member: { id: string; name: string }, had: { version?: string | null; rules?: string | null }, now: number): Promise<Briefing> {
     const me = this.clockAgent(member), sql = this.ctx.storage.sql, open = this.knowledgeRepo().toLowerCase(), read = seenAt(sql, me);
@@ -10602,7 +10808,7 @@ export class IntakeBrain extends DurableObject<Env> {
     } catch { changes = null; }
     return brief(me, { shift: shiftOf(sql, me), tasks, holding: holding(sql, me, now), handovers: waitingFor(sql, me, now), flags, changes, since: new Date(from).toISOString() }, had, now);
   }
-  async briefingText(member: { id: string; name: string }): Promise<string> { return `${briefText(await this.briefing(member))}\n\n${HANDOFF_RULE}`; }
+  async briefingText(member: { id: string; name: string }): Promise<string> { return `${briefText(await this.briefing(member))}\n\n${HANDOFF_RULE}\n\n${NOTE_RULE}`; }
 
   /** Clock in, out, finish, or mark as read (266). Agents only; the Worker checks the key. */
   async clock(member: { id: string; name: string }, body: Record<string, unknown>, now = Date.now()): Promise<ClockAnswer> {
@@ -10634,17 +10840,23 @@ export class IntakeBrain extends DurableObject<Env> {
     }, now).catch((err) => console.error(JSON.stringify({ msg: "follow-ups failed", error: String(err).slice(0, 200) })));
   }
 
+  /** "@LLD Agent check fleet" (runway 173, part 2): reads only; members = agent names in the room, or null when unread. */
+  async fleetCheck(members: string[] | null): Promise<string> {
+    const { fleetReply } = await import("./fleet-check");
+    return fleetReply(this.ctx.storage.sql, members, Date.now());
+  }
+
   /** "@LLD Agent scoreboard" (runway 57, part 2): merged, reworked and dropped per engine, from stored records only. */
   async scoreboard(): Promise<string> {
     const { scoreboardText } = await import("./scoreboard");
     return scoreboardText(this.ctx.storage.sql);
   }
 
-  /** "@LLD Agent explain <H-XXXXXX or #123>" (runway 103): what happened to one card, from Harbor's own records. */
-  async explain(id: string, spaceId?: string | null): Promise<string> {
+  /** "@LLD Agent explain <H-XXXXXX or #123>" (runway 103): what happened to one card, from Harbor's own records. `steps` adds the build steps (runway 137, part 2). */
+  async explain(id: string, spaceId?: string | null, steps = false): Promise<string> {
     const { explain } = await import("./explain");
     const space = typeof spaceId === "string" && spaceId.trim() ? spaceId : null;
-    return explain(this.ctx.storage.sql, id, { defaultRepo: this.repo(), space });
+    return explain(this.ctx.storage.sql, id, { defaultRepo: this.repo(), space, withSteps: steps === true });
   }
 
   /** "@LLD Agent miss: …" (a person fills a line) and "@LLD Agent misses" (the last ten). Private lines show only in their own Space. */
@@ -10890,7 +11102,7 @@ export class IntakeBrain extends DurableObject<Env> {
   /** For the progress card on the Bridge (294): counts only, no sprint text. */
   async sprintProgress(): Promise<Record<string, unknown>> {
     const { states, src, rule } = await this.sprintStates();
-    return { rule, at: new Date(src.at).toISOString(), github: src.builds !== null && src.pulls !== null, ...progressOf(src.list, states, src.weeks), quality: this.quality(src.rows, 28), qualityBefore: this.quality(src.rows, 28, 28), costs: this.costs(), backups: await this.backups() };
+    return { rule, at: new Date(src.at).toISOString(), github: src.builds !== null && src.pulls !== null, ...progressOf(src.list, states, src.weeks), quality: this.quality(src.rows, 28), asksPerMerge: askRate(this.ctx.storage.sql, this.quality(src.rows, 28)?.merged ?? null, Date.now()), qualityBefore: this.quality(src.rows, 28, 28), costs: this.costs(), backups: await this.backups() };
   }
   /** The last `days`, ending `ago` days back. Null when GitHub could not be read: unknown is not zero. */
   private quality(rows: PullRow[] | null | undefined, days: number, ago = 0): Quality | null {
@@ -10910,7 +11122,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const got = await this.recentPulls(3), rows = got && (got.flatMap(([, r]) => r) as PullRow[]);
       // Sunday evening in Texas is already Monday, a new week, in UTC: the spend is the week that just ended.
       const s = this.ctx.storage.sql.exec("SELECT COALESCE(SUM(usd), 0) AS usd, COALESCE(SUM(calls), 0) AS calls FROM spend WHERE week = ?", isoWeek(new Date(Date.now() - 86_400_000))).toArray()[0], spent = { usd: Number(s?.usd ?? 0), calls: Number(s?.calls ?? 0) };
-      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: weekMessage(this.quality(rows, 7), this.quality(rows, 7, 7), spent), actingMode: "direct" }).catch((err) => this.maybeSaid(key, week, err));
+      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: weekMessage(this.quality(rows, 7), this.quality(rows, 7, 7), spent) + (await this.manualWeek()), actingMode: "direct" }).catch((err) => this.maybeSaid(key, week, err));
       await this.ctx.storage.put(key, week);
       log.push("weekly: posted the week in numbers");
     } finally { this.proposing.delete("n" + week); }
@@ -11330,6 +11542,8 @@ export class IntakeBrain extends DurableObject<Env> {
       else if (Number(r.until) <= now && !Number(r.told)) { this.ctx.storage.sql.exec("UPDATE snoozes SET told = 1 WHERE member = ? AND item = ?", m, id); due.set(m, [...(due.get(m) ?? []), waiting.get(id)!]); }
     }
     await this.deliverFollowups(now); // runway 105: dated follow-ups
+    await this.unplannedDaily(now); // runway 135 part 2: never throws
+    await this.sendAsks(now); // runway 156: set-time questions; never throws
     const subs = await this.pushSubs();
     for (const [m, titles] of due) await this.pushTo(backAlert(titles, home), subs.filter((s) => s.memberId === m)).catch(() => null);
     await this.eveningRoundup(home, now).catch((err) => console.error(JSON.stringify({ msg: "round-up failed", error: String(err).slice(0, 200) })));
@@ -11375,7 +11589,7 @@ export class IntakeBrain extends DurableObject<Env> {
           const priv = hidden(repo, r.number);
           try { recordRun(this.ctx.storage.sql, { ...r, agent: "claude", note: noteOf(c?.body) }, now); } catch { /* the log never stops the screen */ } // runway 63
           runs.push({ ...r, log: priv ? "private work log, not shown to this reader" : logFor(this.ctx.storage.sql, repo, r.number, undefined, now), // the reader's Space is not known here: a private log stays hidden, by the same rule as the title
-             ...(priv ? { steps: [] } : {}), title: priv ? null : titles.get(`${repo}#${r.number}`) ?? null, pull: pullFor(r.number, pulls), open: issues.find((i) => i.number === r.number)?.state === "open" });
+             ...(priv ? { steps: [] } : {}), ...progressFor(this.ctx.storage.sql, repo, r.number, priv), title: priv ? null : titles.get(`${repo}#${r.number}`) ?? null, pull: pullFor(r.number, pulls), open: issues.find((i) => i.number === r.number)?.state === "open" });
         }
       } catch (err) {
         console.error(JSON.stringify({ msg: "agents screen can't read a repo", repo, error: String(err).slice(0, 200) }));
@@ -11385,9 +11599,13 @@ export class IntakeBrain extends DurableObject<Env> {
     const seats = (await this.seatReport()).seats, paused = await this.paused();
     const list = newestRuns(runs, now);
     const tries = (() => { try { return this.ctx.storage.sql.exec("SELECT repo, issue, agent, at, outcome, why FROM attempts ORDER BY at DESC, rowid DESC LIMIT 12").toArray(); } catch { return []; } })();
+    // null = could not read, and the screen says so. A slow GitHub never holds up the live steps: then the list comes with the next look.
+    let late: ReturnType<typeof setTimeout> | undefined;
+    const waiting = await Promise.race([this.waitingNow().then((w) => w.read), new Promise<undefined>((r) => { late = setTimeout(() => r(undefined), 2_500); })]).finally(() => clearTimeout(late));
     const data = {
+      waiting: waiting && { rows: waiting.rows, blind: waiting.blind },
       at: new Date(now).toISOString(), paused: paused ? { by: paused.by, at: paused.at } : null, blind,
-      runs: list, held, crew: crewOf(list, held, seats), usage: usageWeek(this.ctx.storage.sql, now), trust: await this.trustForScreen(),
+      runs: list, held, crew: crewOf(list, held, seats), usage: usageWeek(this.ctx.storage.sql, now), trust: await this.trustForScreen(), notOnPlan: scanUnplanned(this.ctx.storage.sql, SEATED_RECORDS, now, await this.peopleNames()),
       tries: tries.map((t) => ({ repo: String(t.repo), issue: Number(t.issue), agent: String(t.agent), at: Number(t.at), outcome: String(t.outcome), why: String(t.why), title: hidden(String(t.repo), Number(t.issue)) ? null : [...titles].find(([k]) => k.toLowerCase() === `${t.repo}#${t.issue}`)?.[1] ?? null })),
     };
     if (!blind.length) this.liveCache = { at: now, data };
@@ -11932,6 +12150,7 @@ export class IntakeBrain extends DurableObject<Env> {
    * timer runs hours late, so without this a failed build waits for the next merge. No model; Rowboat only hears of a failure.
    */
   async watch(): Promise<void> {
+    await this.silenceCheck().catch(() => {}); // runway 185: it never stops the rest of the watch
     if (!this.env.INTAKE_GH_TOKEN || (await this.paused())) return;
     for (const u of unsettled(this.ctx.storage.sql).filter((x) => !x.told)) { // 39: said once, by a person settled
       this.ctx.storage.sql.exec("UPDATE effects SET told = 1 WHERE key = ?", u.key);
@@ -11942,21 +12161,41 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.syncBuilds([], true).catch((err) => console.error(JSON.stringify({ msg: "build sync failed", error: String(err).slice(0, 200) })));
     await crossCheckSweep(this.crossIO()).catch(() => {}); // runway 66
     await this.backupLate();
+    await this.waitingNow(); // runway 134: a circle or a missing blocker rings even when nobody opens the screen
     const repo = this.knowledgeRepo(); // Harbor's own repo holds the dispatcher
     let outcome = "nothing waiting";
-    try {
-      const waiting = await Promise.all(["ready", "building"].map((l) => this.gh("GET", `/repos/${repo}/issues?state=open&labels=${l}&per_page=1`))) as unknown[][];
-      if (waiting.some((x) => x.length)) {
-        await this.gh("POST", `/repos/${repo}/dispatches`, { event_type: "train" });
-        outcome = "started the dispatcher";
-      }
-    } catch (err) {
-      outcome = `failed: ${String(err).slice(0, 120)}`;
+    try { outcome = await this.watchDispatcher(repo); } catch (err) { outcome = `failed: ${String(err).slice(0, 120)}`; }
+    if (outcome.startsWith("failed")) {
       console.error(JSON.stringify({ msg: "night watch failed", error: outcome }));
       const last = await this.ctx.storage.get<{ outcome: string }>("watch:last");
-      if (!last?.outcome.startsWith("failed")) await this.alert({ level: "high", title: "Night watch failed", body: "Harbor could not start the sprint dispatcher. Ask @LLD Agent status for the reason.", url: `https://github.com/${repo}/actions/workflows/dispatch.yml` });
+      if (!last?.outcome.startsWith("failed")) await this.alert({ level: "high", title: "Night watch failed", body: "Harbor could not start the sprint dispatcher. Ask @LLD Agent status for the reason.", url: `https://github.com/${repo}/actions/workflows/dispatch.yml` }).catch(() => []);
     }
     await this.ctx.storage.put("watch:last", { at: new Date().toISOString(), outcome });
+  }
+  private watchOnce = watcher();
+  /** Runway 193: start the dispatcher only when what it looks at changed (src/wake-on-change.ts), and once every six hours. */
+  private watchDispatcher(repo: string): Promise<string> {
+    const st = this.ctx.storage;
+    return this.watchOnce({
+      get: (k) => st.get(k), put: (k, v) => st.put(k, v),
+      look: async () => {
+        const get = (q: string) => this.gh("GET", `/repos/${repo}/${q}`);
+        const [ready, building, pulls] = await Promise.all([get("issues?state=open&labels=ready&per_page=100"), get("issues?state=open&labels=building&per_page=100"), get("pulls?state=open&per_page=100")]);
+        if (!Array.isArray(ready) || !Array.isArray(building)) throw new Error("issue list unreadable");
+        const issues = [...ready, ...building].filter((i, n, all) => all.findIndex((j) => j.number === i.number) === n && !i.pull_request);
+        const failed = building.length ? failedBuilds(await get("issues/comments?sort=updated&direction=desc&per_page=100"), building.map((i) => i.number)) : [];
+        const handedOut = building.some((i) => (i.labels ?? []).some((l: { name?: string }) => /^engine:(grok|gemini)$/.test(l?.name ?? "")));
+        return { fingerprint: dispatcherFingerprint(issues, pulls, false, failed), waiting: issues.length > 0, handedOut }; // paused returns before this: the switch is off here
+      },
+      start: async () => { await this.gh("POST", `/repos/${repo}/dispatches`, { event_type: "train" }); },
+      alert: async (title, body) => { await this.alert({ level: "high", title, body, url: `https://github.com/${repo}/actions/workflows/dispatch.yml` }); },
+    }, Date.now()).then((r) => r.outcome);
+  }
+  private async watchSavedLine(): Promise<string> {
+    try {
+      const s = savedStarts(await this.ctx.storage.get("nightwatch:log"), Date.now());
+      return s === "none" ? "Night watch saves: no looks recorded yet." : s === "unreadable" ? "Night watch saves: could not read the record." : `Night watch saves: ${s.saved} dispatcher starts saved this week (${s.looks} looks).`;
+    } catch { return "Night watch saves: could not read the record."; }
   }
 
   /**
@@ -12615,6 +12854,8 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     const watch = await this.ctx.storage.get<{ at: string; outcome: string }>("watch:last");
     if (watch) lines.push(`Night watch: last ${watch.at.slice(11, 16)}Z → ${watch.outcome}.`);
+    lines.push(silenceLine(await this.ctx.storage.get("silence:last").catch(() => null)));
+    lines.push(await this.watchSavedLine());
     return lines.join("\n");
   }
 
@@ -13024,6 +13265,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       await this.putFile(this.knowledgeRepo(), `knowledge/specs/${specSlug}.md`, () => specMd, `Garden: spec ${d.title.slice(0, 60)}`).catch(() => {});
       await this.gardenUpdate(itemId, "approved", { spec: `specs/${specSlug}`, repo: saved.repo });
     }
+    this.draftPairNote(itemId, "approved", approvedBy, d);
     await this.promote(itemId, log);
     if (!row.origin_space) await this.notebook("add", { items: [{ title: `Approved spec — ${d.title}`.slice(0, 200), content: renderSpec(d, saved.gate, saved.repo, { url: String(row.url), title: String(row.title) }, cell) }] }).catch(() => {});
     return "approved";
@@ -13228,6 +13470,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   /** Re-draft one spec. An approved-but-unfiled spec goes back to waiting for approval first, so the new draft is approved again by a person. */
   private async redraft(itemId: string, notes: string): Promise<void> {
     await this.reviseMiss(itemId, notes); // runway 77: a person's revise note is the miss
+    this.draftPairNote(itemId, "first");
     // An approved spec waits for a lane as 'approved', or as 'queued' once a lane was full (promote()).
     this.ctx.storage.sql.exec("UPDATE items SET status = 'spec' WHERE id = ? AND status IN ('approved','queued') AND issue IS NULL", itemId);
     this.bridgeCache = null;
@@ -13978,6 +14221,134 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   private async crossCheck(space: string, root: string, repo: string, pr: number, head: string, item: Record<string, unknown>): Promise<void> {
     if (await this.paused()) return;
     await crossCheckGreen(this.crossIO(), { repo, pr, head, space, root, issue: item.issue == null ? null : Number(item.issue), issueRepo: item.issue_repo == null ? null : String(item.issue_repo) });
+  }
+  /** Runway 185: late jobs and error bursts (src/silence.ts). Never throws. */
+  private silenceCheck(): Promise<unknown> {
+    const sql = this.ctx.storage.sql, ts = this.env.CF_VERSION_METADATA?.timestamp, dep = Date.parse(ts ?? "");
+    return silenceWatch({
+      id: "intake", get: (k) => this.ctx.storage.get(k), put: async (k, v) => void (v === undefined ? await this.ctx.storage.delete(k) : await this.ctx.storage.put(k, v)),
+      paused: async () => !!(await this.paused()),
+      lastHook: () => { const n = sql.exec("SELECT MAX(at) AS at FROM deliveries").toArray()[0]?.at; return n == null ? null : Number(n); },
+      errorRows: (since) => sql.exec("SELECT at, status FROM health WHERE status >= 500 AND at >= ?", since).toArray().map((r) => ({ at: Number(r.at), status: Number(r.status) })),
+      deployedAt: () => (Number.isFinite(dep) ? dep : null), alert: (a) => this.alert(a),
+    }, Date.now());
+  }
+  // ── runway 134, part 2: what each waiting train issue waits for. It reads and shows; scripts/dispatch.mjs decides what starts. ──
+  private waitMemo: { at: number; read: WaitRead } | null = null;
+  private waitBusy: Promise<{ read: WaitRead | null; text: string }> | null = null;
+  private waitRung: { last?: string } = {};
+  /** Never throws. read: null = could not read at all (not "nothing waits"). A circle or a missing or dropped blocker rings once, with numbers only. */
+  waitingNow(): Promise<{ read: WaitRead | null; text: string }> {
+    return this.waitBusy ??= this.waitingRead().finally(() => { this.waitBusy = null; }); // two askers at once share one read
+  }
+  private async waitingRead(): Promise<{ read: WaitRead | null; text: string }> {
+    try {
+      if (!this.waitMemo || Date.now() - this.waitMemo.at > 60_000) {
+        const priv = (repo: string, n: number) => this.ctx.storage.sql.exec("SELECT 1 AS n FROM items WHERE issue = ? AND issue_repo = ? AND origin_space IS NOT NULL LIMIT 1", n, repo).toArray().length > 0;
+        const read = await readWaiting((path) => this.gh("GET", path), this.buildRepos(), (r, n) => { try { return priv(r, n); } catch { return true; } }); // can't tell = hide the title
+        this.waitMemo = { at: Date.now(), read };
+        // A repo that could not be read is not a repo with no trouble: it must not clear what was already said.
+        if (!read.blind.length) await ringOnce(this.waitRung, this.ctx.storage, read.alerts, (body) => this.alert({ level: "high", title: "A waiting build can't start", body })).catch(() => {});
+      }
+      return { read: this.waitMemo.read, text: waitingReply(this.waitMemo.read) };
+    } catch { return { read: null, text: "Could not read what is waiting. That is not the same as nothing waiting." }; }
+  }
+  /** Runway 135, part 2: remember an agent's first message in a shared Space. Private Spaces and people are never recorded. Never throws. */
+  private async noteAgentSpoke(r: { authorId: string; spaceId: string }): Promise<void> {
+    try {
+      const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; name?: string; displayName?: string; kind?: string; ownerId?: string; agentKind?: string }[] };
+      const a = members.find((m) => m.id === r.authorId);
+      if (!a || !(a.kind === "agent" || a.ownerId || a.agentKind) || r.authorId === (await this.me())) return;
+      if (await this.isPrivateSpace(r.spaceId).catch(() => true)) return; // can't tell: treat as private
+      noteAgentSeen(this.ctx.storage.sql, a.displayName ?? a.name, await this.spaceName(r.spaceId), Date.now());
+    } catch { /* naming an agent never stops a message */ }
+  }
+
+  /** Names of the people in the team, or null when the list can't be read. */
+  private async peopleNames(): Promise<string[] | null> {
+    try {
+      const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { name?: string; displayName?: string; kind?: string; ownerId?: string; agentKind?: string }[] };
+      return members.filter((m) => !(m.kind === "agent" || m.ownerId || m.agentKind)).flatMap((m) => [m.displayName, m.name].filter((x): x is string => !!x));
+    } catch { return null; }
+  }
+  /** Runway 135, part 2: once a day, name an agent nobody planned in #team. Names it; stops nobody. Never throws. */
+  private async unplannedDaily(now: number): Promise<void> {
+    try {
+      if (!this.env.AGENT_KEY || !this.env.AGENT_ORG || (await this.paused())) return;
+      await dailyUnplanned({
+        store: this.ctx.storage as never, sql: this.ctx.storage.sql, records: SEATED_RECORDS, now, day: centralDay(now), people: await this.peopleNames(),
+        post: async (text) => { const space = await this.digestSpace(); await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: text, actingMode: "direct" }); },
+      });
+    } catch (err) { console.error(JSON.stringify({ msg: "unplanned check failed", error: String(err).slice(0, 200) })); }
+  }
+
+  // ── runway 156: questions asked together (src/ask-batch.ts holds the rules). Each of these never throws. ──
+  private askPorts(): AskPorts {
+    return {
+      post: async (space, root, body) => ((await this.harbor("POST", `/v1/spaces/${encodeURIComponent(space)}/messages`, { ...(root ? { threadRoot: root } : {}), body, actingMode: "direct" })) as { message: { id: string } }).message.id,
+      ping: (p) => this.alert({ level: p.alone ? "high" : "normal", title: p.title, body: p.body, ...(p.private ? {} : { url: this.webUrl() }) }),
+      teamSpace: () => this.digestSpace(),
+      isPerson: async (id) => {
+        try {
+          if (id === (await this.me())) return false;
+          const m = ((await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; kind?: string; ownerId?: string; agentKind?: string }[] }).members.find((x) => x.id === id);
+          return m ? !(m.kind === "agent" || m.ownerId || m.agentKind) : null;
+        } catch { return null; }
+      },
+    };
+  }
+  private askBlocked(src: AskSource, by: string, task: string, question: string): Promise<boolean> {
+    return askBlocked(this.ctx.storage.sql, this.askPorts(), src, { by, task, question }, Date.now()).catch(() => false);
+  }
+  private async sendAsks(now: number): Promise<void> {
+    try { const r = await sendDue(this.ctx.storage.sql, this.askPorts(), now); if ("error" in r) console.error(JSON.stringify({ msg: "ask send failed", error: r.error })); } catch { /* the tick goes on */ }
+  }
+  private async hearAskReply(r: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string }): Promise<void> {
+    try { await hearAskReply(this.ctx.storage.sql, r, this.askPorts(), Date.now()); } catch { /* a reply is never stopped by this */ }
+  }
+  /** Runway 205, part 2: an agent's progress note or review form in a thread (src/progress-note.ts). Keeps it; never replies; never throws. */
+  private async hearProgress(r: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string; createdAt?: number }): Promise<void> {
+    try {
+      const head = String(r.body).trimStart().slice(0, 8);
+      if (!/^(note|review)\b/.test(head) || r.authorId === (await this.me())) return;
+      const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; kind?: string; ownerId?: string; agentKind?: string }[] };
+      const a = members.find((m) => m.id === r.authorId);
+      if (!a || !(a.kind === "agent" || a.ownerId || a.agentKind)) return;
+      const m = { spaceId: r.spaceId, threadRootId: r.threadRootId, messageId: r.messageId, body: r.body, at: r.createdAt, private: await this.isPrivateSpace(r.spaceId).catch(() => true) }; // can't tell: private
+      (head.startsWith("note") ? hearNote : hearReview)(this.ctx.storage.sql, m, Date.now());
+    } catch { /* a note never stops the message */ }
+  }
+
+  /** Runway 206: keep a revised spec's first draft beside the approved one. Never throws, never awaited work: it can't stop an approval or a revise. */
+  private draftPairNote(itemId: string, step: "first" | "approved", approvedBy = "", d?: unknown): void {
+    try {
+      const sql = this.ctx.storage.sql, row = sql.exec("SELECT draft, origin_space FROM items WHERE id = ?", itemId).toArray()[0];
+      if (!row) return;
+      if (step === "first") void noteFirstDraft(sql, itemId, (JSON.parse(String(row.draft ?? "null")) as SpecDraft | null)?.draft, !!row.origin_space, Date.now());
+      else void keepApproved(sql, itemId, d, { approvedBy, card: trackerId(itemId), privateSpace: !!row.origin_space, at: Date.now() });
+    } catch { /* a failure to keep a pair is not a failure to approve */ }
+  }
+
+  /** `@LLD Agent lessons`. */
+  lessonsLine(): string {
+    return lessonsText(this.ctx.storage.sql);
+  }
+  /** 210 part 2: hand-work line for a card, from the text already read. Never throws; "" when none, private or unread. Kept per item, so a repeat or a restart counts once. */
+  private async manualLine(c: Candidate): Promise<string> {
+    try {
+      const hits = scan({ text: c.text, url: c.url, author: c.author, private: dataClass(c) === "public" && !c.privateSpace && c.source !== "idea" ? false : true });
+      if (!hits?.length) return "";
+      await this.ctx.storage.put(`manual:${isoWeek()}:${c.id}`, compact(hits)).catch(() => {});
+      return cardLine(hits[0]);
+    } catch { return ""; }
+  }
+  /** The Sunday line; "" when fewer than three, or when the week's record cannot be read (never a 0). */
+  private async manualWeek(): Promise<string> {
+    try {
+      const rows = await this.ctx.storage.list<unknown[]>({ prefix: `manual:${isoWeek(new Date(Date.now() - 86_400_000))}:` });
+      const line = weekLine([...rows.values()].flat());
+      return line ? "\n" + line : "";
+    } catch { return ""; }
   }
 }
 const receiptBusy = new Set<string>();
@@ -17390,6 +17761,7 @@ cat > src/explain.ts <<'HARBOR_EOF'
 
 import { trackerId, parseTrackerId } from "./sprints";
 import { scrub } from "./attempts";
+import { stepsText } from "./build-steps";
 
 export interface ExplainSql { exec(query: string, ...bindings: unknown[]): { toArray(): Record<string, unknown>[] } }
 
@@ -17437,7 +17809,22 @@ export function resolveRef(sql: ExplainSql, ref: unknown, defaultRepo = ""): { c
 const END: Record<string, string> = { confirmed: "worked", refused: "refused by GitHub", unknown: "no answer", submitted: "no answer yet" };
 
 /** The explanation lines for one ref, as text. `space` is the Space the question was asked in (for a private card). */
-export function explain(sql: ExplainSql, ref: unknown, opts: { space?: string | null; defaultRepo?: string } = {}): string {
+export function explain(sql: ExplainSql, ref: unknown, opts: { space?: string | null; defaultRepo?: string; withSteps?: boolean } = {}): string {
+  const text = explainLines(sql, ref, opts);
+  if (!opts.withSteps || text.startsWith("Nothing found")) return text;
+  return `${text}\n${stepsOf(sql, ref, opts)}`;
+}
+
+/** The steps block for a ref already past the privacy gate in explainLines (same checks, repeated: fail closed). */
+function stepsOf(sql: ExplainSql, ref: unknown, opts: { space?: string | null; defaultRepo?: string }): string {
+  try {
+    const f = resolveRef(sql, ref, opts.defaultRepo ?? "");
+    const priv = !!f.card?.private || (f.issue != null && read(sql, "SELECT 1 AS p FROM task_flags WHERE issue = ? AND private = 1", f.issue).length > 0);
+    return stepsText(sql, { tid: f.card?.tid ?? null, itemId: f.card?.id ?? null, repo: f.repo, issue: f.issue, private: priv });
+  } catch { return "Steps: could not read."; }
+}
+
+function explainLines(sql: ExplainSql, ref: unknown, opts: { space?: string | null; defaultRepo?: string }): string {
   const found = resolveRef(sql, ref, opts.defaultRepo ?? "");
   const missing = `Nothing found for that ID. ${NOT_ON_RECORD}.`;
   if (!found.card && found.issue == null) return missing;
@@ -19215,7 +19602,7 @@ export interface ManualWorkGroup {
 const MAX_SENTENCE_LEN = 320;
 const CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\ufeff]/g;
 
-const AD_RE = /\b(?:try our (?:tool|app|product|platform|software)|stop copying by hand|sign up (?:free|today|now)|free trial|book a demo|schedule a demo|sponsored (?:post|by)|#(?:ad|sponsored)\b|use (?:promo )?code [A-Z0-9]{3,}|\d+% (?:off|discount)|get started free|we built (?:a|this) (?:tool|app)|check out our|automate your|eliminate manual|no more manual|say goodbye to)\b/i;
+const AD_RE = /\b(?:try our (?:tool|app|product|platform|software)|stop copying by hand|sign up (?:free|today|now)|free trial|book a demo|schedule a demo|sponsored (?:post|by)|use (?:promo )?code [A-Z0-9]{3,}|\d+% (?:off|discount)|get started free|we built (?:a|this) (?:tool|app)|check out our|automate your|eliminate manual|no more manual|say goodbye to)\b|(?:^|\s)#(?:ad|sponsored)\b/i;
 const JOKE_RE = /(?:^|\s)(?:\/s\b|\(jk\)|#joke\b|#satire\b|#parody\b)|(?:\b(?:just kidding|only joking|jk\b|obviously joking|haha just a joke)\b)/i;
 const NEGATIVE_RE = /\b(?:no longer|used to|stopped|don't have to|do not have to|didn't have to|did not have to|never have to|no more|not anymore|aren't manually|don't manually|do not manually|instead of manually|used to manually|automated away)\b/i;
 
@@ -19449,12 +19836,97 @@ export function group(hits: unknown): ManualWorkGroup[] {
   out.sort((a, b) => b.authors - a.authors || a.kind.localeCompare(b.kind) || a.tool.localeCompare(b.tool));
   return out;
 }
+
+// ── Part 2: one line on a card, one line on the Sunday numbers (runway 210, part 2) ──────────────────────
+
+export const QUOTE_WORDS = 14;
+export const WEEK_MIN = 3;
+
+export interface ScanInput {
+  /** The text intake already read. Nothing is fetched here. */
+  text: unknown;
+  /** The public link of the post, page or video. */
+  url: unknown;
+  author?: unknown;
+  /** True for a private Space save, a direct message or a secret link: never searched. */
+  private?: boolean;
+}
+
+/**
+ * null = not searched or could not read (private, no link, no text). [] = read and nothing found. Never the same answer.
+ */
+export function scan(i: ScanInput): ManualWorkHit[] | null {
+  try {
+    if (!i || i.private !== false) return null; // only an explicit "public" is searched
+    if (typeof i.text !== "string" || !i.text.trim()) return null; // a page that failed to load is not "nothing found"
+    if (validSourceLink(i.url) === NO_SOURCE) return null;
+    return manualWork(i.text, { link: i.url as string, author: typeof i.author === "string" ? i.author : null }).filter((h) => h.counts);
+  } catch {
+    return null;
+  }
+}
+
+/** At most 14 words around the phrase, safe to post: no markup, no @ that could wake an agent. */
+export function quote(hit: Pick<ManualWorkHit, "sentence" | "phrase">): string {
+  const clean = String(hit.sentence ?? "").replace(CONTROL_RE, " ").replace(/[`*_~<>\[\]()|]/g, "").replace(/@/g, "@\u200b").replace(/\s+/g, " ").trim();
+  const words = clean.split(" ").filter(Boolean);
+  if (!words.length) return "";
+  if (words.length <= QUOTE_WORDS) return words.join(" ");
+  const at = clean.toLowerCase().indexOf(String(hit.phrase ?? "").replace(/@/g, "@\u200b").toLowerCase());
+  const idx = at > 0 ? clean.slice(0, at).split(" ").length - 1 : 0;
+  const start = Math.max(0, Math.min(idx - 3, words.length - QUOTE_WORDS));
+  return (start > 0 ? "…" : "") + words.slice(start, start + QUOTE_WORDS).join(" ") + (start + QUOTE_WORDS < words.length ? "…" : "");
+}
+
+/** "🖐 By hand (copying): “…” — link". Empty when the hit has no valid link or no quote. */
+export function cardLine(hit: ManualWorkHit | undefined | null): string {
+  if (!hit || !hit.counts) return "";
+  const link = validSourceLink(hit.source);
+  const q = quote(hit);
+  if (link === NO_SOURCE || !q) return "";
+  let href: string;
+  try { href = new URL(link).href.replace(/\(/g, "%28").replace(/\)/g, "%29"); } catch { return ""; }
+  return `🖐 Done by hand (${hit.kind}): “${q}” — ${href}`;
+}
+
+/** The compact form kept for the week: no quote, nothing but what group() needs. */
+export function compact(hits: ManualWorkHit[]): Pick<ManualWorkHit, "kind" | "tool" | "author" | "source" | "counts">[] {
+  return hits.slice(0, 5).map((h) => ({ kind: h.kind, tool: h.tool, author: h.author, source: h.source, counts: h.counts }));
+}
+
+/**
+ * The Sunday line: the kinds that came up most, each from at least three distinct authors (group() rules).
+ * Fewer than three is not said: returns "". Counts distinct authors per kind across tools.
+ */
+export function weekLine(hits: unknown): string {
+  const all = Array.isArray(hits) ? hits : [];
+  const rows: { kind: ManualKind; authors: number }[] = [];
+  for (const kind of MANUAL_KINDS) {
+    const g = group(all.filter((h) => h && typeof h === "object" && (h as ManualWorkHit).kind === kind));
+    if (!g.length) continue;
+    const people = new Set<string>();
+    let anon = false;
+    for (const h of all) {
+      const x = h as Partial<ManualWorkHit>;
+      if (!x || x.kind !== kind || x.counts === false || validSourceLink(x.source) === NO_SOURCE) continue;
+      const a = cleanAuthor(x.author);
+      if (a) people.add(a.replace(/^@/, "").toLowerCase()); else anon = true;
+    }
+    rows.push({ kind, authors: people.size + (anon ? 1 : 0) });
+  }
+  const top = rows.filter((r) => r.authors >= WEEK_MIN).sort((a, b) => b.authors - a.authors || a.kind.localeCompare(b.kind)).slice(0, 3);
+  if (!top.length) return "";
+  return `- Done by hand, most often seen this week: ${top.map((r) => `${r.kind} (${r.authors} people)`).join(", ")}.`;
+}
 HARBOR_EOF
 
 cat > src/build-steps.ts <<'HARBOR_EOF'
-// Runway 137, part 1: an issue becomes a pull request along fixed steps. Pure: no network, no model,
-// no clock (the caller passes `at`). Nothing in Harbor calls this yet. State is plain JSON, so it
-// survives a restart.
+// Runway 137, part 1: an issue becomes a pull request along fixed steps. The state machine (start, next, history) is
+// pure: no network, no model, no clock (the caller passes `at`). State is plain JSON, so it survives a restart.
+// Part 2 (bottom of the file): `stepsText` reads what Harbor already stores, read-only, and shows each step for
+// `@LLD Agent explain`. It adds no table and writes nothing; it never throws.
+
+import { parseStage } from "./stage-store";
 
 export const STEPS = ["filed", "claimed", "building", "returned", "pull request open", "checks green", "approved", "merged"] as const;
 export type Step = (typeof STEPS)[number] | "blocked" | "dropped";
@@ -19543,13 +20015,112 @@ export function next(state: BuildState, event: BuildEvent): Next {
   if (to === "merged" && (!state.approved || state.approved !== state.commit)) return refuse(state, `on "${at}": no approval for the current commit`);
   return move(state, ev, to);
 }
+
+// ── Part 2: the steps of one build, from records Harbor already keeps ─────────────────────────────────────────────
+
+export interface StepsSql { exec(query: string, ...bindings: unknown[]): { toArray(): Record<string, unknown>[] } }
+export interface StepsFor { tid: string | null; itemId: string | null; repo: string | null; issue: number | null; private: boolean }
+export type Fact = { type: string; at?: number; name?: string; kind?: "person" | "agent"; commit?: string };
+export const NOT_RECORDED = "not on record";
+export const COULD_NOT_READ = "could not read";
+export const APPROVAL_NOT_KEPT = "not kept: the person who merges approves";
+
+const usableAt = (v: unknown): number | undefined => { const n = typeof v === "bigint" ? Number(v) : typeof v === "number" ? v : v == null || v === "" ? NaN : Number(v); return Number.isFinite(n) && n > 0 ? n : undefined; };
+const lcs = (v: unknown) => String(v ?? "").toLowerCase();
+const short = (c: string) => c.replace(/[^\w.-]/g, "").slice(0, 7);
+/** One safe word-line: no markup, mentions, line breaks, or secrets-looking runs; short. Empty means "no name". */
+const clean = (v: unknown, max = 30) => String(v ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/[\[\]<>`@*_~|\\]/g, "").replace(/\b[A-Za-z0-9+/_-]{32,}/g, "(hidden)").replace(/\s+/g, " ").trim().slice(0, max);
+const when = (at: number | undefined) => { if (at === undefined) return "time not on record"; const d = new Date(at); return Number.isNaN(d.getTime()) ? "time not on record" : `${d.toISOString().slice(0, 10)} ${d.toISOString().slice(11, 16)} UTC`; };
+
+/** Read one table: `rows` null means it could not be read (not "empty"). A table that was never made is empty. */
+function look(sql: StepsSql, table: string, q: string, ...b: unknown[]): Record<string, unknown>[] | null {
+  try { return sql.exec(q, ...b).toArray(); } catch { /* fall through */ }
+  try { return sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", table).toArray().length ? null : []; } catch { return null; }
+}
+
+/** Replay facts through the part 1 rules. Gaps and refusals never drop a fact; they are kept as loose facts. */
+export function replay(facts: Fact[], filed: { at?: number; name?: string } | null): { state: BuildState; shown: Map<Step, { at?: number; by?: Actor; note?: string }> } {
+  const who = (f: { name?: string; kind?: "person" | "agent" }): Actor => ({ kind: f.kind === "person" ? "person" : "agent", name: clean(f.name) || NOT_RECORDED });
+  let state = start(filed?.at ?? 0, who({ name: filed?.name, kind: "agent" }));
+  const loose = new Map<Step, { at?: number; by?: Actor; note?: string }>();
+  let i = 0;
+  for (const f of facts) {
+    const id = `${f.type}:${f.commit ?? ""}:${i++}`;
+    const r = next(state, { id, type: f.type, at: f.at ?? 0, actor: who(f), ...(f.commit ? { commit: f.commit } : {}) });
+    if (r.ok) { state = r.state; continue; }
+    const step = GOES[f.type];
+    if (step) loose.set(step, { at: f.at, by: who(f), note: f.type === "merge" && /approv/.test(r.reason) ? `no approval on record for ${f.commit ? "commit " + short(f.commit) : "this commit"}` : undefined });
+  }
+  const shown = new Map<Step, { at?: number; by?: Actor; note?: string }>();
+  // Checks that ran before the pull request's latest commit are for an older commit: not shown as green.
+  const lastOpen = state.log.map((e) => e.step).lastIndexOf("pull request open");
+  state.log.forEach((e, i) => { if (e.step !== "filed" && !(e.step === "checks green" && i < lastOpen)) shown.set(e.step, { at: usableAt(e.at), by: e.by }); });
+  for (const [k, v] of loose) if (!shown.has(k)) shown.set(k, v);
+  // An approval a new commit took away: the log has it, the state does not.
+  if (state.step !== "merged" && !state.approved && state.log.some((e) => e.step === "approved") && state.log.at(-1)!.step !== "approved") {
+    const e = [...state.log].reverse().find((x) => x.step === "approved")!;
+    shown.set("approved", { at: usableAt(e.at), by: e.by, note: `gone: a new commit${state.commit ? " (" + short(state.commit) + ")" : ""} came after it` });
+  }
+  if (state.step === "merged" && !state.approved) shown.set("merged", { ...(shown.get("merged") ?? {}), note: `no approval on record for ${state.commit ? "commit " + short(state.commit) : "this commit"}` });
+  return { state, shown };
+}
+
+/** The steps of one build as text lines. Read-only; a failure inside is an answer ("could not read"), never a throw. */
+export function stepsText(sql: StepsSql, a: StepsFor): string {
+  try {
+    const bad = new Set<string>();
+    const get = (src: string, table: string, q: string, ...b: unknown[]) => { const r = look(sql, table, q, ...b); if (r === null) { bad.add(src); return []; } return r; };
+    const repoOk = (r: Record<string, unknown>) => !a.repo || !r.repo || lcs(r.repo) === a.repo;
+    const trace = (stage: string) => (a.tid ? usableAt(get("trace", "trace_events", "SELECT MIN(at) AS at FROM trace_events WHERE tid = ? AND stage = ?", a.tid, stage)[0]?.at) : undefined);
+    const filedAt = trace("issue"), prAt = trace("pr"), mergedAt = trace("merged");
+    const hub = a.issue == null ? [] : get("hub", "hub", "SELECT repo, state FROM hub WHERE issue = ?", a.issue).filter(repoOk);
+    const tries = a.issue == null ? [] : get("attempts", "attempts", "SELECT repo, agent, at, outcome FROM attempts WHERE issue = ? ORDER BY at", a.issue).filter(repoOk);
+    const pulls = a.itemId ? get("pulls", "pulls", "SELECT repo, pr, state, head, updated_at FROM pulls WHERE item_id = ? ORDER BY CASE state WHEN 'merged' THEN 0 WHEN 'open' THEN 1 ELSE 2 END, updated_at DESC", a.itemId) : [];
+    const pull = pulls.find((p) => p.state === "merged" || p.state === "open");
+    const stg = pull ? get("stages", "pr_stages", "SELECT head_sha, stage_json, last_clean_at, updated_at FROM pr_stages WHERE repo = ? AND pr = ?", lcs(pull.repo), Number(pull.pr))[0] : undefined;
+    let stage: ReturnType<typeof parseStage> = null;
+    if (stg) stage = parseStage(stg.stage_json);
+
+    const builder = clean(tries.find((t) => clean(t.agent) && lcs(t.agent) !== "unknown")?.agent, 24) || "Claude";
+    const facts: Fact[] = [];
+    if (hub.length) { facts.push({ type: "claim", name: builder, kind: "agent" }, { type: "build", name: builder, kind: "agent" }); }
+    const done = tries.find((t) => t.outcome === "worked");
+    if (done) facts.push({ type: "return", at: usableAt(done.at), name: clean(done.agent, 24), kind: "agent" });
+    const head = clean(pull?.head, 64) || undefined;
+    const checked = clean(stg?.head_sha, 64) || undefined;
+    if (pull && head) {
+      facts.push({ type: "open_pr", at: prAt, name: builder, kind: "agent", commit: checked ?? head });
+      if (stage && (stage.kind === "ready" || stage.kind === "done") && checked) facts.push({ type: "checks_green", at: usableAt(stg!.last_clean_at), name: "checks", kind: "agent", commit: checked });
+      if (checked && checked !== head) facts.push({ type: "commit", at: usableAt(pull.updated_at), name: builder, kind: "agent", commit: head });
+      if (pull.state === "merged") facts.push({ type: "merge", at: mergedAt ?? usableAt(pull.updated_at), name: stage?.kind === "done" ? stage.mergedBy : undefined, kind: "person", commit: head });
+    }
+    const { state, shown } = replay(facts, filedAt !== undefined ? { at: filedAt, name: "Harbor" } : null);
+    // A merge with no usable head is still a merge Harbor saw.
+    if (pull?.state === "merged" && !shown.has("merged")) shown.set("merged", { at: mergedAt ?? usableAt(pull.updated_at), by: stage?.kind === "done" ? { kind: "person", name: clean(stage.mergedBy) || NOT_RECORDED } : undefined, note: "no approval on record for this commit" });
+
+    const sources: Record<string, string[]> = { filed: ["trace"], claimed: ["hub"], building: ["hub"], returned: ["attempts"], "pull request open": ["pulls", "trace"], "checks green": ["pulls", "stages"], approved: [], merged: ["pulls", "stages", "trace"] };
+    // Harbor stores no approval of a pull request: the person who merges gives it. So a missing one is not a fault of this merge.
+    const m = shown.get("merged"); if (m?.note?.startsWith("no approval on record")) shown.set("merged", { ...m, note: undefined });
+    const lines = STEPS.map((step) => {
+      const s = step === "filed" ? (filedAt !== undefined ? { at: filedAt, by: { kind: "agent" as const, name: "Harbor" }, note: undefined } : undefined) : shown.get(step);
+      if (!s && step === "approved") return `approved · ${APPROVAL_NOT_KEPT}`;
+      if (!s) return `${step} · ${sources[step]!.some((x) => bad.has(x)) ? COULD_NOT_READ : NOT_RECORDED}`;
+      const by = !s.by || s.by.name === NOT_RECORDED ? "who not on record" : a.private ? (s.by.kind === "person" ? "by a person" : "by an agent") : `by ${s.by.name}`;
+      return `${step} · ${when(s.at)} · ${by}${s.note ? ` · ${s.note}` : ""}`;
+    });
+    const tail = state.step === "dropped" || state.step === "blocked" ? [`now: ${state.step}`] : [];
+    return ["Steps:", ...lines, ...tail].join("\n");
+  } catch {
+    return `Steps: ${COULD_NOT_READ}.`;
+  }
+}
 HARBOR_EOF
 
 cat > src/roster-guard.ts <<'HARBOR_EOF'
 /**
  * Roster guard (runway 135, part 1): a task goes only to an agent on the plan, in a role it holds.
  *
- * Pure rules: no network, no model, no clock. Nothing in Harbor calls this yet (part 2 connects it).
+ * Pure rules: no network, no model, no clock. Part 2 (bottom of this file) connects `unplanned` to what really happened.
  * Answers are never merged: "refused" carries one plain reason, and "could not read" is not "none".
  */
 
@@ -19557,7 +20128,8 @@ export const ROLES = ["planner", "builder", "checker", "scout", "reporter"] as c
 export type Role = (typeof ROLES)[number];
 
 export interface RosterEntry { id: string; role: string; engine: string; maxOpen: number }
-export interface Agent { id: string; role: Role; engine: string; maxOpen: number }
+/** role / maxOpen are null when the records do not say: "not on record" is an answer, never a guess. */
+export interface Agent { id: string; role: Role | null; engine: string; maxOpen: number | null }
 export interface Roster { readonly agents: ReadonlyMap<string, Agent> }
 
 /** A task as the guard needs it. For a checker task, builtBy is who built the work: null = nobody, undefined = not on record. */
@@ -19570,7 +20142,8 @@ export interface Seen { agentId: string; where: string; at: number }
 /** Same agent however it is written: case, spaces, look-alike unseen characters (zero-width, BOM, soft hyphen) and width forms. */
 export function normId(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
-  const s = raw.normalize("NFKC").replace(/[\p{Cf}\p{Cc}]/gu, "").replace(/\s+/gu, " ").trim().toLowerCase();
+  // whitespace first: a tab or newline between words is a space, not an unseen character to delete (part 2 fix)
+  const s = raw.normalize("NFKC").replace(/\s+/gu, " ").replace(/[\p{Cf}\p{Cc}]/gu, "").replace(/\s+/gu, " ").trim().toLowerCase();
   return s === "" ? null : s;
 }
 
@@ -19597,7 +20170,7 @@ export function makeRoster(entries: unknown): MadeRoster {
 
 export type Take =
   | { ok: true; agentId: string }
-  | { ok: false; reason: "not on the roster" | "wrong role" | "full" | "it would check its own work" | "task already held" | "cannot tell who built it" | "unreadable request" };
+  | { ok: false; reason: "not on the roster" | "wrong role" | "full" | "it would check its own work" | "task already held" | "cannot tell who built it" | "role or limit not on record" | "unreadable request" };
 
 /** Yes, or no with one reason. `open` is every task held now, by anyone. */
 export function mayTake(roster: Roster, agentId: unknown, task: Task, open: readonly Held[]): Take {
@@ -19606,6 +20179,7 @@ export function mayTake(roster: Roster, agentId: unknown, task: Task, open: read
   if (id === null || taskId === null || !Array.isArray(open)) return { ok: false, reason: "unreadable request" };
   const agent = roster.agents.get(id);
   if (!agent) return { ok: false, reason: "not on the roster" };
+  if (agent.role === null || agent.maxOpen === null) return { ok: false, reason: "role or limit not on record" };
   if (agent.role !== task.role) return { ok: false, reason: "wrong role" };
   if (task.role === "checker") {
     if (task.builtBy === undefined) return { ok: false, reason: "cannot tell who built it" };
@@ -19650,11 +20224,157 @@ export function unplanned(roster: Roster, seen: readonly Seen[]): { found: Unpla
   }
   return { found: [...first.values()], unreadable };
 }
+
+// ── Part 2: who really acted, and the daily naming ────────────────────────────────────────────────────────────────────
+
+export const WEEK_MS = 7 * 86_400_000;
+export interface SqlLike { exec(query: string, ...bindings: unknown[]): { toArray(): Record<string, unknown>[] } }
+/** The records this file needs; AgentRecord (src/agent-records.ts) fits. */
+export interface RecordLike { id: string; names: string[]; engine: string; work: string[] | null }
+
+/** Kinds of work (docs/delegation.md) that mean one role. A kind not listed here is not guessed. */
+const ROLE_OF_WORK: Record<string, Role> = { code: "builder", check: "checker", scout: "scout", research: "scout", digest: "reporter", spec: "planner" };
+
+const wholeWord = (name: string, text: string): boolean => {
+  const n = normId(name), t = normId(text);
+  return n !== null && t !== null && new RegExp(`(?<![\\p{L}\\p{N}])${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}])`, "u").test(t);
+};
+/** The record's id when the name is its id or answers to one of its names (whole word); else the name itself, cleaned. */
+export function resolveAgent(records: readonly RecordLike[], raw: unknown): string | null {
+  const id = normId(raw);
+  if (id === null) return null;
+  for (const r of records) if (normId(r.id) === id || r.names.some((n) => wholeWord(n, id))) return normId(r.id);
+  return id;
+}
+
+/** The roster of agents Harbor knows (the connection records). Role comes from the kinds of work only when they all mean one role; the limit is not in the records, so it is null. */
+export function rosterFromRecords(records: unknown): MadeRoster {
+  if (!Array.isArray(records)) return { ok: false, reason: "the agent records are not a list" };
+  if (records.length === 0) return { ok: false, reason: "the agent records are empty" };
+  const agents = new Map<string, Agent>();
+  for (const [i, r] of (records as Partial<RecordLike>[]).entries()) {
+    const id = normId(r?.id);
+    if (id === null) return { ok: false, reason: `record ${i + 1} has no readable id` };
+    if (agents.has(id)) return { ok: false, reason: `${id} is on the records twice` };
+    const roles = new Set((Array.isArray(r.work) ? r.work : []).map((w) => ROLE_OF_WORK[w]));
+    const role = roles.size === 1 && !roles.has(undefined as never) ? [...roles][0]! : null;
+    agents.set(id, { id, role, engine: typeof r.engine === "string" ? r.engine : "", maxOpen: null });
+  }
+  return { ok: true, roster: { agents } };
+}
+
+/** One plain line for a person or a thread: no mentions, markup, links or line breaks, short. */
+export function safeName(raw: unknown, max = 40): string {
+  const t = String(raw ?? "").normalize("NFKC").replace(/[\p{Cf}\p{Cc}]/gu, " ").replace(/[@#\[\]<>`*_~|\\:/]/g, "").replace(/\s+/g, " ").trim();
+  return t.length > max ? `${t.slice(0, max - 1).trimEnd()}…` : t;
+}
+
+export interface Scan {
+  /** "could not read" = the roster or every source failed; "ok" with an empty list = nothing found. */
+  state: "ok" | "could not read";
+  reason?: string;
+  found: Unplanned[];
+  /** Sources that could not be read this time (a partial answer, never "nothing"). */
+  sourcesFailed: string[];
+  unreadable: number;
+}
+
+const tableThere = (sql: SqlLike, t: string): boolean => sql.exec("SELECT 1 AS n FROM sqlite_master WHERE type = 'table' AND name = ?", t).toArray().length > 0;
+
+/**
+ * Who acted in the last seven days: builds (attempts), hand-overs (handoff_lines) and agent messages (seen_agents).
+ * A person can write a hand-over line too: their names are left out, and when nobody can say who is a person (`people` null) hand-overs
+ * count as not read. A build whose agent nobody recorded is no agent.
+ * Private work is left out entirely. A table that was never made is "nothing found"; one that fails to read is a failed source.
+ */
+export function actedLastWeek(sql: SqlLike, records: readonly RecordLike[], now: number, people: readonly string[] | null = []): { seen: Seen[]; sourcesFailed: string[] } {
+  const seen: Seen[] = [], sourcesFailed: string[] = [], from = now - WEEK_MS;
+  const source = (name: string, table: string, query: string, make: (r: Record<string, unknown>) => Seen | null, ...b: unknown[]) => {
+    try {
+      if (!tableThere(sql, table)) return;
+      for (const r of sql.exec(query, ...b).toArray()) { const s = make(r); if (s) seen.push(s); }
+    } catch { sourcesFailed.push(name); }
+  };
+  const num = (v: unknown) => (typeof v === "number" ? v : Number(v));
+  source("builds", "attempts", "SELECT repo, issue, agent, at FROM attempts WHERE at >= ? AND at <= ?",
+    (r) => (["", "unknown", "null"].includes(normId(r.agent) ?? "") || privateBuild(sql, String(r.repo), num(r.issue)) ? null : { agentId: String(r.agent), where: `a build of ${safeName(r.repo, 60)} #${num(r.issue)}`, at: num(r.at) }), from, now);
+  const human = new Set((people ?? []).flatMap((p) => { const n = normId(p); return n ? [n, n.split(" ")[0]!] : []; }));
+  if (people === null) sourcesFailed.push("hand-overs");
+  else source("hand-overs", "handoff_lines", "SELECT task, by_name, seen_at FROM handoff_lines WHERE private = 0 AND seen_at >= ? AND seen_at <= ?",
+    (r) => human.has(normId(r.by_name) ?? "") ? null : ({ agentId: String(r.by_name), where: `a hand-over of ${safeName(r.task, 60)}`, at: num(r.seen_at) }), from, now);
+  source("messages", "seen_agents", "SELECT agent, place, at FROM seen_agents WHERE last >= ? AND at <= ?",
+    (r) => ({ agentId: String(r.agent), where: `a message in ${safeName(r.place, 60)}`, at: num(r.at) }), from, now);
+  return { seen: seen.map((s) => ({ ...s, agentId: resolveAgent(records, s.agentId) ?? "" })), sourcesFailed };
+}
+function privateBuild(sql: SqlLike, repo: string, issue: number): boolean {
+  try { return sql.exec("SELECT 1 AS n FROM items WHERE issue = ? AND issue_repo = ? AND origin_space IS NOT NULL LIMIT 1", issue, repo).toArray().length > 0; }
+  catch { return true; } // can't tell: treat as private
+}
+
+/** The whole look: roster from the records, sources from the database, strangers named. Never throws. */
+export function scanUnplanned(sql: SqlLike, records: unknown, now: number, people: readonly string[] | null = []): Scan {
+  try {
+    const made = rosterFromRecords(records);
+    if (!made.ok) return { state: "could not read", reason: made.reason, found: [], sourcesFailed: [], unreadable: 0 };
+    if (!Number.isFinite(now)) return { state: "could not read", reason: "the clock is not readable", found: [], sourcesFailed: [], unreadable: 0 };
+    const { seen, sourcesFailed } = actedLastWeek(sql, records as RecordLike[], now, people);
+    if (sourcesFailed.length === 3) return { state: "could not read", reason: "no record of work could be read", found: [], sourcesFailed, unreadable: 0 };
+    const out = unplanned(made.roster, seen);
+    return { state: "ok", found: out.found.map((f) => ({ ...f, agentId: safeName(f.agentId) || "(unreadable name)", firstWhere: safeName(f.firstWhere, 90) })), sourcesFailed, unreadable: out.unreadable };
+  } catch (e) {
+    return { state: "could not read", reason: safeName(String(e), 80), found: [], sourcesFailed: [], unreadable: 0 };
+  }
+}
+
+export interface Store { get(key: string): Promise<unknown>; put(key: string, value: unknown): Promise<void> }
+const chains = new WeakMap<object, Promise<unknown>>();
+
+/**
+ * Once a day: say each unknown agent once, ever, in #team. The day and the name are marked before the post, so two events at once
+ * or a restart in the middle say it once; a failed post takes the name back so the next day tries again. Returns the names said.
+ */
+export function dailyUnplanned(d: { store: Store; sql: SqlLike; records: unknown; now: number; day: string; people?: readonly string[] | null; post: (text: string) => Promise<void> }): Promise<string[]> {
+  const run = (chains.get(d.store) ?? Promise.resolve()).then(async () => {
+    if ((await d.store.get("unplanned:day")) === d.day) return [];
+    const scan = scanUnplanned(d.sql, d.records, d.now, d.people);
+    if (scan.state !== "ok") { await d.store.put("unplanned:last", { day: d.day, state: scan.state, reason: scan.reason ?? "" }); return []; } // try again at the next tick
+    await d.store.put("unplanned:day", d.day);
+    const said = new Set(Array.isArray(await d.store.get("unplanned:said")) ? ((await d.store.get("unplanned:said")) as string[]) : []);
+    const fresh = scan.found.filter((f) => !said.has(f.agentId));
+    if (!fresh.length) return [];
+    await d.store.put("unplanned:said", [...said, ...fresh.map((f) => f.agentId)].slice(-500));
+    try {
+      await d.post(`👀 An agent nobody planned: ${fresh.map((f) => `**${f.agentId}** (first seen: ${f.firstWhere})`).join("; ")}. It is not on the roster. I only name it; I stop nobody.`);
+    } catch {
+      await d.store.put("unplanned:said", [...said].slice(-500));
+      return [];
+    }
+    return fresh.map((f) => f.agentId);
+  });
+  chains.set(d.store, run.catch(() => undefined));
+  return run;
+}
+
+/** Remember that an agent spoke in a shared Space (first and last time; private Spaces are never passed in). Never throws; true when a row was added. */
+export function noteAgentSeen(sql: SqlLike, agentName: unknown, place: unknown, at: number): boolean {
+  try {
+    const agent = safeName(agentName, 60), where = safeName(place, 60);
+    if (!agent || !where || !Number.isFinite(at)) return false;
+    sql.exec("CREATE TABLE IF NOT EXISTS seen_agents (agent TEXT NOT NULL, place TEXT NOT NULL, at INTEGER NOT NULL, last INTEGER NOT NULL, PRIMARY KEY (agent, place))");
+    sql.exec("DELETE FROM seen_agents WHERE last < ?", at - 2 * WEEK_MS);
+    const had = sql.exec("SELECT 1 AS n FROM seen_agents WHERE agent = ? AND place = ?", agent, where).toArray().length;
+    if (had) { sql.exec("UPDATE seen_agents SET last = MAX(last, ?) WHERE agent = ? AND place = ?", at, agent, where); return false; } // still at work: it stays on the screen
+    sql.exec("INSERT OR IGNORE INTO seen_agents (agent, place, at, last) VALUES (?,?,?,?)", agent, where, at, at);
+    return true;
+  } catch { return false; }
+}
 HARBOR_EOF
 
 cat > src/ticket-graph.ts <<'HARBOR_EOF'
 // Runway 134, part 1: tickets that wait for each other, and one first look.
-// Pure code: no network, no model, no clock. Nothing in Harbor calls it yet.
+// Pure code: no model, no clock. Part 2 (bottom of the file) reads GitHub only through a function it is handed.
+
+import { pullFor } from "./live";
 
 export type TicketState = "open" | "done" | "dropped";
 export type TriageState = "needs-info" | "ready" | "needs-person" | "duplicate" | "wont-do";
@@ -19791,7 +20511,8 @@ export function readBlockedBy(text: unknown): number[] | null {
   if (typeof text !== "string") return null;
   const clean = stripQuoted(text);
   const found = new Set<number>();
-  const add = (s: string) => { for (const m of s.matchAll(/#(\d{1,15})\b/g)) { const n = Number(m[1]); if (Number.isSafeInteger(n) && n > 0) found.add(n); } };
+  // "owner/repo#12" is a ticket in another repo, not #12 here (part 1 read it as #12: fixed in part 2).
+  const add = (s: string) => { for (const m of s.matchAll(/(?<![\w./-])#(\d{1,15})\b/g)) { const n = Number(m[1]); if (Number.isSafeInteger(n) && n > 0) found.add(n); } };
   for (const m of clean.matchAll(/^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?depends on:?(?:\*\*)?:?[ \t]*(.*)$/gim)) add(m[1]);
   for (const m of clean.matchAll(/\bblocked by[ \t]+(#\d+(?:[ \t]*(?:,|and|&)[ \t]*#\d+)*)/gi)) add(m[1]);
   return [...found].sort(cmp);
@@ -19837,13 +20558,177 @@ export function whyWaiting(ticket: Ticket, tickets: Ticket[]): string {
   if (circle && circle.kind === "circle") return `Needs a person: it is in a circle with ${nums(circle.tickets.filter((n) => n !== ticket.number))}.`;
   const open = bl.filter((b) => by.get(b)!.state !== "done");
   if (open.length) return `Waiting for ${nums(open)}.`;
-  return "Ready: nothing is blocking it.";
+  return NOTHING_BLOCKS;
 }
 
 function nums(ns: number[]): string {
   const s = [...ns].sort(cmp);
   const shown = s.slice(0, 3).map((n) => `#${n}`).join(", ");
   return s.length > 3 ? `${shown} and ${s.length - 3} more` : shown;
+}
+
+/** Blockers named as "owner/repo#12" on a "Depends on:" line. They live in another repo and are looked up there. */
+export function readOtherRepoBlockers(text: unknown): Array<{ repo: string; number: number }> {
+  if (typeof text !== "string") return [];
+  const out = new Map<string, { repo: string; number: number }>();
+  for (const line of stripQuoted(text).matchAll(/^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?depends on:?(?:\*\*)?:?[ \t]*(.*)$/gim))
+    for (const m of line[1].matchAll(/(?<![\w./-])([\w.-]{1,100}\/[\w.-]{1,100})#(\d{1,15})\b/g)) {
+      const n = Number(m[2]);
+      if (Number.isSafeInteger(n) && n > 0) out.set(`${m[1].toLowerCase()}#${n}`, { repo: m[1].toLowerCase(), number: n });
+    }
+  return [...out.values()];
+}
+
+// ── Runway 134, part 2: what each waiting train issue waits for. Reads and shows; scripts/dispatch.mjs still decides. ──
+
+export interface RawIssue { number: number; state?: string; state_reason?: string | null; title?: string | null; body?: unknown; labels?: Array<{ name?: string } | string>; pull_request?: unknown }
+/** A looked-up ticket: the issue, null = GitHub says it does not exist, "unread" = could not ask. Three answers, never merged. */
+export type Found = RawIssue | null | "unread";
+export interface WaitRow { repo: string; number: number; title: string | null; line: string }
+export interface WaitRead { rows: WaitRow[]; /** repos that could not be read at all */ blind: string[]; /** numbers only: circles, dropped or missing blockers */ alerts: string[] }
+
+const NOTHING_BLOCKS = "Ready: nothing is blocking it.";
+const hasLabel = (i: RawIssue, name: string) => (i.labels ?? []).some((l) => (typeof l === "string" ? l : l?.name) === name);
+/** Same rule as dispatch.mjs: only "closed as completed" is done. Any other close means it will not be done. */
+const stateOf = (i: RawIssue): TicketState => (i.state !== "closed" ? "open" : i.state_reason === "completed" ? "done" : "dropped");
+const MAX_LOOKUPS = 40;
+
+/** A title for a phone line: one line, no markup, no mentions, no control or direction characters, 50 characters. */
+export function plainTitle(t: unknown): string | null {
+  if (typeof t !== "string") return null;
+  const s = t.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069`*_\[\]<>|\\]/g, " ").replace(/@/g, "@\u200b").replace(/\s+/g, " ").trim();
+  if (!s) return null;
+  const cp = Array.from(s);
+  return cp.length > 50 ? `${cp.slice(0, 49).join("")}…` : s;
+}
+
+/** The waiting lines for one repo's open train issues. `rows` holds only issues with no builder and no pull request yet. */
+export function waitingLines(repo: string, open: RawIssue[], found: Map<string, Found>, isPrivate: (n: number) => boolean = () => false, back: (n: number) => boolean = () => false): { rows: WaitRow[]; alerts: string[] } {
+  const here = repo.toLowerCase();
+  const tickets: Ticket[] = [];
+  const seen = new Set<number>();
+  const foundAt = (r: string, n: number): Found | undefined => found.get(`${r.toLowerCase()}#${n}`);
+  for (const i of open) if (!seen.has(i.number)) { seen.add(i.number); tickets.push({ number: i.number, state: "open", blockedBy: [] }); }
+  const local = new Map<number, number[]>(), unread = new Map<number, string[]>(), extra = new Map<number, Array<{ ref: string; st: "open" | "done" | "dropped" | "missing" | "unread" }>>();
+  const mine = (n: number) => tickets.find((t) => t.number === n)!;
+  const asTicket = (n: number, f: RawIssue) => { if (!seen.has(n)) { seen.add(n); tickets.push({ number: n, state: stateOf(f), blockedBy: [] }); } };
+  for (const i of open) {
+    const want = readBlockedBy(i.body ?? "");
+    if (want === null) { unread.set(i.number, ["its description"]); continue; }
+    const ok: number[] = [];
+    for (const b of want) {
+      if (seen.has(b) && open.some((o) => o.number === b)) { ok.push(b); continue; }
+      const f = foundAt(here, b);
+      if (f === undefined || f === "unread" || (f && f.pull_request)) { unread.set(i.number, [...(unread.get(i.number) ?? []), `#${b}`]); continue; }
+      if (f === null) { ok.push(b); continue; } // not in the list: problems() calls it missing
+      asTicket(b, f); ok.push(b);
+    }
+    local.set(i.number, ok);
+    for (const o of readOtherRepoBlockers(i.body ?? "")) {
+      const ref = `${o.repo}#${o.number}`;
+      if (o.repo === here) { // a spelled-out link to this repo is a local blocker
+        const f = foundAt(here, o.number);
+        if (f === undefined || f === "unread" || (f && f.pull_request)) unread.set(i.number, [...(unread.get(i.number) ?? []), `#${o.number}`]);
+        else { if (f) asTicket(o.number, f); ok.push(o.number); }
+        continue;
+      }
+      const f = foundAt(o.repo, o.number);
+      extra.set(i.number, [...(extra.get(i.number) ?? []), { ref, st: f === undefined || f === "unread" || (f !== null && !!f.pull_request) ? "unread" : f === null ? "missing" : stateOf(f) }]);
+    }
+  }
+  for (const [n, ok] of local) mine(n).blockedBy = [...new Set(ok)];
+  const probs = problems(tickets), alerts: string[] = [];
+  const waiting = open.filter((i) => !hasLabel(i, "building") && !i.pull_request && !back(i.number)); // back = its pull request is open: it started and returned
+  const names = new Set(waiting.map((i) => i.number));
+  for (const p of probs) {
+    if (p.kind === "circle" && p.tickets.some((n) => names.has(n))) alerts.push(`${here.split("/")[1]}: ${nums(p.tickets)} wait for each other`);
+    else if ((p.kind === "missing" || p.kind === "dropped") && names.has(p.ticket)) alerts.push(`${here.split("/")[1]}: #${p.ticket} waits for #${p.blocker}, which ${p.kind === "missing" ? "does not exist" : "was dropped"}`);
+    else if (p.kind === "self" && names.has(p.ticket)) alerts.push(`${here.split("/")[1]}: #${p.ticket} waits for itself`);
+  }
+  for (const [n, list] of extra) if (names.has(n)) for (const e of list) if (e.st === "missing" || e.st === "dropped") alerts.push(`${here.split("/")[1]}: #${n} waits for ${e.ref}, which ${e.st === "missing" ? "does not exist" : "was dropped"}`);
+  const rows: WaitRow[] = waiting.map((i) => {
+    const base = whyWaiting(mine(i.number), tickets), ex = extra.get(i.number) ?? [], bad = unread.get(i.number) ?? [];
+    let line = base;
+    if (base.startsWith("Needs a person")) line = base;
+    else if (bad.length || ex.some((e) => e.st === "unread")) line = `Could not read ${[...bad, ...ex.filter((e) => e.st === "unread").map((e) => e.ref)].join(", ")}, so it is not known what it waits for.`;
+    else if (ex.some((e) => e.st === "missing")) line = `Needs a person: blocker ${ex.filter((e) => e.st === "missing").map((e) => e.ref).join(", ")} does not exist.`;
+    else if (ex.some((e) => e.st === "dropped")) line = `Needs a person: blocker ${ex.filter((e) => e.st === "dropped").map((e) => e.ref).join(", ")} was dropped.`;
+    else if (ex.some((e) => e.st === "open")) {
+      const refs = ex.filter((e) => e.st === "open").map((e) => e.ref).join(", ");
+      line = base.startsWith("Waiting for ") ? `${base.slice(0, -1)} and ${refs}.` : `Waiting for ${refs}.`;
+    }
+    if (hasLabel(i, "needs-human")) line = "Needs a person: the dispatcher took it out of the queue.";
+    else if (line === NOTHING_BLOCKS) line = hasLabel(i, "ready") ? "Ready: it starts when a slot is free." : "Not queued: it has no ready label, so it is built in an agent's own app or waits for a yes.";
+    return { repo, number: i.number, title: isPrivate(i.number) ? null : plainTitle(i.title), line };
+  }).sort((a, b) => a.number - b.number);
+  return { rows, alerts };
+}
+
+/** Reads each repo's open train issues and their blockers through `get` (GitHub GET). A repo it cannot read is `blind`, never empty. */
+export async function readWaiting(get: (path: string) => Promise<unknown>, repos: string[], isPrivate: (repo: string, n: number) => boolean = () => false): Promise<WaitRead> {
+  const out: WaitRead = { rows: [], blind: [], alerts: [] };
+  const gone = (e: unknown) => /\b(404|410)\b/.test(String(e));
+  await Promise.all([...new Set(repos.map((r) => r.toLowerCase()))].map(async (repo) => {
+    try {
+      const open: RawIssue[] = [];
+      for (let page = 1; page <= 5; page++) {
+        const got = await get(`/repos/${repo}/issues?state=open&labels=train&per_page=100&page=${page}`);
+        if (!Array.isArray(got)) throw new Error("not a list");
+        open.push(...(got as RawIssue[]).filter((i) => i && typeof i.number === "number" && !i.pull_request));
+        if (got.length < 100) break;
+        if (page === 5) throw new Error("too many to read");
+      }
+      const found = new Map<string, Found>(), need: Array<[string, number]> = [];
+      const inList = new Set(open.map((i) => i.number));
+      for (const i of open) {
+        for (const b of readBlockedBy(i.body ?? "") ?? []) if (!inList.has(b)) need.push([repo, b]);
+        for (const o of readOtherRepoBlockers(i.body ?? "")) need.push([o.repo, o.number]);
+      }
+      let looked = 0;
+      for (const [r, n] of need) {
+        const key = `${r}#${n}`;
+        if (found.has(key)) continue;
+        if (r !== repo && !repos.some((x) => x.toLowerCase() === r)) { found.set(key, "unread"); continue; } // not a repo Harbor reads
+        if (++looked > MAX_LOOKUPS) { found.set(key, "unread"); continue; }
+        try { found.set(key, (await get(`/repos/${r}/issues/${n}`)) as RawIssue); }
+        catch (e) { found.set(key, gone(e) ? null : "unread"); }
+      }
+      // An issue whose pull request is open has started and come back. If the pull requests can't be read, that is said beside the list.
+      let pulls: { number: number; body?: string | null; head?: { ref?: string } }[] = [];
+      try { const got = await get(`/repos/${repo}/pulls?state=open&per_page=100`); if (!Array.isArray(got)) throw new Error("not a list"); pulls = got; } catch { out.blind.push(repo); }
+      const r = waitingLines(repo, open, found, (n) => isPrivate(repo, n), (n) => pullFor(n, pulls) !== null);
+      out.rows.push(...r.rows); out.alerts.push(...r.alerts);
+    } catch { out.blind.push(repo); }
+  }));
+  out.rows.sort((a, b) => a.repo.localeCompare(b.repo) || a.number - b.number);
+  out.alerts.sort();
+  return out;
+}
+
+/** The answer to "@LLD Agent waiting": at most 14 lines. "Could not read" and "nothing waits" are different sentences. */
+export function waitingReply(r: WaitRead): string {
+  const short = (repo: string) => repo.split("/")[1] ?? repo;
+  const note = r.blind.length ? `Could not read ${r.blind.map(short).join(" and ")} on GitHub.` : "";
+  if (!r.rows.length) return r.blind.length ? `${note} So it is not known what is waiting there.` : "Nothing is waiting: every open train issue has started.";
+  const room = 14 - (note ? 1 : 0), many = r.rows.length > room, take = many ? room - 1 : room;
+  const lines = r.rows.slice(0, take).map((w) => `${short(w.repo)}#${w.number}${w.title ? ` ${w.title}` : ""}: ${w.line}`);
+  if (many) lines.push(`and ${r.rows.length - take} more.`);
+  if (note) lines.push(note);
+  return lines.join("\n");
+}
+
+/** Rings once per distinct set of problems, across two events at once and a restart. `ring` failing leaves it to try again. */
+export async function ringOnce(memo: { last?: string }, store: { get(k: string): Promise<unknown>; put(k: string, v: string): Promise<unknown> }, alerts: string[], ring: (body: string) => Promise<unknown>): Promise<boolean> {
+  const key = [...new Set(alerts)].sort().join("\n");
+  if (!key) { if (memo.last) { memo.last = undefined; await store.put("waiting:rung", "").catch(() => {}); } return false; } // cleared: the same trouble later rings again
+  if (memo.last === key) return false; // set before the first await: a second event at once sees it
+  const before = memo.last; memo.last = key;
+  try {
+    if ((await store.get("waiting:rung")) === key) return false;
+    await ring(key.split("\n").slice(0, 8).join("\n"));
+    await store.put("waiting:rung", key);
+    return true;
+  } catch (err) { memo.last = before; throw err; }
 }
 HARBOR_EOF
 
@@ -20028,7 +20913,9 @@ HARBOR_EOF
 cat > src/ask-batch.ts <<'HARBOR_EOF'
 // Runway 156, part 1: questions for a person, asked together.
 // Pure code. No network, no model, no clock: the caller passes the time in.
-// Nothing in Harbor calls this yet.
+// Part 2 (below) stores, sends and reads; src/intake.ts calls it.
+
+import { scrub, type AttemptSql } from "./attempts";
 
 export const MAX_PER_MESSAGE = 6;
 export const NO_MERGES = "no merges yet";
@@ -20100,7 +20987,8 @@ export function addAsk(list: readonly Ask[], input: AskInput): AddResult {
   if (!Number.isInteger(input.suggested) || input.suggested < 0 || input.suggested >= answers.length) return bad("the suggested answer is not one of the answers");
   const why = clean(input.why);
   if (!why) return bad("why it suggests that answer is missing");
-  if (input.deadline !== undefined && !Number.isFinite(input.deadline)) return bad("the deadline is not a time");
+  // Part 2 fix: a finite number past the Date range (8.64e15) passed here and then made batchText throw.
+  if (input.deadline !== undefined && !(Number.isFinite(input.deadline) && Math.abs(input.deadline) <= 8.64e15)) return bad("the deadline is not a time");
   if (input.stuck !== undefined && !Array.isArray(input.stuck)) return bad("what is stuck must be a list");
   if (input.stopsWork !== undefined && typeof input.stopsWork !== "boolean") return bad("stopsWork must be true or false");
   const stuck = uniqText((input.stuck ?? []).map(clean).filter(Boolean));
@@ -20283,6 +21171,295 @@ export function asksPerMerge(asks: unknown, merges: unknown): number | typeof NO
   if (merges === 0) return NO_MERGES;
   const sent = asks.filter((a) => a && typeof a === "object" && typeof (a as Ask).sentAt === "number").length;
   return sent / merges;
+}
+
+// ── Part 2: store the asks, send them together, read the answers back ─────────────────────────────────────────────────────
+// Storage is the Durable Object's SQLite (the caller passes it in, so tests run it on node:sqlite); the three effects
+// (post a message, one phone ping, who is a person) are ports. Nothing here throws to its caller.
+
+export const TEAM = "team";
+export const TZ = "America/Chicago";
+/** 8:00, 12:00 and 17:00 in Texas. */
+export const BATCH_TIMES = [8 * 60, 12 * 60, 17 * 60];
+/** An ask due within two hours rings at once. */
+export const NEAR_MS = 2 * 3_600_000;
+/** A set-time message goes out only within this long after the set time (the tick runs every five minutes). */
+export const GRACE_MS = 30 * 60_000;
+/** A send that claimed its slot but never recorded a message id is given up after this long, so a question is never lost. */
+export const STUCK_CLAIM_MS = 15 * 60_000;
+export const RATE_DAYS = 28;
+export const NOT_ON_RECORD = "not on record";
+export const TEAM_RULES: Rules = { tz: TZ, sendTimes: BATCH_TIMES, nearMs: NEAR_MS };
+
+export function ensureAsks(sql: AttemptSql): void {
+  sql.exec("CREATE TABLE IF NOT EXISTS asks (id TEXT NOT NULL, scope TEXT NOT NULL, json TEXT NOT NULL, sent_at INTEGER, state TEXT NOT NULL DEFAULT 'open', answer TEXT, PRIMARY KEY (id, scope))");
+  sql.exec("CREATE TABLE IF NOT EXISTS ask_origins (id TEXT NOT NULL, scope TEXT NOT NULL, space TEXT NOT NULL, root TEXT NOT NULL, PRIMARY KEY (id, scope, space, root))");
+  sql.exec("CREATE TABLE IF NOT EXISTS ask_batches (space TEXT NOT NULL, msg TEXT NOT NULL, scope TEXT NOT NULL, ids TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (space, msg))");
+  sql.exec("CREATE TABLE IF NOT EXISTS ask_claims (key TEXT PRIMARY KEY, at INTEGER NOT NULL, done INTEGER NOT NULL DEFAULT 0)");
+  sql.exec("CREATE TABLE IF NOT EXISTS ask_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL)");
+}
+
+export interface AskPorts {
+  /** Post in `space` (in thread `root` when given). Resolves to the new message's id; rejects when it was not posted. */
+  post(space: string, root: string | null, body: string): Promise<string>;
+  /** One phone ping. `alone` = one question that cannot wait. A private ping must carry no question words. */
+  ping(p: { title: string; body: string; alone: boolean; private: boolean }): Promise<unknown>;
+  teamSpace(): Promise<string>;
+  /** true = a person, false = an agent or Harbor itself, null = could not tell (counts as no). */
+  isPerson(memberId: string): Promise<boolean | null>;
+}
+export interface Source { space?: string; root?: string; private: boolean }
+
+const scopeOf = (src: Source): string | null => (src.private ? src.space || null : TEAM);
+const num = (v: unknown): number | null => (v === null || v === undefined ? null : Number.isFinite(Number(v)) ? Number(v) : null);
+
+function loadOpen(sql: AttemptSql, scope: string): Ask[] {
+  return sql.exec("SELECT id, json, sent_at FROM asks WHERE scope = ? AND state = 'open' ORDER BY rowid", scope).toArray().map((r) => {
+    const a = JSON.parse(String(r.json)) as Ask, s = num(r.sent_at);
+    delete a.sentAt;
+    return s === null ? a : { ...a, sentAt: s };
+  });
+}
+function save(sql: AttemptSql, scope: string, a: Ask): void {
+  const { sentAt: _s, ...rest } = a;
+  sql.exec("INSERT INTO asks (id, scope, json) VALUES (?,?,?) ON CONFLICT(id, scope) DO UPDATE SET json = excluded.json", a.id, scope, JSON.stringify(rest));
+}
+
+export type Filed = { ok: true; added: boolean; ask: Ask; scope: string } | { ok: false; error: string };
+
+/**
+ * Keep one ask. A private Space's ask is kept under that Space and nowhere else; everything else is the team's. Words are
+ * made safe first (no @, no secrets, no markup). The same question again, from anyone, is one ask. Synchronous, so two
+ * events at once cannot both write. Never throws.
+ */
+export function fileAsk(sql: AttemptSql, src: Source, input: AskInput, now: number): Filed {
+  try {
+    if (!Number.isFinite(now)) return { ok: false, error: "the time is not a time" };
+    if (!src || typeof src !== "object") return { ok: false, error: "no source given" };
+    const scope = scopeOf(src);
+    if (!scope) return { ok: false, error: "a private ask needs its Space" };
+    if (!input || typeof input !== "object") return { ok: false, error: "no ask given" };
+    ensureAsks(sql);
+    const safe: AskInput = {
+      ...input,
+      by: scrub(input.by, 60),
+      question: scrub(input.question, 300),
+      answers: Array.isArray(input.answers) ? input.answers.map((x) => scrub(x, 80)) : (input.answers as never),
+      why: scrub(input.why, 120),
+      ...(Array.isArray(input.stuck) ? { stuck: input.stuck.map((x) => scrub(x, 80)) } : {}),
+    };
+    // A question that was answered before and comes again is a new ask.
+    const key = askKey(safe.question);
+    if (key && sql.exec("SELECT 1 AS n FROM asks WHERE id = ? AND scope = ? AND state <> 'open'", key, scope).toArray().length) {
+      sql.exec("DELETE FROM asks WHERE id = ? AND scope = ?", key, scope);
+      sql.exec("DELETE FROM ask_origins WHERE id = ? AND scope = ?", key, scope);
+    }
+    const r = addAsk(loadOpen(sql, scope), safe);
+    if (!r.ok) return { ok: false, error: r.error };
+    save(sql, scope, r.ask);
+    if (src.space && src.root) sql.exec("INSERT OR IGNORE INTO ask_origins (id, scope, space, root) VALUES (?,?,?,?)", r.ask.id, scope, src.space, src.root);
+    sql.exec("INSERT OR IGNORE INTO ask_meta (k, v) VALUES ('since', ?)", now);
+    return { ok: true, added: r.added, ask: r.ask, scope };
+  } catch (e) {
+    return { ok: false, error: `could not keep the ask: ${String(e).slice(0, 120)}` };
+  }
+}
+
+/** Minutes since the latest set time today in `tz`, or null when none has come yet today. */
+export function sinceSetTime(now: number, rules: Pick<Rules, "tz" | "sendTimes">): number | null {
+  const here = localParts(now, rules.tz), past = rules.sendTimes.filter((t) => t <= here.minute);
+  return past.length ? here.minute - Math.max(...past) : null;
+}
+/** One key per local day and set time, so a restart in the same slot finds the send already made. */
+export function slotKey(now: number, rules: Pick<Rules, "tz" | "sendTimes">): string {
+  const here = localParts(now, rules.tz), times = [...rules.sendTimes].sort((a, b) => a - b), past = times.filter((t) => t <= here.minute);
+  return past.length ? `${here.day}:${past[past.length - 1]}` : `${here.day - 1}:${times[times.length - 1]}`;
+}
+
+const near = (a: Ask, now: number, rules: Rules) => a.stopsWork || (a.deadline !== undefined && a.deadline - now <= rules.nearMs);
+
+/** Take the one-time claim for a key. A claim never finished within STUCK_CLAIM_MS is taken over. Synchronous. */
+function claim(sql: AttemptSql, key: string, now: number): boolean {
+  const old = sql.exec("SELECT at, done FROM ask_claims WHERE key = ?", key).toArray()[0];
+  if (old) {
+    if (Number(old.done) || now - Number(old.at) < STUCK_CLAIM_MS) return false;
+    sql.exec("UPDATE ask_claims SET at = ? WHERE key = ?", now, key);
+    return true;
+  }
+  sql.exec("INSERT INTO ask_claims (key, at, done) VALUES (?,?,0)", key, now);
+  return true;
+}
+const unclaim = (sql: AttemptSql, key: string) => { try { sql.exec("DELETE FROM ask_claims WHERE key = ? AND done = 0", key); } catch { /* nothing to give back */ } };
+
+export interface Sent { messages: number; asks: number }
+
+/**
+ * Send what is due. One ask that stops all work, or is due within two hours, goes alone at once. The rest go together in one
+ * message, only within half an hour after 8:00, 12:00 or 17:00 Texas time, at most six, once per slot even after a restart.
+ * A private Space's asks go only into that Space. `aloneOnly` (used right after an ask is filed) never sends the set-time message.
+ * One ping per message. A post that fails leaves its asks unsent for the next tick; a ping that fails never undoes a post.
+ */
+export async function sendDue(sql: AttemptSql, ports: AskPorts, now: number, opts: { aloneOnly?: boolean; rules?: Rules } = {}): Promise<Sent | { error: string }> {
+  const out: Sent = { messages: 0, asks: 0 };
+  try {
+    ensureAsks(sql);
+    const rules = opts.rules ?? TEAM_RULES;
+    const scopes = sql.exec("SELECT DISTINCT scope FROM asks WHERE state = 'open' AND sent_at IS NULL").toArray().map((r) => String(r.scope));
+    for (const scope of scopes) {
+      try {
+        const last = num(sql.exec("SELECT v FROM ask_meta WHERE k = ?", `last:${scope}`).toArray()[0]?.v);
+        const r = batch(loadOpen(sql, scope), now, { ...rules, ...(last !== null ? { lastBatchAt: last } : {}) });
+        if (!r.ok) return { error: r.error };
+        const inWindow = (sinceSetTime(now, rules) ?? Infinity) * 60_000 <= GRACE_MS;
+        const priv = scope !== TEAM;
+        let space: string | null = null;
+        for (const msg of r.messages) {
+          const alone = near(msg[0]!, now, rules);
+          if (!alone && (opts.aloneOnly || !inWindow)) continue;
+          const key = alone ? `alone:${scope}:${msg[0]!.id}` : `batch:${scope}:${slotKey(now, rules)}`;
+          if (!claim(sql, key, now)) continue;
+          let id: string;
+          try {
+            space ??= priv ? scope : await ports.teamSpace();
+            const head = alone ? "⏸ One question that cannot wait:" : `Questions for you (${msg.length}${r.waiting.length ? `, ${r.waiting.length} more wait for the next time` : ""}). Reply in this thread like "1b 2a".`;
+            id = await ports.post(space, null, `${head}\n\n${batchText(msg)}`);
+            if (typeof id !== "string" || !id) throw new Error("no message id");
+          } catch { unclaim(sql, key); continue; }
+          const keep = space!;
+          for (const a of msg) sql.exec("UPDATE asks SET sent_at = ? WHERE id = ? AND scope = ? AND sent_at IS NULL", now, a.id, scope);
+          sql.exec("INSERT OR REPLACE INTO ask_batches (space, msg, scope, ids, at) VALUES (?,?,?,?,?)", keep, id, scope, JSON.stringify(msg.map((a) => a.id)), now);
+          sql.exec("UPDATE ask_claims SET done = 1 WHERE key = ?", key);
+          if (!alone) sql.exec("INSERT INTO ask_meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v", `last:${scope}`, now);
+          out.messages++; out.asks += msg.length;
+          try {
+            await ports.ping(alone
+              ? { title: "⏸ A question cannot wait", body: priv ? "Open the thread in your Space to answer." : scrub(msg[0]!.question, 200), alone: true, private: priv }
+              : { title: `${msg.length} question${msg.length === 1 ? "" : "s"} for you`, body: priv ? "Open your Space to answer." : `Reply "1b 2a" in the #team thread. First: ${scrub(msg[0]!.question, 120)}`, alone: false, private: priv });
+          } catch { /* the message is out; a failed ping must not undo it */ }
+        }
+      } catch { /* one scope's trouble never stops the others */ }
+    }
+    return out;
+  } catch (e) {
+    return { error: `could not send: ${String(e).slice(0, 120)}` };
+  }
+}
+
+/** A question, kept and (when it cannot wait) sent now. Resolves true when it is an ask now. Never throws. */
+export async function fileAndSend(sql: AttemptSql, ports: AskPorts, src: Source, input: AskInput, now: number): Promise<boolean> {
+  const f = fileAsk(sql, src, input, now);
+  if (!f.ok) return false;
+  await sendDue(sql, ports, now, { aloneOnly: true });
+  return true;
+}
+
+// ── turn a blocked question into an ask, only when it really has the answers ─────────────────────────────────────────────
+
+export interface Offer { question: string; answers: string[]; suggested: number; why: string; stopsWork: boolean; deadline?: number }
+
+const STOPS = /\b(stops? all work|all work (?:is |has )?(?:stopped|blocked)|nothing (?:can|will) (?:go on|proceed|continue|move))\b/i;
+const DEADLINE = /\bdeadline:?\s*(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z)/i;
+
+/**
+ * Read lettered answers and a suggestion out of a question: "Which key? a) old b) new (suggested: b because it is shorter)".
+ * Needs two to four answers lettered a, b, c, d in order AND a suggestion with its reason. Anything else is free words:
+ * null, and the caller keeps the question's own ping. Never makes an answer up.
+ */
+export function offerOf(text: unknown): Offer | null {
+  const s = clean(text);
+  if (!s) return null;
+  // "(suggested: b because …)" may be followed by other words; without brackets the reason runs to the end.
+  const sug = /\(\s*suggested\s*:?\s*([a-d])\b[\s,:;.–—-]*([^)]*)\)/i.exec(s) ?? /\bsuggested\s*:?\s*([a-d])\b[\s,:;.–—-]*(.*)$/i.exec(s);
+  if (!sug || !clean(sug[2])) return null;
+  const body = s.slice(0, sug.index), marks = [...body.matchAll(/(?:^|\s)([a-d])\)\s+/gi)];
+  if (marks.length < 2 || marks.length > 4 || marks.some((m, i) => m[1]!.toLowerCase() !== LETTERS[i])) return null;
+  const question = clean(body.slice(0, marks[0]!.index));
+  const answers = marks.map((m, i) => clean(body.slice(m.index! + m[0].length, i + 1 < marks.length ? marks[i + 1]!.index : undefined)));
+  const suggested = LETTERS.indexOf(sug[1]!.toLowerCase());
+  if (!question || suggested >= answers.length || answers.some((a) => !a)) return null;
+  const d = DEADLINE.exec(s), deadline = d ? Date.parse(d[1]!) : NaN;
+  return { question, answers, suggested, why: clean(sug[2]), stopsWork: STOPS.test(s), ...(Number.isFinite(deadline) ? { deadline } : {}) };
+}
+
+/** A blocked build or hand-over line. True = kept as an ask; false = free words, the caller keeps its own ping as now. */
+export async function askBlocked(sql: AttemptSql, ports: AskPorts, src: Source, b: { by: string; task: string; question: string }, now: number): Promise<boolean> {
+  const o = offerOf(b.question);
+  if (!o) return false;
+  return fileAndSend(sql, ports, src, { by: b.by || "An agent", question: o.question, answers: o.answers, suggested: o.suggested, why: o.why, stuck: b.task ? [b.task] : [], stopsWork: o.stopsWork, ...(o.deadline !== undefined ? { deadline: o.deadline } : {}) }, now);
+}
+
+// ── hear a reply ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+export interface Reply { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string }
+export type Heard = "not ours" | "not a person" | "answered" | "left the batch" | "nothing to read" | "said not understood" | "failed";
+
+/**
+ * A person's reply. In a set-time message's thread: "1b 2a" is read with readAnswers and each answer goes to the thread its
+ * question came from; what was not understood is said once. In a question's own thread: that question leaves the batch.
+ * An agent's reply, or one from someone who cannot be told apart from an agent, answers nothing. Never throws.
+ */
+export async function hearAskReply(sql: AttemptSql, m: Reply, ports: AskPorts, now: number): Promise<Heard> {
+  try {
+    if (!m || typeof m.body !== "string" || !m.spaceId || !m.threadRootId || !m.messageId || !m.authorId) return "not ours";
+    ensureAsks(sql);
+    const bt = sql.exec("SELECT scope, ids FROM ask_batches WHERE space = ? AND msg = ?", m.spaceId, m.threadRootId).toArray()[0];
+    const own = bt ? [] : sql.exec("SELECT o.id AS id, o.scope AS scope FROM ask_origins o JOIN asks a ON a.id = o.id AND a.scope = o.scope WHERE o.space = ? AND o.root = ? AND a.state = 'open'", m.spaceId, m.threadRootId).toArray();
+    if (!bt && !own.length) return "not ours";
+    if ((await ports.isPerson(m.authorId)) !== true) return "not a person";
+
+    if (!bt) {
+      for (const o of own) sql.exec("UPDATE asks SET state = 'thread' WHERE id = ? AND scope = ? AND state = 'open'", o.id, o.scope);
+      return "left the batch";
+    }
+    const scope = String(bt.scope), ids = JSON.parse(String(bt.ids)) as string[];
+    const rows = ids.map((id) => sql.exec("SELECT json, state FROM asks WHERE id = ? AND scope = ?", id, scope).toArray()[0]);
+    if (rows.some((r) => !r)) return "failed";
+    const asks = rows.map((r) => JSON.parse(String(r!.json)) as Ask), read = readAnswers(m.body, asks);
+    let answered = 0;
+    const failed: string[] = [], lost: string[] = [];
+    for (const [i, r] of read.readings.entries()) {
+      if (r.state !== "answered" || String(rows[i]!.state) !== "open") continue;
+      const a = asks[i]!;
+      sql.exec("UPDATE asks SET state = 'answered', answer = ? WHERE id = ? AND scope = ? AND state = 'open'", `${r.letter}) ${a.answers[r.choice]}`, a.id, scope);
+      const origins = sql.exec("SELECT space, root FROM ask_origins WHERE id = ? AND scope = ?", a.id, scope).toArray();
+      let told = 0;
+      for (const o of origins) {
+        try { await ports.post(String(o.space), String(o.root), `✅ Answer to "${scrub(a.question, 160)}": ${r.letter}) ${scrub(a.answers[r.choice], 120)}`); told++; } catch { /* counted below */ }
+      }
+      if (origins.length && !told) { sql.exec("UPDATE asks SET state = 'open', answer = NULL WHERE id = ? AND scope = ?", a.id, scope); failed.push(String(i + 1)); } else answered++;
+      if (!origins.length) lost.push(String(i + 1));
+    }
+    const bad = read.readings.flatMap((r, i) => (r.state === NOT_UNDERSTOOD && String(rows[i]!.state) === "open" ? [String(i + 1)] : []));
+    const parts: string[] = [];
+    if (bad.length) parts.push(`I did not understand the answer to ${bad.join(", ")}`);
+    if (read.unread.length) parts.push(`I could not read: ${read.unread.slice(0, 5).map((x) => scrub(x, 20)).join(" ")}`);
+    if (failed.length) parts.push(`I could not pass on ${failed.join(", ")}; reply again`);
+    if (lost.length) parts.push(`${lost.join(", ")} had no thread to go back to, so the answer stays here`);
+    if (parts.length && claim(sql, `unread:${m.spaceId}:${m.messageId}`, now)) {
+      try { await ports.post(m.spaceId, m.threadRootId, `${parts.join(". ")}. Reply like "1b 2a".`); sql.exec("UPDATE ask_claims SET done = 1 WHERE key = ?", `unread:${m.spaceId}:${m.messageId}`); } catch { unclaim(sql, `unread:${m.spaceId}:${m.messageId}`); }
+      return answered ? "answered" : "said not understood";
+    }
+    return answered ? "answered" : "nothing to read";
+  } catch {
+    return "failed";
+  }
+}
+
+// ── the Bridge row ───────────────────────────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Questions asked per merged pull request, last RATE_DAYS. Four different answers: a number; "no merges yet"; "not on record"
+ * (nothing was ever kept, so 0 would be a guess); "could not read" (GitHub or the table). `merges` null = GitHub could not be read.
+ */
+export function askRate(sql: AttemptSql, merges: unknown, now: number): number | typeof NO_MERGES | typeof NOT_ON_RECORD | typeof COULD_NOT_READ {
+  try {
+    if (typeof merges !== "number" || !Number.isFinite(now)) return COULD_NOT_READ;
+    ensureAsks(sql);
+    if (sql.exec("SELECT 1 AS n FROM ask_meta WHERE k = 'since'").toArray().length === 0) return NOT_ON_RECORD;
+    const sent = sql.exec("SELECT sent_at FROM asks WHERE sent_at IS NOT NULL AND sent_at > ? AND sent_at <= ?", now - RATE_DAYS * 86_400_000, now).toArray().map((r) => ({ sentAt: Number(r.sent_at) }));
+    const v = asksPerMerge(sent, merges);
+    return typeof v === "number" ? Math.round(v * 100) / 100 : v;
+  } catch { return COULD_NOT_READ; }
 }
 HARBOR_EOF
 
@@ -20580,12 +21757,93 @@ export function asCase(p: Pair): EvalCase | null {
   if (!isPair(p)) return null;
   return { id: p.id, kind: p.kind, input: p.input, expected: p.final, draft: p.draft, drafter: p.drafter, approver: p.approver, at: p.at };
 }
+
+// ---- keeping them (runway 206, part 2) ----------------------------------------------------------------
+// Harbor's own table, made on first use inside the guarded calls below, so a failure here can never stop
+// the approval, and never the start of the Durable Object. Nothing in this section throws.
+
+export const MAX_PAIRS = 200;
+export const DRAFTER = "Spec writer";
+
+/** The part of a SQL handle used here (a Durable Object's `ctx.storage.sql`). */
+export type Sql = { exec(query: string, ...bindings: any[]): { toArray(): Record<string, unknown>[] } };
+
+const tables = (sql: Sql): void => {
+  sql.exec("CREATE TABLE IF NOT EXISTS draft_first (item_id TEXT PRIMARY KEY, text TEXT NOT NULL, at INTEGER NOT NULL)");
+  sql.exec("CREATE TABLE IF NOT EXISTS draft_pairs (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, drafter TEXT NOT NULL, approver TEXT NOT NULL, at INTEGER NOT NULL, draft TEXT NOT NULL, final TEXT NOT NULL, input TEXT, card TEXT NOT NULL DEFAULT '')");
+};
+
+const lines = (v: unknown): string[] => (Array.isArray(v) ? v.filter(isStr) : []);
+/** A spec draft as plain text. null: not readable as a draft (never an empty string). */
+export function specText(d: unknown): string | null {
+  if (!d || typeof d !== "object") return null;
+  const o = d as Record<string, unknown>;
+  if (!isStr(o.title) || !o.title.trim()) return null;
+  const list = (h: string, v: unknown) => (lines(v).length ? [`${h}:`, ...lines(v).map((x) => `- ${x}`)] : []);
+  return [o.title, isStr(o.description) ? o.description : "", ...list("Acceptance", o.acceptance), ...list("Evidence", o.evidence), ...list("Out of scope", o.out_of_scope)]
+    .filter((x) => x !== "").join("\n");
+}
+
+export type Noted = "kept" | "already" | "private" | "unreadable" | "failed";
+/** A spec is about to be re-drafted: keep the draft a person is revising, once. The first one wins. */
+export function noteFirstDraft(sql: Sql, itemId: string, draft: unknown, privateSpace: boolean, at: number): Noted {
+  try {
+    if (privateSpace) return "private";
+    const text = specText(draft);
+    if (text === null || looksLikeKey(text)) return "unreadable";
+    tables(sql);
+    if (sql.exec("SELECT 1 AS n FROM draft_first WHERE item_id = ?", itemId).toArray().length) return "already";
+    sql.exec("INSERT OR IGNORE INTO draft_first (item_id, text, at) VALUES (?, ?, ?)", itemId, text, at);
+    return "kept";
+  } catch { return "failed"; }
+}
+
+export type Kept = "kept" | "again" | "not-revised" | "unchanged" | "refused" | "failed";
+/** The approved spec: with a revised first draft on record, keep the pair. `approvedBy` comes from the record. */
+export function keepApproved(sql: Sql, itemId: string, finalDraft: unknown, who: { approvedBy: string; card: string; privateSpace: boolean; at: number }): { result: Kept; reason?: string } {
+  try {
+    tables(sql);
+    const first = sql.exec("SELECT text FROM draft_first WHERE item_id = ?", itemId).toArray()[0];
+    sql.exec("DELETE FROM draft_first WHERE item_id = ?", itemId); // the next revise starts from the next draft
+    if (!first) return { result: "not-revised" };
+    const final = specText(finalDraft);
+    if (final === null) return { result: "refused", reason: "could not read the approved spec" };
+    if (String(first.text) === final) return { result: "unchanged" };
+    const r = pair(String(first.text), final, {
+      kind: "spec", drafter: DRAFTER, approver: who.approvedBy.replace(/\s*\(typed[^)]*\)\s*$/, ""), at: who.at,
+      origin: who.privateSpace ? "private-space" : "team-space",
+    });
+    if (!r.ok) return { result: "refused", reason: r.reason };
+    const p = r.pair;
+    if (sql.exec("SELECT 1 AS n FROM draft_pairs WHERE id = ?", p.id).toArray().length) return { result: "again" };
+    sql.exec("INSERT OR IGNORE INTO draft_pairs (id, kind, drafter, approver, at, draft, final, input, card) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", p.id, p.kind, p.drafter, p.approver, p.at, p.draft, p.final, p.input, who.card);
+    sql.exec(`DELETE FROM draft_pairs WHERE seq NOT IN (SELECT seq FROM draft_pairs ORDER BY seq DESC LIMIT ${MAX_PAIRS})`);
+    return { result: "kept" };
+  } catch { return { result: "failed" }; }
+}
+
+const show = (s: string): string => (s.trim() ? s.replace(/[`@\n]/g, (c) => (c === "@" ? "@​" : " ")).slice(0, 80) : "(nothing)");
+/** `@LLD Agent lessons`. Could not read, nothing kept and no lesson yet are three different answers. */
+export function lessonsText(sql: Sql): string {
+  let rows: Record<string, unknown>[];
+  try {
+    tables(sql);
+    rows = sql.exec("SELECT id, kind, drafter, approver, at, draft, final, input, card FROM draft_pairs ORDER BY seq").toArray();
+  } catch { return "📚 Could not read the kept edits just now, so I can't say whether there is a lesson. Try again in a minute."; }
+  const l = lessons(rows);
+  const cards = new Map(rows.map((r) => [String(r.id), String(r.card || "")]));
+  const note = l.skipped ? ` (${l.skipped} could not be read)` : "";
+  if (!rows.length) return "📚 No lesson yet: no edited specs are kept so far (0 pairs). Nothing changes by itself; a person decides what to change in a prompt.";
+  if (!l.lessons.length) return `📚 No lesson yet: ${l.read} pair${l.read === 1 ? "" : "s"} kept${note}. An edit counts as a lesson when it was made ${LESSON_MIN} times or more.`;
+  const out = l.lessons.slice(0, 10).map((x) => `- "${show(x.from)}" → "${show(x.to)}": ${x.count} times (${x.pairs.map((id) => cards.get(id) || "unknown card").join(", ")})`);
+  return [`📚 ${l.lessons.length} lesson${l.lessons.length === 1 ? "" : "s"} from ${l.read} kept pairs${note}:`, ...out, "Nothing changes by itself: a person decides whether a prompt should change."].join("\n");
+}
 HARBOR_EOF
 
 cat > src/wake-on-change.ts <<'HARBOR_EOF'
 // Wake only when something changed (runway 193, part 1).
 // Pure code: no network, no model, no clock. The caller passes the time and stores the returned `next`.
-// Nothing in Harbor calls this yet.
+// Part 2 adds `watcher()`, which the night watch in src/intake.ts calls; the rest is unchanged.
 
 export const FAILED_LOOKS_BEFORE_ALERT = 3;
 const DAY_MS = 86_400_000;
@@ -20776,6 +22034,104 @@ export function week(log: readonly LogEntry[], now?: number): Week {
     if (e.look === "failed") w.failed++;
   }
   return w;
+}
+
+// ---- the night watch (runway 193, part 2) ------------------------------------------------------
+
+export const SAFETY_NET_MS = 6 * 3_600_000;
+/** No quiet hours and no daily cap: builds may run at night. */
+export const WATCH_RULES: Rules = { quietStart: 0, quietEnd: 0 };
+const KEY = { state: "nightwatch:state", start: "nightwatch:start", log: "nightwatch:log" } as const;
+
+/** What the dispatcher looks at: open train issues with labels, open pull requests with their head, the pause switch. No times, no counters. */
+export function dispatcherFingerprint(issues: unknown, pulls: unknown, paused: boolean, failed: readonly number[] = []): string {
+  if (!Array.isArray(issues) || !Array.isArray(pulls)) throw new TypeError("night watch: GitHub's list could not be read");
+  const label = (l: unknown) => typeof l === "string" ? l : (l as { name?: unknown } | null)?.name;
+  const rows = issues.map((i: any) => {
+    if (!i || typeof i.number !== "number") throw new TypeError("night watch: an issue could not be read");
+    const labels = (Array.isArray(i.labels) ? i.labels : []).map(label);
+    if (labels.some((n: unknown) => typeof n !== "string")) throw new TypeError("night watch: a label could not be read");
+    return { n: i.number, labels: (labels as string[]).slice().sort() };
+  }).sort((a, b) => a.n - b.n);
+  const prs = pulls.map((p: any) => {
+    if (!p || typeof p.number !== "number" || typeof p.head?.sha !== "string") throw new TypeError("night watch: a pull request could not be read");
+    return { n: p.number, head: p.head.sha as string };
+  }).sort((a, b) => a.n - b.n);
+  return fingerprint({ issues: rows, pulls: prs, paused, failed: failed.slice().sort((a, b) => a - b) });
+}
+/**
+ * Failed builds among these issues, one entry for each failure. A failed build changes no label: the builder only edits its
+ * comment, and the dispatcher then owes a retry (scripts/dispatch.mjs, the same words). Without this it would wait six hours.
+ */
+export function failedBuilds(comments: unknown, building: readonly number[]): number[] {
+  if (!Array.isArray(comments)) throw new TypeError("night watch: the comments could not be read");
+  return comments.flatMap((c: any) => {
+    const n = Number(/\/issues\/(\d+)$/.exec(String(c?.issue_url ?? ""))?.[1]);
+    return c?.user?.login === "claude[bot]" && /encountered an error/i.test(String(c?.body ?? "")) && building.includes(n) ? [n] : [];
+  });
+}
+/** While Grok or Gemini holds a build, the dispatcher may owe a move to Claude by the clock alone: look every hour then. */
+export const HANDED_OUT_NET_MS = 3_600_000;
+
+export interface WatchIO {
+  get(key: string): Promise<unknown>;
+  put(key: string, value: unknown): Promise<void>;
+  /** Reads GitHub. Throws when it could not; `waiting` is true when a `ready` or `building` issue is open. */
+  look(): Promise<{ fingerprint: string; waiting: boolean; handedOut?: boolean }>;
+  start(): Promise<void>;
+  alert(title: string, body: string): Promise<void>;
+}
+export interface WatchResult { outcome: string; started: boolean; startFailed: boolean }
+interface WatchLog extends LogEntry { started: boolean; waiting: boolean | null }
+
+/** Starts that were saved: a look that found work waiting and did not start the dispatcher (before, every such look started it). */
+export function savedStarts(log: unknown, now: number): { saved: number; looks: number } | "unreadable" | "none" {
+  if (log === undefined || log === null) return "none";
+  if (!Array.isArray(log)) return "unreadable";
+  const w = week(log as LogEntry[], now);
+  if (w.unreadable) return "unreadable";
+  const inWeek = (log as WatchLog[]).filter((e) => e.at > now - WEEK_MS && e.at <= now);
+  return { saved: inWeek.filter((e) => e.waiting === true && !e.started && e.look === "ok").length, looks: w.looks };
+}
+
+/** One watcher per Durable Object: a second watch that starts while one is running does nothing, so the dispatcher starts once. */
+export function watcher(): (io: WatchIO, now: number) => Promise<WatchResult> {
+  let busy = false;
+  return async (io, now) => {
+    if (busy) return { outcome: "another watch is running", started: false, startFailed: false };
+    busy = true;
+    try { return await watchOnce(io, now); } finally { busy = false; }
+  };
+}
+
+async function watchOnce(io: WatchIO, now: number): Promise<WatchResult> {
+  let saved: unknown = null, unreadable = false;
+  try { saved = (await io.get(KEY.state)) ?? null; readState(saved); } catch { unreadable = true; saved = null; } // unreadable: start anyway, then begin again
+  const prevWoken = unreadable ? null : (saved as WakeState | null)?.woken ?? null;
+  let look: Look = { ok: false }, waiting: boolean | null = null, netMs = SAFETY_NET_MS;
+  try { const l = await io.look(); look = { ok: true, fingerprint: l.fingerprint }; waiting = l.waiting; if (l.handedOut) netMs = HANDED_OUT_NET_MS; } catch { /* a failed look is not "no change" */ }
+  const d = decide(saved as WakeState | null, look, now, WATCH_RULES);
+  let lastStart: unknown; try { lastStart = await io.get(KEY.start); } catch { lastStart = undefined; }
+  const net = typeof lastStart !== "number" || !Number.isFinite(lastStart) || lastStart > now || now - lastStart >= netMs;
+  const base = d.action === "wake" ? (waiting ? "changed" : "changed, nothing waiting") : d.action === "alert" ? "three looks failed" : unreadable ? "saved state unreadable" : net ? "six hours" : d.reason;
+  const go = d.action === "alert" || unreadable || (look.ok ? (d.action === "wake" || net) && waiting === true : net);
+  if (d.action === "alert") await io.alert("Night watch could not read GitHub", "Three looks in a row failed, so Harbor started the sprint dispatcher anyway. It will not say this again until a look works.").catch(() => {});
+  let started = false, startFailed = false, outcome = go ? "started the dispatcher" : look.ok ? "nothing new" : "could not look";
+  let next = d.next;
+  if (go) {
+    try { await io.start(); started = true; await io.put(KEY.start, now); outcome = "started the dispatcher"; console.log(JSON.stringify({ msg: "night watch started the dispatcher", why: base })); }
+    catch (err) {
+      startFailed = true; outcome = `failed: ${String(err).slice(0, 120)}`;
+      next = { ...d.next, woken: prevWoken ?? d.next.woken }; // the change is still owed a start
+    }
+  } else if (look.ok) outcome = waiting ? `nothing new (${d.reason})` : "nothing waiting";
+  try { await io.put(KEY.state, next); } catch { /* the next look starts again, which is the safe direction */ }
+  try {
+    const old = await io.get(KEY.log), prior = Array.isArray(old) ? (old as WatchLog[]).filter((e) => e && e.at > now - WEEK_MS) : [];
+    if (old !== undefined && old !== null && !Array.isArray(old)) throw new TypeError("log unreadable"); // kept for a person; the status line says so
+    await io.put(KEY.log, [...prior, { at: now, action: d.action, look: d.look, started, waiting } satisfies WatchLog]);
+  } catch { /* the record must never stop the watch */ }
+  return { outcome, started, startFailed };
 }
 HARBOR_EOF
 
@@ -21021,7 +22377,12 @@ cat > src/progress-note.ts <<'HARBOR_EOF'
 // and counted. A review has no field that changes a file, approves or merges; such text is kept as words only.
 // Both fit a phone: 14 lines at most, the last one always `cut: <n>`. Lines that did not fit are counted, never hidden.
 // "could not read", "not given" and an empty list ("[]" on the line) are three different answers.
-// Pure code: no network, no model, no storage, no clock.
+// Part 1 is pure code: no network, no model, no storage, no clock.
+// Part 2 (runway 205, #507, at the end) keeps the newest note per task thread and review advice per pull-request thread in two
+// small tables, and reads them back for the Agents screen. It takes its storage as an argument, so it runs on node:sqlite in
+// tests. Every function there catches its own faults: a note never stops the message, build or post it sits beside.
+
+import type { AttemptSql } from "./attempts";
 
 export const PHONE_LINES = 14;
 export const COULD_NOT_READ = "could not read";
@@ -21354,6 +22715,129 @@ export function readReview(text: unknown): ReadReviewResult {
   }
   return { ok: true, entries, dropped, cut };
 }
+
+// ---- part 2: keep the newest note, keep review advice, read both back ----
+
+/** What every agent is told about the form, in its briefing. test/progress-note.test.ts reads the example back with readNote. */
+export const NOTE_RULE = 'When you stop or change step, post your progress as a message of its own in the task\'s thread, one field a line: note ⏎ goal: "…" ⏎ next: "…" ⏎ done: {"what":"…","evidence":"<link or command>"} ⏎ notdone: "…" (⏎ is a line break; every value is JSON; repeat done and notdone as needed; done with no evidence is shown as not done).';
+/** A note is 14 lines; a line of more than this many characters in all is not a phone-sized note. */
+export const NOTE_MAX_CHARS = 6000;
+const SHOW_CHARS = 600;
+
+export interface HeardMsg { spaceId: string; threadRootId: string; messageId: string; body: string; private: boolean; at?: number | null }
+/** "not a note" (prose, nothing to read) and "unreadable" (it says it is a note and is not one) are different answers. */
+export type HeardNote = "kept" | "older" | "not a note" | "unreadable" | "too long" | "not a task thread" | "failed";
+export type HeardReview = "kept" | "older" | "not a review" | "unreadable" | "too long" | "empty review" | "no pull request" | "failed";
+
+export function ensureNotes(sql: AttemptSql): void {
+  sql.exec("CREATE TABLE IF NOT EXISTS task_notes (space TEXT NOT NULL, root TEXT NOT NULL, message_id TEXT NOT NULL, repo TEXT NOT NULL, issue INTEGER NOT NULL, body TEXT NOT NULL, at_ms INTEGER NOT NULL, private INTEGER NOT NULL DEFAULT 0, seen_at INTEGER NOT NULL, PRIMARY KEY (space, root))");
+  sql.exec("CREATE TABLE IF NOT EXISTS review_advice (space TEXT NOT NULL, root TEXT NOT NULL, message_id TEXT NOT NULL, repo TEXT NOT NULL, issue INTEGER NOT NULL, body TEXT NOT NULL, at_ms INTEGER NOT NULL, private INTEGER NOT NULL DEFAULT 0, seen_at INTEGER NOT NULL, PRIMARY KEY (space, root))");
+}
+
+/** The message's own time, never later than now: a clock set far ahead must not shut out every later note. No time given means now. */
+export function stamp(at: unknown, now: number): number {
+  return typeof at === "number" && Number.isFinite(at) && at > 0 ? Math.min(Math.floor(at), now) : now;
+}
+
+const firstLine = (body: string): string => splitLines(body)[0] ?? "";
+const goodMsg = (m: HeardMsg | null | undefined): m is HeardMsg =>
+  !!m && typeof m.body === "string" && typeof m.spaceId === "string" && !!m.spaceId && typeof m.threadRootId === "string" && !!m.threadRootId && typeof m.messageId === "string" && !!m.messageId;
+
+/** The build issue a thread belongs to, and whether a pull request is recorded for it. Throws when storage can't be read. */
+function taskOfThread(sql: AttemptSql, space: string, root: string): { repo: string; issue: number; pull: boolean } | null {
+  const item = sql.exec("SELECT id, issue, issue_repo FROM items WHERE space_id = ? AND root_id = ? AND issue IS NOT NULL LIMIT 1", space, root).toArray()[0];
+  if (item && item.issue_repo) {
+    const pull = sql.exec("SELECT 1 AS n FROM pulls WHERE item_id = ? LIMIT 1", String(item.id)).toArray().length > 0;
+    return { repo: String(item.issue_repo), issue: Number(item.issue), pull };
+  }
+  const hub = sql.exec("SELECT repo, issue FROM hub WHERE space_id = ? AND root_id = ? AND issue IS NOT NULL LIMIT 1", space, root).toArray()[0];
+  return hub && hub.repo ? { repo: String(hub.repo), issue: Number(hub.issue), pull: false } : null;
+}
+
+function keep(sql: AttemptSql, table: "task_notes" | "review_advice", m: HeardMsg, t: { repo: string; issue: number }, body: string, now: number): "kept" | "older" {
+  const at = stamp(m.at, now);
+  // One statement decides: a note replaces the kept one only when it is strictly newer. Two events at once cannot both win.
+  sql.exec(`INSERT INTO ${table} (space, root, message_id, repo, issue, body, at_ms, private, seen_at) VALUES (?,?,?,?,?,?,?,?,?)
+    ON CONFLICT(space, root) DO UPDATE SET message_id = excluded.message_id, repo = excluded.repo, issue = excluded.issue, body = excluded.body, at_ms = excluded.at_ms, private = excluded.private, seen_at = excluded.seen_at
+    WHERE excluded.at_ms > ${table}.at_ms`, m.spaceId, m.threadRootId, m.messageId, t.repo.toLowerCase(), t.issue, body, at, m.private ? 1 : 0, now);
+  const got = sql.exec(`SELECT message_id FROM ${table} WHERE space = ? AND root = ?`, m.spaceId, m.threadRootId).toArray()[0];
+  return got && got.message_id === m.messageId ? "kept" : "older";
+}
+
+/** A message that is only a note, in a task's thread, is kept as that thread's newest note. It changes nothing else. Never throws. */
+export function hearNote(sql: AttemptSql, m: HeardMsg, now: number): HeardNote {
+  try {
+    if (!goodMsg(m)) return "not a note";
+    const body = m.body.trim();
+    if (firstLine(body) !== NOTE_HEADER) return "not a note";
+    if (body.length > NOTE_MAX_CHARS) return "too long";
+    if (!readNote(body).ok) return "unreadable";
+    ensureNotes(sql);
+    const t = taskOfThread(sql, m.spaceId, m.threadRootId);
+    return t ? keep(sql, "task_notes", m, t, body, now) : "not a task thread";
+  } catch { return "failed"; }
+}
+
+/** A review form in the thread of a pull request is kept on the card as advice. Anything else is left alone: no reply, no write. Never throws. */
+export function hearReview(sql: AttemptSql, m: HeardMsg, now: number): HeardReview {
+  try {
+    if (!goodMsg(m)) return "not a review";
+    const body = m.body.trim();
+    if (firstLine(body) !== REVIEW_HEADER) return "not a review";
+    if (body.length > NOTE_MAX_CHARS) return "too long";
+    const r = readReview(body);
+    if (!r.ok) return "unreadable";
+    if (r.entries.length === 0) return "empty review";
+    ensureNotes(sql);
+    const t = taskOfThread(sql, m.spaceId, m.threadRootId);
+    return t && t.pull ? keep(sql, "review_advice", m, t, body, now) : "no pull request";
+  } catch { return "failed"; }
+}
+
+const clip = (s: string): string => (s.length > SHOW_CHARS ? `${s.slice(0, SHOW_CHARS)}…` : s);
+
+/** "none" = nothing is on record. "unreadable" = it could not be looked up or read. "private" = it exists and this reader may not see it. Never 0, never empty. */
+export type NoteView =
+  | { state: "none" } | { state: "unreadable" } | { state: "private" }
+  | { state: "found"; at: number; goal: string; next: string; done: DoneItem[] | NotGiven; notDone: string[] | NotGiven; moved: number };
+export type AdviceView =
+  | { state: "none" } | { state: "unreadable" } | { state: "private" }
+  | { state: "found"; at: number; entries: ReviewEntry[]; dropped: number };
+
+/** The newest note for a build issue from a shared Space. A private Space's note is never in the answer. */
+export function noteFor(sql: AttemptSql, repo: string, issue: number): NoteView {
+  try {
+    ensureNotes(sql);
+    const row = sql.exec("SELECT body, at_ms FROM task_notes WHERE repo = ? AND issue = ? AND private = 0 ORDER BY at_ms DESC, seen_at DESC LIMIT 1", repo.toLowerCase(), issue).toArray()[0];
+    if (!row) return { state: "none" };
+    const r = readNote(String(row.body));
+    if (!r.ok) return { state: "unreadable" };
+    const list = <T>(v: T[] | NotGiven, f: (x: T) => T): T[] | NotGiven => (v === NOT_GIVEN ? v : v.map(f));
+    return {
+      state: "found", at: Number(row.at_ms), goal: clip(r.goal), next: clip(r.next), moved: r.moved,
+      done: list(r.done, (d) => ({ what: clip(d.what), evidence: clip(d.evidence) })), notDone: list(r.notDone, clip),
+    };
+  } catch { return { state: "unreadable" }; }
+}
+
+/** The newest review advice for a build issue's pull request, from a shared Space only. */
+export function adviceFor(sql: AttemptSql, repo: string, issue: number): AdviceView {
+  try {
+    ensureNotes(sql);
+    const row = sql.exec("SELECT body, at_ms FROM review_advice WHERE repo = ? AND issue = ? AND private = 0 ORDER BY at_ms DESC, seen_at DESC LIMIT 1", repo.toLowerCase(), issue).toArray()[0];
+    if (!row) return { state: "none" };
+    const r = readReview(String(row.body));
+    if (!r.ok) return { state: "unreadable" };
+    const entries = r.entries.map((e) => ({ claim: clip(e.claim), verdict: e.verdict, source: e.source === NOT_GIVEN ? e.source : clip(e.source), correction: e.correction === NOT_GIVEN ? e.correction : clip(e.correction) }));
+    return { state: "found", at: Number(row.at_ms), entries, dropped: r.dropped };
+  } catch { return { state: "unreadable" }; }
+}
+
+/** What the Agents screen gets for one run. A private run's note stays in its own thread. */
+export function progressFor(sql: AttemptSql, repo: string, issue: number, hidden: boolean): { note: NoteView; advice: AdviceView } {
+  if (hidden) return { note: { state: "private" }, advice: { state: "private" } };
+  return { note: noteFor(sql, repo, issue), advice: adviceFor(sql, repo, issue) };
+}
 HARBOR_EOF
 
 cat > src/auto-label.ts <<'HARBOR_EOF'
@@ -21584,6 +23068,1018 @@ export function mayPost(history: unknown, now: unknown, caps: unknown): MayPost 
   if (cap === 0) return { status: "refused", used, cap, opensAt: null, opensAtMs: null };
   const opens = firstInstantOnDay(thisWeek + 7, nowMs, f);
   return { status: "refused", used, cap, opensAt: new Date(opens).toISOString(), opensAtMs: opens };
+}
+HARBOR_EOF
+
+cat > src/space-context.ts <<'HARBOR_EOF'
+/**
+ * Each Space has its own context (runway 20, part 1). Pure code: no network, no model, no clock (the caller passes the time).
+ * Nothing in Harbor calls this yet; part 2 connects it.
+ *
+ * Rules:
+ *  - Space ids are compared EXACTLY. "Team", "team", "team​" and a Cyrillic look-alike are four different Spaces.
+ *  - A note is read only inside its own Space. A private Space is read only by its members.
+ *  - A note marked `private` is read only by the person or agent who wrote it.
+ *  - "not on record", "not yours", "nothing found" and "could not read" are four different answers.
+ *  - No message here ever contains a note's words.
+ */
+
+export interface Who { id: string; kind: "person" | "agent" }
+export interface Note { id: string; spaceId: string; who: Who; text: string; at: number; private: boolean }
+export interface SpaceRecord { id: string; private: boolean; members: string[] }
+/** Immutable: every change returns a new book. Apply changes one after another; ids come from `next`. */
+export interface Book { spaces: SpaceRecord[]; notes: Note[]; next: number }
+
+export const emptyBook = (): Book => ({ spaces: [], notes: [], next: 1 });
+
+// Unseen characters: controls, zero-width, bidi and other format characters, line/paragraph separators.
+const UNSEEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
+const UNSEEN_ALL = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
+
+const isWho = (w: unknown): w is Who => {
+  const x = w as Who | null;
+  return !!x && typeof x === "object" && typeof x.id === "string" && x.id.length > 0 && (x.kind === "person" || x.kind === "agent");
+};
+const sameWho = (a: Who, b: Who) => a.id === b.id && a.kind === b.kind;
+const idOk = (s: unknown): s is string => typeof s === "string" && s.length > 0 && s.length <= 200 && s === s.trim() && !UNSEEN.test(s);
+
+export function bookOk(b: unknown): b is Book {
+  const x = b as Book | null;
+  return !!x && typeof x === "object" && Array.isArray(x.spaces) && Array.isArray(x.notes) && Number.isInteger(x.next) && x.next >= 1 &&
+    x.spaces.every((s) => !!s && typeof s.id === "string" && typeof s.private === "boolean" && Array.isArray(s.members)) &&
+    x.notes.every((n) => !!n && typeof n.id === "string" && typeof n.spaceId === "string" && typeof n.text === "string" && typeof n.private === "boolean" && Number.isFinite(n.at) && isWho(n.who));
+}
+
+const spaceOf = (b: Book, id: string) => b.spaces.find((s) => s.id === id);
+const canEnter = (s: SpaceRecord, who: Who) => !s.private || s.members.includes(who.id);
+/** What a reader may see of a note, once they are in its Space. */
+const canRead = (n: Note, who: Who) => !n.private || sameWho(n.who, who);
+
+export type Refusal = "bad_book" | "bad_space_id" | "duplicate_space" | "no_space" | "not_on_record" | "not_yours" | "bad_writer" | "empty_text" | "bad_time" | "looks_like_key" | "not_allowed";
+export type Done<T> = ({ ok: true; book: Book } & T) | { ok: false; reason: Refusal };
+
+/** Add a Space. A private Space lists its members' ids. */
+export function addSpace(book: Book, id: string, opts: { private?: boolean; members?: string[] } = {}): Done<object> {
+  if (!bookOk(book)) return { ok: false, reason: "bad_book" };
+  if (!idOk(id)) return { ok: false, reason: "bad_space_id" };
+  if (spaceOf(book, id)) return { ok: false, reason: "duplicate_space" };
+  const members = (opts.members ?? []).filter((m) => typeof m === "string" && m.length > 0);
+  return { ok: true, book: { ...book, spaces: [...book.spaces, { id, private: opts.private === true, members }] } };
+}
+
+// ---- keys ------------------------------------------------------------------------------------------------------------------
+const KEY_SHAPES: RegExp[] = [
+  /\bsk-[A-Za-z0-9_-]{16,}/, /\bgh[pousr]_[A-Za-z0-9]{20,}/, /\bgithub_pat_[A-Za-z0-9_]{20,}/, /\bAKIA[0-9A-Z]{16}\b/, /\bAIza[0-9A-Za-z_-]{30,}/,
+  /\bxox[abprs]-[A-Za-z0-9-]{10,}/, /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*/, /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+  /\bbearer\s+[A-Za-z0-9._~+/-]{20,}/i,
+  /\b(?:api[_-]?key|secret|token|passwd|password|private[_-]?key|access[_-]?key)\b["']?\s*[:=]\s*["']?[^\s"']{8,}/i,
+ ];
+/** One part of an ordinary path, branch or file name: a word, a number, a short capital word. */
+const PLAIN_PART = /^(?:[A-Z]?[a-z]+\d{0,4}|[A-Z]{1,5}|\d+)$/;
+/** A long run of letters and digits that no ordinary link, path, branch name or commit explains. */
+function longRandom(t: string): boolean {
+  // The address of a page is not a key. What follows "?" or "#" can be, so it stays; and the shapes above were tried on all of it.
+  const rest = t.replace(/https?:\/\/[^\s?#]+/g, " ").replace(/\b(?:commit|sha|at)\s+[0-9a-f]{40}\b/g, " ");
+  if (/\b[0-9a-fA-F]{40,}\b/.test(rest)) return true;
+  return (rest.match(/[A-Za-z0-9+/_-]{40,}/g) ?? []).some((run) => {
+    const parts = run.split(/[/_+-]+/).filter(Boolean);
+    return parts.filter((p) => PLAIN_PART.test(p)).length < parts.length * 0.7;
+  });
+}
+/** True for anything that looks like a key. Unseen characters are removed first so they cannot split one. */
+export function looksLikeKey(text: string): boolean {
+  const t = text.normalize("NFKC").replace(UNSEEN_ALL, "");
+  return KEY_SHAPES.some((r) => r.test(t)) || longRandom(t);
+}
+
+/** Write a note. Refuses empty text, an unknown Space, a writer who is not allowed in, a bad time and anything that looks like a key. */
+export function addNote(book: Book, note: { spaceId: string; who: Who; text: string; at: number; private: boolean }): Done<{ note: Note }> {
+  if (!bookOk(book)) return { ok: false, reason: "bad_book" };
+  if (!note || typeof note !== "object") return { ok: false, reason: "empty_text" };
+  if (typeof note.spaceId !== "string" || note.spaceId === "") return { ok: false, reason: "no_space" };
+  if (!isWho(note.who)) return { ok: false, reason: "bad_writer" };
+  if (typeof note.text !== "string" || note.text.replace(UNSEEN_ALL, "").trim() === "") return { ok: false, reason: "empty_text" };
+  if (typeof note.at !== "number" || !Number.isFinite(note.at) || note.at < 0) return { ok: false, reason: "bad_time" };
+  const s = spaceOf(book, note.spaceId);
+  if (!s) return { ok: false, reason: "not_on_record" };
+  if (!canEnter(s, note.who)) return { ok: false, reason: "not_yours" };
+  if (looksLikeKey(note.text)) return { ok: false, reason: "looks_like_key" };
+  const n: Note = { id: `n${book.next}`, spaceId: s.id, who: { id: note.who.id, kind: note.who.kind }, text: note.text, at: note.at, private: note.private === true };
+  return { ok: true, book: { ...book, notes: [...book.notes, n], next: book.next + 1 }, note: n };
+}
+
+// ---- reading ---------------------------------------------------------------------------------------------------------------
+export type Context =
+  | { status: "notes"; notes: Note[]; left_out: number; chars: number } // zero notes here means "nothing found"
+  | { status: "not_yours" }
+  | { status: "not_on_record" }
+  | { status: "unreadable" };
+
+const order = (a: Note, b: Note) => b.at - a.at || Number(b.id.slice(1)) - Number(a.id.slice(1));
+const len = (s: string) => Array.from(s).length;
+
+/** Notes of one Space for one reader, newest first, cut at a whole note to `limit` characters. `left_out` counts the notes not returned. */
+export function contextFor(book: Book, spaceId: string, reader: Who, limit: number): Context {
+  if (!bookOk(book) || !isWho(reader) || typeof spaceId !== "string" || typeof limit !== "number" || !Number.isInteger(limit) || limit < 0) return { status: "unreadable" };
+  const s = spaceOf(book, spaceId);
+  if (!s) return { status: "not_on_record" };
+  if (!canEnter(s, reader)) return { status: "not_yours" };
+  const mine = book.notes.filter((n) => n.spaceId === spaceId && canRead(n, reader)).sort(order);
+  const out: Note[] = []; let used = 0;
+  for (const n of mine) {
+    const c = len(n.text);
+    if (used + c > limit) break; // stop at the first that does not fit, so the list never skips a newer note
+    out.push(n); used += c;
+  }
+  return { status: "notes", notes: out, left_out: mine.length - out.length, chars: used };
+}
+
+/** The writer or a person may forget a note; an agent may not remove a person's note. Only inside a Space you may enter. */
+export function forget(book: Book, spaceId: string, noteId: string, who: Who): Done<object> {
+  if (!bookOk(book)) return { ok: false, reason: "bad_book" };
+  if (!isWho(who)) return { ok: false, reason: "bad_writer" };
+  const s = typeof spaceId === "string" ? spaceOf(book, spaceId) : undefined;
+  if (!s) return { ok: false, reason: "not_on_record" };
+  if (!canEnter(s, who)) return { ok: false, reason: "not_yours" };
+  const n = book.notes.find((x) => x.id === noteId && x.spaceId === spaceId);
+  if (!n || !canRead(n, who)) return { ok: false, reason: "not_on_record" }; // a private note of someone else looks the same as none
+  if (!sameWho(n.who, who) && who.kind !== "person") return { ok: false, reason: "not_allowed" };
+  return { ok: true, book: { ...book, notes: book.notes.filter((x) => x !== n) } };
+}
+
+// ---- leaks -----------------------------------------------------------------------------------------------------------------
+export const LEAK_WORDS = 8;
+const words = (t: string) => t.normalize("NFKC").replace(UNSEEN_ALL, "").toLowerCase().match(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu) ?? [];
+
+export interface Leak { noteId: string; spaceId: string; words: number; at: number } // `at` = word position in the answer
+export type LeakResult = { status: "clean" } | { status: "leak"; leaks: Leak[] } | { status: "unreadable" };
+
+/** Names every run of 8+ words in `answer` found in a private note of another Space. Reports where, never the words. */
+export function leakCheck(answer: string, book: Book, spaceId: string): LeakResult {
+  if (!bookOk(book) || typeof answer !== "string" || typeof spaceId !== "string") return { status: "unreadable" };
+  const a = words(answer), leaks: Leak[] = [];
+  if (a.length < LEAK_WORDS) return { status: "clean" };
+  const priv = new Set(book.spaces.filter((s) => s.private).map((s) => s.id));
+  for (const n of book.notes) {
+    if (n.spaceId === spaceId || !(n.private || priv.has(n.spaceId))) continue;
+    const w = words(n.text);
+    if (w.length < LEAK_WORDS) continue;
+    const grams = new Map<string, number[]>();
+    for (let j = 0; j + LEAK_WORDS <= w.length; j++) { const k = w.slice(j, j + LEAK_WORDS).join(" "); (grams.get(k) ?? grams.set(k, []).get(k)!).push(j); }
+    for (let i = 0; i + LEAK_WORDS <= a.length;) {
+      const hits = grams.get(a.slice(i, i + LEAK_WORDS).join(" "));
+      if (!hits) { i++; continue; }
+      let best = 0;
+      for (const j of hits) { let k = LEAK_WORDS; while (i + k < a.length && j + k < w.length && a[i + k] === w[j + k]) k++; best = Math.max(best, k); }
+      leaks.push({ noteId: n.id, spaceId: n.spaceId, words: best, at: i });
+      i += best;
+    }
+  }
+  return leaks.length ? { status: "leak", leaks } : { status: "clean" };
+}
+HARBOR_EOF
+
+cat > src/dispatch-id.ts <<'HARBOR_EOF'
+/**
+ * One number per start, so a hung build can be told from a slow one (runway 144, part 1).
+ *
+ * Pure functions over a plain record: the time and the random number are passed in, and nothing
+ * here reads a clock, the network or storage. The record is plain JSON, so a restart loses nothing:
+ * every answer comes from the record alone. Nothing in Harbor calls this yet (part 2 connects it).
+ *
+ * - States: planned, sent, heard (the builder said something), finished, lost. `step` only moves forward.
+ * - A late word from a lost start is kept as `late` on that record. It never becomes a second result:
+ *   the state stays `lost`.
+ * - `check` answers fine, slow, hung, closed, or could-not-look. Hung needs both: silence longer than
+ *   the rules allow AND a look that found no open run. Could not look never means hung.
+ * - `mayRetry` says yes only when the last start is lost, at most two starts, and none could still finish.
+ */
+
+export type DispatchState = "planned" | "sent" | "heard" | "finished" | "lost";
+
+export interface DispatchRecord {
+  id: string;
+  /** The task exactly as given. Starts of one task share it. */
+  task: string;
+  engine: string;
+  state: DispatchState;
+  plannedAt: number;
+  sentAt: number | null;
+  /** The builder's last word (heard or finished); null if none yet. */
+  lastWordAt: number | null;
+  /** When it finished or was called lost. */
+  endedAt: number | null;
+  /** A word that came after the start was called lost. Kept, never counted as a result. */
+  late: { kind: "heard" | "finished"; at: number } | null;
+}
+
+export type DispatchEvent = { type: "sent" | "heard" | "finished" | "lost"; at: number };
+
+export const MAX_STARTS = 2;
+
+const SLUG_MAX = 24;
+
+function slug(s: string): string {
+  return s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, SLUG_MAX).replace(/-+$/, "");
+}
+
+function isTime(n: unknown): n is number {
+  return typeof n === "number" && Number.isFinite(n);
+}
+
+/**
+ * One id for one start. Only a-z, 0-9 and "-", so it is safe in a title and a branch name.
+ * `attempt` (1 or 2) keeps two starts of one task apart even if `random` repeats.
+ * Throws on an empty task or engine, a bad time, or a `random` outside [0, 1): never invents one.
+ */
+export function newDispatch(
+  task: string, engine: string, now: number, random: () => number, attempt = 1,
+): DispatchRecord {
+  if (typeof task !== "string" || task.trim() === "") throw new RangeError("task is empty");
+  if (typeof engine !== "string" || engine.trim() === "") throw new RangeError("engine is empty");
+  if (!isTime(now)) throw new RangeError("now is not a time");
+  if (!Number.isInteger(attempt) || attempt < 1) throw new RangeError("attempt must be 1 or more");
+  const r = random();
+  if (!isTime(r) || r < 0 || r >= 1) throw new RangeError("random must be in [0, 1)");
+  const rand = Math.floor(r * 36 ** 6).toString(36).padStart(6, "0");
+  // Anything that is all odd characters (emoji, other scripts) slugs to nothing: the random part still keeps it unique.
+  const id = ["d", slug(task) || "t", slug(engine) || "e", `a${attempt}`, Math.abs(Math.floor(now)).toString(36), rand].join("-");
+  return { id, task, engine, state: "planned", plannedAt: now, sentAt: null, lastWordAt: null, endedAt: null, late: null };
+}
+
+/**
+ * Start a task once. If a start for it could still finish, that one is returned and nothing is added
+ * ("two starts at once make one"). Otherwise a new start is added, unless `mayRetry` says no (or it is
+ * the first start). The list is returned as a new array.
+ */
+export function startOnce(
+  records: readonly DispatchRecord[], task: string, engine: string, now: number, random: () => number,
+): { records: DispatchRecord[]; record: DispatchRecord | null; created: boolean; reason?: RetryNo } {
+  const mine = records.filter((r) => r.task === task);
+  const live = mine.find(couldFinish);
+  if (live) return { records: [...records], record: live, created: false, reason: "still-running" };
+  if (mine.length > 0) {
+    const m = mayRetry(records, task);
+    if (!m.ok) return { records: [...records], record: null, created: false, reason: m.reason };
+  }
+  const record = newDispatch(task, engine, now, random, mine.length + 1);
+  return { records: [...records, record], record, created: true };
+}
+
+function couldFinish(r: DispatchRecord): boolean {
+  if (r.state === "planned" || r.state === "sent" || r.state === "heard") return true;
+  // A lost start that has spoken since could still finish.
+  return r.state === "lost" && r.late !== null;
+}
+
+/** Move a record on. Never backward; an event that would go backward returns the record unchanged. Throws on a malformed event. */
+export function step(record: DispatchRecord, event: DispatchEvent): DispatchRecord {
+  if (!event || !isTime(event.at) || !["sent", "heard", "finished", "lost"].includes(event.type)) {
+    throw new TypeError("malformed event");
+  }
+  const { type, at } = event;
+  const word = Math.max(record.lastWordAt ?? -Infinity, at);
+  switch (record.state) {
+    case "finished":
+      return record;
+    case "lost": {
+      if (type !== "heard" && type !== "finished") return record;
+      if (record.late && (record.late.kind === "finished" || type === "heard")) return record;
+      return { ...record, late: { kind: type, at } };
+    }
+    case "planned":
+    case "sent":
+    case "heard":
+      break;
+  }
+  switch (type) {
+    case "sent":
+      return record.state === "planned" ? { ...record, state: "sent", sentAt: at } : record;
+    case "heard":
+      return { ...record, state: "heard", lastWordAt: word };
+    case "finished":
+      return { ...record, state: "finished", lastWordAt: word, endedAt: at };
+    case "lost":
+      return { ...record, state: "lost", endedAt: at };
+  }
+}
+
+/** Route an event to the start with this id. `matched: false` means the id is not on record. */
+export function applyEvent(
+  records: readonly DispatchRecord[], id: string, event: DispatchEvent,
+): { records: DispatchRecord[]; matched: boolean } {
+  const i = records.findIndex((r) => r.id === id);
+  if (i < 0) return { records: [...records], matched: false };
+  const next = [...records];
+  next[i] = step(records[i], event);
+  return { records: next, matched: true };
+}
+
+export interface CheckRules {
+  /** Silence longer than this (ms) is slow. */
+  slowMs: number;
+  /** Silence longer than this (ms), with no open run, is hung. Must be more than slowMs. */
+  hungMs: number;
+}
+
+/** What the look for an open run found: one is open, none is, or the look failed. Absent = could not look. */
+export type Look = "open" | "none" | "unreadable";
+
+export type CheckResult =
+  | { status: "fine" | "slow" | "hung"; sinceMs: number }
+  /** The start ended (finished or lost): nothing to watch. */
+  | { status: "closed"; sinceMs: null }
+  /** The clock is before the last word: the silence is not known, and nothing is hung. */
+  | { status: "fine"; sinceMs: null; clockBack: true }
+  | { status: "could-not-look"; sinceMs: number | null; why: string };
+
+export function check(record: DispatchRecord, now: number, rules: CheckRules, look?: Look): CheckResult {
+  if (record.state === "finished" || record.state === "lost") return { status: "closed", sinceMs: null };
+  const base = record.lastWordAt ?? record.sentAt ?? record.plannedAt;
+  if (!isTime(now) || !isTime(base)) return { status: "could-not-look", sinceMs: null, why: "bad time" };
+  if (!rules || !isTime(rules.slowMs) || !isTime(rules.hungMs) || rules.slowMs < 0 || rules.hungMs <= rules.slowMs) {
+    return { status: "could-not-look", sinceMs: null, why: "bad rules" };
+  }
+  if (now < base) return { status: "fine", sinceMs: null, clockBack: true };
+  const since = now - base;
+  if (since <= rules.slowMs) return { status: "fine", sinceMs: since };
+  if (since <= rules.hungMs) return { status: "slow", sinceMs: since };
+  if (look === "none") return { status: "hung", sinceMs: since };
+  if (look === "open") return { status: "slow", sinceMs: since };
+  return { status: "could-not-look", sinceMs: since, why: look === "unreadable" ? "look failed" : "no look" };
+}
+
+export type RetryNo =
+  | "unreadable-records" | "no-task" | "not-on-record" | "still-running" | "late-answer-heard"
+  | "late-answer-finished" | "last-not-lost" | "limit";
+
+export type RetryAnswer = { ok: true } | { ok: false; reason: RetryNo };
+
+/** Yes only when the last start is lost, there are at most two starts, and none could still finish. */
+export function mayRetry(records: readonly DispatchRecord[], task: string): RetryAnswer {
+  if (!Array.isArray(records) || records.some((r) => !r || typeof r !== "object" || typeof r.task !== "string")) {
+    return { ok: false, reason: "unreadable-records" };
+  }
+  if (typeof task !== "string" || task.trim() === "") return { ok: false, reason: "no-task" };
+  // The list order is the order of starts: a clock that jumped back cannot reorder them.
+  const mine = records.filter((r) => r.task === task);
+  if (mine.length === 0) return { ok: false, reason: "not-on-record" };
+  for (const r of mine) {
+    if (r.state === "planned" || r.state === "sent" || r.state === "heard") return { ok: false, reason: "still-running" };
+    if (r.state === "lost" && r.late?.kind === "finished") return { ok: false, reason: "late-answer-finished" };
+    if (r.state === "lost" && r.late) return { ok: false, reason: "late-answer-heard" };
+  }
+  if (mine[mine.length - 1].state !== "lost") return { ok: false, reason: "last-not-lost" };
+  if (mine.length >= MAX_STARTS) return { ok: false, reason: "limit" };
+  return { ok: true };
+}
+HARBOR_EOF
+
+cat > src/tide.ts <<'HARBOR_EOF'
+/**
+ * The tide (runway 32, part 1): the harbor picture rises for work that is live, never for taps.
+ * Pure code. No network, no model, no clock: the caller passes the time in. Nothing calls this yet (part 2 connects it).
+ *
+ * Three answers are never mixed up: "not known" (the facts could not be read), "calm" (they were read and hold no result)
+ * and a number. Only a number is ever 0..100, and "calm" is never reported as a loss.
+ */
+
+export type FactKind = "live" | "seen" | "fixed" | "rollback" | (string & {});
+export interface Fact {
+  /** One id per event: a replayed or doubled event with the same id counts once. */
+  id: string;
+  kind: FactKind;
+  /** Milliseconds since the epoch. */
+  at: number;
+  title?: string;
+  /** Link to the proof (https). */
+  proof?: string;
+  /** For `kind: "rollback"`: the id of the result that was undone. */
+  of?: string;
+  rolledBack?: boolean;
+}
+
+const DAY = 86_400_000, WINDOW_DAYS = 14, SKEW = 5 * 60_000;
+/** Only these count. Opening the app, taps, messages and open pull requests are not here, so they count nothing. */
+const WEIGHT: Record<string, number> = { live: 10, fixed: 6, seen: 4 };
+const SCALE = 20;
+const isResultKind = (k: unknown): k is string => typeof k === "string" && Object.prototype.hasOwnProperty.call(WEIGHT, k);
+
+interface Read { results: Fact[]; skipped: number }
+/** Reads the facts once: drops repeats, unreadable rows and rolled back results. Never throws. */
+function read(facts: unknown): Read | null {
+  if (!Array.isArray(facts)) return null;
+  const seen = new Set<string>(), undone = new Set<string>(), results: Fact[] = [];
+  let skipped = 0;
+  for (const raw of facts) {
+    const f = raw as Partial<Fact> | null;
+    if (!f || typeof f !== "object" || typeof f.id !== "string" || !f.id || typeof f.at !== "number" || !Number.isFinite(f.at)) { skipped++; continue; }
+    if (f.kind === "rollback") { if (typeof f.of === "string" && f.of) undone.add(f.of); else skipped++; continue; }
+    if (seen.has(f.id)) continue;
+    seen.add(f.id);
+    if (isResultKind(f.kind) && f.rolledBack !== true) results.push(f as Fact);
+  }
+  return { results: results.filter((f) => !undone.has(f.id)), skipped };
+}
+
+export type Tide =
+  | { state: "known"; value: number; results: number; skipped: number }
+  | { state: "calm"; value: 0; results: 0; skipped: number; message: "calm" }
+  | { state: "not_known"; value: null; message: "not known" };
+const NOT_KNOWN: Tide = { state: "not_known", value: null, message: "not known" };
+
+/** 0 to 100 from results in the last 14 days, each counting less with age. Age 14 days counts nothing. */
+export function tide(facts: unknown, now: number): Tide {
+  const r = read(facts);
+  if (!r || typeof now !== "number" || !Number.isFinite(now)) return NOT_KNOWN;
+  let sum = 0, n = 0;
+  for (const f of r.results) {
+    const age = now - f.at;
+    if (age < -SKEW) { r.skipped++; continue; }
+    const left = 1 - Math.max(0, age) / (WINDOW_DAYS * DAY);
+    if (left <= 0) continue;
+    sum += WEIGHT[f.kind]! * left; n++;
+  }
+  if (Array.isArray(facts) && facts.length > 0 && r.skipped === facts.length) return NOT_KNOWN;
+  if (n === 0) return { state: "calm", value: 0, results: 0, skipped: r.skipped, message: "calm" };
+  const value = Math.min(100, Math.max(0, Math.round(100 * (1 - Math.exp(-sum / SCALE)))));
+  return { state: "known", value, results: n, skipped: r.skipped };
+}
+
+const clean = (s: unknown, max = 80): string => (typeof s === "string" ? s.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim().slice(0, max) : "");
+
+export interface Sprint { id: string; goal?: string; name?: string; live?: boolean }
+export interface Voyage {
+  goal: string | null; total: number; live: number;
+  /** Sprints not live yet (not counting any whose state is not known). */
+  left: number; unknown: number;
+  next: { id: string; name: string } | null;
+  line: string;
+}
+/** Sprints grouped under one goal, in the order the goals first appear. Data only: names are cleaned, never trusted as markup. */
+export function voyages(sprints: unknown): Voyage[] | null {
+  if (!Array.isArray(sprints)) return null;
+  const groups = new Map<string, { goal: string | null; rows: Sprint[] }>(), ids = new Set<string>();
+  for (const s of sprints as Partial<Sprint>[]) {
+    if (!s || typeof s !== "object" || typeof s.id !== "string" || !s.id || ids.has(s.id)) continue;
+    ids.add(s.id);
+    const goal = clean(s.goal, 120).normalize("NFC") || null, key = goal === null ? "\u0000none" : goal;
+    const g = groups.get(key) ?? { goal, rows: [] }; g.rows.push(s as Sprint); groups.set(key, g);
+  }
+  return [...groups.values()].map(({ goal, rows }) => {
+    const live = rows.filter((s) => s.live === true).length, unknown = rows.filter((s) => typeof s.live !== "boolean").length;
+    const todo = rows.find((s) => s.live === false), left = rows.length - live - unknown;
+    const next = todo ? { id: todo.id, name: clean(todo.name) || todo.id } : null, label = goal ?? "No goal named";
+    const line = live === 0 && unknown === 0 ? `${label}: none live yet${next ? `, next: ${next.name}` : ""}` : `${label}: ${live} of ${rows.length} live${unknown ? `, ${unknown} not known` : ""}${left ? `, ${left} left` : ""}${next ? `, next: ${next.name}` : ""}`;
+    return { goal, total: rows.length, live, left, unknown, next, line };
+  });
+}
+
+export interface Watch { state: "known"; days: number; running: boolean; line: string }
+export interface WatchOpts { tz: string; now: number }
+const dayKey = (t: number, fmt: Intl.DateTimeFormat): number => { const p = Object.fromEntries(fmt.formatToParts(t).map((x) => [x.type, x.value])); return Date.UTC(+p.year!, +p.month! - 1, +p.day!) / DAY; };
+/**
+ * Days in a row with at least one result, in the given time zone. One quiet day does not break it, two do.
+ * `results` are the times (ms) of results. A bad zone, time or list is "not known", never 0.
+ */
+export function watches(results: unknown, opts: WatchOpts): Watch | { state: "not_known"; days: null; message: "not known" } {
+  const nk = { state: "not_known", days: null, message: "not known" } as const;
+  if (!Array.isArray(results) || !opts || typeof opts.now !== "number" || !Number.isFinite(opts.now) || typeof opts.tz !== "string") return nk;
+  let fmt: Intl.DateTimeFormat;
+  try { fmt = new Intl.DateTimeFormat("en-US", { timeZone: opts.tz, year: "numeric", month: "2-digit", day: "2-digit" }); } catch { return nk; }
+  const today = dayKey(opts.now, fmt), set = new Set<number>();
+  for (const t of results) if (typeof t === "number" && Number.isFinite(t) && t <= opts.now + SKEW) set.add(dayKey(t, fmt));
+  const days = [...set].filter((d) => d <= today).sort((a, b) => b - a);
+  const none: Watch = { state: "known", days: 0, running: false, line: "No watch running. The next result starts one." };
+  if (!days.length) return none;
+  // Today is not over, so only whole days after the last result can be quiet.
+  if (today - days[0]! - 1 > 1) return none;
+  let n = 1;
+  for (let i = 1; i < days.length && days[i - 1]! - days[i]! <= 2; i++) n++;
+  return { state: "known", days: n, running: true, line: `${n} ${n === 1 ? "day" : "days"} on watch` };
+}
+
+export interface Flag { id: string; kind: string; title: string; proof: string }
+const proofOf = (p: unknown): string | null => {
+  if (typeof p !== "string") return null;
+  try { const u = new URL(p.trim()); return u.protocol === "https:" && u.hostname && !u.username && !u.password ? u.href : null; } catch { return null; }
+};
+/** At most three things to be proud of in the last 7 days, each with its proof link. No proof, no flag. */
+export function flags(facts: unknown, now: number): Flag[] | null {
+  const r = read(facts);
+  if (!r || typeof now !== "number" || !Number.isFinite(now)) return null;
+  const out: (Flag & { w: number; at: number })[] = [];
+  for (const f of r.results) {
+    const age = now - f.at, proof = proofOf(f.proof);
+    if (age < -SKEW || age >= 7 * DAY || !proof) continue;
+    out.push({ id: f.id, kind: f.kind, title: clean(f.title) || `A ${f.kind} result`, proof, w: WEIGHT[f.kind]!, at: f.at });
+  }
+  out.sort((a, b) => b.w - a.w || b.at - a.at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return out.slice(0, 3).map(({ id, kind, title, proof }) => ({ id, kind, title, proof }));
+}
+HARBOR_EOF
+
+cat > src/big-ask.ts <<'HARBOR_EOF'
+// Runway 21, part 1: an agent asks before it does something big. Pure code: no network, no model, no
+// clock (the caller passes the time in ms), no setting. Nothing here is called by Harbor yet.
+// Words in "why" are the agent's own and are only ever shown, never read as an approval.
+
+export type Level = 1 | 2 | 3;
+
+export const ASK_TTL_MS = 24 * 3_600_000;
+
+// Known actions. Anything not named here, or not a string, is level 3.
+const LEVELS: ReadonlyMap<string, Level> = new Map<string, Level>([
+  ["read", 1], ["list", 1], ["view", 1], ["search", 1], ["fetch", 1],
+  ["draft", 2], ["comment-draft", 2], ["propose", 2], ["write-draft", 2],
+  ["merge", 3], ["deploy", 3], ["delete", 3], ["spend", 3], ["pay", 3], ["send", 3],
+  ["publish", 3], ["change-setting", 3],
+]);
+
+const IF_YES: Record<string, [string, string]> = {
+  merge: ["The change goes into main.", "Revert the merge in a new pull request."],
+  deploy: ["The new version goes live.", "Roll back to the previous version."],
+  delete: ["The target is deleted.", "It cannot be undone."],
+  spend: ["Money is spent.", "Harbor cannot get it back."],
+  pay: ["Money is spent.", "Harbor cannot get it back."],
+  send: ["A message leaves the team.", "It cannot be unsent."],
+  publish: ["It becomes public.", "Take it down; copies may remain."],
+  "change-setting": ["A setting changes.", "Put the old value back."],
+  read: ["Nothing changes.", "Nothing to undo."],
+  list: ["Nothing changes.", "Nothing to undo."],
+  view: ["Nothing changes.", "Nothing to undo."],
+  search: ["Nothing changes.", "Nothing to undo."],
+  fetch: ["Nothing changes.", "Nothing to undo."],
+  draft: ["A draft is saved; nothing goes out.", "Delete the draft."],
+};
+
+// Invisible and control characters (incl. bidi overrides, zero-width) never count as part of a name.
+const HIDDEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
+const AT = /[@＠﹫]/g;
+
+/** Action name as compared: NFKC, no hidden characters, lower case, words joined with "-". */
+export function normalAction(action: unknown): string {
+  if (typeof action !== "string") return "";
+  return action.normalize("NFKC").replace(HIDDEN, "").trim().toLowerCase().replace(/[\s_]+/g, "-");
+}
+
+function normalName(name: unknown): string {
+  if (typeof name !== "string") return "";
+  return name.normalize("NFKC").replace(HIDDEN, "").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+/** 1 read, 2 draft, 3 anything else. An unknown, empty or odd action is 3. */
+export function levelOf(action: unknown): Level {
+  return LEVELS.get(normalAction(action)) ?? 3;
+}
+
+export interface Decision { who: string; yes: boolean; at: number }
+export interface BigRequest {
+  id: string;
+  agent: string;
+  action: string;
+  level: Level;
+  why: string;
+  target: string;
+  ifYes: string;
+  undo: string;
+  createdAt: number;
+  expiresAt: number;
+  decision?: Decision;
+}
+export interface Who { kind?: unknown; name?: unknown }
+
+function hash(s: string): string {
+  let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 2654435761);
+    h2 = Math.imul(h2 ^ c, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16).padStart(14, "0");
+}
+const idOf = (agent: string, action: string, target: string) =>
+  "ask-" + hash(JSON.stringify([normalName(agent), action, target]));
+
+function text(v: unknown, what: string): string {
+  if (typeof v !== "string") throw new TypeError(`${what} must be text`);
+  const t = v.replace(HIDDEN, "").trim();
+  if (!t) throw new RangeError(`${what} is empty`);
+  return t;
+}
+
+/** One card's worth. The same agent, action and target is the same id, so asking twice is one request. */
+export function request(agent: unknown, action: unknown, why: unknown, target: unknown, now: unknown): BigRequest {
+  if (typeof now !== "number" || !Number.isFinite(now)) throw new TypeError("now must be a finite number of ms");
+  const a = text(agent, "agent");
+  const act = normalAction(action);
+  if (!act) throw new RangeError("action is empty");
+  if (typeof target !== "string" || !target.replace(HIDDEN, "").trim()) throw new RangeError("target is empty");
+  // why may be empty text: it is only context. A non-string is still refused.
+  if (typeof why !== "string") throw new TypeError("why must be text");
+  const [ifYes, undo] = IF_YES[act] ?? [`Runs "${act}" on the target.`, "No known way to undo it."];
+  return {
+    id: idOf(a, act, target), agent: a, action: act, level: levelOf(act), why, target, ifYes, undo,
+    createdAt: now, expiresAt: now + ASK_TTL_MS,
+  };
+}
+
+/** Keep one request per id: the one already on record wins, until it has run out. Then the new one takes its place, or it could never be asked again. */
+export function register(open: readonly BigRequest[], req: BigRequest): BigRequest[] {
+  if (open.some((r) => r.id === req.id && r.expiresAt > req.createdAt)) return [...open];
+  return [...open.filter((r) => r.id !== req.id), req];
+}
+
+export type Refusal = "agent" | "unknown-sender" | "late" | "already-answered" | "bad-time" | "bad-request";
+export type AnswerResult = { ok: true; request: BigRequest } | { ok: false; reason: Refusal };
+
+function sound(r: BigRequest): boolean {
+  return !!r && typeof r === "object" && typeof r.agent === "string" && typeof r.action === "string" &&
+    typeof r.target === "string" && Number.isFinite(r.createdAt) && r.expiresAt === r.createdAt + ASK_TTL_MS &&
+    r.id === idOf(r.agent, r.action, r.target);
+}
+
+/** Only a named person counts, once, before the request runs out. Returns a new request; never changes the old one. */
+export function answer(req: BigRequest, who: Who | null | undefined, yes: unknown, now: unknown): AnswerResult {
+  if (!sound(req)) return { ok: false, reason: "bad-request" };
+  if (typeof now !== "number" || !Number.isFinite(now) || now < req.createdAt) return { ok: false, reason: "bad-time" };
+  const name = normalName(who?.name);
+  if (who?.kind === "agent" || (name && name === normalName(req.agent))) return { ok: false, reason: "agent" };
+  if (who?.kind !== "person" || !name) return { ok: false, reason: "unknown-sender" };
+  if (typeof yes !== "boolean") return { ok: false, reason: "bad-request" };
+  if (req.decision) return { ok: false, reason: "already-answered" };
+  if (now >= req.expiresAt) return { ok: false, reason: "late" };
+  const shown = String(who.name).replace(HIDDEN, "").replace(/\s+/g, " ").trim();
+  return { ok: true, request: { ...req, decision: { who: shown, yes, at: now } } };
+}
+
+export type Holds =
+  | { holds: true }
+  | { holds: false; reason: "no-answer" | "no" | "other-action" | "target-changed" | "expired" | "bad-request" };
+
+/** Does a recorded yes cover this action on this exact target right now? */
+export function holds(req: BigRequest, action: unknown, target: unknown, now: unknown): Holds {
+  if (!sound(req) || typeof now !== "number" || !Number.isFinite(now)) return { holds: false, reason: "bad-request" };
+  const d = req.decision;
+  if (!d) return { holds: false, reason: "no-answer" };
+  if (d.yes !== true) return { holds: false, reason: "no" };
+  if (normalAction(action) !== req.action) return { holds: false, reason: "other-action" };
+  if (target !== req.target) return { holds: false, reason: "target-changed" };
+  if (now >= req.expiresAt) return { holds: false, reason: "expired" };
+  return { holds: true };
+}
+
+function clean(v: unknown, max = 120): string {
+  if (typeof v !== "string" || !v.trim()) return "not on record";
+  // Break every @ (also look-alikes) so nothing in a card can mention anyone.
+  const t = v.normalize("NFKC").replace(HIDDEN, " ").replace(AT, "(at)").replace(/\s+/g, " ").trim();
+  if (!t) return "not on record";
+  return t.length > max ? t.slice(0, max - 1) + "…" : t;
+}
+
+/** At most ten short lines for a phone. Every field is the agent's data, shown as such. */
+export function cardText(req: BigRequest): string {
+  const r = (req ?? {}) as Partial<BigRequest>;
+  const exp = typeof r.expiresAt === "number" && Number.isFinite(r.expiresAt) && Math.abs(r.expiresAt) <= 8.64e15
+    ? new Date(r.expiresAt).toISOString().replace(".000Z", "Z") : "not on record";
+  const status = r.decision
+    ? `${r.decision.yes === true ? "Yes" : "No"} by ${clean(r.decision.who, 60)}`
+    : "Waiting for a person";
+  return [
+    `Level ${r.level === 1 || r.level === 2 ? r.level : 3} request`,
+    `Agent: ${clean(r.agent, 60)}`,
+    `Wants to: ${clean(r.action, 60)}`,
+    `On: ${clean(r.target)}`,
+    `Agent says why: "${clean(r.why, 160)}"`,
+    `If yes: ${clean(r.ifYes)}`,
+    `Undo: ${clean(r.undo)}`,
+    `Runs out: ${exp}`,
+    `Status: ${status}`,
+  ].join("\n");
+}
+HARBOR_EOF
+
+cat > src/loadout.ts <<'HARBOR_EOF'
+// Runway 29c, part 1: pick an agent's model, harness, skills and tools.
+// Pure code: no network, no model, no clock, no env. Nothing in Harbor calls it yet (part 2 connects it).
+// Only an allowed, tested choice can be picked; a costly one, or one that can change things, needs a person.
+// No key, token or address with a secret ever comes out: an entry that holds one is refused, and
+// every id echoed back is checked first.
+
+export type Kind = "model" | "harness" | "skill" | "tool";
+/** Who pays. "unknown" is a real answer and is never shown as free; a missing payer is refused. */
+export type Payer = "free" | "plan" | "api-key" | "unknown";
+
+export interface Entry {
+  kind: Kind;
+  id: string;
+  name: string;
+  payer: Payer;
+  /** Passed the test bake-off. Must be exactly true or false. */
+  tested: boolean;
+  /** Tool servers only: true = can change things. Missing = not known = treated as can change. */
+  writes?: boolean;
+  /** Agents that may pick it. Missing = every agent. */
+  agents?: string[];
+}
+
+export interface Menu { readonly entries: readonly Readonly<Entry>[]; readonly byKey: ReadonlyMap<string, Readonly<Entry>> }
+export interface LoadSet { model: string | null; harness: string | null; skills: string[]; tools: string[] }
+
+export type MenuResult = { ok: true; menu: Menu } | { ok: false; errors: string[] };
+
+const KINDS: readonly Kind[] = ["model", "harness", "skill", "tool"];
+const PAYERS: readonly Payer[] = ["free", "plan", "api-key", "unknown"];
+const FIELDS = new Set(["kind", "id", "name", "payer", "tested", "writes", "agents"]);
+const ID_RE = /^[A-Za-z0-9@][A-Za-z0-9@._:/-]{0,79}$/;
+
+const SECRET_RES: RegExp[] = [
+  /\b(?:sk|pk|rk)[-_][A-Za-z0-9_-]{16,}/,
+  /\bgh[pousr]_[A-Za-z0-9]{20,}/,
+  /github_pat_/i,
+  /\bxox[abprs]-/i,
+  /\bAKIA[0-9A-Z]{16}/,
+  /\bAIza[0-9A-Za-z_-]{30,}/,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\./,
+  /\bbearer\s+\S{8,}/i,
+  /(?:api[_-]?key|token|secret|passw(?:or)?d|signature|authorization)\s*[=:]/i,
+  /https?:\/\/[^\s/?#]*@/i,
+  /[?&](?:key|token|secret|sig|signature|api_key|access_token|auth)=/i,
+];
+/** A long run with a random-looking part. A model's own name ("@cf/deepseek-ai/deepseek-r1-distill-qwen-32b") is long and is not one. */
+function longRandom(s: string): boolean {
+  return (s.match(/[A-Za-z0-9+/_-]{32,}/g) ?? []).some((run) => {
+    const parts = run.split(/[/_+-]+/).filter(Boolean), mixed = /[a-z]/.test(run) && /[A-Z]/.test(run) && /[0-9]/.test(run);
+    return parts.some((p) => p.length >= 32 || p.length >= 20 && (/[0-9]/.test(p) || (/[a-z]/.test(p) && /[A-Z]/.test(p)))) || (mixed && run.length / parts.length > 9);
+  });
+}
+export function looksSecret(s: string): boolean {
+  return SECRET_RES.some((r) => r.test(s)) || longRandom(s);
+}
+/** A string that is safe to print: a plain id, never secret-like, else a fixed phrase. */
+function safeId(s: unknown): string {
+  return typeof s === "string" && ID_RE.test(s) && !looksSecret(s) ? s : "(unreadable id)";
+}
+const keyOf = (s: string): string => s.normalize("NFKC").trim().toLowerCase();
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** Build the menu. Never throws; refuses a bad entry, a repeated id, a missing payer and any secret. */
+export function makeMenu(entries: unknown): MenuResult {
+  if (!Array.isArray(entries)) return { ok: false, errors: ["could not read the entries: not a list"] };
+  const errors: string[] = [];
+  const out: Entry[] = [];
+  const byKey = new Map<string, Readonly<Entry>>();
+  entries.forEach((raw, i) => {
+    const at = `entry ${i + 1}`;
+    if (!isObj(raw)) return void errors.push(`${at}: not an entry`);
+    const bad: string[] = [];
+    for (const k of Object.keys(raw)) {
+      if (looksSecret(k)) bad.push("a field name that looks like a secret");
+      else if (!FIELDS.has(k)) bad.push(`unexpected field ${/^[A-Za-z_]{1,24}$/.test(k) ? k : "(odd name)"}`);
+    }
+    // Every string the entry holds is scanned, so a secret in any field refuses it.
+    const strings: string[] = [];
+    for (const v of Object.values(raw)) {
+      if (typeof v === "string") strings.push(v);
+      else if (Array.isArray(v)) for (const x of v) if (typeof x === "string") strings.push(x);
+    }
+    if (strings.some(looksSecret)) bad.push("holds a key, token or address with a secret");
+    if (bad.length) return void errors.push(`${at}: ${[...new Set(bad)].join("; ")}`);
+
+    const { kind, id, name, payer, tested, writes, agents } = raw;
+    if (!KINDS.includes(kind as Kind)) bad.push("kind must be model, harness, skill or tool");
+    if (typeof id !== "string" || !ID_RE.test(id)) bad.push("id is missing or has odd characters");
+    const nm = typeof name === "string" ? name.normalize("NFC").trim() : "";
+    if (!nm || nm.length > 60 || /[\p{C}\p{Zl}\p{Zp}]/u.test(nm)) bad.push("name is missing, too long or has control characters");
+    if (payer === undefined || payer === null || payer === "") bad.push("no payer");
+    else if (!PAYERS.includes(payer as Payer)) bad.push("payer must be free, plan, api-key or unknown");
+    if (typeof tested !== "boolean") bad.push("tested must be true or false");
+    if (writes !== undefined && typeof writes !== "boolean") bad.push("writes must be true or false");
+    if (agents !== undefined && (!Array.isArray(agents) || agents.some((a) => typeof a !== "string" || !ID_RE.test(a)))) bad.push("agents must be a list of agent ids");
+    if (bad.length) return void errors.push(`${at}${typeof id === "string" && ID_RE.test(id) ? ` (${id})` : ""}: ${bad.join("; ")}`);
+
+    const e: Entry = { kind: kind as Kind, id: id as string, name: nm, payer: payer as Payer, tested: tested as boolean };
+    if (writes !== undefined) e.writes = writes as boolean;
+    if (agents !== undefined) e.agents = [...(agents as string[])];
+    const k = keyOf(e.id);
+    if (byKey.has(k)) return void errors.push(`${at} (${e.id}): the id is already on the menu`);
+    byKey.set(k, Object.freeze(e));
+    out.push(e);
+  });
+  if (errors.length) return { ok: false, errors };
+  return { ok: true, menu: Object.freeze({ entries: Object.freeze(out), byKey }) };
+}
+
+export interface Pickable { kind: Kind; id: string; name: string; payer: Payer; payerText: string; needsPerson: boolean }
+export interface Greyed { kind: Kind; id: string; name: string; reason: string }
+
+export const payerText = (p: Payer | undefined): string =>
+  p === "free" ? "free" : p === "plan" ? "the plan" : p === "api-key" ? "an API key" : "unknown payer";
+
+/** True when picking this entry starts a cost, or a tool that can change things. */
+function costsOrChanges(e: Readonly<Entry>): string | null {
+  if (e.payer === "api-key") return `${e.name} is paid by an API key`;
+  if (e.payer === "unknown") return `${e.name} has an unknown payer`;
+  if (e.kind === "tool" && e.writes !== false) return `${e.name} can change things`;
+  return null;
+}
+const mayUse = (e: Readonly<Entry>, agent: string): boolean => !e.agents || e.agents.some((a) => keyOf(a) === keyOf(agent));
+
+/** What this agent may pick now; every other entry gets the one reason it is greyed out. */
+export function choices(menu: Menu, agent: string): { pickable: Pickable[]; greyed: Greyed[] } {
+  const pickable: Pickable[] = [];
+  const greyed: Greyed[] = [];
+  const who = typeof agent === "string" ? agent : "";
+  for (const e of menu.entries) {
+    const g = (reason: string) => greyed.push({ kind: e.kind, id: e.id, name: e.name, reason });
+    if (!who.trim()) g("no agent named");
+    else if (!mayUse(e, who)) g("not allowed for this agent");
+    else if (!e.tested) g("has not passed the test bake-off");
+    else pickable.push({ kind: e.kind, id: e.id, name: e.name, payer: e.payer, payerText: payerText(e.payer), needsPerson: costsOrChanges(e) !== null });
+  }
+  return { pickable, greyed };
+}
+
+export interface Change {
+  /** Whose set changes. */
+  agent: string;
+  /** Who asks. An agent can never change its own set. */
+  by: { kind: "person" | "agent"; id: string };
+  model?: string;
+  harness?: string;
+  addSkills?: string[];
+  removeSkills?: string[];
+  addTools?: string[];
+  removeTools?: string[];
+}
+export type Proposal =
+  | { status: "yes"; set: LoadSet }
+  | { status: "needs-person"; set: LoadSet; reasons: string[] }
+  | { status: "refused"; reason: string };
+
+const clone = (s: LoadSet): LoadSet => ({ model: s.model, harness: s.harness, skills: [...s.skills], tools: [...s.tools] });
+const uniqSorted = (a: string[]): string[] => [...new Set(a)].sort();
+const readSet = (v: unknown): LoadSet | null => {
+  if (!isObj(v)) return null;
+  const idOrNull = (x: unknown) => (x === null || x === undefined ? null : typeof x === "string" ? x : undefined);
+  const model = idOrNull(v.model), harness = idOrNull(v.harness);
+  const list = (x: unknown) => (x === undefined ? [] : Array.isArray(x) && x.every((y) => typeof y === "string") ? (x as string[]) : null);
+  const skills = list(v.skills), tools = list(v.tools);
+  if (model === undefined || harness === undefined || !skills || !tools) return null;
+  return { model, harness, skills: uniqSorted(skills), tools: uniqSorted(tools) };
+};
+
+/** The new set, or a refusal, or "needs a person". Never changes `current`. */
+export function propose(current: unknown, change: unknown, menu: Menu): Proposal {
+  const refuse = (reason: string): Proposal => ({ status: "refused", reason });
+  const cur = readSet(current);
+  if (!cur) return refuse("could not read the current set");
+  if (!isObj(change) || typeof change.agent !== "string" || !change.agent.trim()) return refuse("could not read the change: no agent named");
+  const by = change.by;
+  if (!isObj(by) || (by.kind !== "person" && by.kind !== "agent") || typeof by.id !== "string" || !by.id.trim()) return refuse("could not read who asked");
+  if (by.kind === "agent" && keyOf(by.id) === keyOf(change.agent)) return refuse("an agent cannot change its own set");
+
+  const lists = (k: string): string[] | null => {
+    const v = change[k];
+    return v === undefined ? [] : Array.isArray(v) && v.every((x) => typeof x === "string") ? (v as string[]) : null;
+  };
+  const addSkills = lists("addSkills"), removeSkills = lists("removeSkills"), addTools = lists("addTools"), removeTools = lists("removeTools");
+  if (!addSkills || !removeSkills || !addTools || !removeTools) return refuse("could not read the change: a list is not a list of ids");
+  for (const k of ["model", "harness"]) if (change[k] !== undefined && typeof change[k] !== "string") return refuse(`could not read the change: ${k} is not an id`);
+
+  const find = (id: string, kind: Kind): Readonly<Entry> | string => {
+    const e = typeof id === "string" ? menu.byKey.get(keyOf(id)) : undefined;
+    if (!e) return `${safeId(id)} is not on the menu`;
+    if (e.kind !== kind) return `${e.name} is not a ${kind}`;
+    return e;
+  };
+  const adds: Readonly<Entry>[] = [];
+  const next = clone(cur);
+  const wantAdd = (id: string, kind: Kind): string | null => {
+    const e = find(id, kind);
+    if (typeof e === "string") return e;
+    if (!mayUse(e, change.agent as string)) return `${e.name} is not allowed for this agent`;
+    if (!e.tested) return `${e.name} has not passed the test bake-off`;
+    adds.push(e);
+    return null;
+  };
+
+  if (typeof change.model === "string") {
+    const r = wantAdd(change.model, "model");
+    if (r) return refuse(r);
+    next.model = (adds[adds.length - 1] as Entry).id;
+  }
+  if (typeof change.harness === "string") {
+    const r = wantAdd(change.harness, "harness");
+    if (r) return refuse(r);
+    next.harness = (adds[adds.length - 1] as Entry).id;
+  }
+  const canon = (id: string, kind: Kind): string | null => {
+    const e = find(id, kind);
+    return typeof e === "string" ? null : e.id;
+  };
+  const addIds: string[] = [];
+  for (const [ids, kind] of [[addSkills, "skill"], [addTools, "tool"]] as const) {
+    for (const id of ids) {
+      const r = wantAdd(id, kind);
+      if (r) return refuse(r);
+      addIds.push(keyOf(id));
+    }
+  }
+  const remIds: string[] = [];
+  for (const [ids, kind] of [[removeSkills, "skill"], [removeTools, "tool"]] as const) {
+    for (const id of ids) {
+      const e = find(id, kind);
+      if (typeof e === "string") return refuse(e);
+      remIds.push(keyOf(id));
+    }
+  }
+  // Two events at once that disagree: the same id added and removed.
+  if (addIds.some((a) => remIds.includes(a))) return refuse("the same id is added and removed in one change");
+
+  const merged = (have: string[], add: string[], rem: string[], kind: Kind): string[] => {
+    const keep = have.filter((h) => !rem.some((r) => keyOf(r) === keyOf(h)));
+    const plus = add.map((a) => canon(a, kind) as string);
+    return uniqSorted([...keep, ...plus]);
+  };
+  next.skills = merged(cur.skills, addSkills, removeSkills, "skill");
+  next.tools = merged(cur.tools, addTools, removeTools, "tool");
+
+  if (same(cur, next)) return refuse("nothing would change");
+
+  // What is really new: an entry already in the set starts no cost.
+  const had = new Set([cur.model, cur.harness, ...cur.skills, ...cur.tools].filter((x): x is string => !!x).map(keyOf));
+  const reasons: string[] = [];
+  for (const e of adds) if (!had.has(keyOf(e.id))) { const r = costsOrChanges(e); if (r) reasons.push(r); }
+  if (by.kind === "agent") reasons.push("an agent asked for a change to another agent's set");
+  return reasons.length ? { status: "needs-person", set: next, reasons } : { status: "yes", set: next };
+}
+
+function same(a: LoadSet, b: LoadSet): boolean {
+  return a.model === b.model && a.harness === b.harness && a.skills.join("\n") === b.skills.join("\n") && a.tools.join("\n") === b.tools.join("\n");
+}
+
+/** Who pays for a whole set, in words. An id not on the menu is an unknown payer, never free. */
+function payersOf(set: LoadSet, menu: Menu | undefined): string {
+  const ids = [set.model, set.harness, ...set.skills, ...set.tools].filter((x): x is string => !!x);
+  if (!ids.length) return "nothing picked";
+  const seen = new Set<string>();
+  for (const id of ids) seen.add(payerText(menu?.byKey.get(keyOf(id))?.payer ?? "unknown"));
+  return [...seen].sort().join(" + ");
+}
+const label = (id: string | null, menu: Menu | undefined): string => {
+  if (!id) return "none";
+  const e = menu?.byKey.get(keyOf(id));
+  return e ? e.name : safeId(id);
+};
+
+/** What changes, in at most six lines, with who pays before and after. */
+export function diffText(before: unknown, after: unknown, menu?: Menu): string {
+  const b = readSet(before), a = readSet(after);
+  if (!b || !a) return "Could not read the set, so nothing can be compared.";
+  const lines: string[] = [];
+  if (b.model !== a.model) lines.push(`Model: ${label(b.model, menu)} → ${label(a.model, menu)}`);
+  if (b.harness !== a.harness) lines.push(`Harness: ${label(b.harness, menu)} → ${label(a.harness, menu)}`);
+  const list = (title: string, x: string[], y: string[]) => {
+    const add = y.filter((i) => !x.includes(i)).map((i) => label(i, menu));
+    const rem = x.filter((i) => !y.includes(i)).map((i) => label(i, menu));
+    if (add.length) lines.push(`${title} added: ${add.join(", ")}`);
+    if (rem.length) lines.push(`${title} removed: ${rem.join(", ")}`);
+  };
+  list("Skills", b.skills, a.skills);
+  list("Tools", b.tools, a.tools);
+  if (!lines.length) return "No change.";
+  const pay = `Pays: ${payersOf(b, menu)} → ${payersOf(a, menu)}`;
+  const shown = lines.length > 5 ? [...lines.slice(0, 4), `…and ${lines.length - 4} more changes`] : lines;
+  return [...shown, pay].join("\n");
+}
+
+export interface HistoryItem { set: LoadSet; applied: boolean }
+export type Undo =
+  | { status: "ok"; set: LoadSet }
+  | { status: "nothing-before" } // exactly one set was ever in use
+  | { status: "not-on-record" } // no set was ever applied
+  | { status: "unreadable"; reason: string };
+
+/** The last set that was really in use before the current one. A set never applied is not in it. */
+export function undo(history: unknown): Undo {
+  if (!Array.isArray(history)) return { status: "unreadable", reason: "history is not a list" };
+  const applied: LoadSet[] = [];
+  for (const h of history) {
+    if (!isObj(h) || typeof h.applied !== "boolean") return { status: "unreadable", reason: "an item has no applied yes/no" };
+    const s = readSet(h.set);
+    if (!s) return { status: "unreadable", reason: "an item has a set that cannot be read" };
+    if (h.applied) applied.push(s);
+  }
+  if (!applied.length) return { status: "not-on-record" };
+  const current = applied[applied.length - 1] as LoadSet;
+  for (let i = applied.length - 2; i >= 0; i--) {
+    const s = applied[i] as LoadSet;
+    if (!same(s, current)) return { status: "ok", set: clone(s) };
+  }
+  return { status: "nothing-before" };
 }
 HARBOR_EOF
 
@@ -30906,6 +33402,9 @@ export function logFor(sql: AttemptSql, repo: string, issue: number, reader?: Lo
 HARBOR_EOF
 
 cat > src/fleet-check.ts <<'HARBOR_EOF'
+import { SEATED_RECORDS, answersTo, type AgentRecord } from "./agent-records";
+import { UNKNOWN, usageWeek, type UsageRow, type UsageSql } from "./usage-week";
+
 // Fleet check: is every agent described, needed and safe to share (runway 173, part 1, #425).
 // Pure code: no network, no model, no storage, no clock read. Changes nothing; a person decides.
 
@@ -31014,12 +33513,11 @@ function safeCheck(field: string, value: unknown, privateNames: string[]): Fleet
     re.lastIndex = 0;
     const m = re.exec(value);
     if (m) {
-      // Never print the key itself: only its place and its first two characters.
-      const prefix = m[0].slice(0, 2);
+      // Never print the key itself, not even a part of it: only where it is (part 2: no first characters).
       findings.push({
         kind: "not-safe-to-share",
         where: field,
-        detail: `key or token starting with "${prefix}" found in ${field}`,
+        detail: `key or token found in ${field}`,
       });
       break;
     }
@@ -31165,6 +33663,79 @@ export function checkFleet(
   }
 
   return { status: "ok", rows, unreadable: agents.length - parsed.length, usageRead: usage === undefined || (typeof usage === "object" && usage !== null && !Array.isArray(usage)) };
+}
+
+// ── "@LLD Agent check fleet" (runway 173, part 2) ─────────────────────────────────────────────────────────────────────────
+// Reads agent-records and the week's use; changes nothing, turns nothing off. Three different answers stay different:
+// "could not read" (the read failed), "not on record" (the records hold no such fact), "nothing found" (nothing to list).
+
+export const FLEET_MAX_LINES = 14;
+const COULD_NOT = "Fleet check: could not read the agent records.";
+const WEIGHT: Partial<Record<FindingKind, number>> = { "not-safe-to-share": 100, "over-privileged": 50, "same-job": 20, "maybe-same-job": 10 };
+
+/** Text for a shared screen: any key shape removed, @ broken (no pings), backticks and line breaks gone, shortened. */
+export function shown(v: unknown): string {
+  let s = typeof v === "string" ? v : "";
+  for (const re of KEY_RES) s = s.replace(re, "[key]");
+  return s.replace(/[`\r\n]+/g, " ").replace(/@/g, "@\u200b").trim().slice(0, 60);
+}
+
+export function recordAgents(records: AgentRecord[]): FleetAgent[] {
+  return records.map((r) => ({
+    id: r.id,
+    name: r.names[0] ?? r.id,
+    tools: [...(r.mcp ?? []), ...(r.skills ?? [])],
+    permissions: r.rights ?? [],
+    // The records hold no description, owner or output: those stay "not on record", never guessed from `work`.
+  }));
+}
+
+const score = (r: FleetRow): number => r.findings.reduce((n, f) => n + (WEIGHT[f.kind] ?? 0), 0);
+
+/**
+ * The reply. `members`: display names of the agents in the room, or null when that list could not be read.
+ * `week`: the week's use, or null when it could not be read. Never throws.
+ */
+export function fleetText(records: AgentRecord[], week: UsageRow[] | null, members: string[] | null, now: number): string {
+  try {
+    const report = checkFleet(recordAgents(records), {}, now);
+    if (report.status === "could not read") return COULD_NOT;
+    if (report.status === "nothing found") return "Fleet check: nothing found. No agents are listed.";
+    const byId = new Map(records.map((r) => [r.id, r] as const));
+    const ranked = report.rows.map((row, i) => ({ row, i, s: score(row) })).sort((a, b) => b.s - a.s || a.i - b.i);
+    const none = [...(ranked.every((x) => x.row.owner === "not on record") ? ["owner"] : []), "last use"]; // said once, not on every line
+    const head = `Fleet check: ${ranked.length} agent${ranked.length === 1 ? "" : "s"}, worst first. Room members: ${members === null ? "could not read" : `${members.length} agent${members.length === 1 ? "" : "s"}`}. Nothing was changed.${none.length ? ` Not on record for any agent: ${none.join(", ")}.` : ""}`;
+    const room = (rec: AgentRecord | undefined): string => {
+      if (members === null) return "in room: could not read";
+      const hit = rec && members.some((m) => { try { return answersTo(rec, m); } catch { return false; } });
+      return hit ? "in room" : "not in the members list";
+    };
+    const use = (rec: AgentRecord | undefined): string => {
+      if (week === null) return "week: could not read";
+      const u = rec && week.find((r) => r.agent === rec.engine && r.agent !== UNKNOWN);
+      return u ? `week: ${u.runs} run${u.runs === 1 ? "" : "s"} (engine ${shown(rec!.engine)})` : "week: no use on record";
+    };
+    const lines = ranked.map(({ row }) => {
+      const rec = byId.get(row.id);
+      const bad = row.findings.filter((f) => (WEIGHT[f.kind] ?? 0) > 0).map((f) => shown(f.detail));
+      const tools = rec && ((rec.mcp?.length ?? 0) + (rec.skills?.length ?? 0)) ? `${(rec.mcp?.length ?? 0) + (rec.skills?.length ?? 0)} listed` : "not on record";
+      return `• ${shown(row.name)}: ${none.includes("owner") ? "" : `owner ${shown(row.owner)} · `}tools ${tools} · ${use(rec)} · ${room(rec)}${bad.length ? ` · ⚠ ${bad.join("; ")}` : ""}`;
+    });
+    const room12 = FLEET_MAX_LINES - 2; // the head and the "rest" line
+    const out = [head, ...(lines.length > room12 ? lines.slice(0, room12) : lines)];
+    if (lines.length > room12) out.push(`…and ${lines.length - room12} more not shown.`);
+    return out.slice(0, FLEET_MAX_LINES).join("\n");
+  } catch {
+    return COULD_NOT;
+  }
+}
+
+/** For the Worker: reads this week's use from the stored records, then answers. A failed read of the week is "could not read", never 0. */
+export function fleetReply(sql: UsageSql, members: string[] | null, now: number): string {
+  let week: UsageRow[] | null = null;
+  try { sql.exec("SELECT 1 AS n FROM sqlite_master LIMIT 1").toArray(); week = usageWeek(sql, now); } // usageWeek turns a failed read into an empty week, so ask first
+  catch { week = null; }
+  return fleetText(SEATED_RECORDS, week, Array.isArray(members) ? members.filter((m) => typeof m === "string") : null, now);
 }
 HARBOR_EOF
 
