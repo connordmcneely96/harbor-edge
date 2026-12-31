@@ -66,6 +66,8 @@ import { buildStandup, centralDateLabel, centralDay, centralHour, inClaimOrder, 
 import { drain, enqueue, enqueueMerge, ensureInbox, openCount, prune, step, timerKey, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
 import { usageWeek } from "./usage-week";
+import { bookFrom, callNote, costReport, recordCall, type CallNote, type CostAsk } from "./cost-split"; // runway 158, part 2
+import { PRICES as MODEL_PRICES } from "./models";
 import { addRecord as addHookRecord, hookLine, type HookRecord } from "./tool-hook";
 import { agentOfPull, attemptsFor, closedIssues, creditAttempt, engineOfIssues, ensureAttempts, handoffRecord, privateTask, recordAttempt } from "./attempts";
 import { agentTime, agentTimeLine, agentTimeText } from "./usage-tips";
@@ -101,6 +103,7 @@ import { failureSignature, judge, loadThread, loopStatusLine, noteDone, noteFail
 import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
 import { craftRoute, scrapeRoute } from "./craft-anything";
 import { keepApproved, lessonsText, noteFirstDraft } from "./draft-pairs";
+import * as autoLabel from "./auto-label";
 import { buildTask, isTaskRecord, type TaskOrigin, type TaskRecord } from "./task-shape";
 import { proposalMessage, proposalOf, proposalUnread } from "./proposal";
 import { DEPLOYS, SPRINT_LIST_PATH, SPRINT_LIST_TTL, approvedLine, buildsByRunway, confirmedLine, liveUpTo, mergesByWeek, parseSprintList, progressOf, pullsByRunway, settle, stateNow, stillWaiting, whyNotApprovable, type DoneRule, type LiveUpTo, type SprintApproval, type SprintBuild, type SprintList, type SprintProgress, type SprintSource, type SprintState } from "./sprint-list";
@@ -119,6 +122,7 @@ import { askItems, bridgeView, cardItems, collect, holdItems, merge as mergeQueu
 import { HOLD_BUTTONS, decideByVote, gateOutside, getHold, listHolds, heldNotice, holdStatusLine, noAdmins } from "./hold";
 import { heldLineToday, heldMailLine, mailRef, markRead as markMailRead, pendingCards, processMail, rulesFrom as mailRules, type Mail } from "./mail-gate";
 import { saveAndCheck, sameMeaning, sayResult } from "./read-back";
+import { ANSWER_MS, CHAT_MS, OnePass, within } from "./within";
 import { changeMap, readMap, sprintHistory, type Kv, type SprintMap } from "./state-writes"; // runway 165, part 2
 import { dropOne, ensureResends, keep, keepFailed, listSetAside, noticeTick, sendOne, tick as resendTick, tryAgain, watchSend, type Place, type Seen } from "./dead-letter";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet, ROUNDUP_HOUR, roundup } from "./later";
@@ -1503,7 +1507,7 @@ export class IntakeBrain extends DurableObject<Env> {
       read.insights.length ? `Insights:\n${read.insights.map((x) => `- ${x}`).join("\n")}` : "",
     ].filter(Boolean).join("\n");
     const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You return strict JSON. /no_think" }, { role: "user", content: prompt }], 1500));
-    this.spendRecord(r.agent, out.usd);
+    this.spendRecord(r.agent, out.usd, callNote(out, c.id, c.privateSpace));
     this.watchModel(r, prompt, out.usd, !!c.privateSpace);
     this.traceEvent(c.id, "model", `${r.task}/${r.agent}`, encodeRunModel({ asked: r.model }));
     const card = { ...extractJson<Partial<Card>>(out.text), summary: read.summary, insights: read.insights } as Card;
@@ -1577,7 +1581,7 @@ export class IntakeBrain extends DurableObject<Env> {
       call: async () => {
         await this.spendCheck(r.agent);
         const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You return strict JSON. /no_think" }, { role: "user", content: user }], 700));
-        this.spendRecord(r.agent, out.usd);
+        this.spendRecord(r.agent, out.usd, callNote(out, c.id, c.privateSpace));
         this.watchModel(r, user, out.usd, !!c.privateSpace);
         this.traceEvent(c.id, "model", `${r.task}/${r.agent}`, encodeRunModel({ asked: r.model }));
         const j = extractJson<{ summary?: string; insights?: string[] }>(out.text); // throws on a cut-off or non-JSON reply: not kept
@@ -1610,8 +1614,9 @@ export class IntakeBrain extends DurableObject<Env> {
     if (used >= cap) throw new BudgetError(`the ${agent} agent's weekly model budget ($${cap.toFixed(2)}) is used up`);
   }
 
-  spendRecord(agent: Agent, usd: number): void {
+  spendRecord(agent: Agent, usd: number, call?: CallNote): void {
     countCall(this.ctx.storage.sql, Date.now()); // runway 71: never throws
+    if (call) recordCall(this.ctx.storage.sql, agent, call); // runway 158: counts only; never throws, so it cannot stop the spend row below
     this.ctx.storage.sql.exec(
       "INSERT INTO spend (week, agent, usd, calls) VALUES (?, ?, ?, 1) ON CONFLICT(week, agent) DO UPDATE SET usd = usd + excluded.usd, calls = calls + 1",
       isoWeek(), agent, usd,
@@ -1844,7 +1849,7 @@ export class IntakeBrain extends DurableObject<Env> {
       { role: "system", content: "You return strict JSON. /no_think" },
       { role: "user", content: `${prompt}\n\nReply with ONE JSON object matching this JSON schema, and nothing else:\n${JSON.stringify(SPRINT_SCHEMA)}` },
     ], 6000));
-    this.spendRecord(r.agent, out.usd);
+    this.spendRecord(r.agent, out.usd, callNote(out));
     this.watchModel(r, prompt, out.usd, false);
     type Story = { title: string; lane: Lane; moscow: "Must" | "Should" | "Could"; user_story: string; acceptance_criteria: string[]; required_evidence: string[]; data_contracts: string; node_ids: string[]; reuse: string; effort: Effort };
     const parsed = extractJson<{ goal?: string; summary?: string; delta_matrix?: { source: string; pattern: string; subsystem: string; complexity: string; synergy: number }[]; stories?: Partial<Story>[] }>(out.text);
@@ -2191,24 +2196,19 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.hubSweep();
   }
 
-  private hubRunning: Promise<void> | null = null;
+  private hubPass = new OnePass();
 
   /** One pass at a time: list Claude's invocations, file new builds, and report the ones in flight. */
   async hubSweep(): Promise<void> {
     if (!this.env.HUB_AGENT_KEY_CLAUDE || !this.env.AGENT_ORG || !this.env.INTAKE_GH_TOKEN) return;
-    if (this.hubRunning) return this.hubRunning;
-    this.hubRunning = this.hubSweepOnce()
+    return this.hubPass.go(() => this.hubSweepOnce()
       .then((outcome) => this.hubNote(outcome))
       .catch(async (err) => {
         // A failed pass is never silent: it shows in "@LLD Agent status" and tries again in a few minutes.
         console.error(JSON.stringify({ msg: "hub sweep failed", error: String(err).slice(0, 200) }));
         await this.hubNote(`failed: ${String(err).slice(0, 160)}`);
         await this.hubRecheck();
-      })
-      .finally(() => {
-        this.hubRunning = null;
-      });
-    return this.hubRunning;
+      }), (since) => console.error(JSON.stringify({ msg: "a hub pass never ended; starting a new one", since: new Date(since).toISOString() })));
   }
 
   /** The last hub pass, for "status" (same idea as the activity line). */
@@ -5608,6 +5608,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       await this.gardenUpdate(itemId, "approved", { spec: `specs/${specSlug}`, repo: saved.repo });
     }
     this.draftPairNote(itemId, "approved", approvedBy, d);
+    await this.outgoingDraft(itemId, voter, d); // 207: noted, nothing said
     await this.promote(itemId, log);
     if (!row.origin_space) await this.notebook("add", { items: [{ title: `Approved spec — ${d.title}`.slice(0, 200), content: renderSpec(d, saved.gate, saved.repo, { url: String(row.url), title: String(row.title) }, cell) }] }).catch(() => {});
     return "approved";
@@ -5813,6 +5814,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   private async redraft(itemId: string, notes: string): Promise<void> {
     await this.reviseMiss(itemId, notes); // runway 77: a person's revise note is the miss
     this.draftPairNote(itemId, "first");
+    autoLabel.unlabelDraft(this.ctx.storage.sql, itemId); // new words: the label comes off
     // An approved spec waits for a lane as 'approved', or as 'queued' once a lane was full (promote()).
     this.ctx.storage.sql.exec("UPDATE items SET status = 'spec' WHERE id = ? AND status IN ('approved','queued') AND issue IS NULL", itemId);
     this.bridgeCache = null;
@@ -6131,6 +6133,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const waiting = ["posted", "queued", "spec"].includes(String(item.status)) || (item.status === "approved" && item.issue == null); // queued = approved, waiting for a lane
     if (!waiting) return item.status === "promoted" ? `Already filed as issue #${item.issue}. Close the issue on GitHub to drop it.` : `That card is ${String(item.status)} already.`;
     this.ctx.storage.sql.exec("UPDATE items SET status = 'skipped' WHERE id = ?", item.id);
+    autoLabel.rejectDraft(this.ctx.storage.sql, String(item.id)); // 207: a rejected draft keeps no label
     this.bridgeCache = null;
     await this.gardenUpdate(String(item.id), "skipped");
     if (item.space_id && item.root_id) await this.say(String(item.space_id), String(item.root_id), `⏭️ Skipped **${cell(String(item.title))}** (by ${who}). · ID \`${shortId(String(item.id))}\``).catch(() => {});
@@ -6325,14 +6328,13 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
 
   private async harbor(method: string, path: string, body?: unknown, key = this.env.AGENT_KEY): Promise<unknown> {
     const host = `${this.env.AGENT_ORG}.${this.env.APEX_DOMAIN}`;
-    const res = await getContainer(this.env.HARBOR, INSTANCE).fetch(
+    const [res, text] = await within(getContainer(this.env.HARBOR, INSTANCE).fetch(
       new Request(`https://${host}${path}`, {
         method,
         headers: { authorization: `Bearer ${key}`, "content-type": "application/json", "x-forwarded-host": host, "x-forwarded-proto": "https" },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       }),
-    );
-    const text = await res.text();
+    ).then(async (x) => [x, await x.text()] as const), CHAT_MS, `Harbor ${method} ${path}`);
     if (!res.ok) throw new Error(`Harbor ${method} ${path} → ${res.status} ${text.slice(0, 200)}`);
     if (method === "POST" && path.endsWith("/messages")) await this.roomKick().catch(() => {}); // Harbor's own posts belong in the room too
     return text ? JSON.parse(text) : {};
@@ -6354,7 +6356,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     catch (err) { logWrite(this.ctx.storage.sql, method, path, outcomeOf(err)); throw err; }
   }
   private async ghCall(method: string, path: string, body?: unknown): Promise<unknown> {
-    const res = await fetch(`https://api.github.com${path}`, {
+    const [res, text] = await within(fetch(`https://api.github.com${path}`, {
       method,
       headers: {
         authorization: `Bearer ${this.env.INTAKE_GH_TOKEN}`, accept: "application/vnd.github+json",
@@ -6362,8 +6364,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
         ...(body === undefined ? {} : { "content-type": "application/json" }),
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    });
-    const text = await res.text();
+    }).then(async (x) => [x, await x.text()] as const), ANSWER_MS, `GitHub ${method} ${path}`);
     if (!res.ok) throw new Error(`GitHub ${method} ${path} → ${res.status} ${text.slice(0, 200)}`);
     return text ? JSON.parse(text) : {};
   }
@@ -6805,6 +6806,23 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   lessonsLine(): string {
     return lessonsText(this.ctx.storage.sql);
   }
+  /** 207 part 2: keeps the approved words and who approved them, for "copy draft <card>". Never throws and says nothing. */
+  private async outgoingDraft(itemId: string, voter: string, d: unknown): Promise<void> {
+    try {
+      const sql = this.ctx.storage.sql, row = sql.exec("SELECT origin_space FROM items WHERE id = ?", itemId).toArray()[0];
+      if (!row || row.origin_space) return; // private: nothing is kept or shown
+      autoLabel.offerDraft(sql, itemId, d, trackerId(itemId), false);
+      const person = await this.agentIds().then((a) => !a.has(voter), () => false); // can't tell: not a person
+      const names = await this.cached("members", () => this.harbor("GET", "/v1/members")).catch(() => null) as { members: { id: string; displayName?: string }[] } | null;
+      const name = names?.members.find((m) => m.id === voter)?.displayName ?? ""; // no name on record: not checked, never an id in its place
+      autoLabel.checkedDraft(sql, itemId, { name, person });
+    } catch { /* the approval goes on */ }
+  }
+  copyDraft(card: string): string { return autoLabel.copyDraft(this.ctx.storage.sql, card, Date.now()); }
+  /** `@LLD Agent drafts`. */
+  draftsLine(): string {
+    return autoLabel.draftsText(this.ctx.storage.sql, Date.now());
+  }
   /** 210 part 2: hand-work line for a card, from the text already read. Never throws; "" when none, private or unread. Kept per item, so a repeat or a restart counts once. */
   private async manualLine(c: Candidate): Promise<string> {
     try {
@@ -7044,6 +7062,11 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       try { tries = sql.exec("SELECT repo, issue, agent, at, outcome FROM attempts WHERE at >= ?", now - 7 * 86_400_000).toArray().filter((t) => !privateTask(sql, String(t.repo), Number(t.issue))).map((t) => ({ agent: String(t.agent), at: Number(t.at), outcome: String(t.outcome) })); } catch { tries = null; }
       return (short ? agentTimeLine : agentTimeText)(agentTime({ runs, tries, known: [...new Set(AGENT_RECORDS.map((r) => r.engine)), "antigravity"], now }));
     } catch { return "Could not read Harbor's record of runs and tries. That is not the same as none."; }
+  }
+
+  /** Runway 158, part 2: `cost this week` / `cost of <card>`. Never throws; a private card is told only in its own Space. */
+  costReply(ask: CostAsk, spaceId?: string | null): string {
+    try { return costReport(this.ctx.storage.sql, ask, bookFrom(MODEL_PRICES), { spaceId: spaceId ?? null }); } catch { return "Could not read the cost record. That is not the same as nothing found."; }
   }
 
   /** Runway 141: the night check from Harbor's own tables. Never throws; private work is never named. */
