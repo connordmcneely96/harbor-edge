@@ -179,3 +179,65 @@ test("many tiny costs add up instead of rounding away", () => {
   const runs = Array.from({ length: 100 }, (_, i) => ({ agent: "scout", kind: "digest", cost: 0.004, merged: i < 5, build: i }));
   assert.equal(costPerPass(runs)[0]!.spent!.toFixed(2), "0.40");
 });
+
+import { costView } from "../src/cost-per-pass.ts";
+import { costsOf } from "../src/quality.ts";
+import { costRows, costList, renderProgress } from "../harbor-app/progress.js";
+
+describe("cost lines for the Bridge (part 2)", () => {
+  const builds = (n: number, o: Record<string, unknown>) => Array.from({ length: n }, (_, i) => ({ agent: "grok", merged: true, build: "b" + i, ...o }));
+  test("four builds show too few; five show the price", () => {
+    assert.equal(costView(builds(4, { cost: 2 }))[0]!.text, "too few");
+    assert.equal(costView(builds(5, { cost: 2 }))[0]!.text, "$2.00");
+  });
+  test("a plan engine shows on the plan, never $0", () => {
+    const v = costView(builds(6, { agent: "claude", plan: true, cost: 0 }));
+    assert.equal(v[0]!.text, "on the plan");
+    assert.equal(v[0]!.perPass, null);
+  });
+  test("a missing cost makes the figure at least", () => {
+    const v = costView([...builds(5, { cost: 3 }), { agent: "grok", build: "x", outcome: "failed" }]);
+    assert.equal(v[0]!.text, "at least $3.00");
+    assert.match(costPerPass([...builds(5, { cost: 3 }), { agent: "grok", build: "x" }])[0]!.text, /at least \$3\.00/);
+  });
+  test("all costs missing is not recorded, not $0", () => {
+    const v = costView(builds(5, {}));
+    assert.equal(v[0]!.text, "cost not recorded");
+    assert.doesNotMatch(v[0]!.text, /\$/);
+  });
+  test("empty, junk and odd names", () => {
+    assert.deepEqual(costView([]), []);
+    assert.deepEqual(costView(null), []);
+    assert.equal(costView([{ agent: "<b>gr‮ok</b>", merged: true }])[0]!.agent, "bgrokb");
+  });
+  test("costsOf: window edge, repeats of one build, plan engines", () => {
+    const END = 1_000_000_000_000, D = 86_400_000;
+    const t = (o: object) => ({ repo: "O/r", issue: 1, agent: "claude", at: END - 1, outcome: "worked", ...o });
+    assert.equal(costsOf([t({ at: END - 28 * D })], END).length, 0); // exactly at the limit is outside
+    assert.equal(costsOf([t({ at: END - 28 * D + 1 })], END)[0]!.passed, 1);
+    const v = costsOf([t({ outcome: "failed" }), t({}), t({ issue: 2 })], END);
+    assert.equal(v[0]!.passed, 2);
+    assert.equal(v[0]!.text, "on the plan");
+    assert.equal(costsOf([t({ agent: "someone" })], END)[0]!.text, "too few");
+    assert.deepEqual(costsOf([], END), []);
+  });
+  test("the screen: three answers differ, an old answer has no cost field, junk never throws", () => {
+    assert.equal(costRows(null)[0]![1], "Could not read");
+    assert.equal(costRows([])[0]![1], "None on record");
+    assert.deepEqual(costRows(undefined), []);
+    assert.equal(costRows([{ agent: "grok", passed: 4, text: "too few" }])[0]![1], "4 passed · too few");
+    assert.deepEqual(costRows([null, 5, "x"]), []);
+    assert.equal(costList(undefined), null);
+    const mk = () => { const n: any = { kids: [] as unknown[], append(...k: unknown[]) { n.kids.push(...k); }, replaceChildren(...k: unknown[]) { n.kids = k; }, setAttribute() {}, classList: { add() {} } }; return n; };
+    (globalThis as any).document = { createElement: mk, createElementNS: mk, createTextNode: (t: string) => ({ t }) };
+    try {
+      const old: any = { kids: [] as unknown[], replaceChildren(...k: unknown[]) { old.kids = k; } };
+      renderProgress({ at: new Date().toISOString(), quality: null }, { card: old }); // an old copy: no costs field
+      const n = old.kids.length;
+      const now: any = { kids: [] as unknown[], replaceChildren(...k: unknown[]) { now.kids = k; } };
+      renderProgress({ at: new Date().toISOString(), quality: null, costs: [{ agent: "grok", passed: 1, text: "too few" }] }, { card: now });
+      assert.equal(now.kids.length, n + 1);
+      renderProgress({ at: new Date().toISOString(), quality: null, costs: 7 }, { card: now }); // junk: no throw
+    } finally { delete (globalThis as any).document; }
+  });
+});
