@@ -85,3 +85,80 @@ test("review: nothing written is a failure, and an earlier run's load files are 
   assert.equal(ls(out).filter((f) => f.startsWith("chunk-")).length, 1); assert.doesNotMatch(get(j(out, "chunk-001.json"), "utf8"), /e\.test\/100/);
   assert.equal(run("id,title,link,section,phase\nA1,T,https://e.test/1,Tools,S7"), 1);
 });
+
+// ── runway 56, part 2: sending chunks to Harbor's one Atlas route. Made-up rows; the door is the real one, over SQLite. ──
+import { DatabaseSync } from "node:sqlite";
+import { sendChunks } from "../scripts/atlas-load.mjs";
+import { atlasRoute } from "../src/atlas-store.ts";
+
+function door(key = "k-made-up") {
+  const db = new DatabaseSync(":memory:"), seen = [];
+  const sql = { exec(q, ...b) { const st = db.prepare(q); if (/^\s*SELECT\b/i.test(q)) { const rows = st.all(...b); return { toArray: () => rows }; } st.run(...b); return { toArray: () => [] }; } };
+  const fetchImpl = async (url, init) => { seen.push(JSON.parse(init.body)); return atlasRoute(new Request(url, init), key, sql); };
+  return { db, seen, fetchImpl, table: () => db.prepare("SELECT id, title, licence FROM atlas_rows ORDER BY id").all() };
+}
+const URL_ = "https://harbor.example/_intake/atlas";
+const many = (n) => Array.from({ length: n }, (_, i) => row(`A${String(i).padStart(3, "0")}`, `T ${i}`, `https://e.test/${i}`, "Tools", "S7"));
+const withLicence = (rows) => rows.map((r) => ({ ...r, licence: "MIT" }));
+
+test("proof: the chunk rows carry the licence word and a held row is never sent", () => {
+  const res = prepareAtlas(withLicence([...many(3), row("H1", "Held", "https://e.test/held", "Tools", "S7", "yes")]));
+  assert.equal(res.chunks[0][0].licence, "MIT");
+  assert.equal(res.chunks[0][0].held, false);
+  assert.ok(!JSON.stringify(res.chunks).includes("e.test/held"));
+  assert.deepEqual(res.withdraw, ["https://e.test/held"]);
+});
+
+test("proof: a stop halfway and a second run end with the same table", async () => {
+  const { chunks, withdraw } = prepareAtlas(withLicence(many(250)));
+  const clean = door();
+  assert.equal((await sendChunks(chunks, withdraw, { url: URL_, key: "k-made-up", fetchImpl: clean.fetchImpl })).ok, true);
+  const half = door();
+  let n = 0;
+  const flaky = async (u, i) => { if (++n === 2) throw new Error("connection lost"); return half.fetchImpl(u, i); };
+  const first = await sendChunks(chunks, withdraw, { url: URL_, key: "k-made-up", fetchImpl: flaky });
+  assert.equal(first.ok, false);
+  assert.match(first.failed, /chunk 2 of 3: no answer \(not on record\)/);
+  assert.equal(half.table().length, 100);
+  const second = await sendChunks(chunks, withdraw, { url: URL_, key: "k-made-up", fetchImpl: half.fetchImpl });
+  assert.equal(second.ok, true);
+  assert.deepEqual(half.table(), clean.table());
+  assert.equal(second.door.same, 100);
+  assert.equal(second.door.taken, 150);
+  const d = second.door;
+  assert.equal(d.taken + d.refused + d.unreadable + d.same, d.received);
+});
+
+test("proof: a wrong key is 401 and nothing is stored; no key, no call", async () => {
+  const d = door();
+  const { chunks } = prepareAtlas(withLicence(many(5)));
+  const r = await sendChunks(chunks, [], { url: URL_, key: "wrong", fetchImpl: d.fetchImpl });
+  assert.equal(r.ok, false); assert.match(r.failed, /401/);
+  assert.equal(d.db.prepare("SELECT name FROM sqlite_master WHERE name = 'atlas_rows'").all().length, 0);
+  let called = 0;
+  const none = await sendChunks(chunks, [], { url: URL_, key: "", fetchImpl: async () => { called++; return new Response(); } });
+  assert.equal(none.ok, false); assert.equal(called, 0);
+});
+
+test("the address must be https and carry no key; the key is never in the result", async () => {
+  const { chunks } = prepareAtlas(withLicence(many(2)));
+  let called = 0;
+  const f = async () => { called++; return new Response("{}"); };
+  for (const url of ["http://harbor.example/_intake/atlas", "https://harbor.example/_intake/atlas?key=k", "https://u:p@harbor.example/x", "not a url"]) {
+    const r = await sendChunks(chunks, [], { url, key: "k-secret-value", fetchImpl: f });
+    assert.equal(r.ok, false); assert.doesNotMatch(JSON.stringify(r), /k-secret-value/);
+  }
+  assert.equal(called, 0);
+});
+
+test("a changed row is replaced on the second run and counted; a held link is withdrawn", async () => {
+  const d = door();
+  const a = prepareAtlas(withLicence(many(3)));
+  await sendChunks(a.chunks, a.withdraw, { url: URL_, key: "k-made-up", fetchImpl: d.fetchImpl });
+  const rows = withLicence(many(3)); rows[0].title = "Renamed"; rows[1].held = "yes";
+  const b = prepareAtlas(rows);
+  const r = await sendChunks(b.chunks, b.withdraw, { url: URL_, key: "k-made-up", fetchImpl: d.fetchImpl });
+  assert.equal(r.ok, true);
+  assert.equal(r.door.replaced, 1); assert.equal(r.door.withdrawn, 1);
+  assert.deepEqual(d.table().map((x) => x.title), ["Renamed", "T 2"]);
+});
