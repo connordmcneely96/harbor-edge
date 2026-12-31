@@ -39923,7 +39923,7 @@ export const SKILLS: SkillEntry[] = [
     "name": "clock-in",
     "kind": "harbor",
     "path": "skills/clock-in/SKILL.md",
-    "description": "How every agent starts, hands over and stops work in Harbor. Use at the start of a session, when stuck, when handing work to another agent, and at the end. The same page for Claude, Grok, Gemini and Antigravity.",
+    "description": "How every agent starts, hands over and stops work in Harbor. Use at the start of a session, when stuck, when handing work to another agent, and at the end. The same page for Claude, Grok, Gemini and Antigravity. Do not use it for a quick question that changes nothing.",
     "onRequestOnly": false
   },
   {
@@ -39931,7 +39931,7 @@ export const SKILLS: SkillEntry[] = [
     "name": "harbor-decide",
     "kind": "harbor",
     "path": "skills/harbor-decide/SKILL.md",
-    "description": "Harbor card → spec → approve → build loop. Use when explaining or helping with intake cards, Build taps, specs, or lane status. Agents never approve their own work.",
+    "description": "Harbor card → spec → approve → build loop. Use when explaining or helping with intake cards, Build taps, specs, or lane status. Agents never approve their own work. Do not use it for work already approved and being built (harbor-ship covers that).",
     "onRequestOnly": false
   },
   {
@@ -39939,7 +39939,7 @@ export const SKILLS: SkillEntry[] = [
     "name": "harbor-ship",
     "kind": "harbor",
     "path": "skills/harbor-ship/SKILL.md",
-    "description": "Ship a change in harbor-edge. Use when opening or finishing a PR here: checks, embeds, handoff note, phone verify. Never merge or deploy.",
+    "description": "Ship a change in harbor-edge. Use when opening or finishing a PR here: checks, embeds, handoff note, phone verify. Never merge or deploy. Do not use it for cards and specs that nobody has approved yet.",
     "onRequestOnly": false
   },
   {
@@ -39947,7 +39947,7 @@ export const SKILLS: SkillEntry[] = [
     "name": "harbor-ui",
     "kind": "harbor",
     "path": "skills/harbor-ui/SKILL.md",
-    "description": "Change how Harbor looks or behaves on the phone. Use before editing harbor-app/ or web-theme/, for any screen, sheet, gesture, animation, graph, offline or install work.",
+    "description": "Change how Harbor looks or behaves on the phone. Use before editing harbor-app/ or web-theme/, for any screen, sheet, gesture, animation, graph, offline or install work. Do not use it for changes only in src/ that no screen shows.",
     "onRequestOnly": false
   },
   {
@@ -39955,7 +39955,7 @@ export const SKILLS: SkillEntry[] = [
     "name": "mcp-allowlist",
     "kind": "harbor",
     "path": "skills/mcp-allowlist/SKILL.md",
-    "description": "Harbor MCP allowlist (632E). Use when listing or calling MCP tools for agents — only MCP_SERVERS entries, https only, read-only tools, no secrets in config or chat.",
+    "description": "Harbor MCP allowlist (632E). Use when listing or calling MCP tools for agents — only MCP_SERVERS entries, https only, read-only tools, no secrets in config or chat. Do not use it for adding a server: a person does that.",
     "onRequestOnly": false
   },
   {
@@ -39963,7 +39963,7 @@ export const SKILLS: SkillEntry[] = [
     "name": "spells",
     "kind": "harbor",
     "path": "skills/spells/SKILL.md",
-    "description": "Write a spec in the wording of specs that merged clean. Use when drafting or tightening an issue spec: run scripts/spells.mjs, copy the patterns clean issues share, avoid those of reworked ones, and name the past issues you learned from.",
+    "description": "Write a spec in the wording of specs that merged clean. Use when drafting or tightening an issue spec: run scripts/spells.mjs, copy the patterns clean issues share, avoid those of reworked ones, and name the past issues you learned from. Do not use it for a chat reply or a pull request text.",
     "onRequestOnly": false
   },
   {
