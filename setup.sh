@@ -8296,7 +8296,6 @@ cat > src/self-approval.ts <<'HARBOR_EOF'
 
 export type AnswerChannel = "tap" | "message" | "connection";
 export type AnswererKind = "a person" | "the asking agent" | "another agent" | "could not tell";
-export type LookupState = "could not read" | "not on record" | "nothing found";
 
 export const DEFAULT_TTL_MS = 24 * 3_600_000;
 export const MAX_REPLAY_LINES = 12;
@@ -8350,6 +8349,8 @@ export interface ReplayEvent {
   requestId?: string;
   actor?: string;
   yes?: boolean;
+  /** Set by the caller from countsAsYes(): a person gave this yes. An agent's "yes" opens nothing. */
+  person?: boolean;
 }
 
 export interface ReplayLine {
@@ -8392,14 +8393,10 @@ function normalizePeople(people: unknown): { readable: boolean; persons: Set<str
     } else if (entry && typeof entry === "object") {
       const rec = entry as PersonRecord;
       const id = normId(rec.id);
-      const name = normId(rec.name);
+      // Only the member id says who sent something. A display name can be typed by anyone, so it never makes a person.
       if (rec.isAgent === true) {
         if (id) agents.add(id);
-        if (name) agents.add(name);
-      } else {
-        if (id) persons.add(id);
-        if (name) persons.add(name);
-      }
+      } else if (id) persons.add(id);
     }
   }
   return { readable: true, persons, agents };
@@ -8599,15 +8596,8 @@ export function blastRadius(action: unknown): BlastRadius {
 }
 
 /**
- * Distinguish read errors, missing records, and empty results without turning one into another or into 0.
- */
-export function lookupStatus(state: LookupState): LookupState {
-  return state;
-}
-
-/**
  * Build a replay in time order, capped at 12 lines.
- * Any action that ran before a yes for its request is hoisted to the first line and marked.
+ * Any action that ran before a yes for its request is put first and marked. A yes counts only when a person gave it.
  */
 export function replay(events: readonly ReplayEvent[] | null | undefined): string[] {
   if (!Array.isArray(events)) return ["could not read events"];
@@ -8628,7 +8618,7 @@ export function replay(events: readonly ReplayEvent[] | null | undefined): strin
   // Track earliest valid yes per requestId.
   const firstYesAt = new Map<string, number>();
   for (const item of valid) {
-    if (item.kind === "answer" && item.event.yes === true && item.reqId) {
+    if (item.kind === "answer" && item.event.yes === true && item.event.person === true && item.reqId) {
       if (!firstYesAt.has(item.reqId)) {
         firstYesAt.set(item.reqId, item.event.at);
       }
@@ -8639,7 +8629,7 @@ export function replay(events: readonly ReplayEvent[] | null | undefined): strin
     const isAction = item.kind === "action";
     const yesTime = item.reqId ? firstYesAt.get(item.reqId) : undefined;
     const earlyAction = isAction && (yesTime === undefined || item.event.at <= yesTime);
-    const prefix = earlyAction ? "[BEFORE YES] " : "";
+    const prefix = !earlyAction ? "" : yesTime === undefined ? "[NO YES ON RECORD] " : "[BEFORE YES] ";
     const who = item.actor ? ` by ${item.actor}` : "";
     const reqPart = item.reqId ? ` [${item.reqId}]` : "";
     return {

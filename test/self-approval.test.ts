@@ -83,7 +83,7 @@ test("replay puts action before its yes first and caps at 12 lines", () => {
   const lines = replay([
     { at: 100, kind: "request", requestId: "req-A", label: "ask deploy", actor: "gemini" },
     { at: 200, kind: "action", requestId: "req-A", label: "deployed early", actor: "gemini" },
-    { at: 300, kind: "answer", requestId: "req-A", label: "yes", actor: "connor", yes: true },
+    { at: 300, kind: "answer", requestId: "req-A", label: "yes", actor: "connor", yes: true, person: true },
   ]);
   assert.match(lines[0], /^\[BEFORE YES\]/);
   assert.match(lines[0], /deployed early/);
@@ -117,5 +117,16 @@ test("empty, invalid, restart, and odd-character inputs fail closed", () => {
     { at: 150, kind: "restart", requestId: "req-A", label: "worker restarted" },
     { at: 200, kind: "action", requestId: "req-A", label: "ran without yes" },
   ]);
-  assert.match(withRestart[0], /^\[BEFORE YES\]/);
+  assert.match(withRestart[0], /^\[NO YES ON RECORD\]/);
+});
+
+test("review: a person's name typed by someone else is not that person", () => {
+  const typed = { id: "a", requestId: "req-A", sender: "Connor McNeely", channel: "message" as const, answeredAt: 2000, yes: true };
+  assert.equal(whoAnswered(REQ_A, typed, PEOPLE), "could not tell"); assert.equal(countsAsYes(REQ_A, typed, PEOPLE).counts, false);
+  assert.equal(countsAsYes(REQ_A, { ...typed, sender: "connor" }, PEOPLE).counts, true);
+});
+
+test("review: an agent's own yes does not clear the action that follows it", () => {
+  const ev = (person: boolean) => [{ at: 1, kind: "request", requestId: "r", label: "ask" }, { at: 2, kind: "answer", requestId: "r", label: "yes", actor: "gemini", yes: true, person }, { at: 3, kind: "action", requestId: "r", label: "deployed" }];
+  assert.match(replay(ev(false))[0], /^\[NO YES ON RECORD\] 3 action/); assert.match(replay(ev(true))[0], /^1 request/);
 });
