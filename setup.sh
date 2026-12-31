@@ -5998,6 +5998,7 @@ import { check as seatCheck } from "./seat-rights";
 import { BACKUP_RUN, backupLine, isLate, type BackupDrill } from "./backups";
 import { LABEL as GUARD_LABEL, comment as guardComment, findings as guardFindings, type PullFile as GuardFile } from "./guard";
 import * as followupsApi from "./followups";
+import { encodeRunModel } from "./run-model";
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
 import { admit, effortUsd, riskOf, riskText, waitingLine, type RiskNote, type WaitKind } from "./admission";
 import { ensurePullCounts, readPullCounts, recordMainMerges, recordPullList, recordPullWebhook, readPullGaps, renderStandup, savePullGaps } from "./pull-counts";
@@ -7347,6 +7348,7 @@ export class IntakeBrain extends DurableObject<Env> {
     ].filter(Boolean).join("\n");
     const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You return strict JSON. /no_think" }, { role: "user", content: prompt }], 1500));
     this.spendRecord(r.agent, out.usd);
+    this.traceEvent(c.id, "model", `${r.task}/${r.agent}`, encodeRunModel({ asked: r.model }));
     const card = { ...extractJson<Partial<Card>>(out.text), summary: read.summary, insights: read.insights } as Card;
     card.title = String(card.title || c.title).slice(0, 200);
     card.relevance = String(card.relevance ?? "");
@@ -7394,12 +7396,14 @@ export class IntakeBrain extends DurableObject<Env> {
         call: async () => {
           try {
             const out = await this.geminiRead<{ summary: string; insights: string[] }>(parts, schema);
+            this.traceEvent(c.id, "model", `${r.task}/${r.agent}`, encodeRunModel({ asked: r.model }));
             const value = clean(out);
             return { value, text: JSON.stringify(value), good: value.summary.trim() !== "" };
           } catch (err) {
             if (c.source !== "youtube") throw err;
             // Private, too long, or over the daily video allowance: judge it on its title and description.
             const out = await this.geminiRead<{ summary: string; insights: string[] }>([{ text: prompt + "\n\n(The video itself couldn't be watched; work from the title and description, and say so in the summary.)" }], schema);
+            this.traceEvent(c.id, "model", `${r.task}/${r.agent}`, encodeRunModel({ asked: r.model }));
             return { value: clean(out), text: "", good: false }; // a fallback is never kept
           }
         },
@@ -7416,6 +7420,7 @@ export class IntakeBrain extends DurableObject<Env> {
         await this.spendCheck(r.agent);
         const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You return strict JSON. /no_think" }, { role: "user", content: user }], 700));
         this.spendRecord(r.agent, out.usd);
+        this.traceEvent(c.id, "model", `${r.task}/${r.agent}`, encodeRunModel({ asked: r.model }));
         const j = extractJson<{ summary?: string; insights?: string[] }>(out.text); // throws on a cut-off or non-JSON reply: not kept
         const value = { summary: String(j.summary ?? ""), insights: (j.insights ?? []).map(String).slice(0, 5) };
         return { value, text: JSON.stringify(value), good: value.summary.trim() !== "" };
@@ -10860,7 +10865,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
         });
         const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You write bounded build specs and return strict JSON. /no_think" }, { role: "user", content: prompt }], 1400));
         this.spendRecord(r.agent, out.usd);
-        this.traceEvent(itemId, "model", `spec.write/${r.agent}`);
+        this.traceEvent(itemId, "model", `spec.write/${r.agent}`, encodeRunModel({ asked: r.model })); // Workers AI names no answering model: not recorded
         draft = normalizeDraft(extractJson<Record<string, unknown>>(out.text), spec.title ?? String(row.title));
       } catch (err) {
         // Writer unavailable (budget, model error): gate the card's own draft so the decision can still be made.
@@ -11536,8 +11541,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   }
 
   /** T11: one event on a tracker ID (IDs, stages and times only). */
-  private traceEvent(itemId: string, stage: Parameters<typeof recordTrace>[2], ref = ""): void {
-    recordTrace(this.ctx.storage.sql, trackerId(itemId), stage, ref);
+  private traceEvent(itemId: string, stage: Parameters<typeof recordTrace>[2], ref = "", model = ""): void {
+    recordTrace(this.ctx.storage.sql, trackerId(itemId), stage, ref, Date.now(), model);
   }
 
   /** "@LLD Agent trace H-7K2Q9F": card → Sprints item → issue → PRs, from one ID. */
@@ -20388,6 +20393,59 @@ export function packagesNamed(text: string): string[] {
 }
 HARBOR_EOF
 
+cat > src/run-model.ts <<'HARBOR_EOF'
+// Runway 177 · Every run says which model did it.
+//
+// For each model call: the model asked for, the model that answered if the provider said so, and whether it was a
+// fallback. Not known is "not recorded"; a default is never written as if it were the answer. Names only: no prompt
+// text and no answer text pass through here. Pure code, no Worker types.
+
+export const NOT_RECORDED = "not recorded";
+const NAME_MAX = 80;
+
+export interface RunModel { asked?: string | null; answered?: string | null; fallback?: boolean }
+
+/** A model name as plain words: letters, digits and . _ - / : @ only; anything else becomes a space, then it is trimmed and cut. */
+export function plainModel(name: unknown): string {
+  if (typeof name !== "string") return "";
+  return name.normalize("NFKC").replace(/[^A-Za-z0-9._\-/:@]+/g, " ").replace(/\s+/g, " ").trim().slice(0, NAME_MAX).trim();
+}
+
+/** The stored form: a short JSON string of clean names. Empty fields are left out (= not recorded). */
+export function encodeRunModel(m: RunModel): string {
+  const o: Record<string, unknown> = {};
+  const a = plainModel(m?.asked), r = plainModel(m?.answered);
+  if (a) o.a = a;
+  if (r) o.r = r;
+  if (m?.fallback === true) o.f = 1;
+  return JSON.stringify(o);
+}
+
+/** Reads a stored value. Old rows (null, empty, not JSON) give all-unknown, never an error. */
+export function decodeRunModel(raw: unknown): RunModel {
+  if (typeof raw !== "string" || !raw) return {};
+  try {
+    const o = JSON.parse(raw) as Record<string, unknown>;
+    if (!o || typeof o !== "object") return {};
+    return { asked: plainModel(o.a) || null, answered: plainModel(o.r) || null, fallback: o.f === 1 };
+  } catch {
+    return {};
+  }
+}
+
+/** One short phrase for a step's line, e.g. "model asked X, answered Y (fallback)". */
+export function describeRunModel(raw: unknown): string {
+  const m = typeof raw === "object" && raw !== null ? (raw as RunModel) : decodeRunModel(raw);
+  const a = plainModel(m.asked) || NOT_RECORDED, r = plainModel(m.answered) || NOT_RECORDED;
+  return `model asked ${a}, answered ${r}${m.fallback ? " (fallback)" : ""}`;
+}
+
+/** For a build: the model named in the builder's own record (its run line). Unknown or odd → not recorded. */
+export function builderModel(recorded: unknown): RunModel {
+  const n = plainModel(recorded);
+  return { asked: null, answered: n || null };
+}
+HARBOR_EOF
 cat > src/trace.ts <<'HARBOR_EOF'
 // T11 · One trace ID, end to end (runway 100).
 //
@@ -20396,17 +20454,20 @@ cat > src/trace.ts <<'HARBOR_EOF'
 // stage, a short reference (a repo#number, a route name, a URL) and a time. Never message text, never secrets.
 // Pure SQL on the Durable Object's SQLite, so tests run it on node:sqlite.
 
+import { describeRunModel } from "./run-model";
+
 export interface TraceSql { exec(query: string, ...bindings: unknown[]): { toArray(): Record<string, unknown>[] } }
 
 export const TRACE_STAGES = ["card", "model", "issue", "pr", "merged", "closed", "deploy"] as const;
 export type TraceStage = (typeof TRACE_STAGES)[number];
-export interface TraceEvent { tid: string; stage: TraceStage; ref: string; at: number }
+export interface TraceEvent { tid: string; stage: TraceStage; ref: string; at: number; model?: string } // model: runway 177, see src/run-model.ts
 
 const REF_MAX = 120;
 const KEEP_MS = 90 * 86_400_000;
 
 export function ensureTrace(sql: TraceSql): void {
   sql.exec(`CREATE TABLE IF NOT EXISTS trace_events (tid TEXT NOT NULL, stage TEXT NOT NULL, ref TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (tid, stage, ref))`);
+  try { sql.exec("ALTER TABLE trace_events ADD COLUMN model TEXT"); } catch { /* already there */ }
 }
 
 /** A ref is an identifier, not prose: whitespace and anything past REF_MAX is dropped. */
@@ -20415,9 +20476,10 @@ export function cleanRef(ref: string): string {
 }
 
 /** Add one event. Repeats of the same (ID, stage, ref) keep the first time. Best-effort: never throws into a build. */
-export function recordTrace(sql: TraceSql, tid: string, stage: TraceStage, ref = "", now = Date.now()): void {
+export function recordTrace(sql: TraceSql, tid: string, stage: TraceStage, ref = "", now = Date.now(), model = ""): void {
   try {
-    sql.exec("INSERT OR IGNORE INTO trace_events (tid, stage, ref, at) VALUES (?,?,?,?)", tid, stage, cleanRef(ref), now);
+    if (model) sql.exec("INSERT OR IGNORE INTO trace_events (tid, stage, ref, at, model) VALUES (?,?,?,?,?)", tid, stage, cleanRef(ref), now, model);
+    else sql.exec("INSERT OR IGNORE INTO trace_events (tid, stage, ref, at) VALUES (?,?,?,?)", tid, stage, cleanRef(ref), now);
     sql.exec("DELETE FROM trace_events WHERE at < ?", now - KEEP_MS);
   } catch {
     /* tracing must never block work */
@@ -20425,15 +20487,17 @@ export function recordTrace(sql: TraceSql, tid: string, stage: TraceStage, ref =
 }
 
 export function readTrace(sql: TraceSql, tid: string): TraceEvent[] {
-  return sql.exec("SELECT tid, stage, ref, at FROM trace_events WHERE tid = ? ORDER BY at, rowid", tid).toArray()
-    .map((r) => ({ tid: String(r.tid), stage: String(r.stage) as TraceStage, ref: String(r.ref), at: Number(r.at) }));
+  let rows: Record<string, unknown>[];
+  try { rows = sql.exec("SELECT tid, stage, ref, at, model FROM trace_events WHERE tid = ? ORDER BY at, rowid", tid).toArray(); }
+  catch { rows = sql.exec("SELECT tid, stage, ref, at FROM trace_events WHERE tid = ? ORDER BY at, rowid", tid).toArray(); } // a table from before the column
+  return rows.map((r) => ({ tid: String(r.tid), stage: String(r.stage) as TraceStage, ref: String(r.ref), at: Number(r.at), ...(typeof r.model === "string" && r.model ? { model: r.model } : {}) }));
 }
 
 /** "- pr · 2026-12-22 14:02Z · repo#12" lines, oldest first. No glyphs: the message already carries its one. */
 export function renderTimeline(events: TraceEvent[]): string {
   if (!events.length) return "- Timeline: nothing recorded yet.";
   const when = (t: number) => { const d = new Date(t).toISOString(); return `${d.slice(0, 10)} ${d.slice(11, 16)}Z`; };
-  return ["- Timeline:", ...events.map((e) => `  - ${e.stage} · ${when(e.at)}${e.ref ? ` · ${e.ref}` : ""}`)].join("\n");
+  return ["- Timeline:", ...events.map((e) => `  - ${e.stage} · ${when(e.at)}${e.ref ? ` · ${e.ref}` : ""}${e.stage === "model" ? ` · ${describeRunModel(e.model)}` : ""}`)].join("\n");
 }
 
 /**

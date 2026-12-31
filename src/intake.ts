@@ -52,6 +52,7 @@ import { check as seatCheck } from "./seat-rights";
 import { BACKUP_RUN, backupLine, isLate, type BackupDrill } from "./backups";
 import { LABEL as GUARD_LABEL, comment as guardComment, findings as guardFindings, type PullFile as GuardFile } from "./guard";
 import * as followupsApi from "./followups";
+import { encodeRunModel } from "./run-model";
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
 import { admit, effortUsd, riskOf, riskText, waitingLine, type RiskNote, type WaitKind } from "./admission";
 import { ensurePullCounts, readPullCounts, recordMainMerges, recordPullList, recordPullWebhook, readPullGaps, renderStandup, savePullGaps } from "./pull-counts";
@@ -1401,6 +1402,7 @@ export class IntakeBrain extends DurableObject<Env> {
     ].filter(Boolean).join("\n");
     const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You return strict JSON. /no_think" }, { role: "user", content: prompt }], 1500));
     this.spendRecord(r.agent, out.usd);
+    this.traceEvent(c.id, "model", `${r.task}/${r.agent}`, encodeRunModel({ asked: r.model }));
     const card = { ...extractJson<Partial<Card>>(out.text), summary: read.summary, insights: read.insights } as Card;
     card.title = String(card.title || c.title).slice(0, 200);
     card.relevance = String(card.relevance ?? "");
@@ -1448,12 +1450,14 @@ export class IntakeBrain extends DurableObject<Env> {
         call: async () => {
           try {
             const out = await this.geminiRead<{ summary: string; insights: string[] }>(parts, schema);
+            this.traceEvent(c.id, "model", `${r.task}/${r.agent}`, encodeRunModel({ asked: r.model }));
             const value = clean(out);
             return { value, text: JSON.stringify(value), good: value.summary.trim() !== "" };
           } catch (err) {
             if (c.source !== "youtube") throw err;
             // Private, too long, or over the daily video allowance: judge it on its title and description.
             const out = await this.geminiRead<{ summary: string; insights: string[] }>([{ text: prompt + "\n\n(The video itself couldn't be watched; work from the title and description, and say so in the summary.)" }], schema);
+            this.traceEvent(c.id, "model", `${r.task}/${r.agent}`, encodeRunModel({ asked: r.model }));
             return { value: clean(out), text: "", good: false }; // a fallback is never kept
           }
         },
@@ -1470,6 +1474,7 @@ export class IntakeBrain extends DurableObject<Env> {
         await this.spendCheck(r.agent);
         const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You return strict JSON. /no_think" }, { role: "user", content: user }], 700));
         this.spendRecord(r.agent, out.usd);
+        this.traceEvent(c.id, "model", `${r.task}/${r.agent}`, encodeRunModel({ asked: r.model }));
         const j = extractJson<{ summary?: string; insights?: string[] }>(out.text); // throws on a cut-off or non-JSON reply: not kept
         const value = { summary: String(j.summary ?? ""), insights: (j.insights ?? []).map(String).slice(0, 5) };
         return { value, text: JSON.stringify(value), good: value.summary.trim() !== "" };
@@ -4914,7 +4919,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
         });
         const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You write bounded build specs and return strict JSON. /no_think" }, { role: "user", content: prompt }], 1400));
         this.spendRecord(r.agent, out.usd);
-        this.traceEvent(itemId, "model", `spec.write/${r.agent}`);
+        this.traceEvent(itemId, "model", `spec.write/${r.agent}`, encodeRunModel({ asked: r.model })); // Workers AI names no answering model: not recorded
         draft = normalizeDraft(extractJson<Record<string, unknown>>(out.text), spec.title ?? String(row.title));
       } catch (err) {
         // Writer unavailable (budget, model error): gate the card's own draft so the decision can still be made.
@@ -5590,8 +5595,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   }
 
   /** T11: one event on a tracker ID (IDs, stages and times only). */
-  private traceEvent(itemId: string, stage: Parameters<typeof recordTrace>[2], ref = ""): void {
-    recordTrace(this.ctx.storage.sql, trackerId(itemId), stage, ref);
+  private traceEvent(itemId: string, stage: Parameters<typeof recordTrace>[2], ref = "", model = ""): void {
+    recordTrace(this.ctx.storage.sql, trackerId(itemId), stage, ref, Date.now(), model);
   }
 
   /** "@LLD Agent trace H-7K2Q9F": card → Sprints item → issue → PRs, from one ID. */
