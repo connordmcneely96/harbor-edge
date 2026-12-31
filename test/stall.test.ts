@@ -76,3 +76,9 @@ describe("hung build decisions", () => {
     assert.ok(!("url" in p)); assert.doesNotMatch(p.body, /Secret/); assert.match(p.body, /Nothing was heard/);
   });
 });
+
+test("review: a private build's hung alert quotes nothing the builder said", () => {
+  const a = hungAlert({ number: 5, title: "Secret plan", url: "https://x/5", heard: "Working on the secret plan", hours: 4, retry: false, private: true });
+  assert.doesNotMatch(JSON.stringify(a), /secret plan/i);
+  assert.match(a.body, /did answer earlier/);
+});

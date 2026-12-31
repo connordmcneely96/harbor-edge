@@ -28055,7 +28055,7 @@ export function lookFor(runs: unknown, issue: number): "open" | "none" | "unread
 
 /** The one alert for a hung build: the link, what was last heard, and whether another start is allowed. Private builds show no title. */
 export function hungAlert(i: { number: number; title: string; url: string; heard: string | null; hours: number; retry: boolean; private?: boolean }) {
-  const heard = i.heard ? `Last heard: "${oneLine(i.heard).slice(0, 120)}".` : "Nothing was heard from it.";
+  const heard = !i.heard ? "Nothing was heard from it." : i.private ? "It did answer earlier." : `Last heard: "${oneLine(i.heard).slice(0, 120)}".`;
   const what = i.private ? "A private build" : oneLine(i.title);
   return {
     level: "high" as const,
