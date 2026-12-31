@@ -612,3 +612,46 @@ export default { async test() {
   io.fetch = async () => { throw new TypeError("no network"); };
   assert.match(plainAnswer(await complaintsFor("Acme", { ...io, stops: { get: async () => undefined, put: async () => {} } })), /could not read either place/);
 } };`));
+
+test("a correction is kept once and counted per hour in a real Durable Object's SQL, and a broken store stops nothing (runway 148, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { hearClaim } from "./src/delivery-words.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.sql = state.storage.sql; }
+  async run() {
+    const T0 = Date.parse("2026-12-31T12:00:00Z"), posts = []; let now = T0;
+    const f = { repo: "o/r", number: 12, url: "https://github.com/o/r/pull/12", state: "open", head: "a".repeat(40), mergedAt: null, private: false, checks: "green", liveAt: null };
+    const io = { now: () => now, sql: this.sql, isMe: async () => false, isAgent: async () => true, isPrivate: async () => false, repoOf: async () => "o/r", facts: async () => f, post: async (s, r, b) => void posts.push(b) };
+    const m = (id) => ({ messageId: id, authorId: "a", body: "merged #12", spaceId: "s", threadRootId: "t" });
+    assert.equal(await hearClaim(io, m("1")), "replied");
+    assert.equal(await hearClaim(io, m("1")), "already answered");
+    await Promise.all([hearClaim(io, m("2")), hearClaim(io, m("2"))]);
+    assert.equal(posts.length, 2);
+    for (let i = 3; i <= 6; i++) await hearClaim(io, m(String(i)));
+    assert.equal(await hearClaim(io, m("7")), "hourly limit");
+    now = T0 + 3600000;
+    assert.equal(await hearClaim(io, m("8")), "replied");
+    assert.equal(await hearClaim({ ...io, sql: { exec() { throw new Error("down"); } } }, m("9")), "failed quietly");
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
+
+test("connection scope stores, changes at once and checks in a real Durable Object (runway 162, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { openConnection, cutServer, scopeRefusal, readScope, spaceRefs, parseScopeCommand } from "./src/connection-scope.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.st = state.storage; }
+  async run() {
+    const sp = spaceRefs([{ id: "o", name: "General", kind: "channel" }, { id: "p", name: "Mine", kind: "channel", members: ["a"] }, { id: "d", name: "dm", kind: "direct", members: ["a"] }], ["mine"]);
+    const admin = { id: "a", admin: true, agent: false }, now = Date.now(), cmd = (s) => parseScopeCommand("let __proto__ read " + s + " for 1 day", ["__proto__"]);
+    assert.equal(await scopeRefusal(this.st, "__proto__", sp, "p", "read", now) !== null, true);
+    const rs = await Promise.all(["General", "Mine", "dm"].map((s) => openConnection(this.st, admin, cmd(s), sp, now, false)));
+    assert.ok(rs.every((r) => r.includes("🔓")), rs.join("|"));
+    assert.equal((await readScope(this.st, "__proto__")).entries.length, 3);
+    assert.equal(await scopeRefusal(this.st, "__proto__", sp, "p", "read", now + 1), null);
+    assert.equal(await scopeRefusal(this.st, "__proto__", sp, "o", "read", now + 86400000) !== null, true);
+    await cutServer(this.st, admin, "__proto__", now + 2);
+    assert.match(await scopeRefusal(this.st, "__proto__", sp, "o", "read", now + 3), /was cut/);
+    await this.st.put("connscope:v1:__proto__", "junk");
+    assert.match(await scopeRefusal(this.st, "__proto__", sp, "o", "read", now + 3), /could not be read/);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
