@@ -232,7 +232,7 @@ export function repeats(sql: AttemptSql, now: number): Repeat[] {
     .map((c) => ({ id: hash(`${c.repo}|${c.text}`), text: c.text, repo: c.repo, proofs: [...c.proofs.values()], lanes: [...c.lanes] }));
 }
 
-const CHECKABLE = /\b(typecheck|type[- ]?check|types?|lint\w*|tests?|embed\w*|check-embeds|format\w*|schema|compile\w*|build fails?)\b/i;
+const CHECKABLE = /\b(typecheck|type[- ]?check|typescript|type errors?|wrong types?|lint\w*|tests?|embed\w*|check-embeds|format\w*|schema|compile\w*|build fails?)\b/i;
 const PATHS = /(?:[\w.-]+\/)+[\w.-]*|\b[\w-]+\.(?:ts|mjs|js|css|html|sh|toml|json|md)\b/g;
 /** Most of the words of a miss are in one written rule line (a rule is longer than the miss, so Jaccard would miss it). */
 function covers(miss: string, ruleLine: string): boolean {
