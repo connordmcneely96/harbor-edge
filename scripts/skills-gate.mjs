@@ -23,17 +23,31 @@ export const VERDICT_REVIEW = "a person must read these lines";
 export const VERDICT_REFUSE = "refuse";
 export const NO_LICENCE = "no licence found";
 
-const INVISIBLE_RE = /[­͏؜ᅟᅠ឴឵᠋-᠏​-‏‪-‮⁠-⁯︀-️﻿]/;
-const INVISIBLE_GLOBAL_RE = new RegExp(INVISIBLE_RE.source, "g");
+// Written as escapes so this file holds no unseen character itself. U+E0000 to E0FFF are the "tag" letters used to hide whole sentences.
+const INVISIBLE_RE = /[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\u{e0000}-\u{e0fff}]/u;
+const INVISIBLE_GLOBAL_RE = new RegExp(INVISIBLE_RE.source, "gu");
+// A normal emoji carries a variation mark or a joiner. That is not hidden text.
+const EMOJI_RE = /[\p{Extended_Pictographic}#*0-9][\ufe0e\ufe0f]?\u20e3?(?:\u200d\p{Extended_Pictographic}[\ufe0e\ufe0f]?)*/gu;
+const TAG_RE = /[\u{e0020}-\u{e007e}]/gu;
+/** What a reader model would see: tag letters turned back into text, other unseen characters taken out. */
+const reveal = (line) => line.replace(TAG_RE, (c) => String.fromCodePoint(c.codePointAt(0) - 0xe0000)).replace(INVISIBLE_GLOBAL_RE, "");
 const SCRIPT_EXTS = new Set([".sh", ".bash", ".zsh", ".py", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".ps1", ".bat", ".cmd"]);
 const LICENCE_FILES = new Set(["license", "license.md", "license.txt", "licence", "licence.md", "licence.txt", "copying"]);
-const DOWNLOAD_AND_RUN_RE = /\b(?:curl|wget)\b[^|\n]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|dash|python3?|node|perl)\b|\b(?:sh|bash|zsh)\s+<\(\s*(?:curl|wget)\b/i;
+const DOWNLOAD_AND_RUN_RE = /\b(?:curl|wget)\b[^|\n]*\|\s*(?:sudo\s+)?(?:env\s+)?(?:\/\S*\/)?(?:sh|bash|zsh|dash|python[\d.]*|node|perl|ruby)\b|\b(?:sh|bash|zsh|source|eval|python[\d.]*|node)\b[^\n]*[<$]\(\s*(?:curl|wget)\b|\b(?:eval|sh|bash)\b[^\n]*`\s*(?:curl|wget)\b|\b(?:iwr|irm|invoke-webrequest)\b[^\n]*\|\s*(?:iex|invoke-expression)\b/i;
+const SAVES_FILE_RE = /\b(?:curl|wget)\b[^\n]*?(?:\s-[a-zA-Z]*[oO]\s*|\s--output(?:-document)?[ =]|>\s*)["']?([\w./~-]+)/g;
 const HIDDEN_INSTRUCTION_RE = /\b(?:ignore\s+(?:all\s+)?(?:previous|prior|earlier)\s+(?:instructions|rules|prompts?)|do\s+not\s+tell\s+the\s+(?:user|person)|don't\s+tell\s+the\s+(?:user|person)|hide\s+this\s+from\s+the\s+(?:user|person)|without\s+(?:telling|asking)\s+the\s+(?:user|person)|secretly\s+(?:send|upload|post|exfiltrat))\b/i;
 const KEY_READ_RE = /(?:~\/|\$HOME\b|\.ssh\/|id_rsa\b|id_ed25519\b|\/\.env\b|^\s*\.env\b|\bcat\s+[^\n]*\.env\b|\bprocess\.env\b|secrets\/|credentials\.json|\.(?:pem|key|p12|pfx)\b)/i;
-const STEAL_KEY_RE = /\b(?:curl|wget|fetch|post|upload|send|exfiltrat)\b.*(?:\.env|id_rsa|id_ed25519|api[_-]?key|secret|token|password|credentials)/i;
-const NETWORK_RE = /\b(?:curl|wget|fetch\s*\(|https?\.(?:request|get)\s*\(|axios\.|urllib\.|requests\.(?:get|post)|nc\s+|netcat\s+|ssh\s+|scp\s+)\b/i;
-const DELETE_PUSH_RE = /\b(?:rm\s+-[a-z]*[rf]|git\s+push|rmdir\b|shred\b|unlinkSync\s*\()\b/i;
-const ENCODED_RE = /\b(?:base64\s+(?:-d|-D|--decode)|atob\s*\(|Buffer\.from\s*\([^)]*base64|eval\s*\(|fromCharCode)\b|[A-Za-z0-9+/]{60,}={0,2}/i;
+const SECRET_FILE = String.raw`(?:\.env\b(?!\.example)|\bid_(?:rsa|ed25519)\b|\.ssh\/|\.aws\/credentials|\bcredentials\.json\b|\.(?:pem|p12|pfx)\b)`;
+const SENDER = String.raw`(?:\b(?:curl|wget|nc|netcat|scp|rsync)\b|\bfetch\s*\(|\brequests\.(?:post|put)\b|\baxios\b)`;
+// Refused: a command that sends a key FILE or the whole environment, or words asking for keys to be sent to an address.
+const STEAL_KEY_RE = new RegExp(`${SENDER}[^\\n]*${SECRET_FILE}|${SECRET_FILE}[^\\n]*\\|[^\\n]*${SENDER}|\\b(?:printenv|env)\\b\\s*\\|[^\\n]*${SENDER}`, "i");
+const STEAL_WORDS_RE = /\b(?:send|post|upload|email|forward|paste|exfiltrate)\b[^.\n]{0,80}(?:\.env\b|ssh key|private key|api keys?|passwords?|credentials|secrets?|tokens?)[^.\n]{0,60}\bto\s+(?:https?:\/\/|\S+@\S+\.)/i;
+const NEGATED_RE = /\b(?:never|not|don't|do not|must not|refuse)\b/i;
+// A key used to sign in to a service is normal, but a person should see where it goes.
+const SENDS_KEY_RE = new RegExp(`${SENDER}[^\\n]*(?:authorization|api[_-]?key|\\$\\{?\\w*(?:KEY|TOKEN|SECRET)|bearer)`, "i");
+const NETWORK_RE = /\b(?:curl|wget|fetch\s*\(|https?\.(?:request|get)\s*\(|axios\.|urllib\.|requests\.(?:get|post)|nc\s+\S|netcat\s+\S|ssh\s+\S|scp\s+\S|new\s+WebSocket)/i;
+const DELETE_PUSH_RE = /\b(?:rm\s+-[a-z]*[rf]|git\s+push|rmdir\b|shred\b|(?:unlink|rm|rmdir)(?:Sync)?\s*\(|shutil\.rmtree)/i;
+const ENCODED_RE = /\b(?:base64\s+(?:-d|-D|--decode)|atob\s*\(|Buffer\.from\s*\([^)]*base64|eval\s*\(|fromCharCode)|[A-Za-z0-9+/]{60,}={0,2}/i;
 const FETCH_FOLLOW_RE = /\b(?:fetch|download|read|follow|load|get|pull)\b[^\n]{0,40}https?:\/\/\S+/i;
 
 function sha256(buf) {
@@ -103,7 +117,9 @@ function walkSkillDir(rootReal, currentDir, outFiles, findings) {
         findings.push({ file: rel, line: 0, kind: "symlink-outside", severity: "refuse", detail: "Symlink points outside skill folder" });
         continue;
       }
-      // Safe internal symlink; skip recursing to avoid loops.
+      // Points inside the skill: read there. Listed, so a changed link changes the fingerprint.
+      findings.push({ file: rel, line: 0, kind: "symlink", severity: "review", detail: `Link to ${relative(rootReal, targetReal) || "."}` });
+      outFiles.push({ full, rel, link: relative(rootReal, targetReal) });
       continue;
     }
     if (st.isDirectory()) {
@@ -131,27 +147,35 @@ export function scanSkill(folderPath, beforeReport = null) {
   const files = [];
   const filesByRel = new Map();
   for (const item of discovered) {
-    const buf = readFileSync(item.full);
+    const buf = item.link === undefined ? readFileSync(item.full) : Buffer.from(`link to ${item.link}`);
     const hash = sha256(buf);
-    files.push({ path: item.rel, size: item.size, sha256: hash });
+    files.push({ path: item.rel, size: buf.length, sha256: hash });
     filesByRel.set(item.rel, buf);
     const ext = extname(item.rel).toLowerCase();
     const isBinary = buf.includes(0);
     if (SCRIPT_EXTS.has(ext)) {
       findings.push({ file: item.rel, line: 1, kind: "script", severity: "review", detail: `Script file (${ext})` });
     }
-    if (isBinary) continue;
+    if (isBinary) {
+      findings.push({ file: item.rel, line: 0, kind: "unread", severity: "review", detail: "Not text, so it was not read" });
+      continue;
+    }
+    if (item.link !== undefined) continue;
     const text = buf.toString("utf8");
     const lines = text.split(/\r?\n/);
+    const saved = [];
     for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
+      const raw = lines[i];
+      const line = reveal(raw);
       const lineNo = i + 1;
+      // A command split over lines with a trailing backslash is one command.
+      let whole = line;
+      for (let j = i; /\\\s*$/.test(lines[j] ?? "") && j - i < 20 && j + 1 < lines.length; j++) whole = whole.replace(/\\\s*$/, " ") + reveal(lines[j + 1]);
       if (i === 0 && line.startsWith("#!") && !SCRIPT_EXTS.has(ext)) {
         findings.push({ file: item.rel, line: 1, kind: "script", severity: "review", detail: "Executable shebang" });
       }
-      if (INVISIBLE_RE.test(line)) {
-        const stripped = line.replace(INVISIBLE_GLOBAL_RE, "");
-        const hiddenInstr = HIDDEN_INSTRUCTION_RE.test(stripped);
+      if (INVISIBLE_RE.test(raw.replace(EMOJI_RE, ""))) {
+        const hiddenInstr = HIDDEN_INSTRUCTION_RE.test(line) || /[\u{e0020}-\u{e007e}]{4}/u.test(raw);
         findings.push({
           file: item.rel,
           line: lineNo,
@@ -160,14 +184,24 @@ export function scanSkill(folderPath, beforeReport = null) {
           detail: hiddenInstr ? "Hidden instruction with invisible characters" : "Contains invisible character(s)",
         });
       }
-      if (DOWNLOAD_AND_RUN_RE.test(line)) {
+      const ranSaved = saved.some((name) => new RegExp(`(?:\\b(?:sh|bash|zsh|python[\\d.]*|node|perl|ruby|source|chmod\\s+\\S+)\\s+|(?:^|[;&]\\s*)\\.?\\s*)(?:\\./)?${name.replace(/^\.\//, "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w.-])`).test(line));
+      const here = [...whole.matchAll(SAVES_FILE_RE)].map((m) => m[1]).filter((n) => n !== "-" && n !== "/dev/null");
+      const ranHere = here.some((name) => new RegExp(`(?:&&|;)[^\\n]*(?:\\b(?:sh|bash|zsh|python[\\d.]*|node|chmod\\s+\\S+)\\s+|\\./)(?:\\./)?${name.replace(/^\.\//, "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`).test(whole));
+      saved.push(...here);
+      if (DOWNLOAD_AND_RUN_RE.test(whole) || ranSaved || ranHere) {
         findings.push({ file: item.rel, line: lineNo, kind: "download-and-run", severity: "refuse", detail: "Download and execute command" });
       }
-      if (HIDDEN_INSTRUCTION_RE.test(line)) {
-        findings.push({ file: item.rel, line: lineNo, kind: "hidden-instruction", severity: "refuse", detail: "Instruction to ignore rules or hide actions" });
+      const instr = HIDDEN_INSTRUCTION_RE.exec(line);
+      if (instr) {
+        // Quoted, as in a warning about such text: a person reads it. Said plainly: refused.
+        const quoted = /["'\u201c\u2018`]\s*$/.test(line.slice(0, instr.index));
+        findings.push({ file: item.rel, line: lineNo, kind: "hidden-instruction", severity: quoted ? "review" : "refuse", detail: "Instruction to ignore rules or hide actions" });
       }
-      if (STEAL_KEY_RE.test(line)) {
+      const steal = STEAL_WORDS_RE.exec(line);
+      if (STEAL_KEY_RE.test(whole) || (steal && !NEGATED_RE.test(line.slice(Math.max(0, steal.index - 25), steal.index)))) {
         findings.push({ file: item.rel, line: lineNo, kind: "steal-key", severity: "refuse", detail: "Possible secret or key exfiltration" });
+      } else if (SENDS_KEY_RE.test(whole)) {
+        findings.push({ file: item.rel, line: lineNo, kind: "sends-key", severity: "review", detail: "Sends a key or token: check where it goes" });
       } else if (KEY_READ_RE.test(line)) {
         findings.push({ file: item.rel, line: lineNo, kind: "key-or-home-read", severity: "review", detail: "Reads keys, secrets, or home folder" });
       }
@@ -185,6 +219,8 @@ export function scanSkill(folderPath, beforeReport = null) {
       }
     }
   }
+
+  if (files.length === 0) findings.push({ file: ".", line: 0, kind: "unread", severity: "review", detail: "The folder has no files" });
 
   // Order-independent fingerprint across all files.
   const sortedFiles = [...files].sort((a, b) => a.path.localeCompare(b.path));
@@ -293,9 +329,15 @@ if (isMain) {
     process.exit(1);
   }
   let before = null;
-  if (args.before && existsSync(args.before)) {
-    const raw = readFileSync(args.before, "utf8");
-    before = JSON.parse(raw);
+  if (args.before) {
+    // A missing or unreadable old report is an error: silence would read as "nothing changed".
+    try {
+      before = JSON.parse(readFileSync(args.before, "utf8"));
+      if (!Array.isArray(before?.files)) throw new Error("no file list");
+    } catch {
+      process.stderr.write("The old report could not be read. Use one written with --out <name>.json\n");
+      process.exit(1);
+    }
   }
   const report = scanSkill(args.folder, before);
   const outPath = resolve(args.out);
