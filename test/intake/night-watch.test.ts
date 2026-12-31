@@ -22,7 +22,7 @@ function brain(o: { ready?: number; building?: number; paused?: boolean; refuse?
     if (o.failed && url.pathname === "/repos/o/harbor-edge/issues/74/comments") return Response.json([{ user: { login: "claude[bot]" }, body: "**Claude encountered an error after 9s** —— [View job](https://github.com/o/harbor-edge/actions/runs/1)", created_at: "2026-12-24T08:00:00Z", html_url: "u" }]);
     if (o.failed && url.pathname === "/repos/o/harbor-edge/issues/74") return Response.json({ state: "open", html_url: "u" });
     const label = url.searchParams.get("labels") as "ready" | "building" | null;
-    const n = label && url.searchParams.get("per_page") === "1" ? o[label] ?? 0 : 0;
+    const n = label ? o[label] ?? 0 : 0;
     return Response.json(Array.from({ length: n }, (_, i) => ({ number: i + 1 })));
   }) as typeof fetch;
   const env = { AGENT_ORG: "lld-team", APEX_DOMAIN: "spaces.example.com", INTAKE_GH_TOKEN: o.token ?? "t", INTAKE_GH_REPO: "o/harbor-edge", BUILD_REPOS: "o/harbor-edge", NTFY_TOPIC: "x" };
