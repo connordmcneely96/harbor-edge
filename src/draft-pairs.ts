@@ -291,3 +291,84 @@ export function asCase(p: Pair): EvalCase | null {
   if (!isPair(p)) return null;
   return { id: p.id, kind: p.kind, input: p.input, expected: p.final, draft: p.draft, drafter: p.drafter, approver: p.approver, at: p.at };
 }
+
+// ---- keeping them (runway 206, part 2) ----------------------------------------------------------------
+// Harbor's own table, made on first use inside the guarded calls below, so a failure here can never stop
+// the approval, and never the start of the Durable Object. Nothing in this section throws.
+
+export const MAX_PAIRS = 200;
+export const DRAFTER = "Spec writer";
+
+/** The part of a SQL handle used here (a Durable Object's `ctx.storage.sql`). */
+export type Sql = { exec(query: string, ...bindings: any[]): { toArray(): Record<string, unknown>[] } };
+
+const tables = (sql: Sql): void => {
+  sql.exec("CREATE TABLE IF NOT EXISTS draft_first (item_id TEXT PRIMARY KEY, text TEXT NOT NULL, at INTEGER NOT NULL)");
+  sql.exec("CREATE TABLE IF NOT EXISTS draft_pairs (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, drafter TEXT NOT NULL, approver TEXT NOT NULL, at INTEGER NOT NULL, draft TEXT NOT NULL, final TEXT NOT NULL, input TEXT, card TEXT NOT NULL DEFAULT '')");
+};
+
+const lines = (v: unknown): string[] => (Array.isArray(v) ? v.filter(isStr) : []);
+/** A spec draft as plain text. null: not readable as a draft (never an empty string). */
+export function specText(d: unknown): string | null {
+  if (!d || typeof d !== "object") return null;
+  const o = d as Record<string, unknown>;
+  if (!isStr(o.title) || !o.title.trim()) return null;
+  const list = (h: string, v: unknown) => (lines(v).length ? [`${h}:`, ...lines(v).map((x) => `- ${x}`)] : []);
+  return [o.title, isStr(o.description) ? o.description : "", ...list("Acceptance", o.acceptance), ...list("Evidence", o.evidence), ...list("Out of scope", o.out_of_scope)]
+    .filter((x) => x !== "").join("\n");
+}
+
+export type Noted = "kept" | "already" | "private" | "unreadable" | "failed";
+/** A spec is about to be re-drafted: keep the draft a person is revising, once. The first one wins. */
+export function noteFirstDraft(sql: Sql, itemId: string, draft: unknown, privateSpace: boolean, at: number): Noted {
+  try {
+    if (privateSpace) return "private";
+    const text = specText(draft);
+    if (text === null || looksLikeKey(text)) return "unreadable";
+    tables(sql);
+    if (sql.exec("SELECT 1 AS n FROM draft_first WHERE item_id = ?", itemId).toArray().length) return "already";
+    sql.exec("INSERT OR IGNORE INTO draft_first (item_id, text, at) VALUES (?, ?, ?)", itemId, text, at);
+    return "kept";
+  } catch { return "failed"; }
+}
+
+export type Kept = "kept" | "again" | "not-revised" | "unchanged" | "refused" | "failed";
+/** The approved spec: with a revised first draft on record, keep the pair. `approvedBy` comes from the record. */
+export function keepApproved(sql: Sql, itemId: string, finalDraft: unknown, who: { approvedBy: string; card: string; privateSpace: boolean; at: number }): { result: Kept; reason?: string } {
+  try {
+    tables(sql);
+    const first = sql.exec("SELECT text FROM draft_first WHERE item_id = ?", itemId).toArray()[0];
+    sql.exec("DELETE FROM draft_first WHERE item_id = ?", itemId); // the next revise starts from the next draft
+    if (!first) return { result: "not-revised" };
+    const final = specText(finalDraft);
+    if (final === null) return { result: "refused", reason: "could not read the approved spec" };
+    if (String(first.text) === final) return { result: "unchanged" };
+    const r = pair(String(first.text), final, {
+      kind: "spec", drafter: DRAFTER, approver: who.approvedBy.replace(/\s*\(typed[^)]*\)\s*$/, ""), at: who.at,
+      origin: who.privateSpace ? "private-space" : "team-space",
+    });
+    if (!r.ok) return { result: "refused", reason: r.reason };
+    const p = r.pair;
+    if (sql.exec("SELECT 1 AS n FROM draft_pairs WHERE id = ?", p.id).toArray().length) return { result: "again" };
+    sql.exec("INSERT OR IGNORE INTO draft_pairs (id, kind, drafter, approver, at, draft, final, input, card) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", p.id, p.kind, p.drafter, p.approver, p.at, p.draft, p.final, p.input, who.card);
+    sql.exec(`DELETE FROM draft_pairs WHERE seq NOT IN (SELECT seq FROM draft_pairs ORDER BY seq DESC LIMIT ${MAX_PAIRS})`);
+    return { result: "kept" };
+  } catch { return { result: "failed" }; }
+}
+
+const show = (s: string): string => (s.trim() ? s.replace(/[`@\n]/g, (c) => (c === "@" ? "@​" : " ")).slice(0, 80) : "(nothing)");
+/** `@LLD Agent lessons`. Could not read, nothing kept and no lesson yet are three different answers. */
+export function lessonsText(sql: Sql): string {
+  let rows: Record<string, unknown>[];
+  try {
+    tables(sql);
+    rows = sql.exec("SELECT id, kind, drafter, approver, at, draft, final, input, card FROM draft_pairs ORDER BY seq").toArray();
+  } catch { return "📚 Could not read the kept edits just now, so I can't say whether there is a lesson. Try again in a minute."; }
+  const l = lessons(rows);
+  const cards = new Map(rows.map((r) => [String(r.id), String(r.card || "")]));
+  const note = l.skipped ? ` (${l.skipped} could not be read)` : "";
+  if (!rows.length) return "📚 No lesson yet: no edited specs are kept so far (0 pairs). Nothing changes by itself; a person decides what to change in a prompt.";
+  if (!l.lessons.length) return `📚 No lesson yet: ${l.read} pair${l.read === 1 ? "" : "s"} kept${note}. An edit counts as a lesson when it was made ${LESSON_MIN} times or more.`;
+  const out = l.lessons.slice(0, 10).map((x) => `- "${show(x.from)}" → "${show(x.to)}": ${x.count} times (${x.pairs.map((id) => cards.get(id) || "unknown card").join(", ")})`);
+  return [`📚 ${l.lessons.length} lesson${l.lessons.length === 1 ? "" : "s"} from ${l.read} kept pairs${note}:`, ...out, "Nothing changes by itself: a person decides whether a prompt should change."].join("\n");
+}
