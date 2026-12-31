@@ -28,7 +28,7 @@ export function parseLedger(text) {
     const startIdx = text.indexOf(ROUND_OPEN, cursor);
     if (startIdx === -1) {
       const remainder = text.slice(cursor).trim();
-      if (remainder && !remainder.startsWith('#')) {
+      if (remainder && !(rounds.length === 0 && remainder.startsWith('#'))) {
         return bad('Unexpected non-header content outside round markers.');
       }
       break;
@@ -53,8 +53,8 @@ export function parseLedger(text) {
     } catch (err) {
       return bad(`Invalid JSON in round block: ${err?.message ?? String(err)}`);
     }
-    if (!obj || typeof obj !== 'object' || typeof obj.round !== 'number') {
-      return bad('Round record missing numeric "round" field.');
+    if (!obj || typeof obj !== 'object' || obj.round !== rounds.length + 1) {
+      return bad(`Round ${rounds.length + 1} is missing or out of order.`);
     }
     rounds.push(obj);
     cursor = endIdx + ROUND_CLOSE.length;
@@ -79,12 +79,15 @@ export function median(scores) {
       reason: 'Checker scores not on record.',
     };
   }
-  const blind = scores
+  // The same checker twice is one checker: the last score counts. A score outside 0 to 100 is not a score.
+  const named = new Map(scores.map((s, i) => [s && typeof s === 'object' && s.by ? `by:${String(s.by).trim().toLowerCase()}` : `n:${i}`, s]));
+  const inRange = (n) => Number.isFinite(n) && n >= 0 && n <= 100;
+  const blind = [...named.values()]
     .filter((s) => {
-      if (typeof s === 'number') return Number.isFinite(s);
+      if (typeof s === 'number') return inRange(s);
       if (!s || typeof s !== 'object') return false;
       if (s.role === 'builder' || s.self === true) return false;
-      return typeof s.score === 'number' && Number.isFinite(s.score);
+      return typeof s.score === 'number' && inRange(s.score);
     })
     .map((s) => (typeof s === 'number' ? s : s.score))
     .sort((a, b) => a - b);
@@ -100,7 +103,8 @@ export function median(scores) {
   const mid = Math.floor(blind.length / 2);
   const med = blind.length % 2 === 1 ? blind[mid] : (blind[mid - 1] + blind[mid]) / 2;
   const spread = blind[blind.length - 1] - blind[0];
-  if (spread > CHECKER_SPREAD_LIMIT) {
+  // With a third checker the middle one decides; asking again and again would never end.
+  if (spread > CHECKER_SPREAD_LIMIT && blind.length < 3) {
     return {
       status: 'disagree',
       value: med,
@@ -115,7 +119,7 @@ export function median(scores) {
 function normalizeMeasurements(measurements) {
   if (!Array.isArray(measurements)) return [];
   return measurements.map((m) => {
-    const source = m?.source === 'measured' ? 'measured' : 'by_eye';
+    const source = m?.source === 'measured' && String(m?.command ?? '').trim() ? 'measured' : 'by_eye'; // no command, not measured
     return {
       label: String(m?.label ?? ''),
       value: m?.value ?? null,
@@ -149,7 +153,7 @@ export function addRound(text, round, now = null) {
     parsed.rounds.length > 0 ? parsed.rounds[parsed.rounds.length - 1].round + 1 : 1;
   const ts = typeof now === 'function' ? now() : typeof now === 'number' ? now : null;
   const record = {
-    round: typeof round?.round === 'number' ? round.round : nextNum,
+    round: nextNum,
     at: ts,
     workedOn: String(round?.workedOn ?? ''),
     why: String(round?.why ?? ''),
@@ -164,7 +168,7 @@ export function addRound(text, round, now = null) {
     next: String(round?.next ?? ''),
     feedback: normalizeFeedback(round?.feedback),
   };
-  const block = `${ROUND_OPEN}\n\`\`\`json\n${JSON.stringify(record, null, 2)}\n\`\`\`\n${ROUND_CLOSE}\n`;
+  const block = `${ROUND_OPEN}\n\`\`\`json\n${JSON.stringify(record, null, 2).replace(/</g, '\\u003c').replace(/`/g, '\\u0060')}\n\`\`\`\n${ROUND_CLOSE}\n`;
   const prefix =
     existingText.trim().length === 0
       ? '# Rounds Ledger\n\n'
@@ -194,7 +198,7 @@ export function best(text) {
   let bestScore = -Infinity;
   for (const r of parsed.rounds) {
     const med = median(r.checkerScores);
-    if (med.value === null) continue;
+    if (med.status !== 'ok') continue; // two checkers who disagree have not settled it
     if (med.value > bestScore) {
       bestScore = med.value;
       bestRound = r;
@@ -212,7 +216,7 @@ export function best(text) {
       error: 'No round has at least two blind checker scores.',
     };
   }
-  const worse = latestMed.value !== null && latestMed.value < bestScore;
+  const worse = latestMed.status === 'ok' && latestMed.value < bestScore;
   return {
     status: 'ok',
     best: bestRound,
@@ -226,11 +230,13 @@ export function best(text) {
 }
 
 function collectOpenFeedback(rounds) {
+  // Old rounds are never rewritten: a note is closed by a later round that repeats its words with a proof.
   const open = [];
-  for (const r of rounds) {
+  const closed = (text, from) => rounds.slice(from).some((r) => (r.feedback ?? []).some((f) => f?.text === text && f.proof));
+  for (const [i, r] of rounds.entries()) {
     const list = Array.isArray(r.feedback) ? r.feedback : [];
     for (const f of list) {
-      if (f && typeof f.text === 'string' && !f.proof) open.push(f.text);
+      if (f && typeof f.text === 'string' && !closed(f.text, i) && !open.includes(f.text)) open.push(f.text);
     }
   }
   return open;
@@ -246,10 +252,9 @@ export function brief(text) {
   if (parsed.status === 'not_on_record') return 'Ledger is not on record.';
   if (parsed.status === 'nothing_found') return 'No rounds recorded yet.';
 
+  const one = (s) => String(s).replace(/\s*[\r\n\u2028\u2029]+\s*/g, ' / ').trim(); // same words, one line
+  const notes = collectOpenFeedback(parsed.rounds).map((fb) => `Open feedback: ${one(fb)}`);
   const lines = [];
-  for (const fb of collectOpenFeedback(parsed.rounds)) {
-    lines.push(`Open feedback: ${fb}`);
-  }
   const b = best(text);
   if (b.best) {
     lines.push(`Best round: #${b.best.round} (score ${b.bestScore}, commit ${b.commit ?? 'none'})`);
@@ -262,13 +267,12 @@ export function brief(text) {
     lines.push('Best round: not enough blind checker scores yet.');
   }
   const latest = parsed.rounds[parsed.rounds.length - 1];
-  lines.push(`Latest round #${latest.round}: ${latest.workedOn}`);
-  if (latest.notChecked?.length) lines.push(`Not checked: ${latest.notChecked.join('; ')}`);
-  if (latest.next) lines.push(`Next: ${latest.next}`);
+  lines.push(`Latest round #${latest.round}: ${one(latest.workedOn)}`);
+  if (latest.notChecked?.length) lines.push(`Not checked: ${one(latest.notChecked.join('; '))}`);
+  if (latest.next) lines.push(`Next: ${one(latest.next)}`);
 
-  if (lines.length <= MAX_BRIEF_LINES) return lines.join('\n');
-  return [
-    ...lines.slice(0, MAX_BRIEF_LINES - 1),
-    `... +${lines.length - (MAX_BRIEF_LINES - 1)} more`,
-  ].join('\n');
+  // Notes from a person come first, but never push out where the job stands.
+  const room = MAX_BRIEF_LINES - lines.length;
+  const shown = notes.length <= room ? notes : [...notes.slice(0, room - 1), `... and ${notes.length - (room - 1)} more open notes`];
+  return [...shown, ...lines].join('\n');
 }

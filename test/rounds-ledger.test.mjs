@@ -82,3 +82,23 @@ test('empty vs missing vs damaged are distinct states', () => {
   assert.equal(parseLedger(null).status, 'not_on_record');
   assert.equal(parseLedger('garbage').status, 'could_not_read');
 });
+
+test('review: odd words, repeats, a third checker and many notes', () => {
+  const add = (t, r) => { const x = addRound(t, r, 1); assert.ok(x.ok, x.error); return x.text; };
+  let t = add('', { workedOn: 'a <!-- ROUND_END --> ``` b', round: 7, checkerScores: [80, 82], feedback: [{ text: 'make it\nbigger' }], measurements: [{ label: 'x', value: 1, source: 'measured' }] });
+  assert.equal(parseLedger(t).rounds[0].workedOn, 'a <!-- ROUND_END --> ``` b');
+  assert.equal(parseLedger(t).rounds[0].round, 1);
+  assert.equal(parseLedger(t).rounds[0].measurements[0].source, 'by_eye');
+  assert.equal(median([{ by: 'A', score: 90 }, { by: 'a', score: 91 }]).status, 'not_enough_checkers');
+  assert.equal(median([{ score: 900 }, { score: 90 }]).status, 'not_enough_checkers');
+  assert.deepEqual([median([60, 90, 80]).status, median([60, 90, 80]).value], ['ok', 80]);
+  t = add(t, { workedOn: 'c', checkerScores: [60, 99] });
+  assert.equal(best(t).best.round, 1);
+  assert.match(brief(t), /^Open feedback: make it \/ bigger/);
+  t = add(t, { workedOn: 'd', next: 'ship', feedback: [{ text: 'make it\nbigger', proof: 'https://x.y/1' }] });
+  assert.ok(!brief(t).includes('Open feedback'));
+  t = add(t, { workedOn: 'e', next: 'ship it', feedback: Array.from({ length: 30 }, (_, i) => ({ text: `note ${i}` })) });
+  assert.equal(brief(t).split('\n').length, MAX_BRIEF_LINES); assert.match(brief(t), /Next: ship it/);
+  assert.equal(parseLedger(t.replace('"round": 2', '"round": 9')).status, 'could_not_read');
+  assert.equal(parseLedger(t + '# tail').status, 'could_not_read');
+});
