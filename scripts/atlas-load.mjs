@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Check and prepare the Atlas for loading (runway 56, part 1, #495).
 // Pure local code: no network, no model, loads nothing. Reuses parseAtlas from src/atlas.ts.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseAtlas } from "../src/atlas.ts";
@@ -191,11 +191,12 @@ export function prepareAtlas(input) {
   const totalAccounted =
     prepared.length + excludedHeld + excludedCareList + duplicate + table.counts.unreadable + badSection;
   const countsMatch = totalAccounted === table.counts.input;
-  const status = countsMatch ? "ok" : "count mismatch";
+  // A list where nothing could be written (a missing column makes every row unreadable) is a failure, not a small success.
+  const status = !countsMatch ? "count mismatch" : prepared.length === 0 ? "nothing written" : "ok";
 
   return {
     status,
-    ok: countsMatch,
+    ok: status === "ok",
     chunks,
     report: {
       status,
@@ -266,6 +267,8 @@ function main() {
     return;
   }
   mkdirSync(outDir, { recursive: true });
+  // Load files of an earlier run go first: a link held since then would still be in one of them.
+  for (const f of readdirSync(outDir)) if (/^chunk-\d{3,}\.json$/.test(f)) rmSync(join(outDir, f));
   result.chunks.forEach((chunk, idx) => {
     const name = `chunk-${String(idx + 1).padStart(3, "0")}.json`;
     writeFileSync(join(outDir, name), JSON.stringify(chunk, null, 2) + "\n", "utf8");

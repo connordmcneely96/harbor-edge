@@ -75,3 +75,13 @@ test("proof: an empty file is an error, not 0 loaded", () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("review: nothing written is a failure, and an earlier run's load files are cleared", async () => {
+  const { mkdtempSync, writeFileSync: put, readdirSync: ls, readFileSync: get } = await import("node:fs"), { tmpdir: tmp } = await import("node:os"), { join: j } = await import("node:path"), { spawnSync } = await import("node:child_process");
+  const dir = mkdtempSync(j(tmp(), "atlas-")), out = j(dir, "out"), run = (csv) => { put(j(dir, "a.csv"), csv); return spawnSync(process.execPath, ["scripts/atlas-load.mjs", j(dir, "a.csv"), "--out", out], { encoding: "utf8" }).status; };
+  const head = "id,title,link,section,phase,held,careList\n", many = Array.from({ length: 101 }, (_, i) => `A${i},T,https://e.test/${i},Tools,S7,no,no`).join("\n");
+  assert.equal(run(head + many), 0); assert.equal(ls(out).filter((f) => f.startsWith("chunk-")).length, 2);
+  assert.equal(run(head + "A1,T,https://e.test/1,Tools,S7,no,no\nA2,T,https://e.test/100,Tools,S7,yes,no"), 0);
+  assert.equal(ls(out).filter((f) => f.startsWith("chunk-")).length, 1); assert.doesNotMatch(get(j(out, "chunk-001.json"), "utf8"), /e\.test\/100/);
+  assert.equal(run("id,title,link,section,phase\nA1,T,https://e.test/1,Tools,S7"), 1);
+});
