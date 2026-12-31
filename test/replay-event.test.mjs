@@ -131,3 +131,10 @@ test("break cases: empty input, two replays at once, and missing folder", async 
   assert.equal(a.ok, true);
   assert.equal(b.ok, true);
 });
+
+test("review: names written in one word are scrubbed too, and an install id is kept", () => {
+  const r = scrub({ accessToken: "abc123", clientSecret: "zzz", authorEmail: "x", nested: { sessionCookie: "c" }, installation: { id: 1 }, author: "Kurt" });
+  assert.equal(r.removed, 4);
+  assert.doesNotMatch(JSON.stringify(r.event), /abc123|zzz|"c"/);
+  assert.deepEqual([r.event.installation.id, r.event.author], [1, "Kurt"]);
+});

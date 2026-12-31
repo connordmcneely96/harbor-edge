@@ -68,11 +68,13 @@ function scrubString(value) {
  * Recursively remove keys, tokens, signatures, email addresses, and cookies from an event object.
  * Returns `{ event, removed }`. Does not mutate the input.
  */
+const isSensitive = (k) => SENSITIVE_KEY.test(k.replace(/([a-z0-9])([A-Z])/g, "$1_$2")); // accessToken reads as access_Token
+
 export function scrub(event) {
   let removed = 0;
   const seen = new WeakSet();
   function walk(val, keyName) {
-    if (keyName && SENSITIVE_KEY.test(keyName)) {
+    if (keyName && isSensitive(keyName)) {
       removed++;
       return REMOVED;
     }
@@ -87,7 +89,7 @@ export function scrub(event) {
     if (Array.isArray(val)) return val.map((item) => walk(item, ""));
     const out = {};
     for (const [k, v] of Object.entries(val)) {
-      if (SENSITIVE_KEY.test(k)) {
+      if (isSensitive(k)) {
         removed++;
         out[k] = REMOVED;
       } else {
