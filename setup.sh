@@ -21675,6 +21675,10 @@ const THEME_RULES: Array<{ theme: ThemeName; re: RegExp }> = [
   { theme: "missing part", re: /\b(?:missing|no\s+way\s+to|doesn't\s+support|does\s+not\s+support|lack(?:s|ing)?|no\s+export|no\s+api|can't\s+export)\b/i },
 ];
 
+/** Words that only name a subject. "What does it cost?" and "Pricing starts at $5" complain about nothing. */
+const TOPIC_ONLY = new Set(["pricing", "price", "cost", "costs", "billing", "charge", "charged", "subscription", "fee", "fees", "limit", "limits", "limited", "quota", "rate limit", "cap", "capped", "support", "customer service", "ticket", "helpdesk", "latency", "timeout", "deleted", "missing"]);
+/** What turns a subject into a complaint. */
+const NEGATIVE_RE = /\b(?:too|not|no|never|nobody|without|still|again|double|doubled|twice|hidden|only|ridiculous|insane|absurd|ignored|waiting|n't|\w+n't)\b/i;
 const GENERAL_COMPLAINT_RE = /\b(?:broken|bug|bugs|buggy|hate|annoying|frustrating|terrible|awful|worst|useless|fails|failed|can't|cannot|won't|issue|problem)\b/i;
 
 function cleanText(v: unknown, maxLen = 400): string {
@@ -21707,6 +21711,11 @@ function parseDate(raw: unknown): { date: string; ms: number } | null {
   return null;
 }
 
+function webLink(v: unknown): string {
+  const s = cleanText(v, 300);
+  try { const u = new URL(s); return u.protocol === "https:" || u.protocol === "http:" ? s : ""; } catch { return ""; }
+}
+
 const NO_COUNTS = { input: 0, kept: 0, unread: 0, notPublic: 0, missingLink: 0, missingDate: 0 };
 
 /** Validate and keep only public posts that carry both a link and a valid date. */
@@ -21724,7 +21733,7 @@ export function readPosts(list: unknown): ReadPostsResult {
       continue;
     }
     const p = raw as RawPost;
-    if (p.public === false || p.visibility === "private" || p.visibility === "dm") {
+    if (p.visibility !== undefined ? p.visibility !== "public" || p.public === false : p.public !== true) { // public must be said, not assumed
       notPublic += 1;
       continue;
     }
@@ -21733,7 +21742,7 @@ export function readPosts(list: unknown): ReadPostsResult {
       unread += 1;
       continue;
     }
-    const link = cleanText(p.link ?? p.url, 300);
+    const link = webLink(p.link ?? p.url);
     if (!link) {
       missingLink += 1;
       unread += 1;
@@ -21753,7 +21762,7 @@ export function readPosts(list: unknown): ReadPostsResult {
       dateMs: parsedDate.ms,
       product: cleanText(p.product, 80) || "not on record",
       where: cleanText(p.where, 80) || "not on record",
-      authorKey: authorRaw || `anon:${link}`,
+      authorKey: authorRaw || "nobody named", // five posts with no name may be one person: together they count as one
     });
   }
   return {
@@ -21778,7 +21787,9 @@ export function isComplaint(post: ReadPost | { text?: string } | null | undefine
   }
   const general = text.match(GENERAL_COMPLAINT_RE);
   if (general) matchedWords.push(general[0].toLowerCase());
-  if (text.endsWith("?") && matchedWords.length === 0) return { verdict: "no", words: ["?"], reason: "question" };
+  const topicOnly = !general && matchedWords.every((w) => TOPIC_ONLY.has(w.replace(/\s+/g, " "))) && !NEGATIVE_RE.test(text);
+  if (text.endsWith("?") && topicOnly) return { verdict: "no", words: ["?"], reason: "question" };
+  if (matchedWords.length > 0 && topicOnly) return { verdict: "can't tell", words: [...new Set(matchedWords)], reason: "names a subject, says nothing bad about it" };
   if (matchedWords.length > 0) return { verdict: "yes", words: [...new Set(matchedWords)], reason: "complaint keywords found" };
   return { verdict: "can't tell", words: [], reason: "no clear complaint words" };
 }

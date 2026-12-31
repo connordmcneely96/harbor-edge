@@ -53,3 +53,15 @@ test("break cases: empty and unreadable input", () => {
   assert.equal(readPosts([]).status, "nothing found");
   assert.equal(themes(readPosts([{ text: "great tool", link: "https://example.test/x", date: "2026-12-20" }])).status, "nothing found");
 });
+
+test("review: a question or a plain fact about price is not a complaint; the same words said badly are", () => {
+  for (const t of ["What does it cost?", "Pricing starts at $5 a month", "Their support is open on Monday"]) assert.notEqual(isComplaint({ text: t }).verdict, "yes", t);
+  for (const t of ["Why does it cost so much, this is too expensive?", "Support never answered my ticket", "I was charged twice", "It crashed and I lost my draft"]) assert.equal(isComplaint({ text: t }).verdict, "yes", t);
+});
+test("review: posts with no name are one voice at most; a link must be a link; public must be said", () => {
+  const p = (i: number, o = {}) => ({ text: "Way too expensive", link: `https://example.test/${i}`, date: "2026-12-20", public: true, ...o });
+  assert.equal(themes(readPosts([p(1), p(2), p(3)])).status, "nothing found");
+  assert.equal(themes(readPosts([p(1), p(2, { author: "a" })])).themes[0]!.peopleCount, 2);
+  const c = readPosts([p(1, { link: "javascript:alert(1)" }), p(2, { public: undefined }), p(3, { public: undefined, visibility: "team" })]).counts;
+  assert.deepEqual([c.kept, c.missingLink, c.notPublic], [0, 1, 2]);
+});
