@@ -88,3 +88,13 @@ export class T extends DurableObject { constructor(state, env) { super(state, en
     return "ok";
   } }
 export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
+
+test("the work log's text step and writer behave in Cloudflare's own runtime", () => inWorkerd(`import assert from "node:assert/strict";
+import { logText, recordStep } from "./src/work-log.ts";
+export default { async test() {
+  const none = { exec() { throw new Error("store down"); } };
+  assert.equal(recordStep(none, { key: "k", task: "o/r#1", agent: "claude", kind: "plan", text: "x" }), false);
+  assert.equal(logText({ status: "unreadable", task: "", private: false, spaces: [], steps: [], leftOut: 0 }), "could not read");
+  const log = { status: "ok", task: "o/r#1", private: false, spaces: [], leftOut: 0, steps: [{ task: "o/r#1", agent: "claude", time: Date.UTC(2026, 11, 30), kind: "plan", text: "<img src=x> @everyone", private: false }] };
+  assert.doesNotMatch(logText(log), /[<>@]/);
+} };`));
