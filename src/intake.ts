@@ -117,6 +117,7 @@ import { askItems, bridgeView, cardItems, collect, holdItems, merge as mergeQueu
 import { HOLD_BUTTONS, decideByVote, gateOutside, getHold, listHolds, heldNotice, holdStatusLine, noAdmins } from "./hold";
 import { heldLineToday, heldMailLine, mailRef, markRead as markMailRead, pendingCards, processMail, rulesFrom as mailRules, type Mail } from "./mail-gate";
 import { saveAndCheck, sameMeaning, sayResult } from "./read-back";
+import { changeMap, readMap, sprintHistory, type Kv, type SprintMap } from "./state-writes"; // runway 165, part 2
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet, ROUNDUP_HOUR, roundup } from "./later";
 import { costsOf, qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
 import { watchHook, writeWatchLine, watchWrite } from "./write-gate";
@@ -3297,10 +3298,10 @@ export class IntakeBrain extends DurableObject<Env> {
     return out;
   }
   private async doneRule(): Promise<DoneRule> { return (await this.ctx.storage.get("sprints:rule")) === "person" ? "person" : "live"; }
-  private async brokenSprints(): Promise<Record<string, SprintApproval>> { return (await this.ctx.storage.get<Record<string, SprintApproval>>("sprints:broken")) ?? {}; }
+  private async brokenSprints(): Promise<Record<string, SprintApproval>> { return this.sprintMap("broken"); }
 
   private async confirmedSprints(): Promise<Record<string, SprintApproval>> {
-    return (await this.ctx.storage.get<Record<string, SprintApproval>>("sprints:confirmed")) ?? {};
+    return this.sprintMap("confirmed");
   }
 
   private async sprintStates(): Promise<{ states: Record<string, SprintState>; src: SprintSource; confirmed: Record<string, SprintApproval>; broken: Record<string, SprintApproval>; rule: DoneRule }> {
@@ -3367,11 +3368,12 @@ export class IntakeBrain extends DurableObject<Env> {
   }
 
   private async approvedSprints(): Promise<Record<string, SprintApproval>> {
-    return (await this.ctx.storage.get<Record<string, SprintApproval>>("sprints:approved")) ?? {};
+    return this.sprintMap("approved");
   }
 
   private async approvedSprintsLine(): Promise<string> {
-    const all = await this.approvedSprints(), seen = await this.confirmedSprints();
+    let all: Record<string, SprintApproval>, seen: Record<string, SprintApproval>;
+    try { all = await this.approvedSprints(); seen = await this.confirmedSprints(); } catch { return "Sprint approvals: could not be read. That is not the same as none."; } // the status line still goes out
     if (!Object.keys(all).length && !Object.keys(seen).length) return approvedLine({});
     const src = await this.sprintSource().catch(() => null);
     return [approvedLine(stillWaiting(all, src?.builds ?? null)), confirmedLine(seen, src?.list ?? null)].filter(Boolean).join("\n");
@@ -3404,9 +3406,9 @@ export class IntakeBrain extends DurableObject<Env> {
     if (s.status === "done") return { status: 409, ok: false, text: "The plan itself says this one is done. Tell Claude what is wrong." };
     if (states[id] !== "done") return { status: 409, ok: false, text: "It isn't marked done." };
     broken[id] = { by: name || "someone", at: new Date().toISOString(), title: s.title.slice(0, 160) };
-    const no = sayResult(await saveAndCheck(() => this.ctx.storage.put("sprints:broken", broken), () => this.ctx.storage.get("sprints:broken"), (f) => sameMeaning(f, broken)), "that");
+    const no = sayResult(await changeMap(this.ctx.storage as unknown as Kv, "broken", () => ({ set: { [id]: { ...broken[id]! } } }), name || "someone", "it doesn't work"), "that");
     if (no) return no;
-    if (confirmed[id]) { delete confirmed[id]; await this.ctx.storage.put("sprints:confirmed", confirmed); }
+    if (confirmed[id]) await changeMap(this.ctx.storage as unknown as Kv, "confirmed", (d) => (Object.hasOwn(d, id) ? { remove: [id] } : null), name || "someone", "it doesn't work"); // broken wins in settle() if this one is refused
     return { status: 200, ok: true, text: "Noted. It counts as built, not done, until a fix is live." };
   }
 
@@ -3423,11 +3425,10 @@ export class IntakeBrain extends DurableObject<Env> {
       confirmed[id] = { by: name || "someone", at: new Date().toISOString(), title: s.title.slice(0, 160) };
     } else {
       if (!confirmed[id]) return { status: 409, ok: false, text: "The plan itself says this one is done." };
-      delete confirmed[id];
     }
-    const no = sayResult(await saveAndCheck(() => this.ctx.storage.put("sprints:confirmed", confirmed), () => this.ctx.storage.get("sprints:confirmed"), (f) => sameMeaning(f, confirmed)), "that sprint's done mark");
+    const no = sayResult(await changeMap(this.ctx.storage as unknown as Kv, "confirmed", (d) => (seen ? { set: { [id]: { ...confirmed[id]! } } } : Object.hasOwn(d, id) ? { remove: [id] } : null), name || "someone", seen ? "I saw it work" : "taken back"), "that sprint's done mark");
     if (no) return no;
-    if (seen && broken[id]) { delete broken[id]; await this.ctx.storage.put("sprints:broken", broken); }
+    if (seen && broken[id]) await changeMap(this.ctx.storage as unknown as Kv, "broken", (d) => (Object.hasOwn(d, id) ? { remove: [id] } : null), name || "someone", "I saw it work");
     return { status: 200, ok: true, text: seen ? "Marked done." : "Taken back. It shows as built again." };
   }
 
@@ -3440,8 +3441,7 @@ export class IntakeBrain extends DurableObject<Env> {
     if (!s) return { status: 404, ok: false, text: "That sprint isn't in the list any more. Reload the page." };
     const all = await this.approvedSprints();
     if (action === "undo") {
-      delete all[id];
-      const no = sayResult(await saveAndCheck(() => this.ctx.storage.put("sprints:approved", all), () => this.ctx.storage.get("sprints:approved"), (f) => sameMeaning(f, all)), "taking that approval back");
+      const no = sayResult(await changeMap(this.ctx.storage as unknown as Kv, "approved", (d) => (Object.hasOwn(d, id) ? { remove: [id] } : null), name || "someone", "approval taken back"), "taking that approval back");
       if (no) return no;
       return { status: 200, ok: true, text: "Taken back. It isn't approved now." };
     }
@@ -3449,9 +3449,8 @@ export class IntakeBrain extends DurableObject<Env> {
     const no = whyNotApprovable({ ...s, status: (await this.sprintStates()).states[id] ?? s.status }, builds?.[id]);
     if (no) return { status: 409, ok: false, text: no };
     const approval = { by: name || "someone", at: new Date().toISOString(), title: s.title.slice(0, 160) };
-    const fresh = await this.approvedSprints(); // read again just before the write: another person's approval during the checks above is kept
-    fresh[id] = approval;
-    const no2 = sayResult(await saveAndCheck(() => this.ctx.storage.put("sprints:approved", fresh), () => this.ctx.storage.get("sprints:approved"), (f) => sameMeaning(f, fresh)), "that approval");
+    // Only this sprint's field is written, inside one step that checks the version: another person's approval at the same moment is kept.
+    const no2 = sayResult(await changeMap(this.ctx.storage as unknown as Kv, "approved", () => ({ set: { [id]: { ...approval } } }), name || "someone", "approved"), "that approval");
     if (no2) return no2;
     return { status: 200, ok: true, text: "Approved.", approval };
   }
@@ -6954,6 +6953,16 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       await this.ctx.storage.put("jobs", [...jobs]);
     }
     await this.armRetry();
+  }
+  /** Runway 165, part 2: a sprint map as it is now. Throws when it can't be read: never an empty map in its place. */
+  private async sprintMap(m: SprintMap): Promise<Record<string, SprintApproval>> {
+    const r = await readMap(this.ctx.storage as unknown as Kv, m);
+    if (!r.ok) throw new Error(`sprints:${m} could not be read`);
+    return structuredClone(r.data) as unknown as Record<string, SprintApproval>;
+  }
+  /** `@LLD Agent history of <sprint>`: who changed it, when, old and new. Reads only; never throws. */
+  async sprintHistoryCommand(sprint: string): Promise<string> {
+    try { return await sprintHistory(this.ctx.storage as unknown as Kv, sprint); } catch { return "Could not read the sprint history. That is not the same as nothing found."; }
   }
 }
 const receiptBusy = new Set<string>();

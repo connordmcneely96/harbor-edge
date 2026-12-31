@@ -119,6 +119,12 @@ export function freeModelsCommand(body: string, selfName = ""): boolean {
   return /^free models[.!?]?$/i.test(withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "));
 }
 
+/** "@LLD Agent history of <sprint>" (runway 165, part 2): who changed that sprint's approval, done mark or break, newest first. Only reads. Only a sprint's own number counts: "history of pumps" is a question for the model. */
+export function historyCommand(body: string, selfName = ""): string | null {
+  const m = /^history of (?:sprint |runway )?#?([a-z]{0,3}-?\d{1,4}[a-z]?)\s*[.!?]?$/i.exec(withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "));
+  return m ? m[1]! : null;
+}
+
 /** "@LLD Agent links for <sprint>" (runway 56, part 2): that sprint's own links from the Atlas. Only reads. */
 export function linksCommand(body: string, selfName = ""): string | null {
   const m = /^links for (.{1,80}?)[.!?]?$/i.exec(withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "));
@@ -597,6 +603,8 @@ export class AgentBrain extends DurableObject<Env> {
       }
       const ea = everyappCommand(inv.trigger.body, selfName);
       if (ea) return void (await say(ea));
+      const hs = historyCommand(inv.trigger.body, selfName); // runway 165, part 2
+      if (hs !== null) return void (await say(await intake.sprintHistoryCommand(hs)));
       const lf = linksCommand(inv.trigger.body, selfName); // runway 56, part 2
       if (lf) return void (await say(await intake.atlasLinksReply(lf)));
       const cc = complaintsCommand(inv.trigger.body, selfName);
