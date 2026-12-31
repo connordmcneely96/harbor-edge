@@ -64,7 +64,8 @@ import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, 
 import { usageWeek } from "./usage-week";
 import { agentOfPull, attemptsFor, closedIssues, creditAttempt, engineOfIssues, ensureAttempts, handoffRecord, recordAttempt } from "./attempts";
 import { ASK_TEXT, claimAsk, closingReason, ensureMisses, fillMiss, missIssueText, missText, missesLine, missesList, pickReason, recordMiss } from "./misses";
-import { HANDOFF_RULE, HANDOFF_RULES_VERSION, hearHandoff } from "./handoff-line";
+import { HANDOFF_RULE, HANDOFF_RULES_VERSION, hearHandoff, readLine } from "./handoff-line";
+import { askBlocked, askRate, hearAskReply, sendDue, type AskPorts, type Source as AskSource } from "./ask-batch"; // runway 156
 import { clearSilence, closeFlag, closeNoRecord, closeSilence, ensureFlags, flagsLine, KIND_WORDS, fromTeam, hasRecord, isRecordComment, mayCloseFlag, openFlags, parseCloseCommand, raiseFlag, raiseSilence } from "./task-flags";
 import { dispatcherFingerprint, failedBuilds, savedStarts, watcher } from "./wake-on-change";
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
@@ -2374,6 +2375,7 @@ export class IntakeBrain extends DurableObject<Env> {
       if (!reply?.messageId || !reply.spaceId || !reply.threadRootId || !reply.authorId || typeof reply.body !== "string") return "";
       await this.hearHandoffLine(reply); // runway 204 part 2: never throws, never holds the tape up
       await this.noteAgentSpoke(reply); // runway 135 part 2: never throws
+      await this.hearAskReply(reply); // runway 156: "1b 2a" in a question message's thread; never throws
       const key = `tape:${reply.messageId}`;
       const held = this as unknown as { tapeHeld?: Set<string> };
       held.tapeHeld ??= new Set<string>();
@@ -2413,7 +2415,11 @@ export class IntakeBrain extends DurableObject<Env> {
       const priv = await this.isPrivateSpace(r.spaceId).catch(() => true); // can't tell: treat as private
       await hearHandoff(this.ctx.storage.sql, { spaceId: r.spaceId, threadRootId: r.threadRootId, body: r.body, private: priv }, {
         reply: (body) => this.harbor("POST", `/v1/spaces/${encodeURIComponent(r.spaceId)}/messages`, { threadRoot: r.threadRootId, body, actingMode: "direct" }),
-        ping: (title, body) => this.alert({ level: "high", title, body, url: this.webUrl() }),
+        ping: async (title, body) => { // runway 156: a question with lettered answers and a suggestion is batched; free words keep this ping
+          const l = readLine(r.body);
+          if (l.ok && l.state === "blocked" && (await this.askBlocked({ space: r.spaceId, root: r.threadRootId, private: priv }, l.by, l.task, l.question))) return;
+          await this.alert({ level: "high", title, body, url: this.webUrl() });
+        },
       }, Date.now());
     } catch { /* a hand-over line never stops the message */ }
   }
@@ -2449,6 +2455,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const asked = inv.answers && !extractPatch(inv.trigger.body) ? this.ctx.storage.sql.exec("SELECT repo, issue FROM hub WHERE id = ? AND state = 'waiting'", inv.answers).toArray()[0] : undefined;
       if (asked) {
         await call("POST", `/v1/agent/invocations/${inv.id}/ack`);
+        await this.hearAskReply({ messageId: inv.trigger.messageId, authorId: inv.trigger.authorId, body: inv.trigger.body, spaceId: inv.conversation.spaceId, threadRootId: inv.conversation.threadRootId }); // runway 156
         try {
           const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; displayName: string }[] };
           const who = members.find((m) => m.id === inv.trigger.authorId)?.displayName ?? "someone";
@@ -2867,7 +2874,8 @@ export class IntakeBrain extends DurableObject<Env> {
     const why = v.reason === "no_pr" ? "finished without opening a PR" : v.reason === "budget_exhausted" ? "stopped: budget used up" : "stopped as blocked";
     const here = !priv || String(item.space_id ?? "") === String(item.origin_space);
     if (item.space_id && item.root_id) await this.say(String(item.space_id), String(item.root_id), `⏸ The builder ${why} (${short} [#${item.issue}](${issueUrl})).${here ? ` ${question ? `Question: ${cell(question)}` : `${NO_QUESTION}.`}` : ""} Read its note, then comment \`@claude\` on the issue to retry, or close the issue. · ID \`${tid}\``).catch(() => {});
-    if (first) await this.alert({ level: "high", title: `Build needs you: ${tid}`, body: priv ? `A private build in ${short}: the builder ${why}. Open its Space.` : `${String(item.title ?? "A Harbor build")} in ${short}: the builder ${why}. ${said}`, url: priv ? undefined : issueUrl || v.job || undefined }).catch(() => []);
+    const asked = first && !!question && (await this.askBlocked(priv ? { space: String(item.origin_space), ...(here && item.root_id ? { root: String(item.root_id) } : {}), private: true } : { ...(item.space_id && item.root_id ? { space: String(item.space_id), root: String(item.root_id) } : {}), private: false }, "Claude builder", String(item.title ?? ""), question)); // runway 156
+    if (first && !asked) await this.alert({ level: "high", title: `Build needs you: ${tid}`, body: priv ? `A private build in ${short}: the builder ${why}. Open its Space.` : `${String(item.title ?? "A Harbor build")} in ${short}: the builder ${why}. ${said}`, url: priv ? undefined : issueUrl || v.job || undefined }).catch(() => []);
   }
 
   /**
@@ -3250,7 +3258,7 @@ export class IntakeBrain extends DurableObject<Env> {
   /** For the progress card on the Bridge (294): counts only, no sprint text. */
   async sprintProgress(): Promise<Record<string, unknown>> {
     const { states, src, rule } = await this.sprintStates();
-    return { rule, at: new Date(src.at).toISOString(), github: src.builds !== null && src.pulls !== null, ...progressOf(src.list, states, src.weeks), quality: this.quality(src.rows, 28), qualityBefore: this.quality(src.rows, 28, 28), costs: this.costs(), backups: await this.backups() };
+    return { rule, at: new Date(src.at).toISOString(), github: src.builds !== null && src.pulls !== null, ...progressOf(src.list, states, src.weeks), quality: this.quality(src.rows, 28), asksPerMerge: askRate(this.ctx.storage.sql, this.quality(src.rows, 28)?.merged ?? null, Date.now()), qualityBefore: this.quality(src.rows, 28, 28), costs: this.costs(), backups: await this.backups() };
   }
   /** The last `days`, ending `ago` days back. Null when GitHub could not be read: unknown is not zero. */
   private quality(rows: PullRow[] | null | undefined, days: number, ago = 0): Quality | null {
@@ -3691,6 +3699,7 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     await this.deliverFollowups(now); // runway 105: dated follow-ups
     await this.unplannedDaily(now); // runway 135 part 2: never throws
+    await this.sendAsks(now); // runway 156: set-time questions; never throws
     const subs = await this.pushSubs();
     for (const [m, titles] of due) await this.pushTo(backAlert(titles, home), subs.filter((s) => s.memberId === m)).catch(() => null);
     await this.eveningRoundup(home, now).catch((err) => console.error(JSON.stringify({ msg: "round-up failed", error: String(err).slice(0, 200) })));
@@ -6425,6 +6434,31 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
         post: async (text) => { const space = await this.digestSpace(); await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: text, actingMode: "direct" }); },
       });
     } catch (err) { console.error(JSON.stringify({ msg: "unplanned check failed", error: String(err).slice(0, 200) })); }
+  }
+
+  // ── runway 156: questions asked together (src/ask-batch.ts holds the rules). Each of these never throws. ──
+  private askPorts(): AskPorts {
+    return {
+      post: async (space, root, body) => ((await this.harbor("POST", `/v1/spaces/${encodeURIComponent(space)}/messages`, { ...(root ? { threadRoot: root } : {}), body, actingMode: "direct" })) as { message: { id: string } }).message.id,
+      ping: (p) => this.alert({ level: p.alone ? "high" : "normal", title: p.title, body: p.body, ...(p.private ? {} : { url: this.webUrl() }) }),
+      teamSpace: () => this.digestSpace(),
+      isPerson: async (id) => {
+        try {
+          if (id === (await this.me())) return false;
+          const m = ((await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; kind?: string; ownerId?: string; agentKind?: string }[] }).members.find((x) => x.id === id);
+          return m ? !(m.kind === "agent" || m.ownerId || m.agentKind) : null;
+        } catch { return null; }
+      },
+    };
+  }
+  private askBlocked(src: AskSource, by: string, task: string, question: string): Promise<boolean> {
+    return askBlocked(this.ctx.storage.sql, this.askPorts(), src, { by, task, question }, Date.now()).catch(() => false);
+  }
+  private async sendAsks(now: number): Promise<void> {
+    try { const r = await sendDue(this.ctx.storage.sql, this.askPorts(), now); if ("error" in r) console.error(JSON.stringify({ msg: "ask send failed", error: r.error })); } catch { /* the tick goes on */ }
+  }
+  private async hearAskReply(r: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string }): Promise<void> {
+    try { await hearAskReply(this.ctx.storage.sql, r, this.askPorts(), Date.now()); } catch { /* a reply is never stopped by this */ }
   }
 }
 const receiptBusy = new Set<string>();
