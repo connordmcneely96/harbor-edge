@@ -66,7 +66,8 @@ import { drain, enqueue, enqueueMerge, ensureInbox, openCount, prune, step, time
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
 import { usageWeek } from "./usage-week";
 import { addRecord as addHookRecord, hookLine, type HookRecord } from "./tool-hook";
-import { agentOfPull, attemptsFor, closedIssues, creditAttempt, engineOfIssues, ensureAttempts, handoffRecord, recordAttempt } from "./attempts";
+import { agentOfPull, attemptsFor, closedIssues, creditAttempt, engineOfIssues, ensureAttempts, handoffRecord, privateTask, recordAttempt } from "./attempts";
+import { agentTime, agentTimeText } from "./usage-tips";
 import { declineProposal, monthlyNote, ruleStep, rulesReply, type AgentsRead } from "./rule-from-mistake";
 import { ASK_TEXT, claimAsk, closingReason, ensureMisses, fillMiss, missIssueText, missText, missesLine, missesList, pickReason, recordMiss } from "./misses";
 import { HANDOFF_RULE, HANDOFF_RULES_VERSION, hearHandoff, readLine } from "./handoff-line";
@@ -3319,7 +3320,7 @@ export class IntakeBrain extends DurableObject<Env> {
       // Sunday evening in Texas is already Monday, a new week, in UTC: the spend is the week that just ended.
       const s = this.ctx.storage.sql.exec("SELECT COALESCE(SUM(usd), 0) AS usd, COALESCE(SUM(calls), 0) AS calls FROM spend WHERE week = ?", isoWeek(new Date(Date.now() - 86_400_000))).toArray()[0], spent = { usd: Number(s?.usd ?? 0), calls: Number(s?.calls ?? 0) };
       const rm = await this.rulesMonth(); // runway 127: once a month, the rules nobody needs
-      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: weekMessage(this.quality(rows, 7), this.quality(rows, 7, 7), spent) + (await this.manualWeek()) + this.watchWeek() + this.freeWeek() + rm.text, actingMode: "direct" }).catch((err) => this.maybeSaid(key, week, err));
+      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: weekMessage(this.quality(rows, 7), this.quality(rows, 7, 7), spent) + (await this.manualWeek()) + this.watchWeek() + this.freeWeek() + rm.text + "\n\n" + (await this.agentTimeWeek()), actingMode: "direct" }).catch((err) => this.maybeSaid(key, week, err));
       await this.ctx.storage.put(key, week);
       await rm.done();
       log.push("weekly: posted the week in numbers");
@@ -6829,6 +6830,28 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   /** Runway 56: `links for <sprint>`. Three answers: found, none, not loaded; a failed read says so. */
   atlasLinksReply(sprint: string): string {
     return renderLinks(sprint, atlasLinks(this.ctx.storage.sql, sprint));
+  }
+  /** Runway 142, part 2: per agent, the last 7 days (runs, time, pull requests, failures). Counts only, private work left out; a read that fails says so. Never throws. */
+  async agentTimeWeek(now = Date.now()): Promise<string> {
+    try {
+      const sql = this.ctx.storage.sql;
+      let runs: { agent: string; id: string; start: number; end: number | null }[] | null = [], tries: { agent: string; at: number; outcome: string }[] | null = [];
+      try { // no work_log table yet = no run on record, which is not the same as a failed read
+        if (sql.exec("SELECT 1 AS n FROM sqlite_master WHERE type = 'table' AND name = 'work_log'").toArray().length) {
+          const by = new Map<string, { agent: string; id: string; start: number; end: number | null }>();
+          for (const r of sql.exec("SELECT task, agent, key, time FROM work_log WHERE key LIKE 'run:%' AND private = 0 AND time >= ?", now - 7 * 86_400_000).toArray()) {
+            const m = /^run:(\d+):(plan:\d+|result)$/.exec(String(r.key));
+            if (!m) continue;
+            const id = `${r.task}|${r.agent}|${m[1]}`, got = by.get(id) ?? { agent: String(r.agent), id, start: Number(m[1]), end: null };
+            if (m[2] === "result") got.end = Number(r.time);
+            by.set(id, got);
+          }
+          runs = [...by.values()];
+        }
+      } catch { runs = null; }
+      try { tries = sql.exec("SELECT repo, issue, agent, at, outcome FROM attempts WHERE at >= ?", now - 7 * 86_400_000).toArray().filter((t) => !privateTask(sql, String(t.repo), Number(t.issue))).map((t) => ({ agent: String(t.agent), at: Number(t.at), outcome: String(t.outcome) })); } catch { tries = null; }
+      return agentTimeText(agentTime({ runs, tries, known: [...new Set(AGENT_RECORDS.map((r) => r.engine)), "antigravity"], now }));
+    } catch { return "Could not read Harbor's record of runs and tries. That is not the same as none."; }
   }
 }
 const receiptBusy = new Set<string>();
