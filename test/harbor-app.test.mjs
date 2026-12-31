@@ -741,7 +741,7 @@ describe("the installed app (runway 296)", () => {
 });
 
 // Runway 297: the harbor picture says only what the numbers say.
-import { heroWords, horizon, needsYou, sceneState, waterline } from "../harbor-app/scene.js";
+import { heroWords, horizon, needsYou, sceneState, tideView, waterline } from "../harbor-app/scene.js";
 
 describe("the harbor at the top of the Bridge (runway 297)", () => {
   const d = (x = {}) => ({ queue: { cards: 0, specs: 0 }, builds: { failed: 0, blocked: 0 }, building: [], ...x });
@@ -858,5 +858,19 @@ describe("Bridge agentRows (#328)", () => {
     assert.deepEqual(err.map((r) => [r.kind, r.title, r.href]), [["error", "Agents: could not read", null]]);
     const nullErr = agentRows({ engines: null });
     assert.deepEqual(nullErr.map((r) => [r.kind, r.title, r.href]), [["error", "Agents: could not read", null]]);
+  });
+});
+
+describe("tideView (runway 32)", () => {
+  const ok = { title: "A", proof: "https://github.com/o/r/pull/1", at: 2 };
+  test("newest flag, voyage line; no proof or non-https is not shown; not known shows nothing", () => {
+    const v = tideView({ tide: { state: "known" }, lines: { voyage: "A: 1 of 2 live" }, flags: [{ title: "Old", proof: "https://x.io/1", at: 1 }, ok, { title: "B", proof: "javascript:alert(1)", at: 9 }, { title: "C", at: 9 }, { title: "D", proof: "http://x.io", at: 9 }] });
+    assert.equal(v.flag.title, "A"); assert.equal(v.flags.length, 2); assert.equal(v.voyage, "A: 1 of 2 live"); assert.equal(v.calm, false);
+    for (const bad of [null, undefined, 5, "x", { flags: "x" }, { flags: [null, 1] }]) assert.deepEqual(tideView(bad), { voyage: null, flag: null, calm: false, flags: [] });
+    assert.deepEqual(tideView({ tide: { state: "not_known", value: null }, flags: null }), { voyage: null, flag: null, calm: false, flags: [] });
+  });
+  test("calm is said once, and not when a flag is shown", () => {
+    assert.equal(tideView({ tide: { state: "calm", value: 0 }, flags: [] }).calm, true);
+    assert.equal(tideView({ tide: { state: "calm" }, flags: [ok] }).calm, false);
   });
 });

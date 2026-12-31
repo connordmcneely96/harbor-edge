@@ -19,6 +19,9 @@ It can't clone the repo or run the tests, so it has two ways:
 1. **New files only:** write them as one git patch in one code block, in a #team message that mentions the Claude agent, and say the tests were not run. The builder applies it and runs them.
 2. **Anything that changes existing code:** mention Antigravity in the same #team thread with the request and the plan. Antigravity builds it.
 
+## Is a command allowed?
+`node scripts/allowed-commands.mjs "git push"` prints `allowed`, `ask` or `never` and why, on one line (exit 0, 1, 2). Never: any `git push`, `git reset --hard`, `git clean`, `git branch -D`, `git checkout .`, `git restore .`, and reading `.env`, `.env.*`, `secrets/` or credentials. The answer guides; the command gate still decides. `npm test` checks the builder's tool list in `claude.yml` against it; wider entries are listed in the pull request for Connor, and only a new one fails.
+
 ## What stays the same for all
 - Read `AGENTS.md`. One change per patch. Say what was tested and what was not.
 - Not in a patch: `.github/`, `setup.sh`, `wrangler.toml`, `harbor.config.env`, `scripts/dispatch.mjs`, secrets. Say what is needed there and Claude or Connor does it.

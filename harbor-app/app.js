@@ -20,7 +20,7 @@ import { awake, backWord } from "./later.js";
 import { createCompose, sharedText } from "./compose.js";
 import { createPull, pullOf } from "./pull.js";
 import { createSettings } from "./settings.js";
-import { createScene, heroWords, needsYou, sceneState } from "./scene.js";
+import { createScene, heroWords, needsYou, sceneState, tideView } from "./scene.js";
 
 const CFG = (typeof window !== "undefined" && window.HARBOR) || {};
 const $ = (id) => document.getElementById(id);
@@ -89,6 +89,28 @@ function renderApps(apps) {
   $("apps-wrap").hidden = !ok.length;
 }
 
+/** Runway 32: under the picture, the voyage closest to done and the newest flag (with its proof); every flag opens in the sheet. Never throws: the Bridge loads without it. */
+function renderTide(d) {
+  try {
+    let box = $("tide-lines");
+    if (!box) { box = document.createElement("div"); box.id = "tide-lines"; box.className = "tide-lines"; $("tide").after(box); }
+    const v = tideView(d?.tide), rows = [];
+    if (v.voyage) { const p = document.createElement("p"); p.textContent = v.voyage; rows.push(p); }
+    if (v.flag) {
+      const p = document.createElement("p"), a = document.createElement("a");
+      a.href = v.flag.proof; a.target = "_blank"; a.rel = "noopener"; a.textContent = `⚑ ${v.flag.title}`; p.append(a);
+      if (v.flags.length > 1) { const b = document.createElement("button"); b.type = "button"; b.className = "tide-all"; b.textContent = `All ${v.flags.length} flags`; b.addEventListener("click", () => openFlags(v.flags)); p.append(" ", b); }
+      rows.push(p);
+    } else if (v.calm) { const p = document.createElement("p"); p.textContent = "Calm water. Nothing new this week."; rows.push(p); }
+    box.replaceChildren(...rows); box.hidden = !rows.length;
+  } catch { $("tide-lines")?.setAttribute("hidden", ""); }
+}
+function openFlags(list) {
+  const ul = document.createElement("ul"); ul.className = "tide-flags";
+  for (const f of list) { const li = document.createElement("li"), a = document.createElement("a"); a.href = f.proof; a.target = "_blank"; a.rel = "noopener"; a.textContent = f.title; li.append(a); ul.append(li); }
+  sheet?.open("Flags", ul, { fit: true });
+}
+
 let scene = null, progress = null, allDecide = false, shown = {};
 /** The top of the Bridge: what needs you, in words, and the harbor drawn from the same numbers. */
 function renderHero(raw) {
@@ -98,6 +120,7 @@ function renderHero(raw) {
   const w = heroWords(d);
   set("hero-line", w.head); set("hero-sub", w.sub);
   const go = $("hero-go"); go.hidden = !w.go; if (w.go) { go.textContent = w.go.label; go.dataset.to = w.go.to; }
+  renderTide(d);
   const s = sceneState(d, progress), t = $("tide");
   scene?.set(s);
   t.hidden = s.tide == null;

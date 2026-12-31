@@ -290,6 +290,8 @@ export const WATCHED: readonly WatchedRule[] = [
   { key: "standup", name: "morning standup", intervalMs: DAY_MS, graceMs: 6 * HOUR_MS, stoppable: true },
   { key: "numbers", name: "Sunday numbers", intervalMs: 7 * DAY_MS, graceMs: DAY_MS, stoppable: true },
   // The monthly backup has its own alert (35 days, backupLate): it is not watched here.
+  // Runway 68: the nightly copy of #team. A pause does not stop it.
+  { key: "roomrec", name: "nightly room copy", intervalMs: DAY_MS, graceMs: 6 * HOUR_MS, stoppable: false },
   { key: "hook", name: HOOK, intervalMs: 2 * DAY_MS, stoppable: false },
 ];
 export const BURST_LIMIT = 5;
@@ -328,6 +330,11 @@ async function readTimes(io: WatchIO, now: number): Promise<Record<string, Read>
     await io.put("silence:numbers", { week, at: now });
     return now;
   });
+  await safe("roomrec", async () => {
+    const v = (await io.get("roomrec:done")) as { at?: unknown } | undefined;
+    if (v === undefined || v === null) return null; // not on record: not "late"
+    return typeof v === "object" && typeof v.at === "number" && Number.isFinite(v.at) ? v.at : "bad";
+  });
   await safe("hook", () => io.lastHook());
   return out;
 }
@@ -365,7 +372,8 @@ async function silenceWatchOnce(io: WatchIO, now: number): Promise<WatchOutcome>
   const burstQuiet = settling || (dep !== null && Number.isFinite(dep) && now >= dep && now < dep + DEPLOY_QUIET_MS);
 
   const times = await readTimes(io, now);
-  const watched = WATCHED.filter((r) => !(paused && r.stoppable));
+  // The nightly copy (runway 68) is watched from its first finished night; before that its own status line says "not run yet".
+  const watched = WATCHED.filter((r) => !(paused && r.stoppable) && !(r.key === "roomrec" && times[r.key] === null));
   const unreadable = watched.filter((r) => times[r.key] === "bad").map((r) => r.name);
   const rules = watched.filter((r) => times[r.key] !== "bad").map(({ key: _k, stoppable: _s, ...rule }) => rule);
   const events: SilenceEvent[] = [];
