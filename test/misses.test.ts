@@ -213,3 +213,40 @@ describe("review fixes (Claude, 30 Dec)", () => {
     assert.equal(closingReason([c("looks fine to me", 3000)], at), ""); assert.equal(closingReason([c("@claude try again", 1), c("<!-- harbor --> note", 1), c("📌 Slot held", 1)], at), ""); assert.equal(closingReason([c("Wrong approach", 2)], at), "Wrong approach");
   });
 });
+
+describe("a mistake seen twice is proposed once (runway 127, part 2)", () => {
+  const said = (b: any) => { const posts: string[] = []; b.digestSpace = async () => "team"; b.paused = async () => false; b.harbor = async (_m: string, path: string, body: { body?: string }) => { if (path === "/v1/spaces/team/messages") posts.push(String(body.body)); return {}; }; return posts; };
+  const comments = (path: string) => /\/issues\/\d+\/comments$/.test(path) ? [{ author_association: "OWNER", user: { type: "User" }, body: "Say what you could not review", created_at: "2026-12-30T09:59:50Z" }] : path.endsWith("/contents/AGENTS.md") ? { content: Buffer.from("- Keep PRs small.\n").toString("base64") } : [];
+  const seed = (db: DatabaseSync) => db.prepare("INSERT INTO items (id, title, status, issue, issue_repo, spec) VALUES ('it1','T','promoted',5,'o/r',?)").run(JSON.stringify({ lane: "engine" }));
+  test("two closed pull requests with one reason post one proposal with both links, and a re-delivery adds nothing", async () => {
+    const { b, db } = brain(comments); const posts = said(b); seed(db);
+    await b.onGitHub("pull_request", "d1", closedPr(7)); assert.equal(posts.length, 0);
+    await b.onGitHub("pull_request", "d2", closedPr(9));
+    await b.onGitHub("pull_request", "d3", closedPr(9));
+    assert.equal(posts.length, 1);
+    assert.match(posts[0]!, /pull\/7/); assert.match(posts[0]!, /pull\/9/);
+  });
+  test("a throw in the rule step never stops the miss being logged", async () => {
+    const { b, db } = brain(comments); said(b); seed(db);
+    b.ruleStep = async () => { throw new Error("boom"); };
+    await b.onGitHub("pull_request", "d1", closedPr(7));
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM misses").get()!.n, 1);
+  });
+  test("a dead post and an unreadable AGENTS.md never stop it either; unread is not posted", async () => {
+    const { b, db } = brain((p) => p.endsWith("/contents/AGENTS.md") ? Response.error() as never : comments(p)); const posts = said(b); seed(db);
+    b.harbor = async () => { throw new Error("down"); };
+    await b.onGitHub("pull_request", "d1", closedPr(7)); await b.onGitHub("pull_request", "d2", closedPr(9));
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM misses").get()!.n, 2); assert.equal(posts.length, 0);
+  });
+  test("a miss from a private Space is never proposed", async () => {
+    const { b, db } = brain(comments); const posts = said(b);
+    db.prepare("INSERT INTO items (id, title, status, issue, issue_repo, spec, origin_space) VALUES ('it1','T','promoted',5,'o/r',?, 'priv')").run(JSON.stringify({ lane: "engine" }));
+    await b.onGitHub("pull_request", "d1", closedPr(7)); await b.onGitHub("pull_request", "d2", closedPr(9));
+    assert.equal(posts.length, 0);
+  });
+  test("rulesNow: a dead AGENTS.md is 'could not read'; decline needs an id", async () => {
+    const { b } = brain(() => { throw new Error("x"); }); said(b);
+    assert.match(await b.rulesNow(null), /could not read AGENTS\.md/i);
+    assert.match(await b.rulesNow(""), /Say which one/);
+  });
+});

@@ -77,6 +77,7 @@ function isNeutralError(err: unknown): boolean {
   if (err instanceof Error && err.name === "SprintsAuthError") return true;
   const msg = textOf(err);
   if (answeredWithError(messageOf(err))) return true;
+  if (/^Harbor stopped /.test(messageOf(err))) return true; // Harbor's own rule (133), whatever the tool is called: the server is fine
   if (/data rule|may not go to|refused: .*private/i.test(msg)) return true;
   if (/needs sign-in|isn't connected|not connected/i.test(msg)) return true;
   const status = statusOf(err);

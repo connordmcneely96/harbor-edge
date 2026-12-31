@@ -136,3 +136,159 @@ describe("fits", () => {
     for (const bad of [-1, 1.5, NaN, Infinity]) assert.throws(() => fits(rs, bad), TypeError);
   });
 });
+
+// ── Part 2: proposals from the miss log ─────────────────────────────────────────────────────────────────────────────
+import { DatabaseSync } from "node:sqlite";
+import { ensureMisses, recordMiss } from "../src/misses.ts";
+import { asked, declineProposal, monthlyNote, ensureProposals, linkOf, repeats, ruleStep, rulesReply, type AgentsRead, type Host } from "../src/rule-from-mistake.ts";
+import { rulesCommand } from "../src/agent.ts";
+import type { AttemptSql } from "../src/attempts.ts";
+
+const wrap = (d: DatabaseSync): AttemptSql => ({ exec: (q, ...b) => { const st = d.prepare(q); if (/^\s*SELECT/i.test(q)) return { toArray: () => st.all(...(b as never[])) as Record<string, unknown>[] }; st.run(...(b as never[])); return { toArray: () => [] }; } });
+const T0 = Date.parse("2026-12-30T12:00:00Z");
+let k = 0;
+const miss = (sql: AttemptSql, o: Record<string, unknown> = {}) => recordMiss(sql, { key: "m" + k++, repo: "o/r", ref: "PR " + (10 + k), kind: "dropped", agent: "claude", lane: "engine", at: T0 - 1000, reason: "forgot to say what was not checked", ...o } as never, T0);
+const fresh = () => { const sql = wrap(new DatabaseSync(":memory:")); ensureMisses(sql); return sql; };
+const host = (sql: AttemptSql, o: Partial<Host> & { agents?: AgentsRead } = {}): Host & { posts: string[]; month: string[] } => {
+  const h = { posts: [] as string[], month: [] as string[] };
+  return Object.assign(h, { sql, read: async () => o.agents ?? ({ state: "read", text: "- Keep PRs small.\n" } as AgentsRead), post: async (b: string) => { h.posts.push(b); }, refused: () => true }, o) as never;
+};
+
+describe("repeats", () => {
+  test("one miss is not a repeat; two builds make one, with both links", () => {
+    const sql = fresh();
+    miss(sql); assert.deepEqual(repeats(sql, T0), []);
+    miss(sql);
+    const r = repeats(sql, T0);
+    assert.equal(r.length, 1);
+    assert.equal(new Set(r[0]!.proofs.map((p) => p.link)).size, 2);
+    assert.match(r[0]!.proofs[0]!.link, /^https:\/\/github\.com\/o\/r\/pull\/\d+$/);
+  });
+  test("the same miss twice in one day from one build counts once", () => {
+    const sql = fresh();
+    miss(sql, { ref: "PR 5", at: T0 - 5000 }); miss(sql, { ref: "PR 5", at: T0 - 4000 });
+    assert.deepEqual(repeats(sql, T0), []);
+    miss(sql, { ref: "PR 5", at: T0 - 4000 - DAY_MS }); // the next day is a second time
+    assert.equal(repeats(sql, T0).length, 1);
+  });
+  test("two wordings of one mistake are one proposal", () => {
+    const sql = fresh();
+    miss(sql, { reason: "Never skip the setup.sh embed" }); miss(sql, { reason: "avoid skipping setup.sh embed!" });
+    assert.equal(repeats(sql, T0).length, 1);
+  });
+  test("a miss from a private Space, one with no link, and a card are never proof", () => {
+    const sql = fresh();
+    miss(sql, { space: "s1" }); miss(sql, { space: "s1" });
+    miss(sql, { ref: "card H-ABC" }); miss(sql, { ref: "card H-DEF" });
+    miss(sql, { reason: "no reason written" }); miss(sql, { reason: "no reason written" });
+    assert.deepEqual(repeats(sql, T0), []);
+  });
+  test("empty log is none; an unreadable log throws (could not read is not none)", () => {
+    assert.deepEqual(repeats(fresh(), T0), []);
+    assert.throws(() => repeats({ exec: () => { throw new Error("down"); } }, T0));
+  });
+  test("odd names do not make a link", () => {
+    for (const repo of ["", "o/r/../x", "o r/x", "o/r\nx"]) assert.equal(linkOf(repo, "PR 1"), null);
+    assert.equal(linkOf("o/r", "PR 1; drop"), null);
+    assert.equal(linkOf("o/r", "#12"), "https://github.com/o/r/issues/12");
+  });
+});
+
+describe("the three questions", () => {
+  test("a check stops at 1, without reading AGENTS.md", () => assert.equal(asked("No test for the empty case", null).q, 1));
+  test("already written stops at 2", () => assert.equal(asked("keep pull requests small and focused", { state: "read", text: "- Keep each pull request small and focused, one idea each.\n" }).stop, "written"));
+  test("unreadable AGENTS.md is 'could not read', never 'no rules'", () => {
+    assert.equal(asked("say what you could not review", { state: "unread" }).stop, "could-not-read");
+    assert.equal(asked("say what you could not review", null).stop, "could-not-read");
+    assert.equal(asked("say what you could not review", { state: "none" }).stop, "none");
+  });
+  test("only some work: names the place; otherwise a rule for everyone", () => {
+    const a = asked("harbor-app/ screens must fit 320px", { state: "read", text: "- x\n" });
+    assert.equal(a.q, 3); assert.ok(a.q === 3 && a.where[0] === "harbor-app/");
+    assert.equal(asked("say what you could not review", { state: "read", text: "- x\n" }).q, 0);
+  });
+});
+
+describe("ruleStep", () => {
+  test("posts once: a second pass and a restart (new host, same table) add nothing", async () => {
+    const sql = fresh(); miss(sql, { reason: "say what you could not review" }); miss(sql, { reason: "say what you could not review" });
+    const h = host(sql);
+    assert.equal(await ruleStep(h, T0), 1);
+    assert.equal(await ruleStep(h, T0), 0);
+    assert.equal(await ruleStep(host(sql), T0), 0);
+    assert.equal(h.posts.length, 1);
+    assert.match(h.posts[0]!, /Proof 1: https:\/\/github\.com\/o\/r\/pull\//);
+    assert.match(h.posts[0]!, /Proof 2: /); assert.match(h.posts[0]!, /Would go in: AGENTS\.md of o\/r/); assert.match(h.posts[0]!, /Asked in order: no to all three/);
+  });
+  test("two at once post once", async () => {
+    const sql = fresh(); miss(sql, { reason: "say what you could not review" }); miss(sql, { reason: "say what you could not review" });
+    const a = host(sql), b = host(sql);
+    const [x, y] = await Promise.all([ruleStep(a, T0), ruleStep(b, T0)]);
+    assert.equal(x + y, 1);
+  });
+  test("a proposal turned down does not come back, in other words either", async () => {
+    const sql = fresh(); miss(sql, { reason: "say what you could not review" }); miss(sql, { reason: "say what you could not review" });
+    const h = host(sql); await ruleStep(h, T0);
+    const id = /ID `(\w+)`/.exec(h.posts[0]!)![1]!;
+    assert.match(declineProposal(sql, id), /Turned down/);
+    miss(sql, { reason: "Say what you could not review!", ref: "PR 99" });
+    assert.equal(await ruleStep(host(sql), T0 + 1), 0);
+    miss(sql, { repo: "o/r2", reason: "Always say what you could not review", ref: "PR 98", at: T0 + 10 }); miss(sql, { repo: "o/r2", reason: "Always say what you could not review", ref: "PR 97", at: T0 + 11 }); // another repo, other words, same mistake
+    assert.equal(await ruleStep(host(sql), T0 + 1000), 0);
+    assert.match(rulesReply(sql, { state: "none" }, T0), /No open rule proposals/);
+  });
+  test("could not read AGENTS.md: nothing is posted or claimed; it is asked again later", async () => {
+    const sql = fresh(); miss(sql, { reason: "say what you could not review" }); miss(sql, { reason: "say what you could not review" });
+    assert.equal(await ruleStep(host(sql, { agents: { state: "unread" } }), T0), 0);
+    assert.equal(await ruleStep(host(sql), T0), 1);
+  });
+  test("a refused post is given back; a lost answer is kept (never a second post)", async () => {
+    const sql = fresh(); miss(sql, { reason: "say what you could not review" }); miss(sql, { reason: "say what you could not review" });
+    const bad = host(sql, { post: async () => { throw new Error("no"); }, refused: () => false });
+    assert.equal(await ruleStep(bad, T0), 0);
+    assert.equal(await ruleStep(host(sql), T0), 0); // claimed: the answer may only have been lost
+    const sql2 = fresh(); miss(sql2, { reason: "say what you could not review" }); miss(sql2, { reason: "say what you could not review" });
+    assert.equal(await ruleStep(host(sql2, { post: async () => { throw new Error("no"); }, refused: () => true }), T0), 0);
+    assert.equal(await ruleStep(host(sql2), T0), 1);
+  });
+  test("it never throws: a dead table, a dead reader, a dead post", async () => {
+    assert.equal(await ruleStep(host({ exec: () => { throw new Error("down"); } }), T0), 0);
+    const sql = fresh(); miss(sql); miss(sql);
+    assert.equal(await ruleStep(host(sql, { read: async () => { throw new Error("x"); }, post: async () => { throw new Error("y"); } }), T0), 0);
+    assert.equal(await ruleStep(host(sql), NaN), 0);
+  });
+  test("the message only proposes, and carries no mention from the line", async () => {
+    const sql = fresh(); miss(sql, { reason: "ping @everyone about the token" }); miss(sql, { reason: "ping @everyone about the token" });
+    const h = host(sql); await ruleStep(h, T0);
+    for (const p of h.posts) assert.doesNotMatch(p, /@everyone/);
+  });
+  test("monthly: given once a month; at the edge of the month it is a new one; a bad clock gives none", () => {
+    const sql = fresh(), end = Date.parse("2026-12-31T23:59:59Z"), start = Date.parse("2027-01-01T00:00:00Z");
+    const a = monthlyNote(sql, { state: "unread" }, undefined, end)!;
+    assert.equal(a.month, "2026-12"); assert.match(a.text, /could not read AGENTS\.md/);
+    assert.equal(monthlyNote(sql, { state: "none" }, a.month, end), null);
+    assert.equal(monthlyNote(sql, { state: "none" }, a.month, start)!.month, "2027-01");
+    assert.equal(monthlyNote(sql, { state: "none" }, undefined, NaN), null);
+  });
+});
+
+describe("rules reply", () => {
+  test("three answers kept apart", () => {
+    const sql = fresh();
+    assert.match(rulesReply(sql, { state: "unread" }, T0), /could not read AGENTS\.md\. That is not the same as no rules/);
+    assert.match(rulesReply(sql, { state: "none" }, T0), /no AGENTS\.md on record/);
+    const r = rulesReply(sql, { state: "read", text: "- one rule\n- another rule\n" }, T0);
+    assert.match(r, /2 read from AGENTS\.md\. Unused for 90 days: none found; usage not on record for 2/);
+  });
+  test("the command is its own small function", () => {
+    assert.deepEqual(rulesCommand("rules"), { decline: null });
+    assert.deepEqual(rulesCommand("@LLD Agent `rules`.", "LLD Agent"), { decline: null });
+    assert.deepEqual(rulesCommand("rules decline ab12cd"), { decline: "ab12cd" });
+    assert.deepEqual(rulesCommand("rules decline"), { decline: "" });
+    for (const b of ["", "rules of the road", "tell me the rules", "misses"]) assert.equal(rulesCommand(b), null);
+  });
+  test("declining without a usable ID, or an unknown one, changes nothing", () => {
+    const sql = fresh(); ensureProposals(sql);
+    assert.match(declineProposal(sql, ""), /Say which one/); assert.match(declineProposal(sql, "zzzzzz"), /No open proposal/);
+  });
+});
