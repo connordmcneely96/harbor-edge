@@ -1488,7 +1488,7 @@ export interface ManualWorkHit {
 export interface ManualWorkGroup {
   kind: ManualKind;
   tool: string;
-  /** Number of distinct authors (hits with no source are excluded). */
+  /** Number of distinct authors. Posts with no author on record count as one together: they prove nothing more. */
   authors: number;
   /** Total counted hit objects in this group. */
   hits: number;
@@ -1498,7 +1498,7 @@ export interface ManualWorkGroup {
 const MAX_SENTENCE_LEN = 320;
 const CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\ufeff]/g;
 
-const AD_RE = /\b(?:try our (?:tool|app|product|platform|software)|stop copying by hand|sign up (?:free|today|now)|free trial|book a demo|schedule a demo|sponsored|#ad\b|promo code|use code|discount|get started free|we built (?:a|this) (?:tool|app)|check out our|automate your|eliminate manual|no more manual|say goodbye to)\b/i;
+const AD_RE = /\b(?:try our (?:tool|app|product|platform|software)|stop copying by hand|sign up (?:free|today|now)|free trial|book a demo|schedule a demo|sponsored (?:post|by)|#(?:ad|sponsored)\b|use (?:promo )?code [A-Z0-9]{3,}|\d+% (?:off|discount)|get started free|we built (?:a|this) (?:tool|app)|check out our|automate your|eliminate manual|no more manual|say goodbye to)\b/i;
 const JOKE_RE = /(?:^|\s)(?:\/s\b|\(jk\)|#joke\b|#satire\b|#parody\b)|(?:\b(?:just kidding|only joking|jk\b|obviously joking|haha just a joke)\b)/i;
 const NEGATIVE_RE = /\b(?:no longer|used to|stopped|don't have to|do not have to|didn't have to|did not have to|never have to|no more|not anymore|aren't manually|don't manually|do not manually|instead of manually|used to manually|automated away)\b/i;
 
@@ -1509,6 +1509,7 @@ interface PatternRule {
 
 // Linear-time patterns without nested quantifiers so 60,000+ chars finish quickly.
 const RULES: readonly PatternRule[] = [
+  { kind: "copying", re: /\b(?:i|we)(?:'m|'re|\s+am|\s+are)?\s+(?:still\s+)?copying\s+(?:\w+\s+){0,4}(?:into|to|over|from)\b/i },
   { kind: "copying", re: /\b(?:i|we)\s+(?:still\s+)?(?:export\s+it\s+and|copy\s+(?:this|it|things|data|rows|entries)?\s*(?:into|to|over|from)|paste\s+(?:it|this|into)|copy[\s-]?paste)\b/i },
   { kind: "copying", re: /\b(?:manually\s+export(?:ing)?|export(?:ing)?\s+to\s+csv|move\s+data\s+by\s+hand)\b/i },
   { kind: "re-typing", re: /\b(?:re[\s-]?typ(?:e|ing)|type\s+(?:it|this|them|everything)\s+(?:in|into|again|by hand)|re[\s-]?enter(?:ing)?\s+(?:it|this|data|them)?|manually\s+(?:enter|input|key\s+in))\b/i },
@@ -1611,6 +1612,17 @@ function splitSentences(text: string): string[] {
   return out;
 }
 
+/** The part of the sentence the phrase sits in: "I used to use Zapier, now I copy this" is still hand work. */
+function clauseAround(sentence: string, at: number, length: number): string {
+  let from = 0;
+  let to = sentence.length;
+  for (const m of sentence.matchAll(/[,;]|\b(?:but|now|so)\b/gi)) {
+    if (m.index < at) from = m.index;
+    else if (m.index >= at + length) { to = m.index; break; }
+  }
+  return sentence.slice(from, to);
+}
+
 function clipSentence(sentence: string): string {
   if (sentence.length <= MAX_SENTENCE_LEN) return sentence;
   return sentence.slice(0, MAX_SENTENCE_LEN - 1).trimEnd() + "…";
@@ -1637,17 +1649,17 @@ export function manualWork(text: unknown, options?: ManualWorkOptions | string |
     if (AD_RE.test(strippedWhole)) return [];
   }
 
-  const stripped = stripIgnoredContent(text);
+  const stripped = stripIgnoredContent(text.replace(/[\u2018\u2019]/g, "'"));
   const sentences = splitSentences(stripped);
   const hits: ManualWorkHit[] = [];
   const seen = new Set<string>();
   for (const sentence of sentences) {
     if (JOKE_RE.test(sentence)) continue;
     if (AD_RE.test(sentence)) continue;
-    if (NEGATIVE_RE.test(sentence)) continue;
     for (const rule of RULES) {
       const m = rule.re.exec(sentence);
       if (!m) continue;
+      if (NEGATIVE_RE.test(clauseAround(sentence, m.index, m[0].length))) continue;
       const phrase = m[0].trim();
       const dedupeKey = `${rule.kind}\0${sentence.toLowerCase()}`;
       if (seen.has(dedupeKey)) continue;
@@ -1702,7 +1714,7 @@ export function group(hits: unknown): ManualWorkGroup[] {
     b.sources.add(source);
     const author = cleanAuthor(h.author);
     if (author) {
-      b.authorSet.add(author.toLowerCase());
+      b.authorSet.add(author.replace(/^@/, "").toLowerCase());
     } else {
       b.anonCount++;
     }
@@ -1712,7 +1724,7 @@ export function group(hits: unknown): ManualWorkGroup[] {
     out.push({
       kind: b.kind,
       tool: b.tool,
-      authors: b.authorSet.size + b.anonCount,
+      authors: b.authorSet.size + (b.anonCount ? 1 : 0),
       hits: b.hitCount,
       sources: [...b.sources].sort(),
     });

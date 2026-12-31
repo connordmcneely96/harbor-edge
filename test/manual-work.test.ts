@@ -107,3 +107,17 @@ test("break: odd characters in author and tool names", () => {
   assert.doesNotMatch(hits[0]!.author ?? "", /[\n\u0000]/);
   assert.doesNotMatch(hits[0]!.tool, /[\n\u0000]/);
 });
+
+test("real posts: one stray word is not an ad, an old habit in another clause is not a no, unknown authors count once", () => {
+  const link = "https://x.com/a/status/1";
+  const kinds = (t: string) => manualWork(t, { link, author: "a" }).map((h) => h.kind);
+  assert.deepEqual(kinds("I copy this into Excel and then apply the discount"), ["copying"]);
+  assert.deepEqual(kinds("I used to use Zapier, now I copy this into Excel"), ["copying"]);
+  assert.deepEqual(kinds("I\u2019m copying rows from PDFs into Excel"), ["copying"]);
+  assert.deepEqual(kinds("We used to copy this into Excel"), []);
+  assert.deepEqual(kinds("I copy this into Excel. Get 20% off with our tool"), []);
+  const same = ["@Bob", "bob"].flatMap((author) => manualWork("I copy this into Excel", { link, author }));
+  assert.equal(group(same)[0]!.authors, 1);
+  const unknown = [1, 2, 3].flatMap(() => manualWork("I copy this into Excel", { link }));
+  assert.equal(group(unknown)[0]!.authors, 1);
+});
