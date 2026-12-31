@@ -59,8 +59,8 @@ export function checksForChanged(changedFiles) {
 }
 
 function defaultChangedFiles(repo, base) {
-  return execFileSync("git", ["diff", "--name-only", base, "HEAD"], { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] })
-    .split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  return execFileSync("git", ["diff", "--name-only", "-z", `${base}...HEAD`], { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] })
+    .split("\0").filter(Boolean);
 }
 
 /** Default local browser runner matching scripts/look.mjs (local only, never live). */
@@ -99,6 +99,7 @@ async function runWithLocalBrowser(checks, outDir, repo) {
   let answer = () => ({ ok: true });
   try { ({ answer } = await import(join(repo, "test/look/world.mjs"))); } catch { /* unknown paths fall back to ok */ }
   for (const c of checks) {
+    if (!browser.isConnected()) { results.push({ ...c, status: STATUS_BLOCKED, why: "the browser stopped" }); continue; }
     const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true, serviceWorkers: "block" });
     const errors = [];
     await ctx.route((u) => u.origin !== origin, (r) => {
@@ -123,6 +124,8 @@ async function runWithLocalBrowser(checks, outDir, repo) {
       status = STATUS_FAILED;
       errors.push(plain(String(err?.message ?? err).split("\n")[0]));
     }
+    // The browser going away says nothing about the screen.
+    if (status === STATUS_FAILED && !browser.isConnected()) { results.push({ ...c, status: STATUS_BLOCKED, why: "the browser stopped" }); continue; }
     if (status === STATUS_FAILED) {
       mkdirSync(outDir, { recursive: true });
       const picName = `${c.screen.toLowerCase().replace(/\W+/g, "-")}-fail.png`;
@@ -130,9 +133,9 @@ async function runWithLocalBrowser(checks, outDir, repo) {
       await page.screenshot({ path: join(outDir, picName) }).catch(() => { picture = null; });
     }
     results.push({ ...c, status, why: errors.join("; "), picture });
-    await ctx.close();
+    await ctx.close().catch(() => {});
   }
-  await browser.close();
+  await browser.close().catch(() => {});
   server.close();
   return results;
 }
@@ -196,5 +199,6 @@ if (isMain) {
   const outPath = resolve(args.out);
   const res = await runScreenVerdict({ changedFiles, outDir: dirname(outPath), repo });
   writeAtomic(outPath, formatVerdictReport(res));
-  process.exitCode = res.total === TOTAL_FAILED ? 1 : 0;
+  // 0 only for "every check passed" or "no screen touched". Not finished is not a pass.
+  process.exitCode = res.docsOnly || res.total === TOTAL_PASSED ? 0 : res.total === TOTAL_FAILED ? 1 : 3;
 }
