@@ -112,7 +112,7 @@ test("splitText returns at most 5 lines with the biggest part first", () => {
 test("break cases: empty input, two calls at once, restart round-trip, edge limits, odd names", async () => {
   assert.equal(splitCost(undefined, PRICES).status, "could not read");
   assert.equal(splitCost({}, PRICES).status, "not on record");
-  assert.equal(splitCost({ model: "model-a", freshInputTokens: -5 }, PRICES).status, "not on record");
+  assert.equal(splitCost({ model: "model-a", freshInputTokens: -5 }, PRICES).status, "could not read"); // a count that is there but unreadable
 
   const r1 = { id: "a", model: "model-a", freshInputTokens: 100_000 };
   const r2 = { id: "b", model: "model-b", outputTokens: 200_000 };
@@ -132,4 +132,14 @@ test("break cases: empty input, two calls at once, restart round-trip, edge limi
 
   const odd = cleanName("run\n@everyone‮**bad**");
   assert.doesNotMatch(odd, /[\n@‮*]/);
+});
+
+test("review: small helpers add up, a bad count is not left out in silence, and the phone text keeps its dollar sign", () => {
+  const P: PriceBook = { date: "2026-12-30", models: { m: { freshInputPerMillion: 1, cachedInputPerMillion: 0.1, outputPerMillion: 5 } } };
+  const many = splitCost({ model: "m", helpers: Array.from({ length: 100 }, (_, i) => ({ id: "h" + i, model: "m", freshInputTokens: 4000 })) }, P);
+  assert.equal(many.totalText, "$0.40"); // each is 0.4 cents: rounded one by one they were $0.00
+  const bad = splitCost({ model: "m", freshInputTokens: 1_000_000, outputTokens: "lots" }, P);
+  assert.deepEqual([bad.incomplete, bad.totalText], [true, "at least $1.00"]);
+  assert.match(splitText(splitCost({ name: "r", model: "m", freshInputTokens: 1_000_000 }, P)), /^r: \$1\.00 /);
+  assert.match(splitText(splitCost({ name: "r", model: "m", freshInputTokens: 100 }, P)), /Fresh input: under \$0\.01/);
 });

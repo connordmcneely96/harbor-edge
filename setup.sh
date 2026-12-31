@@ -1447,6 +1447,8 @@ export interface RunUsage {
   outputTokens?: number;
   /** Optional helper runs. Each helper's own cost is counted once under `helpers`, never inside its parent. */
   helpers?: RunUsage[];
+  /** Set here, never by the caller: a count was there but could not be read, so the total is not the whole cost. */
+  unreadable?: boolean;
 }
 
 export interface CostPart {
@@ -1467,7 +1469,7 @@ export interface CostSplit {
   /** Integer cents across all known parts. Null when no part is priced. */
   totalCents: number | null;
   totalDollars: number | null;
-  /** True when at least one non-zero token part has an unknown model price. */
+  /** True when a non-zero token part has an unknown model price, or a count could not be read. */
   incomplete: boolean;
   /** Models encountered that had no valid price entry. */
   unknownModels: string[];
@@ -1538,7 +1540,7 @@ function priceFor(book: PriceBook | null, model: string | null): ModelPrice | nu
 }
 
 function centsFor(tokens: number, perMillion: number): number {
-  return Math.round((tokens / 1_000_000) * perMillion * 100);
+  return (tokens / 1_000_000) * perMillion * 100; // not rounded here: a hundred small helpers would round to nothing
 }
 
 function money(cents: number): string {
@@ -1557,13 +1559,13 @@ function pickRun(raw: unknown): RunUsage | null {
     else if (key === "model" && typeof val === "string") out.model = val;
     else if (key === "freshInputTokens") {
       const n = readTokens(val);
-      if (n !== null) out.freshInputTokens = n;
+      if (n !== null) out.freshInputTokens = n; else if (val != null) out.unreadable = true;
     } else if (key === "cachedInputTokens") {
       const n = readTokens(val);
-      if (n !== null) out.cachedInputTokens = n;
+      if (n !== null) out.cachedInputTokens = n; else if (val != null) out.unreadable = true;
     } else if (key === "outputTokens") {
       const n = readTokens(val);
-      if (n !== null) out.outputTokens = n;
+      if (n !== null) out.outputTokens = n; else if (val != null) out.unreadable = true;
     } else if (key === "helpers" && Array.isArray(val)) {
       out.helpers = val as RunUsage[];
     }
@@ -1611,8 +1613,8 @@ function buildPart(name: CostPartName, acc: Acc): CostPart {
     part: name,
     label: PART_LABELS[name],
     tokens: acc.tokens,
-    cents: acc.cents,
-    dollars: acc.cents / 100,
+    cents: Math.round(acc.cents),
+    dollars: Math.round(acc.cents) / 100,
     status: acc.unknownPrice ? "price not known" : "ok",
   };
 }
@@ -1659,6 +1661,7 @@ export function splitCost(run: unknown, prices?: unknown): CostSplit {
     const unknownModels = new Set<string>();
     const seenIds = new Set<string>();
     let helpersCounted = 0;
+    let unreadable = root.unreadable === true;
     if (root.id) seenIds.add(root.id);
 
     const applySelf = (u: RunUsage) => {
@@ -1705,7 +1708,8 @@ export function splitCost(run: unknown, prices?: unknown): CostSplit {
 
     const visitHelper = (raw: unknown) => {
       const h = pickRun(raw);
-      if (!h) return;
+      if (!h) { unreadable = true; return; }
+      if (h.unreadable) unreadable = true;
       if (h.id) {
         if (seenIds.has(h.id)) return;
         seenIds.add(h.id);
@@ -1740,6 +1744,7 @@ export function splitCost(run: unknown, prices?: unknown): CostSplit {
     }
 
     const anyNumbers = fresh.hasTokens || cached.hasTokens || output.hasTokens || helpers.hasTokens;
+    if (!anyNumbers && unreadable) return { ...emptyResult("could not read", "could not read"), runName, priceDate };
     if (!anyNumbers) {
       return { ...emptyResult("not on record", "not on record"), runName, priceDate };
     }
@@ -1750,7 +1755,7 @@ export function splitCost(run: unknown, prices?: unknown): CostSplit {
       buildPart("output", output),
       buildPart("helpers", helpers),
     ];
-    const incomplete = fresh.unknownPrice || cached.unknownPrice || output.unknownPrice || helpers.unknownPrice;
+    const incomplete = unreadable || fresh.unknownPrice || cached.unknownPrice || output.unknownPrice || helpers.unknownPrice;
 
     let totalCents = 0;
     let anyPriced = false;
@@ -1792,7 +1797,7 @@ export function splitText(split: CostSplit | null | undefined): string {
   if (split.status === "nothing found") return "Run cost: nothing found";
 
   const dateSuffix = split.priceDate ? " (prices " + cleanName(split.priceDate, "") + ")" : "";
-  const header = cleanName(split.runName, "run") + ": " + cleanName(split.totalText, "not on record") + dateSuffix;
+  const header = cleanName(split.runName, "run") + ": " + (/^(?:at least )?\$\d+\.\d\d$/.test(split.totalText) ? split.totalText : cleanName(split.totalText, "not on record")) + dateSuffix;
 
   const parts = Array.isArray(split.parts) ? [...split.parts] : [];
   parts.sort((a, b) => {
@@ -1815,7 +1820,7 @@ export function splitText(split: CostSplit | null | undefined): string {
       lines.push(label + ": price not known (" + tokens + ")");
     } else if (typeof p.cents === "number") {
       const note = p.status === "price not known" ? " (partial)" : "";
-      lines.push(label + ": " + money(p.cents) + note + " (" + tokens + ")");
+      lines.push(label + ": " + (p.cents === 0 && Number(p.tokens) > 0 && p.dollars === 0 ? "under $0.01" : money(p.cents)) + note + " (" + tokens + ")");
     }
   }
   return lines.slice(0, 5).join("\n");
