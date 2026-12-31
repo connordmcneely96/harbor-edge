@@ -65,7 +65,7 @@ import { agentOfPull, attemptsFor, closedIssues, creditAttempt, engineOfIssues, 
 import { ASK_TEXT, claimAsk, closingReason, ensureMisses, fillMiss, missIssueText, missText, missesLine, missesList, pickReason, recordMiss } from "./misses";
 import { HANDOFF_RULE, HANDOFF_RULES_VERSION, hearHandoff } from "./handoff-line";
 import { clearSilence, closeFlag, closeNoRecord, closeSilence, ensureFlags, flagsLine, KIND_WORDS, fromTeam, hasRecord, isRecordComment, mayCloseFlag, openFlags, parseCloseCommand, raiseFlag, raiseSilence } from "./task-flags";
-import { dispatcherFingerprint, savedStarts, watcher } from "./wake-on-change";
+import { dispatcherFingerprint, failedBuilds, savedStarts, watcher } from "./wake-on-change";
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
 import { mayPost, parseRoomPost, renderRoom, ROOM_TITLE, roomTarget, type RoomComment, type RoomMember, type RoomMessage } from "./room";
 import { dailyRuns, starter, startAntigravity } from "./antigravity";
@@ -4319,7 +4319,9 @@ export class IntakeBrain extends DurableObject<Env> {
         const [ready, building, pulls] = await Promise.all([get("issues?state=open&labels=ready&per_page=100"), get("issues?state=open&labels=building&per_page=100"), get("pulls?state=open&per_page=100")]);
         if (!Array.isArray(ready) || !Array.isArray(building)) throw new Error("issue list unreadable");
         const issues = [...ready, ...building].filter((i, n, all) => all.findIndex((j) => j.number === i.number) === n && !i.pull_request);
-        return { fingerprint: dispatcherFingerprint(issues, pulls, false), waiting: issues.length > 0 }; // paused returns before this: the switch is off here
+        const failed = building.length ? failedBuilds(await get("issues/comments?sort=updated&direction=desc&per_page=100"), building.map((i) => i.number)) : [];
+        const handedOut = building.some((i) => (i.labels ?? []).some((l: { name?: string }) => /^engine:(grok|gemini)$/.test(l?.name ?? "")));
+        return { fingerprint: dispatcherFingerprint(issues, pulls, false, failed), waiting: issues.length > 0, handedOut }; // paused returns before this: the switch is off here
       },
       start: async () => { await this.gh("POST", `/repos/${repo}/dispatches`, { event_type: "train" }); },
       alert: async (title, body) => { await this.alert({ level: "high", title, body, url: `https://github.com/${repo}/actions/workflows/dispatch.yml` }); },

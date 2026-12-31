@@ -201,7 +201,7 @@ export const WATCH_RULES: Rules = { quietStart: 0, quietEnd: 0 };
 const KEY = { state: "nightwatch:state", start: "nightwatch:start", log: "nightwatch:log" } as const;
 
 /** What the dispatcher looks at: open train issues with labels, open pull requests with their head, the pause switch. No times, no counters. */
-export function dispatcherFingerprint(issues: unknown, pulls: unknown, paused: boolean): string {
+export function dispatcherFingerprint(issues: unknown, pulls: unknown, paused: boolean, failed: readonly number[] = []): string {
   if (!Array.isArray(issues) || !Array.isArray(pulls)) throw new TypeError("night watch: GitHub's list could not be read");
   const label = (l: unknown) => typeof l === "string" ? l : (l as { name?: unknown } | null)?.name;
   const rows = issues.map((i: any) => {
@@ -214,14 +214,27 @@ export function dispatcherFingerprint(issues: unknown, pulls: unknown, paused: b
     if (!p || typeof p.number !== "number" || typeof p.head?.sha !== "string") throw new TypeError("night watch: a pull request could not be read");
     return { n: p.number, head: p.head.sha as string };
   }).sort((a, b) => a.n - b.n);
-  return fingerprint({ issues: rows, pulls: prs, paused });
+  return fingerprint({ issues: rows, pulls: prs, paused, failed: failed.slice().sort((a, b) => a - b) });
 }
+/**
+ * Failed builds among these issues, one entry for each failure. A failed build changes no label: the builder only edits its
+ * comment, and the dispatcher then owes a retry (scripts/dispatch.mjs, the same words). Without this it would wait six hours.
+ */
+export function failedBuilds(comments: unknown, building: readonly number[]): number[] {
+  if (!Array.isArray(comments)) throw new TypeError("night watch: the comments could not be read");
+  return comments.flatMap((c: any) => {
+    const n = Number(/\/issues\/(\d+)$/.exec(String(c?.issue_url ?? ""))?.[1]);
+    return c?.user?.login === "claude[bot]" && /encountered an error/i.test(String(c?.body ?? "")) && building.includes(n) ? [n] : [];
+  });
+}
+/** While Grok or Gemini holds a build, the dispatcher may owe a move to Claude by the clock alone: look every hour then. */
+export const HANDED_OUT_NET_MS = 3_600_000;
 
 export interface WatchIO {
   get(key: string): Promise<unknown>;
   put(key: string, value: unknown): Promise<void>;
   /** Reads GitHub. Throws when it could not; `waiting` is true when a `ready` or `building` issue is open. */
-  look(): Promise<{ fingerprint: string; waiting: boolean }>;
+  look(): Promise<{ fingerprint: string; waiting: boolean; handedOut?: boolean }>;
   start(): Promise<void>;
   alert(title: string, body: string): Promise<void>;
 }
@@ -252,11 +265,11 @@ async function watchOnce(io: WatchIO, now: number): Promise<WatchResult> {
   let saved: unknown = null, unreadable = false;
   try { saved = (await io.get(KEY.state)) ?? null; readState(saved); } catch { unreadable = true; saved = null; } // unreadable: start anyway, then begin again
   const prevWoken = unreadable ? null : (saved as WakeState | null)?.woken ?? null;
-  let look: Look = { ok: false }, waiting: boolean | null = null;
-  try { const l = await io.look(); look = { ok: true, fingerprint: l.fingerprint }; waiting = l.waiting; } catch { /* a failed look is not "no change" */ }
+  let look: Look = { ok: false }, waiting: boolean | null = null, netMs = SAFETY_NET_MS;
+  try { const l = await io.look(); look = { ok: true, fingerprint: l.fingerprint }; waiting = l.waiting; if (l.handedOut) netMs = HANDED_OUT_NET_MS; } catch { /* a failed look is not "no change" */ }
   const d = decide(saved as WakeState | null, look, now, WATCH_RULES);
   let lastStart: unknown; try { lastStart = await io.get(KEY.start); } catch { lastStart = undefined; }
-  const net = typeof lastStart !== "number" || !Number.isFinite(lastStart) || lastStart > now || now - lastStart >= SAFETY_NET_MS;
+  const net = typeof lastStart !== "number" || !Number.isFinite(lastStart) || lastStart > now || now - lastStart >= netMs;
   const base = d.action === "wake" ? (waiting ? "changed" : "changed, nothing waiting") : d.action === "alert" ? "three looks failed" : unreadable ? "saved state unreadable" : net ? "six hours" : d.reason;
   const go = d.action === "alert" || unreadable || (look.ok ? (d.action === "wake" || net) && waiting === true : net);
   if (d.action === "alert") await io.alert("Night watch could not read GitHub", "Three looks in a row failed, so Harbor started the sprint dispatcher anyway. It will not say this again until a look works.").catch(() => {});

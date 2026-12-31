@@ -311,3 +311,30 @@ describe("the night watch", () => {
     await fresh()(bad, T0); assert.equal(w.starts, 1);
   });
 });
+
+// Review of runway 193, part 2: what the dispatcher owes by a comment or by the clock alone.
+import { HANDED_OUT_NET_MS, failedBuilds } from "../src/wake-on-change.ts";
+describe("review: work owed with no label change", () => {
+  const c = (n: number, body: string, login = "claude[bot]") => ({ issue_url: `https://api.github.com/repos/o/r/issues/${n}`, body, user: { login } });
+  test("a failed build starts the dispatcher on the next watch, so its retry does not wait six hours", async () => {
+    const { w, io, fresh } = world(), run = fresh(); w.issues = [issue(1, "building")];
+    let comments: unknown[] = [c(1, "Working on #1")];
+    const mine = (): WatchIO => ({ ...io(), look: async () => ({ fingerprint: dispatcherFingerprint(w.issues, w.pulls, false, failedBuilds(comments, [1])), waiting: true }) });
+    await run(mine(), T0); const base = w.starts;
+    comments = [c(1, "Working on #1, step 2")]; await run(mine(), T0 + 0.5 * H); assert.equal(w.starts, base);
+    comments = [c(1, "**Claude encountered an error after 9s**")]; await run(mine(), T0 + H); assert.equal(w.starts, base + 1);
+    await run(mine(), T0 + 1.5 * H); assert.equal(w.starts, base + 1);
+  });
+  test("only the builder's own words on a build in flight count; an unread list throws", () => {
+    assert.deepEqual(failedBuilds([c(1, "encountered an error"), c(1, "encountered an error", "mallory"), c(2, "encountered an error"), c(11, "encountered an error"), null, {}], [1]), [1]);
+    assert.deepEqual(failedBuilds([], [1]), []);
+    assert.throws(() => failedBuilds({ message: "rate limited" }, [1]), /could not be read/);
+  });
+  test("while another engine holds a build the net is an hour, because the move to Claude is by the clock", async () => {
+    const { w, io, fresh } = world(), run = fresh();
+    const mine = (): WatchIO => ({ ...io(), look: async () => ({ ...(await io().look()), handedOut: true }) });
+    await run(mine(), T0); const base = w.starts;
+    await run(mine(), T0 + HANDED_OUT_NET_MS - 1); assert.equal(w.starts, base);
+    await run(mine(), T0 + HANDED_OUT_NET_MS); assert.equal(w.starts, base + 1);
+  });
+});
