@@ -435,3 +435,19 @@ export class T extends DurableObject {
     return "ok";
   } }
 export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("w")).run(), "ok"); } };`, true));
+
+test("Harbor's own calls are counted in a real Durable Object's SQL, and a fault never stops the call", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { countCall, callsSince, freeModelsText, freePool } from "./src/free-pool.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.sql = state.storage.sql; }
+  run() {
+    const t0 = Date.UTC(2026, 11, 31, 12);
+    countCall(this.sql, t0); countCall(this.sql, t0); countCall(this.sql, t0 + 86400000);
+    assert.equal(callsSince(this.sql, t0, 1), 2);
+    assert.equal(callsSince(this.sql, t0 + 86400000, 2), 3);
+    assert.match(freeModelsText(freePool(), null, t0, callsSince(this.sql, t0, 1)), /2 of its own calls/);
+    assert.doesNotThrow(() => countCall({ exec() { throw new Error("down"); } }, t0));
+    assert.equal(callsSince({ exec() { throw new Error("down"); } }, t0, 1), null);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));

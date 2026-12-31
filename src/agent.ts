@@ -104,6 +104,11 @@ export function rulesCommand(body: string, selfName = ""): { decline: string | n
   return m ? { decline: /\s(?:decline|no)\b/i.test(m[0]) ? (m[1] ?? "") : null } : null;
 }
 
+/** "@LLD Agent free models" (runway 71, part 2): which free models have room. Only reads. */
+export function freeModelsCommand(body: string, selfName = ""): boolean {
+  return /^free models[.!?]?$/i.test(withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "));
+}
+
 /** "@LLD Agent my list" (runway 181, part 2): the one list of what waits for a person. Only reads, so an agent may ask too. */
 export function listCommand(body: string, selfName = ""): boolean {
   return /^my (?:waiting )?list[.!?]?$/i.test(withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "));
@@ -527,6 +532,7 @@ export class AgentBrain extends DurableObject<Env> {
       if (ea) return void (await say(ea));
       if (listCommand(inv.trigger.body, selfName)) { await this.loadNames(); return void (await say(await intake.myList({ id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "someone", agent: this.agents.has(inv.trigger.authorId) }).catch(() => "Could not read the list. That is not the same as nothing waiting."))); }
       if (waitingCommand(inv.trigger.body, selfName)) return void (await say((await intake.waitingNow()).text));
+      if (freeModelsCommand(inv.trigger.body, selfName)) return void (await say(await intake.freeModels()));
       const rl = rulesCommand(inv.trigger.body, selfName); // runway 127, part 2
       if (rl) return void (await say(rl.decline !== null && !this.mayResume(inv.trigger.authorId, this.names.get(inv.trigger.authorId) ?? "someone") ? `Only ${this.env.HARBOR_ADMINS} can turn a proposal down.` : await intake.rulesNow(rl.decline)));
       const cmd = command(inv.trigger.body, selfName);

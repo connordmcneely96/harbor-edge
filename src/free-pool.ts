@@ -15,8 +15,10 @@ const MAX_LINES = 8;
 export type PoolEntryInput = {
   model: string;
   provider: string;
-  requestsPerDay: number;
-  tokensPerDay: number;
+  requestsPerDay?: number;
+  tokensPerDay?: number;
+  /** For a provider that meters in neurons, not tokens (Workers AI). Harbor can't read neurons used, so such an entry is shown, never picked. */
+  neuronsPerDay?: number;
   /** Whether the provider may train on prompts. Must be a real true/false: unknown is not false. */
   trainsOnPrompts: boolean;
   /** The https page that says so. */
@@ -33,6 +35,7 @@ type Entry = {
   provider: string;
   requestsPerDay: number | null;
   tokensPerDay: number | null;
+  neuronsPerDay: number | null;
   trainsOnPrompts: boolean | null;
   source: string | null;
   readAt: number | null;
@@ -120,6 +123,7 @@ export function makePool(entries: readonly unknown[]): Pool {
       provider,
       requestsPerDay: isCount(r.requestsPerDay) ? r.requestsPerDay : null,
       tokensPerDay: isCount(r.tokensPerDay) ? r.tokensPerDay : null,
+      neuronsPerDay: isCount(r.neuronsPerDay) ? r.neuronsPerDay : null,
       trainsOnPrompts: typeof r.trainsOnPrompts === "boolean" ? r.trainsOnPrompts : null,
       source: typeof r.source === "string" && httpsUrl(r.source) ? r.source.trim() : null,
       readAt: isMs(readAt) ? readAt : null,
@@ -141,16 +145,18 @@ function httpsUrl(s: string): boolean {
   try { return new URL(s.trim()).protocol === "https:"; } catch { return false; }
 }
 
+const NEURONS = "metered in neurons; neurons used can't be read per call";
 /** Why an entry's rules are not known at `now`, or null when they are. */
 function unknownWhy(e: Entry, now: number): string | null {
   if (e.problem) return e.problem;
   if (e.source === null) return "no source page";
   if (e.readAt === null) return "no date read";
   if (e.readAt > now) return "date read is in the future";
-  if (now - e.readAt > MAX_RULE_AGE_MS) return "rules older than 30 days";
-  if (e.requestsPerDay === null || e.tokensPerDay === null) return "allowance not on record";
+  if (now - e.readAt > MAX_RULE_AGE_MS) return `rule older than 30 days, check again (read ${new Date(e.readAt).toISOString().slice(0, 10)})`;
   if (e.trainsOnPrompts === null) return "training rule not on record";
   if (e.timeZone === null) return "provider time zone not on record";
+  if (e.neuronsPerDay !== null && e.requestsPerDay === null && e.tokensPerDay === null) return NEURONS;
+  if (e.requestsPerDay === null || e.tokensPerDay === null) return "allowance not on record";
   return null;
 }
 
@@ -290,4 +296,75 @@ export function poolText(pool: Pool, used: unknown, now: number): string {
   });
   if (lines.length <= MAX_LINES) return lines.join("\n");
   return [...lines.slice(0, MAX_LINES - 1), `+${lines.length - (MAX_LINES - 1)} more not shown`].join("\n");
+}
+
+// ---- the list, and what Harbor itself has called (runway 71, part 2) -------
+
+/**
+ * Free models, each read at the provider's own page. Only what was read goes here: a limit nobody could read is left out.
+ * Workers AI: https://developers.cloudflare.com/workers-ai/platform/pricing/ read 2026-12-31: "10,000 Neurons per day at no charge",
+ * "reset daily at 00:00 UTC", above it further calls fail on Free (Paid is billed, so never use Workers AI paid usage as "free").
+ * Training: https://developers.cloudflare.com/workers-ai/platform/data-usage/ read 2026-12-31: Cloudflare does not use Customer Content to train.
+ * Not read, so not listed: the other free models in the X post (Grok saw only part of that list).
+ */
+export const FREE_MODELS: readonly PoolEntryInput[] = [
+  {
+    model: "Workers AI models (one shared allowance)",
+    provider: "Cloudflare Workers AI",
+    neuronsPerDay: 10_000,
+    trainsOnPrompts: false,
+    source: "https://developers.cloudflare.com/workers-ai/platform/pricing/",
+    readAt: "2026-12-31",
+    timeZone: "UTC",
+  },
+];
+
+export const freePool = (): Pool => makePool(FREE_MODELS);
+
+type Sql = { exec(q: string, ...b: unknown[]): { toArray(): Record<string, unknown>[] } };
+const TABLE = "CREATE TABLE IF NOT EXISTS free_calls (day TEXT PRIMARY KEY, calls INTEGER NOT NULL)";
+
+/** Counts one call Harbor itself made, in the UTC day. Never throws: a counting fault must not stop the call it sits beside. */
+export function countCall(sql: Sql, now: number): void {
+  try {
+    const day = dayKey(now, "UTC");
+    if (day === null) return;
+    sql.exec(TABLE);
+    sql.exec("INSERT INTO free_calls (day, calls) VALUES (?, 1) ON CONFLICT(day) DO UPDATE SET calls = calls + 1", day);
+  } catch { /* the count is lost, the call is not */ }
+}
+
+/** Calls Harbor made on the last `days` UTC days (1 = today). null = could not be read, which is not 0. */
+export function callsSince(sql: Sql, now: number, days: number): number | null {
+  try {
+    if (!isMs(now) || !Number.isInteger(days) || days < 1) return null;
+    const from = dayKey(now - (days - 1) * DAY_MS, "UTC");
+    const to = dayKey(now, "UTC");
+    if (from === null || to === null) return null;
+    sql.exec(TABLE);
+    const r = sql.exec("SELECT COALESCE(SUM(calls), 0) AS n FROM free_calls WHERE day >= ? AND day <= ?", from, to).toArray()[0];
+    const v = Number(r?.n);
+    return isCount(v) ? v : null;
+  } catch { return null; }
+}
+
+/** `@LLD Agent free models`: each model, room left, when it opens again, and where it may train. */
+export function freeModelsText(pool: Pool, used: unknown, now: number, calls: number | null): string {
+  if (!isMs(now)) return "Free models: clock could not be read.";
+  const body = pool.entries.slice(0, MAX_LINES).map((e) => {
+    if (unknownWhy(e, now) !== NEURONS) return poolText({ entries: [e] }, used, now);
+    const opens = nextDayStart(now, e.timeZone!);
+    return [
+      `${clean(e.model)} (${clean(e.provider)}): ${n(e.neuronsPerDay!)} neurons a day (page read ${new Date(e.readAt!).toISOString().slice(0, 10)})`,
+      `  left today: not readable. Harbor counted ${calls === null ? "its own calls: could not be read" : `${n(calls)} of its own calls`} today; calls made elsewhere on this account are not known`,
+      `  opens again: ${opens === null ? "could not be worked out" : new Date(opens).toISOString()}${e.trainsOnPrompts ? "; public text only (may train on prompts)" : ""}`,
+    ].join("\n");
+  });
+  return body.length ? body.join("\n") : "Free models: none on record.";
+}
+
+/** The Sunday line. Calls are not tagged public or private, so "could have taken a public job" is said to be not recorded, never 0. */
+export function freeWeekLine(calls: number | null): string {
+  if (calls === null) return "Free models: Harbor's own calls this week could not be read.";
+  return `Free models: Harbor made ${n(calls)} model calls in the last 7 days (counting started with this feature). How often a free model could have taken a public job is not on record: calls are not yet marked public or private. Nothing was moved.`;
 }
