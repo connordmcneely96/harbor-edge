@@ -46,7 +46,7 @@
  * proposal use Workers AI through AI Gateway, so our plan never reaches a free tier
  * that trains on prompts. Each agent has a weekly spend cap (AGENT_WEEKLY_USD).
  */
-import { brief, briefText, clock, ensureBriefing, holding, notesSince, seenAt, shiftOf, waitingFor, type Agent as ClockAgent, type Answer as ClockAnswer, type Briefing, type Change, type Task as BriefTask } from "./briefing";
+import { RULES_VERSION, brief, briefText, clock, ensureBriefing, holding, notesSince, seenAt, shiftOf, waitingFor, type Agent as ClockAgent, type Answer as ClockAnswer, type Briefing, type Change, type Task as BriefTask } from "./briefing";
 import { AGENT_RECORDS, answersTo } from "./agent-records";
 import { check as seatCheck } from "./seat-rights";
 import { BACKUP_RUN, backupLine, isLate, type BackupDrill } from "./backups";
@@ -62,6 +62,7 @@ import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, 
 import { usageWeek } from "./usage-week";
 import { agentOfPull, attemptsFor, closedIssues, creditAttempt, engineOfIssues, ensureAttempts, handoffRecord, recordAttempt } from "./attempts";
 import { ASK_TEXT, claimAsk, closingReason, ensureMisses, fillMiss, missIssueText, missText, missesLine, missesList, pickReason, recordMiss } from "./misses";
+import { HANDOFF_RULE, HANDOFF_RULES_VERSION, hearHandoff } from "./handoff-line";
 import { clearSilence, closeFlag, closeNoRecord, closeSilence, ensureFlags, flagsLine, KIND_WORDS, fromTeam, hasRecord, isRecordComment, mayCloseFlag, openFlags, parseCloseCommand, raiseFlag, raiseSilence } from "./task-flags";
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
 import { mayPost, parseRoomPost, renderRoom, ROOM_TITLE, roomTarget, type RoomComment, type RoomMember, type RoomMessage } from "./room";
@@ -2354,6 +2355,7 @@ export class IntakeBrain extends DurableObject<Env> {
   async showTape(reply: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string }): Promise<string> {
     try {
       if (!reply?.messageId || !reply.spaceId || !reply.threadRootId || !reply.authorId || typeof reply.body !== "string") return "";
+      await this.hearHandoffLine(reply); // runway 204 part 2: never throws, never holds the tape up
       const key = `tape:${reply.messageId}`;
       const held = this as unknown as { tapeHeld?: Set<string> };
       held.tapeHeld ??= new Set<string>();
@@ -2381,6 +2383,21 @@ export class IntakeBrain extends DurableObject<Env> {
     } catch {
       return "";
     }
+  }
+
+  /** Runway 204, part 2: an agent's hand-over line in a thread (src/handoff-line.ts). Never throws. */
+  private async hearHandoffLine(r: { authorId: string; body: string; spaceId: string; threadRootId: string }): Promise<void> {
+    try {
+      if (!/^\s*handoff\b/.test(r.body) || r.authorId === (await this.me())) return;
+      const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; kind?: string; ownerId?: string; agentKind?: string }[] };
+      const a = members.find((m) => m.id === r.authorId);
+      if (!a || !(a.kind === "agent" || a.ownerId || a.agentKind)) return;
+      const priv = await this.isPrivateSpace(r.spaceId).catch(() => true); // can't tell: treat as private
+      await hearHandoff(this.ctx.storage.sql, { spaceId: r.spaceId, threadRootId: r.threadRootId, body: r.body, private: priv }, {
+        reply: (body) => this.harbor("POST", `/v1/spaces/${encodeURIComponent(r.spaceId)}/messages`, { threadRoot: r.threadRootId, body, actingMode: "direct" }),
+        ping: (title, body) => this.alert({ level: "high", title, body, url: this.webUrl() }),
+      }, Date.now());
+    } catch { /* a hand-over line never stops the message */ }
   }
 
   private async hubSweepOnce(): Promise<string> {
@@ -2902,6 +2919,10 @@ export class IntakeBrain extends DurableObject<Env> {
    * alone; another repo's work is a number and a link, because an agent's own service may not see a private repo's words.
    */
   async briefing(member: { id: string; name: string }, had: { version?: string | null; rules?: string | null } = {}, now = Date.now()): Promise<Briefing> {
+    const b = await this.briefingBase(member, { ...had, rules: had.rules === HANDOFF_RULES_VERSION ? RULES_VERSION : "" }, now); // runway 204: rules carry the hand-over line
+    return { ...b, rulesVersion: HANDOFF_RULES_VERSION, ...(b.rules ? { rules: [...b.rules, HANDOFF_RULE] } : {}) };
+  }
+  private async briefingBase(member: { id: string; name: string }, had: { version?: string | null; rules?: string | null }, now: number): Promise<Briefing> {
     const me = this.clockAgent(member), sql = this.ctx.storage.sql, open = this.knowledgeRepo().toLowerCase(), read = seenAt(sql, me);
     const from = read ? Math.max(read, now - 7 * 86_400_000) : now - 86_400_000, short = (r: string) => r.split("/")[1]!.toLowerCase();
     let tasks: BriefTask[] | null = [], changes: Change[] | null = notesSince(sql, from);
@@ -2923,7 +2944,7 @@ export class IntakeBrain extends DurableObject<Env> {
     } catch { changes = null; }
     return brief(me, { shift: shiftOf(sql, me), tasks, holding: holding(sql, me, now), handovers: waitingFor(sql, me, now), flags, changes, since: new Date(from).toISOString() }, had, now);
   }
-  async briefingText(member: { id: string; name: string }): Promise<string> { return briefText(await this.briefing(member)); }
+  async briefingText(member: { id: string; name: string }): Promise<string> { return `${briefText(await this.briefing(member))}\n\n${HANDOFF_RULE}`; }
 
   /** Clock in, out, finish, or mark as read (266). Agents only; the Worker checks the key. */
   async clock(member: { id: string; name: string }, body: Record<string, unknown>, now = Date.now()): Promise<ClockAnswer> {
