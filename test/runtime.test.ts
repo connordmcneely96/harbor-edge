@@ -307,6 +307,118 @@ export class T extends DurableObject {
   } }
 export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("m")).run(), "ok"); } };`, true));
 
+test("the notebook's history, state and two-line notice work over a real Durable Object's storage, with two events at once and a restart (runway 45)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { NotebookDesk, readSaved, DAY_MS } from "./src/notebook-fallback.ts";
+export class T extends DurableObject {
+  async run() {
+    const s = this.ctx.storage, team = [], told = [], t0 = Date.UTC(2026, 11, 10, 12); let now = t0;
+    const io = { kv: { get: (k) => s.get(k), put: (k, v) => s.put(k, v) }, now: () => now, configured: () => true, title: "Harbor", dispatch: async () => true,
+      readNotes: async () => [{ path: "knowledge/a.md", text: "Durable agents keep state between runs." }], tell: async (a, b, c) => { told.push(c); }, team: async (x) => { team.push(x); } };
+    let desk = new NotebookDesk(io);
+    await Promise.all([desk.result({ op: "ask", ok: true }), desk.result({ op: "add", ok: false, text: "boom" })]);
+    assert.equal(readSaved(await s.get("notebook-bridge")).saved.events.length, 2);
+    now = t0 + 2000; await desk.result({ op: "add", ok: false, text: "boom" });
+    desk = new NotebookDesk(io); // a restart: same storage, new desk
+    now = t0 + DAY_MS; await desk.result({ op: "add", ok: false, text: "boom" });
+    assert.equal(team.length, 1);
+    assert.match(await desk.ask("How do durable agents keep state?", "S", "R", "me"), /notebook is down/);
+    for (const k of [1, 2]) { now += 1000 * k; await desk.result({ op: "ping", ok: true }); }
+    assert.equal(team.length, 2);
+    assert.equal(readSaved(await s.get("notebook-bridge")).status, "ok");
+    await s.put("notebook-bridge", "garbage");
+    assert.equal(await new NotebookDesk(io).isDown(), false); // unreadable is not down
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("nb")).run(), "ok"); } };`, true));
+
+test("the nightly copy signs, stores, reads back, lists and compares in Cloudflare's own runtime (runway 68)", () => inWorkerd(`import assert from "node:assert/strict";
+import { recordNight, recordLine, signRequest, s3Store } from "./src/room-record.ts";
+export default { async test() {
+  const h = await signRequest({ method: "GET", url: new URL("https://examplebucket.s3.amazonaws.com/test.txt"), accessKey: "AKIAIOSFODNN7EXAMPLE", secretKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", region: "us-east-1", payloadHash: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", at: new Date("2013-05-24T00:00:00Z"), extra: { range: "bytes=0-9" } });
+  assert.match(h.authorization, /Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41$/);
+  const env = { BLOBS_S3_BUCKET: "b", BLOBS_S3_ENDPOINT: "https://acct.r2.example", BLOBS_S3_ACCESS_KEY_ID: "KEY1", BLOBS_S3_SECRET_ACCESS_KEY: "sec" };
+  const files = new Map(), seen = [];
+  const send = async (r) => {
+    seen.push([r.method, r.redirect]);
+    if (!r.headers.get("authorization").includes("Credential=KEY1/")) return new Response("<Error/>", { status: 403 });
+    const u = new URL(r.url);
+    if (r.method === "PUT") { files.set(u.pathname, new TextDecoder("utf-8", { ignoreBOM: true }).decode(await r.arrayBuffer())); return new Response(null, { status: 200 }); }
+    if (u.pathname === "/b") return new Response("<R><IsTruncated>false</IsTruncated>" + [...files.keys()].map((k) => "<Contents><Key>" + k.slice(3) + "</Key></Contents>").join("") + "</R>");
+    return files.has(u.pathname) ? new Response(files.get(u.pathname)) : new Response("", { status: 404 });
+  };
+  const kv = new Map(), alerts = [];
+  const io = (e, s) => ({ id: "rt" + Math.random(), env: e, get: async (k) => kv.get(k), put: async (k, v) => void kv.set(k, v), list: async (p) => new Map([...kv].filter(([k]) => k.startsWith(p))),
+    read: async () => [{ id: "A1", date: "2026-12-30T10:00:00Z", text: "\\ufeffcafé 🙂", space: "team", visibility: "shared" }, { id: "P1", text: "private", space: "mine", private: true }], alert: async (a) => void alerts.push(a), send: s });
+  const night = Date.UTC(2026, 11, 31, 8, 30);
+  assert.equal((await recordNight(io(env, send), night - 60 * 60 * 1000)).ran, false, "01:30 Central waits");
+  const r = await recordNight(io(env, send), night);
+  assert.deepEqual([r.last.status, r.last.written, r.last.onRecord, r.last.expected, r.last.skipped.private], ["ok", 1, 1, 1, 1]);
+  assert.equal([...files.values()][0], "\\ufeffcafé 🙂");
+  assert.ok(seen.every(([, redirect]) => redirect === "manual"));
+  assert.match(recordLine(r.last, env), /counts match/);
+  const refused = await recordNight(io({ ...env, BLOBS_S3_ACCESS_KEY_ID: "BAD" }, send), night + 86400000);
+  assert.equal(refused.last.status, "refused");
+  assert.equal((await recordNight(io({ ...env, BLOBS_S3_BUCKET: "" }, send), night + 2 * 86400000)).last.status, "not set up");
+  const dead = await recordNight(io(env, async () => { throw new TypeError("down"); }), night + 3 * 86400000);
+  assert.equal(dead.last.status, "no answer");
+  assert.throws(() => s3Store({ ...env, BLOBS_S3_ENDPOINT: "http://x.example" }));
+} };`));
+
+test("tool-call rules, the log and the status line run in Cloudflare's own runtime (runway 133, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
+import { inspect, addRecord, hookLine, LOG_KEY } from "./src/tool-hook.ts";
+export default { async test() {
+  const KEY = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWx", T = 1_800_000_000_000;
+  assert.equal(inspect({ tool: "t", args: { a: KEY.slice(0, 10), b: { c: [KEY.slice(10)] } } }, undefined, T).outcome, "stop");
+  assert.equal(inspect({ tool: "t", args: { a: "inbox" } }, undefined, T).outcome, "allow");
+  let data = new Map(), chain = Promise.resolve();
+  const store = { get: async (k) => data.get(k), transaction: (fn) => { const n = chain.then(async () => { const c = new Map(data); const r = await fn({ get: async (k) => c.get(k), put: async (k, v) => void c.set(k, JSON.parse(JSON.stringify(v))) }); data = c; return r; }); chain = n.catch(() => {}); return n; } };
+  await Promise.all(Array.from({ length: 5 }, () => addRecord(store, inspect({ tool: "t", args: { a: KEY } }, undefined, T).record)));
+  assert.equal(data.get(LOG_KEY).length, 5);
+  assert.ok(!JSON.stringify(data.get(LOG_KEY)).includes("sk-ant"));
+  assert.match(await hookLine(store, T), /5 stops this week \\(secret-in-call ×5\\)/);
+} };`));
+
+// runway 144, part 2: the start records are kept and read in Cloudflare's own runtime; a failing store never throws into the caller.
+test("start records are kept, settled and rung once in Cloudflare's own runtime", () => inWorkerd(`import assert from "node:assert/strict";
+import { Tracker, BOOK_KEY } from "./src/dispatch-id.ts";
+export default { async test() {
+  const data = new Map(), alerts = []; let now = Date.parse("2026-12-31T00:00:00Z");
+  const store = { get: async (k) => data.get(k), put: async (k, v) => { data.set(k, structuredClone(v)); } };
+  const none = { workflow_runs: [] };
+  const io = { store, now: () => now, random: () => Math.random(), paused: async () => false, isPrivate: () => false, filed: async () => null,
+    gh: async (m, p) => /runs\\?status/.test(p) ? none : /comments|pulls/.test(p) ? [] : { state: "open", updated_at: "2026-12-31T00:00:00Z" },
+    alert: async (a) => { alerts.push(a); }, say: async () => {} };
+  const t = new Tracker(io);
+  const ids = await Promise.all([t.save("build:o/r:i1", "claude", { repo: "o/r", title: "T" }), t.save("build:o/r:i1", "claude", { repo: "o/r", title: "T" })]);
+  assert.equal(ids[0], ids[1]);
+  await t.sent(ids[0], 7, "https://github.com/o/r/issues/7");
+  now += 4 * 3600_000; await t.sweep(); await t.sweep();
+  assert.equal(alerts.length, 1); assert.equal(data.get(BOOK_KEY).records[0].state, "lost");
+  const broken = new Tracker({ ...io, store: { get: async () => { throw new Error("down"); }, put: async () => { throw new Error("down"); } } });
+  assert.equal(await broken.save("x", "claude", { repo: "o/r", title: "T" }), null); await broken.sweep(); await broken.hook("issues", "o/r", { action: "closed", issue: { number: 7 } });
+} };`));
+
+test("a repeated mistake is proposed once from a real Durable Object's SQL, in Cloudflare's own runtime (runway 127)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { ensureMisses, recordMiss } from "./src/misses.ts";
+import { ruleStep, rulesReply, declineProposal } from "./src/rule-from-mistake.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.sql = state.storage.sql; }
+  async run() {
+    const now = Date.UTC(2026, 11, 31); ensureMisses(this.sql);
+    for (const ref of ["PR 4", "PR 5"]) recordMiss(this.sql, { key: ref, repo: "o/r", ref, kind: "dropped", agent: "claude", lane: "engine", at: now - 1000, reason: "say what you could not review" }, now);
+    const posts = [];
+    const host = { sql: this.sql, read: async () => ({ state: "read", text: "- Keep PRs small.\\n" }), post: async (b) => { posts.push(b); }, refused: () => true };
+    assert.equal(await ruleStep(host, now), 1);
+    assert.equal(await ruleStep(host, now), 0);
+    assert.equal(posts.length, 1); assert.match(posts[0], /pull\\/4/);
+    assert.match(rulesReply(this.sql, { state: "unread" }, now), /could not read AGENTS.md/);
+    assert.match(declineProposal(this.sql, /ID .(\\w+)./.exec(posts[0])[1]), /Turned down/);
+    assert.equal(await ruleStep({ ...host, sql: { exec() { throw new Error("down"); } } }, now), 0);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
+
 test("the cheaper-model watch is kept in the Durable Object's SQLite, counted after a restart, and a refusing database is an answer, in Cloudflare's own runtime (182)", () => inWorkerd(`import assert from "node:assert/strict";
 import { DurableObject } from "cloudflare:workers";
 import { noteWatch, cheaperWatchLine, MIN_JOBS } from "./src/budget-watch.ts";

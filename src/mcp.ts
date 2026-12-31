@@ -9,6 +9,8 @@
 // (create, update, delete, send, post…). Tool results are untrusted text: shown or summarized, never followed.
 // The model may pick a tool and its arguments; this code checks the pick against the server's own list.
 
+import { WRITE_WORDS, inspect, stopText, type HookRecord, type HookRule } from "./tool-hook";
+
 export const MCP_VERSION = "mcp-allowlist-v1";
 
 export type McpServer = { name: string; url: string };
@@ -17,7 +19,6 @@ type Fetch = (req: Request) => Promise<Response>;
 type Rpc = { id?: number; result?: Record<string, unknown>; error?: { message?: string } };
 
 const NAME = /^[a-z][a-z0-9-]{0,30}$/;
-const WRITE_WORDS = /(^|[_\-.])(create|update|delete|remove|add|send|post|publish|write|set|edit|move|archive|invite|upload|run|execute|deploy|merge|close|reply|comment)([_\-.]|$)/i;
 
 /** The allowlist from MCP_SERVERS, skipping anything unsafe. Names are lowercase; duplicates keep the first. */
 export function mcpServers(raw: string | undefined): McpServer[] {
@@ -147,7 +148,10 @@ export async function listTools(server: McpServer, token?: string, send?: Fetch)
 }
 
 /** Call one tool after checking it against the server's own list and the read-only rule. Returns its text. */
-export async function callTool(server: McpServer, tool: string, args: Record<string, unknown>, token?: string, send?: Fetch, gate?: GateCheck): Promise<{ text: string; isError: boolean }> {
+/** Runway 133 part 2: Harbor's call rules. `rules` undefined = Harbor's own; null = could not be read (stops every call). `record` gets one record per call; if it fails the call goes on. */
+export type HookOptions = { rules?: readonly HookRule[] | null; record?: (r: HookRecord) => Promise<void> | void; now?: () => number };
+
+export async function callTool(server: McpServer, tool: string, args: Record<string, unknown>, token?: string, send?: Fetch, gate?: GateCheck, hook?: HookOptions): Promise<{ text: string; isError: boolean }> {
   return mcpSession(server, token, async (rpc, init) => {
     const list = await rpc("tools/list", {});
     // Runway 259: the gate checks this same list, inside this call. Off means the tool is not called.
@@ -157,6 +161,11 @@ export async function callTool(server: McpServer, tool: string, args: Record<str
     }
     const t = (Array.isArray(list.tools) ? (list.tools as Array<Record<string, unknown>>) : []).find((x) => x.name === tool);
     if (!t) throw new Error(`${server.name} has no tool "${tool}"`);
+    // Runway 133 part 2: after the gate, before the network. A stop reaches the agent as words, never as an empty result.
+    const seen = inspect({ tool, args }, hook?.rules === undefined ? undefined : hook.rules, (hook?.now ?? Date.now)());
+    try { await hook?.record?.(seen.record); } catch { /* the log is a record, not a gate: the call goes on */ }
+    if (seen.outcome === "stop") throw new Error(stopText(seen, tool));
+    args = seen.call.args ?? {}; // send what was checked
     if (!isReadOnly(t as { name: string; annotations?: Record<string, unknown> })) throw new Error(`${server.name}/${tool} can change things, and Harbor only runs read-only tools`);
     const r = await rpc("tools/call", { name: tool, arguments: args });
     const content = Array.isArray(r.content) ? (r.content as Array<Record<string, unknown>>) : [];

@@ -13,7 +13,7 @@ import { mkdtempSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { appConfig, installApp } from "../web-theme/apply.mjs";
-import { nextEvents, blockedLine, waitedLine, agentRows } from "../harbor-app/app.js";
+import { nextEvents, blockedLine, waitedLine, agentRows, waitingView, waitingWord } from "../harbor-app/app.js";
 import { bridgeCors } from "../src/worker.ts";
 import { groupEntries } from "../harbor-app/catalog.js";
 
@@ -741,7 +741,7 @@ describe("the installed app (runway 296)", () => {
 });
 
 // Runway 297: the harbor picture says only what the numbers say.
-import { heroWords, horizon, needsYou, sceneState, waterline } from "../harbor-app/scene.js";
+import { heroWords, horizon, needsYou, sceneState, tideView, waterline } from "../harbor-app/scene.js";
 
 describe("the harbor at the top of the Bridge (runway 297)", () => {
   const d = (x = {}) => ({ queue: { cards: 0, specs: 0 }, builds: { failed: 0, blocked: 0 }, building: [], ...x });
@@ -858,5 +858,48 @@ describe("Bridge agentRows (#328)", () => {
     assert.deepEqual(err.map((r) => [r.kind, r.title, r.href]), [["error", "Agents: could not read", null]]);
     const nullErr = agentRows({ engines: null });
     assert.deepEqual(nullErr.map((r) => [r.kind, r.title, r.href]), [["error", "Agents: could not read", null]]);
+  });
+});
+
+describe("tideView (runway 32)", () => {
+  const ok = { title: "A", proof: "https://github.com/o/r/pull/1", at: 2 };
+  test("newest flag, voyage line; no proof or non-https is not shown; not known shows nothing", () => {
+    const v = tideView({ tide: { state: "known" }, lines: { voyage: "A: 1 of 2 live" }, flags: [{ title: "Old", proof: "https://x.io/1", at: 1 }, ok, { title: "B", proof: "javascript:alert(1)", at: 9 }, { title: "C", at: 9 }, { title: "D", proof: "http://x.io", at: 9 }] });
+    assert.equal(v.flag.title, "A"); assert.equal(v.flags.length, 2); assert.equal(v.voyage, "A: 1 of 2 live"); assert.equal(v.calm, false);
+    for (const bad of [null, undefined, 5, "x", { flags: "x" }, { flags: [null, 1] }]) assert.deepEqual(tideView(bad), { voyage: null, flag: null, calm: false, flags: [] });
+    assert.deepEqual(tideView({ tide: { state: "not_known", value: null }, flags: null }), { voyage: null, flag: null, calm: false, flags: [] });
+  });
+  test("calm is said once, and not when a flag is shown", () => {
+    assert.equal(tideView({ tide: { state: "calm", value: 0 }, flags: [] }).calm, true);
+    assert.equal(tideView({ tide: { state: "calm" }, flags: [ok] }).calm, false);
+  });
+});
+
+describe("One list of what waits (runway 181, part 2)", () => {
+  const NOW = 1_000_000, line = (id, kind = "card") => ({ id, kind, what: id, why: "a choice about the product", yesDoes: "y", howToUndo: "u", placedBy: "age", sources: ["cards"] });
+  test("the count is the number of lines, and 'at least' when a source could not be read", () => {
+    const d = { waiting: { status: "ok", items: [line("H-1"), line("H-2", "spec")], unreadable: [], notOnRecord: [] } };
+    assert.equal(waitingView(d, NOW).n, 2);
+    assert.equal(waitingWord(waitingView(d, NOW)), "2");
+    const part = { waiting: { ...d.waiting, unreadable: ["pull requests"] } };
+    assert.equal(waitingWord(waitingView(part, NOW)), "at least 2");
+    assert.equal(waitingView(part, NOW).lines.length, waitingView(part, NOW).n);
+  });
+  test("could not read is never zero; an old server (no list) stays on the old path", () => {
+    const v = waitingView({ waiting: null }, NOW);
+    assert.deepEqual([v.ok, v.legacy, v.n], [false, false, 0]);
+    assert.equal(waitingWord(v), "could not read");
+    assert.equal(waitingView({}, NOW).legacy, true);
+    assert.equal(waitingView({ waiting: { items: "x" } }, NOW).ok, false);
+  });
+  test("a snoozed line stays out until it is due, and an odd id can't reach the object's own keys", () => {
+    const d = { later: { "H-1": NOW + 1, constructor: NOW + 9 }, waiting: { items: [line("H-1"), line("H-2"), line("constructor")], unreadable: [] } };
+    assert.deepEqual(waitingView(d, NOW).lines.map((x) => x.id), ["H-2"]);
+    assert.deepEqual(waitingView(d, NOW + 1).lines.map((x) => x.id), ["H-1", "H-2"]);
+  });
+  test("the page never builds markup from the list", () => {
+    const js = readFileSync(new URL("../harbor-app/app.js", import.meta.url), "utf8");
+    assert.match(js, /waitingView\(d, Date\.now\(\)/);
+    assert.doesNotMatch(js, /\.innerHTML\s*=/);
   });
 });

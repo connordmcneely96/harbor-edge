@@ -62,13 +62,16 @@ import { buildStandup, centralDateLabel, centralDay, centralHour, inClaimOrder, 
 import { drain, enqueue, enqueueMerge, ensureInbox, openCount, prune, step, timerKey, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
 import { usageWeek } from "./usage-week";
+import { addRecord as addHookRecord, hookLine, type HookRecord } from "./tool-hook";
 import { agentOfPull, attemptsFor, closedIssues, creditAttempt, engineOfIssues, ensureAttempts, handoffRecord, recordAttempt } from "./attempts";
+import { declineProposal, monthlyNote, ruleStep, rulesReply, type AgentsRead } from "./rule-from-mistake";
 import { ASK_TEXT, claimAsk, closingReason, ensureMisses, fillMiss, missIssueText, missText, missesLine, missesList, pickReason, recordMiss } from "./misses";
 import { HANDOFF_RULE, HANDOFF_RULES_VERSION, hearHandoff, readLine } from "./handoff-line";
 import { askBlocked, askRate, hearAskReply, sendDue, type AskPorts, type Source as AskSource } from "./ask-batch"; // runway 156
 import { NOTE_RULE, hearNote, hearReview, progressFor } from "./progress-note";
 import { clearSilence, closeFlag, closeNoRecord, closeSilence, ensureFlags, flagsLine, KIND_WORDS, fromTeam, hasRecord, isRecordComment, mayCloseFlag, openFlags, parseCloseCommand, raiseFlag, raiseSilence } from "./task-flags";
 import { dispatcherFingerprint, failedBuilds, savedStarts, watcher } from "./wake-on-change";
+import { Tracker } from "./dispatch-id"; // runway 144
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
 import { mayPost, parseRoomPost, renderRoom, ROOM_TITLE, roomTarget, type RoomComment, type RoomMember, type RoomMessage } from "./room";
 import { dailyRuns, starter, startAntigravity } from "./antigravity";
@@ -104,7 +107,8 @@ import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId,
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 import { engineOf, extractPatch, refusePatch } from "./patch";
 import { PLANTED_LINE, plantedLine, plantedOrders } from "./planted";
-import { HOLD_BUTTONS, decideByVote, gateOutside, getHold, heldNotice, holdStatusLine, noAdmins } from "./hold";
+import { bridgeView, cardItems, collect, holdItems, merge as mergeQueue, myListText, pullItems, questionItems, signInItems, type QueueSource } from "./review-queue";
+import { HOLD_BUTTONS, decideByVote, gateOutside, getHold, listHolds, heldNotice, holdStatusLine, noAdmins } from "./hold";
 import { saveAndCheck, sameMeaning, sayResult } from "./read-back";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet, ROUNDUP_HOUR, roundup } from "./later";
 import { costsOf, qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
@@ -116,6 +120,8 @@ import { failedCheck, parseTrustCommand, trustCommand, trustLadder, trustRows, t
 import { answeredText, fixComment, strayed, lookFirst, notesProblem, type FixNote } from "./fix";
 import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
 import { silenceLine, silenceWatch } from "./silence";
+import { tideReport, type Fact, type TideReport } from "./tide";
+import { readTeam, recordLine, recordNight, type RecordIO } from "./room-record";
 import { ensureHealth, KEEP_MS as HEALTH_KEEP_MS, lookDue, ROLLBACK_PATH, ROWS_MAX, verdict, type Hit } from "./health";
 import { logFor, noteOf, recordPullFiles, recordRun } from "./work-log";
 import { pullReceiptText, receiptDue } from "./receipt";
@@ -130,6 +136,7 @@ import {
   stoppedAtClaims, stoppedAtPlan, stoppedAtTaggedTasks, taggedSnapshotFromRound,
   type EngineId, type Lane as AutopilotLane, type MergedPlan, type PlanningRound,
 } from "./sprint-autopilot";
+import { NotebookDesk, pickNotes } from "./notebook-fallback";
 import { onGreen as crossCheckGreen, sweep as crossCheckSweep, type CrossIO } from "./cross-check";
 import { readWaiting, ringOnce, waitingReply, type WaitRead } from "./ticket-graph";
 import { firstAnswers, planningAskStep, seatsFrom, type AskIO, type AskState } from "./planning-ask";
@@ -2094,11 +2101,13 @@ export class IntakeBrain extends DurableObject<Env> {
         }
         if (verdict.note) log.push(`admitted ${itemId}: ${verdict.note}`);
       }
+      const start = await this.tracker().save(`build:${repo}:${itemId}`, String(builder), { repo, title: String(spec.title), item: itemId, private: !!row.origin_space }); // 144: on record before it is sent
       const filed = before ? { value: before, repeated: true } : await once<FiledIssue>(this.ctx.storage.sql, { key: `issue:${repo}:${itemId}`, kind: "build issue", target: repo, who: approver }, () => this.gh("POST", `/repos/${repo}/issues`, payload).catch((err) => {
         if (!String(err).includes("422")) throw err;
         return this.gh("POST", `/repos/${repo}/issues`, { title: payload.title, body: payload.body }); // labels refused: file it bare
       }) as Promise<FiledIssue>, find, (i) => `#${i.number}`);
       const issue = filed.value, existing = filed.repeated;
+      await this.tracker().sent(start, issue.number, issue.html_url);
       this.ctx.storage.sql.exec("UPDATE items SET status = 'promoted', issue = ?, issue_repo = ? WHERE id = ?", issue.number, repo, itemId);
       await this.ctx.storage.delete([`admit:${itemId}`, `risk:${itemId}`]);
       if (api && !existing) await this.ctx.storage.put(`apispend:${isoWeek()}`, (Number(await this.ctx.storage.get(`apispend:${isoWeek()}`)) || 0) + effortUsd(String(spec.effort)));
@@ -2922,6 +2931,7 @@ export class IntakeBrain extends DurableObject<Env> {
       try { lane = String((JSON.parse(String(item.spec ?? "{}")) as { lane?: string }).lane ?? "engine"); } catch { /* no spec yet */ }
       const r = recordMiss(sql, { key, repo, ref, kind, agent, reason, lane, space: item.origin_space ? String(item.origin_space) : null, itemId: String(item.id) });
       if (r === "ask" && claimAsk(sql, key) && item.space_id && item.root_id) await this.say(String(item.space_id), String(item.root_id), `📒 ${ASK_TEXT} · ID \`${shortId(String(item.id))}\``);
+      if (r === "added") await this.ruleStep(); // runway 127: a line seen twice is proposed once
     } catch (err) { console.error(JSON.stringify({ msg: "miss log failed", error: String(err).slice(0, 200) })); }
   }
 
@@ -2996,7 +3006,7 @@ export class IntakeBrain extends DurableObject<Env> {
   /** "@LLD Agent check back <when>: <note>", "follow-ups" and "cancel follow-up <n>" (runway 105). */
   async followupCommand(kind: "check" | "list" | "cancel", text: string, spaceId: string, rootId: string, who: { id: string; name: string; agent: boolean; admin: boolean }): Promise<string> {
     const f = followupsApi;
-    return f.followupCommand({ sql: this.ctx.storage.sql, paused: () => this.paused(), seen: async () => false, post: async () => {}, alert: async () => null, isPrivate: (id) => this.isPrivateSpace(id) }, kind, text, spaceId, rootId, who);
+    return f.followupCommand({ sql: this.ctx.storage.sql, paused: async () => !!(await this.paused()), seen: async () => false, post: async () => {}, alert: async () => null, isPrivate: (id) => this.isPrivateSpace(id) }, kind, text, spaceId, rootId, who);
   }
 
   /** Every five minutes: post the follow-ups whose time has come, each once, into its own thread (runway 105). */
@@ -3004,7 +3014,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const f = followupsApi;
     await f.deliverFollowups({
       sql: this.ctx.storage.sql,
-      paused: () => this.paused(),
+      paused: async () => !!(await this.paused()),
       seen: async (spaceId, rootId, body) => ((await this.harbor("GET", `/v1/spaces/${spaceId}/threads/${rootId}?limit=200`)) as { messages?: Msg[] }).messages?.some((m) => m.body === body) ?? false,
       post: async (spaceId, rootId, body) => { await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: rootId, body, actingMode: "direct" }); },
       alert: (a) => this.alert(a),
@@ -3136,9 +3146,11 @@ export class IntakeBrain extends DurableObject<Env> {
       sprints: { line: await this.sprintsLine(), source: "Nexus Sprints (knowledge-mcp)" },
       github,
       decide, building, pulls, builds,
+      waiting: await this.reviewList().then(bridgeView).catch(() => null), // runway 181: one list; null = could not read, never "nothing"
       ...(await this.hubLines()),
       seats: await this.seatReport(),
       loopStopped,
+      tide: await this.tidePart(),
       flags: openFlags(this.ctx.storage.sql).map((t) => ({ repo: t.repo, issue: t.number, title: t.private ? null : t.title, kinds: t.kinds, since: t.since })),
     };
     this.bridgeCache = { at: Date.now(), data };
@@ -3294,8 +3306,10 @@ export class IntakeBrain extends DurableObject<Env> {
       const got = await this.recentPulls(3), rows = got && (got.flatMap(([, r]) => r) as PullRow[]);
       // Sunday evening in Texas is already Monday, a new week, in UTC: the spend is the week that just ended.
       const s = this.ctx.storage.sql.exec("SELECT COALESCE(SUM(usd), 0) AS usd, COALESCE(SUM(calls), 0) AS calls FROM spend WHERE week = ?", isoWeek(new Date(Date.now() - 86_400_000))).toArray()[0], spent = { usd: Number(s?.usd ?? 0), calls: Number(s?.calls ?? 0) };
-      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: weekMessage(this.quality(rows, 7), this.quality(rows, 7, 7), spent) + (await this.manualWeek()) + this.watchWeek(), actingMode: "direct" }).catch((err) => this.maybeSaid(key, week, err));
+      const rm = await this.rulesMonth(); // runway 127: once a month, the rules nobody needs
+      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: weekMessage(this.quality(rows, 7), this.quality(rows, 7, 7), spent) + (await this.manualWeek()) + this.watchWeek() + rm.text, actingMode: "direct" }).catch((err) => this.maybeSaid(key, week, err));
       await this.ctx.storage.put(key, week);
+      await rm.done();
       log.push("weekly: posted the week in numbers");
     } finally { this.proposing.delete("n" + week); }
     if (proposal) await this.weekProposal(week, log);
@@ -3438,6 +3452,7 @@ export class IntakeBrain extends DurableObject<Env> {
       await this.hubLine(),
       await this.wakeLine(),
       await this.roomLine(),
+      recordLine(await this.ctx.storage.get("roomrec:last").catch(() => "unreadable"), this.env),
       await this.approvedSprintsLine(),
       autopilotStatusLine(
         (await this.ctx.storage.get<PlanningRound>("autopilot:round")) ?? null,
@@ -3447,6 +3462,7 @@ export class IntakeBrain extends DurableObject<Env> {
       await this.sprintsLine(),
       await this.breakerLine(),
       await watchLine(this.ctx.storage).catch(() => "Seat watch: could not read the log."),
+      await hookLine(this.ctx.storage).catch(() => "Tool hooks: could not read the log."),
       await this.loopLine(),
       ruleStatusLine([...(await this.ctx.storage.list({ prefix: RULES_KEY })).values()] as never[]),
     ].filter(Boolean).join("\n");
@@ -3716,6 +3732,7 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.deliverFollowups(now); // runway 105: dated follow-ups
     await this.unplannedDaily(now); // runway 135 part 2: never throws
     await this.sendAsks(now); // runway 156: set-time questions; never throws
+    await this.nbDesk().tick(); // runway 45: late notebook answers, the probe; never throws
     const subs = await this.pushSubs();
     for (const [m, titles] of due) await this.pushTo(backAlert(titles, home), subs.filter((s) => s.memberId === m)).catch(() => null);
     await this.eveningRoundup(home, now).catch((err) => console.error(JSON.stringify({ msg: "round-up failed", error: String(err).slice(0, 200) })));
@@ -4186,6 +4203,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const repo = String(payload.repository?.full_name ?? "");
     if (event === "issue_comment" && this.roomOn() && repo.toLowerCase() === this.env.ROOM_GH_REPO!.toLowerCase()) await this.roomRead().catch((err) => this.roomFailed(err));
     if (!this.buildRepos().includes(repo)) return "other repo";
+    await this.tracker().hook(event, repo, payload); // 144: never throws
 
     // T13: Harbor's alarm can sleep for a day, but the dispatcher's run ends here twice an hour, so the stall check rides on that.
     if (event === "workflow_run") await this.stallSweep().catch((err) => console.error(JSON.stringify({ msg: "stall sweep failed", error: String(err).slice(0, 200) })));
@@ -4323,6 +4341,7 @@ export class IntakeBrain extends DurableObject<Env> {
    */
   async watch(): Promise<void> {
     await this.silenceCheck().catch(() => {}); // runway 185: it never stops the rest of the watch
+    await recordNight(this.roomRecordIO(), Date.now()).catch(() => {}); // runway 68: the nightly copy; never throws, never stops the watch
     if (!this.env.INTAKE_GH_TOKEN || (await this.paused())) return;
     for (const u of unsettled(this.ctx.storage.sql).filter((x) => !x.told)) { // 39: said once, by a person settled
       this.ctx.storage.sql.exec("UPDATE effects SET told = 1 WHERE key = ?", u.key);
@@ -4417,10 +4436,27 @@ export class IntakeBrain extends DurableObject<Env> {
   }
   private guarding = new Set<string>();
 
+  /** Runway 144 (src/dispatch-id.ts): one number per start. Everything it calls out to is passed in here. */
+  private tracker(): Tracker {
+    const row = (repo: string, issue: number) => this.ctx.storage.sql.exec("SELECT * FROM items WHERE issue = ? AND issue_repo = ?", issue, repo).toArray()[0];
+    return new Tracker({
+      store: this.ctx.storage, gh: (m, path) => this.gh(m, path), alert: (a) => this.alert(a), now: () => Date.now(), random: () => Math.random(), paused: async () => !!(await this.paused()),
+      say: async (repo, issue, text) => { const r = row(repo, issue); if (r?.space_id && r.root_id) await this.say(String(r.space_id), String(r.root_id), `${text} · ID \`${shortId(String(r.id))}\``); },
+      isPrivate: (repo, issue, item) => !!(item ? this.ctx.storage.sql.exec("SELECT origin_space FROM items WHERE id = ?", item).toArray()[0]?.origin_space : issue ? row(repo, issue)?.origin_space : false),
+      filed: async (repo, item) => {
+        const r = this.ctx.storage.sql.exec("SELECT issue, issue_repo FROM items WHERE id = ?", item).toArray()[0];
+        if (r?.issue) return { number: Number(r.issue), url: `https://github.com/${String(r.issue_repo ?? repo)}/issues/${Number(r.issue)}` };
+        const f = await this.findIssue(repo, `harbor-item:${item}`); // throws when GitHub can't be read
+        return f ? { number: f.number, url: f.html_url } : null;
+      },
+    });
+  }
+
   /** T13 (src/stall.ts): a `building` issue with no news and no open pull request raises one alert per stall, in every build repo. */
   private async stallSweep(): Promise<void> {
     if ((await this.paused()) || Date.now() - ((await this.ctx.storage.get<number>("stall:last")) ?? 0) < SWEEP_EVERY_MS) return;
     await this.ctx.storage.put("stall:last", Date.now());
+    await this.tracker().sweep(); // 144: a hung build rings once, under the stall alert's own key
     for (const repo of this.buildRepos()) {
       // A list that can't be read is not an empty list: skip the repo rather than alert on a guess.
       const issues = (await this.gh("GET", `/repos/${repo}/issues?state=open&labels=building&per_page=50`).catch(() => null)) as Array<Record<string, any>> | null;
@@ -5048,6 +5084,7 @@ export class IntakeBrain extends DurableObject<Env> {
   private async notebookAddCards(done: { c: Candidate; card: Card; score: Score }[], log: string[]): Promise<void> {
     const keep = done.filter((d) => d.score.priority !== "skip");
     if (!keep.length) return;
+    if (await this.nbDesk().hold(keep.map((d) => ({ title: d.card.proposal_title || d.card.title, link: d.c.url, date: Date.now(), summary: d.card.summary, private: !!d.c.privateSpace }))).catch(() => false)) return void log.push("notebook down: sources wait in the feed list");
     const items: Record<string, string>[] = keep.filter((d) => /^https?:\/\//.test(d.c.url)).map((d) => ({ url: d.c.url }));
     items.push({
       title: `Harbor intake ${localDay()} — ${keep.length} card(s)`,
@@ -5060,13 +5097,13 @@ export class IntakeBrain extends DurableObject<Env> {
   async askNotebook(question: string, spaceId: string, rootId: string, who: string): Promise<string> {
     if (!question.trim()) return "Ask what? Put the question after the mention, e.g. `@LLD Agent ask the notebook: what did we learn about durable agents?`";
     if (!this.notebookOn()) return "📚 The notebook bridge isn't on yet (NOTEBOOK_BRIDGE=on plus the Harbor account login; see docs/notebook-bridge.md).";
-    await this.notebook("ask", { question: question.slice(0, 2000), who, reply: { spaceId, rootId } });
-    return `📚 Asking the **${this.env.NOTEBOOK_TITLE || "Harbor"}** notebook… the answer lands here in about a minute.`;
+    return this.nbDesk().ask(question, spaceId, rootId, who);
   }
 
   /** "🎧 Audio overview": made in the notebook; the thread hears when it's ready. */
   async notebookAudio(instructions: string, spaceId: string, rootId: string): Promise<string> {
     if (!this.notebookOn()) return "🎧 The notebook bridge isn't on yet (see docs/notebook-bridge.md).";
+    if (await this.nbDesk().isDown()) return "🎧 The notebook is down, so there is no audio overview right now. Questions are answered from the document.";
     await this.notebook("audio", { instructions: instructions.slice(0, 500), reply: { spaceId, rootId } });
     return "🎧 Making an Audio Overview of the notebook. It takes a few minutes; I'll say here when it's ready.";
   }
@@ -5080,7 +5117,9 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /** The bridge's report. Failures always show; a login failure also says how to fix it (once a day). */
   private async onNotebookResult(r: NotebookResult): Promise<void> {
-    const text = r.ok ? String(r.text ?? "") : `⚠️ Notebook bridge (${r.op}) failed: ${String(r.text ?? "").slice(0, 300)}`;
+    const d = await this.nbDesk().result(r).catch(() => ({ post: true, text: undefined as string | undefined })); // history + sorting; never stops the report
+    if (!d.post) return;
+    const text = d.text ?? (r.ok ? String(r.text ?? "") : `⚠️ Notebook bridge (${r.op}) failed: ${String(r.text ?? "").slice(0, 300)}`);
     const fix = r.auth ? "\n\nThe Harbor Google account's login needs refreshing: redo step 3 of docs/notebook-bridge.md. Cards are still saved to knowledge/ in the repo, so nothing is lost." : "";
     if (r.reply?.spaceId && r.reply.rootId) return void (await this.say(r.reply.spaceId, r.reply.rootId, text + fix));
     if (r.ok && r.quiet) return;
@@ -5091,6 +5130,29 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     const space = await this.digestSpace();
     await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: text + fix, actingMode: "direct" }).catch(() => {});
+  }
+
+  /** Runway 45: the notebook's history, fallback and feed list (logic in src/notebook-fallback.ts). */
+  private nbd?: NotebookDesk;
+  private nbDesk(): NotebookDesk {
+    return (this.nbd ??= new NotebookDesk({
+      kv: { get: (k) => this.ctx.storage.get(k), put: (k, v) => this.ctx.storage.put(k, v) },
+      now: () => Date.now(), configured: () => this.notebookOn(), title: this.env.NOTEBOOK_TITLE || "Harbor",
+      dispatch: (op, payload) => this.notebook(op, payload),
+      readNotes: async (question) => {
+        const repo = this.knowledgeRepo(), out: { path: string; text: string }[] & { unread?: number } = [], paths: string[] = [];
+        for (const dir of ["knowledge", "knowledge/sources", "knowledge/specs"]) {
+          const list = (await this.gh("GET", `/repos/${repo}/contents/${dir}`).catch((err) => { if (dir !== "knowledge" && /→ 404\b/.test(String(err))) return []; throw err; })) as { type: string; path: string }[];
+          for (const f of list) if (f.type === "file" && /\.md$/i.test(f.path)) paths.push(f.path);
+        }
+        const take = pickNotes(paths, question, 40);
+        const read = await Promise.all(take.map(async (p) => ({ path: p, text: fromB64(((await this.gh("GET", `/repos/${repo}/contents/${p.split("/").map(encodeURIComponent).join("/")}`)) as { content: string }).content).slice(0, 8000) })));
+        out.push(...read); out.unread = paths.length - take.length;
+        return out;
+      },
+      tell: (spaceId, rootId, text) => this.say(spaceId, rootId, text),
+      team: async (text) => void (await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: text, actingMode: "direct" })),
+    }));
   }
 
   // ── spec writer + spec gate (635A) ─────────────────────────────────────────
@@ -6456,6 +6518,35 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     } catch (err) { console.error(JSON.stringify({ msg: "unplanned check failed", error: String(err).slice(0, 200) })); }
   }
 
+  // ── runway 127, part 2: a mistake seen twice becomes one proposal (src/rule-from-mistake.ts). It only proposes. ──
+  private async agentsMd(repo: string): Promise<AgentsRead> {
+    try { return { state: "read", text: fromB64(((await this.gh("GET", `/repos/${repo || this.repo()}/contents/AGENTS.md`)) as { content: string }).content) }; }
+    catch (err) { return / 404 /.test(String(err)) ? { state: "none" } : { state: "unread" }; } // only "not found" is "none"; anything else is "could not read"
+  }
+  /** Never throws. The shared miss log only (a private Space's line is never read); posts to #team once per proposal. */
+  async ruleStep(): Promise<void> {
+    try {
+      if (!this.env.AGENT_KEY || !this.env.AGENT_ORG || (await this.paused())) return;
+      await ruleStep({
+        sql: this.ctx.storage.sql, read: (r) => this.agentsMd(r), refused: (e) => outcomeOf(e) === "refused",
+        post: async (body) => { await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body, actingMode: "direct" }); },
+      });
+    } catch (err) { console.error(JSON.stringify({ msg: "rule step failed", error: String(err).slice(0, 200) })); }
+  }
+  /** Once a month the Sunday numbers carry the rules list. "" when already given or on any failure (never a 0); `done` stores the month once the message is out. */
+  private async rulesMonth(): Promise<{ text: string; done: () => Promise<void> }> {
+    try {
+      const n = monthlyNote(this.ctx.storage.sql, await this.agentsMd(""), await this.ctx.storage.get<string>("rules:month"), Date.now());
+      return n ? { text: "\n\n" + n.text, done: async () => { await this.ctx.storage.put("rules:month", n.month).catch(() => {}); } } : { text: "", done: async () => {} };
+    } catch { return { text: "", done: async () => {} }; }
+  }
+  /** "@LLD Agent rules [decline <ID>]": open proposals and old rules. Reads, except that a person may turn one down. */
+  async rulesNow(decline: string | null): Promise<string> {
+    try {
+      if (decline !== null) return declineProposal(this.ctx.storage.sql, decline);
+      return rulesReply(this.ctx.storage.sql, await this.agentsMd(""));
+    } catch { return "Could not read the rules. That is not the same as none."; }
+  }
   // ── runway 156: questions asked together (src/ask-batch.ts holds the rules). Each of these never throws. ──
   private askPorts(): AskPorts {
     return {
@@ -6479,6 +6570,12 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   }
   private async hearAskReply(r: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string }): Promise<void> {
     try { await hearAskReply(this.ctx.storage.sql, r, this.askPorts(), Date.now()); } catch { /* a reply is never stopped by this */ }
+  }
+  /** Runway 68: what the nightly copy of #team (src/room-record.ts) needs from Harbor. */
+  private roomRecordIO(): RecordIO {
+    const st = this.ctx.storage;
+    return { id: "room-record", env: this.env, get: (k) => st.get(k), put: async (k, v) => void (await st.put(k, v)), list: (p) => st.list({ prefix: p }),
+      read: async () => readTeam((p) => this.harbor("GET", p), await this.digestSpace(), (n) => this.privateSpaceNames().includes(squash(n))), alert: (a) => this.alert(a) };
   }
   /** Runway 205, part 2: an agent's progress note or review form in a thread (src/progress-note.ts). Keeps it; never replies; never throws. */
   private async hearProgress(r: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string; createdAt?: number }): Promise<void> {
@@ -6523,6 +6620,73 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       const line = weekLine([...rows.values()].flat());
       return line ? "\n" + line : "";
     } catch { return ""; }
+  }
+
+  /** Runway 32: the Bridge's tide part, from what Harbor already holds. Null when it cannot be made; the Bridge never waits on it failing. */
+  private async tidePart(): Promise<TideReport | null> {
+    try {
+      const sql = this.ctx.storage.sql, up = Date.parse(this.env.CF_VERSION_METADATA?.timestamp ?? ""), facts: Fact[] = [], seen = new Set<string>();
+      const pr = (repo: string, n: number, url: string, at: number, title?: string) => {
+        const id = `${repo.toLowerCase()}#${n}`;
+        if (seen.has(id) || !Number.isFinite(at) || at <= 0) return;
+        seen.add(id);
+        facts.push({ id, kind: /\/harbor-edge$/i.test(repo) && Number.isFinite(up) && at <= up ? "live" : "merged", at, proof: url, title: title || `Pull request #${n} in ${repo.split("/")[1] ?? repo}` });
+      };
+      // Harbor's own deploy time says what is live here and nothing about other repos. Titles first: the pull records hold none.
+      for (const [repo, list] of Object.entries(this.ghSnapshot.merges)) for (const m of list) pr(repo, m.pr, m.url, m.at, m.title);
+      for (const r of sql.exec("SELECT repo, pr, url, updated_at FROM pulls WHERE state = 'merged' AND updated_at > ? ORDER BY updated_at DESC LIMIT 300", Date.now() - 60 * 86_400_000).toArray()) pr(String(r.repo), Number(r.pr), String(r.url), Number(r.updated_at));
+      for (const r of sql.exec("SELECT repo, pr, at FROM fixes WHERE told = 1").toArray()) if (seen.has(`${String(r.repo).toLowerCase()}#${r.pr}`) && /^[\w.-]+\/[\w.-]+$/.test(String(r.repo))) facts.push({ id: `fix:${r.repo}#${r.pr}`, kind: "fixed", at: Number(r.at), proof: `https://github.com/${r.repo}/pull/${r.pr}`, title: `Fix on pull request #${r.pr}` });
+      // The sprint list is read only when it is already held and fresh: this part never makes a call to GitHub. Otherwise voyages are "not known" (null).
+      let sprints: unknown = null;
+      if (this.sprintFile && Date.now() - this.sprintFile.at < SPRINT_LIST_TTL) {
+        const { states, src } = await this.sprintStates(), known = src.pulls !== null && Object.keys(src.live ?? {}).length > 0, names = new Map(src.list.groups);
+        sprints = src.list.sprints.filter((s) => s.status !== "skip" && states[s.id] !== "skip").map((s) => ({ id: s.id, goal: names.get(s.group) ?? s.group, name: s.title, live: known ? states[s.id] === "done" : undefined }));
+      }
+      return tideReport({ facts, sprints, now: Date.now() });
+    } catch { return null; }
+  }
+
+  /** Runway 133 part 2: one record (tool, rule, outcome, time; never a value) of a tool call Harbor made. Never throws: the call it sits beside goes on. */
+  async toolHookRecord(rec: HookRecord): Promise<boolean> {
+    try { await addHookRecord(this.ctx.storage, rec); return true; } catch { return false; }
+  }
+  // ── runway 181, part 2: one list of what waits for a person. Reads what Harbor already has; never throws. ──
+  private async reviewSources(): Promise<QueueSource[]> {
+    const sql = this.ctx.storage.sql, q = (t: string, ...a: unknown[]) => sql.exec(t, ...a).toArray();
+    const org = this.env.AGENT_ORG ?? "", priv = new Set(q("SELECT id FROM items WHERE origin_space IS NOT NULL").map((r) => trackerId(String(r.id))));
+    const rows = (status: string, kind: string) => q("SELECT id, title, card, space_id, root_id, created_at FROM items WHERE status = ? ORDER BY created_at LIMIT 200", status).map((r) => ({
+      kind, id: trackerId(String(r.id)), since: Number(r.created_at) || null, link: r.space_id && r.root_id ? `/${org}/s/${r.space_id}/t/${r.root_id}` : null,
+      title: (JSON.parse(String(r.card ?? "{}")) as { proposal_title?: string }).proposal_title || String(r.title ?? ""),
+    }));
+    const gh = Object.entries(this.ghSnapshot.access);
+    return collect({
+      cards: () => cardItems(rows("posted", "card"), (r) => priv.has(String(r.id))),
+      specs: () => cardItems(rows("spec", "spec"), (r) => priv.has(String(r.id))),
+      "pull requests": () => {
+        const blind = gh.filter(([, a]) => a && !a.ok).map(([repo]) => repo.split("/")[1]);
+        if (blind.length) throw new Error(`GitHub unreadable: ${blind.join(", ")}`);
+        return pullItems(q("SELECT repo, pr, url, state, checks, updated_at FROM pulls WHERE state = 'open'"));
+      },
+      "held messages": () => (q("SELECT 1 AS n FROM sqlite_master WHERE name = 'held_messages'").length ? holdItems(listHolds(sql)) : null),
+      "questions from agents": () => questionItems(q("SELECT id, title, issue, issue_repo, origin_space, build FROM items WHERE status = 'promoted' AND build LIKE '%blocked%'").flatMap((r) => {
+        try { const b = JSON.parse(String(r.build)) as { state?: string; question?: string | null; at?: string }; return b.state === "blocked" ? [{ id: trackerId(String(r.id)), title: r.title, issue: r.issue ? `https://github.com/${String(r.issue_repo ?? this.repo())}/issues/${r.issue}` : null, blocked: { private: !!r.origin_space, question: b.question ? clipQuestion(b.question) : null, at: b.at } }] : []; } catch { return []; }
+      })),
+      "sign-ins": async () => {
+        const last = await this.ctx.storage.get<{ ok: boolean; what: string }>("sprints:last"), ran: string[] = [];
+        if (gh.some(([, a]) => a && !a.ok && /\b401\b|bad credentials|expired/i.test(a.error ?? ""))) ran.push("GitHub");
+        if (last && !last.ok && (await this.ctx.storage.get("sprints:tokens")) && /\b401\b|invalid_grant|unauthori|expired|refresh/i.test(last.what)) ran.push("Nexus Sprints");
+        return !gh.length && !last ? null : signInItems(ran);
+      },
+    });
+  }
+  /** The merged list. `viewer` null = the shared Bridge: no private item. */
+  private async reviewList(viewer: string | null = null) { return mergeQueue(await this.reviewSources(), Date.now(), viewer); }
+  /** `@LLD Agent my list`: a person's own list (Later respected), or an agent's, with no private item. Never throws. */
+  async myList(asker: { id: string; name: string; agent: boolean }): Promise<string> {
+    try {
+      const later = asker.agent ? {} : (await this.laterOf(asker.id)).later;
+      return myListText(await this.reviewSources(), Date.now(), { name: asker.name, kind: asker.agent ? "agent" : "person", later });
+    } catch { return "Could not read the list. That is not the same as nothing waiting."; }
   }
   /** Runway 182 (watching only): note the model a cheaper rule would have picked. Never awaited, never throws; the call goes on as it was. */
   private watchModel(r: ReturnType<typeof route>, text: string, usd: number | null, priv: boolean): void {
