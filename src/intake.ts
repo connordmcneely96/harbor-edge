@@ -138,6 +138,7 @@ import {
 } from "./sprint-autopilot";
 import { NotebookDesk, pickNotes } from "./notebook-fallback";
 import { onGreen as crossCheckGreen, sweep as crossCheckSweep, type CrossIO } from "./cross-check";
+import { spaceStep, type SpaceReply, type SpaceRequest } from "./space-context";
 import { readWaiting, ringOnce, waitingReply, type WaitRead } from "./ticket-graph";
 import { firstAnswers, planningAskStep, seatsFrom, type AskIO, type AskState } from "./planning-ask";
 import { NO_QUESTION, PRIVATE_BLOCKED_LABEL, claimBlockedAlert, clipQuestion, extractBlockedQuestion, questionKey, readBoardStage, readStageRow, recordStageBlock, recordStageCheck, recordStageMerged, recordStageUnblock } from "./stage-store";
@@ -6696,6 +6697,11 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   private watchWeek(): string {
     const l = cheaperWatchLine(this.ctx.storage.sql, Date.now());
     return l ? "\n" + l : "";
+  }
+  /** Runway 20, part 2: each Space's own notes (src/space-context.ts). Never throws; notes stay in this Durable Object, never GitHub. */
+  async spaceNotes(req: SpaceRequest): Promise<SpaceReply> {
+    const names = this.privateSpaceNames();
+    return spaceStep({ sql: this.ctx.storage.sql, now: Date.now, spaces: async () => ((await this.harbor("GET", "/v1/spaces")) as { spaces: { id: string; name: string; kind: string; members?: unknown; memberIds?: unknown }[] }).spaces.map((s) => { const m = Array.isArray(s.members) ? s.members : s.memberIds; return { id: s.id, name: s.name, private: s.kind === "direct" || names.includes(squash(s.name)), members: Array.isArray(m) ? m.map((x) => (typeof x === "string" ? x : (x as { id?: string; memberId?: string } | null)?.memberId ?? (x as { id?: string } | null)?.id ?? "")).filter(Boolean) : null }; }) }, req);
   }
 }
 const receiptBusy = new Set<string>();
