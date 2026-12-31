@@ -106,7 +106,27 @@ export function addedFrom(files: { filename: string; patch?: string }[]): Record
   for (const f of files) if (typeof f?.patch === "string") out[f.filename] = f.patch.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++")).map((l) => l.slice(1));
   return out;
 }
+/**
+ * setup.sh carries a copy of every src file, so nearly every change touches it. When each changed line in it is also a
+ * changed line of another file here, it is only that copy, and the file itself says nothing. Anything else in it still asks.
+ */
+export function onlyCopies(files: { filename: string; patch?: string }[]): boolean {
+  const lines = (p: string, sign: "+" | "-") => p.split("\n").filter((l) => l.startsWith(sign) && !l.startsWith(sign.repeat(3))).map((l) => l.slice(1));
+  const setup = files.find((f) => f.filename === "setup.sh");
+  if (typeof setup?.patch !== "string") return false; // not shown by GitHub: not known, so it asks
+  const others = files.filter((f) => /^(?:src\/.+|wrangler\.toml|package\.json|tsconfig\.json)$/.test(f.filename));
+  if (others.some((f) => typeof f.patch !== "string")) return false;
+  for (const sign of ["+", "-"] as const) {
+    const left = new Map<string, number>();
+    for (const f of others) for (const l of lines(f.patch!, sign)) left.set(l, (left.get(l) ?? 0) + 1);
+    for (const l of lines(setup.patch, sign)) {
+      if (!l || l === "HARBOR_EOF" || /^cat > src\/[\w./-]+ <<'HARBOR_EOF'$/.test(l) || /^mkdir -p src\/[\w./-]+$/.test(l)) continue;
+      const n = left.get(l) ?? 0; if (!n) return false; left.set(l, n - 1);
+    }
+  }
+  return true;
+}
 /** For a pull request's files. `more` = files GitHub listed but we did not fetch. A throw here is `null` ("could not check"), never "nothing". */
 export function needsOf(files: { filename: string; patch?: string }[], more = 0): Look | null {
-  try { return lookLine(files.map((f) => f.filename), { added: addedFrom(files) }, more); } catch { return null; }
+  try { const own = onlyCopies(files) ? files.filter((f) => f.filename !== "setup.sh") : files; return lookLine(own.map((f) => f.filename), { added: addedFrom(own) }, more); } catch { return null; }
 }

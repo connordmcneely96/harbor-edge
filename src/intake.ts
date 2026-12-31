@@ -3884,11 +3884,15 @@ export class IntakeBrain extends DurableObject<Env> {
   }
 
   /** Runway 153, part 2: must a person look at this pull request? Words for chat; never throws. */
-  async mustLook(pr: number, repo = this.repo()): Promise<string> {
+  async mustLook(pr: number, named?: string): Promise<string> {
     try {
-      if (!this.buildRepos().includes(repo)) return "Harbor only reads pull requests in its own build repos.";
+      // The same number exists in more than one repo, so it is never guessed.
+      const seen = [...new Set(this.ctx.storage.sql.exec("SELECT repo FROM pulls WHERE pr = ?", pr).toArray().map((r) => String(r.repo)))].filter((r) => this.buildRepos().includes(r));
+      const repo = named ? this.matchRepo(named) : seen.length === 1 ? seen[0]! : null;
+      if (!repo) return named ? "Harbor only reads pull requests in its own build repos. `@LLD Agent repos` lists them." : `#${pr} is in more than one repo, or none I know. Say which: \`must I look at harbor-edge#${pr}\`.`;
       const files = (await this.gh("GET", `/repos/${repo}/pulls/${pr}/files?per_page=100`)) as PullFile[];
-      const p = (await this.gh("GET", `/repos/${repo}/pulls/${pr}`)) as { changed_files?: number };
+      const p = (await this.gh("GET", `/repos/${repo}/pulls/${pr}`)) as { changed_files?: number; base?: { repo?: { private?: boolean } } };
+      if (p.base?.repo?.private !== false) return `#${pr} is in a private repo, so its file names stay out of the thread. Open it in Harbor.`;
       const n = needsOf(files, typeof p.changed_files === "number" ? Math.max(0, p.changed_files - files.length) : 0);
       return n ? `#${pr}: ${n.line}. It blocks nothing; a person still merges.` : `I could not check #${pr}. Look on GitHub.`;
     } catch { return `I could not read #${pr}, so I can't say. Look on GitHub.`; }

@@ -6694,10 +6694,11 @@ export function quizIntent(body: string, selfName = ""): ReturnType<typeof quizC
   return quizCommand(withoutSelf(body, selfName));
 }
 
-/** Runway 153, part 2: "must I look at #12". Kept apart from repoCommand's type. */
-export function lookIntent(body: string, selfName = ""): { pr: number } | null {
-  const m = /^(?:must|do|should) (?:i|we) (?:look at|check|read|review) (?:pr |pull request |pull |#)\s*#?(\d{1,7})[?.! ]*$/i.exec(withoutSelf(body, selfName));
-  return m ? { pr: Number(m[1]) } : null;
+/** Runway 153, part 2: "must I look at #12", "must I look at harbor-edge#12", "… #12 in harbor-edge". Kept apart from repoCommand's type. */
+export function lookIntent(body: string, selfName = ""): { pr: number; repo?: string } | null {
+  const m = /^(?:must|do|should) (?:i|we) (?:look at|check|read|review) (?:(?:pr |pull request |pull )?([\w.-]+(?:\/[\w.-]+)?)?#|(?:pr |pull request |pull ))\s*(\d{1,7})(?: in ([\w./-]+?))?[?.! ]*$/i.exec(withoutSelf(body, selfName));
+  const repo = m?.[1] ?? m?.[3];
+  return m ? { pr: Number(m[2]), ...(repo ? { repo } : {}) } : null;
 }
 
 /** Commands that decide something. Agents may ask, read and draft; only a person approves, skips, picks a repo or starts work. */
@@ -7052,7 +7053,7 @@ export class AgentBrain extends DurableObject<Env> {
       }
       const lk = lookIntent(inv.trigger.body, selfName);
       if (lk) {
-        await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body: await intake.mustLook(lk.pr), actingMode: "direct" });
+        await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body: await intake.mustLook(lk.pr, lk.repo), actingMode: "direct" });
         return void (await this.report(inv.id, { state: "done" }));
       }
       const rc = repoCommand(inv.trigger.body, selfName);
@@ -12727,11 +12728,15 @@ export class IntakeBrain extends DurableObject<Env> {
   }
 
   /** Runway 153, part 2: must a person look at this pull request? Words for chat; never throws. */
-  async mustLook(pr: number, repo = this.repo()): Promise<string> {
+  async mustLook(pr: number, named?: string): Promise<string> {
     try {
-      if (!this.buildRepos().includes(repo)) return "Harbor only reads pull requests in its own build repos.";
+      // The same number exists in more than one repo, so it is never guessed.
+      const seen = [...new Set(this.ctx.storage.sql.exec("SELECT repo FROM pulls WHERE pr = ?", pr).toArray().map((r) => String(r.repo)))].filter((r) => this.buildRepos().includes(r));
+      const repo = named ? this.matchRepo(named) : seen.length === 1 ? seen[0]! : null;
+      if (!repo) return named ? "Harbor only reads pull requests in its own build repos. `@LLD Agent repos` lists them." : `#${pr} is in more than one repo, or none I know. Say which: \`must I look at harbor-edge#${pr}\`.`;
       const files = (await this.gh("GET", `/repos/${repo}/pulls/${pr}/files?per_page=100`)) as PullFile[];
-      const p = (await this.gh("GET", `/repos/${repo}/pulls/${pr}`)) as { changed_files?: number };
+      const p = (await this.gh("GET", `/repos/${repo}/pulls/${pr}`)) as { changed_files?: number; base?: { repo?: { private?: boolean } } };
+      if (p.base?.repo?.private !== false) return `#${pr} is in a private repo, so its file names stay out of the thread. Open it in Harbor.`;
       const n = needsOf(files, typeof p.changed_files === "number" ? Math.max(0, p.changed_files - files.length) : 0);
       return n ? `#${pr}: ${n.line}. It blocks nothing; a person still merges.` : `I could not check #${pr}. Look on GitHub.`;
     } catch { return `I could not read #${pr}, so I can't say. Look on GitHub.`; }
@@ -42389,9 +42394,29 @@ export function addedFrom(files: { filename: string; patch?: string }[]): Record
   for (const f of files) if (typeof f?.patch === "string") out[f.filename] = f.patch.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++")).map((l) => l.slice(1));
   return out;
 }
+/**
+ * setup.sh carries a copy of every src file, so nearly every change touches it. When each changed line in it is also a
+ * changed line of another file here, it is only that copy, and the file itself says nothing. Anything else in it still asks.
+ */
+export function onlyCopies(files: { filename: string; patch?: string }[]): boolean {
+  const lines = (p: string, sign: "+" | "-") => p.split("\n").filter((l) => l.startsWith(sign) && !l.startsWith(sign.repeat(3))).map((l) => l.slice(1));
+  const setup = files.find((f) => f.filename === "setup.sh");
+  if (typeof setup?.patch !== "string") return false; // not shown by GitHub: not known, so it asks
+  const others = files.filter((f) => /^(?:src\/.+|wrangler\.toml|package\.json|tsconfig\.json)$/.test(f.filename));
+  if (others.some((f) => typeof f.patch !== "string")) return false;
+  for (const sign of ["+", "-"] as const) {
+    const left = new Map<string, number>();
+    for (const f of others) for (const l of lines(f.patch!, sign)) left.set(l, (left.get(l) ?? 0) + 1);
+    for (const l of lines(setup.patch, sign)) {
+      if (!l || l === "HARBOR_EOF" || /^cat > src\/[\w./-]+ <<'HARBOR_EOF'$/.test(l) || /^mkdir -p src\/[\w./-]+$/.test(l)) continue;
+      const n = left.get(l) ?? 0; if (!n) return false; left.set(l, n - 1);
+    }
+  }
+  return true;
+}
 /** For a pull request's files. `more` = files GitHub listed but we did not fetch. A throw here is `null` ("could not check"), never "nothing". */
 export function needsOf(files: { filename: string; patch?: string }[], more = 0): Look | null {
-  try { return lookLine(files.map((f) => f.filename), { added: addedFrom(files) }, more); } catch { return null; }
+  try { const own = onlyCopies(files) ? files.filter((f) => f.filename !== "setup.sh") : files; return lookLine(own.map((f) => f.filename), { added: addedFrom(own) }, more); } catch { return null; }
 }
 HARBOR_EOF
 
