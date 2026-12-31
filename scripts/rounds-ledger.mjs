@@ -139,6 +139,17 @@ function normalizeFeedback(feedback) {
     }));
 }
 
+const num = (n) => (typeof n === 'number' && Number.isFinite(n) ? n : null);
+
+/** Our raw score next to the person's own estimate. Both are kept; a missing or bad number stays null, never 0. */
+function normalizeCorrection(c) {
+  if (!c || typeof c !== 'object') return null;
+  const raw = num(c.raw);
+  const estimate = num(c.estimate);
+  if (raw === null && estimate === null) return null;
+  return { raw, estimate, corrected: num(c.corrected) ?? estimate };
+}
+
 /**
  * Append a new round to the bottom of the ledger without rewriting old rounds.
  * Refuses to overwrite a damaged ledger.
@@ -165,6 +176,8 @@ export function addRound(text, round, now = null) {
     checkerScores: Array.isArray(round?.checkerScores) ? round.checkerScores : [],
     measurements: normalizeMeasurements(round?.measurements),
     notChecked: Array.isArray(round?.notChecked) ? round.notChecked.map(String) : [],
+    decisions: Array.isArray(round?.decisions) ? round.decisions.map((d) => String(d).replace(/\s*[\r\n\u2028\u2029]+\s*/g, ' ').trim()).filter(Boolean) : [],
+    correction: normalizeCorrection(round?.correction),
     next: String(round?.next ?? ''),
     feedback: normalizeFeedback(round?.feedback),
   };
@@ -269,6 +282,9 @@ export function brief(text) {
   const latest = parsed.rounds[parsed.rounds.length - 1];
   lines.push(`Latest round #${latest.round}: ${one(latest.workedOn)}`);
   if (latest.notChecked?.length) lines.push(`Not checked: ${one(latest.notChecked.join('; '))}`);
+  const c = latest.correction;
+  if (c) lines.push(`Correction: ours ${c.raw ?? 'not on record'}, person's estimate ${c.estimate ?? 'not on record'}, corrected ${c.corrected ?? 'not on record'}`);
+  if (Array.isArray(latest.decisions) && latest.decisions.length) lines.push(`Decided without asking (${latest.decisions.length}): ${one(latest.decisions.join('; '))}`);
   if (latest.next) lines.push(`Next: ${one(latest.next)}`);
 
   // Notes from a person come first, but never push out where the job stands.

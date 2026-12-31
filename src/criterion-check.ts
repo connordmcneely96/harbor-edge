@@ -161,7 +161,8 @@ function hasConcreteProof(proof: string | null): boolean {
   if (!trimmed) return false;
   // File and line, command+result/exit, or picture reference.
   if (/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+:\d+/.test(trimmed)) return true;
-  if (/(?:exit(?:\s*code)?\s*=?\s*\d+|stdout|stderr|ran\s+`?[^`]+`?)/i.test(trimmed)) return true;
+  // "ran out of time" is not proof: a command in backticks, an exit code, or a labelled output is.
+  if (/(?:\bexit(?:\s*code)?\s*=?\s*\d+|\b(?:stdout|stderr)\s*[:=]|\bran\s+`[^`]+`)/i.test(trimmed)) return true;
   if (/\.(?:png|jpg|jpeg|webp|gif|svg)\b/i.test(trimmed)) return true;
   if (/^picture\s*:/i.test(trimmed)) return true;
   return false;
@@ -265,6 +266,32 @@ export function readVerdicts(
   return { status, verdicts, droppedUnknown: droppedIds.length, droppedIds };
 }
 
+const STATUS_RANK: Record<ReadVerdictsStatus, number> = { read: 0, nothing_found: 1, could_not_read: 2, not_on_record: 3 };
+
+/**
+ * Several answers from the checker for the same points. Per point the worst real answer wins, so a later answer
+ * never turns a fail into a pass. An answer that did not mention a point does not undo one that did.
+ */
+export function mergeVerdicts(list: ReadVerdictsResult[] | null | undefined): ReadVerdictsResult {
+  const all = Array.isArray(list) ? list.filter((x) => !!x && Array.isArray(x.verdicts)) : [];
+  if (!all.length) return { status: "could_not_read", verdicts: [], droppedUnknown: 0, droppedIds: [] };
+  const status = all.map((x) => x.status).sort((a, b) => STATUS_RANK[a] - STATUS_RANK[b])[0]!;
+  const order: string[] = [];
+  const by = new Map<string, Verdict[]>();
+  for (const x of all) for (const v of x.verdicts) {
+    if (!by.has(v.id)) { by.set(v.id, []); order.push(v.id); }
+    by.get(v.id)!.push(v);
+  }
+  const verdicts = order.map((id) => {
+    const vs = by.get(id)!;
+    const said = vs.filter((v) => v.note !== "no answer given");
+    const pool = said.length ? said : vs;
+    return pool.reduce((a, b) => (WORST.indexOf(b.status) < WORST.indexOf(a.status) ? b : a));
+  });
+  const droppedIds = all.flatMap((x) => x.droppedIds ?? []);
+  return { status, verdicts, droppedUnknown: droppedIds.length, droppedIds };
+}
+
 export type OverallStatus = "pass" | "needs work" | "look again";
 
 export interface OverallResult {
@@ -289,6 +316,7 @@ export function overall(verdicts: Verdict[], options: OverallOptions = {}): Over
     return { status: "needs work", reason: "no verdicts on record", counts };
   }
   for (const v of verdicts) {
+    if (!v || typeof v !== "object") { counts.UNTESTED += 1; continue; }
     if (v.status === "PASS" && hasConcreteProof(v.proof)) counts.PASS += 1;
     else if (v.status === "FAIL") counts.FAIL += 1;
     else if (v.status === "SOMETIMES_FAILS") counts.SOMETIMES_FAILS += 1;
@@ -329,7 +357,8 @@ export function phoneText(result: { overall?: OverallResult; verdicts: Verdict[]
   if (summary.counts.PASS > 0 && lines.length < MAX_PHONE_LINES) {
     lines.push(`PASS: ${summary.counts.PASS}`);
   }
-  for (const [i, l] of lines.entries()) { const one = l.replace(/[\p{C}\p{Z}]+/gu, " ").trim(); lines[i] = one.length > 160 ? `${one.slice(0, 159)}…` : one; }
+  // The checker's words go into a thread: no mention, link markup or tag can come through.
+  for (const [i, l] of lines.entries()) { const one = l.replace(/[\p{C}\p{Z}]+/gu, " ").replace(/[@<>`\[\]]/g, "").trim(); lines[i] = one.length > 160 ? `${one.slice(0, 159)}…` : one; }
   if (lines.length <= MAX_PHONE_LINES) return lines.join("\n");
   const hidden = lines.length - (MAX_PHONE_LINES - 1);
   return [...lines.slice(0, MAX_PHONE_LINES - 1), `... +${hidden} more`].join("\n");

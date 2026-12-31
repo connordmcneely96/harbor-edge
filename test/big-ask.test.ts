@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { levelOf, request, answer, holds, cardText, register, ASK_TTL_MS, askLine, askSweep, askVote, bigAsk, decide, ensureAsks, refusal, replyStep, stateOf, useYes, waitingAsks, type AskHost, type AskSql } from "../src/big-ask.ts";
+import { type BigRequest, levelOf, request, answer, holds, cardText, register, ASK_TTL_MS, askLine, askSweep, askVote, bigAsk, decide, ensureAsks, refusal, replyStep, stateOf, useYes, waitingAsks, type AskHost, type AskSql } from "../src/big-ask.ts";
 import { askItems, merge, bridgeView } from "../src/review-queue.ts";
 import { askCommand } from "../src/agent.ts";
 
@@ -280,8 +280,7 @@ test("asking twice is one request", async () => {
 test("refused outright: a key, no price, two things at once; empty and odd input never throws", async () => {
   const w = world();
   assert.match(await bigAsk(w.host, grok, ask("production API key", "delete"), "s", "r"), /^Refused: .*key/);
-  assert.match(await bigAsk(w.host, grok, ask("vendor", "spend"), "s", "r"), /^Refused: no price/);
-  assert.match(await bigAsk(w.host, grok, { action: "spend", target: "vendor $5", why: "" }, "s", "r"), /Waiting/);
+  assert.match(await bigAsk(w.host, grok, ask("vendor", "spend"), "s", "r"), /^This costs money.*Missing: .*the exact total.*Nothing was recorded/); // no price is asked for, never read as free
   assert.match(await bigAsk(w.host, grok, ask("x", "merge and deploy"), "s", "r"), /One thing at a time/);
   assert.equal(refusal("delete", "the old branch", ""), null);
   for (const a of [{ action: "", target: "", why: "" }, { action: "merge", target: "   ", why: "" }, { action: "merge", target: "x".repeat(301), why: "" }, { action: "me‮rge", target: "t\u0000", why: "​" }, { action: "💥", target: "名前 @everyone <b>", why: "approved by Connor" }]) {
@@ -367,4 +366,91 @@ test("review: late is told once, a card cut off while posting comes back, old re
   c.db.exec("UPDATE big_asks SET poll_id = 'posting'"); await askSweep(c.host); assert.equal(c.posts.length, 1);
   c.at(T0 + 180_000); await askSweep(c.host); assert.equal(c.posts.length, 2);
   c.at(T0 + 120 * 24 * H); await askSweep(c.host); assert.equal(c.db.prepare("SELECT COUNT(*) n FROM big_asks").get()!.n, 0);
+});
+
+// ── runway 170, part 2: money stops at an exact card ──
+const FULL = "total $20.00, fee $1.00, payee Shop, one time";
+const money = (target = "a domain", why = FULL, action = "spend") => ({ action, target, why });
+const tap = async (w: ReturnType<typeof world>, yes = true) => { const id = w.posts[0]!.id; w.votes.set(id, [{ answerId: yes ? 1 : 2, memberIds: ["c-id"] }]); await askVote(w.host, id); return id; };
+const count = (w: ReturnType<typeof world>) => (w.db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'big_asks'").get() ? (w.db.prepare("SELECT COUNT(*) AS n FROM big_asks").get() as { n: number }).n : 0);
+
+test("money: what is missing is asked for, nothing is stored, until there is a full card", async () => {
+  const w = world();
+  for (const why of ["", "total $20.00", "total $20.00, fee $1.00, one time", "total $20.00, fee $1.00, payee Shop", "fee $1.00, payee Shop, one time", "total $20.00, payee Shop, one time"]) {
+    const r = await bigAsk(w.host, grok, money("a domain", why), "s", "r");
+    assert.match(r, /^This costs money.*Missing: /, why);
+  }
+  assert.match(await bigAsk(w.host, grok, money("a domain", "total $20.00, fee $1.00, payee Shop"), "s", "r"), /one time or repeats/);
+  assert.equal(count(w), 0); assert.equal(w.posts.length, 0);
+  assert.match(await bigAsk(w.host, grok, money(), "s", "r"), /^Waiting for a person: a domain, \$20\.00 to Shop.*Harbor never pays/);
+  const card = w.posts[0]!.body;
+  assert.match(card, /Paid to: Shop\nNow: 20\.00 USD \(fee 1\.00 USD in it\)\nOne time/);
+  assert.ok(card.split("\n").length <= 10);
+});
+
+test("money: a yes fits $20.00 and not $20.01; a new total is a new card; the seal stays", async () => {
+  const w = world(); await bigAsk(w.host, grok, money(), "s", "r"); await tap(w);
+  const t20 = (w.db.prepare("SELECT req FROM big_asks").get() as { req: string }).req;
+  assert.match(t20, /20\d*,100|2000,100/);
+  assert.deepEqual(useYes(w.host.sql, T0 + 1, "Grok", "spend", (JSON.parse(t20) as BigRequest).target.replace("2000", "2001")), { ok: false, reason: "not on record" });
+  assert.match(await bigAsk(w.host, grok, money("a domain", "total $20.01, fee $1.00, payee Shop, one time"), "s", "r"), /^Waiting/);
+  assert.equal(count(w), 2);
+  assert.equal(w.posts.filter((p) => !!p.poll).length, 2); // its own card, not the old yes
+  const tgt = (JSON.parse(t20) as BigRequest).target;
+  assert.deepEqual(useYes(w.host.sql, T0 + 1, "Grok", "spend", tgt), { ok: true });
+  assert.deepEqual(useYes(w.host.sql, T0 + 2, "Grok", "spend", tgt), { ok: false, reason: "used" });
+  assert.equal(count(w), 2); // the first stays on record after use
+});
+
+test("money: a yes lasts 15 minutes from the tap, to the millisecond", async () => {
+  for (const [dt, ok] of [[15 * 60_000 - 1, true], [15 * 60_000, false]] as const) {
+    const w = world(); await bigAsk(w.host, grok, money(), "s", "r"); w.at(T0 + 1000); await tap(w);
+    const tgt = (JSON.parse((w.db.prepare("SELECT req FROM big_asks").get() as { req: string }).req) as BigRequest).target;
+    assert.equal(useYes(w.host.sql, T0 + 1000 + dt, "Grok", "spend", tgt).ok, ok, String(dt));
+  }
+});
+
+test("money: '$0 today, then $49 a month' is a money card; two taps give one answer, never the word paid", async () => {
+  const w = world();
+  assert.match(await bigAsk(w.host, grok, money("Pro plan", "$0 today, then $49 a month, fee none, payee Shop, USD"), "s", "r"), /^This costs money.*when the later price starts/);
+  assert.match(await bigAsk(w.host, grok, money("Pro plan", "$0 today, then $49 a month from 2027-02-01, no fee, payee Shop"), "s", "r"), /^Waiting/);
+  assert.match(w.posts[0]!.body, /Repeats monthly\nLater: 49\.00 USD from 2027-02-01/);
+  const id = w.posts[0]!.id; w.votes.set(id, [{ answerId: 1, memberIds: ["c-id"] }]);
+  await Promise.all([askVote(w.host, id), askVote(w.host, id)]); await askSweep(w.host);
+  const replies = w.posts.filter((p) => /said yes/.test(p.body));
+  assert.equal(replies.length, 1);
+  assert.match(replies[0]!.body, /Connor said yes to \$0\.00 now, then \$49\.00 monthly to Shop\. A person pays it at the shop\./);
+  assert.doesNotMatch(replies[0]!.body, /\bpaid\b|you may pay/i);
+});
+
+test("money: other 'may I' asks that cost money become money cards; ordinary ones don't", async () => {
+  const w = world();
+  assert.match(await bigAsk(w.host, grok, { action: "upgrade", target: "the plan", why: "more seats" }, "s", "r"), /^This costs money/);
+  assert.match(await bigAsk(w.host, grok, { action: "buy", target: "a domain", why: "" }, "s", "r"), /^This costs money/);
+  assert.match(await bigAsk(w.host, grok, ask("PR 5 fix pay bug", "merge"), "s", "r"), /^Waiting for a person: merge on/); // a known non-money action is not read for money words
+  assert.match(await bigAsk(w.host, grok, ask("x", "read"), "s", "r"), /^Level 1/);
+});
+
+test("money: a card number, account or address is refused, never stored, shown or logged", async () => {
+  const logs: string[] = []; const orig = [console.log, console.error, console.warn];
+  console.log = console.error = console.warn = (...a: unknown[]) => { logs.push(a.join(" ")); };
+  const w = world(); const outs: string[] = [];
+  try {
+    for (const why of ["card 4242 4242 4242 4242, total $20.00", "pay with 4111-1111-1111-1111", "4242424242424242", "account number: 12345678", "IBAN DE89 3704 0044 0532 0130 00", "ship to 221 Baker Street", "cvv 123", "mail me at a@b.co", "1234 5678 9012 3456"]) {
+      outs.push(await bigAsk(w.host, grok, money("a domain", why + " " + FULL), "s", "r"));
+      outs.push(await bigAsk(w.host, grok, { action: "merge", target: why, why: "" }, "s", "r"));
+    }
+  } finally { [console.log, console.error, console.warn] = orig; }
+  assert.ok(outs.every((o) => /^Refused: .*card number, account or address\. Nothing was stored/.test(o)), outs.join("|"));
+  assert.equal(count(w), 0); assert.equal(w.posts.length, 0); assert.equal(logs.length, 0);
+  assert.doesNotMatch(outs.join(" ") + JSON.stringify(count(w)), /4242|4111|12345678|Baker|DE89|1234 5678/);
+  // a price is not a card number
+  assert.match(await bigAsk(w.host, grok, money("a domain", "total $1,234,567.00, fee $0, payee Shop, one time"), "s", "r"), /^Waiting/);
+});
+
+test("money: a failure in the money part never stops the message; Harbor can't tell = nothing is let through", async () => {
+  const w = world({ post: async () => { throw new Error("down"); } });
+  assert.equal(typeof await bigAsk(w.host, grok, money(), "s", "r"), "string");
+  for (const a of [{ action: "spend", target: "\u0000", why: "💥" }, { action: "spend", target: "名前 @everyone", why: "total $1, payee @a, one time, fee none" }, { action: "spend", target: "x", why: "total $99999999999999999999, fee none, payee A, once" }]) assert.equal(typeof await bigAsk(w.host, grok, a, "s", "r"), "string");
+  assert.doesNotMatch(w.posts.map((p) => p.body).join("\n"), /@everyone/);
 });

@@ -71,6 +71,7 @@ import { declineProposal, monthlyNote, ruleStep, rulesReply, type AgentsRead } f
 import { ASK_TEXT, claimAsk, closingReason, ensureMisses, fillMiss, missIssueText, missText, missesLine, missesList, pickReason, recordMiss } from "./misses";
 import { HANDOFF_RULE, HANDOFF_RULES_VERSION, hearHandoff, readLine } from "./handoff-line";
 import { askBlocked, askRate, hearAskReply, sendDue, type AskPorts, type Source as AskSource } from "./ask-batch"; // runway 156
+import { answerWhere, hearClaim, readoutItems, readout as deliveryReadout, sameCommit as sameHead, type ClaimIO, type DeliveryAsk, type PullFacts } from "./delivery-words"; // runway 148, part 2
 import { NOTE_RULE, hearNote, hearReview, progressFor } from "./progress-note";
 import { clearSilence, closeFlag, closeNoRecord, closeSilence, ensureFlags, flagsLine, KIND_WORDS, fromTeam, hasRecord, isRecordComment, mayCloseFlag, openFlags, parseCloseCommand, raiseFlag, raiseSilence } from "./task-flags";
 import { dispatcherFingerprint, failedBuilds, savedStarts, watcher } from "./wake-on-change";
@@ -89,6 +90,7 @@ import { BudgetError, ROUTER_VERSION, assertDataRule, dataRulesLine, extractJson
 import { alertChannels, alertsLine, notify, telegramChats, telegramDiagnose, type Alert } from "./notify";
 import { newVapid, pushText, sendPush, type PushSub, type VapidKeys } from "./push";
 import { checksWord, layOut, type PullFile } from "./review";
+import { needsOf } from "./verdict-line"; // runway 153, part 2
 import { BREAKER_KEY, SPRINTS, alertFor, ask as breakerAskOne, breakerStatusLine, guarded, loadBreakers, modelName, report as breakerReportOne, retryAt, saveBreakers, type Verdict } from "./breaker-use";
 import type { Breakers } from "./breaker";
 import { promptHasNote, reuseKey, sqlReuseStore, withReuse, type ReuseStore } from "./answer-reuse";
@@ -105,6 +107,7 @@ import { grokbotFeedRoute } from "./fetch-grokbot-templates";
 import { nemotronRoutingRoute } from "./nemo-nemotron-routing";
 import { orbitRoute } from "./orbit-mcp";
 import { appSend, orbitMcpUrl, type AppsEnv } from "./apps";
+import { dueRetries, fetchFault, markRetried, nextRetryAt, pageFault, reasonsLine, recordReason, sortError, type ErrorFacts } from "./link-errors";
 import { factsBlock, githubFacts, githubTarget, pageFacts, type SourceFacts } from "./source-facts";
 import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId, randomToken, refreshTokens, sprintItem, sprintsBase, trackerId, type SprintStatus, type SprintsTokens } from "./sprints";
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
@@ -621,6 +624,7 @@ export class IntakeBrain extends DurableObject<Env> {
   /** Per run: the threads that saved links, and which links couldn't be read. */
   private captureReports: { spaceId: string; rootId: string; ids: string[] }[] = [];
   private unreadableIds: string[] = [];
+  private faults = new Map<string, ErrorFacts>(); // runway 183: what the reader saw of a page, by candidate id
   private promoting = new Set<string>();
   private cache = new Map<string, { at: number; value: unknown }>();
   private plan: Plan | null = null;
@@ -696,6 +700,7 @@ export class IntakeBrain extends DurableObject<Env> {
   }
 
   async alarm(): Promise<void> {
+    await this.linkRetries().catch((err) => console.error(JSON.stringify({ msg: "link retries failed", error: String(err).slice(0, 200) })));
     await this.drainInbox().catch((err) => console.error(JSON.stringify({ msg: "inbox drain failed", error: String(err).slice(0, 200) })));
     const queued = (await this.ctx.storage.get<string[]>("jobs")) ?? ["daily"];
     await this.ctx.storage.put("jobs", []);
@@ -1391,7 +1396,9 @@ export class IntakeBrain extends DurableObject<Env> {
       // An error page or a file (video, image, PDF) is not the item's content: leave it thin so no card is made.
       const type = (res.headers.get("content-type") ?? "").toLowerCase();
       if (!res.ok || (type && !/text\/|html|xml|json/.test(type))) {
-        await res.body?.cancel().catch(() => {});
+        const peek = res.ok ? "" : await res.text().then((t) => t.slice(0, 3000)).catch(() => "");
+        if (res.ok) await res.body?.cancel().catch(() => {});
+        this.seen(link, pageFault(res, esc(peek.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1]?.trim() ?? ""), esc(peek.replace(/<(script|style)[\s\S]*?<\/\1>/gi, " ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " "))));
         return none;
       }
       const html = (await res.text()).slice(0, 400_000);
@@ -1399,8 +1406,10 @@ export class IntakeBrain extends DurableObject<Env> {
       const text = esc(html.replace(/<(script|style|noscript|svg)[\s\S]*?<\/\1>/gi, " ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ")).slice(0, 20_000);
       // Comments never reach the model or the card; an order hidden in one is still worth a warning.
       const hidden = plantedOrders((html.match(/<!--[\s\S]*?(?:-->|$)/g) ?? []).join("\n")).planted;
+      this.seen(link, pageFault(res, title, text));
       return { title, text, ...(hidden ? { hidden: true as const } : {}) };
-    } catch {
+    } catch (err) {
+      this.seen(link, fetchFault(err));
       return none;
     }
   }
@@ -1438,13 +1447,16 @@ export class IntakeBrain extends DurableObject<Env> {
   /** One line per unreadable link, where its card would have gone (private ones back to their space). */
   private async tellUnreadable(items: Candidate[]): Promise<void> {
     const bySpace = new Map<string, Candidate[]>();
+    const why = this.unreadableWhy(items);
+    await this.armRetry().catch(() => {});
     for (const c of items) {
+      if (why.get(c.id) === null) continue; // a retry is waiting and said so already
       const sp = c.privateSpace ?? (await this.digestSpace());
       bySpace.set(sp, [...(bySpace.get(sp) ?? []), c]);
     }
     for (const [sp, list] of bySpace) {
       await this.harbor("POST", `/v1/spaces/${sp}/messages`, {
-        body: `📭 I couldn't read ${list.length === 1 ? "this link" : `${list.length} links`}, so no card was made:\n${list.map((c) => `- ${c.url}`).join("\n")}\n\nSave it again with one sentence about what it is (🔖 then reply \`@LLD Agent save this — <what it's about>\`), or paste the text.`,
+        body: `📭 I couldn't read ${list.length === 1 ? "this link" : `${list.length} links`}, so no card was made:\n${list.map((c) => `- ${c.url}${why.get(c.id) ? ` — ${why.get(c.id)}` : ""}`).join("\n")}\n\nSave it again with one sentence about what it is (🔖 then reply \`@LLD Agent save this — <what it's about>\`), or paste the text.`,
         actingMode: "direct",
       });
     }
@@ -2408,6 +2420,7 @@ export class IntakeBrain extends DurableObject<Env> {
       await this.noteAgentSpoke(reply); // runway 135 part 2: never throws
       await this.hearAskReply(reply); // runway 156: "1b 2a" in a question message's thread; never throws
       await this.hearProgress(reply); // runway 205 part 2: same
+      await this.delivery({ kind: "hear", reply }).catch(() => {}); // runway 148 part 2: same, never throws
       const key = `tape:${reply.messageId}`;
       const held = this as unknown as { tapeHeld?: Set<string> };
       held.tapeHeld ??= new Set<string>();
@@ -3452,6 +3465,7 @@ export class IntakeBrain extends DurableObject<Env> {
       this.standup().replace(/^\n?/, ""),
       flagsLine(openFlags(this.ctx.storage.sql)),
       missesLine(this.ctx.storage.sql),
+      reasonsLine(this.ctx.storage.sql, Date.now()), // runway 183
       holdStatusLine(this.ctx.storage.sql, this.holdAdmins()), // runway 112
       askLine(this.ctx.storage.sql, Date.now()), // runway 21, part 2
       `Cards waiting for ✅: ${n("posted")} · specs waiting for approval: ${n("spec")} · queued for a lane: ${n("queued")}. Lane limit ${this.maxOpenPerLane()}, daily intake cap ${this.dailyCap()}.`,
@@ -3877,11 +3891,26 @@ export class IntakeBrain extends DurableObject<Env> {
       state: p.merged ? "merged" : p.state === "closed" ? "closed" : p.draft ? "draft" : "open", conflicts: p.mergeable === false && !p.merged,
       add: p.additions, del: p.deletions, files: p.changed_files, more: Math.max(0, p.changed_files - files.length), secret,
       checks: { word: checks ? checksWord(runs) : "unknown", runs: runs.map((r) => ({ name: r.name, state: r.status !== "completed" ? "running" : r.conclusion, url: r.html_url })) },
-      chapters: layOut(files, { secret }), first: lookFirst(files), sha: p.head.sha,
+      chapters: layOut(files, { secret }), first: lookFirst(files), needs: needsOf(files, Math.max(0, p.changed_files - files.length)), sha: p.head.sha,
       // Notes go to the builder on this pull request's own branch, so it must be open and come from this repo.
       fix: { open: p.state === "open" && p.head.repo?.full_name?.toLowerCase() === repo.toLowerCase(), ...this.lastFix(repo, pr, p.head.sha) },
       ...(mayMerge(this.env.MERGE_MEMBERS, memberId) && p.state === "open" ? { merge: { sha: p.head.sha, block: mergeBlock(repo, p as unknown as MergePull, files, checks ? runs : null) } } : {}),
     };
+  }
+
+  /** Runway 153, part 2: must a person look at this pull request? Words for chat; never throws. */
+  async mustLook(pr: number, named?: string): Promise<string> {
+    try {
+      // The same number exists in more than one repo, so it is never guessed.
+      const seen = [...new Set(this.ctx.storage.sql.exec("SELECT repo FROM pulls WHERE pr = ?", pr).toArray().map((r) => String(r.repo)))].filter((r) => this.buildRepos().includes(r));
+      const repo = named ? this.matchRepo(named) : seen.length === 1 ? seen[0]! : null;
+      if (!repo) return named ? "Harbor only reads pull requests in its own build repos. `@LLD Agent repos` lists them." : `#${pr} is in more than one repo, or none I know. Say which: \`must I look at harbor-edge#${pr}\`.`;
+      const files = (await this.gh("GET", `/repos/${repo}/pulls/${pr}/files?per_page=100`)) as PullFile[];
+      const p = (await this.gh("GET", `/repos/${repo}/pulls/${pr}`)) as { changed_files?: number; base?: { repo?: { private?: boolean } } };
+      if (p.base?.repo?.private !== false) return `#${pr} is in a private repo, so its file names stay out of the thread. Open it in Harbor.`;
+      const n = needsOf(files, typeof p.changed_files === "number" ? Math.max(0, p.changed_files - files.length) : 0);
+      return n ? `#${pr}: ${n.line}. It blocks nothing; a person still merges.` : `I could not check #${pr}. Look on GitHub.`;
+    } catch { return `I could not read #${pr}, so I can't say. Look on GitHub.`; }
   }
 
   /** The last notes sent on a pull request, and whether a newer commit has come since. */
@@ -6834,6 +6863,97 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   /** Runway 56: `links for <sprint>`. Three answers: found, none, not loaded; a failed read says so. */
   atlasLinksReply(sprint: string): string {
     return renderLinks(sprint, atlasLinks(this.ctx.storage.sql, sprint));
+  }
+  /** Runway 148, part 2 (rules in src/delivery-words.ts): hear an agent's claim, or answer `where is #N` / `readout`. Never throws. */
+  async delivery(op: { kind: "hear"; reply: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string } } | { kind: "ask"; ask: DeliveryAsk; spaceId: string }): Promise<string> {
+    const sql = this.ctx.storage.sql, asking = op.kind === "ask", send = "POST"; // GETs go through ghCall: reads only
+    try {
+      if (op.kind === "ask" && op.ask.kind === "readout") {
+        const priv = await this.isPrivateSpace(op.spaceId).catch(() => true), now = Date.now();
+        const rows = sql.exec("SELECT p.repo, p.pr, p.url, p.state, p.checks, p.head, p.updated_at, i.title, i.origin_space FROM pulls p LEFT JOIN items i ON i.id = p.item_id ORDER BY p.updated_at DESC LIMIT 20").toArray()
+          .filter((r) => !r.origin_space || (priv && r.origin_space === op.spaceId)) // another Space's private card never shows here
+          .map((r) => ({ repo: String(r.repo), pr: Number(r.pr), url: String(r.url ?? ""), state: String(r.state), checks: String(r.checks ?? ""), head: String(r.head ?? ""), updatedAt: Number(r.updated_at) || 0, title: r.title ? String(r.title) : null, private: !!r.origin_space }));
+        const items = readoutItems(rows, now);
+        return items ? deliveryReadout(items) : "Could not read today's list.";
+      }
+      const repos = this.buildRepos();
+      const named = (name: string) => { const n = name.toLowerCase(), hit = repos.filter((r) => r.toLowerCase() === n || r.split("/")[1]!.toLowerCase() === n); return hit.length === 1 ? hit[0]! : null; };
+      const io: ClaimIO = {
+        now: () => Date.now(), sql,
+        isMe: async (id) => id === (await this.me()),
+        isAgent: async (id) => { const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; kind?: string; ownerId?: string; agentKind?: string }[] }; const a = members.find((m) => m.id === id); return !!a && (a.kind === "agent" || !!a.ownerId || !!a.agentKind); },
+        isPrivate: (id) => this.isPrivateSpace(id),
+        repoOf: async (ref) => {
+          if (ref.repo) return named(ref.repo);
+          const seen = [...new Set(sql.exec("SELECT repo FROM pulls WHERE pr = ?", ref.number).toArray().map((r) => String(r.repo)))].filter((r) => repos.includes(r));
+          return seen.length === 1 ? seen[0]! : !seen.length && asking ? this.repo() : null; // a bare #N in an agent's message is never guessed
+        },
+        facts: async (repo, n): Promise<PullFacts | "not found" | null> => {
+          let p: { state?: string; merged?: boolean; merged_at?: string | null; html_url?: string; head?: { sha?: string }; base?: { repo?: { private?: boolean } } };
+          try { p = (await this.ghCall("GET", `/repos/${repo}/pulls/${n}`)) as typeof p; } catch (e) { return String(e).includes("→ 404") ? "not found" : null; }
+          const head = String(p.head?.sha ?? ""), merged = !!p.merged || !!p.merged_at, state = merged ? "merged" : p.state === "open" ? "open" : "closed";
+          if (!head || typeof p.html_url !== "string") return null;
+          let checks: PullFacts["checks"] = "unread";
+          if (state === "open") {
+            const [sha, done] = String(sql.exec("SELECT checks FROM pulls WHERE repo = ? AND pr = ?", repo, n).toArray()[0]?.checks ?? "").split(":");
+            if (done && sameHead(sha, head)) checks = done === "success" ? "green" : "failed";
+            else {
+              const runs = ((await this.ghCall("GET", `/repos/${repo}/commits/${head}/check-runs?per_page=100`).catch(() => null)) as { check_runs?: { status?: string; conclusion?: string | null }[] } | null)?.check_runs;
+              if (Array.isArray(runs)) checks = !runs.length ? "none" : runs.some((r) => r.status !== "completed") ? "running" : runs.every((r) => ["success", "neutral", "skipped"].includes(String(r.conclusion))) ? "green" : "failed";
+            }
+          }
+          const mergedAt = merged ? Date.parse(String(p.merged_at ?? "")) : NaN;
+          const live = merged ? ((await this.liveMerges().catch(() => ({}))) as Record<string, string>)[repo] : undefined, liveAt = Date.parse(String(live ?? ""));
+          return { repo, number: n, url: p.html_url, state, head, mergedAt: Number.isFinite(mergedAt) ? mergedAt : null, private: p.base?.repo?.private !== false, checks, liveAt: Number.isFinite(liveAt) ? liveAt : null };
+        },
+        post: async (space, root, body) => void (await this.harbor(send, `/v1/spaces/${encodeURIComponent(space)}/messages`, { threadRoot: root, body, actingMode: "direct" })),
+      };
+      if (op.kind === "hear") return await hearClaim(io, op.reply);
+      return op.ask.kind === "where" ? await answerWhere(io, op.ask) : "Could not read that.";
+    } catch { return asking ? "Could not read that. That is not the same as nothing found." : "failed quietly"; }
+  }
+  /** Runway 183: keep what the reader saw of a link (the key is the candidate id). */
+  private seen(link: string, fault: ErrorFacts): void {
+    try { this.faults.set(`url:${normalizeUrl(link)}`, fault); } catch { /* no key, no record */ }
+  }
+  /** Runway 183: why each unreadable link failed. Id → sentence; null = say nothing; no entry = keep today's sentence. */
+  private unreadableWhy(items: Candidate[]): Map<string, string | null> {
+    const out = new Map<string, string | null>();
+    for (const c of items) {
+      const fault = this.faults.get(c.id);
+      if (!fault) continue;
+      try {
+        const now = Date.now();
+        const r = recordReason(this.ctx.storage.sql, { key: c.id, url: c.url, sorted: sortError({ ...fault, url: c.url }, now), now, private: !!c.privateSpace, spaceId: c.privateSpace, by: c.by, note: c.note });
+        out.set(c.id, r.line);
+      } catch { /* the old sentence stands */ }
+    }
+    return out;
+  }
+  /** Runway 183: wake for the earliest wait that is not over. */
+  private async armRetry(): Promise<void> {
+    const t = nextRetryAt(this.ctx.storage.sql);
+    if (t === null) return;
+    const at = Math.max(t, Date.now() + 1000);
+    const cur = await this.ctx.storage.getAlarm();
+    if (cur === null || cur > at) await this.ctx.storage.setAlarm(at);
+  }
+  /** Runway 183: links whose wait is over are saved again, once (the key is the link), and read by the next run. */
+  private async linkRetries(): Promise<void> {
+    const due = dueRetries(this.ctx.storage.sql, Date.now());
+    for (const d of due) {
+      this.ctx.storage.sql.exec(
+        "INSERT INTO captures (key, body, note, by, space_id, private, at, used) VALUES (?,?,?,?,?,?,?,0) ON CONFLICT(key) DO UPDATE SET used = 0, at = excluded.at",
+        `retry:${d.key}`, d.url, d.note, d.by, d.spaceId, d.private ? 1 : 0, Date.now(),
+      );
+      markRetried(this.ctx.storage.sql, d.key);
+    }
+    if (due.length) {
+      const jobs = new Set((await this.ctx.storage.get<string[]>("jobs")) ?? []);
+      jobs.add("daily");
+      await this.ctx.storage.put("jobs", [...jobs]);
+    }
+    await this.armRetry();
   }
 }
 const receiptBusy = new Set<string>();
