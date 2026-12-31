@@ -26723,6 +26723,10 @@ export interface FleetRow {
 export interface FleetReport {
   status: "ok" | "nothing found" | "could not read";
   rows: FleetRow[];
+  /** Entries in the list that are not an agent record. */
+  unreadable?: number;
+  /** False when the usage records themselves could not be read, which is not the same as none on record. */
+  usageRead?: boolean;
 }
 
 export interface FleetCheckOptions {
@@ -26789,7 +26793,7 @@ function safeCheck(field: string, value: unknown, privateNames: string[]): Fleet
   const lower = value.toLowerCase();
   for (const name of privateNames) {
     const clean = cleanName(name, "").toLowerCase();
-    if (clean.length >= 2 && lower.includes(clean)) {
+    if (clean.length >= 2 && new RegExp(`(?<![\\p{L}\\p{N}])${clean.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}])`, "u").test(lower)) { // the whole name: "Al" is not in "all"
       findings.push({
         kind: "not-safe-to-share",
         where: field,
@@ -26855,7 +26859,7 @@ export function checkFleet(
     let usesThisMonth: number | "not on record" = "not on record";
     let costThisMonth: number | "not on record" = "not on record";
     if (u && typeof u === "object") {
-      if (typeof u.lastUsed === "number" && Number.isFinite(u.lastUsed)) {
+      if (typeof u.lastUsed === "number" && Number.isFinite(u.lastUsed) && Math.abs(u.lastUsed) <= 8.64e15) {
         lastUsed = new Date(u.lastUsed).toISOString();
         // Day 30 is allowed; strictly over 30 days is flagged.
         if (now - u.lastUsed > UNUSED_DAYS_MS) {
@@ -26920,7 +26924,7 @@ export function checkFleet(
     }
   }
 
-  return { status: "ok", rows };
+  return { status: "ok", rows, unreadable: agents.length - parsed.length, usageRead: usage === undefined || (typeof usage === "object" && usage !== null && !Array.isArray(usage)) };
 }
 HARBOR_EOF
 

@@ -90,3 +90,10 @@ test("break cases: empty input, invalid clock, and missing fields", () => {
   assert.ok(missing.findings.some((f) => f.kind === "no-description"));
   assert.ok(missing.findings.some((f) => f.kind === "no-owner"));
 });
+
+test("review: a bad date does not stop the check, a short name is matched whole, and lost entries are counted", () => {
+  const r = checkFleet([{ name: "Scout", description: "reads all mail", owner: "C" }, 7], { Scout: { lastUsed: 9e15 } }, 1e12, { privateNames: ["Al"] });
+  assert.deepEqual([r.rows[0]!.lastUsed, r.rows[0]!.findings.length, r.unreadable, r.usageRead], ["not on record", 0, 1, true]);
+  const named = checkFleet([{ name: "Scout", description: "Reads mail for Al.", owner: "C" }], null, 1e12, { privateNames: ["Al"] });
+  assert.deepEqual([named.rows[0]!.findings.map((f) => f.kind), named.usageRead], [["not-safe-to-share"], false]);
+});
