@@ -4,7 +4,8 @@
  * One table in the Durable Object's own SQLite. Each row has a stable key (kind + key), so a repeated
  * webhook adds nothing. A worker claims a row with a time limit (a lease); if it crashes, the lease runs
  * out and the next worker claims the row again. A row is finished only by `complete`, after the work is done.
- * First kind moved over: "train" (src/train.ts hand-off notes). Other kinds stay on their present path.
+ * Kinds moved over: "train" (src/train.ts hand-off notes), "mention", "room", and (part 2) "merge" and "timer".
+ * A row's work is a list of named steps (`step`): one already done before a crash is not done again.
  * Pure SQL, no Workers imports, so tests run it on node:sqlite.
  */
 
@@ -26,11 +27,38 @@ export function ensureInbox(sql: InboxSql): void {
     state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
     claimed_by TEXT, lease_until INTEGER, created_at INTEGER NOT NULL, done_at INTEGER,
     UNIQUE (kind, key))`);
+  sql.exec("CREATE TABLE IF NOT EXISTS inbox_steps (kind TEXT NOT NULL, key TEXT NOT NULL, step TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (kind, key, step))");
+}
+
+/** Keys are plain: no spaces, no case, nothing a repo or job name could use to look like another key. */
+const clean = (s: string) => s.toLowerCase().replace(/[^a-z0-9._\/-]/g, "_").slice(0, 100);
+/** A merged pull request: repo, number and merge commit. */
+export const mergeKey = (repo: string, pr: number, sha: string): string => `merge:${clean(repo)}#${pr}@${/^[0-9a-f]{7,40}$/i.test(sha) ? sha.toLowerCase() : "-"}`;
+/** A timed job and the day (or hour) it belongs to, as in `timerKey("standup", "2026-12-30")`. */
+export const timerKey = (job: string, period: string): string => `timer:${clean(job)}:${clean(period)}`;
+
+/**
+ * Add a merge. A webhook and the re-read of GitHub name the same pull request, but the re-read may not know the merge commit,
+ * so any row for that repo and number counts as the same merge. `revive: false` (the re-read) never restarts one given up on.
+ */
+export function enqueueMerge(sql: InboxSql, repo: string, pr: number, sha: string, payload: unknown, now = Date.now(), revive = true): boolean {
+  if (!Number.isInteger(pr) || pr < 1 || !repo) return false;
+  const prefix = mergeKey(repo, pr, "").slice(0, -1);
+  const have = sql.exec("SELECT key FROM inbox WHERE kind = 'merge' AND substr(key, 1, ?) = ? ORDER BY id LIMIT 1", prefix.length, prefix).toArray()[0];
+  return enqueue(sql, "merge", have ? String(have.key) : mergeKey(repo, pr, sha), payload, now, revive);
+}
+
+/** Do one named part of a row's work, once. It is marked after it is done, so a crash in the middle does it again, never skips it. */
+export async function step(sql: InboxSql, row: { kind: string; key: string }, name: string, fn: () => Promise<unknown>, now = Date.now()): Promise<boolean> {
+  if (sql.exec("SELECT 1 AS x FROM inbox_steps WHERE kind = ? AND key = ? AND step = ?", row.kind, row.key, name).toArray().length) return false;
+  await fn();
+  sql.exec("INSERT OR IGNORE INTO inbox_steps (kind, key, step, at) VALUES (?,?,?,?)", row.kind, row.key, name, now);
+  return true;
 }
 
 /** Add an event. Returns false when the same kind + key is already there (pending, claimed or done). One that was given up on starts over. */
-export function enqueue(sql: InboxSql, kind: InboxKind, key: string, payload: unknown, now = Date.now()): boolean {
-  if (sql.exec("SELECT 1 AS x FROM inbox WHERE kind = ? AND key = ? AND state = 'failed'", kind, key).toArray().length) {
+export function enqueue(sql: InboxSql, kind: InboxKind, key: string, payload: unknown, now = Date.now(), revive = true): boolean {
+  if (revive && sql.exec("SELECT 1 AS x FROM inbox WHERE kind = ? AND key = ? AND state = 'failed'", kind, key).toArray().length) {
     sql.exec("UPDATE inbox SET state = 'pending', attempts = 0, lease_until = NULL, claimed_by = NULL, payload = ? WHERE kind = ? AND key = ?", JSON.stringify(payload ?? null), kind, key);
     return true;
   }
@@ -90,6 +118,7 @@ export function openCount(sql: InboxSql, kind: InboxKind, now = Date.now()): { o
 
 export function prune(sql: InboxSql, now = Date.now()): void {
   sql.exec("DELETE FROM inbox WHERE state = 'done' AND done_at < ?", now - KEEP_DONE_MS);
+  sql.exec("DELETE FROM inbox_steps WHERE at < ?", now - 2 * KEEP_DONE_MS);
 }
 
 /** Claim and run rows of one kind until none is due. A throw puts the row back to wait; a crash leaves it to the lease. `gaveUp` hears about each row that ran out of tries. */
