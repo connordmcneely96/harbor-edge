@@ -730,7 +730,7 @@ export class IntakeBrain extends DurableObject<Env> {
       try {
         await this.checkApprovals(log);
         await this.syncBuilds(log, true).catch((err) => log.push(`build sync failed: ${String(err).slice(0, 120)}`));
-        if (job === "weekly") { await this.timerRow("week", isoWeek()).catch((err) => void log.push(`weekly numbers failed: ${String(err).slice(0, 120)}`)); await this.weekly(log); }
+        if (job === "weekly") { await this.timerRow("week", isoWeek()).catch((err) => void log.push(`weekly numbers failed: ${String(err).slice(0, 120)}`)); await this.weekly(log); await this.boxWeekly().catch(() => undefined); }
         else {
           await this.run(log);
           await this.reportCaptures(started).catch((err) => log.push(`save reports failed: ${String(err).slice(0, 120)}`));
@@ -3058,6 +3058,26 @@ export class IntakeBrain extends DurableObject<Env> {
     return fleetReply(this.ctx.storage.sql, members, Date.now());
   }
 
+  /** The builder's workflow text from GitHub (read only). null = could not read; an empty file is "", never null. */
+  private async boxFile(): Promise<string | null> {
+    const f = (await this.gh("GET", `/repos/${this.knowledgeRepo()}/contents/.github/workflows/claude.yml`)) as { content?: unknown; encoding?: unknown; size?: unknown } | null;
+    if (!f || typeof f.content !== "string" || f.encoding !== "base64" || (f.content === "" && Number(f.size) > 0)) return null;
+    return fromB64(f.content);
+  }
+  /** `@LLD Agent check the box` (runway 151, part 2): reads only; changes nothing. */
+  async boxCheck(): Promise<string> {
+    const { readBox, boxText } = await import("./box-report");
+    return boxText(readBox(await this.boxFile().catch(() => null)));
+  }
+  /** Weekly (runway 151, part 2): speaks only when an answer got worse. Never throws; the last answer is kept in storage, not a table. */
+  async boxWeekly(): Promise<void> {
+    const { weeklyBox } = await import("./box-report");
+    await weeklyBox(
+      () => this.boxFile(),
+      { get: async () => (await this.ctx.storage.get<import("./box-report").BoxMemory>("boxReport")) ?? null, put: (m) => this.ctx.storage.put("boxReport", m) },
+      (said) => this.alert({ level: "high", title: "The builder's box got worse", body: said.slice(0, 8).map((l) => `- ${l.slice(0, 160)}`).join("\n") }), // a person should look: high, not news
+    ).catch(() => undefined);
+  }
   /** "@LLD Agent scoreboard" (runway 57, part 2): merged, reworked and dropped per engine, from stored records only. */
   async scoreboard(): Promise<string> {
     const { scoreboardText } = await import("./scoreboard");

@@ -208,6 +208,11 @@ export function deliveryCommand(body: string, selfName = ""): ReturnType<typeof 
   return askDelivery(withoutSelf(body, selfName));
 }
 
+/** Runway 151, part 2: "check the box". Kept apart from repoCommand's type. */
+export function boxIntent(body: string, selfName = ""): boolean {
+  return /^(?:check|is) the (?:builder'?s? )?box(?: closed)?[.!?]?$/i.test(withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "));
+}
+
 /** Runway 26: "quiz", "answer …", "mark right", "quiz weekly on". Kept apart from repoCommand's type. */
 export function quizIntent(body: string, selfName = ""): ReturnType<typeof quizCommand> {
   return quizCommand(withoutSelf(body, selfName));
@@ -522,6 +527,7 @@ export class AgentBrain extends DurableObject<Env> {
       const qz = action === "chat" ? quizIntent(inv.trigger.body, selfName) : null;
       if (qz) await this.loadNames(); // who is an agent must be known before anything is stored
       if (qz) return void (await say(await intake.quizReply(qz, { id: inv.trigger.authorId, agent: this.agents.has(inv.trigger.authorId), admin: this.mayResume(inv.trigger.authorId, this.names.get(inv.trigger.authorId) ?? "someone") }, spaceId, inv.id)));
+      if (action === "chat" && boxIntent(inv.trigger.body, selfName)) return void (await say(await intake.boxCheck().catch(() => "📦 Box check: could not read the workflow.")));
       // Runway 89: "trust <agent> <1-4>". Before the rest, and it refuses an agent itself, on record.
       if (action === "chat") {
         const tr = await intake.trustCommand(ownWords(inv.trigger.body, true), inv.trigger.authorId);

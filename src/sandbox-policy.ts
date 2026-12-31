@@ -21,7 +21,7 @@ export interface BoxCheckResult {
   problems: string[];
 }
 
-const SECRET_NAME_RE = /(?:api[_-]?key|access[_-]?key|secret|token|password|passwd|credential|private[_-]?key|auth[_-]?header|bearer)/i;
+export const SECRET_NAME_RE = /(?:api[_-]?key|access[_-]?key|secret|token|password|passwd|credential|private[_-]?key|auth[_-]?header|bearer)/i;
 
 // Value patterns built without embedding literal secrets.
 const SECRET_VALUE_PATTERNS: RegExp[] = [
@@ -34,7 +34,7 @@ const SECRET_VALUE_PATTERNS: RegExp[] = [
   /\bBearer\s+[A-Za-z0-9._-]{20,}\b/i,
 ];
 
-function isSecretValue(val: unknown): boolean {
+export function isSecretValue(val: unknown): boolean {
   if (typeof val !== "string") return false;
   return SECRET_VALUE_PATTERNS.some((re) => re.test(val));
 }

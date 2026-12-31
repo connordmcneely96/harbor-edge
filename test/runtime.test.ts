@@ -763,3 +763,16 @@ export class T extends DurableObject { constructor(state, env) { super(state, en
     return "ok";
   } }
 export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
+test("the box check reads a workflow and compares weeks in Cloudflare's own runtime (runway 151, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
+import { readBox, boxText, weeklyBox } from "./src/box-report.ts";
+export default { async test() {
+  const yml = "jobs:\\n  b:\\n    runs-on: ubuntu-latest\\n    timeout-minutes: 5\\n    permissions:\\n      contents: read\\n    steps:\\n      - run: x\\n";
+  const text = new TextDecoder().decode(Uint8Array.from(atob(btoa(yml)), (c) => c.charCodeAt(0)));
+  assert.equal(readBox(text).lines.find((l) => l.key === "time limit").state, "closed");
+  assert.match(boxText(readBox(null)), /Could not read/);
+  let mem = null; const told = [];
+  const store = { get: async () => mem, put: async (m) => { mem = m; } };
+  await weeklyBox(async () => text, store, async (l) => told.push(l));
+  await weeklyBox(async () => text.replace("timeout-minutes: 5", "x: 1"), store, async (l) => told.push(l));
+  assert.equal(told.length, 1);
+} };`));
