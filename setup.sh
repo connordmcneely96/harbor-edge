@@ -346,6 +346,43 @@ type = "durable-object"
 storage = "sqlite"
 HARBOR_EOF
 
+cat > src/within.ts <<'HARBOR_EOF'
+// A call that never answers must not hold up everything behind it (31 Dec: one did, and Harbor filed no build for the rest of the evening).
+// No network and no model here. "No answer" is its own outcome: it never means refused, and never means done.
+
+/** How long Harbor waits for one answer from GitHub. */
+export const ANSWER_MS = 45_000;
+/** The chat runs in a container that may have to wake up first. */
+export const CHAT_MS = 90_000;
+/** A pass over the build queue that has run longer than this is given up, so the next one may start. */
+export const PASS_MS = 4 * 60_000;
+
+export class NoAnswer extends Error {}
+
+/** The promise, or NoAnswer after `ms`. The late answer is ignored; it can still have happened, so a caller asks before it tries again. */
+export async function within<T>(work: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  work.catch(() => {}); // a failure after the wait is over is nobody's unhandled error
+  try {
+    return await Promise.race([work, new Promise<never>((_, no) => { timer = setTimeout(() => no(new NoAnswer(`${what}: no answer in ${Math.round(ms / 1000)} seconds`)), ms); })]);
+  } finally { clearTimeout(timer); }
+}
+
+/** One pass at a time, but a stuck pass is not waited for for ever. `run` starts one; `stuck` hears when one was given up. */
+export class OnePass {
+  private now: { at: number; work: Promise<void> } | null = null;
+  async go(run: () => Promise<void>, stuck: (since: number) => void = () => {}, clock: () => number = Date.now, ms = PASS_MS): Promise<void> {
+    const cur = this.now;
+    if (cur && clock() - cur.at < ms) return cur.work;
+    if (cur) stuck(cur.at);
+    const mine = { at: clock(), work: Promise.resolve() };
+    this.now = mine;
+    mine.work = run().finally(() => { if (this.now === mine) this.now = null; }); // an old pass that ends late never clears the new one
+    return mine.work;
+  }
+}
+HARBOR_EOF
+
 cat > src/worker.ts <<'HARBOR_EOF'
 /**
  * Harbor edge gateway: a reverse proxy Worker in front of the Harbor container.
@@ -9336,6 +9373,7 @@ import { askItems, bridgeView, cardItems, collect, holdItems, merge as mergeQueu
 import { HOLD_BUTTONS, decideByVote, gateOutside, getHold, listHolds, heldNotice, holdStatusLine, noAdmins } from "./hold";
 import { heldLineToday, heldMailLine, mailRef, markRead as markMailRead, pendingCards, processMail, rulesFrom as mailRules, type Mail } from "./mail-gate";
 import { saveAndCheck, sameMeaning, sayResult } from "./read-back";
+import { ANSWER_MS, CHAT_MS, OnePass, within } from "./within";
 import { changeMap, readMap, sprintHistory, type Kv, type SprintMap } from "./state-writes"; // runway 165, part 2
 import { dropOne, ensureResends, keep, keepFailed, listSetAside, noticeTick, sendOne, tick as resendTick, tryAgain, watchSend, type Place, type Seen } from "./dead-letter";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet, ROUNDUP_HOUR, roundup } from "./later";
@@ -11407,24 +11445,19 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.hubSweep();
   }
 
-  private hubRunning: Promise<void> | null = null;
+  private hubPass = new OnePass();
 
   /** One pass at a time: list Claude's invocations, file new builds, and report the ones in flight. */
   async hubSweep(): Promise<void> {
     if (!this.env.HUB_AGENT_KEY_CLAUDE || !this.env.AGENT_ORG || !this.env.INTAKE_GH_TOKEN) return;
-    if (this.hubRunning) return this.hubRunning;
-    this.hubRunning = this.hubSweepOnce()
+    return this.hubPass.go(() => this.hubSweepOnce()
       .then((outcome) => this.hubNote(outcome))
       .catch(async (err) => {
         // A failed pass is never silent: it shows in "@LLD Agent status" and tries again in a few minutes.
         console.error(JSON.stringify({ msg: "hub sweep failed", error: String(err).slice(0, 200) }));
         await this.hubNote(`failed: ${String(err).slice(0, 160)}`);
         await this.hubRecheck();
-      })
-      .finally(() => {
-        this.hubRunning = null;
-      });
-    return this.hubRunning;
+      }), (since) => console.error(JSON.stringify({ msg: "a hub pass never ended; starting a new one", since: new Date(since).toISOString() })));
   }
 
   /** The last hub pass, for "status" (same idea as the activity line). */
@@ -15537,14 +15570,13 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
 
   private async harbor(method: string, path: string, body?: unknown, key = this.env.AGENT_KEY): Promise<unknown> {
     const host = `${this.env.AGENT_ORG}.${this.env.APEX_DOMAIN}`;
-    const res = await getContainer(this.env.HARBOR, INSTANCE).fetch(
+    const [res, text] = await within(getContainer(this.env.HARBOR, INSTANCE).fetch(
       new Request(`https://${host}${path}`, {
         method,
         headers: { authorization: `Bearer ${key}`, "content-type": "application/json", "x-forwarded-host": host, "x-forwarded-proto": "https" },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       }),
-    );
-    const text = await res.text();
+    ).then(async (x) => [x, await x.text()] as const), CHAT_MS, `Harbor ${method} ${path}`);
     if (!res.ok) throw new Error(`Harbor ${method} ${path} → ${res.status} ${text.slice(0, 200)}`);
     if (method === "POST" && path.endsWith("/messages")) await this.roomKick().catch(() => {}); // Harbor's own posts belong in the room too
     return text ? JSON.parse(text) : {};
@@ -15566,7 +15598,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     catch (err) { logWrite(this.ctx.storage.sql, method, path, outcomeOf(err)); throw err; }
   }
   private async ghCall(method: string, path: string, body?: unknown): Promise<unknown> {
-    const res = await fetch(`https://api.github.com${path}`, {
+    const [res, text] = await within(fetch(`https://api.github.com${path}`, {
       method,
       headers: {
         authorization: `Bearer ${this.env.INTAKE_GH_TOKEN}`, accept: "application/vnd.github+json",
@@ -15574,8 +15606,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
         ...(body === undefined ? {} : { "content-type": "application/json" }),
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    });
-    const text = await res.text();
+    }).then(async (x) => [x, await x.text()] as const), ANSWER_MS, `GitHub ${method} ${path}`);
     if (!res.ok) throw new Error(`GitHub ${method} ${path} → ${res.status} ${text.slice(0, 200)}`);
     return text ? JSON.parse(text) : {};
   }
