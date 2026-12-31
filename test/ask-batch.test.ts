@@ -392,3 +392,16 @@ describe("part 2: fileAndSend", () => {
     assert.equal(await fileAndSend(sql, p, origin("s", "r"), mk("Q?", { answers: ["only"] }), at(9)), false); assert.equal(posts.length, 0);
   });
 });
+
+// Review of runway 156, part 2: agents are told how to ask, and the number is on the Bridge.
+import { HANDOFF_RULE as RULE } from "../src/handoff-line.ts";
+import { offerOf as offer } from "../src/ask-batch.ts";
+import { askRow } from "../harbor-app/progress.js";
+test("review: the example in the rules every agent gets is one that can be batched", () => {
+  const o = offer(RULE.slice(RULE.indexOf("Which key?"), RULE.indexOf(" Add \"Deadline")));
+  assert.ok(o); assert.deepEqual([o!.question, o!.answers, o!.suggested, o!.stopsWork], ["Which key?", ["the old one", "a new one"], 1, false]);
+});
+test("review: the Bridge row keeps its words apart from numbers", () => {
+  assert.deepEqual(askRow(undefined), []);
+  assert.deepEqual([askRow(0), askRow(0.4), askRow("not on record"), askRow("could not read"), askRow(NaN), askRow(null as never)].map((r) => (r[0] as string[])[1]), ["0", "0.4", "Not on record", "Could not read", "Could not read", "Could not read"]);
+});
