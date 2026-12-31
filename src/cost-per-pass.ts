@@ -7,7 +7,7 @@
 // Under five merged builds the row says "too few to compare". With no merged build it says
 // "none passed" and what was spent. It never divides by zero and never shows Infinity.
 // costLines(...) gives one line per agent, money with two decimals and a dollar sign, highest total first.
-// Pure code. No network, no model, no clock, no storage. Nothing in Harbor calls this yet.
+// Pure code. No network, no model, no clock, no storage. The Bridge reads costView() (part 2).
 
 export interface CostRun {
   agent?: unknown;
@@ -180,7 +180,8 @@ function describe(r: PassRow): string {
     parts.push("none passed");
     if (r.spent !== null) parts.push(money(r.spent) + " spent");
   } else if (r.perPass !== null) {
-    parts.push(money(r.perPass) + " per build that passed");
+    // Fault fixed (part 2): with unrecorded runs the spend is only what was recorded, so the rate is a floor.
+    parts.push((r.unrecorded > 0 ? "at least " : "") + money(r.perPass) + " per build that passed");
   } else if (hasMoneySide && r.spent !== null) {
     // Priced tries, but no priced build was merged. Plan merges are shown apart, so this is not a rate.
     parts.push(money(r.spent) + " spent, no priced build passed");
@@ -215,4 +216,22 @@ export function costLines(input: unknown): string[] {
     return x.agent.localeCompare(y.agent);
   });
   return agents.map((a) => a.agent + " · " + a.bits.join("; "));
+}
+
+export type CostState = "few" | "plan" | "price" | "atleast" | "unrecorded";
+export interface CostView { agent: string; passed: number; state: CostState; perPass: number | null; text: string }
+
+/** One short line per engine for the Bridge: engine, passed, and cost per pass, "at least" or "on the plan". Under five passed is "too few". */
+export function costView(runs: unknown): CostView[] {
+  const list = rowsOf(runs).map((r) => ({ ...r, kind: "build" }));
+  return costPerPass(list).map((r) => {
+    const money_ = r.pricedRuns > 0 || r.unrecorded > 0;
+    let state: CostState, text: string;
+    if (r.planRuns > 0 && !money_) { state = "plan"; text = "on the plan"; }
+    else if (r.merged < FEW) { state = "few"; text = "too few"; }
+    else if (r.perPass === null) { state = "unrecorded"; text = "cost not recorded"; }
+    else if (r.unrecorded > 0) { state = "atleast"; text = "at least " + money(r.perPass); }
+    else { state = "price"; text = money(r.perPass); }
+    return { agent: r.agent, passed: r.merged, state, perPass: state === "atleast" || state === "price" ? r.perPass : null, text };
+  });
 }

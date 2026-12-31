@@ -9,7 +9,7 @@ import { AGENT_RECORDS, looksLikeKey, type AgentRecord } from "./agent-records";
 
 export interface Step { done: boolean; text: string }
 export type RunState = "working" | "quiet" | "done" | "failed" | "blocked";
-export interface Run { repo: string; number: number; state: RunState; steps: Step[]; took: string | null; run: string | null; startedAt: number; updatedAt: number; title: string | null; link: string; pull: number | null; open: boolean }
+export interface Run { repo: string; number: number; state: RunState; steps: Step[]; took: string | null; run: string | null; startedAt: number; updatedAt: number; title: string | null; link: string; pull: number | null; open: boolean; log?: string }
 
 /** The one GitHub account the builder writes from. The repo is public, so a look-alike name must not count. */
 const BUILDER = "claude[bot]";
