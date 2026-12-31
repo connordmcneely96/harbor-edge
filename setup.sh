@@ -6571,7 +6571,7 @@ import { engineOf, extractPatch, refusePatch } from "./patch";
 import { PLANTED_LINE, plantedLine, plantedOrders } from "./planted";
 import { saveAndCheck, sameMeaning, sayResult } from "./read-back";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet, ROUNDUP_HOUR, roundup } from "./later";
-import { qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
+import { costsOf, qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
 import { KEY_FIX, ensureOutbox, keyRefused, logWrite, once, outboxLine, outcomeOf, unsettled } from "./outbox";
 import { claimLine, forJudging } from "./claims";
 import { redText, whyRed, type Job, type Why } from "./red";
@@ -9668,7 +9668,7 @@ export class IntakeBrain extends DurableObject<Env> {
   /** For the progress card on the Bridge (294): counts only, no sprint text. */
   async sprintProgress(): Promise<Record<string, unknown>> {
     const { states, src } = await this.sprintStates();
-    return { at: new Date(src.at).toISOString(), github: src.builds !== null && src.pulls !== null, ...progressOf(src.list, states, src.weeks), quality: this.quality(src.rows, 28), qualityBefore: this.quality(src.rows, 28, 28), backups: await this.backups() };
+    return { at: new Date(src.at).toISOString(), github: src.builds !== null && src.pulls !== null, ...progressOf(src.list, states, src.weeks), quality: this.quality(src.rows, 28), qualityBefore: this.quality(src.rows, 28, 28), costs: this.costs(), backups: await this.backups() };
   }
   /** The last `days`, ending `ago` days back. Null when GitHub could not be read: unknown is not zero. */
   private quality(rows: PullRow[] | null | undefined, days: number, ago = 0): Quality | null {
@@ -12538,6 +12538,10 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     if (prev !== null && next === prev) return; // nothing changed: no empty commit (the main guard would flag it)
     await this.gh("PUT", `/repos/${repo}/contents/${path}`, { message, content: b64(next), ...(sha ? { sha } : {}) });
   }
+  /** Cost per passed build for the Bridge (202). Null = could not read the log; [] = nothing found. Never throws. */
+  private costs(): ReturnType<typeof costsOf> | null {
+    try { return costsOf(this.ctx.storage.sql.exec("SELECT repo, issue, agent, at, outcome FROM attempts").toArray().map((t) => ({ repo: String(t.repo), issue: Number(t.issue), agent: String(t.agent), at: Number(t.at), outcome: String(t.outcome) })), Date.now(), 28); } catch { return null; }
+  }
 }
 
 // ── Not live yet (637J) ─────────────────────────────────────────────────────
@@ -14874,6 +14878,8 @@ export function proposalUnread(what: string): string {
 }
 HARBOR_EOF
 cat > src/quality.ts <<'HARBOR_EOF'
+import { costView, type CostView } from "./cost-per-pass";
+
 /**
  * Quality beside health (runway 102, and the numbers of 37): not "is Harbor up" but "is the work any good". Plain counts from
  * GitHub's pull requests and Harbor's own log of tries. Nothing is estimated: a number nobody recorded is said to be missing.
@@ -14916,6 +14922,18 @@ export function weekMessage(now: Quality | null, before: Quality | null, spend: 
     now.tasks ? `- Needed more than one try: ${now.reworked} of ${now.tasks} tasks.` : "- Tries per task: none on record this week.",
     `- Model spend Harbor can see: $${spend.usd.toFixed(2)} for ${spend.calls} calls. Builds run on subscriptions, so a price per merged change isn't known.`,
   ].join("\n");
+}
+
+/** Engines that build on a subscription (AGENTS.md: builds run on subscriptions): no price, so "on the plan", never $0. */
+const PLAN_ENGINES = new Set(["claude", "grok", "gemini", "antigravity"]);
+/**
+ * Cost per passed build from the attempts Harbor already logs (nothing new is measured). The log holds no dollars,
+ * so a plan engine is "on the plan" and any other engine's cost is "not recorded". Same window as qualityOf.
+ */
+export function costsOf(tries: { repo: string; issue: number; agent?: string; at: number; outcome: string }[], end: number, days = 28): CostView[] {
+  const from = end - days * DAY;
+  const runs = tries.filter((t) => t.at > from && t.at <= end).map((t) => ({ agent: t.agent, build: `${String(t.repo).toLowerCase()}#${t.issue}`, outcome: t.outcome, plan: PLAN_ENGINES.has(String(t.agent ?? "").toLowerCase()) }));
+  return costView(runs);
 }
 HARBOR_EOF
 
@@ -26123,7 +26141,7 @@ cat > src/cost-per-pass.ts <<'HARBOR_EOF'
 // Under five merged builds the row says "too few to compare". With no merged build it says
 // "none passed" and what was spent. It never divides by zero and never shows Infinity.
 // costLines(...) gives one line per agent, money with two decimals and a dollar sign, highest total first.
-// Pure code. No network, no model, no clock, no storage. Nothing in Harbor calls this yet.
+// Pure code. No network, no model, no clock, no storage. The Bridge reads costView() (part 2).
 
 export interface CostRun {
   agent?: unknown;
@@ -26296,7 +26314,8 @@ function describe(r: PassRow): string {
     parts.push("none passed");
     if (r.spent !== null) parts.push(money(r.spent) + " spent");
   } else if (r.perPass !== null) {
-    parts.push(money(r.perPass) + " per build that passed");
+    // Fault fixed (part 2): with unrecorded runs the spend is only what was recorded, so the rate is a floor.
+    parts.push((r.unrecorded > 0 ? "at least " : "") + money(r.perPass) + " per build that passed");
   } else if (hasMoneySide && r.spent !== null) {
     // Priced tries, but no priced build was merged. Plan merges are shown apart, so this is not a rate.
     parts.push(money(r.spent) + " spent, no priced build passed");
@@ -26331,6 +26350,24 @@ export function costLines(input: unknown): string[] {
     return x.agent.localeCompare(y.agent);
   });
   return agents.map((a) => a.agent + " · " + a.bits.join("; "));
+}
+
+export type CostState = "few" | "plan" | "price" | "atleast" | "unrecorded";
+export interface CostView { agent: string; passed: number; state: CostState; perPass: number | null; text: string }
+
+/** One short line per engine for the Bridge: engine, passed, and cost per pass, "at least" or "on the plan". Under five passed is "too few". */
+export function costView(runs: unknown): CostView[] {
+  const list = rowsOf(runs).map((r) => ({ ...r, kind: "build" }));
+  return costPerPass(list).map((r) => {
+    const money_ = r.pricedRuns > 0 || r.unrecorded > 0;
+    let state: CostState, text: string;
+    if (r.planRuns > 0 && !money_) { state = "plan"; text = "on the plan"; }
+    else if (r.merged < FEW) { state = "few"; text = "too few"; }
+    else if (r.perPass === null) { state = "unrecorded"; text = "cost not recorded"; }
+    else if (r.unrecorded > 0) { state = "atleast"; text = "at least " + money(r.perPass); }
+    else { state = "price"; text = money(r.perPass); }
+    return { agent: r.agent, passed: r.merged, state, perPass: state === "atleast" || state === "price" ? r.perPass : null, text };
+  });
 }
 HARBOR_EOF
 
