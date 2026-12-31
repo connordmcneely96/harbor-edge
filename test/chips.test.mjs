@@ -26,7 +26,7 @@ function makeFakeDoc() {
 test("proof: a paused Harbor shows no Build chip", () => {
   const chips = chipsFor("card", { hasCard: true, paused: true, hasNotebook: true });
   assert.equal(chips.some((c) => c.id === "build-it"), false);
-  const live = chipsFor("card", { hasCard: true, paused: false, hasNotebook: true });
+  const live = chipsFor("card", { hasCard: true, paused: false, hasNotebook: true, buildsAvailable: true, claudeAvailable: true });
   assert.equal(live.some((c) => c.id === "build-it"), true);
 });
 
@@ -55,7 +55,7 @@ test("proof: never more than four and never approve, merge, or deploy", () => {
 
 test("proof: using one fills the box and sends nothing, and open order does not jump", () => {
   const h0 = {};
-  const openChips = chipsFor("card", { hasCard: true, paused: false, hasNotebook: true }, h0);
+  const openChips = chipsFor("card", { hasCard: true, paused: false, hasNotebook: true, buildsAvailable: true, claudeAvailable: true }, h0);
   const firstIdBefore = openChips[0].id;
   const h1 = used(h0, openChips[2]);
   assert.equal(openChips[0].id, firstIdBefore);
@@ -66,7 +66,7 @@ test("proof: using one fills the box and sends nothing, and open order does not 
   bar.children[0].click();
   assert.equal(box, openChips[0].text);
   assert.equal(sent, 0);
-  const reopened = chipsFor("card", { hasCard: true, paused: false, hasNotebook: true }, h1);
+  const reopened = chipsFor("card", { hasCard: true, paused: false, hasNotebook: true, buildsAvailable: true, claudeAvailable: true }, h1);
   assert.equal(reopened[0].id, openChips[2].id);
 });
 
@@ -75,4 +75,10 @@ test("proof: no facts read shows no chips and keeps distinct statuses", () => {
   assert.deepEqual(chipsFor("card", null), []);
   assert.equal(chipsWithStatus("unknown-place", { hasCard: true }).status, "not on record");
   assert.equal(render([], () => {}, makeFakeDoc()), null);
+});
+
+test("review: a fact nobody read leaves its button out", async () => {
+  const { chipsFor } = await import("../harbor-app/chips.js");
+  for (const place of ["card", "build", "thread", "bridge"]) assert.deepEqual(chipsFor(place, {}), [], place);
+  assert.deepEqual(chipsFor("card", { hasCard: true, paused: false }).map((c) => c.id), ["revise"]);
 });

@@ -7,13 +7,14 @@ export const MIN_BUTTON_HEIGHT_PX = 44;
 const FORBIDDEN_RE = /\b(?:approve|merge|deploy)\b/i;
 const VALID_PLACES = new Set(["card", "build", "thread", "bridge"]);
 
+// Every fact must be known and true. One nobody read is left out: a button that may not work is worse than none.
 const CATALOG = [
   {
     id: "build-it",
     label: "Build it",
     text: "Build it.",
     places: ["card"],
-    canShow: (facts) => facts.hasCard === true && facts.paused === false && facts.buildsAvailable !== false,
+    canShow: (facts) => facts.hasCard === true && facts.paused === false && facts.buildsAvailable === true,
   },
   {
     id: "revise",
@@ -27,14 +28,14 @@ const CATALOG = [
     label: "Ask Claude",
     text: "@Claude ",
     places: ["card", "build", "thread", "bridge"],
-    canShow: (facts) => facts.claudeAvailable !== false,
+    canShow: (facts) => facts.claudeAvailable === true,
   },
   {
     id: "who-has-this",
     label: "Who has this",
     text: "Who has this?",
     places: ["card", "build", "thread", "bridge"],
-    canShow: (facts) => facts.ownerLookupAvailable !== false,
+    canShow: (facts) => facts.ownerLookupAvailable === true,
   },
   {
     id: "make-audio",
@@ -48,7 +49,7 @@ const CATALOG = [
     label: "Check status",
     text: "What is the current status?",
     places: ["build", "bridge"],
-    canShow: (facts) => facts.statusAvailable !== false,
+    canShow: (facts) => facts.statusAvailable === true,
   },
 ];
 
