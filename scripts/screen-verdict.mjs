@@ -96,8 +96,15 @@ async function runWithLocalBrowser(checks, outDir, repo) {
   }
   const results = [];
   const cors = { "access-control-allow-origin": origin, "access-control-allow-credentials": "true", "access-control-allow-headers": "content-type", "access-control-allow-methods": "GET,POST" };
-  let answer = () => ({ ok: true });
-  try { ({ answer } = await import(join(repo, "test/look/world.mjs"))); } catch { /* unknown paths fall back to ok */ }
+  let answer;
+  try {
+    await import(join(repo, "test/hooks.mjs")); // the made-up data is written in the app's own TypeScript
+    ({ answer } = await import(join(repo, "test/look/world.mjs")));
+  } catch (err) { // an empty Harbor would fail or pass for the wrong reason
+    await browser.close();
+    server.close();
+    return checks.map((c) => ({ ...c, status: STATUS_BLOCKED, why: `the made-up data did not load: ${plain(String(err?.message ?? err).split("\n")[0])}` }));
+  }
   for (const c of checks) {
     if (!browser.isConnected()) { results.push({ ...c, status: STATUS_BLOCKED, why: "the browser stopped" }); continue; }
     const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true, serviceWorkers: "block" });
@@ -108,6 +115,7 @@ async function runWithLocalBrowser(checks, outDir, repo) {
       if (u.hostname !== "acme.spaces.example.com") { errors.push(`blocked live address: ${u.hostname}`); return r.abort(); }
       if (req.method() === "OPTIONS") return r.fulfill({ status: 204, headers: cors });
       const body = req.method() === "GET" ? answer(u.pathname) : { ok: true };
+      if (!body) errors.push(`it asks for ${u.pathname}, which test/look/world.mjs doesn't know`);
       return r.fulfill({ status: body ? 200 : 404, headers: cors, json: body ?? {} });
     });
     const page = await ctx.newPage();
