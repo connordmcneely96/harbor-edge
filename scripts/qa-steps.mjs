@@ -23,7 +23,7 @@ const KNOWN_HEADINGS = new Set([
 const PLACEHOLDER_RE = /^(?:n\/?a|none|tbd|todo|pending|skip(?:ped)?|not applicable|no changes?|\.\.\.|-|_|\s)*$/i;
 const TEMPLATE_RE = /^(?:describe (?:how|the steps) you (?:tested|verified)|add (?:qa|testing) steps here|list steps to verify)/i;
 const EXPECTED_RESULT_RE = /(?:->|=>|\b(?:expect(?:ed|s)?|should|verify|confirm|assert|shows?|returns?|displays?|renders?|passes?|fails?\s+with|outputs?|prints?|appears?|disappears?|stays?|is\s+(?:saved|created|deleted|blocked|rejected|shown|hidden|visible|empty|equal))\b)/i;
-const ACTION_RE = /\b(?:open|go\s+to|navigate|click|tap|press|type|enter|submit|save|create|delete|edit|upload|download|run|execute|call|send|post|get|fetch|load|reload|refresh|visit|sign\s+in|log\s+in|switch|toggle|select|check|pass|give|supply|trigger|start|stop|restart|kill|remove|add|put|set)\b/i;
+const ACTION_RE = /\b(?:open|go\s+to|navigate|click|tap|press|type|enter|submit|save|create|delete|edit|upload|download|run|execute|call|send|post|get|fetch|load|reload|refresh|visit|sign\s+in|log\s+in|switch|toggle|select|give|supply|trigger|start|stop|restart|kill|remove|add|put|set)\b/i;
 const COMPUTER_RE = /\b(?:terminal|cli|shell|console|bash|zsh|npm\s+|node\s+|pnpm\s+|yarn\s+|git\s+|wrangler|curl|docker|sql|psql|sqlite|localhost|devtools|inspector|vscode|editor|command\s+line|run\s+`)/i;
 
 function normalizeHeading(text) {
@@ -49,9 +49,10 @@ export function readSteps(body) {
       rawSteps: [],
     };
   }
-  const lines = body.replace(/\r\n/g, '\n').split('\n');
+  // A template's hints often sit in a comment over several lines: blank them, keep the line numbers.
+  const lines = body.replace(/\r\n/g, '\n').replace(/<!--[\s\S]*?(?:-->|$)/g, (c) => c.replace(/[^\n]/g, '')).split('\n');
   let inFence = false;
-  let fenceChar = '';
+  let fence = '';
   let sectionLevel = null;
   let sectionHeading = null;
   let duplicateHeading = false;
@@ -66,10 +67,10 @@ export function readSteps(body) {
     if (fenceMatch) {
       if (!inFence) {
         inFence = true;
-        fenceChar = fenceMatch[1][0];
-      } else if (trimmed.startsWith(fenceChar.repeat(3))) {
+        fence = fenceMatch[1];
+      } else if (trimmed.startsWith(fence) && /^[`~]+$/.test(trimmed)) {
         inFence = false;
-        fenceChar = '';
+        fence = '';
       }
       continue;
     }
@@ -106,7 +107,9 @@ export function readSteps(body) {
     const itemMatch = /^(?:\d+[.)]|[-*+])\s+(.*)$/.exec(noComments);
     if (itemMatch) {
       const text = stripCheckbox(itemMatch[1]);
-      rawSteps.push({ line: i + 1, text });
+      // A point under a step belongs to it: "1. Open the page" and below it "- Expected: the list".
+      if (/^(?:\s{2,}|\t)/.test(rawLine) && rawSteps.length > 0) rawSteps[rawSteps.length - 1].text += `; ${text}`;
+      else rawSteps.push({ line: i + 1, text });
     } else if (rawSteps.length > 0 && /^\s/.test(rawLine) && !noComments.startsWith('>')) {
       // Only an indented line continues the previous step.
       rawSteps[rawSteps.length - 1].text = `${rawSteps[rawSteps.length - 1].text} ${noComments}`.trim();
@@ -232,7 +235,7 @@ export function phoneList(parsed) {
     .join('\n');
 }
 
-const NPM_RUN_RE = /\bnpm\s+run\s+([A-Za-z0-9:_-]+)/g;
+const NPM_RUN_RE = /\bnpm\s+(?:run(?:-script)?\s+(?:-{1,2}[\w-]+\s+)*([A-Za-z0-9:_][A-Za-z0-9:_.-]*)|(test|start)\b)/g;
 
 /**
  * Report check commands named in steps that do not exist in package.json scripts.
@@ -247,7 +250,7 @@ export function findMissingCommands(parsed, packageJsonScripts) {
     NPM_RUN_RE.lastIndex = 0;
     let m;
     while ((m = NPM_RUN_RE.exec(text)) !== null) {
-      const name = m[1];
+      const name = (m[1] ?? m[2]).replace(/[.:]+$/, '');
       if (!Object.prototype.hasOwnProperty.call(packageJsonScripts, name)) {
         missing.add(name);
       }

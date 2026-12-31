@@ -112,3 +112,12 @@ test('unreadable body gives exit code 2', () => {
   assert.equal(res.judgment.verdict, 'could_not_read');
   assert.equal(res.exitCode, EXIT_COULD_NOT_READ);
 });
+
+test('review: comments over lines, points under a step, longer fences, and flags', () => {
+  assert.equal(judge(readSteps('## Testing\n<!--\n1. Open the page, it should show a list\n-->\n')).verdict, 'none');
+  const p = readSteps('## QA\n1. Open the app\n   - Expected: the list shows\n2. Tap Save\n   It should say saved');
+  assert.equal(p.steps.length, 2); assert.equal(judge(p).verdict, 'good');
+  assert.equal(readSteps('## QA\n````\n```\n1. Open it, it should show\n```\n````\n').steps.length, 0);
+  assert.equal(judge(readSteps('## QA\n- Verify all the tests pass')).verdict, 'too_thin');
+  assert.deepEqual(findMissingCommands(['Run npm run -s typecheck. It passes', 'npm test', 'npm run nope.'], { typecheck: 'x' }).missing, ['nope', 'test']);
+});
