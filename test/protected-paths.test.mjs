@@ -126,3 +126,18 @@ test("proof: unknown commit and empty input exit 2 (can't tell)", () => {
     assert.equal(checkProtectedPaths({ repo: dir, base: "", head: "" }).exitCode, EXIT_CANT_TELL);
   });
 });
+
+test("review: a folder with an accent is still seen, and what landed on main since is not blamed on the change", () => {
+  withRepo((dir, base) => {
+    git(dir, ["checkout", "-q", "-b", "work"]);
+    mkdirSync(join(dir, "caf\u00e9"));
+    writeFileSync(join(dir, "caf\u00e9", "AGENTS.md"), "x\n");
+    const head = commit(dir, "nested");
+    git(dir, ["checkout", "-q", "main"]);
+    writeFileSync(join(dir, "skills", "demo", "SKILL.md"), "# changed on main\n");
+    const main = commit(dir, "main moved");
+    const res = checkProtectedPaths({ repo: dir, base: main, head });
+    assert.deepEqual(res.findings.map((f) => f.path), ["caf\u00e9/AGENTS.md"]);
+    assert.equal(base.length, 40);
+  });
+});

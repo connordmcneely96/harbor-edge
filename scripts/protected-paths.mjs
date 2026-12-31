@@ -43,6 +43,13 @@ export const PROTECTED = Object.freeze({
     { path: "src/loop-guard.ts", why: "The loop guard stops runaway automated retries." },
     { path: "src/provider-rules.ts", why: "Provider rules govern model and external service access." },
     { path: "src/contract.ts", why: "The contract defines shared boundaries between components." },
+    { path: "src/merge.ts", why: "This decides who may merge from the app." },
+    { path: "src/admission.ts", why: "This decides which builds may start." },
+    { path: "src/breaker.ts", why: "This stops work going to a tool or model that keeps failing." },
+    { path: "src/seat-rights.ts", why: "This decides what each agent's key may do." },
+    { path: "src/needs-person.ts", why: "This lists what always waits for a person." },
+    { path: "scripts/dispatch.mjs", why: "This starts builds and holds the limit on how many run." },
+    { path: "setup.sh", why: "This is what a deploy runs." },
   ],
 });
 
@@ -102,16 +109,15 @@ function tryGit(repo, args) {
 function parseRawDiff(rawOut) {
   // Format: :<oldmode> <newmode> <oldsha> <newsha> <status>\t<path>[\t<newpath>]
   const entries = [];
-  for (const line of rawOut.split(/\r?\n/)) {
-    if (!line.startsWith(":")) continue;
-    const tabIdx = line.indexOf("\t");
-    if (tabIdx < 0) continue;
-    const meta = line.slice(1, tabIdx).trim().split(/\s+/);
-    const paths = line.slice(tabIdx + 1).split("\t");
-    const [oldMode = "", newMode = "", , , statusRaw = ""] = meta;
+  // Read with -z: without it git quotes a path with an accent, and a quoted name matches nothing.
+  const parts = rawOut.split("\0");
+  for (let i = 0; i < parts.length; ) {
+    const head = parts[i++];
+    if (!head.startsWith(":")) continue;
+    const [oldMode = "", newMode = "", , , statusRaw = ""] = head.slice(1).trim().split(/\s+/);
     const status = statusRaw[0] || "";
-    const oldPath = paths[0] || "";
-    const newPath = paths.length > 1 ? paths[1] : oldPath;
+    const oldPath = parts[i++] ?? "";
+    const newPath = status === "R" || status === "C" ? parts[i++] ?? "" : oldPath;
     entries.push({ oldMode, newMode, status, statusRaw, oldPath, newPath });
   }
   return entries;
@@ -120,10 +126,13 @@ function parseRawDiff(rawOut) {
 function parseNumstat(numOut) {
   // Key by new path (and old path for renames).
   const stats = new Map();
-  for (const line of numOut.split(/\r?\n/)) {
+  const fields = numOut.split("\0");
+  for (let i = 0; i < fields.length; ) {
+    const line = fields[i++];
     if (!line) continue;
     const parts = line.split("\t");
     if (parts.length < 3) continue;
+    if (parts[2] === "") { parts[2] = fields[i++] ?? ""; parts.push(fields[i++] ?? ""); } // a rename: old name, then new
     const added = parts[0] === "-" ? 0 : Number(parts[0]) || 0;
     const deleted = parts[1] === "-" ? 0 : Number(parts[1]) || 0;
     const total = added + deleted;
@@ -175,11 +184,17 @@ export function checkProtectedPaths({ repo, base, head }) {
   if (!headCheck.ok) {
     return { exitCode: EXIT_CANT_TELL, findings: [], reason: `can't tell: unknown commit ${clean(head)}` };
   }
-  const rawRes = tryGit(repo, ["diff", "--raw", "-M", base, head]);
+  // From where the change began, so what landed on main since is not called part of it.
+  const forkRes = tryGit(repo, ["merge-base", base, head]);
+  if (!forkRes.ok) {
+    return { exitCode: EXIT_CANT_TELL, findings: [], reason: "can't tell: the two commits share no history" };
+  }
+  const from = forkRes.out.trim();
+  const rawRes = tryGit(repo, ["diff", "--raw", "-z", "-M", from, head]);
   if (!rawRes.ok) {
     return { exitCode: EXIT_CANT_TELL, findings: [], reason: "can't tell: could not diff commits" };
   }
-  const numRes = tryGit(repo, ["diff", "--numstat", "-M", base, head]);
+  const numRes = tryGit(repo, ["diff", "--numstat", "-z", "-M", from, head]);
   const numStats = numRes.ok ? parseNumstat(numRes.out) : new Map();
   const entries = parseRawDiff(rawRes.out);
   const findings = [];
