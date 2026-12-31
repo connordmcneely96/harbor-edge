@@ -70,7 +70,12 @@ export function judge(controls, answers, root, now, fs) {
     if (now - at > OLD_DAYS * DAY) return row("not checked", `last checked ${Math.floor((now - at) / DAY)} days ago`);
     if (a.state === "doesn't apply") return row(a.state, line(a.note));
     const p = proofOk(a.proof, root, fs);
-    return p.ok ? row("met", line(a.note), { proof: line(a.proof), link: p.link }) : row("not checked", `it says met, but ${p.why}`);
+    if (!p.ok) return row("not checked", `it says met, but ${p.why}`);
+    // What calls it: each named place must be real too, or "met" is for code nothing runs.
+    const by = Array.isArray(a.calledBy) ? a.calledBy : [];
+    if (!by.length) return row("not checked", "it says met, but not what calls it");
+    for (const c of by) { const q = proofOk(c, root, fs); if (!q.ok || q.link || !/:\d+$/.test(String(c))) return row("not checked", `it says met, but a caller is not a file and line (${line(c, 60)})`); }
+    return row("met", line(a.note, 400), { proof: line(a.proof), link: p.link, calledBy: by.map((c) => line(c, 80)) });
   });
   rows.sort((x, y) => STATES.indexOf(x.state) - STATES.indexOf(y.state));
   return { rows, strays };
@@ -83,7 +88,7 @@ export function page(res, questions, source = "") {
   for (const q of questions) out.push(`- **${line(q.ask)}** ${count(all.filter((r) => q.outcomes.includes(r.outcome)))}`);
   for (const s of STATES) {
     const rows = all.filter((r) => r.state === s); if (!rows.length) continue;
-    out.push("", `## ${s[0].toUpperCase()}${s.slice(1)} (${rows.length})`, "", ...rows.map((r) => `- **${line(r.id)}** ${line(r.name)}${r.proof ? `. Proof: ${r.proof}` : ""}${r.why ? `. ${r.why}` : ""}`));
+    out.push("", `## ${s[0].toUpperCase()}${s.slice(1)} (${rows.length})`, "", ...rows.map((r) => `- **${line(r.id)}** ${line(r.name)}${r.proof ? `. Proof: ${r.proof}` : ""}${r.calledBy ? `. Called by: ${r.calledBy.join(", ")}` : ""}${r.why ? `. ${r.why}` : ""}`));
   }
   if (links) out.push("", `${links} proof link${links > 1 ? "s were" : " was"} not opened by this script.`);
   if (res.strays.length) out.push("", `Answers for controls that aren't in the list: ${res.strays.map((x) => line(x, 40)).join(", ")}.`);
@@ -95,9 +100,11 @@ export function main(argv, now = Date.now(), log = console) {
   const opt = { controls: "docs/agent-baseline.json", root: "." };
   for (let i = 0; i < argv.length; i += 2) {
     const k = argv[i]?.replace(/^--/, "");
-    if (!["controls", "answers", "root", "out"].includes(k) || !argv[i + 1]) { log.error(`Don't know ${argv[i]}, or it has no value.`); return 2; }
+    if (!["controls", "answers", "root", "out", "now"].includes(k) || !argv[i + 1]) { log.error(`Don't know ${argv[i]}, or it has no value.`); return 2; }
     opt[k] = argv[i + 1];
   }
+  // --now YYYY-MM-DD fixes the clock (noon UTC), so the committed page can be made again byte for byte.
+  if (opt.now !== undefined) { now = /^\d{4}-\d{2}-\d{2}$/.test(opt.now) ? Date.parse(`${opt.now}T12:00:00Z`) : NaN; if (!Number.isFinite(now)) { log.error(`--now must be a date like 2026-12-31: ${line(opt.now, 40)}`); return 2; } }
   const load = (f, what) => { try { return JSON.parse(readFileSync(f, "utf8")); } catch (e) { log.error(`Could not read the ${what} (${e.code === "ENOENT" ? "it isn't there" : "it isn't valid JSON"}): ${f}`); return undefined; } };
   if (!opt.answers) { log.error("Give --answers <file>."); return 2; }
   const raw = load(opt.controls, "controls"), ans = load(opt.answers, "answers");
