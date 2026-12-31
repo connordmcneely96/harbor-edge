@@ -17,6 +17,8 @@ const KNOWN_HEADINGS = new Set([
   'test plan',
   'how to test',
   'how to verify',
+  'steps to test',
+  'manual testing',
   'verification',
 ]);
 

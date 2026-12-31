@@ -6878,6 +6878,13 @@ export function quizIntent(body: string, selfName = ""): ReturnType<typeof quizC
   return quizCommand(withoutSelf(body, selfName));
 }
 
+/** Runway 153, part 2: "must I look at #12", "must I look at harbor-edge#12", "… #12 in harbor-edge". Kept apart from repoCommand's type. */
+export function lookIntent(body: string, selfName = ""): { pr: number; repo?: string } | null {
+  const m = /^(?:must|do|should) (?:i|we) (?:look at|check|read|review) (?:(?:pr |pull request |pull )?([\w.-]+(?:\/[\w.-]+)?)?#|(?:pr |pull request |pull ))\s*(\d{1,7})(?: in ([\w./-]+?))?[?.! ]*$/i.exec(withoutSelf(body, selfName));
+  const repo = m?.[1] ?? m?.[3];
+  return m ? { pr: Number(m[2]), ...(repo ? { repo } : {}) } : null;
+}
+
 /** Commands that decide something. Agents may ask, read and draft; only a person approves, skips, picks a repo or starts work. */
 export function decides(action: string, body: string, selfName = ""): boolean {
   if (["build", "skip", "run", "resume"].includes(action)) return true; // pausing is the safe direction: anyone may
@@ -7227,6 +7234,11 @@ export class AgentBrain extends DurableObject<Env> {
         else if (action === "run") reply = await intake.runNow(who, spaceId, threadRootId);
         else reply = await intake.setPaused(action === "pause", who);
         return void (await say(reply));
+      }
+      const lk = lookIntent(inv.trigger.body, selfName);
+      if (lk) {
+        await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body: await intake.mustLook(lk.pr, lk.repo), actingMode: "direct" });
+        return void (await this.report(inv.id, { state: "done" }));
       }
       const dl = deliveryCommand(inv.trigger.body, selfName);
       if (dl) return void (await say(await intake.delivery({ kind: "ask", ask: dl, spaceId }).catch(() => "Could not read that. That is not the same as nothing found.")));
@@ -9108,6 +9120,7 @@ import { BudgetError, ROUTER_VERSION, assertDataRule, dataRulesLine, extractJson
 import { alertChannels, alertsLine, notify, telegramChats, telegramDiagnose, type Alert } from "./notify";
 import { newVapid, pushText, sendPush, type PushSub, type VapidKeys } from "./push";
 import { checksWord, layOut, type PullFile } from "./review";
+import { needsOf } from "./verdict-line"; // runway 153, part 2
 import { BREAKER_KEY, SPRINTS, alertFor, ask as breakerAskOne, breakerStatusLine, guarded, loadBreakers, modelName, report as breakerReportOne, retryAt, saveBreakers, type Verdict } from "./breaker-use";
 import type { Breakers } from "./breaker";
 import { promptHasNote, reuseKey, sqlReuseStore, withReuse, type ReuseStore } from "./answer-reuse";
@@ -12895,11 +12908,26 @@ export class IntakeBrain extends DurableObject<Env> {
       state: p.merged ? "merged" : p.state === "closed" ? "closed" : p.draft ? "draft" : "open", conflicts: p.mergeable === false && !p.merged,
       add: p.additions, del: p.deletions, files: p.changed_files, more: Math.max(0, p.changed_files - files.length), secret,
       checks: { word: checks ? checksWord(runs) : "unknown", runs: runs.map((r) => ({ name: r.name, state: r.status !== "completed" ? "running" : r.conclusion, url: r.html_url })) },
-      chapters: layOut(files, { secret }), first: lookFirst(files), sha: p.head.sha,
+      chapters: layOut(files, { secret }), first: lookFirst(files), needs: needsOf(files, Math.max(0, p.changed_files - files.length)), sha: p.head.sha,
       // Notes go to the builder on this pull request's own branch, so it must be open and come from this repo.
       fix: { open: p.state === "open" && p.head.repo?.full_name?.toLowerCase() === repo.toLowerCase(), ...this.lastFix(repo, pr, p.head.sha) },
       ...(mayMerge(this.env.MERGE_MEMBERS, memberId) && p.state === "open" ? { merge: { sha: p.head.sha, block: mergeBlock(repo, p as unknown as MergePull, files, checks ? runs : null) } } : {}),
     };
+  }
+
+  /** Runway 153, part 2: must a person look at this pull request? Words for chat; never throws. */
+  async mustLook(pr: number, named?: string): Promise<string> {
+    try {
+      // The same number exists in more than one repo, so it is never guessed.
+      const seen = [...new Set(this.ctx.storage.sql.exec("SELECT repo FROM pulls WHERE pr = ?", pr).toArray().map((r) => String(r.repo)))].filter((r) => this.buildRepos().includes(r));
+      const repo = named ? this.matchRepo(named) : seen.length === 1 ? seen[0]! : null;
+      if (!repo) return named ? "Harbor only reads pull requests in its own build repos. `@LLD Agent repos` lists them." : `#${pr} is in more than one repo, or none I know. Say which: \`must I look at harbor-edge#${pr}\`.`;
+      const files = (await this.gh("GET", `/repos/${repo}/pulls/${pr}/files?per_page=100`)) as PullFile[];
+      const p = (await this.gh("GET", `/repos/${repo}/pulls/${pr}`)) as { changed_files?: number; base?: { repo?: { private?: boolean } } };
+      if (p.base?.repo?.private !== false) return `#${pr} is in a private repo, so its file names stay out of the thread. Open it in Harbor.`;
+      const n = needsOf(files, typeof p.changed_files === "number" ? Math.max(0, p.changed_files - files.length) : 0);
+      return n ? `#${pr}: ${n.line}. It blocks nothing; a person still merges.` : `I could not check #${pr}. Look on GitHub.`;
+    } catch { return `I could not read #${pr}, so I can't say. Look on GitHub.`; }
   }
 
   /** The last notes sent on a pull request, and whether a newer commit has come since. */
@@ -30950,6 +30978,7 @@ cat > src/cross-check.ts <<'HARBOR_EOF'
 import { routeTask } from "./router";
 import { chapterOf } from "./review";
 import { engineMember, handoffBlock, type TrainMember } from "./train";
+import { checkerPack, mergeVerdicts, overall, phoneText, readVerdicts, type CriterionPoint } from "./criterion-check";
 
 export const ENGINES = ["gemini", "claude", "grok"] as const;
 export type Engine = (typeof ENGINES)[number];
@@ -31239,6 +31268,7 @@ const COUNTED = ["asking", "asked", "answered", "nobody", "unsure"];
 type Row = Record<string, unknown>;
 
 const rowsOf = (io: CrossIO, repo: string, pr: number): Row[] => io.sql.exec("SELECT * FROM cross_checks WHERE repo = ? AND pr = ? ORDER BY round", repo, pr).toArray();
+const getState = (io: CrossIO, r: Row): string => String(io.sql.exec("SELECT state FROM cross_checks WHERE repo = ? AND pr = ? AND round = ?", r.repo, r.pr, r.round).toArray()[0]?.state ?? "");
 const setState = (io: CrossIO, r: Row, state: string, note: string | null = null) => io.sql.exec("UPDATE cross_checks SET state = ?, note = COALESCE(?, note) WHERE repo = ? AND pr = ? AND round = ?", state, note, r.repo, r.pr, r.round);
 /** Requests made today (UTC), the ones that count against the limit. */
 export function sentToday(io: CrossIO): number {
@@ -31334,12 +31364,15 @@ export async function onGreen(io: CrossIO, g: Green): Promise<Result> {
     if (who.to !== "engine") return skip("no other engine", `Cross-check skipped: ${plainWords(who.reason, 200)}.`);
     const member = engineMember(members, who.engine)!;
 
-    let order: Order = {};
+    let order: StoredOrder = {};
     if (g.issue && g.issueRepo) {
       try { order = orderFrom(((await io.gh(`/repos/${g.issueRepo}/issues/${g.issue}`)) as { body?: unknown })?.body); } catch { return cannot("the order"); }
+      order.points = pointsFrom(order.proof);
     }
+    order.ref = pull.headRef;
+    order.lines = files.reduce((n, f) => n + (Number(f.additions) || 0) + (Number(f.deletions) || 0), 0);
     io.sql.exec("UPDATE cross_checks SET builder = ?, engine = ?, member = ?, space = ?, root = ?, files = ?, ord = ?, state = 'waiting' WHERE repo = ? AND pr = ? AND round = ? AND state = 'checking'", builder, who.engine, member.id, g.space, g.root, JSON.stringify(files.map((f) => f.filename)), JSON.stringify(order), repo, pr, round);
-    return await sendRow(io, repo, pr, round, member, brief(order, files));
+    return await sendRow(io, repo, pr, round, member, blindAsk(order, files, builder));
   } catch (err) {
     console.error(JSON.stringify({ msg: "cross-check failed", error: String(err).slice(0, 200) }));
     return "failed";
@@ -31349,7 +31382,66 @@ export async function onGreen(io: CrossIO, g: Green): Promise<Result> {
 /** Rowboat's mention link, with the name made plain first: a name with brackets or a newline can't add a second link. */
 const mention = (m: TrainMember) => `[@${plainWords(m.displayName, 60) || "agent"}](#member:${String(m.id).replace(/[^\w-]/g, "")})`;
 
-const brief = (order: Order, files: ChangeFile[]) => reviewBrief(order, files);
+/** What the order file stores beside goal, files and proof (runway 154): the points, the branch and the size of the change. */
+interface StoredOrder extends Order { points?: CriterionPoint[] | null; ref?: string; lines?: number }
+
+/** One point per line (or per ";") of the issue's Proof part. No Proof part: null, which is "not on record", never an empty list. */
+export function pointsFrom(proof: unknown): CriterionPoint[] | null {
+  const t = typeof proof === "string" ? proof : "";
+  const parts = t.split(/\r?\n|;/).map((l) => l.replace(/^\s*(?:[-*]|\d{1,2}[.)])\s+/, "").replace(/^\s*\[[ xX]\]\s*/, "").trim()).filter(Boolean).slice(0, 20);
+  return parts.length ? parts.map((text, i) => ({ id: `P${i + 1}`, text: text.slice(0, 400) })) : null;
+}
+
+const ZW = "[\\u200b-\\u200f\\u2060\\ufeff]*";
+/** The builder's name, its branch and commit trailers, taken out of any text the checker will see. */
+export function hideBuilder(v: string, builder: Engine | null, headRef?: string | null): string {
+  let t = String(v ?? "").normalize("NFKC");
+  const ref = String(headRef ?? "").trim();
+  if (ref) t = t.split(ref).join("[branch]");
+  t = t.replace(/^[^\S\n]*(?:co-authored-by|signed-off-by|generated with)\b.*$/gim, "[commit line]");
+  const names = new Set<string>(builder ? [builder] : []);
+  const fromRef = builderOf(ref); if (fromRef) names.add(fromRef);
+  for (const n of names) t = t.replace(new RegExp(`(?<![A-Za-z0-9])${n.split("").join(ZW)}(?![A-Za-z0-9])`, "gi"), "[builder]");
+  return t;
+}
+
+/** The ask: points, the change and how to answer, with the builder left out. Says in one line what was left out. */
+export function blindAsk(order: StoredOrder, files: ChangeFile[], builder: Engine | null): string {
+  const ref = order.ref ?? null;
+  const hide = (x: string) => hideBuilder(x, builder, ref);
+  const shown = files.filter((f) => chapterOf(f.filename) !== "made");
+  let left = ALL_LINES;
+  const cuts: string[] = [];
+  const pack = checkerPack(
+    { points: (Array.isArray(order.points) ? order.points : []).map((p) => ({ id: p.id, text: hide(p.text) })) },
+    { files: shown.map((f) => {
+      const lines = typeof f.patch === "string" && f.patch ? f.patch.split("\n") : [];
+      const take = Math.max(0, Math.min(lines.length, FILE_LINES, left));
+      left -= take;
+      if (lines.length > take) cuts.push(`${hide(f.filename)}: ${lines.length - take} of ${lines.length} lines`);
+      return { path: hide(f.filename), kind: "file" as const, content: hide(lines.slice(0, take).join("\n")) };
+    }) },
+  );
+  const note = !Array.isArray(order.points) ? "The issue has no Proof part, so there are no points to check. Say so, and report only what you find wrong." : "";
+  const generated = files.filter((f) => chapterOf(f.filename) === "made").map((f) => hide(f.filename));
+  return [
+    "Left out on purpose: the builder's name, its message, its score and the time.",
+    ...(pack.omitted.length ? [`Also not given: ${pack.omitted.join(", ")}.`] : []),
+    ...(note ? [note] : []),
+    pack.prompt,
+    ...(generated.length ? [`Generated files, named but not included: ${generated.join(", ")}`] : []),
+    ...(cuts.length ? [`Cut because the change is long: ${cuts.join("; ")}`] : []),
+    "",
+    "Answer with one line per point, like `P1: PASS | proof`, where proof is a command and its result, file:line, or a picture. A PASS without proof counts as UNTESTED.",
+    "Then give each other finding with the file, the line, what is wrong, and the steps to repeat it. A finding without steps does not count.",
+  ].join("\n");
+}
+
+const askFor = (ordJson: unknown, files: ChangeFile[], builder: Engine | null): string => {
+  let o: StoredOrder = {};
+  try { const v = JSON.parse(String(ordJson ?? "{}")) as unknown; if (v && typeof v === "object") o = v as StoredOrder; } catch { /* an order that can't be read is "not on record" */ }
+  return blindAsk(o, files, builder);
+};
 
 async function tell(io: CrossIO, g: { space: string; root: string }, body: string): Promise<void> {
   try { await io.post(g.space, g.root, body); } catch { /* the thread line is a courtesy; its failure stops nothing */ }
@@ -31392,7 +31484,7 @@ export async function sweep(io: CrossIO): Promise<string> {
         const files = await readFiles(io, g.repo, g.pr);
         const member = engineMember(await io.members(), String(r.engine));
         if (!member || handoffBlock(member) || !files.length) continue; // try again next time
-        if (await sendRow(io, g.repo, g.pr, Number(r.round), member, brief(JSON.parse(String(r.ord ?? "{}")) as Order, files)) === "asked") n++;
+        if (await sendRow(io, g.repo, g.pr, Number(r.round), member, askFor(r.ord, files, engineName(r.builder))) === "asked") n++;
       } catch { /* next time */ }
     }
     for (const r of io.sql.exec("SELECT * FROM cross_checks WHERE state = 'asked'").toArray()) {
@@ -31412,12 +31504,31 @@ async function settle(io: CrossIO, r: Row): Promise<void> {
   const mine = (at >= 0 ? msgs.slice(at + 1) : msgs).filter((m) => m.memberId === r.member);
   const files: string[] = JSON.parse(String(r.files ?? "[]"));
   if (mine.length) {
+    // An answer about an older commit says nothing about this one. If the head can't be read, wait: not "fine", not "stale".
+    let head = "";
+    try { head = String(((await io.gh(`/repos/${r.repo}/pulls/${r.pr}`)) as { head?: { sha?: unknown } })?.head?.sha ?? ""); } catch { return; }
+    if (!head) return;
+    if (getState(io, r) !== "asked") return; // another sweep settled it while this one waited: one note only
+    const round = Number(r.round);
+    if (head !== String(r.head ?? "")) {
+      setState(io, r, "answered", "answer was about an older commit");
+      await tell(io, { space, root }, `Cross-check, round ${round}: the answer was about an older commit (${plainWords(String(r.head ?? "").slice(0, 7), 10)}), so it was dropped. The newest commit (${plainWords(head.slice(0, 7), 10)}) has not been checked. Advice only. A person merges.`);
+      return;
+    }
     const reads = mine.map((m) => readFindings(m.body, files));
     const rv = reads.find((x) => x.status !== "unreadable") ?? reads[reads.length - 1]!; // the first readable answer, else the last
-    const round = Number(r.round);
-    const step = nextStep(round, rv.findings);
+    let ord: StoredOrder = {};
+    try { const v = JSON.parse(String(r.ord ?? "{}")) as unknown; if (v && typeof v === "object") ord = v as StoredOrder; } catch { /* not on record */ }
+    const points = Array.isArray(ord.points) ? ord.points : null; // no Proof part: not on record, never an empty list
+    const vr = mergeVerdicts(mine.map((m) => readVerdicts(typeof m.body === "string" ? m.body : null, points)));
+    const ov = overall(vr.verdicts, { changedLines: Number(ord.lines) || 0, largeChange: files.length >= 25 });
+    const said = vr.status === "not_on_record" ? "The issue has no Proof part, so there were no points to check." : vr.status === "could_not_read" ? "Could not read the answer." : vr.status === "nothing_found" ? "The answer had no line for any point." : "";
+    let step = nextStep(round, rv.findings);
+    // "clean" next to "needs work" would say two things at once: a failed point goes back, a missing proof goes to a person.
+    if (step === "clean" && points && ov.status !== "pass") step = ov.counts.FAIL && round < MAX_ROUNDS ? "send back" : "needs a person";
     setState(io, r, "answered", rv.status);
-    await tell(io, { space, root }, reviewNote({ reviewer: String(r.engine), round, findings: rv.findings, dropped: rv.dropped, counts: rv.counts, status: rv.status, step }));
+    const note = reviewNote({ reviewer: String(r.engine), round, findings: rv.findings, dropped: rv.dropped, counts: rv.counts, status: rv.status, step });
+    await tell(io, { space, root }, `${said ? `${said}\n` : ""}${phoneText({ overall: ov, verdicts: vr.verdicts })}\n\n${note}`);
     return;
   }
   if (io.now() - Number(r.asked_at) >= ANSWER_HOURS * HOUR_MS) {
@@ -31591,7 +31702,8 @@ function hasConcreteProof(proof: string | null): boolean {
   if (!trimmed) return false;
   // File and line, command+result/exit, or picture reference.
   if (/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+:\d+/.test(trimmed)) return true;
-  if (/(?:exit(?:\s*code)?\s*=?\s*\d+|stdout|stderr|ran\s+`?[^`]+`?)/i.test(trimmed)) return true;
+  // "ran out of time" is not proof: a command in backticks, an exit code, or a labelled output is.
+  if (/(?:\bexit(?:\s*code)?\s*=?\s*\d+|\b(?:stdout|stderr)\s*[:=]|\bran\s+`[^`]+`)/i.test(trimmed)) return true;
   if (/\.(?:png|jpg|jpeg|webp|gif|svg)\b/i.test(trimmed)) return true;
   if (/^picture\s*:/i.test(trimmed)) return true;
   return false;
@@ -31695,6 +31807,32 @@ export function readVerdicts(
   return { status, verdicts, droppedUnknown: droppedIds.length, droppedIds };
 }
 
+const STATUS_RANK: Record<ReadVerdictsStatus, number> = { read: 0, nothing_found: 1, could_not_read: 2, not_on_record: 3 };
+
+/**
+ * Several answers from the checker for the same points. Per point the worst real answer wins, so a later answer
+ * never turns a fail into a pass. An answer that did not mention a point does not undo one that did.
+ */
+export function mergeVerdicts(list: ReadVerdictsResult[] | null | undefined): ReadVerdictsResult {
+  const all = Array.isArray(list) ? list.filter((x) => !!x && Array.isArray(x.verdicts)) : [];
+  if (!all.length) return { status: "could_not_read", verdicts: [], droppedUnknown: 0, droppedIds: [] };
+  const status = all.map((x) => x.status).sort((a, b) => STATUS_RANK[a] - STATUS_RANK[b])[0]!;
+  const order: string[] = [];
+  const by = new Map<string, Verdict[]>();
+  for (const x of all) for (const v of x.verdicts) {
+    if (!by.has(v.id)) { by.set(v.id, []); order.push(v.id); }
+    by.get(v.id)!.push(v);
+  }
+  const verdicts = order.map((id) => {
+    const vs = by.get(id)!;
+    const said = vs.filter((v) => v.note !== "no answer given");
+    const pool = said.length ? said : vs;
+    return pool.reduce((a, b) => (WORST.indexOf(b.status) < WORST.indexOf(a.status) ? b : a));
+  });
+  const droppedIds = all.flatMap((x) => x.droppedIds ?? []);
+  return { status, verdicts, droppedUnknown: droppedIds.length, droppedIds };
+}
+
 export type OverallStatus = "pass" | "needs work" | "look again";
 
 export interface OverallResult {
@@ -31719,6 +31857,7 @@ export function overall(verdicts: Verdict[], options: OverallOptions = {}): Over
     return { status: "needs work", reason: "no verdicts on record", counts };
   }
   for (const v of verdicts) {
+    if (!v || typeof v !== "object") { counts.UNTESTED += 1; continue; }
     if (v.status === "PASS" && hasConcreteProof(v.proof)) counts.PASS += 1;
     else if (v.status === "FAIL") counts.FAIL += 1;
     else if (v.status === "SOMETIMES_FAILS") counts.SOMETIMES_FAILS += 1;
@@ -31759,7 +31898,8 @@ export function phoneText(result: { overall?: OverallResult; verdicts: Verdict[]
   if (summary.counts.PASS > 0 && lines.length < MAX_PHONE_LINES) {
     lines.push(`PASS: ${summary.counts.PASS}`);
   }
-  for (const [i, l] of lines.entries()) { const one = l.replace(/[\p{C}\p{Z}]+/gu, " ").trim(); lines[i] = one.length > 160 ? `${one.slice(0, 159)}…` : one; }
+  // The checker's words go into a thread: no mention, link markup or tag can come through.
+  for (const [i, l] of lines.entries()) { const one = l.replace(/[\p{C}\p{Z}]+/gu, " ").replace(/[@<>`\[\]]/g, "").trim(); lines[i] = one.length > 160 ? `${one.slice(0, 159)}…` : one; }
   if (lines.length <= MAX_PHONE_LINES) return lines.join("\n");
   const hidden = lines.length - (MAX_PHONE_LINES - 1);
   return [...lines.slice(0, MAX_PHONE_LINES - 1), `... +${hidden} more`].join("\n");
@@ -42583,6 +42723,49 @@ export function mustAsk(files: unknown, facts: DiffFacts = {}): MustAsk {
     if (!test && Array.isArray(lines)) for (const l of lines) for (const [what, re] of LINES) if (re.test(l)) add(what, f);
   }
   return { ask: reasons.length > 0, reasons };
+}
+
+export interface Look { ask: boolean; line: string }
+const plain = (s: string) => s.replace(/[\u0000-\u001f\u007f`*_\[\]<>|]/g, "?").slice(0, 80);
+/** "Needs a person: …" or "Nothing here always needs a person". `unread` = files nobody read (a long list is cut): they count as needing a person. Never throws; no answer is `null`, never "nothing". */
+export function lookLine(files: unknown, facts: DiffFacts = {}, unread = 0): Look {
+  const n = Number.isInteger(unread) && unread > 0 ? unread : 0;
+  const m = mustAsk(files, facts), items = m.reasons.map((r) => `${plain(r.what)} (${plain(r.file)})`);
+  if (n) items.push(`${n} file${n === 1 ? "" : "s"} not read`);
+  if (!items.length) return { ask: false, line: "Nothing here always needs a person" };
+  const shown = items.slice(0, 3).join("; "), more = items.length - 3;
+  return { ask: true, line: `Needs a person: ${shown}${more > 0 ? `, and ${more} more` : ""}` };
+}
+/** Added lines per file, from GitHub's patches. A file with no patch has no entry: "lines not known", not "no lines". */
+export function addedFrom(files: { filename: string; patch?: string }[]): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const f of files) if (typeof f?.patch === "string") out[f.filename] = f.patch.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++")).map((l) => l.slice(1));
+  return out;
+}
+/*
+ * setup.sh carries a copy of every src file, so nearly every change touches it. When each changed line in it is also a
+ * changed line of another file here, it is only that copy, and the file itself says nothing. Anything else in it still asks.
+ */
+const END = ["HARBOR", "EOF"].join("_"); // in two pieces, so this file can be embedded itself
+export function onlyCopies(files: { filename: string; patch?: string }[]): boolean {
+  const lines = (p: string, sign: "+" | "-") => p.split("\n").filter((l) => l.startsWith(sign) && !l.startsWith(sign.repeat(3))).map((l) => l.slice(1));
+  const setup = files.find((f) => f.filename === "setup.sh");
+  if (typeof setup?.patch !== "string") return false; // not shown by GitHub: not known, so it asks
+  const others = files.filter((f) => /^(?:src\/.+|wrangler\.toml|package\.json|tsconfig\.json)$/.test(f.filename));
+  if (others.some((f) => typeof f.patch !== "string")) return false;
+  for (const sign of ["+", "-"] as const) {
+    const left = new Map<string, number>();
+    for (const f of others) for (const l of lines(f.patch!, sign)) left.set(l, (left.get(l) ?? 0) + 1);
+    for (const l of lines(setup.patch, sign)) {
+      if (!l || l === END || (l.endsWith(` <<'${END}'`) && /^cat > src\/[\w./-]+ <<'\w+'$/.test(l)) || /^mkdir -p src\/[\w./-]+$/.test(l)) continue;
+      const n = left.get(l) ?? 0; if (!n) return false; left.set(l, n - 1);
+    }
+  }
+  return true;
+}
+/** For a pull request's files. `more` = files GitHub listed but we did not fetch. A throw here is `null` ("could not check"), never "nothing". */
+export function needsOf(files: { filename: string; patch?: string }[], more = 0): Look | null {
+  try { const own = onlyCopies(files) ? files.filter((f) => f.filename !== "setup.sh") : files; return lookLine(own.map((f) => f.filename), { added: addedFrom(own) }, more); } catch { return null; }
 }
 HARBOR_EOF
 
