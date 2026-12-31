@@ -145,6 +145,7 @@ export async function scoreResults(results, taskIds, k = 1) {
       passedIds,
       passedCount: r.passedCases,
       total: r.total,
+      missingIds: ids.filter((id) => !Array.isArray(info.runsByTask[id]) || info.runsByTask[id].length < k),
       notRun: !anyRecorded,
       cost: info.cost,
       timeMs: info.timeMs,
@@ -164,15 +165,18 @@ export function compareModels(rows) {
     const prevSet = new Set(prev.passedIds);
     const curSet = new Set(row.passedIds);
     const gained = row.passedIds.filter((id) => !prevSet.has(id));
-    const broken = prev.passedIds.filter((id) => !curSet.has(id));
-    if (gained.length > 0 && broken.length === 0) {
+    const unknown = new Set(row.missingIds ?? []);
+    const missing = prev.passedIds.filter((id) => unknown.has(id)); // passed before, not run now: not broken, and not fine either
+    const broken = prev.passedIds.filter((id) => !curSet.has(id) && !unknown.has(id));
+    if (gained.length > 0 && broken.length === 0 && missing.length === 0) {
       return { ...row, verdict: "better", change: `better (+${gained.join(", +")})` };
     }
-    if (gained.length === 0 && broken.length === 0) return { ...row, verdict: "same", change: "no change" };
+    if (gained.length === 0 && broken.length === 0 && missing.length === 0) return { ...row, verdict: "same", change: "no change" };
     const parts = [];
     if (gained.length) parts.push(`gained: ${gained.join(", ")}`);
     if (broken.length) parts.push(`broken: ${broken.join(", ")}`);
-    return { ...row, verdict: "not better", change: parts.join("; ") };
+    if (missing.length) parts.push(`not run: ${missing.join(", ")}`);
+    return { ...row, verdict: broken.length || !missing.length ? "not better" : "can't tell", change: parts.join("; ") };
   });
 }
 
@@ -182,7 +186,7 @@ export function formatTable(rows) {
     "|---|---:|---:|---:|---|",
   ];
   for (const r of rows) {
-    const passed = r.notRun ? "not run" : `${r.passedCount}/${r.total}`;
+    const passed = r.notRun ? "not run" : `${r.passedCount}/${r.total}${r.missingIds?.length ? ` (${r.missingIds.length} not run)` : ""}`;
     const cost = r.cost === null ? "not on record" : "$" + r.cost.toFixed(2);
     const time = r.timeMs === null ? "not on record" : `${Math.round(r.timeMs / 1000)}s`;
     lines.push(`| ${r.model} | ${passed} | ${cost} | ${time} | ${cleanText(r.change)} |`);

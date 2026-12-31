@@ -85,3 +85,11 @@ test("break cases: empty folder and odd model names", async () => {
   assert.doesNotMatch(table, /\n\| m\|1/);
   assert.doesNotMatch(table, /@/);
 });
+
+test("review: a task that was not run is not called broken", async () => {
+  const s = await scoreResults([{ model: "a", runs: { t1: [true], t2: [true] } }, { model: "b", runs: { t1: [true] } }], ["t1", "t2"]);
+  assert.deepEqual([s.rows[1].verdict, s.rows[1].change], ["can't tell", "not run: t2"]);
+  assert.match(formatTable(s.rows), /1\/2 \(1 not run\)/);
+  const c = await scoreResults([{ model: "a", runs: { t1: [true], t2: [true] } }, { model: "b", runs: { t1: [true], t2: [false] } }], ["t1", "t2"]);
+  assert.equal(c.rows[1].change, "broken: t2");
+});
