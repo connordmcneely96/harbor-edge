@@ -53,6 +53,7 @@ import { check as seatCheck, SEAT_GATE, watchCall, watchLine } from "./seat-righ
 import { BACKUP_RUN, backupLine, isLate, type BackupDrill } from "./backups";
 import { LABEL as GUARD_LABEL, comment as guardComment, findings as guardFindings, type PullFile as GuardFile } from "./guard";
 import * as followupsApi from "./followups";
+import { askLine, askSweep, askVote, bigAsk, ensureAsks, waitingAsks, type AskHost, type AskText } from "./big-ask"; // runway 21, part 2
 import { CHARTER_DIR, MAX_CHARTER_CHARS, MAX_ROSTER_FILES, charterRequest, renderCheck, renderRoster, type CharterFile } from "./charter";
 import { encodeRunModel } from "./run-model";
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
@@ -107,7 +108,7 @@ import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId,
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 import { engineOf, extractPatch, refusePatch } from "./patch";
 import { PLANTED_LINE, plantedLine, plantedOrders } from "./planted";
-import { bridgeView, cardItems, collect, holdItems, merge as mergeQueue, myListText, pullItems, questionItems, signInItems, type QueueSource } from "./review-queue";
+import { askItems, bridgeView, cardItems, collect, holdItems, merge as mergeQueue, myListText, pullItems, questionItems, signInItems, type QueueSource } from "./review-queue";
 import { HOLD_BUTTONS, decideByVote, gateOutside, getHold, listHolds, heldNotice, holdStatusLine, noAdmins } from "./hold";
 import { heldLineToday, heldMailLine, mailRef, markRead as markMailRead, pendingCards, processMail, rulesFrom as mailRules, type Mail } from "./mail-gate";
 import { saveAndCheck, sameMeaning, sayResult } from "./read-back";
@@ -660,6 +661,7 @@ export class IntakeBrain extends DurableObject<Env> {
       ensureHealth(this.ctx.storage.sql); // 40a: how the app answers, version by version
       ensureAttempts(this.ctx.storage.sql); ensureFlags(this.ctx.storage.sql); ensureMisses(this.ctx.storage.sql); // #251: attempt log and task flags; runway 77: miss log
       ensureBriefing(this.ctx.storage.sql); // 264, 266: hand-overs and who is on shift
+      ensureAsks(this.ctx.storage.sql); // runway 21: requests that wait for a yes (never throws)
       ensurePullCounts(this.ctx.storage.sql); // 638V correction: count every PR, card or not (src/pull-counts.ts)
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS followups (id INTEGER PRIMARY KEY AUTOINCREMENT, space_id TEXT NOT NULL, root_id TEXT NOT NULL, owner_id TEXT NOT NULL, owner_name TEXT NOT NULL, is_agent INTEGER NOT NULL DEFAULT 0, private INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL, due_at INTEGER NOT NULL, created_at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'open', tries INTEGER NOT NULL DEFAULT 0, alerted INTEGER NOT NULL DEFAULT 0, late INTEGER NOT NULL DEFAULT 0)`); // runway 105: dated follow-ups
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS hub (id TEXT PRIMARY KEY, repo TEXT, issue INTEGER, issue_url TEXT, space_id TEXT, root_id TEXT, state TEXT, reported_at INTEGER)`);
@@ -3443,6 +3445,7 @@ export class IntakeBrain extends DurableObject<Env> {
       flagsLine(openFlags(this.ctx.storage.sql)),
       missesLine(this.ctx.storage.sql),
       holdStatusLine(this.ctx.storage.sql, this.holdAdmins()), // runway 112
+      askLine(this.ctx.storage.sql, Date.now()), // runway 21, part 2
       `Cards waiting for ✅: ${n("posted")} · specs waiting for approval: ${n("spec")} · queued for a lane: ${n("queued")}. Lane limit ${this.maxOpenPerLane()}, daily intake cap ${this.dailyCap()}.`,
       await this.deployLine(),
       await this.backupLine(),
@@ -3733,6 +3736,7 @@ export class IntakeBrain extends DurableObject<Env> {
       else if (Number(r.until) <= now && !Number(r.told)) { this.ctx.storage.sql.exec("UPDATE snoozes SET told = 1 WHERE member = ? AND item = ?", m, id); due.set(m, [...(due.get(m) ?? []), waiting.get(id)!]); }
     }
     await this.deliverFollowups(now); // runway 105: dated follow-ups
+    await askSweep(this.askHost()); // runway 21, part 2: never throws
     await this.unplannedDaily(now); // runway 135 part 2: never throws
     await this.sendAsks(now); // runway 156: set-time questions; never throws
     await this.nbDesk().tick(); // runway 45: late notebook answers, the probe; never throws
@@ -5746,6 +5750,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   /** A vote went through the gateway: act on it if a person tapped a card's button. */
   async onVote(spaceId: string, messageId: string, answerId: number): Promise<void> {
     if (await this.onHoldVote(spaceId, messageId, answerId)) return; // runway 112
+    if (await askVote(this.askHost(), messageId)) return; // runway 21, part 2: never throws
     const sp = await this.ctx.storage.get<SpecPoll>(`specpoll:${messageId}`);
     if (sp) {
       const { message } = (await this.harbor("GET", `/v1/spaces/${spaceId}/messages/${messageId}`)) as { message: Msg };
@@ -6613,6 +6618,18 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     }
     log.push(`mail: ${rows.length} email(s)`);
   }
+  /** Runway 21, part 2: `@LLD Agent may I <action> on <target>: <why>`. Never throws. */
+  async bigAsk(from: { id: string; name: string; agent: boolean }, ask: AskText, spaceId: string, rootId: string): Promise<string> { return bigAsk(this.askHost(), from, ask, spaceId, rootId); }
+  private askHost(): AskHost {
+    const h = (p: string) => this.harbor("GET", p);
+    return {
+      sql: this.ctx.storage.sql, now: () => Date.now(),
+      post: async (space, root, body, poll) => ((await this.harbor("POST", `/v1/spaces/${space}/messages`, { threadRoot: root, body, actingMode: "direct", ...(poll ? { poll: { question: poll.question, answers: poll.answers.map((text, i) => ({ text, emoji: i ? "❌" : "✅" })), durationHours: poll.hours } } : {}) })) as { message: { id: string } }).message.id,
+      find: async (space, root, marker) => { try { const t = (await h(`/v1/spaces/${space}/threads/${root}?limit=100`)) as { messages: Msg[] }; return t.messages.some((m) => m.body?.includes(marker)) ? true : t.messages.length >= 100 ? null : false; } catch { return null; } },
+      votes: async (space, id) => (((await h(`/v1/spaces/${space}/messages/${id}`)) as { message: Msg }).message.poll?.votes ?? []),
+      agentIds: () => this.agentIds().catch(() => null), nameOf: (id) => this.nameOf(id), isPrivate: (space) => this.isPrivateSpace(space),
+    };
+  }
   /** Runway 205, part 2: an agent's progress note or review form in a thread (src/progress-note.ts). Keeps it; never replies; never throws. */
   private async hearProgress(r: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string; createdAt?: number }): Promise<void> {
     try {
@@ -6707,6 +6724,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       "questions from agents": () => questionItems(q("SELECT id, title, issue, issue_repo, origin_space, build FROM items WHERE status = 'promoted' AND build LIKE '%blocked%'").flatMap((r) => {
         try { const b = JSON.parse(String(r.build)) as { state?: string; question?: string | null; at?: string }; return b.state === "blocked" ? [{ id: trackerId(String(r.id)), title: r.title, issue: r.issue ? `https://github.com/${String(r.issue_repo ?? this.repo())}/issues/${r.issue}` : null, blocked: { private: !!r.origin_space, question: b.question ? clipQuestion(b.question) : null, at: b.at } }] : []; } catch { return []; }
       })),
+      "requests from agents": () => { const w = waitingAsks(sql, Date.now(), org); return w && askItems(w); }, // runway 21, part 2
       "sign-ins": async () => {
         const last = await this.ctx.storage.get<{ ok: boolean; what: string }>("sprints:last"), ran: string[] = [];
         if (gh.some(([, a]) => a && !a.ok && /\b401\b|bad credentials|expired/i.test(a.error ?? ""))) ran.push("GitHub");

@@ -115,6 +115,12 @@ export function listCommand(body: string, selfName = ""): boolean {
   return /^my (?:waiting )?list[.!?]?$/i.test(withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "));
 }
 
+/** "@LLD Agent may I <action> on <target>: <why>" (runway 21, part 2): an agent asks before it does something big. */
+export function askCommand(body: string, selfName = ""): { action: string; target: string; why: string } | null {
+  const m = /^(?:may|can) i (.{1,80}?) on (.{1,600}?)\s*:\s*(.*)$/is.exec(withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "));
+  return m ? { action: m[1]!.trim(), target: m[2]!.trim(), why: m[3]!.trim() } : null;
+}
+
 /** "@LLD Agent target 1a2b3c4d…9f8e7d harbor-edge" → a repo command. IDs keep their "…". */
 /** Run one command per ID, in order, and answer with one line each. */
 async function eachId(ids: string[], run: (id: string) => Promise<string>): Promise<string> {
@@ -534,6 +540,8 @@ export class AgentBrain extends DurableObject<Env> {
       const ea = everyappCommand(inv.trigger.body, selfName);
       if (ea) return void (await say(ea));
       if (listCommand(inv.trigger.body, selfName)) { await this.loadNames(); return void (await say(await intake.myList({ id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "someone", agent: this.agents.has(inv.trigger.authorId) }).catch(() => "Could not read the list. That is not the same as nothing waiting."))); }
+      const ak = askCommand(inv.trigger.body, selfName); // runway 21, part 2
+      if (ak) { await this.loadNames(); return void (await say(await intake.bigAsk({ id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "", agent: this.agents.has(inv.trigger.authorId) }, ak, spaceId, threadRootId).catch(() => "Could not record that request. That is not the same as a no. Ask again later."))); }
       if (waitingCommand(inv.trigger.body, selfName)) return void (await say((await intake.waitingNow()).text));
       const rl = rulesCommand(inv.trigger.body, selfName); // runway 127, part 2
       if (rl) return void (await say(rl.decline !== null && !this.mayResume(inv.trigger.authorId, this.names.get(inv.trigger.authorId) ?? "someone") ? `Only ${this.env.HARBOR_ADMINS} can turn a proposal down.` : await intake.rulesNow(rl.decline)));
