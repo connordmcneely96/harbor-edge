@@ -46,6 +46,7 @@
  * proposal use Workers AI through AI Gateway, so our plan never reaches a free tier
  * that trains on prompts. Each agent has a weekly spend cap (AGENT_WEEKLY_USD).
  */
+import { atlasLinks, atlasRoute, renderLinks, specAtlasLines } from "./atlas-store";
 import { RULES_VERSION, brief, briefText, clock, ensureBriefing, holding, notesSince, seenAt, shiftOf, waitingFor, type Agent as ClockAgent, type Answer as ClockAnswer, type Briefing, type Change, type Task as BriefTask } from "./briefing";
 import { AGENT_RECORDS, SEATED_RECORDS, answersTo } from "./agent-records";
 import { dailyUnplanned, noteAgentSeen, scanUnplanned } from "./roster-guard"; // runway 135, part 2
@@ -779,6 +780,7 @@ export class IntakeBrain extends DurableObject<Env> {
         { status, headers: { "content-type": "text/html; charset=utf-8" } },
       );
 
+    if (url.pathname === "/_intake/atlas") return atlasRoute(request, this.env.HARBOR_INTERNAL_KEY, this.ctx.storage.sql); // runway 56: its own 401, header key only
     if (url.pathname === "/_intake/x/callback") return this.xCallback(url, page);
     if (url.pathname.startsWith("/_intake/share")) return this.sharePage(request, url);
     if (url.pathname === "/_intake/sprints/connect") return this.sprintsConnect(url, page);
@@ -5306,7 +5308,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
         const prompt = writerPrompt({
           repo, repoRules: rules, session: spec.session ?? "",
           card: { title: String(card.proposal_title ?? row.title), summary: String(card.summary ?? ""), insights: card.insights ?? [], proposal: String(card.proposal_description ?? spec.description ?? ""), acceptance: spec.acceptance ?? [], evidence: spec.evidence ?? [], effort: String(spec.effort ?? "M"), lane: String(spec.lane ?? "engine") },
-          source: { url: String(row.url), title: String(row.title) }, facts: card.facts ?? null, feedback, related: this.relatedNotes(itemId),
+          source: { url: String(row.url), title: String(row.title) }, facts: card.facts ?? null, feedback, related: [...this.relatedNotes(itemId), ...specAtlasLines(this.ctx.storage.sql, String(spec.session ?? ""))],
           misses: missText(this.ctx.storage.sql, repo, String(spec.lane ?? "engine"), row.origin_space ? String(row.origin_space) : null),
         });
         const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You write bounded build specs and return strict JSON. /no_think" }, { role: "user", content: prompt }], 1400));
@@ -6810,6 +6812,10 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   /** `@LLD Agent free models` (runway 71, part 2): reads only; moves no job. */
   async freeModels(): Promise<string> {
     try { return freeModelsText(freePool(), null, Date.now(), callsSince(this.ctx.storage.sql, Date.now(), 1)); } catch { return "Free models: could not be read."; }
+  }
+  /** Runway 56: `links for <sprint>`. Three answers: found, none, not loaded; a failed read says so. */
+  atlasLinksReply(sprint: string): string {
+    return renderLinks(sprint, atlasLinks(this.ctx.storage.sql, sprint));
   }
 }
 const receiptBusy = new Set<string>();

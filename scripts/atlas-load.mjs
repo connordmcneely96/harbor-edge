@@ -179,6 +179,11 @@ export function prepareAtlas(input) {
       link: normLink,
       phase: r.phase,
       section: r.section.trim(),
+      // Part 2 fix: the licence word was dropped here, so a sprint's links could not show it. The flags are
+      // always false for a row that gets this far; the door checks them again and refuses a row that does not say.
+      licence: r.licence,
+      held: false,
+      careList: false,
     });
     byPhase[r.phase] = (byPhase[r.phase] ?? 0) + 1;
   }
@@ -198,6 +203,8 @@ export function prepareAtlas(input) {
     status,
     ok: status === "ok",
     chunks,
+    // Links of Held and care-list rows: sent so the door also removes a copy an earlier load stored.
+    withdraw: [...new Set([...heldKeys, ...careKeys])],
     report: {
       status,
       input: table.counts.input,
@@ -212,6 +219,38 @@ export function prepareAtlas(input) {
       problems: table.problems,
     },
   };
+}
+
+/**
+ * Sends chunks to Harbor's one Atlas route (runway 56, part 2). Idempotent: a stop halfway and a second run end with the
+ * same table. The key comes from the environment, never an argument, and is never printed.
+ * Returns { ok, door, failed } where door counts add up or ok is false.
+ */
+export async function sendChunks(chunks, withdraw, { url, key, fetchImpl = fetch, timeoutMs = 30000 }) {
+  const door = { received: 0, taken: 0, replaced: 0, refused: 0, unreadable: 0, same: 0, withdrawn: 0 };
+  if (!key) return { ok: false, door, failed: "no key: set HARBOR_INTERNAL_KEY" };
+  let target;
+  try { target = new URL(url); } catch { return { ok: false, door, failed: "the address is not a web address" }; }
+  const local = ["localhost", "127.0.0.1", "[::1]"].includes(target.hostname);
+  if (target.protocol !== "https:" && !(local && target.protocol === "http:")) return { ok: false, door, failed: "the address must be https" };
+  if (target.username || target.password || target.search) return { ok: false, door, failed: "no key or login in the address" };
+  const parts = chunks.length ? chunks : [];
+  for (let i = 0; i < parts.length; i++) {
+    const body = { rows: parts[i], ...(i === 0 && withdraw?.length ? { withdraw } : {}) };
+    let res, data;
+    try {
+      res = await fetchImpl(target, { method: "POST", redirect: "error", headers: { authorization: `Bearer ${key}`, "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs) });
+      if (res.status === 401) return { ok: false, door, failed: "the key was refused (401)" };
+      data = await res.json();
+    } catch {
+      return { ok: false, door, failed: `chunk ${i + 1} of ${parts.length}: no answer (not on record). Run it again; the same rows change nothing` };
+    }
+    const c = data?.counts;
+    const sum = c && c.taken + c.refused + c.unreadable + c.same;
+    if (!res.ok || !data?.ok || !c || sum !== parts[i].length || c.received !== parts[i].length) return { ok: false, door, failed: `chunk ${i + 1} of ${parts.length}: HTTP ${res.status}, ${String(data?.error ?? "counts do not add up").slice(0, 120)}` };
+    for (const k of Object.keys(door)) door[k] += Number(c[k] ?? 0);
+  }
+  return { ok: true, door, failed: null };
 }
 
 function readInputFile(filePath) {
@@ -241,16 +280,18 @@ function readInputFile(filePath) {
   return { ok: true, data: raw };
 }
 
-function main() {
+async function main() {
   const argv = process.argv.slice(2);
   let inputFile = null;
   let outDir = null;
+  let sendTo = null;
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === "--out") outDir = argv[++i] ?? null;
+    if (argv[i] === "--send") sendTo = argv[++i] ?? null;
+    else if (argv[i] === "--out") outDir = argv[++i] ?? null;
     else if (!inputFile) inputFile = argv[i];
   }
   if (!inputFile || !outDir) {
-    console.error("usage: node scripts/atlas-load.mjs <atlas .csv or .json> --out <folder>");
+    console.error("usage: node scripts/atlas-load.mjs <atlas .csv or .json> --out <folder> [--send https://<apex>/_intake/atlas]   (key in HARBOR_INTERNAL_KEY)");
     process.exitCode = 1;
     return;
   }
@@ -275,8 +316,13 @@ function main() {
   });
   writeFileSync(join(outDir, "report.json"), JSON.stringify(result.report, null, 2) + "\n", "utf8");
   process.stdout.write(JSON.stringify(result.report, null, 2) + "\n");
+  if (sendTo) {
+    const sent = await sendChunks(result.chunks, result.withdraw, { url: sendTo, key: process.env.HARBOR_INTERNAL_KEY });
+    process.stdout.write(JSON.stringify({ sent: sent.ok, door: sent.door, failed: sent.failed }, null, 2) + "\n");
+    if (!sent.ok) process.exitCode = 1;
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  main();
+  main().catch((e) => { console.error(String(e?.message || e)); process.exitCode = 1; });
 }

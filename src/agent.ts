@@ -116,6 +116,12 @@ export function freeModelsCommand(body: string, selfName = ""): boolean {
   return /^free models[.!?]?$/i.test(withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "));
 }
 
+/** "@LLD Agent links for <sprint>" (runway 56, part 2): that sprint's own links from the Atlas. Only reads. */
+export function linksCommand(body: string, selfName = ""): string | null {
+  const m = /^links for (.{1,80}?)[.!?]?$/i.exec(withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "));
+  return m && !/https?:/i.test(m[1]!) ? m[1]!.trim() : null;
+}
+
 /** "@LLD Agent my list" (runway 181, part 2): the one list of what waits for a person. Only reads, so an agent may ask too. */
 export function listCommand(body: string, selfName = ""): boolean {
   return /^my (?:waiting )?list[.!?]?$/i.test(withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "));
@@ -563,6 +569,8 @@ export class AgentBrain extends DurableObject<Env> {
       }
       const ea = everyappCommand(inv.trigger.body, selfName);
       if (ea) return void (await say(ea));
+      const lf = linksCommand(inv.trigger.body, selfName); // runway 56, part 2
+      if (lf) return void (await say(await intake.atlasLinksReply(lf)));
       if (listCommand(inv.trigger.body, selfName)) { await this.loadNames(); return void (await say(await intake.myList({ id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "someone", agent: this.agents.has(inv.trigger.authorId) }).catch(() => "Could not read the list. That is not the same as nothing waiting."))); }
       const ak = askCommand(inv.trigger.body, selfName); // runway 21, part 2
       if (ak) { await this.loadNames(); return void (await say(await intake.bigAsk({ id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "", agent: this.agents.has(inv.trigger.authorId) }, ak, spaceId, threadRootId).catch(() => "Could not record that request. That is not the same as a no. Ask again later."))); }
