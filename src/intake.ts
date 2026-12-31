@@ -119,6 +119,7 @@ import { heldLineToday, heldMailLine, mailRef, markRead as markMailRead, pending
 import { saveAndCheck, sameMeaning, sayResult } from "./read-back";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet, ROUNDUP_HOUR, roundup } from "./later";
 import { costsOf, qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
+import { watchHook, writeWatchLine, watchWrite } from "./write-gate";
 import { KEY_FIX, ensureOutbox, keyRefused, logWrite, once, outboxLine, outcomeOf, unsettled } from "./outbox";
 import { claimLine, forJudging } from "./claims";
 import { cardLine, compact, scan, weekLine } from "./manual-work";
@@ -3472,6 +3473,7 @@ export class IntakeBrain extends DurableObject<Env> {
       await this.backupLine(),
       waitingLine([...(await this.ctx.storage.list<{ kind: WaitKind; detail?: string; item: string }>({ prefix: "admit:" })).entries()].filter(([k, w]) => k.startsWith("admit:") && typeof w?.item === "string" && this.ctx.storage.sql.exec("SELECT 1 FROM items WHERE id = ? AND status = 'queued'", w.item).toArray().length).map(([, w]) => w)),
       outboxLine(this.ctx.storage.sql),
+      writeWatchLine(this.ctx.storage.sql), // 187
       followupsApi.followupLine(this.ctx.storage.sql),
       alertsLine(this.env),
       dataRulesLine(this.env),
@@ -4239,6 +4241,7 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /** A verified GitHub webhook (worker.ts checks the signature). Posts status back into the card's thread. */
   async onGitHub(event: string, delivery: string, payload: Record<string, any>): Promise<string> {
+    watchHook(this.ctx.storage.sql, { signature: "ok" }); // 187: worker.ts checked the signature before this call
     if (!this.env.AGENT_KEY || !this.env.AGENT_ORG) return "agent not configured";
     if (delivery) {
       if (this.ctx.storage.sql.exec("SELECT 1 FROM deliveries WHERE id = ?", delivery).toArray().length) return "duplicate";
@@ -6288,6 +6291,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
 
   private async gh(method: string, path: string, body?: unknown): Promise<unknown> {
     if (method === "GET") return this.ghCall(method, path, body);
+    watchWrite(this.ctx.storage.sql, method, path, body); // 187: watch only, never throws, never waits
     try { const r = await this.ghCall(method, path, body); logWrite(this.ctx.storage.sql, method, path, "confirmed"); return r; }
     catch (err) { logWrite(this.ctx.storage.sql, method, path, outcomeOf(err)); throw err; }
   }
@@ -6627,6 +6631,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   /** Runway 25, part 2: sort one email (src/mail-gate.ts holds the rules). Throws only when the store is down; the route answers 503. */
   async acceptMail(mail: Mail): Promise<{ outcome: string }> {
     const sql = this.ctx.storage.sql, now = Date.now();
+    watchHook(sql, { signature: "ok" }, now); // 187: mail-gate checked the signature before this call
     const ref = await mailRef(mail.id);
     const r = processMail(sql, ref, mail, mailRules(this.env), now);
     // Nothing below may undo or fail the answer: the mail is already recorded.
