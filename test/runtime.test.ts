@@ -724,3 +724,15 @@ export class T extends DurableObject {
     return "ok";
   } }
 export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("sw")).run(), "ok"); } };`, true));
+
+test("the agent time report runs in Cloudflare's own runtime, and a bad record never throws", () => inWorkerd(`import assert from "node:assert/strict";
+import { agentTime, agentTimeText } from "./src/usage-tips.ts";
+export default { async test() {
+  const now = Date.UTC(2026, 11, 31, 12);
+  const ok = agentTimeText(agentTime({ runs: [{ agent: "claude", id: "a", start: now - 7200000, end: null }, { agent: "<@x>", id: "b", start: now - 7200000, end: now - 3600000 }], tries: [], known: ["grok"], now }));
+  assert.match(ok, /still open or not on record/);
+  assert.match(ok, /not idle/);
+  assert.doesNotMatch(ok, /[<>@]/);
+  assert.match(agentTimeText(agentTime({ runs: null, tries: null, now })), /Could not read/);
+  assert.match(agentTimeText(agentTime({ runs: [], tries: [], now })), /Nothing found/);
+} };`));

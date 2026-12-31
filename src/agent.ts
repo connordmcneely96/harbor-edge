@@ -218,6 +218,11 @@ export function lookIntent(body: string, selfName = ""): { pr: number; repo?: st
   return m ? { pr: Number(m[2]), ...(repo ? { repo } : {}) } : null;
 }
 
+/** "@LLD Agent agent time" (runway 142, part 2): where each agent's time went this week. Only reads, so an agent may ask too. withoutSelf drops leading "agent" words, so "time" is what is left. */
+export function agentTimeCommand(body: string, selfName = ""): boolean {
+  return /^(?:agent )?time[.!?]?$/i.test(withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "));
+}
+
 /** Commands that decide something. Agents may ask, read and draft; only a person approves, skips, picks a repo or starts work. */
 export function decides(action: string, body: string, selfName = ""): boolean {
   if (["build", "skip", "run", "resume"].includes(action)) return true; // pausing is the safe direction: anyone may
@@ -613,6 +618,7 @@ export class AgentBrain extends DurableObject<Env> {
       const ak = askCommand(inv.trigger.body, selfName); // runway 21, part 2
       if (ak) { await this.loadNames(); return void (await say(await intake.bigAsk({ id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "", agent: this.agents.has(inv.trigger.authorId) }, ak, spaceId, threadRootId).catch(() => "Could not record that request. That is not the same as a no. Ask again later."))); }
       if (waitingCommand(inv.trigger.body, selfName)) return void (await say((await intake.waitingNow()).text));
+      if (agentTimeCommand(inv.trigger.body, selfName)) return void (await say(await intake.agentTimeWeek()));
       if (freeModelsCommand(inv.trigger.body, selfName)) return void (await say(await intake.freeModels()));
       const rl = rulesCommand(inv.trigger.body, selfName); // runway 127, part 2
       if (rl) return void (await say(rl.decline !== null && !this.mayResume(inv.trigger.authorId, this.names.get(inv.trigger.authorId) ?? "someone") ? `Only ${this.env.HARBOR_ADMINS} can turn a proposal down.` : await intake.rulesNow(rl.decline)));
