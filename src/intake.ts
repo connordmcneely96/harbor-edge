@@ -115,6 +115,7 @@ import { failedCheck, parseTrustCommand, trustCommand, trustLadder, trustRows, t
 import { answeredText, fixComment, strayed, lookFirst, notesProblem, type FixNote } from "./fix";
 import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
 import { silenceLine, silenceWatch } from "./silence";
+import { tideReport, type Fact, type TideReport } from "./tide";
 import { readTeam, recordLine, recordNight, type RecordIO } from "./room-record";
 import { ensureHealth, KEEP_MS as HEALTH_KEEP_MS, lookDue, ROLLBACK_PATH, ROWS_MAX, verdict, type Hit } from "./health";
 import { logFor, noteOf, recordPullFiles, recordRun } from "./work-log";
@@ -130,6 +131,7 @@ import {
   stoppedAtClaims, stoppedAtPlan, stoppedAtTaggedTasks, taggedSnapshotFromRound,
   type EngineId, type Lane as AutopilotLane, type MergedPlan, type PlanningRound,
 } from "./sprint-autopilot";
+import { NotebookDesk, pickNotes } from "./notebook-fallback";
 import { onGreen as crossCheckGreen, sweep as crossCheckSweep, type CrossIO } from "./cross-check";
 import { readWaiting, ringOnce, waitingReply, type WaitRead } from "./ticket-graph";
 import { firstAnswers, planningAskStep, seatsFrom, type AskIO, type AskState } from "./planning-ask";
@@ -3135,6 +3137,7 @@ export class IntakeBrain extends DurableObject<Env> {
       ...(await this.hubLines()),
       seats: await this.seatReport(),
       loopStopped,
+      tide: await this.tidePart(),
       flags: openFlags(this.ctx.storage.sql).map((t) => ({ repo: t.repo, issue: t.number, title: t.private ? null : t.title, kinds: t.kinds, since: t.since })),
     };
     this.bridgeCache = { at: Date.now(), data };
@@ -3713,6 +3716,7 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.deliverFollowups(now); // runway 105: dated follow-ups
     await this.unplannedDaily(now); // runway 135 part 2: never throws
     await this.sendAsks(now); // runway 156: set-time questions; never throws
+    await this.nbDesk().tick(); // runway 45: late notebook answers, the probe; never throws
     const subs = await this.pushSubs();
     for (const [m, titles] of due) await this.pushTo(backAlert(titles, home), subs.filter((s) => s.memberId === m)).catch(() => null);
     await this.eveningRoundup(home, now).catch((err) => console.error(JSON.stringify({ msg: "round-up failed", error: String(err).slice(0, 200) })));
@@ -5046,6 +5050,7 @@ export class IntakeBrain extends DurableObject<Env> {
   private async notebookAddCards(done: { c: Candidate; card: Card; score: Score }[], log: string[]): Promise<void> {
     const keep = done.filter((d) => d.score.priority !== "skip");
     if (!keep.length) return;
+    if (await this.nbDesk().hold(keep.map((d) => ({ title: d.card.proposal_title || d.card.title, link: d.c.url, date: Date.now(), summary: d.card.summary, private: !!d.c.privateSpace }))).catch(() => false)) return void log.push("notebook down: sources wait in the feed list");
     const items: Record<string, string>[] = keep.filter((d) => /^https?:\/\//.test(d.c.url)).map((d) => ({ url: d.c.url }));
     items.push({
       title: `Harbor intake ${localDay()} — ${keep.length} card(s)`,
@@ -5058,13 +5063,13 @@ export class IntakeBrain extends DurableObject<Env> {
   async askNotebook(question: string, spaceId: string, rootId: string, who: string): Promise<string> {
     if (!question.trim()) return "Ask what? Put the question after the mention, e.g. `@LLD Agent ask the notebook: what did we learn about durable agents?`";
     if (!this.notebookOn()) return "📚 The notebook bridge isn't on yet (NOTEBOOK_BRIDGE=on plus the Harbor account login; see docs/notebook-bridge.md).";
-    await this.notebook("ask", { question: question.slice(0, 2000), who, reply: { spaceId, rootId } });
-    return `📚 Asking the **${this.env.NOTEBOOK_TITLE || "Harbor"}** notebook… the answer lands here in about a minute.`;
+    return this.nbDesk().ask(question, spaceId, rootId, who);
   }
 
   /** "🎧 Audio overview": made in the notebook; the thread hears when it's ready. */
   async notebookAudio(instructions: string, spaceId: string, rootId: string): Promise<string> {
     if (!this.notebookOn()) return "🎧 The notebook bridge isn't on yet (see docs/notebook-bridge.md).";
+    if (await this.nbDesk().isDown()) return "🎧 The notebook is down, so there is no audio overview right now. Questions are answered from the document.";
     await this.notebook("audio", { instructions: instructions.slice(0, 500), reply: { spaceId, rootId } });
     return "🎧 Making an Audio Overview of the notebook. It takes a few minutes; I'll say here when it's ready.";
   }
@@ -5078,7 +5083,9 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /** The bridge's report. Failures always show; a login failure also says how to fix it (once a day). */
   private async onNotebookResult(r: NotebookResult): Promise<void> {
-    const text = r.ok ? String(r.text ?? "") : `⚠️ Notebook bridge (${r.op}) failed: ${String(r.text ?? "").slice(0, 300)}`;
+    const d = await this.nbDesk().result(r).catch(() => ({ post: true, text: undefined as string | undefined })); // history + sorting; never stops the report
+    if (!d.post) return;
+    const text = d.text ?? (r.ok ? String(r.text ?? "") : `⚠️ Notebook bridge (${r.op}) failed: ${String(r.text ?? "").slice(0, 300)}`);
     const fix = r.auth ? "\n\nThe Harbor Google account's login needs refreshing: redo step 3 of docs/notebook-bridge.md. Cards are still saved to knowledge/ in the repo, so nothing is lost." : "";
     if (r.reply?.spaceId && r.reply.rootId) return void (await this.say(r.reply.spaceId, r.reply.rootId, text + fix));
     if (r.ok && r.quiet) return;
@@ -5089,6 +5096,29 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     const space = await this.digestSpace();
     await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: text + fix, actingMode: "direct" }).catch(() => {});
+  }
+
+  /** Runway 45: the notebook's history, fallback and feed list (logic in src/notebook-fallback.ts). */
+  private nbd?: NotebookDesk;
+  private nbDesk(): NotebookDesk {
+    return (this.nbd ??= new NotebookDesk({
+      kv: { get: (k) => this.ctx.storage.get(k), put: (k, v) => this.ctx.storage.put(k, v) },
+      now: () => Date.now(), configured: () => this.notebookOn(), title: this.env.NOTEBOOK_TITLE || "Harbor",
+      dispatch: (op, payload) => this.notebook(op, payload),
+      readNotes: async (question) => {
+        const repo = this.knowledgeRepo(), out: { path: string; text: string }[] & { unread?: number } = [], paths: string[] = [];
+        for (const dir of ["knowledge", "knowledge/sources", "knowledge/specs"]) {
+          const list = (await this.gh("GET", `/repos/${repo}/contents/${dir}`).catch((err) => { if (dir !== "knowledge" && /→ 404\b/.test(String(err))) return []; throw err; })) as { type: string; path: string }[];
+          for (const f of list) if (f.type === "file" && /\.md$/i.test(f.path)) paths.push(f.path);
+        }
+        const take = pickNotes(paths, question, 40);
+        const read = await Promise.all(take.map(async (p) => ({ path: p, text: fromB64(((await this.gh("GET", `/repos/${repo}/contents/${p.split("/").map(encodeURIComponent).join("/")}`)) as { content: string }).content).slice(0, 8000) })));
+        out.push(...read); out.unread = paths.length - take.length;
+        return out;
+      },
+      tell: (spaceId, rootId, text) => this.say(spaceId, rootId, text),
+      team: async (text) => void (await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: text, actingMode: "direct" })),
+    }));
   }
 
   // ── spec writer + spec gate (635A) ─────────────────────────────────────────
@@ -6525,6 +6555,30 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       const line = weekLine([...rows.values()].flat());
       return line ? "\n" + line : "";
     } catch { return ""; }
+  }
+
+  /** Runway 32: the Bridge's tide part, from what Harbor already holds. Null when it cannot be made; the Bridge never waits on it failing. */
+  private async tidePart(): Promise<TideReport | null> {
+    try {
+      const sql = this.ctx.storage.sql, up = Date.parse(this.env.CF_VERSION_METADATA?.timestamp ?? ""), facts: Fact[] = [], seen = new Set<string>();
+      const pr = (repo: string, n: number, url: string, at: number, title?: string) => {
+        const id = `${repo.toLowerCase()}#${n}`;
+        if (seen.has(id) || !Number.isFinite(at) || at <= 0) return;
+        seen.add(id);
+        facts.push({ id, kind: /\/harbor-edge$/i.test(repo) && Number.isFinite(up) && at <= up ? "live" : "merged", at, proof: url, title: title || `Pull request #${n} in ${repo.split("/")[1] ?? repo}` });
+      };
+      // Harbor's own deploy time says what is live here and nothing about other repos. Titles first: the pull records hold none.
+      for (const [repo, list] of Object.entries(this.ghSnapshot.merges)) for (const m of list) pr(repo, m.pr, m.url, m.at, m.title);
+      for (const r of sql.exec("SELECT repo, pr, url, updated_at FROM pulls WHERE state = 'merged' AND updated_at > ? ORDER BY updated_at DESC LIMIT 300", Date.now() - 60 * 86_400_000).toArray()) pr(String(r.repo), Number(r.pr), String(r.url), Number(r.updated_at));
+      for (const r of sql.exec("SELECT repo, pr, at FROM fixes WHERE told = 1").toArray()) if (seen.has(`${String(r.repo).toLowerCase()}#${r.pr}`) && /^[\w.-]+\/[\w.-]+$/.test(String(r.repo))) facts.push({ id: `fix:${r.repo}#${r.pr}`, kind: "fixed", at: Number(r.at), proof: `https://github.com/${r.repo}/pull/${r.pr}`, title: `Fix on pull request #${r.pr}` });
+      // The sprint list is read only when it is already held and fresh: this part never makes a call to GitHub. Otherwise voyages are "not known" (null).
+      let sprints: unknown = null;
+      if (this.sprintFile && Date.now() - this.sprintFile.at < SPRINT_LIST_TTL) {
+        const { states, src } = await this.sprintStates(), known = src.pulls !== null && Object.keys(src.live ?? {}).length > 0, names = new Map(src.list.groups);
+        sprints = src.list.sprints.filter((s) => s.status !== "skip" && states[s.id] !== "skip").map((s) => ({ id: s.id, goal: names.get(s.group) ?? s.group, name: s.title, live: known ? states[s.id] === "done" : undefined }));
+      }
+      return tideReport({ facts, sprints, now: Date.now() });
+    } catch { return null; }
   }
 }
 const receiptBusy = new Set<string>();
