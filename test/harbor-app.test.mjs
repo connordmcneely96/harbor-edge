@@ -903,3 +903,10 @@ describe("One list of what waits (runway 181, part 2)", () => {
     assert.doesNotMatch(js, /\.innerHTML\s*=/);
   });
 });
+
+test("review: quick buttons are drawn again once the people list is in, and a thread opened cold asks the Bridge once", () => {
+  const js = readFileSync(new URL("../harbor-app/chat.js", import.meta.url), "utf8");
+  assert.match(js, /await loadMembers\(\);\s*if \(mySeq === viewSeq && cur\) \{ heading\(\); drawChips\(\);/);
+  assert.match(js, /lastBridge\(\) \?\? bridgeNow; if \(!b\) return void askBridge\(\)/);
+  assert.match(js, /if \(bridgeAsked\) return;/);
+});

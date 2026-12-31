@@ -138,7 +138,7 @@ export function createChat({ api: host, apex, org, $, sheet, decide = async () =
   let cur = null, members = new Map(), people = [], spaces = new Map(), timer = 0, me = null, sending = false;
   let attachments = [], attachSeq = 0, viewSeq = 0;
   let msgs = [], rootMsg = null, more = false, drawn = "", newFrom = null, marked = 0, ready = false;
-  let chipKey = "", chipsShown = false;
+  let chipKey = "", chipsShown = false, bridgeNow = null, bridgeAsked = false;
   // The Bridge answer the app already loaded and kept. Unreadable or missing = no facts = no buttons (never "nothing").
   const lastBridge = () => { try { return JSON.parse(localStorage.getItem("harbor-bridge-last") || "null"); } catch { return null; } };
   const opened = new Set(); // long messages someone unfolded
@@ -237,6 +237,13 @@ export function createChat({ api: host, apex, org, $, sheet, decide = async () =
       keep(); grow(); suggest();
     } catch { /* a button never stops the message */ }
   }
+  /** Once per visit. No answer means no buttons, and nothing else changes. */
+  async function askBridge() {
+    if (bridgeAsked) return;
+    bridgeAsked = true;
+    try { const r = await api("/api/v1/bridge"); if (r?.ok) bridgeNow = await r.json(); } catch { return; }
+    if (bridgeNow && typeof bridgeNow === "object") drawChips();
+  }
   function drawChips() {
     try {
       if (!cur) return;
@@ -245,7 +252,8 @@ export function createChat({ api: host, apex, org, $, sheet, decide = async () =
       const key = `${cur.space}/${cur.root ?? ""}`;
       if (key !== chipKey) { chipKey = key; chipsShown = false; box.replaceChildren(); }
       if (chipsShown || !cur.root) return;
-      const f = threadFacts(lastBridge(), cur, people); if (!f) return;
+      const b = lastBridge() ?? bridgeNow; if (!b) return void askBridge(); // a thread opened straight from a link: the Bridge was never loaded here
+      const f = threadFacts(b, cur, people); if (!f) return;
       const r = chipsWithStatus(f.place, f.facts), bar = r.status === "ok" ? renderChips(r.chips, fillBox) : null;
       if (bar) { box.replaceChildren(bar); chipsShown = true; }
     } catch { /* no buttons is fine */ }
@@ -427,7 +435,7 @@ export function createChat({ api: host, apex, org, $, sheet, decide = async () =
       const mySeq = viewSeq;
       if (!me) { const r = await api("/v1/me").catch(() => null); me = r?.ok ? (await r.json().catch(() => null))?.member?.id ?? null : null; }
       refresh(); await loadMembers();
-      if (mySeq === viewSeq && cur) { heading(); if (ready) paint(); }
+      if (mySeq === viewSeq && cur) { heading(); drawChips(); if (ready) paint(); }
     },
     close() {
       if (!cur) return;
