@@ -28,17 +28,21 @@
  * team threads are private, so they never go to Gemini's free tier (632B). The
  * reply counts against the agent's weekly cap (AGENT_WEEKLY_USD).
  */
+import { callNote, costCommand } from "./cost-split"; // runway 158, part 2
 import { PLAN_NOT_ON_RECORD, usageIntent } from "./usage-week";
 import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
 import type { Env } from "./worker";
 import { BudgetError, extractJson, route, workersAI } from "./models";
+import { copyDraftCommand } from "./auto-label";
 import type { IntakeBrain } from "./intake";
+import { shadowIntent } from "./shadow-mode";
 import { callTool, checkPlan, listGated, mcpIntent, mcpServers, tokenVar, type McpServer, toolErrorWords } from "./mcp";
 import { LISTING_START, approveTool, checkTool, gateFor, gateStates, gateStatus, switchTool, toolGateIntent, turnOff, type SwitchAnswer, type SwitchRequest } from "./tool-gate";
 import { connectionsText, cutServer, openConnection, parseScopeCommand, scopeRefusal, spaceRefs, type ScopeCommand } from "./connection-scope";
 import { renderSkill, renderSkills, skillsIntent } from "./skills";
 import { deadLetterCommand } from "./dead-letter";
+import { receiptsCommand } from "./doc-receipt";
 import { quizCommand } from "./knowledge-quiz";
 import { askDelivery } from "./delivery-words"; // runway 148, part 2
 import { appSend, orbitMcpUrl, type AppsEnv, missingFor } from "./apps";
@@ -47,6 +51,7 @@ import { parseComplaints } from "./complaint-read";
 import { guarded, isBreakerOpen, mcpName, modelName } from "./breaker-use";
 import { parseSpaceCommand, type SpaceCmd } from "./space-context";
 import { nightCheckIntent } from "./night-audit";
+import { scoreIntent } from "./rubric";
 
 const INSTANCE = "harbor-primary";
 const THREAD_WINDOW = 40;
@@ -513,7 +518,7 @@ export class AgentBrain extends DurableObject<Env> {
       const mi = action === "chat" && servers.length ? mcpIntent(withoutSelf(inv.trigger.body, selfName), servers.map((x) => x.name)) : null;
       if (mi) {
         await this.report(inv.id, { state: "working", activity: mi.kind === "list" ? "Reading tool lists" : `Asking ${mi.server}` });
-        return void (await say(await this.mcpAnswer(mi, servers, spaceId)));
+        return void (await say(await this.mcpAnswer(mi, servers, spaceId, threadRootId)));
       }
       // Tool gate (runway 259): check / approve tool / turn off, for allowlisted servers only. Never reaches the model.
       const tg = action === "chat" && servers.length ? toolGateIntent(withoutSelf(inv.trigger.body, selfName), servers.map((x) => x.name)) : null;
@@ -547,6 +552,8 @@ export class AgentBrain extends DurableObject<Env> {
       // Runway 192, part 2: "set aside", "try again <n>", "drop <n>". Before the rest: "drop 12" is not a card's tracker ID.
       const dl = action === "chat" ? deadLetterCommand(inv.trigger.body, selfName) : null;
       if (dl) { await this.loadNames(); return void (await say(await intake.deadLetters(dl, !this.agents.has(inv.trigger.authorId), spaceId).catch(() => "Could not read the set-aside list. That is not the same as nothing set aside."))); }
+      const dr = action === "chat" ? receiptsCommand(inv.trigger.body, selfName) : null; // runway 194: receipts / undo <n>
+      if (dr) { await this.loadNames(); return void (await say(await intake.docReceipts(dr, !this.agents.has(inv.trigger.authorId), this.names.get(inv.trigger.authorId) ?? "someone", spaceId))); }
       // People decide. An agent can mention this agent too (Grok and Gemini, 22 Dec), so its words never approve or start anything.
       if (decides(action, inv.trigger.body, selfName)) {
         await this.loadNames();
@@ -595,9 +602,15 @@ export class AgentBrain extends DurableObject<Env> {
         await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body: await intake.mustLook(lk.pr, lk.repo), actingMode: "direct" });
         return void (await this.report(inv.id, { state: "done" }));
       }
+      const score191 = scoreIntent(withoutSelf(inv.trigger.body, selfName)); // runway 191
+      if (score191) return void (await say(await intake.rubricScore(score191.n, score191.repo, spaceId).catch(() => "Could not read that. That is not a 0.")));
       const dv = deliveryCommand(inv.trigger.body, selfName);
       if (dv) return void (await say(await intake.delivery({ kind: "ask", ask: dv, spaceId }).catch(() => "Could not read that. That is not the same as nothing found.")));
+      if (/^drafts[.!?]?$/i.test(withoutSelf(inv.trigger.body, selfName).replace(/`/g, "").trim())) return void (await say(await intake.draftsLine())); // runway 207
+      const cd = copyDraftCommand(withoutSelf(inv.trigger.body, selfName));
+      if (cd) return void (await say(await intake.copyDraft(cd)));
       if (nightCheckIntent(withoutSelf(inv.trigger.body, selfName))) return void (await say(await intake.nightText("page"))); // runway 141
+      if (shadowIntent(withoutSelf(inv.trigger.body, selfName))) return void (await say(await Promise.resolve().then(() => intake.shadowReportText()).catch(() => "Shadow report: could not read the records. That is not the same as nothing on record."))); // runway 157
       const rc = repoCommand(inv.trigger.body, selfName);
       if (rc) {
         await this.loadNames();
@@ -634,6 +647,8 @@ export class AgentBrain extends DurableObject<Env> {
       if (ak) { await this.loadNames(); return void (await say(await intake.bigAsk({ id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "", agent: this.agents.has(inv.trigger.authorId) }, ak, spaceId, threadRootId).catch(() => "Could not record that request. That is not the same as a no. Ask again later."))); }
       if (waitingCommand(inv.trigger.body, selfName)) return void (await say((await intake.waitingNow()).text));
       if (agentTimeCommand(inv.trigger.body, selfName)) return void (await say(await intake.agentTimeWeek()));
+      const cs = costCommand(withoutSelf(inv.trigger.body, selfName)); // runway 158, part 2: read only
+      if (cs) return void (await say(await intake.costReply(cs, spaceId)));
       if (freeModelsCommand(inv.trigger.body, selfName)) return void (await say(await intake.freeModels()));
       const rl = rulesCommand(inv.trigger.body, selfName); // runway 127, part 2
       if (rl) return void (await say(rl.decline !== null && !this.mayResume(inv.trigger.authorId, this.names.get(inv.trigger.authorId) ?? "someone") ? `Only ${this.env.HARBOR_ADMINS} can turn a proposal down.` : await intake.rulesNow(rl.decline)));
@@ -844,7 +859,7 @@ export class AgentBrain extends DurableObject<Env> {
 
   /** Team threads are private, so replies always run on Workers AI through AI Gateway (632B), never Gemini's free tier. */
   /** 639E: list allowlisted MCP tools, or answer a question with one read-only tool the model picks and code checks. */
-  private async mcpAnswer(mi: { kind: "list" } | { kind: "ask"; server: string; question: string }, servers: McpServer[], spaceId = ""): Promise<string> {
+  private async mcpAnswer(mi: { kind: "list" } | { kind: "ask"; server: string; question: string }, servers: McpServer[], spaceId = "", card = ""): Promise<string> {
     const token = (name: string) => (this.env as unknown as Record<string, string | undefined>)[tokenVar(name)];
     const send = (srv: McpServer) => appSend(this.env as unknown as AppsEnv, srv.url); // 639F: our own containers, no public round trip
     const store = this.ctx.storage;
@@ -886,6 +901,9 @@ export class AgentBrain extends DurableObject<Env> {
     let plan: { tool: string; args: Record<string, unknown> } | null = null;
     try { plan = checkPlan(extractJson(planText), tools); } catch { plan = null; }
     if (!plan) return `🔴 I couldn't match that to one of **${srv.name}**'s tools (${tools.map((t) => `\`${t.name}\``).join(", ")}). Try rewording.`;
+    // Runway 157: Harbor counts only the tool calls it makes itself, per card. A fault in the counter never stops the answer.
+    const cap = card ? await Promise.resolve().then(() => intakeOf(this.env).toolCall(card)).catch(() => null) : null; // a thread always has a root; no root, no count
+    if (cap && !cap.allowed) return `🛑 ${cap.text}`;
     let result;
     // The gate runs again on the list callTool itself reads, so nothing can change between the check and the call.
     let scopeSaid: string | null = null; // runway 162: the Space check runs inside the call, right before it goes out
@@ -909,7 +927,7 @@ export class AgentBrain extends DurableObject<Env> {
     }
     try {
       const out = await guarded(intake, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: system }, ...history], 1200));
-      await intake.spendRecord(r.agent, out.usd);
+      await intake.spendRecord(r.agent, out.usd, callNote(out));
       return out.text;
     } catch (err) {
       if (err instanceof BudgetError) return "AI Gateway's spend limit was reached, so I can't answer right now.";

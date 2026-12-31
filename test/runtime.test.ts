@@ -266,6 +266,23 @@ export class T extends DurableObject { constructor(state, env) { super(state, en
   } }
 export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
 
+test("approved drafts are stored, limited and unlabelled by an edit in a real Durable Object's SQL", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { offerDraft, approveDraft, draftsText } from "./src/auto-label.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.sql = state.storage.sql; }
+  run() {
+    const spec = (n, d) => ({ title: "Spec " + n, description: d, acceptance: ["a"], evidence: ["b"], out_of_scope: [] });
+    const now = Date.UTC(2026, 11, 30, 18);
+    for (let n = 1; n <= 6; n++) offerDraft(this.sql, "i" + n, spec(n, "one"), "H-" + n, false);
+    for (let n = 1; n <= 5; n++) assert.equal(approveDraft(this.sql, "i" + n, { name: "Connor", person: true }, now).result, "approved");
+    assert.equal(approveDraft(this.sql, "i6", { name: "Connor", person: true }, now).result, "waits");
+    assert.equal(approveDraft(this.sql, "i1", { name: "Connor", person: true }, now).result, "already");
+    assert.equal(offerDraft(this.sql, "i1", spec(1, "two"), "H-1", false), "edited");
+    assert.match(draftsText(this.sql, now), /2 waiting, 4 copied/);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
+
 test("the fleet check answers inside Cloudflare's own runtime, and an unreadable store or list never throws", () => inWorkerd(`import assert from "node:assert/strict";
 import { fleetReply } from "./src/fleet-check.ts";
 export default { async test() {
@@ -776,6 +793,84 @@ export default { async test() {
   await weeklyBox(async () => text.replace("timeout-minutes: 5", "x: 1"), store, async (l) => told.push(l));
   assert.equal(told.length, 1);
 } };`));
+test("the cost ledger writes and reads Durable Object SQL, and Workers AI token counts pass on, in Cloudflare's own runtime (runway 158, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { recordCall, costReport, bookFrom } from "./src/cost-split.ts";
+import { workersAI, route, PRICES } from "./src/models.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.sql = state.storage.sql; }
+  async run() {
+    const now = Date.now(), book = bookFrom(PRICES), m = Object.keys(PRICES)[0];
+    assert.equal(recordCall(this.sql, "intake", { model: m, tokensIn: 1000, tokensOut: 100, cachedIn: 400, card: "c1" }, now), true);
+    assert.equal(recordCall(this.sql, "lld", { model: m, tokensIn: 1000, tokensOut: 100, card: "c1" }, now), true);
+    assert.equal(recordCall(this.sql, "intake", { model: m, tokensIn: 5, tokensOut: 5, card: "p1", space: "sp1" }, now), true);
+    const t = costReport(this.sql, { kind: "card", target: "c1" }, book, { now });
+    assert.match(t, /Reused input: not on record for 1 of 2 calls/); assert.ok(t.split("\\n").length <= 12);
+    assert.match(costReport(this.sql, { kind: "card", target: "p1" }, book, { now, spaceId: "other" }), /not shown here/);
+    assert.match(costReport(this.sql, { kind: "card", target: "p1" }, book, { now, spaceId: "sp1" }), /Cost of/);
+    const env = { AI: { run: async () => ({ response: "hi", usage: { prompt_tokens: 50, completion_tokens: 3, prompt_tokens_details: { cached_tokens: 20 } } }) } };
+    const done = await workersAI(env, route("lld.answer", {}), [{ role: "user", content: "x" }]);
+    assert.deepEqual([done.tokensIn, done.tokensOut, done.cachedIn], [50, 3, 20]);
+    const bare = await workersAI({ AI: { run: async () => ({ response: "hi" }) } }, route("lld.answer", {}), [{ role: "user", content: "x" }]);
+    assert.deepEqual([bare.tokensIn, bare.cachedIn], [null, null]);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
+test("shadow records and the tool-call count are stored in a real Durable Object's SQL (runway 157)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { onPullClosed, shadowReport, spendCall } from "./src/shadow-mode.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.sql = state.storage.sql; }
+  run() {
+    this.sql.exec("CREATE TABLE cross_checks (repo TEXT NOT NULL, pr INTEGER NOT NULL, round INTEGER NOT NULL, state TEXT NOT NULL, note TEXT, PRIMARY KEY (repo, pr, round))");
+    this.sql.exec("INSERT INTO cross_checks VALUES ('o/p', 3, 1, 'answered', 'none')");
+    assert.equal(onPullClosed(this.sql, { repo: "o/p", pr: 3, merged: false, now: Date.UTC(2026, 11, 30) }), "stored");
+    assert.equal(onPullClosed(this.sql, { repo: "o/p", pr: 3, merged: false, now: Date.UTC(2026, 11, 30) }), "stored");
+    assert.match(shadowReport(this.sql), /Serious miss o\\/p#3/);
+    assert.equal(spendCall(this.sql, "c", 1).allowed, true);
+    assert.equal(spendCall(this.sql, "c", 1).allowed, false);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
+
+test("the scoring sheet is sealed and compared in Cloudflare's own runtime (same fingerprint as Node)", async () => {
+  const { createHash } = await import("node:crypto");
+  const pts = ["`npm test` passes with the new cases", "The file `src/a.ts` exports a function named `x`", "The reply lists what failed in at most 10 lines"];
+  const mod = await import("../src/rubric.ts");
+  const r = mod.sheetFor(pts, "builder", 1000);
+  assert.ok(r.ok && r.sheet.sealed);
+  const want = r.ok ? r.sheet.sealed!.fingerprint : "";
+  assert.match(want, /^[0-9a-f]{64}$/);
+  assert.equal(mod.sha256("naïve 日本語 😀"), createHash("sha256").update("naïve 日本語 😀").digest("hex"));
+  await inWorkerd(`import assert from "node:assert/strict";
+import { sheetFor, pointsFromIssue } from "./src/rubric.ts";
+export default { async test() {
+  const pts = ${JSON.stringify(pts)};
+  const r = sheetFor(pts, "builder", 1000);
+  assert.equal(r.sheet.sealed.fingerprint, ${JSON.stringify(want)});
+  assert.deepEqual(r.sheet.rubric.items.map((i) => i.weight), [34, 33, 33]);
+  const r2 = sheetFor(pts.map((p, i) => (i === 1 ? p.replace("exports", "imports") : p)), "builder", 1000);
+  assert.notEqual(r2.sheet.sealed.fingerprint, r.sheet.sealed.fingerprint);
+  assert.equal(pointsFromIssue("x"), null);
+} };`);
+});
+test("a receipt is hashed, kept, listed and undone once in a real Durable Object's SQL and Cloudflare's own runtime (runway 194, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { ensureDocReceipts, recordChange, listReceipts, undo, sha256 } from "./src/doc-receipt.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.sql = state.storage.sql; }
+  async run() {
+    assert.equal(await sha256("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    ensureDocReceipts(this.sql); ensureDocReceipts(this.sql); // twice is fine
+    const t0 = Date.UTC(2026, 11, 31); let page = "new é";
+    const r = await recordChange(this.sql, { page: "o/r:a b/ü.md", spaceId: null, private: false, by: "Harbor", approvedBy: "Connor", before: "old é", after: page }, t0);
+    assert.equal(r.ok, true);
+    assert.match(listReceipts(this.sql, "s", t0 + 1), /#1 /);
+    const x = { who: "Connor", person: true, spaceId: "s", now: t0 + 2, read: async () => page, write: async (p, t) => { page = t; } };
+    const [a, b] = await Promise.all([undo(this.sql, 1, x), undo(this.sql, 1, x)]);
+    assert.equal([a, b].filter((m) => m.startsWith("Put")).length, 1);
+    assert.equal(page, "old é");
+    assert.match(await undo(this.sql, 1, x), /already undone/);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
 
 test("the wake floor and usage lines store and read in Cloudflare's own runtime (runway 76, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
 import { DurableObject } from "cloudflare:workers";
