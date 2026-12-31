@@ -72,8 +72,10 @@ export function findHeldOutLeaks(heldOutTasks, skillFiles) {
 }
 
 function normalizeTask(raw) {
-  const setRaw = String(raw.set ?? raw.split ?? "practice").trim().toLowerCase();
-  const isHeldOut = setRaw === "held-out" || setRaw === "held_out" || setRaw === "heldout";
+  const setRaw = String(raw.set ?? raw.split ?? "practice").trim().toLowerCase().replace(/[\s_]+/g, "-");
+  const isHeldOut = setRaw === "held-out" || setRaw === "heldout";
+  // A misspelt set would quietly leave the verdict, so it stops here.
+  if (!isHeldOut && setRaw !== "practice") throw new Error(`task ${clean(raw.id)}: unknown set "${clean(setRaw)}" (practice or held-out)`);
   const withoutRuns = Array.isArray(raw.withoutRuns)
     ? raw.withoutRuns
     : Array.isArray(raw.without)
@@ -103,17 +105,23 @@ function normalizeTask(raw) {
  */
 export async function evaluateSkill(data, skillFiles = []) {
   const tasks = Array.isArray(data?.tasks) ? data.tasks.map(normalizeTask) : [];
-  const heldOut = tasks.filter((t) => t.set === "held-out");
+  const seen = new Set();
+  for (const t of tasks) {
+    if (!t.id.trim()) throw new Error("a task has no id");
+    if (seen.has(t.id)) throw new Error(`task ${clean(t.id)} is listed twice`);
+    seen.add(t.id);
+  }
+  const allHeldOut = tasks.filter((t) => t.set === "held-out");
+  // With a run missing on the "without" side there is nothing fair to compare with: counting it as a fail would flatter the skill.
+  const longest = Math.max(1, Number.isInteger(data?.k) ? data.k : 1, ...allHeldOut.flatMap((t) => [t.withoutRuns.length, t.withRuns.length]));
+  const noBaseline = allHeldOut.filter((t) => t.withoutRuns.filter((r) => r !== undefined && r !== null).length < longest);
+  const heldOut = allHeldOut.filter((t) => !noBaseline.includes(t));
   const practice = tasks.filter((t) => t.set !== "held-out");
 
-  // k comes from data.k, else the longest run list across held-out tasks (min 1).
-  let maxRuns = 0;
-  for (const t of heldOut) {
-    maxRuns = Math.max(maxRuns, t.withoutRuns.length, t.withRuns.length);
-  }
-  const k = Number.isInteger(data?.k) && data.k >= 1 ? data.k : Math.max(1, maxRuns);
+  // Every saved run counts, so a stated k never hides a later failed run.
+  const k = longest;
 
-  const leaks = findHeldOutLeaks(heldOut, skillFiles);
+  const leaks = findHeldOutLeaks(allHeldOut, skillFiles);
 
   const cases = heldOut.map((t) => ({ id: t.id, input: t }));
   const report = await passK({
@@ -159,6 +167,8 @@ export async function evaluateSkill(data, skillFiles = []) {
     withoutPassed,
     withPassed,
     harmed,
+    noBaseline: noBaseline.map((t) => clean(t.id)),
+    leakChecked: Array.isArray(skillFiles) && skillFiles.length > 0,
     leaks,
     report,
   };
@@ -174,6 +184,8 @@ export function formatEvalSummary(res) {
   if (res.harmed.length > 0) {
     lines.push(`Harmed (passed without skill, failed with skill): ${res.harmed.join(", ")}`);
   }
+  if (res.noBaseline.length > 0) lines.push(`Left out, a run without the skill is missing: ${res.noBaseline.join(", ")}`);
+  if (!res.leakChecked) lines.push("Not checked: the skill's own files were not given, so a copied task would not be seen.");
   if (res.leaks.length > 0) {
     lines.push("Held-out task found in skill files:");
     for (const l of res.leaks) lines.push(`- ${l.taskId} in ${l.file} (${l.matched})`);

@@ -120,3 +120,17 @@ test("break: empty input and concurrent evaluations", async () => {
   assert.equal(a.verdict, VERDICT_TOO_FEW);
   assert.equal(b.verdict, VERDICT_TOO_FEW);
 });
+
+test("review: a missing baseline run never flatters the skill, a stated k hides nothing, bad lists stop", async () => {
+  const task = (id, without, w, set = "held-out") => ({ id, set, prompt: `do the thing number ${id}`, without, with: w });
+  const five = [1, 2, 3, 4, 5].map((n) => task(`t-${n}`, [true, true], [true, true]));
+  const gap = await evaluateSkill({ tasks: [...five, task("gap", [true], [true, true])] });
+  assert.equal(gap.verdict, "no difference");
+  assert.deepEqual(gap.noBaseline, ["gap"]);
+  assert.equal(gap.leakChecked, false);
+  assert.match(formatEvalSummary(gap), /Not checked/);
+  const late = await evaluateSkill({ k: 1, tasks: [...five.slice(1), task("t-1", [true, true], [true, false])] });
+  assert.deepEqual(late.harmed, ["t-1"]);
+  await assert.rejects(() => evaluateSkill({ tasks: [five[0], five[0]] }), /twice/);
+  await assert.rejects(() => evaluateSkill({ tasks: [task("x", [true], [true], "held-uot")] }), /unknown set/);
+});
