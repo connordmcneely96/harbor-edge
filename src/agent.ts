@@ -37,6 +37,7 @@ import { callTool, checkPlan, listGated, mcpIntent, mcpServers, tokenVar, type M
 import { LISTING_START, approveTool, checkTool, gateFor, gateStates, gateStatus, switchTool, toolGateIntent, turnOff, type SwitchAnswer, type SwitchRequest } from "./tool-gate";
 import { connectionsText, cutServer, openConnection, parseScopeCommand, scopeRefusal, spaceRefs, type ScopeCommand } from "./connection-scope";
 import { renderSkill, renderSkills, skillsIntent } from "./skills";
+import { deadLetterCommand } from "./dead-letter";
 import { quizCommand } from "./knowledge-quiz";
 import { askDelivery } from "./delivery-words"; // runway 148, part 2
 import { appSend, orbitMcpUrl, type AppsEnv, missingFor } from "./apps";
@@ -533,6 +534,9 @@ export class AgentBrain extends DurableObject<Env> {
       // Runway 23, part 2: the foreman's plans. Before the rest: a plan's words may say "build" or "approve", and those are never orders.
       const fm = action === "chat" ? foremanCommand(inv.trigger.body, selfName) : null;
       if (fm) { await this.loadNames(); return void (await say(await intake.foremanCommand(fm, spaceId, threadRootId, { id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "someone", agent: this.agents.has(inv.trigger.authorId) }))); }
+      // Runway 192, part 2: "set aside", "try again <n>", "drop <n>". Before the rest: "drop 12" is not a card's tracker ID.
+      const dl = action === "chat" ? deadLetterCommand(inv.trigger.body, selfName) : null;
+      if (dl) { await this.loadNames(); return void (await say(await intake.deadLetters(dl, !this.agents.has(inv.trigger.authorId), spaceId).catch(() => "Could not read the set-aside list. That is not the same as nothing set aside."))); }
       // People decide. An agent can mention this agent too (Grok and Gemini, 22 Dec), so its words never approve or start anything.
       if (decides(action, inv.trigger.body, selfName)) {
         await this.loadNames();
@@ -581,8 +585,8 @@ export class AgentBrain extends DurableObject<Env> {
         await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body: await intake.mustLook(lk.pr, lk.repo), actingMode: "direct" });
         return void (await this.report(inv.id, { state: "done" }));
       }
-      const dl = deliveryCommand(inv.trigger.body, selfName);
-      if (dl) return void (await say(await intake.delivery({ kind: "ask", ask: dl, spaceId }).catch(() => "Could not read that. That is not the same as nothing found.")));
+      const dv = deliveryCommand(inv.trigger.body, selfName);
+      if (dv) return void (await say(await intake.delivery({ kind: "ask", ask: dv, spaceId }).catch(() => "Could not read that. That is not the same as nothing found.")));
       const rc = repoCommand(inv.trigger.body, selfName);
       if (rc) {
         await this.loadNames();

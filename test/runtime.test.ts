@@ -736,3 +736,30 @@ export default { async test() {
   assert.match(agentTimeText(agentTime({ runs: null, tries: null, now })), /Could not read/);
   assert.match(agentTimeText(agentTime({ runs: [], tries: [], now })), /Nothing found/);
 } };`));
+
+test("a failed alert is kept, tried again once, listed without private words and set aside, in a real Durable Object's SQL and Cloudflare's own runtime (runway 192, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { ensureResends, keep, keepFailed, tick, tryAgain, dropOne, listSetAside, noticeTick, watchSend, sendOne, deadLetterCommand } from "./src/dead-letter.ts";
+import { notify } from "./src/notify.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.sql = state.storage.sql; }
+  async run() {
+    const t0 = Date.UTC(2026, 11, 31), env = { NTFY_TOPIC: "t", NTFY_TOKEN: "x", TELEGRAM_BOT_TOKEN: "b", TELEGRAM_CHAT_ID: "c" }, a = { level: "high", title: "Build failed", body: "x" };
+    ensureResends(this.sql); ensureResends(this.sql); // twice is fine
+    const seen = [];
+    await notify(env, a, watchSend(seen, async (r) => new URL(r.url).hostname === "api.telegram.org" ? new Response("{}") : new Response("no", { status: 429, headers: { "retry-after": "10" } })));
+    assert.equal(keepFailed(this.sql, "a1", a, seen, t0, 0.5).length, 1);
+    assert.equal(keepFailed(this.sql, "a1", a, seen, t0, 0.5)[0].endsWith("already kept"), true); // two events at once: one row
+    const sent = [], deps = { send: async (row, payload) => { sent.push(row.place); await sendOne(env, row.place, JSON.parse(payload), async () => new Response("ok")); } };
+    assert.deepEqual(await tick(this.sql, t0 + 5000, 0.5, deps), { sent: 0, failed: 0 });
+    assert.deepEqual(await tick(this.sql, t0 + 10000, 0.5, deps), { sent: 1, failed: 0 });
+    assert.deepEqual(sent, ["ntfy"]);
+    const kp = keep(this.sql, { key: "p", place: "post", kind: "post", payload: "{}", meant: "SECRETWORDS", dest: "d", private: true }, { status: 400 }, t0, 0);
+    assert.equal(kp, "set aside"); const id = Number(this.sql.exec("SELECT id FROM resends WHERE key = ?", "p").toArray()[0].id); assert.equal(listSetAside(this.sql, t0).includes("SECRETWORDS"), false);
+    assert.match(tryAgain(this.sql, id, t0), /will be sent again/); assert.match(tryAgain(this.sql, id, t0), /already waiting/);
+    assert.match(dropOne(this.sql, id, t0), /cleared/);
+    keep(this.sql, { key: "q", place: "ntfy", kind: "alert", payload: "{}", meant: "m", dest: "ntfy" }, { status: 401 }, t0, 0);
+    const told = []; assert.equal(await noticeTick(this.sql, t0, async (t) => void told.push(t)), "sent"); assert.equal(told.length, 1);
+    assert.deepEqual(deadLetterCommand("drop 12"), { op: "drop", id: 12 });
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
