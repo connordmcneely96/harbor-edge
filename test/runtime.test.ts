@@ -612,3 +612,25 @@ export default { async test() {
   io.fetch = async () => { throw new TypeError("no network"); };
   assert.match(plainAnswer(await complaintsFor("Acme", { ...io, stops: { get: async () => undefined, put: async () => {} } })), /could not read either place/);
 } };`));
+
+test("a correction is kept once and counted per hour in a real Durable Object's SQL, and a broken store stops nothing (runway 148, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { hearClaim } from "./src/delivery-words.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.sql = state.storage.sql; }
+  async run() {
+    const T0 = Date.parse("2026-12-31T12:00:00Z"), posts = []; let now = T0;
+    const f = { repo: "o/r", number: 12, url: "https://github.com/o/r/pull/12", state: "open", head: "a".repeat(40), mergedAt: null, private: false, checks: "green", liveAt: null };
+    const io = { now: () => now, sql: this.sql, isMe: async () => false, isAgent: async () => true, isPrivate: async () => false, repoOf: async () => "o/r", facts: async () => f, post: async (s, r, b) => void posts.push(b) };
+    const m = (id) => ({ messageId: id, authorId: "a", body: "merged #12", spaceId: "s", threadRootId: "t" });
+    assert.equal(await hearClaim(io, m("1")), "replied");
+    assert.equal(await hearClaim(io, m("1")), "already answered");
+    await Promise.all([hearClaim(io, m("2")), hearClaim(io, m("2"))]);
+    assert.equal(posts.length, 2);
+    for (let i = 3; i <= 6; i++) await hearClaim(io, m(String(i)));
+    assert.equal(await hearClaim(io, m("7")), "hourly limit");
+    now = T0 + 3600000;
+    assert.equal(await hearClaim(io, m("8")), "replied");
+    assert.equal(await hearClaim({ ...io, sql: { exec() { throw new Error("down"); } } }, m("9")), "failed quietly");
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
