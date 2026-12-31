@@ -306,3 +306,28 @@ export class T extends DurableObject {
     return "ok";
   } }
 export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("m")).run(), "ok"); } };`, true));
+
+test("the notebook's history, state and two-line notice work over a real Durable Object's storage, with two events at once and a restart (runway 45)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { NotebookDesk, readSaved, DAY_MS } from "./src/notebook-fallback.ts";
+export class T extends DurableObject {
+  async run() {
+    const s = this.ctx.storage, team = [], told = [], t0 = Date.UTC(2026, 11, 10, 12); let now = t0;
+    const io = { kv: { get: (k) => s.get(k), put: (k, v) => s.put(k, v) }, now: () => now, configured: () => true, title: "Harbor", dispatch: async () => true,
+      readNotes: async () => [{ path: "knowledge/a.md", text: "Durable agents keep state between runs." }], tell: async (a, b, c) => { told.push(c); }, team: async (x) => { team.push(x); } };
+    let desk = new NotebookDesk(io);
+    await Promise.all([desk.result({ op: "ask", ok: true }), desk.result({ op: "add", ok: false, text: "boom" })]);
+    assert.equal(readSaved(await s.get("notebook-bridge")).saved.events.length, 2);
+    now = t0 + 2000; await desk.result({ op: "add", ok: false, text: "boom" });
+    desk = new NotebookDesk(io); // a restart: same storage, new desk
+    now = t0 + DAY_MS; await desk.result({ op: "add", ok: false, text: "boom" });
+    assert.equal(team.length, 1);
+    assert.match(await desk.ask("How do durable agents keep state?", "S", "R", "me"), /notebook is down/);
+    for (const k of [1, 2]) { now += 1000 * k; await desk.result({ op: "ping", ok: true }); }
+    assert.equal(team.length, 2);
+    assert.equal(readSaved(await s.get("notebook-bridge")).status, "ok");
+    await s.put("notebook-bridge", "garbage");
+    assert.equal(await new NotebookDesk(io).isDown(), false); // unreadable is not down
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("nb")).run(), "ok"); } };`, true));

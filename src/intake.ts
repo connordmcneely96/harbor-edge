@@ -129,6 +129,7 @@ import {
   stoppedAtClaims, stoppedAtPlan, stoppedAtTaggedTasks, taggedSnapshotFromRound,
   type EngineId, type Lane as AutopilotLane, type MergedPlan, type PlanningRound,
 } from "./sprint-autopilot";
+import { NotebookDesk } from "./notebook-fallback";
 import { onGreen as crossCheckGreen, sweep as crossCheckSweep, type CrossIO } from "./cross-check";
 import { readWaiting, ringOnce, waitingReply, type WaitRead } from "./ticket-graph";
 import { firstAnswers, planningAskStep, seatsFrom, type AskIO, type AskState } from "./planning-ask";
@@ -3711,6 +3712,7 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.deliverFollowups(now); // runway 105: dated follow-ups
     await this.unplannedDaily(now); // runway 135 part 2: never throws
     await this.sendAsks(now); // runway 156: set-time questions; never throws
+    await this.nbDesk().tick(); // runway 45: late notebook answers, the probe; never throws
     const subs = await this.pushSubs();
     for (const [m, titles] of due) await this.pushTo(backAlert(titles, home), subs.filter((s) => s.memberId === m)).catch(() => null);
     await this.eveningRoundup(home, now).catch((err) => console.error(JSON.stringify({ msg: "round-up failed", error: String(err).slice(0, 200) })));
@@ -5043,6 +5045,7 @@ export class IntakeBrain extends DurableObject<Env> {
   private async notebookAddCards(done: { c: Candidate; card: Card; score: Score }[], log: string[]): Promise<void> {
     const keep = done.filter((d) => d.score.priority !== "skip");
     if (!keep.length) return;
+    if (await this.nbDesk().hold(keep.map((d) => ({ title: d.card.proposal_title || d.card.title, link: d.c.url, date: Date.now(), summary: d.card.summary, private: !!d.c.privateSpace }))).catch(() => false)) return void log.push("notebook down: sources wait in the feed list");
     const items: Record<string, string>[] = keep.filter((d) => /^https?:\/\//.test(d.c.url)).map((d) => ({ url: d.c.url }));
     items.push({
       title: `Harbor intake ${localDay()} — ${keep.length} card(s)`,
@@ -5055,13 +5058,13 @@ export class IntakeBrain extends DurableObject<Env> {
   async askNotebook(question: string, spaceId: string, rootId: string, who: string): Promise<string> {
     if (!question.trim()) return "Ask what? Put the question after the mention, e.g. `@LLD Agent ask the notebook: what did we learn about durable agents?`";
     if (!this.notebookOn()) return "📚 The notebook bridge isn't on yet (NOTEBOOK_BRIDGE=on plus the Harbor account login; see docs/notebook-bridge.md).";
-    await this.notebook("ask", { question: question.slice(0, 2000), who, reply: { spaceId, rootId } });
-    return `📚 Asking the **${this.env.NOTEBOOK_TITLE || "Harbor"}** notebook… the answer lands here in about a minute.`;
+    return this.nbDesk().ask(question, spaceId, rootId, who);
   }
 
   /** "🎧 Audio overview": made in the notebook; the thread hears when it's ready. */
   async notebookAudio(instructions: string, spaceId: string, rootId: string): Promise<string> {
     if (!this.notebookOn()) return "🎧 The notebook bridge isn't on yet (see docs/notebook-bridge.md).";
+    if (await this.nbDesk().isDown()) return "🎧 The notebook is down, so there is no audio overview right now. Questions are answered from the document.";
     await this.notebook("audio", { instructions: instructions.slice(0, 500), reply: { spaceId, rootId } });
     return "🎧 Making an Audio Overview of the notebook. It takes a few minutes; I'll say here when it's ready.";
   }
@@ -5075,7 +5078,9 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /** The bridge's report. Failures always show; a login failure also says how to fix it (once a day). */
   private async onNotebookResult(r: NotebookResult): Promise<void> {
-    const text = r.ok ? String(r.text ?? "") : `⚠️ Notebook bridge (${r.op}) failed: ${String(r.text ?? "").slice(0, 300)}`;
+    const d = await this.nbDesk().result(r).catch(() => ({ post: true, text: undefined as string | undefined })); // history + sorting; never stops the report
+    if (!d.post) return;
+    const text = d.text ?? (r.ok ? String(r.text ?? "") : `⚠️ Notebook bridge (${r.op}) failed: ${String(r.text ?? "").slice(0, 300)}`);
     const fix = r.auth ? "\n\nThe Harbor Google account's login needs refreshing: redo step 3 of docs/notebook-bridge.md. Cards are still saved to knowledge/ in the repo, so nothing is lost." : "";
     if (r.reply?.spaceId && r.reply.rootId) return void (await this.say(r.reply.spaceId, r.reply.rootId, text + fix));
     if (r.ok && r.quiet) return;
@@ -5086,6 +5091,29 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     const space = await this.digestSpace();
     await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: text + fix, actingMode: "direct" }).catch(() => {});
+  }
+
+  /** Runway 45: the notebook's history, fallback and feed list (logic in src/notebook-fallback.ts). */
+  private nbd?: NotebookDesk;
+  private nbDesk(): NotebookDesk {
+    return (this.nbd ??= new NotebookDesk({
+      kv: { get: (k) => this.ctx.storage.get(k), put: (k, v) => this.ctx.storage.put(k, v) },
+      now: () => Date.now(), configured: () => this.notebookOn(), title: this.env.NOTEBOOK_TITLE || "Harbor",
+      dispatch: (op, payload) => this.notebook(op, payload),
+      readNotes: async () => {
+        const repo = this.knowledgeRepo(), out: { path: string; text: string }[] = [];
+        for (const dir of ["knowledge", "knowledge/sources", "knowledge/specs"]) {
+          const list = (await this.gh("GET", `/repos/${repo}/contents/${dir}`)) as { type: string; path: string }[];
+          for (const f of list) if (f.type === "file" && /\.md$/i.test(f.path) && out.length < 40) {
+            const file = (await this.gh("GET", `/repos/${repo}/contents/${f.path}`)) as { content: string };
+            out.push({ path: f.path, text: fromB64(file.content).slice(0, 8000) });
+          }
+        }
+        return out;
+      },
+      tell: (spaceId, rootId, text) => this.say(spaceId, rootId, text),
+      team: async (text) => void (await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: text, actingMode: "direct" })),
+    }));
   }
 
   // ── spec writer + spec gate (635A) ─────────────────────────────────────────
