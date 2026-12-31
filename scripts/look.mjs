@@ -25,10 +25,10 @@ export const SCREENS = [
   { id: "Activity", go: "#/activity", see: "#activity .rows li", files: ["spaces.js"] },
   { id: "Agents", go: "#/agents", see: "#agents-crew li", files: ["agents.js"] },
   { id: "Tool catalog", go: "#/catalog", see: "#catalog-list > *", files: ["catalog.js"] },
-  { id: "Chat", go: "#/chat/sp1/r1", see: ".msgs", files: ["chat.js", "rich.js"] },
+  { id: "Chat", go: "#/chat/sp1/r1", see: ".msgs", files: ["chat.js", "rich.js", "chips.js"] },
 ];
 /** Drawn by no screen above, or behind a sign-in or a real phone. Named, so "not tested" is said out loud. */
-export const NOT_HERE = { "sw.js": "offline copy", "pwa.js": "install and alerts", "session.js": "signing in", "files.js": "files in a Space", "theme.js": "day and night follow the phone", "sheet.js": "", "chips.js": "quick buttons, not on a screen yet", "manifest.webmanifest": "install", "config.js": "" };
+export const NOT_HERE = { "sw.js": "offline copy", "pwa.js": "install and alerts", "session.js": "signing in", "files.js": "files in a Space", "theme.js": "day and night follow the phone", "sheet.js": "", "manifest.webmanifest": "install", "config.js": "" };
 const SHARED = /^(app\.css|index\.html|sheet\.js|theme\.js|config\.js)$/;
 
 /** Which screens a change can touch, and what nobody looked at. */
