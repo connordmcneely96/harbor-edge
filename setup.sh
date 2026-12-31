@@ -386,6 +386,7 @@ import { anyWake, mcpPostSpace, type WakeInvocation, type MailBinding } from "./
 import { DOOR_PREFIX, doorKey, doorProbeResponse, doorReplies, doorRequest, doorResponse, finishAnswered, isDoorDiscovery } from "./door";
 import { agentOf, intakeOf } from "./tenant";
 import { buildCatalog } from "./catalog";
+import { MAX_WATCH_BODY, readCapped } from "./seat-rights";
 import { mcpServers, tokenVar } from "./mcp";
 
 export { AgentBrain, IntakeBrain, OrbitContainer, OpenWebUIContainer };
@@ -594,6 +595,8 @@ const worker = {
     if (denied) return denied;
 
     if (url.pathname === "/_edge/db") return dbProbe(request, env);
+
+    watchSeat(request, env, ctx, url); // 107: watch only; never changes the call or the answer
 
     // 640C: the agent-key door, for MCP clients with no header field (src/door.ts). Org host only.
     if (isDoorDiscovery(url.pathname)) return new Response("Not found", { status: 404 });
@@ -1254,6 +1257,36 @@ async function withOrgSlug(request: Request): Promise<Request> {
 }
 
 // ── proxy ───────────────────────────────────────────────────────────────────
+
+// ── Seat gate, watching only (runway 107, part 2) ───────────────────────────────────────────────────────────────────────────
+const seatMembers = new Map<string, { member: Member | null; until: number }>();
+/** Asks the seat gate about an agent's call after the response is on its way. All in waitUntil; the call itself is untouched. */
+function watchSeat(request: Request, env: Env, ctx: ExecutionContext, url: URL): void {
+  try {
+    if (!env.AGENT_ORG || url.hostname !== `${env.AGENT_ORG}.${env.APEX_DOMAIN}` || !(url.pathname === "/mcp" || url.pathname.startsWith("/v1/"))) return;
+    const auth = request.headers.get("Authorization") ?? "";
+    if (!/^Bearer \S+$/.test(auth) || request.headers.get("Upgrade")) return;
+    const method = request.method, hasBody = request.body !== null && method !== "GET" && method !== "HEAD";
+    const length = Number(request.headers.get("Content-Length"));
+    const tooBig = hasBody && length > MAX_WATCH_BODY;
+    // A copy of the stream, read up to the limit and then dropped; Rowboat gets the original whole.
+    const text = hasBody && !tooBig ? readCapped(request.clone().body!, MAX_WATCH_BODY) : Promise.resolve<string | null | undefined>(hasBody ? null : undefined);
+    const headers = request.headers, path = url.pathname;
+    ctx.waitUntil((async () => {
+      const got = await text.catch(() => null);
+      const digest = [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(auth)))].map((b) => b.toString(16).padStart(2, "0")).join("");
+      let hit = seatMembers.get(digest);
+      if (!hit || hit.until < Date.now()) {
+        const member = await memberOf(new Request(request.url, { headers }), env, url);
+        if (seatMembers.size > 200) seatMembers.clear();
+        hit = { member: member && isAgent(member) ? member : null, until: Date.now() + (member ? 60_000 : 5_000) };
+        seatMembers.set(digest, hit);
+      }
+      if (!hit.member) return; // not an agent's key (or not known): a person is never checked
+      await intakeOf(env).seatGate({ agent: true, who: hit.member.displayName ?? "", method, path, ...(got === null ? { skipped: true } : got === undefined ? {} : { body: got }) });
+    })().catch(() => {}));
+  } catch { /* watching never stops the call */ }
+}
 
 async function proxyToHarbor(request: Request, env: Env, url: URL): Promise<Response> {
   const isUpgrade = request.headers.get("Upgrade")?.toLowerCase() === "websocket";
@@ -6522,7 +6555,7 @@ cat > src/intake.ts <<'HARBOR_EOF'
  */
 import { brief, briefText, clock, ensureBriefing, holding, notesSince, seenAt, shiftOf, waitingFor, type Agent as ClockAgent, type Answer as ClockAnswer, type Briefing, type Change, type Task as BriefTask } from "./briefing";
 import { AGENT_RECORDS, answersTo } from "./agent-records";
-import { check as seatCheck } from "./seat-rights";
+import { check as seatCheck, SEAT_GATE, watchCall, watchLine } from "./seat-rights";
 import { BACKUP_RUN, backupLine, isLate, type BackupDrill } from "./backups";
 import { LABEL as GUARD_LABEL, comment as guardComment, findings as guardFindings, type PullFile as GuardFile } from "./guard";
 import * as followupsApi from "./followups";
@@ -8577,8 +8610,10 @@ export class IntakeBrain extends DurableObject<Env> {
   // ── 640B · Claude's seat in the engine hub (src/hub.ts) ───────────────────────────────────────
 
   /** Runway 107: the gateway asks before passing an agent's call to Rowboat. A person's call is always ok. A refused post by a draft-only seat is kept as a draft for a person. */
-  async seatGate(call: { agent: boolean; who: string; method: string; path: string; body?: string }): Promise<{ ok: boolean; reason?: string; lacks?: string; kept?: boolean }> {
+  async seatGate(call: { agent: boolean; who: string; method: string; path: string; body?: string; skipped?: boolean }): Promise<{ ok: boolean; reason?: string; lacks?: string; kept?: boolean }> {
     if (!call?.agent) return { ok: true };
+    // Part 2: watching only. It writes what it would refuse (src/seat-rights.ts), keeps no draft, and always answers ok.
+    if (SEAT_GATE === "watch") { await watchCall(this.ctx.storage, call).catch(() => {}); return { ok: true }; }
     const v = seatCheck({ who: call.who, method: call.method, path: call.path, body: call.body });
     if (v.ok) return { ok: true };
     let kept = false;
@@ -9814,6 +9849,7 @@ export class IntakeBrain extends DurableObject<Env> {
       ),
       await this.sprintsLine(),
       await this.breakerLine(),
+      await watchLine(this.ctx.storage).catch(() => "Seat watch: could not read the log."),
       await this.loopLine(),
       ruleStatusLine([...(await this.ctx.storage.list({ prefix: RULES_KEY })).values()] as never[]),
     ].filter(Boolean).join("\n");
@@ -17419,7 +17455,7 @@ cat > src/seat-rights.ts <<'HARBOR_EOF'
  * the agent's right. A path that is new or unknown is refused for an agent. Merge, deploy, delete, members and settings are
  * refused at every level: no right covers them. People are never passed through here.
  */
-import { AGENT_RECORDS, answersTo, type AgentRecord } from "./agent-records";
+import { SEATED_RECORDS, answersTo, type AgentRecord } from "./agent-records";
 
 export type Right = "read" | "draft" | "post";
 export const RIGHTS: Right[] = ["read", "draft", "post"];
@@ -17440,7 +17476,7 @@ export function bestRight(list: unknown): Right {
 }
 
 /** The right of the agent a display name answers to. No record, or no name: `read`. Two records: the lower right wins. */
-export function rightOf(displayName: unknown, records: AgentRecord[] = AGENT_RECORDS): Right {
+export function rightOf(displayName: unknown, records: AgentRecord[] = SEATED_RECORDS): Right {
   if (typeof displayName !== "string" || !displayName.trim()) return "read";
   const hits = records.filter((r) => { try { return answersTo(r, displayName); } catch { return false; } });
   if (!hits.length) return "read";
@@ -17538,6 +17574,113 @@ export function check(i: { who: unknown; method: unknown; path: unknown; body?: 
   if (rank(have) >= rank(need.right)) return { ok: true, right: have };
   const keep = need.right === "post" && have === "draft" ? textOf(i.body).slice(0, 4000) : "";
   return { ok: false, lacks: need.right, reason: `This seat lacks the "${need.right}" right (it has "${have}").`, ...(keep ? { keep } : {}) };
+}
+
+// ── Watching before enforcing (runway 107, part 2) ─────────────────────────────────────────────────────────────────────────
+// The gateway asks about every agent call, writes what it WOULD refuse, and passes the call on unchanged. Turning enforcement
+// on is a person's change to this one constant, in a later pull request. There is no setting for it.
+export const SEAT_GATE: "watch" | "enforce" = "watch";
+/** A body over this is not read for the check (and not held back from Rowboat): it is counted as "not checked". */
+export const MAX_WATCH_BODY = 64 * 1024;
+/** Read a copy of a body up to `max` bytes, then stop. Null when it is longer: not checked. */
+export async function readCapped(body: ReadableStream<Uint8Array>, max: number): Promise<string | null> {
+  const reader = body.getReader(), parts: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > max) { await reader.cancel().catch(() => {}); return null; } // over the limit: not checked; the real call has its own copy
+    parts.push(value);
+  }
+  const all = new Uint8Array(size);
+  let at = 0;
+  for (const p of parts) { all.set(p, at); at += p.byteLength; }
+  return new TextDecoder().decode(all);
+}
+const HOUR = 3_600_000, WINDOW_HOURS = 7 * 24;
+
+/** The slice of Durable Object storage the watch uses. */
+export interface WatchStore {
+  list<T = unknown>(o: { prefix: string; limit?: number }): Promise<Map<string, T>>;
+  delete(keys: string[]): Promise<unknown>;
+  transaction<R>(fn: (tx: { get<T = unknown>(k: string): Promise<T | undefined>; put(k: string, v: unknown): Promise<void> }) => Promise<R>): Promise<R>;
+}
+export interface WatchCall { agent: boolean; who: string; method: string; path: string; body?: string; skipped?: boolean }
+interface Row { who: string; label: string; n: number; known?: boolean }
+
+const pad = (h: number): string => String(h).padStart(9, "0");
+function hourOf(now: number): number {
+  if (!Number.isFinite(now) || now < 0) throw new Error("the clock gave no usable time");
+  return Math.floor(now / HOUR);
+}
+/** Plain words for a person's eyes: letters, digits and a few marks only. No @, backticks, brackets or line breaks. */
+const clean = (s: unknown, max: number): string => String(s ?? "").normalize("NFKC").replace(/[^\p{L}\p{N} ._\-]/gu, "").trim().slice(0, max);
+
+/** "POST /v1/spaces/*\/messages": ids and anything odd become `*`, so one path is one line and the log cannot grow without end. */
+export function watchLabel(method: unknown, path: unknown): string {
+  const m = (typeof method === "string" ? method.toUpperCase().replace(/[^A-Z]/g, "") : "").slice(0, 8) || "?";
+  const p = normalizePath(path);
+  if (p === null) return `${m} (path not readable)`;
+  const segs = p.split("/").slice(1, 8).map((s) => (/^(?:[a-z][a-z_-]{0,19}|v\d{1,2})$/.test(s) ? s : "*"));
+  return `${m} /${segs.join("/")}`;
+}
+
+async function bump(store: WatchStore, kind: "w" | "s" | "e", now: number, who: string, label: string, known?: boolean): Promise<void> {
+  const key = `seatw:${kind}:${pad(hourOf(now))}:${encodeURIComponent(who).slice(0, 120)}:${encodeURIComponent(label).slice(0, 160)}`;
+  // A transaction, so two calls at once add up instead of one overwriting the other.
+  await store.transaction(async (tx) => {
+    const cur = await tx.get<Row>(key);
+    await tx.put(key, { who, label, n: (typeof cur?.n === "number" ? cur.n : 0) + 1, ...(known === undefined ? {} : { known }) });
+  });
+}
+
+async function prune(store: WatchStore, now: number): Promise<void> {
+  const oldest = hourOf(now) - WINDOW_HOURS - 24;
+  for (const kind of ["w", "s", "e"]) {
+    const all = await store.list({ prefix: `seatw:${kind}:`, limit: 2000 });
+    const old = [...all.keys()].filter((k) => Number(k.split(":")[2]) < oldest).slice(0, 200);
+    if (old.length) await store.delete(old);
+  }
+}
+
+/** Write down what the seat gate would refuse. Never throws and never refuses: a failure is counted, then forgotten. */
+export async function watchCall(store: WatchStore, call: WatchCall, now: number = Date.now(), records?: AgentRecord[]): Promise<void> {
+  if (!call?.agent) return; // a person is never checked
+  try {
+    const who = clean(call.who, 80) || "unnamed", label = watchLabel(call.method, call.path);
+    if (call.skipped) { await bump(store, "s", now, "", label); return; }
+    const v = check({ who: call.who, method: call.method, path: call.path, body: call.body, ...(records ? { records } : {}) });
+    if (v.ok) return;
+    const set = records ?? SEATED_RECORDS;
+    await bump(store, "w", now, who, label, typeof call.who === "string" && set.some((r) => { try { return answersTo(r, call.who); } catch { return false; } }));
+    await prune(store, now).catch(() => {});
+  } catch {
+    try { await bump(store, "e", Number.isFinite(now) && now >= 0 ? now : Date.now(), "", ""); } catch { /* the call goes on regardless */ }
+  }
+}
+
+/** "@LLD Agent status": what would have been refused in the last 7 days. Three answers kept apart: could not read, none, and a list. */
+export async function watchLine(store: WatchStore, now: number = Date.now()): Promise<string> {
+  const head = "Seat watch (7 days, watching only, nothing refused):";
+  let rows: [string, Row][];
+  try {
+    const min = hourOf(now) - WINDOW_HOURS; // the hour holding the cutoff counts whole, so a count is never short
+    rows = [...(await store.list<Row>({ prefix: "seatw:", limit: 5000 })).entries()].filter(([k]) => Number(k.split(":")[2]) >= min);
+  } catch { return `${head} could not read the log.`; }
+  const sum = (kind: string) => rows.filter(([k]) => k.startsWith(`seatw:${kind}:`)).reduce((a, [, r]) => a + (typeof r?.n === "number" ? r.n : 0), 0);
+  const would = new Map<string, number>();
+  for (const [k, r] of rows) if (k.startsWith("seatw:w:") && typeof r?.n === "number") {
+    const name = `${clean(r.who, 40) || "unnamed"}${r.known === false ? " (no record)" : ""}`, line = `${name} ${String(r.label ?? "").replace(/[^A-Za-z0-9 /*_().?-]/g, "").slice(0, 90)}`;
+    would.set(line, (would.get(line) ?? 0) + r.n);
+  }
+  const skipped = sum("s"), errors = sum("e");
+  const top = [...would.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
+  const total = top.reduce((a, [, n]) => a + n, 0);
+  const parts = [top.length ? `${total} call${total === 1 ? "" : "s"} would have been refused: ${top.slice(0, 6).map(([l, n]) => `${l} ×${n}`).join("; ")}${top.length > 6 ? `; +${top.length - 6} more` : ""}` : "none would have been refused"];
+  if (skipped) parts.push(`${skipped} not checked (body over 64 KB)`);
+  if (errors) parts.push(`${errors} could not be checked (the gate failed)`);
+  return `${head} ${parts.join(" · ")}.`;
 }
 HARBOR_EOF
 
@@ -19497,6 +19640,18 @@ export const AGENT_RECORDS: AgentRecord[] = [
   { id: "antigravity", names: ["Antigravity"], engine: "gemini", reach: "api", pays: "own-runtime", harness: null, skills: null, mcp: null, work: ["code"], secret: "ANTIGRAVITY_API_KEY", rights: ["read", "draft", "post"] },
 ];
 
+/**
+ * Agents in the room that Harbor never starts or wakes, so they stay out of AGENT_RECORDS (wake, train, catalog and the payment
+ * rules read that list). They exist only so the seat gate (src/seat-rights.ts) knows them. Rights match what they do today:
+ * the LLD Agent answers in threads from the Worker, and Hermes is a seated agent that posts. A fact nobody confirmed is `null`.
+ */
+export const SEAT_ONLY_RECORDS: AgentRecord[] = [
+  { id: "lld-agent", names: ["LLD Agent"], engine: "workers-ai", reach: "poll", pays: null, harness: null, skills: null, mcp: null, work: null, rights: ["read", "draft", "post"] },
+  { id: "hermes", names: ["Hermes"], engine: "hermes", reach: "poll", pays: null, harness: null, skills: null, mcp: null, work: null, rights: ["read", "draft", "post"] },
+];
+/** Every agent in the room: the four Harbor reaches plus the two seat-only ones. */
+export const SEATED_RECORDS: AgentRecord[] = [...AGENT_RECORDS, ...SEAT_ONLY_RECORDS];
+
 const SECRET_NAME = /^[A-Z][A-Z0-9_]{2,}$/;
 const KEY_SHAPES = [/\b(?:sk|pk|xai|ghp|gho|github_pat|AIza|crsr|glpat|xox[bap])[-_][A-Za-z0-9_-]{8,}/, /\bBearer\s+\S{8,}/i, /\b[A-Za-z0-9+/_-]{32,}={0,2}(?![A-Za-z0-9])/];
 
@@ -19537,6 +19692,7 @@ export function assertRecords(records: AgentRecord[]): AgentRecord[] {
   return records;
 }
 assertRecords(AGENT_RECORDS);
+assertRecords(SEATED_RECORDS);
 
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 /** Whole-word, case-insensitive: does a display name answer to one of the record's names? */
