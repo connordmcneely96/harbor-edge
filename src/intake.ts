@@ -3745,7 +3745,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const tries = (() => { try { return this.ctx.storage.sql.exec("SELECT repo, issue, agent, at, outcome, why FROM attempts ORDER BY at DESC, rowid DESC LIMIT 12").toArray(); } catch { return []; } })();
     const data = {
       at: new Date(now).toISOString(), paused: paused ? { by: paused.by, at: paused.at } : null, blind,
-      runs: list, held, crew: crewOf(list, held, seats), usage: usageWeek(this.ctx.storage.sql, now), trust: await this.trustForScreen(), notOnPlan: scanUnplanned(this.ctx.storage.sql, SEATED_RECORDS, now),
+      runs: list, held, crew: crewOf(list, held, seats), usage: usageWeek(this.ctx.storage.sql, now), trust: await this.trustForScreen(), notOnPlan: scanUnplanned(this.ctx.storage.sql, SEATED_RECORDS, now, await this.peopleNames()),
       tries: tries.map((t) => ({ repo: String(t.repo), issue: Number(t.issue), agent: String(t.agent), at: Number(t.at), outcome: String(t.outcome), why: String(t.why), title: hidden(String(t.repo), Number(t.issue)) ? null : [...titles].find(([k]) => k.toLowerCase() === `${t.repo}#${t.issue}`)?.[1] ?? null })),
     };
     if (!blind.length) this.liveCache = { at: now, data };
@@ -6348,12 +6348,19 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     } catch { /* naming an agent never stops a message */ }
   }
 
+  /** Names of the people in the team, or null when the list can't be read. */
+  private async peopleNames(): Promise<string[] | null> {
+    try {
+      const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { name?: string; displayName?: string; kind?: string; ownerId?: string; agentKind?: string }[] };
+      return members.filter((m) => !(m.kind === "agent" || m.ownerId || m.agentKind)).flatMap((m) => [m.displayName, m.name].filter((x): x is string => !!x));
+    } catch { return null; }
+  }
   /** Runway 135, part 2: once a day, name an agent nobody planned in #team. Names it; stops nobody. Never throws. */
   private async unplannedDaily(now: number): Promise<void> {
     try {
       if (!this.env.AGENT_KEY || !this.env.AGENT_ORG || (await this.paused())) return;
       await dailyUnplanned({
-        store: this.ctx.storage as never, sql: this.ctx.storage.sql, records: SEATED_RECORDS, now, day: centralDay(now),
+        store: this.ctx.storage as never, sql: this.ctx.storage.sql, records: SEATED_RECORDS, now, day: centralDay(now), people: await this.peopleNames(),
         post: async (text) => { const space = await this.digestSpace(); await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: text, actingMode: "direct" }); },
       });
     } catch (err) { console.error(JSON.stringify({ msg: "unplanned check failed", error: String(err).slice(0, 200) })); }

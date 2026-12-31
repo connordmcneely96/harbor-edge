@@ -164,9 +164,11 @@ const tableThere = (sql: SqlLike, t: string): boolean => sql.exec("SELECT 1 AS n
 
 /**
  * Who acted in the last seven days: builds (attempts), hand-overs (handoff_lines) and agent messages (seen_agents).
+ * A person can write a hand-over line too: their names are left out, and when nobody can say who is a person (`people` null) hand-overs
+ * count as not read. A build whose agent nobody recorded is no agent.
  * Private work is left out entirely. A table that was never made is "nothing found"; one that fails to read is a failed source.
  */
-export function actedLastWeek(sql: SqlLike, records: readonly RecordLike[], now: number): { seen: Seen[]; sourcesFailed: string[] } {
+export function actedLastWeek(sql: SqlLike, records: readonly RecordLike[], now: number, people: readonly string[] | null = []): { seen: Seen[]; sourcesFailed: string[] } {
   const seen: Seen[] = [], sourcesFailed: string[] = [], from = now - WEEK_MS;
   const source = (name: string, table: string, query: string, make: (r: Record<string, unknown>) => Seen | null, ...b: unknown[]) => {
     try {
@@ -176,10 +178,12 @@ export function actedLastWeek(sql: SqlLike, records: readonly RecordLike[], now:
   };
   const num = (v: unknown) => (typeof v === "number" ? v : Number(v));
   source("builds", "attempts", "SELECT repo, issue, agent, at FROM attempts WHERE at >= ? AND at <= ?",
-    (r) => (privateBuild(sql, String(r.repo), num(r.issue)) ? null : { agentId: String(r.agent), where: `a build of ${safeName(r.repo, 60)} #${num(r.issue)}`, at: num(r.at) }), from, now);
-  source("hand-overs", "handoff_lines", "SELECT task, by_name, seen_at FROM handoff_lines WHERE private = 0 AND seen_at >= ? AND seen_at <= ?",
-    (r) => ({ agentId: String(r.by_name), where: `a hand-over of ${safeName(r.task, 60)}`, at: num(r.seen_at) }), from, now);
-  source("messages", "seen_agents", "SELECT agent, place, at FROM seen_agents WHERE at >= ? AND at <= ?",
+    (r) => (["", "unknown", "null"].includes(normId(r.agent) ?? "") || privateBuild(sql, String(r.repo), num(r.issue)) ? null : { agentId: String(r.agent), where: `a build of ${safeName(r.repo, 60)} #${num(r.issue)}`, at: num(r.at) }), from, now);
+  const human = new Set((people ?? []).flatMap((p) => { const n = normId(p); return n ? [n, n.split(" ")[0]!] : []; }));
+  if (people === null) sourcesFailed.push("hand-overs");
+  else source("hand-overs", "handoff_lines", "SELECT task, by_name, seen_at FROM handoff_lines WHERE private = 0 AND seen_at >= ? AND seen_at <= ?",
+    (r) => human.has(normId(r.by_name) ?? "") ? null : ({ agentId: String(r.by_name), where: `a hand-over of ${safeName(r.task, 60)}`, at: num(r.seen_at) }), from, now);
+  source("messages", "seen_agents", "SELECT agent, place, at FROM seen_agents WHERE last >= ? AND at <= ?",
     (r) => ({ agentId: String(r.agent), where: `a message in ${safeName(r.place, 60)}`, at: num(r.at) }), from, now);
   return { seen: seen.map((s) => ({ ...s, agentId: resolveAgent(records, s.agentId) ?? "" })), sourcesFailed };
 }
@@ -189,12 +193,12 @@ function privateBuild(sql: SqlLike, repo: string, issue: number): boolean {
 }
 
 /** The whole look: roster from the records, sources from the database, strangers named. Never throws. */
-export function scanUnplanned(sql: SqlLike, records: unknown, now: number): Scan {
+export function scanUnplanned(sql: SqlLike, records: unknown, now: number, people: readonly string[] | null = []): Scan {
   try {
     const made = rosterFromRecords(records);
     if (!made.ok) return { state: "could not read", reason: made.reason, found: [], sourcesFailed: [], unreadable: 0 };
     if (!Number.isFinite(now)) return { state: "could not read", reason: "the clock is not readable", found: [], sourcesFailed: [], unreadable: 0 };
-    const { seen, sourcesFailed } = actedLastWeek(sql, records as RecordLike[], now);
+    const { seen, sourcesFailed } = actedLastWeek(sql, records as RecordLike[], now, people);
     if (sourcesFailed.length === 3) return { state: "could not read", reason: "no record of work could be read", found: [], sourcesFailed, unreadable: 0 };
     const out = unplanned(made.roster, seen);
     return { state: "ok", found: out.found.map((f) => ({ ...f, agentId: safeName(f.agentId) || "(unreadable name)", firstWhere: safeName(f.firstWhere, 90) })), sourcesFailed, unreadable: out.unreadable };
@@ -210,10 +214,10 @@ const chains = new WeakMap<object, Promise<unknown>>();
  * Once a day: say each unknown agent once, ever, in #team. The day and the name are marked before the post, so two events at once
  * or a restart in the middle say it once; a failed post takes the name back so the next day tries again. Returns the names said.
  */
-export function dailyUnplanned(d: { store: Store; sql: SqlLike; records: unknown; now: number; day: string; post: (text: string) => Promise<void> }): Promise<string[]> {
+export function dailyUnplanned(d: { store: Store; sql: SqlLike; records: unknown; now: number; day: string; people?: readonly string[] | null; post: (text: string) => Promise<void> }): Promise<string[]> {
   const run = (chains.get(d.store) ?? Promise.resolve()).then(async () => {
     if ((await d.store.get("unplanned:day")) === d.day) return [];
-    const scan = scanUnplanned(d.sql, d.records, d.now);
+    const scan = scanUnplanned(d.sql, d.records, d.now, d.people);
     if (scan.state !== "ok") { await d.store.put("unplanned:last", { day: d.day, state: scan.state, reason: scan.reason ?? "" }); return []; } // try again at the next tick
     await d.store.put("unplanned:day", d.day);
     const said = new Set(Array.isArray(await d.store.get("unplanned:said")) ? ((await d.store.get("unplanned:said")) as string[]) : []);
@@ -232,16 +236,16 @@ export function dailyUnplanned(d: { store: Store; sql: SqlLike; records: unknown
   return run;
 }
 
-/** Remember that an agent spoke in a shared Space (first time only; private Spaces are never passed in). Never throws; true when a row was added. */
+/** Remember that an agent spoke in a shared Space (first and last time; private Spaces are never passed in). Never throws; true when a row was added. */
 export function noteAgentSeen(sql: SqlLike, agentName: unknown, place: unknown, at: number): boolean {
   try {
     const agent = safeName(agentName, 60), where = safeName(place, 60);
     if (!agent || !where || !Number.isFinite(at)) return false;
-    sql.exec("CREATE TABLE IF NOT EXISTS seen_agents (agent TEXT NOT NULL, place TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (agent, place))");
-    sql.exec("DELETE FROM seen_agents WHERE at < ?", at - 2 * WEEK_MS);
+    sql.exec("CREATE TABLE IF NOT EXISTS seen_agents (agent TEXT NOT NULL, place TEXT NOT NULL, at INTEGER NOT NULL, last INTEGER NOT NULL, PRIMARY KEY (agent, place))");
+    sql.exec("DELETE FROM seen_agents WHERE last < ?", at - 2 * WEEK_MS);
     const had = sql.exec("SELECT 1 AS n FROM seen_agents WHERE agent = ? AND place = ?", agent, where).toArray().length;
-    if (had) return false;
-    sql.exec("INSERT OR IGNORE INTO seen_agents (agent, place, at) VALUES (?,?,?)", agent, where, at);
+    if (had) { sql.exec("UPDATE seen_agents SET last = MAX(last, ?) WHERE agent = ? AND place = ?", at, agent, where); return false; } // still at work: it stays on the screen
+    sql.exec("INSERT OR IGNORE INTO seen_agents (agent, place, at, last) VALUES (?,?,?,?)", agent, where, at, at);
     return true;
   } catch { return false; }
 }

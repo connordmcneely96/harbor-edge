@@ -239,3 +239,19 @@ describe("Not on the plan (screen)", () => {
     assert.ok(planLines({ state: "ok", found: [], sourcesFailed: ["builds"] })![0].meta.some((m: string) => m.includes("builds")));
   });
 });
+
+describe("review: who is not an unplanned agent", () => {
+  test("a person who writes a hand-over is not named; when people can't be told apart, hand-overs are said to be unread", () => {
+    const t = db(); t.hand("Connor", NOW - 5); t.hand("Kurt P", NOW - 5); t.hand("codex", NOW - 5);
+    assert.deepEqual(scanUnplanned(t.sql, SEATED_RECORDS, NOW, ["Connor McNeely", "kurt p"]).found.map((f) => f.agentId), ["codex"]);
+    const s = scanUnplanned(t.sql, SEATED_RECORDS, NOW, null); assert.deepEqual([s.state, s.found, s.sourcesFailed], ["ok", [], ["hand-overs"]]);
+  });
+  test("a build whose agent nobody recorded is no agent", () => {
+    const t = db(); t.att("unknown", NOW - 5); t.att("", NOW - 5);
+    assert.deepEqual(scanUnplanned(t.sql, SEATED_RECORDS, NOW).found, []);
+  });
+  test("an unknown agent that keeps talking stays on the screen after the first week, with its first sighting", () => {
+    const t = db(); noteAgentSeen(t.sql, "Codex", "#team", NOW - 9 * 86_400_000); noteAgentSeen(t.sql, "Codex", "#team", NOW - 1000);
+    assert.deepEqual(scanUnplanned(t.sql, SEATED_RECORDS, NOW).found.map((f) => [f.agentId, f.firstAt]), [["codex", NOW - 9 * 86_400_000]]);
+  });
+});
