@@ -110,6 +110,7 @@ import { engineOf, extractPatch, refusePatch } from "./patch";
 import { PLANTED_LINE, plantedLine, plantedOrders } from "./planted";
 import { askItems, bridgeView, cardItems, collect, holdItems, merge as mergeQueue, myListText, pullItems, questionItems, signInItems, type QueueSource } from "./review-queue";
 import { HOLD_BUTTONS, decideByVote, gateOutside, getHold, listHolds, heldNotice, holdStatusLine, noAdmins } from "./hold";
+import { heldLineToday, heldMailLine, mailRef, markRead as markMailRead, pendingCards, processMail, rulesFrom as mailRules, type Mail } from "./mail-gate";
 import { saveAndCheck, sameMeaning, sayResult } from "./read-back";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet, ROUNDUP_HOUR, roundup } from "./later";
 import { costsOf, qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
@@ -139,6 +140,7 @@ import {
 } from "./sprint-autopilot";
 import { NotebookDesk, pickNotes } from "./notebook-fallback";
 import { onGreen as crossCheckGreen, sweep as crossCheckSweep, type CrossIO } from "./cross-check";
+import { spaceStep, type SpaceReply, type SpaceRequest } from "./space-context";
 import { readWaiting, ringOnce, waitingReply, type WaitRead } from "./ticket-graph";
 import { firstAnswers, planningAskStep, seatsFrom, type AskIO, type AskState } from "./planning-ask";
 import { NO_QUESTION, PRIVATE_BLOCKED_LABEL, claimBlockedAlert, clipQuestion, extractBlockedQuestion, questionKey, readBoardStage, readStageRow, recordStageBlock, recordStageCheck, recordStageMerged, recordStageUnblock } from "./stage-store";
@@ -1035,6 +1037,7 @@ export class IntakeBrain extends DurableObject<Env> {
       ["x", () => this.collectX(add, log)],
       ["inbox", () => this.collectInbox(add, log)],
       ["captures", () => this.collectCaptures(add, log)],
+      ["mail", () => this.collectMail(add, log)],
     ] as const) {
       try {
         await collect();
@@ -6582,6 +6585,39 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     return { id: "room-record", env: this.env, get: (k) => st.get(k), put: async (k, v) => void (await st.put(k, v)), list: (p) => st.list({ prefix: p }),
       read: async () => readTeam((p) => this.harbor("GET", p), await this.digestSpace(), (n) => this.privateSpaceNames().includes(squash(n))), alert: (a) => this.alert(a) };
   }
+  /** Runway 25, part 2: sort one email (src/mail-gate.ts holds the rules). Throws only when the store is down; the route answers 503. */
+  async acceptMail(mail: Mail): Promise<{ outcome: string }> {
+    const sql = this.ctx.storage.sql, now = Date.now();
+    const ref = await mailRef(mail.id);
+    const r = processMail(sql, ref, mail, mailRules(this.env), now);
+    // Nothing below may undo or fail the answer: the mail is already recorded.
+    try {
+      if (r.outcome === "card") {
+        const jobs = new Set((await this.ctx.storage.get<string[]>("jobs")) ?? []);
+        jobs.add("daily");
+        await this.ctx.storage.put("jobs", [...jobs]);
+        const at = now + 90_000, cur = await this.ctx.storage.getAlarm();
+        if (cur === null || cur > at) await this.ctx.storage.setAlarm(at);
+      }
+      const holdId = r.outcome === "held" ? r.holdId : r.outcome === "duplicate" && r.state === "held" ? r.holdId : null;
+      const why = r.outcome === "held" || r.outcome === "duplicate" ? r.reason : "";
+      if (holdId !== null && !(await this.ctx.storage.get(`mailline:${ref}`))) {
+        const say = heldLineToday(sql, now);
+        if (say !== "quiet") await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: heldMailLine(sql, holdId, why, now) + (say === "last" ? " More held mail today joins the list without a line here." : ""), actingMode: "direct" });
+        await this.ctx.storage.put(`mailline:${ref}`, now);
+      }
+    } catch (err) { console.error(JSON.stringify({ msg: "mail side effect failed", error: String(err).slice(0, 160) })); }
+    return { outcome: r.outcome };
+  }
+  private async collectMail(add: (c: Candidate) => void, log: string[]): Promise<void> {
+    const rows = pendingCards(this.ctx.storage.sql);
+    if (rows === null) return void log.push("mail: could not read the saved mail"); // not "none": a different answer
+    for (const r of rows) {
+      add({ id: `idea:${r.ref}`, source: "idea", url: `https://${this.env.APEX_DOMAIN}/_mail/${r.ref}`, title: r.title, author: "", text: r.body.slice(0, 8000), note: "" });
+      markMailRead(this.ctx.storage.sql, r.ref, Date.now());
+    }
+    log.push(`mail: ${rows.length} email(s)`);
+  }
   /** Runway 21, part 2: `@LLD Agent may I <action> on <target>: <why>`. Never throws. */
   async bigAsk(from: { id: string; name: string; agent: boolean }, ask: AskText, spaceId: string, rootId: string): Promise<string> { return bigAsk(this.askHost(), from, ask, spaceId, rootId); }
   private askHost(): AskHost {
@@ -6714,6 +6750,11 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   private watchWeek(): string {
     const l = cheaperWatchLine(this.ctx.storage.sql, Date.now());
     return l ? "\n" + l : "";
+  }
+  /** Runway 20, part 2: each Space's own notes (src/space-context.ts). Never throws; notes stay in this Durable Object, never GitHub. */
+  async spaceNotes(req: SpaceRequest): Promise<SpaceReply> {
+    const names = this.privateSpaceNames();
+    return spaceStep({ sql: this.ctx.storage.sql, now: Date.now, spaces: async () => ((await this.harbor("GET", "/v1/spaces")) as { spaces: { id: string; name: string; kind: string; members?: unknown; memberIds?: unknown }[] }).spaces.map((s) => { const m = Array.isArray(s.members) ? s.members : s.memberIds; return { id: s.id, name: s.name, private: s.kind === "direct" || names.includes(squash(s.name)), members: Array.isArray(m) ? m.map((x) => (typeof x === "string" ? x : (x as { id?: string; memberId?: string } | null)?.memberId ?? (x as { id?: string } | null)?.id ?? "")).filter(Boolean) : null }; }) }, req);
   }
 }
 const receiptBusy = new Set<string>();

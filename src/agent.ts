@@ -39,6 +39,7 @@ import { renderSkill, renderSkills, skillsIntent } from "./skills";
 import { appSend, orbitMcpUrl, type AppsEnv, missingFor } from "./apps";
 import { intakeOf } from "./tenant";
 import { guarded, isBreakerOpen, mcpName, modelName } from "./breaker-use";
+import { parseSpaceCommand, type SpaceCmd } from "./space-context";
 
 const INSTANCE = "harbor-primary";
 const THREAD_WINDOW = 40;
@@ -102,6 +103,11 @@ export function waitingCommand(body: string, selfName = ""): boolean {
 export function rulesCommand(body: string, selfName = ""): { decline: string | null } | null {
   const m = /^rules(?:\s+(?:decline|no)(?:\s+([a-z0-9]{1,12}))?)?[.!?]?$/i.exec(withoutSelf(body, selfName).replace(/`/g, "").trim().replace(/\s+/g, " "));
   return m ? { decline: /\s(?:decline|no)\b/i.test(m[0]) ? (m[1] ?? "") : null } : null;
+}
+
+/** "@LLD Agent remember here: …", "what do you know here", "forget n3" (runway 20, part 2). The Space is the message's own, never a word in it. */
+export function spaceCommand(body: string, selfName = ""): SpaceCmd | null {
+  return parseSpaceCommand(withoutSelf(body, selfName));
 }
 
 /** "@LLD Agent my list" (runway 181, part 2): the one list of what waits for a person. Only reads, so an agent may ask too. */
@@ -419,6 +425,8 @@ export class AgentBrain extends DurableObject<Env> {
       // 1) A composer pick (Action / Build in) wins: mention, pick, send — nothing typed.
       const action = typeof inv.options?.action === "string" ? (inv.options.action as ActionId) : "chat";
       const pickedRepo = typeof inv.options?.repo === "string" && inv.options.repo !== "default" ? inv.options.repo : undefined;
+      const sc = action === "chat" ? spaceCommand(inv.trigger.body, selfName) : null;
+      if (sc) { await this.loadNames(); return void (await say(await intake.spaceNotes({ op: "command", cmd: sc, spaceId, authorId: inv.trigger.authorId, agent: this.agents.has(inv.trigger.authorId) }).then((r) => ("text" in r ? r.text : "I could not use notes here."), () => "The notes store could not be reached. Nothing was kept or changed."))); }
       // Saving links (🔖 composer pick, "save this") and the personal share-button link.
       const cap = captureIntent(inv.trigger.body, selfName);
       if (action === "save" || cap) {
@@ -592,6 +600,7 @@ export class AgentBrain extends DurableObject<Env> {
       }
 
       await this.report(inv.id, { state: "working", activity: "Thinking" });
+      const sn = await intake.spaceNotes({ op: "context", spaceId, authorId: inv.trigger.authorId, agent: this.agents.has(inv.trigger.authorId) }).catch(() => null); // never stops the answer
       const system = [
         `You are ${me.displayName}, an AI teammate in a shared workspace (Rowboat Spaces) used by a small team building a product MVP.`,
         `You are replying in a thread in "${inv.where.spaceName}". Messages from people are prefixed with their name.`,
@@ -602,9 +611,12 @@ export class AgentBrain extends DurableObject<Env> {
         "So never say you did, started, moved, filed, updated, scheduled, prioritised or will do anything, and never report a status (in progress, active, assigned) that isn't written in the thread by Harbor itself.",
         "If someone asks for an action, tell them the words that do it, in a card's thread: \"build this in <repo>\", \"build this in both\", \"build it now\", \"approve\", \"approve both\", \"revise: <notes>\", \"skip this\"; anywhere: \"status\", \"run intake\", \"pause\", \"resume\".",
         "Don't write @mentions of people; just use their names.",
-      ].join("\n");
+      ].join("\n") + (sn && "block" in sn && sn.block ? `\n${sn.block}` : "");
 
-      const reply = (await this.complete(system, history)).trim() || "I couldn't come up with a reply to that.";
+      let reply = (await this.complete(system, history)).trim() || "I couldn't come up with a reply to that.";
+      const gd = await intake.spaceNotes({ op: "check", spaceId, answer: reply }).catch(() => null); // leak check: a leak is not posted
+      if (gd && "hold" in gd) reply = gd.hold;
+      else if (sn && "note" in sn && sn.note) reply += `\n\n_${sn.note}_`;
       await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, {
         threadRoot: threadRootId,
         body: reply.slice(0, 60_000),
