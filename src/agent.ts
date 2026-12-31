@@ -121,6 +121,12 @@ export function askCommand(body: string, selfName = ""): { action: string; targe
   return m ? { action: m[1]!.trim(), target: m[2]!.trim(), why: m[3]!.trim() } : null;
 }
 
+/** "@LLD Agent plan: <request>" / "start plan <id>" / "stop plan <id>" / "plans" (runway 23, part 2). */
+export function foremanCommand(body: string, selfName = ""): { op: "plan"; request: string } | { op: "start" | "stop"; id: string } | { op: "plans" } | null {
+  const t = withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "), m = /^(start|stop) plan ([a-z0-9]{1,12})[.!?]?$/i.exec(t), r = /^plan\s*:\s*(.*)$/i.exec(t);
+  return m ? { op: m[1]!.toLowerCase() as "start" | "stop", id: m[2]!.toLowerCase() } : /^plans[.!?]?$/i.test(t) ? { op: "plans" } : r ? { op: "plan", request: r[1]! } : null;
+}
+
 /** "@LLD Agent target 1a2b3c4d…9f8e7d harbor-edge" → a repo command. IDs keep their "…". */
 /** Run one command per ID, in order, and answer with one line each. */
 async function eachId(ids: string[], run: (id: string) => Promise<string>): Promise<string> {
@@ -471,6 +477,9 @@ export class AgentBrain extends DurableObject<Env> {
         const cr = await intake.charterReply(inv.trigger.body.replace(/^\s*\[@[^\]]+\]\(#member:[^)]+\)[ \t]*/, ""), spaceId, threadRootId, selfName);
         if (cr !== null) return void (await say(cr));
       }
+      // Runway 23, part 2: the foreman's plans. Before the rest: a plan's words may say "build" or "approve", and those are never orders.
+      const fm = action === "chat" ? foremanCommand(inv.trigger.body, selfName) : null;
+      if (fm) { await this.loadNames(); return void (await say(await intake.foremanCommand(fm, spaceId, threadRootId, { id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "someone", agent: this.agents.has(inv.trigger.authorId) }))); }
       // People decide. An agent can mention this agent too (Grok and Gemini, 22 Dec), so its words never approve or start anything.
       if (decides(action, inv.trigger.body, selfName)) {
         await this.loadNames();

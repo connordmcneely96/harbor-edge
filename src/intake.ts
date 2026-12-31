@@ -54,6 +54,7 @@ import { BACKUP_RUN, backupLine, isLate, type BackupDrill } from "./backups";
 import { LABEL as GUARD_LABEL, comment as guardComment, findings as guardFindings, type PullFile as GuardFile } from "./guard";
 import * as followupsApi from "./followups";
 import { askLine, askSweep, askVote, bigAsk, ensureAsks, waitingAsks, type AskHost, type AskText } from "./big-ask"; // runway 21, part 2
+import * as foreman from "./foreman";
 import { CHARTER_DIR, MAX_CHARTER_CHARS, MAX_ROSTER_FILES, charterRequest, renderCheck, renderRoster, type CharterFile } from "./charter";
 import { encodeRunModel } from "./run-model";
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
@@ -3737,6 +3738,7 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     await this.deliverFollowups(now); // runway 105: dated follow-ups
     await askSweep(this.askHost()); // runway 21, part 2: never throws
+    await this.foremanTick(now); // runway 23: typed jobs; never throws
     await this.unplannedDaily(now); // runway 135 part 2: never throws
     await this.sendAsks(now); // runway 156: set-time questions; never throws
     await this.nbDesk().tick(); // runway 45: late notebook answers, the probe; never throws
@@ -6629,6 +6631,24 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       votes: async (space, id) => (((await h(`/v1/spaces/${space}/messages/${id}`)) as { message: Msg }).message.poll?.votes ?? []),
       agentIds: () => this.agentIds().catch(() => null), nameOf: (id) => this.nameOf(id), isPrivate: (space) => this.isPrivateSpace(space),
     };
+  }
+  // ── runway 23, part 2: the foreman (src/foreman.ts holds the rules). Both methods never throw. ──
+  private foremanHost(): foreman.ForemanHost {
+    type M = { id: string; displayName?: string; kind?: string; ownerId?: string; agentKind?: string };
+    return {
+      sql: this.ctx.storage.sql, paused: async () => !!(await this.paused()), isPrivate: (id) => this.isPrivateSpace(id),
+      agents: async () => { try { const me = await this.me(); return ((await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: M[] }).members.filter((m) => m.id !== me && (m.kind === "agent" || m.ownerId || m.agentKind) && m.displayName).map((m) => ({ id: m.id, name: m.displayName! })); } catch { return null; } },
+      loopStopped: async (sp, root) => { try { return !!loadThread(await this.ctx.storage.get(this.loopKey(sp, root))).stopped; } catch { return null; } },
+      thread: async (sp, root) => { try { const r = (await this.harbor("GET", `/v1/spaces/${encodeURIComponent(sp)}/threads/${encodeURIComponent(root)}?limit=200`)) as { messages?: Msg[] }; return Array.isArray(r?.messages) ? r.messages.map((m) => ({ id: m.id, authorId: m.author?.memberId ?? "", offset: m.offset, body: String(m.body ?? "") })) : null; } catch { return null; } },
+      post: async (sp, root, body) => { try { return ((await this.harbor("POST", `/v1/spaces/${sp}/messages`, { threadRoot: root, body, actingMode: "direct" })) as { message?: { id?: string } }).message?.id ?? null; } catch { return null; } },
+    };
+  }
+  /** "@LLD Agent plan: …", "start plan <id>", "stop plan <id>", "plans". */
+  async foremanCommand(cmd: foreman.ForemanOp, spaceId: string, rootId: string, who: { id: string; name: string; agent: boolean }): Promise<string> {
+    try { return await foreman.runForeman(this.foremanHost(), cmd, { spaceId, rootId }, who, Date.now()); } catch { return "Could not read the plans. That is not the same as none."; }
+  }
+  async foremanTick(now: number): Promise<void> {
+    try { await foreman.foremanTick(this.foremanHost(), now); } catch (err) { console.error(JSON.stringify({ msg: "foreman failed", error: String(err).slice(0, 200) })); }
   }
   /** Runway 205, part 2: an agent's progress note or review form in a thread (src/progress-note.ts). Keeps it; never replies; never throws. */
   private async hearProgress(r: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string; createdAt?: number }): Promise<void> {
