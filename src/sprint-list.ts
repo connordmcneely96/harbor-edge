@@ -31,18 +31,35 @@ export function parseSprintList(text: string): SprintList {
 
 type Issue = { number?: number; title?: string; html_url?: string; state?: string; state_reason?: string | null; created_at?: string; labels?: ({ name?: string } | string)[]; pull_request?: unknown };
 
+/**
+ * The sprints a title names, and which part of each: "(runway 268, part 1)", "(runway 39, part 1; 92, 101)", "(runway 66 and 74, part 1)".
+ * A ";" ends what a part belongs to. null = the whole sprint; 0 = a slice with no number. "part 1 of 3" says how many there are.
+ */
+export function namedIn(title: unknown): { id: string; part: number | null; of: number | null }[] {
+  const t = String(title ?? ""), m = t.match(/\(runway ([^)]*)\)/i);
+  if (!m) return [];
+  const partOf = (s: string) => { const p = s.match(/\bpart (\d+)(?: of (\d+))?/i); return p ? { part: Number(p[1]), of: p[2] ? Number(p[2]) : null } : /\bslice\b/i.test(s) ? { part: 0, of: null } : null; };
+  const inside = /\bpart \d|\bslice\b/i.test(m[1]!), whole = inside ? null : partOf(t.replace(m[0], ""));
+  const out = new Map<string, { id: string; part: number | null; of: number | null }>();
+  for (const g of m[1]!.split(";")) {
+    const p = partOf(g) ?? whole ?? { part: null, of: null };
+    for (const id of g.replace(/part \d+(?: of \d+)?/gi, "").replace(/#\d+/g, "").match(/\b\d+[a-z]?\b/g) ?? []) if (!out.has(id)) out.set(id, { id, ...p });
+  }
+  return [...out.values()];
+}
+
 /** Build issues by sprint number, read from titles such as "Loop limit (runway 268, part 1)" or "(runway 67, 88)". */
 export function buildsByRunway(issues: unknown): Record<string, SprintBuild[]> {
   const out: Record<string, SprintBuild[]> = {};
   for (const i of (Array.isArray(issues) ? issues : []) as Issue[]) {
     if (!i || typeof i.number !== "number" || i.pull_request) continue;
-    const m = String(i.title ?? "").match(/\(runway ([^)]*)\)/i);
-    if (!m) continue;
+    const named = namedIn(i.title);
+    if (!named.length) continue;
     const labels = (i.labels ?? []).map((l) => (typeof l === "string" ? l : l?.name ?? ""));
     const state: SprintBuild["state"] = i.state === "closed" ? (i.state_reason === "completed" ? "merged" : "closed")
       : labels.includes("building") ? "building" : labels.includes("ready") ? "ready" : "waiting";
     // "268, part 1" is one sprint; "67, 88" is two.
-    for (const n of new Set(m[1]!.replace(/part \d+/gi, "").match(/\b\d+[a-z]?\b/g) ?? [])) (out[n] ??= []).push({ number: i.number, url: String(i.html_url ?? ""), state, at: String(i.created_at ?? "") });
+    for (const { id: n } of named) (out[n] ??= []).push({ number: i.number, url: String(i.html_url ?? ""), state, at: String(i.created_at ?? "") });
   }
   for (const list of Object.values(out)) list.sort((a, b) => b.number - a.number);
   return out;
@@ -72,9 +89,9 @@ export function approvedLine(approved: Record<string, SprintApproval>): string {
 
 // ── the map follows GitHub (runway 294 / 649L) ──────────────────────────────
 
-/** Where a sprint stands. done = a person saw it work. built = merged, not yet seen working. left = nothing merged. */
+/** Where a sprint stands. done = merged and live, or a person saw it work (a team setting, see DoneRule). built = merged, not done yet. left = nothing merged. */
 export type SprintState = "done" | "built" | "part" | "review" | "building" | "todo" | "hold" | "skip";
-export interface SprintPull { number: number; url: string; state: "open" | "merged"; at: string; part: boolean; repo: string }
+export interface SprintPull { number: number; url: string; state: "open" | "merged"; at: string; part: boolean; /** Part number; 0 = a slice with no number. */ n?: number; of?: number; repo: string }
 type Pull = { number?: number; title?: string; html_url?: string; state?: string; draft?: boolean; merged_at?: string | null; created_at?: string };
 
 /** Pull requests by sprint number, from titles such as "Loop limit (runway 268, part 1)". A closed, unmerged one says nothing. */
@@ -82,18 +99,19 @@ export function pullsByRunway(repo: string, pulls: unknown): Record<string, Spri
   const out: Record<string, SprintPull[]> = {};
   for (const p of (Array.isArray(pulls) ? pulls : []) as Pull[]) {
     if (!p || typeof p.number !== "number" || (p.state !== "open" && !p.merged_at)) continue;
-    const m = String(p.title ?? "").match(/\(runway ([^)]*)\)/i);
-    if (!m) continue;
-    const part = /\bpart \d|\bslice\b/i.test(String(p.title));
-    for (const n of new Set(m[1]!.replace(/part \d+/gi, "").match(/\b\d+[a-z]?\b/g) ?? []))
-      (out[n] ??= []).push({ number: p.number, url: String(p.html_url ?? ""), state: p.merged_at ? "merged" : "open", at: String(p.merged_at ?? p.created_at ?? ""), part, repo });
+    for (const { id, part, of } of namedIn(p.title))
+      (out[id] ??= []).push({ number: p.number, url: String(p.html_url ?? ""), state: p.merged_at ? "merged" : "open", at: String(p.merged_at ?? p.created_at ?? ""), part: part !== null, ...(part !== null ? { n: part } : {}), ...(of !== null ? { of } : {}), repo });
   }
   return out;
 }
 
+/** Whether this merge is the last one the sprint needs. `most` is the largest "of N" any of its titles gives. */
+const finishes = (p: SprintPull, most: number): boolean => !p.part || ((p.n ?? 0) >= 2 && (p.n ?? 0) >= most) || (p.n === 1 && most === 1 && p.of === 1);
+
 /**
  * The state now: a person's own "I saw it work" first, then what GitHub shows, then the plan. A merge counts only when it is
  * newer than the plan's last check (`seenAt`), and never makes a sprint "done": only a person does that.
+ * Parts: part 1 alone is "part". Part 2 or later is the last one, so the sprint is built, unless a title says "part 2 of 3".
  */
 export function stateNow(s: SprintEntry, now: { seenAt?: string; builds?: SprintBuild[]; pulls?: SprintPull[]; confirmed?: boolean }): SprintState {
   const plan = s.status as SprintState;
@@ -103,8 +121,40 @@ export function stateNow(s: SprintEntry, now: { seenAt?: string; builds?: Sprint
   if ((now.builds ?? []).some((b) => b.state === "building" || b.state === "ready")) return "building";
   const since = Date.parse(now.seenAt ?? "");
   const merged = Number.isFinite(since) ? (now.pulls ?? []).filter((p) => p.state === "merged" && Date.parse(p.at) > since) : [];
-  if (merged.length && plan !== "built") return merged.every((p) => p.part) ? "part" : "built";
+  if (merged.length && plan !== "built") return merged.some((p) => finishes(p, Math.max(...(now.pulls ?? []).map((x) => x.of ?? 0)))) ? "built" : "part";
   return plan;
+}
+
+/**
+ * Who says "done" (Connor, 30 Dec 2026): by itself once it is merged and live, or a person who saw it work. A team setting; by itself is the default.
+ */
+export type DoneRule = "live" | "person";
+/** The time up to which each build repo's merges are live. A repo that is missing is not known, which is not "nothing is live". */
+export type LiveUpTo = Record<string, string>;
+/** Which workflow puts a repo's main live. */
+export const DEPLOYS: Record<string, string> = { "harbor-edge": "deploy.yml", "nexus-prime-ai-os": "shell.yml" };
+
+/**
+ * When the live version was started. A run counts from its start, because that is the code it took. `version` is the running version's own
+ * time: after a rollback it is an old one, so later deploys stop counting. Null = not known.
+ */
+export function liveUpTo(runs: unknown, version?: string | null): string | null {
+  const v = version == null ? Infinity : Date.parse(version);
+  if (Number.isNaN(v)) return null;
+  const at = (Array.isArray(runs) ? runs : []).filter((r) => r?.conclusion === "success").map((r) => Date.parse(r?.created_at ?? "")).filter((t) => t <= v);
+  return at.length ? new Date(Math.max(...at)).toISOString() : null;
+}
+
+/** A built sprint becomes done when everything merged for it is live, unless a person said it doesn't work and nothing was merged since. */
+export function settle(state: SprintState, now: { rule: DoneRule; live: LiveUpTo; seenAt?: string; pulls?: SprintPull[]; broken?: SprintApproval }): SprintState {
+  if (state !== "built" && state !== "done") return state;
+  const merged = (now.pulls ?? []).filter((p) => p.state === "merged");
+  if (now.broken && !merged.some((p) => Date.parse(p.at) > Date.parse(now.broken!.at))) return "built";
+  if (state === "done" || now.rule !== "live") return state;
+  const isLive = (repo: string, at: string) => Date.parse(at) <= Date.parse(now.live[repo] ?? "");
+  // Merges from before the plan's last check are in the plan's own "built": live once any repo went live after that check.
+  const fresh = merged.filter((p) => Date.parse(p.at) > Date.parse(now.seenAt ?? ""));
+  return (fresh.length ? fresh.every((p) => isLive(p.repo, p.at)) : Object.keys(now.live).some((r) => isLive(r, now.seenAt ?? ""))) ? "done" : "built";
 }
 
 export interface Tally { done: number; built: number; doing: number; left: number; total: number }
@@ -137,7 +187,7 @@ export function mergesByWeek(pulls: unknown[], now: number, weeks = 12): { start
 }
 
 /** What Harbor last read: the list, and GitHub's side of it. Null means GitHub could not be read. */
-export interface SprintSource { at: number; /** title and dates only, for the quality numbers (102) */ rows?: { title?: string; created_at?: string; merged_at?: string | null; closed_at?: string | null }[] | null; list: SprintList; builds: Record<string, SprintBuild[]> | null; pulls: Record<string, SprintPull[]> | null; weeks: SprintProgress["weeks"] }
+export interface SprintSource { at: number; /** Empty = could not be read. */ live?: LiveUpTo; /** title and dates only, for the quality numbers (102) */ rows?: { title?: string; created_at?: string; merged_at?: string | null; closed_at?: string | null }[] | null; list: SprintList; builds: Record<string, SprintBuild[]> | null; pulls: Record<string, SprintPull[]> | null; weeks: SprintProgress["weeks"] }
 export interface SprintProgress { groups: (Tally & { key: string; name: string; sections: (Tally & { name: string })[] })[]; weeks: { start: string; merged: number }[] | null }
 export function progressOf(list: SprintList, states: Record<string, SprintState>, weeks: SprintProgress["weeks"]): SprintProgress {
   return {

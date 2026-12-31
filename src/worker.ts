@@ -533,15 +533,21 @@ async function sprintsRoute(request: Request, env: Env, url: URL): Promise<Respo
   return Response.json(data, { headers: { ...cors, "Cache-Control": "private, no-store" } });
 }
 
-const SPRINT_ACTIONS = ["approve", "undo", "seen", "unseen"];
+const SPRINT_ACTIONS = ["approve", "undo", "seen", "unseen", "broken"];
 /** POST /api/v1/sprints/approve (293, 294): a person approves a sprint or says they saw it work, or takes either back. Records only: nothing starts here. */
 async function sprintApproveRoute(request: Request, env: Env, url: URL): Promise<Response> {
   const p = await personPost(request, env, url);
   if (p instanceof Response) return p;
   const { say, member, body } = p;
-  if (!body || typeof body.id !== "string" || !body.id || body.id.length > 40 || !SPRINT_ACTIONS.includes(body.action as string)) return say(400, { error: "send {id, action: approve|undo|seen|unseen}" });
-  if (body.action === "seen" || body.action === "unseen") {
-    const r = await (async () => intakeOf(env).confirmSprint(body.id as string, body.action === "seen", member.id!, member.displayName ?? ""))().catch(() => null);
+  if (body?.action === "rule") { // the team's setting: done by itself once live, or a person checks each one
+    const rule = body.rule;
+    if (rule !== "live" && rule !== "person") return say(400, { error: "send {action: rule, rule: live|person}" });
+    const r = await (async (): Promise<{ status: number; ok: boolean; text: string }> => intakeOf(env).setDoneRule(rule, member.id!, member.displayName ?? ""))().catch(() => null);
+    return r ? say(r.status, { ok: r.ok, text: r.text }) : say(502, { error: "Harbor couldn't save that. Nothing changed. Try again in a moment." });
+  }
+  if (!body || typeof body.id !== "string" || !body.id || body.id.length > 40 || !SPRINT_ACTIONS.includes(body.action as string)) return say(400, { error: "send {id, action: approve|undo|seen|unseen|broken}" });
+  if (body.action === "seen" || body.action === "unseen" || body.action === "broken") {
+    const r = await (async (): Promise<{ status: number; ok: boolean; text: string }> => body.action === "broken" ? intakeOf(env).breakSprint(body.id as string, member.id!, member.displayName ?? "") : intakeOf(env).confirmSprint(body.id as string, body.action === "seen", member.id!, member.displayName ?? ""))().catch(() => null);
     return r ? say(r.status, { ok: r.ok, text: r.text }) : say(502, { error: "Harbor couldn't finish that. Nothing changed. Try again in a moment." });
   }
   const answer = await (async () => intakeOf(env).approveSprint(body.id as string, body.action as "approve" | "undo", member.id!, member.displayName ?? ""))().catch(() => null);

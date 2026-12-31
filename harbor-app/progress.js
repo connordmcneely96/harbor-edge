@@ -4,7 +4,7 @@
 
 import { renderBackupStatus } from "./backups.js";
 
-export const PILES = [["done", "Done", "A person saw it work"], ["built", "Built", "Merged, not checked yet"], ["doing", "In progress", "Part built, building or in review"], ["left", "Left", "Nothing merged yet"]];
+export const PILES = [["done", "Done", "Merged and live, or a person saw it work"], ["built", "Built", "Merged, not live or not checked yet"], ["doing", "In progress", "Part built, building or in review"], ["left", "Left", "Nothing merged yet"]];
 
 /** "24%": what is built or done, of everything planned. One decimal under 10%, so early progress still shows. */
 export function percent(t) {
@@ -12,6 +12,11 @@ export function percent(t) {
   const n = (100 * (t.done + t.built)) / t.total;
   if (n > 0 && n < 0.1) return "<0.1%";
   return `${n > 0 && n < 10 ? n.toFixed(1).replace(/\.0$/, "") : Math.floor(n)}%`;
+}
+/** "built, 21% in progress": work that is merged in part or under way shows in words too, not only as a colour in the bar. */
+export function started(t) {
+  const n = t?.total ? Math.floor((100 * t.doing) / t.total) : 0;
+  return n > 0 ? `built, ${n}% in progress` : "built";
 }
 export const words = (t) => PILES.map(([k, name]) => `${t[k]} ${name.toLowerCase()}`).join(", ");
 
@@ -99,7 +104,7 @@ export function backupBox(list) {
 /** A project's line: name, share built, bar, and the four numbers. */
 export function projectRow(g, { numbers = true } = {}) {
   const box = el("div", "proj"), top = el("div", "proj-top");
-  top.append(el("span", "proj-name", g.name), el("b", "proj-pct", percent(g)), el("span", "proj-of", "built"));
+  top.append(el("span", "proj-name", g.name), el("b", "proj-pct", percent(g)), el("span", "proj-of", started(g)));
   box.append(top, bar(g, g.name));
   if (numbers) {
     const l = el("ul", "piles");

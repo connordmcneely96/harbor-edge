@@ -50,7 +50,7 @@ button,summary,.chip,.tabs a{user-select:none;-webkit-user-select:none}
 .card-head a{display:inline-grid;place-items:center;min-height:44px;padding:0 2px 0 14px;font:600 .875rem var(--sans);text-decoration:none}
 .proj{display:block}
 #progress-card .proj+.proj{margin-top:20px}
-.proj-top{display:flex;align-items:baseline;gap:6px;margin-bottom:8px}
+.proj-top{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px;margin-bottom:8px}
 .proj-name{flex:1;min-width:0;font:500 .9375rem/1.3 var(--sans)}
 .proj-pct{font:800 1.875rem/1 var(--display);font-variant-numeric:tabular-nums}
 .proj-of{font:500 .8125rem var(--sans);color:var(--muted)}

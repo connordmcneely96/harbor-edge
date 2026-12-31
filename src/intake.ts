@@ -87,7 +87,7 @@ import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract,
 import { craftRoute, scrapeRoute } from "./craft-anything";
 import { buildTask, isTaskRecord, type TaskOrigin, type TaskRecord } from "./task-shape";
 import { proposalMessage, proposalOf, proposalUnread } from "./proposal";
-import { SPRINT_LIST_PATH, SPRINT_LIST_TTL, approvedLine, buildsByRunway, confirmedLine, mergesByWeek, parseSprintList, progressOf, pullsByRunway, stateNow, stillWaiting, whyNotApprovable, type SprintApproval, type SprintBuild, type SprintList, type SprintProgress, type SprintSource, type SprintState } from "./sprint-list";
+import { DEPLOYS, SPRINT_LIST_PATH, SPRINT_LIST_TTL, approvedLine, buildsByRunway, confirmedLine, liveUpTo, mergesByWeek, parseSprintList, progressOf, pullsByRunway, settle, stateNow, stillWaiting, whyNotApprovable, type DoneRule, type LiveUpTo, type SprintApproval, type SprintBuild, type SprintList, type SprintProgress, type SprintSource, type SprintState } from "./sprint-list";
 import { grokTemplatesRoute } from "./grok-bot-templates";
 import { grokbotFeedRoute } from "./fetch-grokbot-templates";
 import { nemotronRoutingRoute } from "./nemo-nemotron-routing";
@@ -3192,7 +3192,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const got = await this.recentPulls(12);
       const pulls: SprintSource["pulls"] = got && {};
       for (const [repo, rows] of got ?? []) for (const [n, p] of Object.entries(pullsByRunway(repo, rows))) (pulls![n] ??= []).push(...p);
-      this.sprintFile = { at: Date.now(), list, builds, pulls, weeks: got && mergesByWeek(got.flatMap(([, rows]) => rows), Date.now()), rows: got && (got.flatMap(([, rows]) => rows) as PullRow[]).map(({ title, created_at, merged_at, closed_at }) => ({ title, created_at, merged_at, closed_at })) };
+      this.sprintFile = { at: Date.now(), live: await this.liveMerges(), list, builds, pulls, weeks: got && mergesByWeek(got.flatMap(([, rows]) => rows), Date.now()), rows: got && (got.flatMap(([, rows]) => rows) as PullRow[]).map(({ title, created_at, merged_at, closed_at }) => ({ title, created_at, merged_at, closed_at })) };
     } catch (err) {
       if (!this.sprintFile) throw err;
     }
@@ -3215,20 +3215,37 @@ export class IntakeBrain extends DurableObject<Env> {
     return out;
   }
 
+  /** Up to when each build repo's merges are live. This Worker knows its own version's time; when the runs can't be read, ten minutes before it is safe: a deploy takes less. */
+  private async liveMerges(): Promise<LiveUpTo> {
+    const out: LiveUpTo = {};
+    for (const repo of this.buildRepos()) {
+      const name = repo.split("/")[1]!.toLowerCase(), file = DEPLOYS[name], own = name === "harbor-edge";
+      if (!file) continue;
+      const v = own ? this.env.CF_VERSION_METADATA?.timestamp : null;
+      if (own && !v) continue;
+      const got = (await this.gh("GET", `/repos/${repo}/actions/workflows/${file}/runs?branch=main&status=success&per_page=50`).catch(() => null)) as { workflow_runs?: unknown } | null;
+      const at = liveUpTo(got?.workflow_runs, v) ?? (own && !Array.isArray(got?.workflow_runs) && Number.isFinite(Date.parse(v!)) ? new Date(Date.parse(v!) - 600_000).toISOString() : null);
+      if (at) out[repo] = at;
+    }
+    return out;
+  }
+  private async doneRule(): Promise<DoneRule> { return (await this.ctx.storage.get("sprints:rule")) === "person" ? "person" : "live"; }
+  private async brokenSprints(): Promise<Record<string, SprintApproval>> { return (await this.ctx.storage.get<Record<string, SprintApproval>>("sprints:broken")) ?? {}; }
+
   private async confirmedSprints(): Promise<Record<string, SprintApproval>> {
     return (await this.ctx.storage.get<Record<string, SprintApproval>>("sprints:confirmed")) ?? {};
   }
 
-  private async sprintStates(): Promise<{ states: Record<string, SprintState>; src: SprintSource; confirmed: Record<string, SprintApproval> }> {
-    const src = await this.sprintSource(), confirmed = await this.confirmedSprints();
-    const states = Object.fromEntries(src.list.sprints.map((s) => [s.id, stateNow(s, { seenAt: src.list.seenAt, builds: src.builds?.[s.id], pulls: src.pulls?.[s.id], confirmed: !!confirmed[s.id] })]));
-    return { states, src, confirmed };
+  private async sprintStates(): Promise<{ states: Record<string, SprintState>; src: SprintSource; confirmed: Record<string, SprintApproval>; broken: Record<string, SprintApproval>; rule: DoneRule }> {
+    const src = await this.sprintSource(), confirmed = await this.confirmedSprints(), broken = await this.brokenSprints(), rule = await this.doneRule();
+    const states = Object.fromEntries(src.list.sprints.map((s) => [s.id, s.status === "done" ? "done" : settle(stateNow(s, { seenAt: src.list.seenAt, builds: src.builds?.[s.id], pulls: src.pulls?.[s.id], confirmed: !!confirmed[s.id] }), { rule, live: src.live ?? {}, seenAt: src.list.seenAt, pulls: src.pulls?.[s.id], broken: broken[s.id] })])) as Record<string, SprintState>;
+    return { states, src, confirmed, broken, rule };
   }
 
   /** For the progress card on the Bridge (294): counts only, no sprint text. */
   async sprintProgress(): Promise<Record<string, unknown>> {
-    const { states, src } = await this.sprintStates();
-    return { at: new Date(src.at).toISOString(), github: src.builds !== null && src.pulls !== null, ...progressOf(src.list, states, src.weeks), quality: this.quality(src.rows, 28), qualityBefore: this.quality(src.rows, 28, 28), costs: this.costs(), backups: await this.backups() };
+    const { states, src, rule } = await this.sprintStates();
+    return { rule, at: new Date(src.at).toISOString(), github: src.builds !== null && src.pulls !== null, ...progressOf(src.list, states, src.weeks), quality: this.quality(src.rows, 28), qualityBefore: this.quality(src.rows, 28, 28), costs: this.costs(), backups: await this.backups() };
   }
   /** The last `days`, ending `ago` days back. Null when GitHub could not be read: unknown is not zero. */
   private quality(rows: PullRow[] | null | undefined, days: number, ago = 0): Quality | null {
@@ -3293,18 +3310,42 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /** For the Sprints screen. Null builds means GitHub's issues could not be read. */
   async sprintList(): Promise<Record<string, unknown>> {
-    const { states, src, confirmed } = await this.sprintStates();
+    const { states, src, confirmed, broken, rule } = await this.sprintStates();
     return {
-      ...src.list, states, builds: src.builds, pulls: src.pulls, confirmed, approved: stillWaiting(await this.approvedSprints(), src.builds),
+      ...src.list, rule, live: Object.keys(src.live ?? {}).length > 0, broken, states, builds: src.builds, pulls: src.pulls, confirmed, approved: stillWaiting(await this.approvedSprints(), src.builds),
       at: new Date(src.at).toISOString(), progress: progressOf(src.list, states, src.weeks),
     };
   }
 
-  /** A person saw a built sprint work, or takes that back (294). This is the only way a sprint becomes done outside the plan. */
+  /** The team's setting: sprints turn done by themselves once live, or a person checks each one. People only (the Worker checks). */
+  async setDoneRule(rule: DoneRule, memberId: string, name: string): Promise<{ status: number; ok: boolean; text: string }> {
+    const admins = this.env.HARBOR_ADMINS;
+    if (admins?.trim() && !isAdmin(admins, memberId, name)) return { status: 403, ok: false, text: `Only ${admins} can change this.` };
+    const no = sayResult(await saveAndCheck(() => this.ctx.storage.put("sprints:rule", rule), () => this.ctx.storage.get("sprints:rule"), (f) => f === rule), "that setting");
+    if (no) return no;
+    return { status: 200, ok: true, text: rule === "live" ? "On. A sprint is done once it is merged and live." : "Off. A sprint stays built until someone taps I saw it work." };
+  }
+
+  /** A person says a sprint that is live doesn't work: it goes back to built until something newer is merged for it, or a person says it works now. */
+  async breakSprint(id: string, memberId: string, name: string): Promise<{ status: number; ok: boolean; text: string }> {
+    const admins = this.env.HARBOR_ADMINS;
+    if (admins?.trim() && !isAdmin(admins, memberId, name)) return { status: 403, ok: false, text: `Only ${admins} can change this.` };
+    const { states, src, confirmed, broken } = await this.sprintStates(), s = src.list.sprints.find((x) => x.id === id);
+    if (!s) return { status: 404, ok: false, text: "That sprint isn't in the list any more. Reload the page." };
+    if (s.status === "done") return { status: 409, ok: false, text: "The plan itself says this one is done. Tell Claude what is wrong." };
+    if (states[id] !== "done") return { status: 409, ok: false, text: "It isn't marked done." };
+    broken[id] = { by: name || "someone", at: new Date().toISOString(), title: s.title.slice(0, 160) };
+    const no = sayResult(await saveAndCheck(() => this.ctx.storage.put("sprints:broken", broken), () => this.ctx.storage.get("sprints:broken"), (f) => sameMeaning(f, broken)), "that");
+    if (no) return no;
+    if (confirmed[id]) { delete confirmed[id]; await this.ctx.storage.put("sprints:confirmed", confirmed); }
+    return { status: 200, ok: true, text: "Noted. It counts as built, not done, until a fix is live." };
+  }
+
+  /** A person saw a built sprint work, or takes that back (294). */
   async confirmSprint(id: string, seen: boolean, memberId: string, name: string): Promise<{ status: number; ok: boolean; text: string }> {
     const admins = this.env.HARBOR_ADMINS;
     if (admins?.trim() && !isAdmin(admins, memberId, name)) return { status: 403, ok: false, text: `Only ${admins} can mark a sprint done.` };
-    const { states, src, confirmed } = await this.sprintStates();
+    const { states, src, confirmed, broken } = await this.sprintStates();
     const s = src.list.sprints.find((x) => x.id === id);
     if (!s) return { status: 404, ok: false, text: "That sprint isn't in the list any more. Reload the page." };
     if (seen) {
@@ -3317,6 +3358,7 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     const no = sayResult(await saveAndCheck(() => this.ctx.storage.put("sprints:confirmed", confirmed), () => this.ctx.storage.get("sprints:confirmed"), (f) => sameMeaning(f, confirmed)), "that sprint's done mark");
     if (no) return no;
+    if (seen && broken[id]) { delete broken[id]; await this.ctx.storage.put("sprints:broken", broken); }
     return { status: 200, ok: true, text: seen ? "Marked done." : "Taken back. It shows as built again." };
   }
 
