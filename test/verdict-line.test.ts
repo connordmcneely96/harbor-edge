@@ -38,3 +38,29 @@ test("some files always ask, by whole words, and say which file", () => {
   assert.equal(mustAsk(["src/a.ts"], { added: { "src/a.ts": ["CREATE TABLE x (id TEXT)"] } }).reasons[0]?.what, "database shape");
   assert.equal(mustAsk(null).ask, true);
 });
+import { addedFrom, lookLine, needsOf } from "../src/verdict-line.ts";
+import { lookIntent } from "../src/agent.ts";
+test("the pull request line: a reason and its file, three at most, unread counts, never a throw", () => {
+  assert.equal(lookLine(["src/tide.ts"]).line, "Nothing here always needs a person");
+  assert.equal(lookLine(["src/tide.ts"]).ask, false);
+  assert.equal(lookLine(["src/billing.ts"]).line, "Needs a person: money (src/billing.ts)");
+  const four = lookLine(["src/billing.ts", "src/auth/a.ts", "db/migrations/1.sql", "wrangler.toml", "src/mail-gate.ts"]).line;
+  assert.match(four, /, and 2 more$/);
+  assert.equal(four.split(";").length, 3);
+  assert.equal(lookLine(["src/tide.ts"], {}, 2).line, "Needs a person: 2 files not read");
+  assert.equal(lookLine(["src/tide.ts"], {}, 1).ask, true);
+  assert.equal(lookLine(null).ask, true); // not readable asks; it is not "nothing"
+  assert.equal(lookLine(["src/tide.ts"], {}, NaN).ask, false);
+  assert.ok(!/[`\n]/.test(lookLine(["src/billing`\n*x.ts"]).line)); // odd names can't break out
+  assert.equal(needsOf([{ filename: "package.json", patch: '@@ -1 +1 @@\n+    "left-pad": "^1.3.0",' }])?.ask, true);
+  assert.equal(needsOf([{ filename: "package.json", patch: '@@ -1 +1 @@\n+    "look": "node x.mjs",' }])?.ask, false);
+  assert.equal(needsOf([{ filename: "package.json" }])?.ask, true); // no patch: lines unknown, so it asks
+  assert.equal(needsOf(null as never), null); // could not check is null, never "nothing"
+  assert.deepEqual(addedFrom([{ filename: "a", patch: "+++ b\n+x\n-y" }]), { a: ["x"] });
+  assert.equal(needsOf([{ filename: "src/deliver.ts" }])?.ask, false); // "deliver" is not "live"
+});
+test("must I look at #12", () => {
+  assert.deepEqual(lookIntent("@LLD Agent must I look at #12", "LLD Agent"), { pr: 12 });
+  assert.deepEqual(lookIntent("must I look at #7?", ""), { pr: 7 });
+  for (const t of ["must I look at #", "must I look at #12 and merge it", "must I look at #99999999", "hello"]) assert.equal(lookIntent(t, ""), null, t);
+});

@@ -198,6 +198,12 @@ export function quizIntent(body: string, selfName = ""): ReturnType<typeof quizC
   return quizCommand(withoutSelf(body, selfName));
 }
 
+/** Runway 153, part 2: "must I look at #12". Kept apart from repoCommand's type. */
+export function lookIntent(body: string, selfName = ""): { pr: number } | null {
+  const m = /^(?:must|do|should) (?:i|we) (?:look at|check|read|review) (?:pr |pull request |pull |#)\s*#?(\d{1,7})[?.! ]*$/i.exec(withoutSelf(body, selfName));
+  return m ? { pr: Number(m[1]) } : null;
+}
+
 /** Commands that decide something. Agents may ask, read and draft; only a person approves, skips, picks a repo or starts work. */
 export function decides(action: string, body: string, selfName = ""): boolean {
   if (["build", "skip", "run", "resume"].includes(action)) return true; // pausing is the safe direction: anyone may
@@ -547,6 +553,11 @@ export class AgentBrain extends DurableObject<Env> {
         else if (action === "run") reply = await intake.runNow(who, spaceId, threadRootId);
         else reply = await intake.setPaused(action === "pause", who);
         return void (await say(reply));
+      }
+      const lk = lookIntent(inv.trigger.body, selfName);
+      if (lk) {
+        await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body: await intake.mustLook(lk.pr), actingMode: "direct" });
+        return void (await this.report(inv.id, { state: "done" }));
       }
       const rc = repoCommand(inv.trigger.body, selfName);
       if (rc) {

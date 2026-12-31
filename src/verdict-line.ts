@@ -88,3 +88,25 @@ export function mustAsk(files: unknown, facts: DiffFacts = {}): MustAsk {
   }
   return { ask: reasons.length > 0, reasons };
 }
+
+export interface Look { ask: boolean; line: string }
+const plain = (s: string) => s.replace(/[\u0000-\u001f\u007f`*_\[\]<>|]/g, "?").slice(0, 80);
+/** "Needs a person: …" or "Nothing here always needs a person". `unread` = files nobody read (a long list is cut): they count as needing a person. Never throws; no answer is `null`, never "nothing". */
+export function lookLine(files: unknown, facts: DiffFacts = {}, unread = 0): Look {
+  const n = Number.isInteger(unread) && unread > 0 ? unread : 0;
+  const m = mustAsk(files, facts), items = m.reasons.map((r) => `${plain(r.what)} (${plain(r.file)})`);
+  if (n) items.push(`${n} file${n === 1 ? "" : "s"} not read`);
+  if (!items.length) return { ask: false, line: "Nothing here always needs a person" };
+  const shown = items.slice(0, 3).join("; "), more = items.length - 3;
+  return { ask: true, line: `Needs a person: ${shown}${more > 0 ? `, and ${more} more` : ""}` };
+}
+/** Added lines per file, from GitHub's patches. A file with no patch has no entry: "lines not known", not "no lines". */
+export function addedFrom(files: { filename: string; patch?: string }[]): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const f of files) if (typeof f?.patch === "string") out[f.filename] = f.patch.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++")).map((l) => l.slice(1));
+  return out;
+}
+/** For a pull request's files. `more` = files GitHub listed but we did not fetch. A throw here is `null` ("could not check"), never "nothing". */
+export function needsOf(files: { filename: string; patch?: string }[], more = 0): Look | null {
+  try { return lookLine(files.map((f) => f.filename), { added: addedFrom(files) }, more); } catch { return null; }
+}
