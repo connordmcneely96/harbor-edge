@@ -107,7 +107,7 @@ function build(w: ReturnType<typeof world>, o: { origin?: string; merged?: boole
 const stepLines = (t: string) => t.split("\n").slice(1);
 
 describe("steps shown by explain (137 part 2)", () => {
-  test("a full record: every step has a time and who, approval is not on record, merge says so", () => {
+  test("a full record: every step has a time and who, approvals are not kept and no merge is blamed for it", () => {
     const w = world(); build(w, { merged: true, stage: "done" });
     const t = stepsText(w.sql, { tid: trackerId("c1"), itemId: "c1", repo: "o/r", issue: 7, private: false });
     const l = stepLines(t);
@@ -116,8 +116,8 @@ describe("steps shown by explain (137 part 2)", () => {
     assert.match(l[1]!, /^claimed · time not on record · by grok/); // the hub keeps no claim time: said, not invented
     assert.match(l[3]!, /^returned · .* by grok/);
     assert.match(l[5]!, /^checks green · .* by checks/);
-    assert.equal(l[6], `approved · ${NOT_RECORDED}`);
-    assert.match(l[7]!, /^merged · .* by Connor · no approval on record for commit aaa1111/);
+    assert.equal(l[6], "approved · not kept: the person who merges approves");
+    assert.match(l[7]!, /^merged · .* by Connor$/);
   });
   test("an old build with half a record names the missing steps; nothing found is not 'could not read'", () => {
     const w = world(); build(w, { hub: false });
@@ -130,7 +130,7 @@ describe("steps shown by explain (137 part 2)", () => {
     const w = world(); build(w);
     const sql = { exec: (q: string, ...a: unknown[]) => { if (/FROM (hub|sqlite_master)/.test(q)) throw new Error("disk"); return w.sql.exec(q, ...a); } };
     const l = stepLines(stepsText(sql, { tid: trackerId("c1"), itemId: "c1", repo: "o/r", issue: 7, private: false }));
-    assert.equal(l[1], `claimed · ${COULD_NOT_READ}`); assert.equal(l[6], `approved · ${NOT_RECORDED}`);
+    assert.equal(l[1], `claimed · ${COULD_NOT_READ}`); assert.equal(l[6], "approved · not kept: the person who merges approves");
   });
   test("empty input and a dead database never throw", () => {
     const w = world();
@@ -180,4 +180,9 @@ describe("steps shown by explain (137 part 2)", () => {
     const out = explain(w.sql, trackerId("c1"), { withSteps: true });
     assert.ok(out.startsWith(plain)); assert.match(out, /Steps:\nfiled/);
   });
+});
+
+test("review: the chat command asks for the steps, or nobody ever sees them", async () => {
+  const { readFileSync } = await import("node:fs");
+  assert.match(readFileSync(new URL("../src/agent.ts", import.meta.url), "utf8"), /intake\.explain\(rc\.id, [^)]*, true\)/);
 });

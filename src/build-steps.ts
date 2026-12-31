@@ -100,6 +100,7 @@ export interface StepsFor { tid: string | null; itemId: string | null; repo: str
 export type Fact = { type: string; at?: number; name?: string; kind?: "person" | "agent"; commit?: string };
 export const NOT_RECORDED = "not on record";
 export const COULD_NOT_READ = "could not read";
+export const APPROVAL_NOT_KEPT = "not kept: the person who merges approves";
 
 const usableAt = (v: unknown): number | undefined => { const n = typeof v === "bigint" ? Number(v) : typeof v === "number" ? v : v == null || v === "" ? NaN : Number(v); return Number.isFinite(n) && n > 0 ? n : undefined; };
 const lcs = (v: unknown) => String(v ?? "").toLowerCase();
@@ -175,8 +176,11 @@ export function stepsText(sql: StepsSql, a: StepsFor): string {
     if (pull?.state === "merged" && !shown.has("merged")) shown.set("merged", { at: mergedAt ?? usableAt(pull.updated_at), by: stage?.kind === "done" ? { kind: "person", name: clean(stage.mergedBy) || NOT_RECORDED } : undefined, note: "no approval on record for this commit" });
 
     const sources: Record<string, string[]> = { filed: ["trace"], claimed: ["hub"], building: ["hub"], returned: ["attempts"], "pull request open": ["pulls", "trace"], "checks green": ["pulls", "stages"], approved: [], merged: ["pulls", "stages", "trace"] };
+    // Harbor stores no approval of a pull request: the person who merges gives it. So a missing one is not a fault of this merge.
+    const m = shown.get("merged"); if (m?.note?.startsWith("no approval on record")) shown.set("merged", { ...m, note: undefined });
     const lines = STEPS.map((step) => {
       const s = step === "filed" ? (filedAt !== undefined ? { at: filedAt, by: { kind: "agent" as const, name: "Harbor" }, note: undefined } : undefined) : shown.get(step);
+      if (!s && step === "approved") return `approved · ${APPROVAL_NOT_KEPT}`;
       if (!s) return `${step} · ${sources[step]!.some((x) => bad.has(x)) ? COULD_NOT_READ : NOT_RECORDED}`;
       const by = !s.by || s.by.name === NOT_RECORDED ? "who not on record" : a.private ? (s.by.kind === "person" ? "by a person" : "by an agent") : `by ${s.by.name}`;
       return `${step} · ${when(s.at)} · ${by}${s.note ? ` · ${s.note}` : ""}`;
