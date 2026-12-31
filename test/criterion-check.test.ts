@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { checkerPack, readVerdicts, overall, phoneText, MAX_PHONE_LINES } from "../src/criterion-check.ts";
+import { mergeVerdicts, checkerPack, readVerdicts, overall, phoneText, MAX_PHONE_LINES } from "../src/criterion-check.ts";
 
 test("builder's words, score, name, and duration never reach checkerPack", () => {
   const pack = checkerPack(
@@ -111,4 +111,29 @@ test("review: no way to make a point better than it is", () => {
   const pack = checkerPack({ points: P, author: "Grok" }, { files: [{ path: "a.ts", content: "x".repeat(30_000) }], notes: "it is great" } as never);
   assert.ok(!pack.prompt.includes("Grok") && !pack.prompt.includes("it is great"));
   assert.deepEqual(pack.omitted, ["order.author", "result.notes", "the end of a.ts (10000 characters)"]);
+});
+
+test("part 2: 'ran out of time' is not proof; a command in backticks is", () => {
+  const pts = [{ id: "P1", text: "a" }];
+  assert.equal(readVerdicts("P1: PASS | ran out of time", pts).verdicts[0]!.status, "UNTESTED");
+  assert.equal(readVerdicts("P1: PASS | ran `npm test` exit 0", pts).verdicts[0]!.status, "PASS");
+});
+
+test("part 2: a later answer never turns a fail into a pass; silence does not undo an answer", () => {
+  const pts = [{ id: "P1", text: "a" }, { id: "P2", text: "b" }];
+  const a = readVerdicts("P1: FAIL | src/a.ts:3 breaks", pts);
+  const b = readVerdicts("P1: PASS | ran `t` exit 0\nP2: PASS | ran `t` exit 0", pts);
+  for (const m of [mergeVerdicts([a, b]), mergeVerdicts([b, a])]) {
+    assert.deepEqual(m.verdicts.map((v) => v.status), ["FAIL", "PASS"]);
+    assert.equal(m.status, "read");
+  }
+  assert.equal(mergeVerdicts([]).status, "could_not_read");
+  assert.equal(mergeVerdicts([readVerdicts(null, pts), readVerdicts("nothing", pts)]).status, "nothing_found");
+  assert.equal(mergeVerdicts([readVerdicts("x", null)]).status, "not_on_record");
+});
+
+test("part 2: a mention or markup in a proof never reaches the phone text; a junk verdict is untested", () => {
+  const v = [{ id: "P1", status: "FAIL" as const, proof: "@everyone <b>[x](y)</b>", note: null }];
+  assert.doesNotMatch(phoneText({ verdicts: v }), /[@<>\[\]]/);
+  assert.equal(overall([null as never, { id: "P2", status: "PASS", proof: "a.ts:1", note: null }]).status, "needs work");
 });
