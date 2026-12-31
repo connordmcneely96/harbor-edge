@@ -78,6 +78,7 @@ import { checksWord, layOut, type PullFile } from "./review";
 import { BREAKER_KEY, SPRINTS, alertFor, ask as breakerAskOne, breakerStatusLine, guarded, loadBreakers, modelName, report as breakerReportOne, retryAt, saveBreakers, type Verdict } from "./breaker-use";
 import type { Breakers } from "./breaker";
 import { promptHasNote, reuseKey, sqlReuseStore, withReuse, type ReuseStore } from "./answer-reuse";
+import { checkPull as checkRules, ruleStatusLine, KEY as RULES_KEY } from "./loop-rules";
 import { failureSignature, judge, loadThread, loopStatusLine, noteDone, noteFailure, stopLine, type LoopEvent, type LoopRole, type ThreadLoop } from "./loop-guard";
 import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
 import { craftRoute, scrapeRoute } from "./craft-anything";
@@ -3241,6 +3242,7 @@ export class IntakeBrain extends DurableObject<Env> {
       await this.sprintsLine(),
       await this.breakerLine(),
       await this.loopLine(),
+      ruleStatusLine([...(await this.ctx.storage.list({ prefix: RULES_KEY })).values()] as never[]),
     ].filter(Boolean).join("\n");
   }
 
@@ -4126,7 +4128,7 @@ export class IntakeBrain extends DurableObject<Env> {
    * Runway 73: label a pull request that changes what judges it, once per commit, and say which files to read first.
    * The sweep calls it too, so a missed webhook only makes it late. It never throws: a guard that fails must not stop the rest.
    */
-  private async guardPull(repo: string, pr: { number: number; state?: string; head?: { sha?: string } }): Promise<void> {
+  private async guardPull(repo: string, pr: { number: number; state?: string; body?: string | null; head?: { sha?: string; ref?: string } }): Promise<void> {
     const head = pr.head?.sha, at = `guard:${repo.toLowerCase()}#${pr.number}`;
     if (!head || !this.env.INTAKE_GH_TOKEN || this.guarding.has(at)) return;
     this.guarding.add(at);
@@ -4139,6 +4141,7 @@ export class IntakeBrain extends DurableObject<Env> {
         files.push(...got);
         if (got.length < 100) break;
       }
+      await checkRules({ gh: (m, p, b) => this.gh(m, p, b), get: (k) => this.ctx.storage.get(k), put: (k, v) => this.ctx.storage.put(k, v), priorTries: (r, n, p) => { try { return Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM attempts WHERE repo = ? AND issue = ? AND key != ?", r.toLowerCase(), n, `pr:${r.toLowerCase()}#${p}`).toArray()[0]?.n ?? 0); } catch { return 0; } } }, repo, pr, files).catch((err) => console.error(JSON.stringify({ msg: "loop rules failed", error: String(err).slice(0, 200) }))); // runway 130: report only
       const cut = files.length >= 3000, list = guardFindings(files), hit = list.length > 0 || cut; // GitHub lists at most 3000 files
       if (hit) await this.gh("POST", `/repos/${repo}/issues/${pr.number}/labels`, { labels: [GUARD_LABEL] });
       else if (was?.hit) await this.gh("DELETE", `/repos/${repo}/issues/${pr.number}/labels/${GUARD_LABEL}`).catch((err) => { if (!String(err).includes("404")) throw err; });
@@ -4206,7 +4209,7 @@ export class IntakeBrain extends DurableObject<Env> {
       }
       await this.rereadStages(repo, all);
       for (const p of all.filter((x) => x.state === "open").slice(0, 20)) await this.guardPull(repo, p as { number: number; head?: { sha?: string } });
-      for (const p of all.filter((x) => x.state === "closed")) await this.ctx.storage.delete(`guard:${repo.toLowerCase()}#${p.number}`);
+      for (const p of all.filter((x) => x.state === "closed")) { await this.ctx.storage.delete(`guard:${repo.toLowerCase()}#${p.number}`); await this.ctx.storage.delete(`${RULES_KEY}${repo.toLowerCase()}#${p.number}`); }
       await this.creditPulls(repo, all);
       const withPull = issuesWithPull(all);
       for (const n of withPull) closeNoRecord(sql, repo, n, "its pull request exists");
