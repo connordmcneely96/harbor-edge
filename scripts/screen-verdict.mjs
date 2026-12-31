@@ -152,7 +152,7 @@ export async function runScreenVerdict({ changedFiles, outDir = "screen-verdict"
 }
 
 export function formatVerdictReport(res) {
-  const lines = [`# Screen verdict: ${res.total}`, ""];
+  const lines = [`# Screen verdict: ${res.docsOnly ? "no screen touched" : res.total}`, ""];
   if (res.docsOnly) {
     lines.push("No screens touched (docs or non-app changes only).");
     return lines.join("\n") + "\n";
