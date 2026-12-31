@@ -145,12 +145,13 @@ export function comparePlanAndDiff(plan, diff, prBody = "") {
       departures: [],
     };
   }
+  const noFileList = plan.files.length === 0; // not on record: then no file can be called unplanned
   const plannedSet = new Set(plan.files.map(normalizePath));
   const touchedPlanned = new Set();
   const unplanned = [];
   const departures = [];
   for (const ch of diff.changes) {
-    const inPlan = plannedSet.has(ch.to) || (ch.renamed && plannedSet.has(ch.from));
+    const inPlan = noFileList || plannedSet.has(ch.to) || (ch.renamed && plannedSet.has(ch.from));
     if (plannedSet.has(ch.to)) touchedPlanned.add(ch.to);
     if (ch.renamed && plannedSet.has(ch.from)) touchedPlanned.add(ch.from);
     if (ch.renamed) {
@@ -198,7 +199,7 @@ export function comparePlanAndDiff(plan, diff, prBody = "") {
       });
     }
   }
-  return { status: "ok", plannedFiles: plan.files, unplanned, missing, unprovenHints, departures };
+  return { status: "ok", fileList: noFileList ? "not on record" : "ok", plannedFiles: plan.files, unplanned, missing, unprovenHints, departures };
 }
 
 /** Three questions a person should be able to answer before merging, with answers underneath. */
@@ -225,7 +226,7 @@ export function quiz(plan, diff, prBody = "") {
   return [
     {
       question: "Did the diff change any file outside the plan?",
-      answer: report.unplanned.length ? `Yes: ${report.unplanned.join(", ")}.` : "No unplanned files found.",
+      answer: report.fileList === "not on record" ? "Can't tell: the plan names no files." : report.unplanned.length ? `Yes: ${report.unplanned.join(", ")}.` : "No unplanned files found.",
     },
     {
       question: "Are all departures from the plan explained in the pull request body?",
@@ -260,7 +261,7 @@ export function formatReport(report, questions) {
   }
   const lines = [
     `Status: ${report.status}`,
-    `Unplanned files: ${report.unplanned.length ? report.unplanned.join(", ") : "nothing found"}`,
+    `Unplanned files: ${report.fileList === "not on record" ? "can't tell, the plan names no files" : report.unplanned.length ? report.unplanned.join(", ") : "nothing found"}`,
     `Planned files not changed: ${report.missing.length ? report.missing.join(", ") : "nothing found"}`,
     `Proof hints (hint only): ${report.unprovenHints.length}`,
   ];

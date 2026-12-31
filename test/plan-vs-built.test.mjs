@@ -93,3 +93,11 @@ test("break cases: empty issue and odd characters stay safe", () => {
   assert.equal(parseIssue("").status, "could not read");
   assert.equal(parseDiff(null).status, "could not read");
 });
+
+test("review: a plan that names no files can't call one unplanned", () => {
+  const plan = parseIssue("## What to build\n- a thing\n");
+  const diff = parseDiff("diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -1 +1 @@\n-a\n+b\n");
+  const r = comparePlanAndDiff(plan, diff);
+  assert.deepEqual([r.fileList, r.unplanned], ["not on record", []]);
+  assert.match(quiz(plan, diff)[0].answer, /^Can't tell/);
+});
