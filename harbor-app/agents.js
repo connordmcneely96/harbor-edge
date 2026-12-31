@@ -172,11 +172,12 @@ export function usageRows(usage) {
 /** Runway 29c, part 2: words for the loadout sheet. Three answers stay apart: not on record, could not read, and a real set. */
 export function loadoutLines(a) {
   if (!a || typeof a !== "object") return [{ label: "Set", text: "Harbor could not read this agent's set.", tone: "blocked" }];
-  const one = (p) => (p ? `${p.name}: ${p.statusText}, paid by ${p.payerText}` : "not set");
+  const paid = (p) => (p.payerText === "unknown payer" ? "who pays is not on record" : `paid by ${p.payerText}`);
+  const one = (p) => (p ? `${p.name} (${p.statusText.toLowerCase()}, ${paid(p)})` : "not on record");
   const many = (l) => (Array.isArray(l) && l.length ? l.map(one).join("; ") : "none");
   if (a.record === "could-not-read") return [{ label: "Set", text: "Harbor could not read this agent's set. That is not the same as none.", tone: "blocked" }, { label: "Who pays", text: "could not read", tone: "blocked" }];
   if (a.record !== "on-record") return [{ label: "Set", text: "Not on record. Harbor does not know what this agent runs on.", tone: "" }, { label: "Who pays", text: "not on record", tone: "" }];
-  return [{ label: "Model", text: one(a.model), tone: "" }, { label: "Runtime", text: one(a.harness), tone: "" }, { label: "Skills", text: many(a.skills), tone: "" }, { label: "Tools", text: many(a.tools), tone: "" }, { label: "Who pays", text: String(a.pays), tone: "" }];
+  return [{ label: "Model", text: one(a.model), tone: "" }, { label: "Runtime", text: one(a.harness), tone: "" }, { label: "Skills", text: many(a.skills), tone: "" }, { label: "Tools", text: many(a.tools), tone: "" }, { label: "Who pays", text: a.pays === "unknown payer" ? "not on record" : String(a.pays), tone: "" }];
 }
 /** A part's row on the sheet: grey with its reason, or tappable. A costly one always says a person decides. */
 export function partLine(p) {
@@ -254,7 +255,8 @@ export function createAgents({ api, apex, $, sheet, ask }) {
   }
   function setupSheet(id, name, then) {
     const box = el("div", "run loadout"), body = el("div", "loadout-body"), cardBox = el("div", "loadout-card"); cardBox.setAttribute("role", "status");
-    box.append(el("p", "hint", "Nothing here changes anything yet. A tap shows a card; a person applies it somewhere else."), body, cardBox);
+    const ask = el("button", "btn-ghost loadout-ask", `Ask ${name} something`); ask.type = "button"; ask.addEventListener("click", then);
+    box.append(ask, body, cardBox, el("p", "hint", "Nothing here changes anything yet. A tap on a part shows a card; a person applies it somewhere else."));
     body.append(el("p", "hint", "Reading…"));
     sheet.open(`${name}: set-up`, box, {});
     (async () => {
@@ -283,7 +285,6 @@ export function createAgents({ api, apex, $, sheet, ask }) {
       }
       body.replaceChildren(...kids);
     })().catch(() => body.replaceChildren(el("p", "hint", "Harbor could not read this.")));
-    const ask = el("button", "btn-ghost", `Ask ${name} something`); ask.type = "button"; ask.addEventListener("click", then); box.append(ask);
   }
   const openSetup = (id, name, then) => { try { setupSheet(id, name, then); } catch { then(); } }; // if this part throws, the old tap still works
 
