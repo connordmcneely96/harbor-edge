@@ -4,6 +4,7 @@
 // Decide deck, and only reactions that decide nothing are offered (src/intake.ts reads ✅ 👍 🚀 ✔️ as "build it").
 // Text goes in through textContent only; images load via rowboatFetch + object URLs and clear when leaving the Space.
 
+import { chipsWithStatus, render as renderChips, threadFacts } from "./chips.js";
 import { rowboatFetch } from "./session.js";
 import { rich } from "./rich.js";
 import { toast } from "./pwa.js";
@@ -137,6 +138,9 @@ export function createChat({ api: host, apex, org, $, sheet, decide = async () =
   let cur = null, members = new Map(), people = [], spaces = new Map(), timer = 0, me = null, sending = false;
   let attachments = [], attachSeq = 0, viewSeq = 0;
   let msgs = [], rootMsg = null, more = false, drawn = "", newFrom = null, marked = 0, ready = false;
+  let chipKey = "", chipsShown = false;
+  // The Bridge answer the app already loaded and kept. Unreadable or missing = no facts = no buttons (never "nothing").
+  const lastBridge = () => { try { return JSON.parse(localStorage.getItem("harbor-bridge-last") || "null"); } catch { return null; } };
   const opened = new Set(); // long messages someone unfolded
   const imgUrls = new Map();
   const hostName = apiHostOf(host);
@@ -222,6 +226,30 @@ export function createChat({ api: host, apex, org, $, sheet, decide = async () =
     return s.kind === "direct" ? nameOf((s.participants ?? []).find((id) => id !== me) ?? me) : s.name;
   }
   function heading() { const n = spaceName(); $("h-chat").textContent = cur.root ? "Thread" : n || "Space"; $("chat-where").textContent = cur.root && n ? `In ${n}` : ""; }
+
+  /** Quick buttons: set once per open thread, so the order never moves under a finger. A throw here never touches sending. */
+  function fillBox(text) {
+    try {
+      const i = $("chat-input"), have = i.value;
+      const joined = have + (have && !/\s$/.test(have) ? " " : "") + text;
+      if (joined.length > (i.maxLength > 0 ? i.maxLength : 60000)) return toast("No room left in the message for that.");
+      i.value = joined; i.focus(); i.setSelectionRange(joined.length, joined.length);
+      keep(); grow(); suggest();
+    } catch { /* a button never stops the message */ }
+  }
+  function drawChips() {
+    try {
+      if (!cur) return;
+      let box = $("chat-chips");
+      if (!box) { const before = $("chat-agents"); if (!before?.parentNode) return; box = el("div", "chips chat-chips"); box.id = "chat-chips"; box.setAttribute("aria-label", "Quick buttons"); before.parentNode.insertBefore(box, before); }
+      const key = `${cur.space}/${cur.root ?? ""}`;
+      if (key !== chipKey) { chipKey = key; chipsShown = false; box.replaceChildren(); }
+      if (chipsShown || !cur.root) return;
+      const f = threadFacts(lastBridge(), cur, people); if (!f) return;
+      const r = chipsWithStatus(f.place, f.facts), bar = r.status === "ok" ? renderChips(r.chips, fillBox) : null;
+      if (bar) { box.replaceChildren(bar); chipsShown = true; }
+    } catch { /* no buttons is fine */ }
+  }
 
   function suggest() {
     const w = atWord($("chat-input").value.slice(0, $("chat-input").selectionStart ?? undefined)), box = $("chat-agents");
@@ -337,6 +365,7 @@ export function createChat({ api: host, apex, org, $, sheet, decide = async () =
   const page = (q = "") => api(cur.root ? `${base()}/threads/${enc(cur.root)}?limit=${LIMIT}${q}` : `${base()}/stream?limit=50${q}`).catch(() => null);
   async function refresh() {
     if (!cur) return;
+    drawChips();
     const mySeq = viewSeq, status = $("chat-status"), r = await page();
     if (mySeq !== viewSeq) return;
     if (!r) { status.textContent = msgs.length ? "No connection. Showing what was here." : "Can't reach the team. Check the connection, or sign in through Rowboat."; return; }
@@ -392,7 +421,7 @@ export function createChat({ api: host, apex, org, $, sheet, decide = async () =
       renderAttachments();
       $("chat-back").href = back; $("chat-rowboat").href = `#/r/${org}/s/${t.space}${t.root ? `/t/${t.root}` : ""}`; $("chat-files").href = filesHref(t.space) || "#/spaces";
       const input = $("chat-input"); try { input.value = sessionStorage.getItem(draftKey()) ?? ""; } catch { input.value = ""; } input.placeholder = t.root ? "Reply" : "Message"; grow(); suggest();
-      heading();
+      heading(); drawChips();
       clearInterval(timer);
       timer = setInterval(() => { if (!document.hidden) refresh(); }, 8000);
       const mySeq = viewSeq;

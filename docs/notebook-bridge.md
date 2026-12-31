@@ -48,3 +48,13 @@ The bridge logs in with that account's durable login token, which is equivalent 
 ## When it stops working
 
 You'll see "⚠️ Notebook bridge … failed" with a login hint in #team. Redo steps 3 and 4; nothing else changes. If Google changes its private endpoints, upgrade the pinned `notebooklm-py` version in `notebook.yml` in a PR.
+
+## When the notebook is down (runway 45)
+
+Harbor keeps the last 50 answers from the bridge (good or bad). The state comes from `state()` in `src/notebook-fallback.ts`, never from one failure.
+
+- **What counts:** only "no answer in time" (a question unanswered after 10 minutes), "broken" and "server error" count toward down (3 of them and 24 hours without a good answer). "Bad question", "not found", "rate limit" and "sign-in needed" are said as themselves and change nothing. A rate limit waits and starts no fallback.
+- **When it is down:** questions are answered from the notes in `knowledge/`, with no model. The reply names the files and says the notebook is down. If nothing matches, it says nothing was found. If the notes can't be read either, it says that, with the real reason.
+- **#team hears twice:** once when it goes down, once when it is back (two good answers in a row). While down, Harbor checks the notebook with a quiet ping every 30 minutes.
+- **The feed list:** while down, new shared sources wait in a list (private saves never enter it) and are sent to the notebook once it is back.
+- A question already sent that the document answered is not answered a second time if the notebook replies late.

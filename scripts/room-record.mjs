@@ -1,70 +1,15 @@
 #!/usr/bin/env node
 // The nightly copy of the hand-overs (runway 68, part 1, #496).
 // Pure local code: no network, no model. Never overwrites an existing hand-over file.
-import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+// One copy of the pure parts, shared with the Worker (src/room-record.ts).
+import { classifySpace, findSecretKind, safeDate, safeFileName, sha256, textOf } from "../src/room-record.ts";
+
+export { classifySpace, findSecretKind, safeFileName, sha256 };
 
 const INDEX_FILE = "index.json";
-
-const SECRET_RULES = [
-  { kind: "github-token", re: /(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{8,}/ },
-  { kind: "aws-key", re: /(?:AKIA|ASIA)[A-Z0-9]{12,}/ },
-  { kind: "google-key", re: /AIza[A-Za-z0-9_-]{20,}/ },
-  { kind: "slack-token", re: /xox[abeprs]-[A-Za-z0-9-]{8,}/ },
-  { kind: "jwt", re: /eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}/ },
-  { kind: "bearer-token", re: /\bBearer\s+[A-Za-z0-9._~+\/-]{16,}=*/i },
-  { kind: "api-key", re: /(?:sk|pk|rk|xai|rbk|crsr|glpat|whsec)[_-][A-Za-z0-9_-]{8,}/ },
-];
-
-export function sha256(text) {
-  return createHash("sha256").update(String(text ?? ""), "utf8").digest("hex");
-}
-
-/** Return only the kind of secret detected, never the secret itself. */
-export function findSecretKind(text) {
-  const s = String(text ?? "");
-  for (const rule of SECRET_RULES) {
-    if (rule.re.test(s)) return rule.kind;
-  }
-  return null;
-}
-
-function cleanSlug(raw, maxLen = 40) {
-  const s = String(raw ?? "")
-    .normalize("NFKC")
-    .replace(/[\u0000-\u001f\u007f-\u009f​-‏‪-‮⁦-⁩﻿]/g, "")
-    .replace(/\.\./g, "-")
-    .replace(/[\/\\]+/g, "-")
-    .toLowerCase()
-    .replace(/[^a-z0-9-]+/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "")
-    .slice(0, maxLen);
-  return s || "handover";
-}
-
-function safeDate(raw) {
-  if (typeof raw === "number" && Number.isFinite(raw)) {
-    const d = new Date(raw);
-    if (!Number.isNaN(d.getTime())) return d.toISOString().slice(0, 10);
-  }
-  if (typeof raw === "string") {
-    const m = raw.trim().match(/^(\d{4}-\d{2}-\d{2})/);
-    if (m) return m[1];
-  }
-  return "0000-00-00";
-}
-
-/** Produce a safe filename guaranteed to contain no path traversal segments. */
-export function safeFileName(date, number, title, version = 1) {
-  const d = safeDate(date);
-  const num = cleanSlug(String(number ?? "0"), 20).replace(/-/g, "");
-  const slug = cleanSlug(title, 40);
-  const verSuffix = version > 1 ? `-v${version}` : "";
-  return `${d}-${num || "0"}-${slug}${verSuffix}.md`;
-}
 
 function ensureInside(outDir, fileName) {
   const root = resolve(outDir);
@@ -75,26 +20,6 @@ function ensureInside(outDir, fileName) {
   }
   return full;
 }
-
-/** Classify whether a message may be archived. */
-export function classifySpace(msg) {
-  if (!msg || typeof msg !== "object" || Array.isArray(msg)) return "unreadable-space";
-  if (msg.dm === true || msg.isDm === true || msg.kind === "dm" || msg.spaceType === "dm") return "dm";
-  if (
-    msg.private === true || msg.isPrivate === true || msg.spacePrivate === true ||
-    msg.visibility === "private" || msg.spaceVisibility === "private"
-  ) return "private";
-  const spaceName = typeof msg.space === "string" ? msg.space.trim()
-    : typeof msg.spaceId === "string" ? msg.spaceId.trim() : "";
-  if (!spaceName) return "unreadable-space";
-  // Shared must be said, not assumed: a message that does not say who may read it is left out.
-  const said = [msg.visibility, msg.spaceVisibility].filter((v) => v !== undefined && v !== null && v !== "");
-  if (said.some((v) => v !== "open" && v !== "public" && v !== "shared")) return "unreadable-space";
-  const shared = said.length > 0 || msg.private === false || msg.isPrivate === false || msg.spacePrivate === false;
-  return shared ? "ok" : "unreadable-space";
-}
-
-const textOf = (m) => (typeof m.text === "string" ? m.text : typeof m.body === "string" ? m.body : null);
 
 function emptySkipped() {
   return { private: 0, dm: 0, unreadableSpace: 0, unreadableText: 0 };
