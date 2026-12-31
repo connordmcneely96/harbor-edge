@@ -78,6 +78,7 @@ import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
 import type { Env } from "./worker";
 import { decideRoute } from "./router";
+import { cheaperWatchLine, noteWatch } from "./budget-watch";
 import { BudgetError, ROUTER_VERSION, assertDataRule, dataRulesLine, extractJson, geminiPublic, route, weeklyCaps, workersAI, type Agent } from "./models";
 import { alertChannels, alertsLine, notify, telegramChats, telegramDiagnose, type Alert } from "./notify";
 import { newVapid, pushText, sendPush, type PushSub, type VapidKeys } from "./push";
@@ -1467,6 +1468,7 @@ export class IntakeBrain extends DurableObject<Env> {
     ].filter(Boolean).join("\n");
     const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You return strict JSON. /no_think" }, { role: "user", content: prompt }], 1500));
     this.spendRecord(r.agent, out.usd);
+    this.watchModel(r, prompt, out.usd, !!c.privateSpace);
     this.traceEvent(c.id, "model", `${r.task}/${r.agent}`, encodeRunModel({ asked: r.model }));
     const card = { ...extractJson<Partial<Card>>(out.text), summary: read.summary, insights: read.insights } as Card;
     card.title = String(card.title || c.title).slice(0, 200);
@@ -1515,6 +1517,7 @@ export class IntakeBrain extends DurableObject<Env> {
         call: async () => {
           try {
             const out = await this.geminiRead<{ summary: string; insights: string[] }>(parts, schema);
+            this.watchModel(r, prompt, null, !!c.privateSpace);
             this.traceEvent(c.id, "model", `${r.task}/${r.agent}`, encodeRunModel({ asked: r.model }));
             const value = clean(out);
             return { value, text: JSON.stringify(value), good: value.summary.trim() !== "" };
@@ -1539,6 +1542,7 @@ export class IntakeBrain extends DurableObject<Env> {
         await this.spendCheck(r.agent);
         const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You return strict JSON. /no_think" }, { role: "user", content: user }], 700));
         this.spendRecord(r.agent, out.usd);
+        this.watchModel(r, user, out.usd, !!c.privateSpace);
         this.traceEvent(c.id, "model", `${r.task}/${r.agent}`, encodeRunModel({ asked: r.model }));
         const j = extractJson<{ summary?: string; insights?: string[] }>(out.text); // throws on a cut-off or non-JSON reply: not kept
         const value = { summary: String(j.summary ?? ""), insights: (j.insights ?? []).map(String).slice(0, 5) };
@@ -1804,6 +1808,7 @@ export class IntakeBrain extends DurableObject<Env> {
       { role: "user", content: `${prompt}\n\nReply with ONE JSON object matching this JSON schema, and nothing else:\n${JSON.stringify(SPRINT_SCHEMA)}` },
     ], 6000));
     this.spendRecord(r.agent, out.usd);
+    this.watchModel(r, prompt, out.usd, false);
     type Story = { title: string; lane: Lane; moscow: "Must" | "Should" | "Could"; user_story: string; acceptance_criteria: string[]; required_evidence: string[]; data_contracts: string; node_ids: string[]; reuse: string; effort: Effort };
     const parsed = extractJson<{ goal?: string; summary?: string; delta_matrix?: { source: string; pattern: string; subsystem: string; complexity: string; synergy: number }[]; stories?: Partial<Story>[] }>(out.text);
     const sprint = {
@@ -3289,7 +3294,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const got = await this.recentPulls(3), rows = got && (got.flatMap(([, r]) => r) as PullRow[]);
       // Sunday evening in Texas is already Monday, a new week, in UTC: the spend is the week that just ended.
       const s = this.ctx.storage.sql.exec("SELECT COALESCE(SUM(usd), 0) AS usd, COALESCE(SUM(calls), 0) AS calls FROM spend WHERE week = ?", isoWeek(new Date(Date.now() - 86_400_000))).toArray()[0], spent = { usd: Number(s?.usd ?? 0), calls: Number(s?.calls ?? 0) };
-      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: weekMessage(this.quality(rows, 7), this.quality(rows, 7, 7), spent) + (await this.manualWeek()), actingMode: "direct" }).catch((err) => this.maybeSaid(key, week, err));
+      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: weekMessage(this.quality(rows, 7), this.quality(rows, 7, 7), spent) + (await this.manualWeek()) + this.watchWeek(), actingMode: "direct" }).catch((err) => this.maybeSaid(key, week, err));
       await this.ctx.storage.put(key, week);
       log.push("weekly: posted the week in numbers");
     } finally { this.proposing.delete("n" + week); }
@@ -5231,6 +5236,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
         });
         const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You write bounded build specs and return strict JSON. /no_think" }, { role: "user", content: prompt }], 1400));
         this.spendRecord(r.agent, out.usd);
+        this.watchModel(r, prompt, out.usd, !!row.origin_space);
         this.traceEvent(itemId, "model", `spec.write/${r.agent}`, encodeRunModel({ asked: r.model })); // Workers AI names no answering model: not recorded
         draft = normalizeDraft(extractJson<Record<string, unknown>>(out.text), spec.title ?? String(row.title));
       } catch (err) {
@@ -6215,6 +6221,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
         await this.spendCheck(r.agent);
         const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You return strict JSON. /no_think" }, { role: "user", content: prompt }], 200));
         this.spendRecord(r.agent, out.usd);
+        this.watchModel(r, prompt, out.usd, isPrivate);
         return out.text;
       },
     });
@@ -6516,6 +6523,15 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       const line = weekLine([...rows.values()].flat());
       return line ? "\n" + line : "";
     } catch { return ""; }
+  }
+  /** Runway 182 (watching only): note the model a cheaper rule would have picked. Never awaited, never throws; the call goes on as it was. */
+  private watchModel(r: ReturnType<typeof route>, text: string, usd: number | null, priv: boolean): void {
+    try { const u = this.spendReport()[r.agent]; noteWatch(this.ctx.storage.sql, { now: Date.now(), week: isoWeek(), task: r.task, agent: r.agent, text, used: r.model, data: r.data, priv, usd, spentUsd: u?.usd, capUsd: u?.cap, highRisk: r.task === "spec.write" || r.task === "sprint.plan" }); } catch { /* watching only */ }
+  }
+  /** The Sunday line for the cheaper-model watch; "" when it cannot be read. */
+  private watchWeek(): string {
+    const l = cheaperWatchLine(this.ctx.storage.sql, Date.now());
+    return l ? "\n" + l : "";
   }
 }
 const receiptBusy = new Set<string>();

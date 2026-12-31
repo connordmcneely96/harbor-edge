@@ -1,6 +1,12 @@
 // Runway 182, part 1: sort the request, pick the cheapest allowed model, keep each agent in its budget.
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { IntakeBrain } from "../src/intake.ts";
+import { MIN_JOBS, cheaperWatchLine, judge, noteWatch, type WatchInput } from "../src/budget-watch.ts";
 import { applyDecision, classify, explain, refuse, route, type Budget, type ClassifyRules, type ModelEntry, type RouteOptions } from "../src/budget-route.ts";
 
 const WEEK = Date.parse("2026-12-28T00:00:00Z");
@@ -214,4 +220,99 @@ test("review: past 80 percent a step down that costs more is not taken", () => {
   assert.deepEqual([d.model, d.steppedDown], ["normal-cheap", false]); assert.match(d.why, /would not be cheaper/);
   const only = route("normal", "a1", budget(900), [dear[0]!], opts());
   assert.deepEqual([only.model, only.steppedDown], ["easy-dear", true]); // nothing for normal: down is the only way
+});
+
+// ---------- runway 182, part 2: watching only ----------
+const QWEN = "@cf/qwen/qwen3-30b-a3b-fp8";
+const sqlOf = (db: DatabaseSync) => ({ exec: (q: string, ...a: unknown[]) => { const st = db.prepare(q); if (/^\s*(SELECT|PRAGMA)/i.test(q)) return { toArray: () => st.all(...(a as never[])) as Record<string, unknown>[] }; st.run(...(a as never[])); return { toArray: () => [] }; } });
+const wnow = Date.parse("2026-12-30T12:00:00Z");
+const job = (o: Partial<WatchInput> = {}): WatchInput => ({ now: wnow, week: "2026-W53", task: "intake.read", agent: "intake", text: "a short public request", used: QWEN, data: "public", priv: false, usd: 0.01, spentUsd: 0.1, capUsd: 3, ...o });
+const dump = (db: DatabaseSync) => JSON.stringify(db.prepare("SELECT * FROM model_watch").all());
+
+describe("watch: what a cheaper model would have cost (runway 182, part 2)", () => {
+  test("the request text is in no saved row", () => {
+    const db = new DatabaseSync(":memory:");
+    assert.equal(noteWatch(sqlOf(db), job({ text: "SECRET-PLAN-TEXT launch codes" })), true);
+    assert.doesNotMatch(dump(db), /SECRET|launch/);
+    assert.match(dump(db), /intake\.read/);
+  });
+  test("an unknown price is not 0 and not free", () => {
+    const r = judge(job({ used: "custom/model-x", text: "x".repeat(30_000) }));
+    assert.equal(r.savedUsd, null); assert.equal(r.priceKnown, false);
+    const db = new DatabaseSync(":memory:");
+    for (let i = 0; i < MIN_JOBS; i++) noteWatch(sqlOf(db), job({ used: "custom/model-x", now: wnow + i }));
+    const line = cheaperWatchLine(sqlOf(db), wnow + 100);
+    assert.match(line, /difference not on record|no price on record/); assert.doesNotMatch(line, /\$0\b|\$0\.0000/);
+  });
+  test("a stop (budget used up, spend or cap not on record) is not 'too expensive' and not a move", () => {
+    for (const o of [{ spentUsd: 3 }, { spentUsd: undefined }, { capUsd: undefined }, { spentUsd: NaN }]) {
+      const r = judge(job(o));
+      assert.equal(r.would, null); assert.equal(r.moved, false); assert.equal(r.savedUsd, null); assert.match(r.why, /^no pick/);
+    }
+    assert.equal(judge(job({ spentUsd: undefined })).answer, "not on record");
+  });
+  test("high risk and checks keep the model they have, even on paper", () => {
+    const dear = "@cf/openai/gpt-oss-120b";
+    for (const o of [{ highRisk: true, task: "spec.write" }, { task: "spec.review" }, { task: "intake.gate" }, { task: "build.check" }]) {
+      const r = judge(job({ used: dear, ...o }));
+      assert.equal(r.would, dear); assert.equal(r.moved, false); assert.equal(r.savedUsd, null);
+    }
+    assert.equal(judge(job({ used: dear, text: "tiny" })).moved, true); // an ordinary small job on the dear model would move
+  });
+  test("a known move has a known difference; same model is not a move", () => {
+    const r = judge(job({ used: "@cf/openai/gpt-oss-120b", usd: 0.1 }));
+    assert.equal(r.moved, true); assert.ok(r.savedUsd !== null && r.savedUsd > 0);
+    assert.equal(judge(job({ used: QWEN })).moved, false);
+  });
+  test("empty, odd and two-at-once input", () => {
+    const db = new DatabaseSync(":memory:"), s = sqlOf(db);
+    assert.equal(judge(job({ text: "   " })).answer, "nothing found");
+    assert.equal(judge(job({ text: undefined as never })).answer, "could not read");
+    assert.equal(noteWatch(s, job({ used: "na\u0000me\n\u2028😀".repeat(40) })), true);
+    assert.equal(noteWatch(s, job({ task: "x'; DROP TABLE model_watch;--" })), true);
+    assert.equal(noteWatch(s, job()) && noteWatch(s, job()), true); // same instant, same job: two rows, no clash
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM model_watch").get()!.n, 4);
+    assert.doesNotMatch(dump(db), /[\u0000\u2028]/);
+  });
+  test("19 jobs say too early; 20 give the numbers; the edges of the window; private jobs are left out", () => {
+    const db = new DatabaseSync(":memory:"), s = sqlOf(db);
+    for (let i = 0; i < 19; i++) noteWatch(s, job({ used: "@cf/openai/gpt-oss-120b", now: wnow - i }));
+    noteWatch(s, job({ priv: true }));
+    assert.equal(cheaperWatchLine(s, wnow), "Cheaper-model watch (watching only, nothing changed): 19 jobs so far, too early to say.");
+    noteWatch(s, job({ used: "@cf/openai/gpt-oss-120b", now: wnow - 14 * 86_400_000 })); // exactly 14 days: in
+    assert.match(cheaperWatchLine(s, wnow), /: 20 jobs, 20 would have moved, known difference \$/);
+    assert.match(cheaperWatchLine(s, wnow + 1), /: 19 jobs so far, too early/); // a millisecond later the oldest has left
+  });
+  test("a restart keeps the counts", () => {
+    const dir = mkdtempSync(join(tmpdir(), "watch-")), f = join(dir, "d.sqlite");
+    try {
+      let db = new DatabaseSync(f);
+      for (let i = 0; i < MIN_JOBS; i++) noteWatch(sqlOf(db), job({ now: wnow - i }));
+      db.close(); db = new DatabaseSync(f);
+      assert.match(cheaperWatchLine(sqlOf(db), wnow), /: 20 jobs,/);
+      db.close();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  test("a dead or refusing database is an answer, not a throw", () => {
+    const dead = { exec() { throw new Error("no sql"); } };
+    assert.equal(noteWatch(dead, job()), false);
+    assert.equal(cheaperWatchLine(dead, wnow), ""); // could not read: said as nothing, never as 0 jobs
+    assert.equal(noteWatch(null as never, job()), false);
+  });
+  test("the real call is the same with and without the watch, and a broken watch stops nothing", async () => {
+    const run = async (breakWatch: boolean) => {
+      const db = new DatabaseSync(":memory:"), kv = new Map<string, unknown>();
+      if (breakWatch) db.exec("CREATE VIEW model_watch AS SELECT 1 AS x"); // the new table cannot be made or written
+      const ctx = { blockConcurrencyWhile: (fn: () => unknown) => fn(), storage: { sql: sqlOf(db), list: async () => new Map(), get: async (k: string) => kv.get(k), put: async (k: string, v: unknown) => void kv.set(k, v), delete: async () => {}, setAlarm: async () => {} } };
+      const seen: unknown[] = [];
+      const AI = { run: async (m: string, body: unknown, o: unknown) => { seen.push([m, body, o]); return { response: '{"summary": "A summary.", "insights": ["one"]}', usage: { prompt_tokens: 100, completion_tokens: 50 } }; } };
+      const brain = new IntakeBrain(ctx as never, { AGENT_KEY: "k", AGENT_ORG: "lld-team", APEX_DOMAIN: "spaces.example.com", AI } as never) as unknown as { readPublic(c: Record<string, unknown>): Promise<unknown> };
+      const out = await brain.readPublic({ id: "url:https://example.com/p", source: "web", url: "https://example.com/p", title: "A public post", author: "W", text: "Public page text. ".repeat(20) });
+      let watched = 0; try { watched = Number(db.prepare("SELECT COUNT(*) AS n FROM model_watch").get()!.n); } catch { /* view */ }
+      return { out, seen, spend: db.prepare("SELECT usd, calls FROM spend").all(), watched };
+    };
+    const a = await run(false), b = await run(true);
+    assert.deepEqual([a.out, a.seen, a.spend], [b.out, b.seen, b.spend]);
+    assert.equal(a.watched, 1);
+  });
 });

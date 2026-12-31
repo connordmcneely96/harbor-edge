@@ -306,3 +306,20 @@ export class T extends DurableObject {
     return "ok";
   } }
 export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("m")).run(), "ok"); } };`, true));
+
+test("the cheaper-model watch is kept in the Durable Object's SQLite, counted after a restart, and a refusing database is an answer, in Cloudflare's own runtime (182)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { noteWatch, cheaperWatchLine, MIN_JOBS } from "./src/budget-watch.ts";
+export class T extends DurableObject {
+  async run() {
+    const sql = this.ctx.storage.sql, now = Date.parse("2026-12-30T12:00:00Z");
+    const job = (o = {}) => ({ now, week: "2026-W53", task: "intake.read", agent: "intake", text: "SECRET request text", used: "@cf/openai/gpt-oss-120b", data: "public", priv: false, usd: 0.01, spentUsd: 0.1, capUsd: 3, ...o });
+    for (let i = 0; i < MIN_JOBS - 1; i++) assert.equal(noteWatch(sql, job({ now: now - i })), true);
+    assert.match(cheaperWatchLine(sql, now), /19 jobs so far, too early/);
+    assert.equal(noteWatch(sql, job()), true);
+    assert.match(cheaperWatchLine(sql, now), /20 jobs, 20 would have moved, known difference \\$/);
+    assert.doesNotMatch(JSON.stringify(sql.exec("SELECT * FROM model_watch").toArray()), /SECRET/);
+    assert.equal(noteWatch({ exec() { throw new Error("no sql"); } }, job()), false);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("w")).run(), "ok"); } };`, true));
