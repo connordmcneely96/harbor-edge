@@ -1,3 +1,6 @@
+import { SEATED_RECORDS, answersTo, type AgentRecord } from "./agent-records";
+import { UNKNOWN, usageWeek, type UsageRow, type UsageSql } from "./usage-week";
+
 // Fleet check: is every agent described, needed and safe to share (runway 173, part 1, #425).
 // Pure code: no network, no model, no storage, no clock read. Changes nothing; a person decides.
 
@@ -106,12 +109,11 @@ function safeCheck(field: string, value: unknown, privateNames: string[]): Fleet
     re.lastIndex = 0;
     const m = re.exec(value);
     if (m) {
-      // Never print the key itself: only its place and its first two characters.
-      const prefix = m[0].slice(0, 2);
+      // Never print the key itself, not even a part of it: only where it is (part 2: no first characters).
       findings.push({
         kind: "not-safe-to-share",
         where: field,
-        detail: `key or token starting with "${prefix}" found in ${field}`,
+        detail: `key or token found in ${field}`,
       });
       break;
     }
@@ -257,4 +259,77 @@ export function checkFleet(
   }
 
   return { status: "ok", rows, unreadable: agents.length - parsed.length, usageRead: usage === undefined || (typeof usage === "object" && usage !== null && !Array.isArray(usage)) };
+}
+
+// ── "@LLD Agent check fleet" (runway 173, part 2) ─────────────────────────────────────────────────────────────────────────
+// Reads agent-records and the week's use; changes nothing, turns nothing off. Three different answers stay different:
+// "could not read" (the read failed), "not on record" (the records hold no such fact), "nothing found" (nothing to list).
+
+export const FLEET_MAX_LINES = 14;
+const COULD_NOT = "Fleet check: could not read the agent records.";
+const WEIGHT: Partial<Record<FindingKind, number>> = { "not-safe-to-share": 100, "over-privileged": 50, "same-job": 20, "maybe-same-job": 10 };
+
+/** Text for a shared screen: any key shape removed, @ broken (no pings), backticks and line breaks gone, shortened. */
+export function shown(v: unknown): string {
+  let s = typeof v === "string" ? v : "";
+  for (const re of KEY_RES) s = s.replace(re, "[key]");
+  return s.replace(/[`\r\n]+/g, " ").replace(/@/g, "@\u200b").trim().slice(0, 60);
+}
+
+export function recordAgents(records: AgentRecord[]): FleetAgent[] {
+  return records.map((r) => ({
+    id: r.id,
+    name: r.names[0] ?? r.id,
+    tools: [...(r.mcp ?? []), ...(r.skills ?? [])],
+    permissions: r.rights ?? [],
+    // The records hold no description, owner or output: those stay "not on record", never guessed from `work`.
+  }));
+}
+
+const score = (r: FleetRow): number => r.findings.reduce((n, f) => n + (WEIGHT[f.kind] ?? 0), 0);
+
+/**
+ * The reply. `members`: display names of the agents in the room, or null when that list could not be read.
+ * `week`: the week's use, or null when it could not be read. Never throws.
+ */
+export function fleetText(records: AgentRecord[], week: UsageRow[] | null, members: string[] | null, now: number): string {
+  try {
+    const report = checkFleet(recordAgents(records), {}, now);
+    if (report.status === "could not read") return COULD_NOT;
+    if (report.status === "nothing found") return "Fleet check: nothing found. No agents are listed.";
+    const byId = new Map(records.map((r) => [r.id, r] as const));
+    const ranked = report.rows.map((row, i) => ({ row, i, s: score(row) })).sort((a, b) => b.s - a.s || a.i - b.i);
+    const none = [...(ranked.every((x) => x.row.owner === "not on record") ? ["owner"] : []), "last use"]; // said once, not on every line
+    const head = `Fleet check: ${ranked.length} agent${ranked.length === 1 ? "" : "s"}, worst first. Room members: ${members === null ? "could not read" : `${members.length} agent${members.length === 1 ? "" : "s"}`}. Nothing was changed.${none.length ? ` Not on record for any agent: ${none.join(", ")}.` : ""}`;
+    const room = (rec: AgentRecord | undefined): string => {
+      if (members === null) return "in room: could not read";
+      const hit = rec && members.some((m) => { try { return answersTo(rec, m); } catch { return false; } });
+      return hit ? "in room" : "not in the members list";
+    };
+    const use = (rec: AgentRecord | undefined): string => {
+      if (week === null) return "week: could not read";
+      const u = rec && week.find((r) => r.agent === rec.engine && r.agent !== UNKNOWN);
+      return u ? `week: ${u.runs} run${u.runs === 1 ? "" : "s"} (engine ${shown(rec!.engine)})` : "week: no use on record";
+    };
+    const lines = ranked.map(({ row }) => {
+      const rec = byId.get(row.id);
+      const bad = row.findings.filter((f) => (WEIGHT[f.kind] ?? 0) > 0).map((f) => shown(f.detail));
+      const tools = rec && ((rec.mcp?.length ?? 0) + (rec.skills?.length ?? 0)) ? `${(rec.mcp?.length ?? 0) + (rec.skills?.length ?? 0)} listed` : "not on record";
+      return `• ${shown(row.name)}: ${none.includes("owner") ? "" : `owner ${shown(row.owner)} · `}tools ${tools} · ${use(rec)} · ${room(rec)}${bad.length ? ` · ⚠ ${bad.join("; ")}` : ""}`;
+    });
+    const room12 = FLEET_MAX_LINES - 2; // the head and the "rest" line
+    const out = [head, ...(lines.length > room12 ? lines.slice(0, room12) : lines)];
+    if (lines.length > room12) out.push(`…and ${lines.length - room12} more not shown.`);
+    return out.slice(0, FLEET_MAX_LINES).join("\n");
+  } catch {
+    return COULD_NOT;
+  }
+}
+
+/** For the Worker: reads this week's use from the stored records, then answers. A failed read of the week is "could not read", never 0. */
+export function fleetReply(sql: UsageSql, members: string[] | null, now: number): string {
+  let week: UsageRow[] | null = null;
+  try { sql.exec("SELECT 1 AS n FROM sqlite_master LIMIT 1").toArray(); week = usageWeek(sql, now); } // usageWeek turns a failed read into an empty week, so ask first
+  catch { week = null; }
+  return fleetText(SEATED_RECORDS, week, Array.isArray(members) ? members.filter((m) => typeof m === "string") : null, now);
 }
