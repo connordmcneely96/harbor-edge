@@ -6,16 +6,17 @@
 
 ```sh
 node scripts/night-check.mjs --out night-report.md
+node scripts/night-check.mjs --screen Agents --out night-report.md   # one screen, to try a fault again
 ```
 
-Needs `playwright-core` and Chrome, like `scripts/look.mjs`. Any URL passed with `--url` must be loopback (`localhost`, `127.0.0.1`, or `::1`). Outside addresses are refused with exit code `2`.
+Needs `playwright-core` and Chrome, like `scripts/look.mjs`. It starts its own Harbor; an address passed with `--url` is refused with exit code `2`.
 
 ## Checks on each screen
 
-1. `not-blank`: visible content renders.
-2. `button-works`: the screen's tap target can be tapped.
-3. `back-works`: Back navigation returns without error.
-4. `signed-out-privacy`: no private marker text shows when signed out.
+1. `not-blank`: the screen shows what it is for, not only the tab bar.
+2. `button-works`: the screen's own button opens it, and up to 12 other buttons each do something when tapped.
+3. `back-works`: Back returns to the screen before, or closes what was opened.
+4. `signed-out-privacy`: after the sign-in ends and the page reloads, nothing the member saw is still there.
 5. `no-side-scroll`: the page does not scroll sideways.
 
 A fault counts only when it reproduces twice from two clean starts. The report shows at most one full fault (steps, expected, happened, picture) and counts any other reproducible faults by name only.

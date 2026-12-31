@@ -61,14 +61,14 @@ export async function runNightCheck({ screens = SCREENS, checkRunner, clock = Da
       return cantRun(`check could not run: ${plain(err?.message ?? err)}`, i);
     }
     checked.push(screen.id);
+    let secondRun; // one second clean start for the screen, whatever failed the first time
     const firstByCheck = new Map((firstRun || []).map((r) => [r.check, r]));
     for (const checkName of CHECK_ORDER) {
       const r1 = firstByCheck.get(checkName);
       if (!r1 || r1.ok) continue;
       // Reproduce from a second clean start before counting the fault.
-      let secondRun;
       try {
-        secondRun = await checkRunner(screen, 2);
+        secondRun ??= await checkRunner(screen, 2);
       } catch (err) {
         return cantRun(`reproduction could not run: ${plain(err?.message ?? err)}`, i + 1);
       }
@@ -127,72 +127,150 @@ async function makeBrowserRunner(repo, outDir) {
     server.close();
     throw new Error(`browser did not start: ${plain(String(err?.message ?? err).split("\n")[0])}`);
   }
-  let answer = () => ({ ok: true });
+  let answer;
   try {
+    await import(join(repo, "test/hooks.mjs")); // the data is written in the app's own TypeScript
     ({ answer } = await import(join(repo, "test/look/world.mjs")));
-  } catch {
-    // Without world.mjs, unknown API paths get a plain ok answer.
+  } catch (err) { // without the made-up data every screen is empty, and that is not the app's fault
+    await browser.close();
+    server.close();
+    throw new Error(`the made-up data did not load: ${plain(err?.message ?? err)}`);
   }
   const cors = { "access-control-allow-origin": origin, "access-control-allow-credentials": "true", "access-control-allow-headers": "content-type", "access-control-allow-methods": "GET,POST" };
 
-  const runner = async (screen, attempt) => {
+  const seen = (screen) => screen.see.split(",").map((x) => `${x.trim()}:visible`).join(", ");
+  /** A clean start: a new browser profile with made-up data. `state.signedOut` makes every address refuse from then on. */
+  const start = async () => {
+    const state = { signedOut: false, words: new Set(), calls: 0 };
     const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true, serviceWorkers: "block" });
+    const collect = (v) => {
+      if (typeof v === "string") { for (const line of v.split("\n")) if (line.trim().length >= 12) state.words.add(line.trim()); }
+      else if (v && typeof v === "object") Object.values(v).forEach(collect);
+    };
     await ctx.route((u) => u.origin !== origin, (r) => {
       const req = r.request();
       const u = new URL(req.url());
+      state.calls++;
+      if (state.signedOut) return r.fulfill({ status: 401, headers: cors, json: { error: "signed out" } });
       if (u.hostname !== "acme.spaces.example.com") return r.abort();
       if (req.method() === "OPTIONS") return r.fulfill({ status: 204, headers: cors });
       const body = req.method() === "GET" ? answer(u.pathname) : { ok: true };
+      collect(body);
       return r.fulfill({ status: body ? 200 : 404, headers: cors, json: body ?? {} });
     });
     const page = await ctx.newPage();
-    const picName = `${screen.id.toLowerCase().replace(/\W+/g, "-")}-try${attempt}.png`;
+    return { ctx, page, state };
+  };
+  const settle = async (page, ms = 400) => { await page.waitForLoadState("networkidle").catch(() => {}); await page.waitForTimeout(ms); };
+  const bodyText = (page) => page.evaluate(() => {
+    const top = document.querySelector("dialog[open]") ?? document.body;
+    return [...top.children].filter((e) => e.tagName !== "NAV" && !e.querySelector(":scope > nav")).map((e) => e.innerText || "").join("\n").trim();
+  });
+  /** What the page looks like, without the numbers that tick by themselves. */
+  const look = (page) => page.evaluate(() => `${location.hash}|${Math.round(scrollY)}|${document.activeElement?.matches("input,textarea,select") ? "typing" : ""}|${document.body.innerHTML.replace(/\d+/g, "")}`);
+
+  const runner = async (screen, attempt) => {
+    if (!browser.isConnected()) throw new Error("the browser stopped");
+    const from = screen.go === "#/bridge" ? "#/builds" : "#/bridge"; // somewhere to go Back to
+    const opened = [`Open ${from}`, `Go to ${screen.go}`, ...(screen.tap ? [`Tap ${screen.tap}`] : [])];
     const results = [];
-    try {
-      await page.goto(`${origin}/harbor/${screen.go}`);
-      await page.waitForLoadState("networkidle").catch(() => {});
-      let tapOk = true;
-      if (screen.tap) tapOk = await page.locator(`${screen.tap}:visible`).first().click({ timeout: 6000 }).then(() => true, () => false);
-      await page.waitForTimeout(400);
-      const state = await page.evaluate(() => {
-        const text = document.body.innerText || "";
-        return {
-          textLen: text.trim().length,
-          sideScroll: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
-          privateLeak: /\b(?:api[_-]?key|secret[_-]?token|private\s+space\s+export)\b/i.test(text),
-        };
-      });
-      let backOk = true;
+    const say = async (page, check, ok, expected, actual, steps = opened) => {
+      let picture = null;
+      if (!ok) {
+        mkdirSync(outDir, { recursive: true });
+        const name = `${screen.id.toLowerCase().replace(/\W+/g, "-")}-${check}-try${attempt}.png`;
+        picture = await page.screenshot({ path: join(outDir, name) }).then(() => name, () => null);
+      }
+      results.push({ check, ok, steps, expected, actual, picture });
+    };
+    const reach = async (page) => {
+      await page.goto(`${origin}/harbor/${from}`);
+      await settle(page);
+      await page.evaluate((h) => { location.hash = h; }, screen.go);
+      await settle(page);
+    };
+
+    // 1. Blank, sideways, the screen's own button, and Back, in one visit.
+    {
+      const { ctx, page, state } = await start();
       try {
-        await page.goBack({ timeout: 3000 });
-      } catch {
-        backOk = false;
-      }
-      const items = [
-        { check: "not-blank", ok: state.textLen > 0, actual: state.textLen > 0 ? "content rendered" : "screen was blank" },
-        { check: "button-works", ok: tapOk, actual: tapOk ? "tap target responded" : "tap target missing or not tappable" },
-        { check: "back-works", ok: backOk, actual: backOk ? "back returned" : "back failed" },
-        { check: "signed-out-privacy", ok: !state.privateLeak, actual: state.privateLeak ? "private marker visible" : "no private text" },
-        { check: "no-side-scroll", ok: !state.sideScroll, actual: state.sideScroll ? "page scrolled sideways" : "fits viewport" },
-      ];
-      for (const it of items) {
-        let picture = null;
-        if (!it.ok) {
-          mkdirSync(outDir, { recursive: true });
-          await page.screenshot({ path: join(outDir, picName) }).catch(() => {});
-          picture = picName;
+        await reach(page);
+        const before = (await bodyText(page)).length;
+        const shown = screen.tap ? before >= 20 : before >= 20 && (await page.locator(seen(screen)).first().waitFor({ timeout: 8000 }).then(() => true, () => false));
+        await say(page, "not-blank", shown, screen.tap ? "the screen has content" : `${screen.see} is on the screen`, before < 20 ? "the screen was blank" : shown ? "content rendered" : `${screen.see} never showed`, opened.slice(0, 2));
+        let works = true;
+        if (screen.tap && shown) {
+          works = await page.locator(`${screen.tap}:visible`).first().click({ timeout: 6000 })
+            .then(() => page.locator(seen(screen)).first().waitFor({ timeout: 8000 })).then(() => true, () => false);
+          if (!works) await say(page, "button-works", false, `${screen.see} opens`, `the tap on ${screen.tap} opened nothing`);
         }
-        results.push({
-          check: it.check,
-          ok: it.ok,
-          steps: [`Open ${screen.go}`, ...(screen.tap ? [`Tap ${screen.tap}`] : []), `Check ${it.check}`],
-          expected: `${it.check} passes`,
-          actual: it.actual,
-          picture,
+        await page.waitForTimeout(400);
+        const wide = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+        await say(page, "no-side-scroll", wide <= 1, "the page fits the phone", wide > 1 ? `the page is ${wide} px too wide` : "fits");
+        if (shown && works) {
+          await page.goBack({ timeout: 5000 }).catch(() => {});
+          await settle(page);
+          const back = screen.tap
+            ? !(await page.locator(seen(screen)).first().isVisible().catch(() => false))
+            : (await page.evaluate(() => location.hash)) === from;
+          await say(page, "back-works", back, screen.tap ? "Back closes it" : `Back returns to ${from}`, back ? "Back worked" : `still on ${plain(await page.evaluate(() => location.hash))}`, [...opened, "Press Back"]);
+        }
+      } finally { await ctx.close().catch(() => {}); }
+      // 2. Signed out: what this screen showed a member must be gone after the sign-in ends.
+      const out = await start();
+      try {
+        await reach(out.page);
+        const member = await bodyText(out.page);
+        const own = [...out.state.words].filter((w) => member.includes(w));
+        out.state.signedOut = true;
+        await out.page.reload();
+        await settle(out.page, 800);
+        const after = await out.page.evaluate(() => document.body.innerText || "");
+        const leak = own.find((w) => after.includes(w));
+        await say(out.page, "signed-out-privacy", !leak, "nothing from the team shows when signed out", leak ? `still showing: "${plain(leak).slice(0, 80)}"` : "nothing private", [...opened.slice(0, 2), "End the sign-in", "Reload"]);
+      } finally { await out.ctx.close().catch(() => {}); }
+      void state;
+    }
+
+    // 3. Every other button on the screen, one clean page each: something must happen.
+    if (!results.some((r) => !r.ok && (r.check === "not-blank" || r.check === "button-works"))) {
+      const { ctx, page, state } = await start();
+      let dead = null;
+      try {
+        let popups = 0;
+        page.on("dialog", (d) => { popups++; d.dismiss().catch(() => {}); });
+        page.on("popup", (p) => { popups++; p.close().catch(() => {}); });
+        page.on("filechooser", () => { popups++; });
+        const show = async () => {
+          await page.goto("about:blank");
+          await reach(page);
+          if (screen.tap) await page.locator(`${screen.tap}:visible`).first().click({ timeout: 6000 });
+          await page.waitForTimeout(400);
+        };
+        await show();
+        // Not one already chosen (a second tap rightly does nothing), nor one that is switched off.
+        const list = await page.evaluate(() => {
+          const top = document.querySelector("dialog[open]") ?? document.body, names = new Set(), out = [];
+          [...top.querySelectorAll("button")].forEach((b, at) => {
+            const name = (b.getAttribute("aria-label") || b.innerText || b.id || "").trim().slice(0, 40);
+            if (!b.offsetParent || b.disabled || b.matches('[aria-disabled=true],[aria-current],[aria-selected=true],[aria-pressed=true],[aria-checked=true]') || names.has(name)) return;
+            names.add(name); out.push({ at, name });
+          });
+          return out.slice(0, 12);
         });
-      }
-    } finally {
-      await ctx.close();
+        for (const b of list) {
+          await show();
+          const button = page.locator((await page.locator("dialog[open]").count()) ? "dialog[open] button" : "body button").nth(b.at);
+          const first = await look(page), calls = state.calls, seenPopups = popups;
+          if (!(await button.click({ timeout: 4000 }).then(() => true, () => false))) { dead = { ...b, why: "can't be tapped" }; }
+          else {
+            await page.waitForTimeout(600);
+            if ((await look(page)) === first && state.calls === calls && popups === seenPopups) dead = { ...b, why: "nothing happened" };
+          }
+          if (dead) break;
+        }
+        await say(page, "button-works", !dead, "something happens on each tap", dead ? `"${plain(dead.name)}": ${dead.why}` : `${list.length} buttons answered`, dead ? [...opened, `Tap "${plain(dead.name)}"`] : opened);
+      } finally { await ctx.close().catch(() => {}); }
     }
     return results;
   };
@@ -203,7 +281,7 @@ export function formatNightReport(res) {
   if (res.exitCode === EXIT_CANT_RUN) {
     return ["# Night check: could not run", "", `Reason: ${plain(res.reason)}`, ...(res.unreached.length ? ["", `Screens not reached: ${res.unreached.map(plain).join(", ")}`] : []), ""].join("\n");
   }
-  const lines = [res.exitCode === EXIT_FAULT ? "# Night check: 1 fault reproduced" : "# Night check: nothing found", ""];
+  const lines = [res.exitCode === EXIT_FAULT ? "# Night check: 1 fault reproduced" : res.unreached.length ? `# Night check: nothing found on ${res.checked.length} screens, ${res.unreached.length} not reached` : "# Night check: nothing found", ""];
   if (res.fault) {
     lines.push(`- Screen: ${plain(res.fault.screen)}`);
     lines.push(`- Check: ${plain(res.fault.check)}`);
@@ -228,11 +306,12 @@ function writeAtomic(filePath, content) {
 }
 
 function parseArgs(argv) {
-  const args = { out: null, url: null, repo: process.cwd(), timeoutMs: MAX_DURATION_MS };
+  const args = { out: null, url: null, screen: null, repo: process.cwd(), timeoutMs: MAX_DURATION_MS };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--out") args.out = argv[++i] ?? null;
     else if (a === "--url") args.url = argv[++i] ?? null;
+    else if (a === "--screen") args.screen = argv[++i] ?? ""; // one screen, to try a repro again
     else if (a === "--repo") args.repo = argv[++i] ?? process.cwd();
     else if (a === "--timeout-ms") args.timeoutMs = Math.min(Number(argv[++i]) || MAX_DURATION_MS, MAX_DURATION_MS);
   }
@@ -243,7 +322,7 @@ const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(fileURLTo
 if (isMain) {
   const args = parseArgs(process.argv.slice(2));
   if (!args.out) {
-    process.stderr.write("Usage: node scripts/night-check.mjs --out <file> [--url <localUrl>] [--repo <dir>]\n");
+    process.stderr.write("Usage: node scripts/night-check.mjs --out <file> [--url <localUrl>] [--screen <name>] [--repo <dir>]\n");
     process.exit(EXIT_CANT_RUN);
   }
   const outPath = resolve(args.out);
@@ -252,10 +331,19 @@ if (isMain) {
     writeAtomic(outPath, formatNightReport(cant(`refused outside address: ${plain(args.url)}`)));
     process.exit(EXIT_CANT_RUN);
   }
+  if (args.url) { // refusing is honest; looking somewhere else than asked is not
+    writeAtomic(outPath, formatNightReport(cant("this check starts its own Harbor with made-up data. Leave --url out")));
+    process.exit(EXIT_CANT_RUN);
+  }
+  const screens = args.screen === null ? SCREENS : SCREENS.filter((s) => s.id.toLowerCase() === args.screen.toLowerCase());
+  if (!screens.length) {
+    writeAtomic(outPath, formatNightReport(cant(`no screen is called ${plain(args.screen)}`)));
+    process.exit(EXIT_CANT_RUN);
+  }
   let session = null;
   try {
     session = await makeBrowserRunner(resolve(args.repo), dirname(outPath));
-    const res = await runNightCheck({ screens: SCREENS, checkRunner: session.runner, deadlineMs: args.timeoutMs, targetUrl: args.url || session.origin });
+    const res = await runNightCheck({ screens, checkRunner: session.runner, deadlineMs: args.timeoutMs, targetUrl: session.origin });
     writeAtomic(outPath, formatNightReport(res));
     process.exitCode = res.exitCode;
   } catch (err) {
