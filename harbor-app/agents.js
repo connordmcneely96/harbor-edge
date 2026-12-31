@@ -54,7 +54,7 @@ export function waitingLines(w) {
   if (w === undefined) return null;
   if (w === null || typeof w !== "object" || !Array.isArray(w.rows)) return [{ tag: "Unread", tagClass: "blocked", name: "Harbor could not read what is waiting.", meta: ["That is not the same as nothing waiting."] }];
   const out = w.rows.map((r) => ({ tag: /^Needs a person|^Could not read/.test(String(r.line)) ? "Needs a look" : "Waiting", tagClass: /^Needs a person|^Could not read/.test(String(r.line)) ? "blocked" : "open", name: r.title ?? "A private task", meta: [`${String(r.repo).split("/")[1] ?? r.repo} #${r.number}`, String(r.line)] }));
-  for (const b of Array.isArray(w.blind) ? w.blind : []) out.push({ tag: "Unread", tagClass: "blocked", name: `Could not read ${String(b).split("/")[1] ?? b}.`, meta: ["What waits there is not known."] });
+  for (const b of Array.isArray(w.blind) ? w.blind : []) out.push({ tag: "Unread", tagClass: "blocked", name: `Could not read ${String(b).split("/")[1] ?? b}.`, meta: ["So this list may be incomplete."] });
   return out.length ? out : [{ tag: "", tagClass: "", name: "Nothing is waiting.", meta: ["Every open train issue has started."] }];
 }
 const title = (r) => r.title ?? "A private task";

@@ -127,6 +127,7 @@ const fake = (routes: Record<string, unknown>, log: string[] = []) => async (pat
   log.push(path);
   const hit = routes[path.replace(/&page=\d+/, "")] ?? routes[path];
   if (hit instanceof Error) throw hit;
+  if (hit === undefined && path.includes("/pulls?")) return [];
   if (hit === undefined) throw new Error(`GitHub GET ${path} → 404 Not Found`);
   return hit;
 };
@@ -136,8 +137,8 @@ describe("part 2: reading", () => {
   test("'Depends on: none' waits for nothing, and looks nothing up", async () => {
     const log: string[] = [];
     const r = await readWaiting(fake({ [LIST]: [I(1, "Depends on: none")] }, log), [R]);
-    assert.equal(r.rows[0].line, "Ready: nothing is blocking it.");
-    assert.equal(log.length, 1);
+    assert.equal(r.rows[0].line, "Ready: it starts when a slot is free.");
+    assert.equal(log.length, 2); // the list and the pull requests
   });
   test("a blocker is looked up: open waits, completed is done, not planned is dropped, 404 is missing, outage is unread", async () => {
     const r = await readWaiting(fake({
@@ -145,7 +146,7 @@ describe("part 2: reading", () => {
       [`/repos/${R}/issues/10`]: { number: 10, state: "open" }, [`/repos/${R}/issues/11`]: { number: 11, state: "closed", state_reason: "completed" },
       [`/repos/${R}/issues/12`]: { number: 12, state: "closed", state_reason: "not_planned" }, [`/repos/${R}/issues/14`]: new Error("GitHub GET → 502"),
     }), [R]);
-    assert.deepEqual(r.rows.map((x) => x.line), ["Waiting for #10.", "Ready: nothing is blocking it.", "Needs a person: blocker #12 was dropped.", "Needs a person: blocker #13 does not exist.", "Could not read #14, so it is not known what it waits for."]);
+    assert.deepEqual(r.rows.map((x) => x.line), ["Waiting for #10.", "Ready: it starts when a slot is free.", "Needs a person: blocker #12 was dropped.", "Needs a person: blocker #13 does not exist.", "Could not read #14, so it is not known what it waits for."]);
     assert.equal(r.alerts.length, 2);
   });
   test("a blocker in the other repo is looked up there, or said to be unread", async () => {
@@ -155,7 +156,7 @@ describe("part 2: reading", () => {
       [`/repos/o/other/issues?state=open&labels=train&per_page=100`]: [],
     }), [R, "o/other"]);
     const mine = r.rows.filter((x) => x.repo === R);
-    assert.deepEqual(mine.map((x) => x.line), ["Waiting for o/other#7.", "Could not read elsewhere/x#7, so it is not known what it waits for.", "Ready: nothing is blocking it."]);
+    assert.deepEqual(mine.map((x) => x.line), ["Waiting for o/other#7.", "Could not read elsewhere/x#7, so it is not known what it waits for.", "Ready: it starts when a slot is free."]);
   });
   test("part 1 fault: owner/repo#12 is not #12 here", () => {
     assert.deepEqual(readBlockedBy("Depends on: o/other#12, #3"), [3]);
@@ -237,5 +238,20 @@ describe("part 2: the command and the screen", () => {
     assert.match(screenLines({ rows: [], blind: [] })![0].name, /Nothing is waiting/);
     const l = screenLines({ rows: [{ repo: R, number: 4, title: null, line: "Waiting for #2." }], blind: ["o/b"] })!;
     assert.deepEqual([l[0].name, l[0].meta[1], l[1].tag], ["A private task", "Waiting for #2.", "Unread"]);
+  });
+});
+
+describe("review: what has already started is not waiting", () => {
+  test("an issue whose pull request is open is left out; one with no ready label is not called ready; needs-human is said", async () => {
+    const t = { labels: [{ name: "train" }] };
+    const r = await readWaiting(fake({ [LIST]: [I(1, ""), I(2, ""), I(3, "", t), I(4, "", { labels: [{ name: "train" }, { name: "needs-human" }] }), I(11, "")],
+      [`/repos/${R}/pulls?state=open&per_page=100`]: [{ number: 90, body: "Closes #1", head: { ref: "x" } }, { number: 91, body: "", head: { ref: "claude/issue-2-a" } }] }), [R]);
+    assert.deepEqual(r.rows.map((x) => [x.number, x.line.split(":")[0]]), [[3, "Not queued"], [4, "Needs a person"], [11, "Ready"]]);
+    assert.deepEqual(r.blind, []);
+  });
+  test("unread pull requests are said beside the list, never hidden", async () => {
+    const r = await readWaiting(fake({ [LIST]: [I(1, "")], [`/repos/${R}/pulls?state=open&per_page=100`]: new Error("502") }), [R]);
+    assert.equal(r.rows.length, 1); assert.deepEqual(r.blind, [R]);
+    assert.match(waitingReply(r), /Could not read harbor-edge/);
   });
 });

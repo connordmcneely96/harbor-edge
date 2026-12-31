@@ -11392,7 +11392,9 @@ export class IntakeBrain extends DurableObject<Env> {
     const seats = (await this.seatReport()).seats, paused = await this.paused();
     const list = newestRuns(runs, now);
     const tries = (() => { try { return this.ctx.storage.sql.exec("SELECT repo, issue, agent, at, outcome, why FROM attempts ORDER BY at DESC, rowid DESC LIMIT 12").toArray(); } catch { return []; } })();
-    const waiting = (await this.waitingNow()).read; // null = could not read; the screen says so
+    // null = could not read, and the screen says so. A slow GitHub never holds up the live steps: then the list comes with the next look.
+    let late: ReturnType<typeof setTimeout> | undefined;
+    const waiting = await Promise.race([this.waitingNow().then((w) => w.read), new Promise<undefined>((r) => { late = setTimeout(() => r(undefined), 2_500); })]).finally(() => clearTimeout(late));
     const data = {
       waiting: waiting && { rows: waiting.rows, blind: waiting.blind },
       at: new Date(now).toISOString(), paused: paused ? { by: paused.by, at: paused.at } : null, blind,
@@ -11951,6 +11953,7 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.syncBuilds([], true).catch((err) => console.error(JSON.stringify({ msg: "build sync failed", error: String(err).slice(0, 200) })));
     await crossCheckSweep(this.crossIO()).catch(() => {}); // runway 66
     await this.backupLate();
+    await this.waitingNow(); // runway 134: a circle or a missing blocker rings even when nobody opens the screen
     const repo = this.knowledgeRepo(); // Harbor's own repo holds the dispatcher
     let outcome = "nothing waiting";
     try {
@@ -13990,15 +13993,20 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   }
   // ── runway 134, part 2: what each waiting train issue waits for. It reads and shows; scripts/dispatch.mjs decides what starts. ──
   private waitMemo: { at: number; read: WaitRead } | null = null;
+  private waitBusy: Promise<{ read: WaitRead | null; text: string }> | null = null;
   private waitRung: { last?: string } = {};
   /** Never throws. read: null = could not read at all (not "nothing waits"). A circle or a missing or dropped blocker rings once, with numbers only. */
-  async waitingNow(): Promise<{ read: WaitRead | null; text: string }> {
+  waitingNow(): Promise<{ read: WaitRead | null; text: string }> {
+    return this.waitBusy ??= this.waitingRead().finally(() => { this.waitBusy = null; }); // two askers at once share one read
+  }
+  private async waitingRead(): Promise<{ read: WaitRead | null; text: string }> {
     try {
       if (!this.waitMemo || Date.now() - this.waitMemo.at > 60_000) {
         const priv = (repo: string, n: number) => this.ctx.storage.sql.exec("SELECT 1 AS n FROM items WHERE issue = ? AND issue_repo = ? AND origin_space IS NOT NULL LIMIT 1", n, repo).toArray().length > 0;
         const read = await readWaiting((path) => this.gh("GET", path), this.buildRepos(), (r, n) => { try { return priv(r, n); } catch { return true; } }); // can't tell = hide the title
         this.waitMemo = { at: Date.now(), read };
-        ringOnce(this.waitRung, this.ctx.storage, read.alerts, (body) => this.alert({ level: "high", title: "A waiting build can't start", body })).catch(() => {});
+        // A repo that could not be read is not a repo with no trouble: it must not clear what was already said.
+        if (!read.blind.length) await ringOnce(this.waitRung, this.ctx.storage, read.alerts, (body) => this.alert({ level: "high", title: "A waiting build can't start", body })).catch(() => {});
       }
       return { read: this.waitMemo.read, text: waitingReply(this.waitMemo.read) };
     } catch { return { read: null, text: "Could not read what is waiting. That is not the same as nothing waiting." }; }
@@ -19680,6 +19688,8 @@ cat > src/ticket-graph.ts <<'HARBOR_EOF'
 // Runway 134, part 1: tickets that wait for each other, and one first look.
 // Pure code: no model, no clock. Part 2 (bottom of the file) reads GitHub only through a function it is handed.
 
+import { pullFor } from "./live";
+
 export type TicketState = "open" | "done" | "dropped";
 export type TriageState = "needs-info" | "ready" | "needs-person" | "duplicate" | "wont-do";
 
@@ -19862,7 +19872,7 @@ export function whyWaiting(ticket: Ticket, tickets: Ticket[]): string {
   if (circle && circle.kind === "circle") return `Needs a person: it is in a circle with ${nums(circle.tickets.filter((n) => n !== ticket.number))}.`;
   const open = bl.filter((b) => by.get(b)!.state !== "done");
   if (open.length) return `Waiting for ${nums(open)}.`;
-  return "Ready: nothing is blocking it.";
+  return NOTHING_BLOCKS;
 }
 
 function nums(ns: number[]): string {
@@ -19891,6 +19901,7 @@ export type Found = RawIssue | null | "unread";
 export interface WaitRow { repo: string; number: number; title: string | null; line: string }
 export interface WaitRead { rows: WaitRow[]; /** repos that could not be read at all */ blind: string[]; /** numbers only: circles, dropped or missing blockers */ alerts: string[] }
 
+const NOTHING_BLOCKS = "Ready: nothing is blocking it.";
 const hasLabel = (i: RawIssue, name: string) => (i.labels ?? []).some((l) => (typeof l === "string" ? l : l?.name) === name);
 /** Same rule as dispatch.mjs: only "closed as completed" is done. Any other close means it will not be done. */
 const stateOf = (i: RawIssue): TicketState => (i.state !== "closed" ? "open" : i.state_reason === "completed" ? "done" : "dropped");
@@ -19906,7 +19917,7 @@ export function plainTitle(t: unknown): string | null {
 }
 
 /** The waiting lines for one repo's open train issues. `rows` holds only issues with no builder and no pull request yet. */
-export function waitingLines(repo: string, open: RawIssue[], found: Map<string, Found>, isPrivate: (n: number) => boolean = () => false): { rows: WaitRow[]; alerts: string[] } {
+export function waitingLines(repo: string, open: RawIssue[], found: Map<string, Found>, isPrivate: (n: number) => boolean = () => false, back: (n: number) => boolean = () => false): { rows: WaitRow[]; alerts: string[] } {
   const here = repo.toLowerCase();
   const tickets: Ticket[] = [];
   const seen = new Set<number>();
@@ -19941,7 +19952,7 @@ export function waitingLines(repo: string, open: RawIssue[], found: Map<string, 
   }
   for (const [n, ok] of local) mine(n).blockedBy = [...new Set(ok)];
   const probs = problems(tickets), alerts: string[] = [];
-  const waiting = open.filter((i) => !hasLabel(i, "building") && !i.pull_request);
+  const waiting = open.filter((i) => !hasLabel(i, "building") && !i.pull_request && !back(i.number)); // back = its pull request is open: it started and returned
   const names = new Set(waiting.map((i) => i.number));
   for (const p of probs) {
     if (p.kind === "circle" && p.tickets.some((n) => names.has(n))) alerts.push(`${here.split("/")[1]}: ${nums(p.tickets)} wait for each other`);
@@ -19960,6 +19971,8 @@ export function waitingLines(repo: string, open: RawIssue[], found: Map<string, 
       const refs = ex.filter((e) => e.st === "open").map((e) => e.ref).join(", ");
       line = base.startsWith("Waiting for ") ? `${base.slice(0, -1)} and ${refs}.` : `Waiting for ${refs}.`;
     }
+    if (hasLabel(i, "needs-human")) line = "Needs a person: the dispatcher took it out of the queue.";
+    else if (line === NOTHING_BLOCKS) line = hasLabel(i, "ready") ? "Ready: it starts when a slot is free." : "Not queued: it has no ready label, so it is built in an agent's own app or waits for a yes.";
     return { repo, number: i.number, title: isPrivate(i.number) ? null : plainTitle(i.title), line };
   }).sort((a, b) => a.number - b.number);
   return { rows, alerts };
@@ -19994,7 +20007,10 @@ export async function readWaiting(get: (path: string) => Promise<unknown>, repos
         try { found.set(key, (await get(`/repos/${r}/issues/${n}`)) as RawIssue); }
         catch (e) { found.set(key, gone(e) ? null : "unread"); }
       }
-      const r = waitingLines(repo, open, found, (n) => isPrivate(repo, n));
+      // An issue whose pull request is open has started and come back. If the pull requests can't be read, that is said beside the list.
+      let pulls: { number: number; body?: string | null; head?: { ref?: string } }[] = [];
+      try { const got = await get(`/repos/${repo}/pulls?state=open&per_page=100`); if (!Array.isArray(got)) throw new Error("not a list"); pulls = got; } catch { out.blind.push(repo); }
+      const r = waitingLines(repo, open, found, (n) => isPrivate(repo, n), (n) => pullFor(n, pulls) !== null);
       out.rows.push(...r.rows); out.alerts.push(...r.alerts);
     } catch { out.blind.push(repo); }
   }));

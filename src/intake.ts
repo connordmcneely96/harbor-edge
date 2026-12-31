@@ -3741,7 +3741,9 @@ export class IntakeBrain extends DurableObject<Env> {
     const seats = (await this.seatReport()).seats, paused = await this.paused();
     const list = newestRuns(runs, now);
     const tries = (() => { try { return this.ctx.storage.sql.exec("SELECT repo, issue, agent, at, outcome, why FROM attempts ORDER BY at DESC, rowid DESC LIMIT 12").toArray(); } catch { return []; } })();
-    const waiting = (await this.waitingNow()).read; // null = could not read; the screen says so
+    // null = could not read, and the screen says so. A slow GitHub never holds up the live steps: then the list comes with the next look.
+    let late: ReturnType<typeof setTimeout> | undefined;
+    const waiting = await Promise.race([this.waitingNow().then((w) => w.read), new Promise<undefined>((r) => { late = setTimeout(() => r(undefined), 2_500); })]).finally(() => clearTimeout(late));
     const data = {
       waiting: waiting && { rows: waiting.rows, blind: waiting.blind },
       at: new Date(now).toISOString(), paused: paused ? { by: paused.by, at: paused.at } : null, blind,
@@ -4300,6 +4302,7 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.syncBuilds([], true).catch((err) => console.error(JSON.stringify({ msg: "build sync failed", error: String(err).slice(0, 200) })));
     await crossCheckSweep(this.crossIO()).catch(() => {}); // runway 66
     await this.backupLate();
+    await this.waitingNow(); // runway 134: a circle or a missing blocker rings even when nobody opens the screen
     const repo = this.knowledgeRepo(); // Harbor's own repo holds the dispatcher
     let outcome = "nothing waiting";
     try {
@@ -6339,15 +6342,20 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   }
   // ── runway 134, part 2: what each waiting train issue waits for. It reads and shows; scripts/dispatch.mjs decides what starts. ──
   private waitMemo: { at: number; read: WaitRead } | null = null;
+  private waitBusy: Promise<{ read: WaitRead | null; text: string }> | null = null;
   private waitRung: { last?: string } = {};
   /** Never throws. read: null = could not read at all (not "nothing waits"). A circle or a missing or dropped blocker rings once, with numbers only. */
-  async waitingNow(): Promise<{ read: WaitRead | null; text: string }> {
+  waitingNow(): Promise<{ read: WaitRead | null; text: string }> {
+    return this.waitBusy ??= this.waitingRead().finally(() => { this.waitBusy = null; }); // two askers at once share one read
+  }
+  private async waitingRead(): Promise<{ read: WaitRead | null; text: string }> {
     try {
       if (!this.waitMemo || Date.now() - this.waitMemo.at > 60_000) {
         const priv = (repo: string, n: number) => this.ctx.storage.sql.exec("SELECT 1 AS n FROM items WHERE issue = ? AND issue_repo = ? AND origin_space IS NOT NULL LIMIT 1", n, repo).toArray().length > 0;
         const read = await readWaiting((path) => this.gh("GET", path), this.buildRepos(), (r, n) => { try { return priv(r, n); } catch { return true; } }); // can't tell = hide the title
         this.waitMemo = { at: Date.now(), read };
-        ringOnce(this.waitRung, this.ctx.storage, read.alerts, (body) => this.alert({ level: "high", title: "A waiting build can't start", body })).catch(() => {});
+        // A repo that could not be read is not a repo with no trouble: it must not clear what was already said.
+        if (!read.blind.length) await ringOnce(this.waitRung, this.ctx.storage, read.alerts, (body) => this.alert({ level: "high", title: "A waiting build can't start", body })).catch(() => {});
       }
       return { read: this.waitMemo.read, text: waitingReply(this.waitMemo.read) };
     } catch { return { read: null, text: "Could not read what is waiting. That is not the same as nothing waiting." }; }
