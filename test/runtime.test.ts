@@ -126,6 +126,74 @@ export default { async test() {
   assert.equal(plainWords("_a_ @b"), "a b");
 } };`));
 
+test("the silence watch stores its state and reads Harbor's own tables in a real Durable Object", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { silenceWatch, silenceLine } from "./src/silence.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.st = state.storage; this.sql = state.storage.sql; }
+  async run() {
+    const now = Date.UTC(2026, 11, 31, 12), day = 86400000, alerts = [];
+    this.sql.exec("CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, at INTEGER)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS health (at INTEGER, version TEXT, status INTEGER, ms INTEGER)");
+    this.sql.exec("INSERT INTO deliveries (id, at) VALUES ('a', ?)", now - 3 * day);
+    for (let i = 0; i < 6; i++) this.sql.exec("INSERT INTO health (at, version, status, ms) VALUES (?, 'v', 503, 5)", now - i * 1000);
+    await this.st.put("silence:since", now - 30 * day);
+    await this.st.put("lastRun", { at: new Date(now - day).toISOString(), ms: 1, log: [] });
+    const io = () => ({ id: "x", get: (k) => this.st.get(k), put: async (k, v) => void (v === undefined ? await this.st.delete(k) : await this.st.put(k, v)), paused: async () => false,
+      lastHook: () => { const n = this.sql.exec("SELECT MAX(at) AS at FROM deliveries").toArray()[0]?.at; return n == null ? null : Number(n); },
+      errorRows: (since) => this.sql.exec("SELECT at, status FROM health WHERE status >= 500 AND at >= ?", since).toArray().map((r) => ({ at: Number(r.at), status: Number(r.status) })),
+      deployedAt: () => null, alert: async (a) => void alerts.push(a.title) });
+    const [a, b] = await Promise.all([silenceWatch(io(), now), silenceWatch(io(), now)]);
+    assert.deepEqual([a.ran, b.ran].sort(), [false, true]);
+    await silenceWatch(io(), now + 60000); // a later watch over the same stored state
+    assert.deepEqual(alerts.sort(), ["Harbor is failing requests", "No word from GitHub for two days"]);
+    assert.match(silenceLine(await this.st.get("silence:last")), /late: GitHub webhook; not seen yet: morning standup, Sunday numbers/);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
+
+test("the night watch decides, stores and starts in Cloudflare's own runtime", () => inWorkerd(`import assert from "node:assert/strict";
+import { watcher, dispatcherFingerprint } from "./src/wake-on-change.ts";
+export default { async test() {
+  const mem = new Map(), starts = [], alerts = [];
+  const io = (fp, fail) => ({ get: async (k) => mem.get(k), put: async (k, v) => void mem.set(k, structuredClone(v)),
+    look: async () => { if (fail) throw new Error("down"); return { fingerprint: fp, waiting: true }; },
+    start: async () => void starts.push(1), alert: async (t) => void alerts.push(t) });
+  const w = watcher(), H = 3600000;
+  const fp = dispatcherFingerprint([{ number: 1, labels: [{ name: "ready" }] }], [{ number: 2, head: { sha: "a" } }], false);
+  await w(io(fp), 0); const after1 = starts.length; // first run: the six-hour net has never fired
+  await w(io(fp), 1 * H); assert.equal(starts.length, after1);
+  await w(io(fp + "x"), 2 * H); assert.equal(starts.length, after1 + 1);
+  const [a, b] = await Promise.all([w(io(fp + "y"), 3 * H), w(io(fp + "y"), 3 * H)]);
+  assert.equal(starts.length, after1 + 2); assert.ok(a.started !== b.started);
+} };`));
+
+test("the waiting read and its one ring run in Cloudflare's own runtime", () => inWorkerd(`import assert from "node:assert/strict";
+import { readWaiting, ringOnce, waitingReply } from "./src/ticket-graph.ts";
+export default { async test() {
+  const get = async (p) => { if (p.includes("labels=train")) return [{ number: 1, state: "open", title: "a", body: "Depends on: o/other#2, #3", labels: [{ name: "train" }] }]; if (p.endsWith("/issues/3")) throw new Error("GitHub GET → 502"); return { number: 2, state: "open" }; };
+  const r = await readWaiting(get, ["o/harbor-edge", "o/other"]);
+  assert.match(waitingReply(r), /^harbor-edge#1 a: Could not read #3/);
+  const m = new Map(), store = { get: async (k) => m.get(k), put: async (k, v) => { m.set(k, v); } }, rung = [], memo = {};
+  await Promise.all([ringOnce(memo, store, ["x: #1"], async (b) => { rung.push(b); }), ringOnce(memo, store, ["x: #1"], async (b) => { rung.push(b); })]);
+  assert.deepEqual(rung, ["x: #1"]);
+  assert.deepEqual((await readWaiting(async () => { throw new Error("down"); }, ["o/a"])).blind, ["o/a"]);
+} };`));
+
+test("the roster guard's naming runs in Cloudflare's own runtime (unicode rules, storage marks, no throw)", () => inWorkerd(`import assert from "node:assert/strict";
+import { scanUnplanned, dailyUnplanned } from "./src/roster-guard.ts";
+import { SEATED_RECORDS } from "./src/agent-records.ts";
+export default { async test() {
+  const NOW = Date.parse("2026-12-31T12:00:00Z"), m = new Map(), said = [];
+  const sql = { exec: (q) => ({ toArray: () => (/sqlite_master/.test(q) ? [{ n: 1 }] : /FROM attempts/.test(q) ? [{ repo: "o/r", issue: 5, agent: " Cod​ex ", at: NOW - 10 }, { repo: "o/r", issue: 6, agent: "Claude", at: NOW - 10 }] : []) }) };
+  const s = scanUnplanned(sql, SEATED_RECORDS, NOW);
+  assert.deepEqual(s.found.map((f) => f.agentId), ["codex"]);
+  const store = { get: async (k) => m.get(k), put: async (k, v) => void m.set(k, v) };
+  const run = () => dailyUnplanned({ store, sql, records: SEATED_RECORDS, now: NOW, day: "d", post: async (x) => void said.push(x) });
+  await Promise.all([run(), run()]);
+  assert.equal(said.length, 1);
+  assert.equal(scanUnplanned({ exec: () => { throw new Error("x"); } }, SEATED_RECORDS, NOW).state, "could not read");
+} };`));
+
 test("questions are stored, sent once, read back and counted in a real Durable Object's SQL (runway 156)", () => inWorkerd(`import assert from "node:assert/strict";
 import { DurableObject } from "cloudflare:workers";
 import { askBlocked, askRate, hearAskReply, sendDue } from "./src/ask-batch.ts";

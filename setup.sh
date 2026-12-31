@@ -5671,6 +5671,11 @@ export function command(body: string, selfName = ""): "pause" | "resume" | "stat
   return text === "pause" || text === "resume" || text === "status" ? text : null;
 }
 
+/** "@LLD Agent waiting" (runway 134, part 2): why each waiting build waits. Only reads, so an agent may ask too. */
+export function waitingCommand(body: string, selfName = ""): boolean {
+  return /^(?:why )?waiting[.!?]?$/i.test(withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "));
+}
+
 /** "@LLD Agent target 1a2b3c4d…9f8e7d harbor-edge" → a repo command. IDs keep their "…". */
 /** Run one command per ID, in order, and answer with one line each. */
 async function eachId(ids: string[], run: (id: string) => Promise<string>): Promise<string> {
@@ -6083,6 +6088,7 @@ export class AgentBrain extends DurableObject<Env> {
       }
       const ea = everyappCommand(inv.trigger.body, selfName);
       if (ea) return void (await say(ea));
+      if (waitingCommand(inv.trigger.body, selfName)) return void (await say((await intake.waitingNow()).text));
       const cmd = command(inv.trigger.body, selfName);
       if (cmd) {
         await this.loadNames();
@@ -7340,6 +7346,178 @@ export function errorBurst(events: unknown, now: number, limit: number): BurstOu
 
   return { status: "ok", count, limit, badTimeCount, mostCommon, alarm };
 }
+
+// ── Part 2 (#501): the half-hourly watch. The Worker passes `WatchIO`; everything else is decided here. ──────────────────
+
+export interface WatchAlert { level: "high" | "normal"; fyi?: true; title: string; body: string }
+export interface WatchIO {
+  /** One name for this watch, so two at once on the same storage run one after the other. */
+  id: string;
+  get(key: string): Promise<unknown>;
+  put(key: string, value: unknown): Promise<void>;
+  paused(): Promise<boolean>;
+  /** Latest webhook time: a number, null = none on record. Throws = could not read. */
+  lastHook(): number | null;
+  /** Times of app requests that failed (status 500+) at or after `since`. Throws = could not read. */
+  errorRows(since: number): { at: number; status: number }[];
+  /** When this version went live, or null when unknown. */
+  deployedAt(): number | null;
+  alert(a: WatchAlert): Promise<unknown>;
+}
+
+interface WatchedRule extends SilenceRuleInput {
+  key: string;
+  /** A pause stops it, so while paused it is never late. */
+  stoppable: boolean;
+}
+const HOOK = "GitHub webhook";
+export const WATCHED: readonly WatchedRule[] = [
+  { key: "intake", name: "daily intake", intervalMs: DAY_MS, graceMs: 6 * HOUR_MS, stoppable: true },
+  { key: "standup", name: "morning standup", intervalMs: DAY_MS, graceMs: 6 * HOUR_MS, stoppable: true },
+  { key: "numbers", name: "Sunday numbers", intervalMs: 7 * DAY_MS, graceMs: DAY_MS, stoppable: true },
+  // The monthly backup has its own alert (35 days, backupLate): it is not watched here.
+  { key: "hook", name: HOOK, intervalMs: 2 * DAY_MS, stoppable: false },
+];
+export const BURST_LIMIT = 5;
+export const FIRST_DAY_MS = DAY_MS;
+/** Right after a deploy the health check (src/health.ts) speaks for failed requests, so this one waits: one fault, one alarm. */
+export const DEPLOY_QUIET_MS = 20 * MINUTE_MS;
+
+/** A time that is there, absent (null: not on record) or unreadable (the word "bad"). */
+type Read = number | null | "bad";
+
+async function readTimes(io: WatchIO, now: number): Promise<Record<string, Read>> {
+  const out: Record<string, Read> = {};
+  const safe = async (key: string, f: () => Promise<Read> | Read) => { try { out[key] = await f(); } catch { out[key] = "bad"; } };
+  await safe("intake", async () => {
+    const v = (await io.get("lastRun")) as { at?: unknown; log?: unknown } | undefined;
+    if (v === undefined || v === null) return null;
+    if (typeof v !== "object" || typeof v.at !== "string") return "bad";
+    if (Array.isArray(v.log) && typeof v.log[0] === "string" && v.log[0].startsWith("skipped")) return null; // a paused day is not a run
+    const t = Date.parse(v.at);
+    return Number.isFinite(t) ? t : "bad";
+  });
+  await safe("standup", async () => {
+    const v = (await io.get("standup:last")) as { sent?: unknown; at?: unknown } | undefined;
+    if (v === undefined || v === null) return null;
+    if (typeof v !== "object" || Array.isArray(v)) return "bad";
+    if (v.sent !== true) return null; // claimed, not said
+    return typeof v.at === "number" && Number.isFinite(v.at) ? v.at : "bad";
+  });
+  await safe("numbers", async () => {
+    // The week's name is stored, not its time: the time is when the watch first saw that week named.
+    const week = await io.get("quality:week");
+    if (week === undefined || week === null) return null;
+    if (typeof week !== "string" || !week) return "bad";
+    const seen = (await io.get("silence:numbers")) as { week?: unknown; at?: unknown } | undefined;
+    if (seen && seen.week === week && typeof seen.at === "number" && Number.isFinite(seen.at)) return seen.at;
+    await io.put("silence:numbers", { week, at: now });
+    return now;
+  });
+  await safe("hook", () => io.lastHook());
+  return out;
+}
+
+const busy = new Set<string>();
+
+export interface WatchOutcome { ran: boolean; why?: string; alarms: SilenceAlarm[]; burst: BurstOutput | null }
+
+/** Run the silence checks once. Never throws. Alarms are marked in storage before they are said, so a restart cannot say one twice. */
+export async function silenceWatch(io: WatchIO, now: number): Promise<WatchOutcome> {
+  if (busy.has(io.id)) return { ran: false, why: "another watch is running", alarms: [], burst: null };
+  busy.add(io.id);
+  try {
+    return await silenceWatchOnce(io, now);
+  } catch (err) {
+    return { ran: false, why: `failed: ${String(err).slice(0, 100)}`, alarms: [], burst: null };
+  } finally {
+    busy.delete(io.id);
+  }
+}
+
+async function silenceWatchOnce(io: WatchIO, now: number): Promise<WatchOutcome> {
+  const prev = ((await io.get("silence:state")) ?? {}) as SilenceState;
+  const prevState = prev && typeof prev === "object" && !Array.isArray(prev) ? prev : {};
+  const paused = await io.paused();
+  let pausedAt = (await io.get("silence:pausedAt")) as number | undefined;
+  if (paused) { pausedAt = now; await io.put("silence:pausedAt", now); }
+
+  // The first day this watch exists rings nothing. Later deploys do not reset it: Harbor is deployed most days, so a day of
+  // quiet after each one would mean it never rings.
+  let since = (await io.get("silence:since")) as number | undefined;
+  if (typeof since !== "number" || !Number.isFinite(since)) { since = now; await io.put("silence:since", since); }
+  const dep = io.deployedAt();
+  const settling = now < since + FIRST_DAY_MS;
+  const burstQuiet = settling || (dep !== null && Number.isFinite(dep) && now >= dep && now < dep + DEPLOY_QUIET_MS);
+
+  const times = await readTimes(io, now);
+  const watched = WATCHED.filter((r) => !(paused && r.stoppable));
+  const unreadable = watched.filter((r) => times[r.key] === "bad").map((r) => r.name);
+  const rules = watched.filter((r) => times[r.key] !== "bad").map(({ key: _k, stoppable: _s, ...rule }) => rule);
+  const events: SilenceEvent[] = [];
+  for (const r of watched) {
+    const t = times[r.key];
+    if (typeof t === "number") events.push({ name: r.name, time: t });
+    // A pause stopped it: the clock starts again from the last time the watch saw the pause.
+    if (r.stoppable && typeof pausedAt === "number" && pausedAt <= now && !paused) events.push({ name: r.name, time: pausedAt });
+  }
+  const out = check(rules, events, now, prevState);
+  const alarms = settling ? [] : out.alarms;
+  if (out.status === "ok" && !settling) {
+    await io.put("silence:state", { ...prevState, ...out.state });
+    if (!paused && pausedAt !== undefined) await io.put("silence:pausedAt", undefined);
+  }
+
+  // Error rows health already keeps.
+  let burst: BurstOutput | null = null;
+  let burstBad = false;
+  try {
+    const rows = io.errorRows(now - BURST_WINDOW_MS);
+    burst = errorBurst(rows.map((r) => ({ name: "error", level: "error", error: `HTTP ${r.status}`, time: r.at })), now, BURST_LIMIT);
+    if (burst.alarm && !burstQuiet) {
+      const newest = Math.max(...rows.map((r) => r.at));
+      const told = (await io.get("silence:burst")) as number | undefined;
+      if (typeof told === "number" && told >= newest) burst = { ...burst, alarm: null }; // this burst was already said
+      else await io.put("silence:burst", newest);
+    } else if (burstQuiet) burst = { ...burst, alarm: null };
+  } catch { burstBad = true; }
+
+  await io.put("silence:last", {
+    at: now,
+    paused,
+    settling,
+    results: out.results.map((r) => ({ name: r.name, status: r.status })),
+    unreadable,
+    burst: burstBad ? "could not read" : burst?.status ?? "could not read",
+  } satisfies LastWatch);
+
+  for (const a of alarms) {
+    await io.alert(a.kind === "recovered"
+      ? { level: "normal", fyi: true, title: `${a.rule} is back`, body: "It ran again." }
+      : a.rule === HOOK ? { level: "normal", title: "No word from GitHub for two days", body: "Normal if nobody worked in that time. If somebody did, Harbor's GitHub webhook has stopped: look at its last deliveries on GitHub." }
+      : { level: "high", title: a.message.charAt(0).toUpperCase() + a.message.slice(1), body: a.kind === "reminder" ? "Still not seen after another day. Ask @LLD Agent status." : "It should have run and has not. Ask @LLD Agent status." }).catch(() => undefined);
+  }
+  if (burst?.alarm) await io.alert({ level: "high", title: "Harbor is failing requests", body: `${burst.alarm.count} failed in 10 minutes (${burst.alarm.mostCommon}).` }).catch(() => undefined);
+  return { ran: true, alarms, burst };
+}
+
+interface LastWatch { at: number; paused: boolean; settling: boolean; results: { name: string; status: RuleStatus }[]; unreadable: string[]; burst: string }
+
+/** The one line for "@LLD Agent status". */
+export function silenceLine(last: unknown): string {
+  const l = last as Partial<LastWatch> | null | undefined;
+  if (!l || typeof l !== "object" || !Array.isArray(l.results)) return "Silence watch: not checked yet.";
+  const names = (s: RuleStatus) => l.results!.filter((r) => r.status === s).map((r) => r.name);
+  const late = [...names("late"), ...names("silent")], never = names("never seen");
+  const parts: string[] = [];
+  if (late.length) parts.push(`late: ${late.join(", ")}`);
+  if (never.length) parts.push(`not seen yet: ${never.join(", ")}`);
+  if (Array.isArray(l.unreadable) && l.unreadable.length) parts.push(`could not read: ${l.unreadable.join(", ")}`);
+  if (l.paused) parts.push("paused, so what a pause stops is not watched");
+  if (l.burst === "could not read") parts.push("errors could not be read");
+  if (!parts.length) parts.push(`all on time (${l.results.length})`);
+  return `Silence watch: ${parts.join("; ")}.`;
+}
 HARBOR_EOF
 cat > src/evidence.ts <<'HARBOR_EOF'
 // Evidence is ranked, and work stops when it stops helping (runway 201).
@@ -7692,7 +7870,8 @@ cat > src/intake.ts <<'HARBOR_EOF'
  * that trains on prompts. Each agent has a weekly spend cap (AGENT_WEEKLY_USD).
  */
 import { RULES_VERSION, brief, briefText, clock, ensureBriefing, holding, notesSince, seenAt, shiftOf, waitingFor, type Agent as ClockAgent, type Answer as ClockAnswer, type Briefing, type Change, type Task as BriefTask } from "./briefing";
-import { AGENT_RECORDS, answersTo } from "./agent-records";
+import { AGENT_RECORDS, SEATED_RECORDS, answersTo } from "./agent-records";
+import { dailyUnplanned, noteAgentSeen, scanUnplanned } from "./roster-guard"; // runway 135, part 2
 import { check as seatCheck, SEAT_GATE, watchCall, watchLine } from "./seat-rights";
 import { BACKUP_RUN, backupLine, isLate, type BackupDrill } from "./backups";
 import { LABEL as GUARD_LABEL, comment as guardComment, findings as guardFindings, type PullFile as GuardFile } from "./guard";
@@ -7711,6 +7890,7 @@ import { ASK_TEXT, claimAsk, closingReason, ensureMisses, fillMiss, missIssueTex
 import { HANDOFF_RULE, HANDOFF_RULES_VERSION, hearHandoff, readLine } from "./handoff-line";
 import { askBlocked, askRate, hearAskReply, sendDue, type AskPorts, type Source as AskSource } from "./ask-batch"; // runway 156
 import { clearSilence, closeFlag, closeNoRecord, closeSilence, ensureFlags, flagsLine, KIND_WORDS, fromTeam, hasRecord, isRecordComment, mayCloseFlag, openFlags, parseCloseCommand, raiseFlag, raiseSilence } from "./task-flags";
+import { dispatcherFingerprint, failedBuilds, savedStarts, watcher } from "./wake-on-change";
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
 import { mayPost, parseRoomPost, renderRoom, ROOM_TITLE, roomTarget, type RoomComment, type RoomMember, type RoomMessage } from "./room";
 import { dailyRuns, starter, startAntigravity } from "./antigravity";
@@ -7754,6 +7934,7 @@ import { redText, whyRed, type Job, type Why } from "./red";
 import { failedCheck, parseTrustCommand, trustCommand, trustLadder, trustRows, type TeamMember, type TrustRow } from "./trust";
 import { answeredText, fixComment, strayed, lookFirst, notesProblem, type FixNote } from "./fix";
 import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
+import { silenceLine, silenceWatch } from "./silence";
 import { ensureHealth, KEEP_MS as HEALTH_KEEP_MS, lookDue, ROLLBACK_PATH, ROWS_MAX, verdict, type Hit } from "./health";
 import { logFor, noteOf, recordPullFiles, recordRun } from "./work-log";
 import { pullReceiptText, receiptDue } from "./receipt";
@@ -7769,6 +7950,7 @@ import {
   type EngineId, type Lane as AutopilotLane, type MergedPlan, type PlanningRound,
 } from "./sprint-autopilot";
 import { onGreen as crossCheckGreen, sweep as crossCheckSweep, type CrossIO } from "./cross-check";
+import { readWaiting, ringOnce, waitingReply, type WaitRead } from "./ticket-graph";
 import { firstAnswers, planningAskStep, seatsFrom, type AskIO, type AskState } from "./planning-ask";
 import { NO_QUESTION, PRIVATE_BLOCKED_LABEL, claimBlockedAlert, clipQuestion, extractBlockedQuestion, questionKey, readBoardStage, readStageRow, recordStageBlock, recordStageCheck, recordStageMerged, recordStageUnblock } from "./stage-store";
 
@@ -10015,6 +10197,7 @@ export class IntakeBrain extends DurableObject<Env> {
     try {
       if (!reply?.messageId || !reply.spaceId || !reply.threadRootId || !reply.authorId || typeof reply.body !== "string") return "";
       await this.hearHandoffLine(reply); // runway 204 part 2: never throws, never holds the tape up
+      await this.noteAgentSpoke(reply); // runway 135 part 2: never throws
       await this.hearAskReply(reply); // runway 156: "1b 2a" in a question message's thread; never throws
       const key = `tape:${reply.messageId}`;
       const held = this as unknown as { tapeHeld?: Set<string> };
@@ -11338,6 +11521,7 @@ export class IntakeBrain extends DurableObject<Env> {
       else if (Number(r.until) <= now && !Number(r.told)) { this.ctx.storage.sql.exec("UPDATE snoozes SET told = 1 WHERE member = ? AND item = ?", m, id); due.set(m, [...(due.get(m) ?? []), waiting.get(id)!]); }
     }
     await this.deliverFollowups(now); // runway 105: dated follow-ups
+    await this.unplannedDaily(now); // runway 135 part 2: never throws
     await this.sendAsks(now); // runway 156: set-time questions; never throws
     const subs = await this.pushSubs();
     for (const [m, titles] of due) await this.pushTo(backAlert(titles, home), subs.filter((s) => s.memberId === m)).catch(() => null);
@@ -11394,9 +11578,13 @@ export class IntakeBrain extends DurableObject<Env> {
     const seats = (await this.seatReport()).seats, paused = await this.paused();
     const list = newestRuns(runs, now);
     const tries = (() => { try { return this.ctx.storage.sql.exec("SELECT repo, issue, agent, at, outcome, why FROM attempts ORDER BY at DESC, rowid DESC LIMIT 12").toArray(); } catch { return []; } })();
+    // null = could not read, and the screen says so. A slow GitHub never holds up the live steps: then the list comes with the next look.
+    let late: ReturnType<typeof setTimeout> | undefined;
+    const waiting = await Promise.race([this.waitingNow().then((w) => w.read), new Promise<undefined>((r) => { late = setTimeout(() => r(undefined), 2_500); })]).finally(() => clearTimeout(late));
     const data = {
+      waiting: waiting && { rows: waiting.rows, blind: waiting.blind },
       at: new Date(now).toISOString(), paused: paused ? { by: paused.by, at: paused.at } : null, blind,
-      runs: list, held, crew: crewOf(list, held, seats), usage: usageWeek(this.ctx.storage.sql, now), trust: await this.trustForScreen(),
+      runs: list, held, crew: crewOf(list, held, seats), usage: usageWeek(this.ctx.storage.sql, now), trust: await this.trustForScreen(), notOnPlan: scanUnplanned(this.ctx.storage.sql, SEATED_RECORDS, now, await this.peopleNames()),
       tries: tries.map((t) => ({ repo: String(t.repo), issue: Number(t.issue), agent: String(t.agent), at: Number(t.at), outcome: String(t.outcome), why: String(t.why), title: hidden(String(t.repo), Number(t.issue)) ? null : [...titles].find(([k]) => k.toLowerCase() === `${t.repo}#${t.issue}`)?.[1] ?? null })),
     };
     if (!blind.length) this.liveCache = { at: now, data };
@@ -11941,6 +12129,7 @@ export class IntakeBrain extends DurableObject<Env> {
    * timer runs hours late, so without this a failed build waits for the next merge. No model; Rowboat only hears of a failure.
    */
   async watch(): Promise<void> {
+    await this.silenceCheck().catch(() => {}); // runway 185: it never stops the rest of the watch
     if (!this.env.INTAKE_GH_TOKEN || (await this.paused())) return;
     for (const u of unsettled(this.ctx.storage.sql).filter((x) => !x.told)) { // 39: said once, by a person settled
       this.ctx.storage.sql.exec("UPDATE effects SET told = 1 WHERE key = ?", u.key);
@@ -11951,21 +12140,41 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.syncBuilds([], true).catch((err) => console.error(JSON.stringify({ msg: "build sync failed", error: String(err).slice(0, 200) })));
     await crossCheckSweep(this.crossIO()).catch(() => {}); // runway 66
     await this.backupLate();
+    await this.waitingNow(); // runway 134: a circle or a missing blocker rings even when nobody opens the screen
     const repo = this.knowledgeRepo(); // Harbor's own repo holds the dispatcher
     let outcome = "nothing waiting";
-    try {
-      const waiting = await Promise.all(["ready", "building"].map((l) => this.gh("GET", `/repos/${repo}/issues?state=open&labels=${l}&per_page=1`))) as unknown[][];
-      if (waiting.some((x) => x.length)) {
-        await this.gh("POST", `/repos/${repo}/dispatches`, { event_type: "train" });
-        outcome = "started the dispatcher";
-      }
-    } catch (err) {
-      outcome = `failed: ${String(err).slice(0, 120)}`;
+    try { outcome = await this.watchDispatcher(repo); } catch (err) { outcome = `failed: ${String(err).slice(0, 120)}`; }
+    if (outcome.startsWith("failed")) {
       console.error(JSON.stringify({ msg: "night watch failed", error: outcome }));
       const last = await this.ctx.storage.get<{ outcome: string }>("watch:last");
-      if (!last?.outcome.startsWith("failed")) await this.alert({ level: "high", title: "Night watch failed", body: "Harbor could not start the sprint dispatcher. Ask @LLD Agent status for the reason.", url: `https://github.com/${repo}/actions/workflows/dispatch.yml` });
+      if (!last?.outcome.startsWith("failed")) await this.alert({ level: "high", title: "Night watch failed", body: "Harbor could not start the sprint dispatcher. Ask @LLD Agent status for the reason.", url: `https://github.com/${repo}/actions/workflows/dispatch.yml` }).catch(() => []);
     }
     await this.ctx.storage.put("watch:last", { at: new Date().toISOString(), outcome });
+  }
+  private watchOnce = watcher();
+  /** Runway 193: start the dispatcher only when what it looks at changed (src/wake-on-change.ts), and once every six hours. */
+  private watchDispatcher(repo: string): Promise<string> {
+    const st = this.ctx.storage;
+    return this.watchOnce({
+      get: (k) => st.get(k), put: (k, v) => st.put(k, v),
+      look: async () => {
+        const get = (q: string) => this.gh("GET", `/repos/${repo}/${q}`);
+        const [ready, building, pulls] = await Promise.all([get("issues?state=open&labels=ready&per_page=100"), get("issues?state=open&labels=building&per_page=100"), get("pulls?state=open&per_page=100")]);
+        if (!Array.isArray(ready) || !Array.isArray(building)) throw new Error("issue list unreadable");
+        const issues = [...ready, ...building].filter((i, n, all) => all.findIndex((j) => j.number === i.number) === n && !i.pull_request);
+        const failed = building.length ? failedBuilds(await get("issues/comments?sort=updated&direction=desc&per_page=100"), building.map((i) => i.number)) : [];
+        const handedOut = building.some((i) => (i.labels ?? []).some((l: { name?: string }) => /^engine:(grok|gemini)$/.test(l?.name ?? "")));
+        return { fingerprint: dispatcherFingerprint(issues, pulls, false, failed), waiting: issues.length > 0, handedOut }; // paused returns before this: the switch is off here
+      },
+      start: async () => { await this.gh("POST", `/repos/${repo}/dispatches`, { event_type: "train" }); },
+      alert: async (title, body) => { await this.alert({ level: "high", title, body, url: `https://github.com/${repo}/actions/workflows/dispatch.yml` }); },
+    }, Date.now()).then((r) => r.outcome);
+  }
+  private async watchSavedLine(): Promise<string> {
+    try {
+      const s = savedStarts(await this.ctx.storage.get("nightwatch:log"), Date.now());
+      return s === "none" ? "Night watch saves: no looks recorded yet." : s === "unreadable" ? "Night watch saves: could not read the record." : `Night watch saves: ${s.saved} dispatcher starts saved this week (${s.looks} looks).`;
+    } catch { return "Night watch saves: could not read the record."; }
   }
 
   /**
@@ -12624,6 +12833,8 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     const watch = await this.ctx.storage.get<{ at: string; outcome: string }>("watch:last");
     if (watch) lines.push(`Night watch: last ${watch.at.slice(11, 16)}Z → ${watch.outcome}.`);
+    lines.push(silenceLine(await this.ctx.storage.get("silence:last").catch(() => null)));
+    lines.push(await this.watchSavedLine());
     return lines.join("\n");
   }
 
@@ -13987,6 +14198,65 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   private async crossCheck(space: string, root: string, repo: string, pr: number, head: string, item: Record<string, unknown>): Promise<void> {
     if (await this.paused()) return;
     await crossCheckGreen(this.crossIO(), { repo, pr, head, space, root, issue: item.issue == null ? null : Number(item.issue), issueRepo: item.issue_repo == null ? null : String(item.issue_repo) });
+  }
+  /** Runway 185: late jobs and error bursts (src/silence.ts). Never throws. */
+  private silenceCheck(): Promise<unknown> {
+    const sql = this.ctx.storage.sql, ts = this.env.CF_VERSION_METADATA?.timestamp, dep = Date.parse(ts ?? "");
+    return silenceWatch({
+      id: "intake", get: (k) => this.ctx.storage.get(k), put: async (k, v) => void (v === undefined ? await this.ctx.storage.delete(k) : await this.ctx.storage.put(k, v)),
+      paused: async () => !!(await this.paused()),
+      lastHook: () => { const n = sql.exec("SELECT MAX(at) AS at FROM deliveries").toArray()[0]?.at; return n == null ? null : Number(n); },
+      errorRows: (since) => sql.exec("SELECT at, status FROM health WHERE status >= 500 AND at >= ?", since).toArray().map((r) => ({ at: Number(r.at), status: Number(r.status) })),
+      deployedAt: () => (Number.isFinite(dep) ? dep : null), alert: (a) => this.alert(a),
+    }, Date.now());
+  }
+  // ── runway 134, part 2: what each waiting train issue waits for. It reads and shows; scripts/dispatch.mjs decides what starts. ──
+  private waitMemo: { at: number; read: WaitRead } | null = null;
+  private waitBusy: Promise<{ read: WaitRead | null; text: string }> | null = null;
+  private waitRung: { last?: string } = {};
+  /** Never throws. read: null = could not read at all (not "nothing waits"). A circle or a missing or dropped blocker rings once, with numbers only. */
+  waitingNow(): Promise<{ read: WaitRead | null; text: string }> {
+    return this.waitBusy ??= this.waitingRead().finally(() => { this.waitBusy = null; }); // two askers at once share one read
+  }
+  private async waitingRead(): Promise<{ read: WaitRead | null; text: string }> {
+    try {
+      if (!this.waitMemo || Date.now() - this.waitMemo.at > 60_000) {
+        const priv = (repo: string, n: number) => this.ctx.storage.sql.exec("SELECT 1 AS n FROM items WHERE issue = ? AND issue_repo = ? AND origin_space IS NOT NULL LIMIT 1", n, repo).toArray().length > 0;
+        const read = await readWaiting((path) => this.gh("GET", path), this.buildRepos(), (r, n) => { try { return priv(r, n); } catch { return true; } }); // can't tell = hide the title
+        this.waitMemo = { at: Date.now(), read };
+        // A repo that could not be read is not a repo with no trouble: it must not clear what was already said.
+        if (!read.blind.length) await ringOnce(this.waitRung, this.ctx.storage, read.alerts, (body) => this.alert({ level: "high", title: "A waiting build can't start", body })).catch(() => {});
+      }
+      return { read: this.waitMemo.read, text: waitingReply(this.waitMemo.read) };
+    } catch { return { read: null, text: "Could not read what is waiting. That is not the same as nothing waiting." }; }
+  }
+  /** Runway 135, part 2: remember an agent's first message in a shared Space. Private Spaces and people are never recorded. Never throws. */
+  private async noteAgentSpoke(r: { authorId: string; spaceId: string }): Promise<void> {
+    try {
+      const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; name?: string; displayName?: string; kind?: string; ownerId?: string; agentKind?: string }[] };
+      const a = members.find((m) => m.id === r.authorId);
+      if (!a || !(a.kind === "agent" || a.ownerId || a.agentKind) || r.authorId === (await this.me())) return;
+      if (await this.isPrivateSpace(r.spaceId).catch(() => true)) return; // can't tell: treat as private
+      noteAgentSeen(this.ctx.storage.sql, a.displayName ?? a.name, await this.spaceName(r.spaceId), Date.now());
+    } catch { /* naming an agent never stops a message */ }
+  }
+
+  /** Names of the people in the team, or null when the list can't be read. */
+  private async peopleNames(): Promise<string[] | null> {
+    try {
+      const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { name?: string; displayName?: string; kind?: string; ownerId?: string; agentKind?: string }[] };
+      return members.filter((m) => !(m.kind === "agent" || m.ownerId || m.agentKind)).flatMap((m) => [m.displayName, m.name].filter((x): x is string => !!x));
+    } catch { return null; }
+  }
+  /** Runway 135, part 2: once a day, name an agent nobody planned in #team. Names it; stops nobody. Never throws. */
+  private async unplannedDaily(now: number): Promise<void> {
+    try {
+      if (!this.env.AGENT_KEY || !this.env.AGENT_ORG || (await this.paused())) return;
+      await dailyUnplanned({
+        store: this.ctx.storage as never, sql: this.ctx.storage.sql, records: SEATED_RECORDS, now, day: centralDay(now), people: await this.peopleNames(),
+        post: async (text) => { const space = await this.digestSpace(); await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: text, actingMode: "direct" }); },
+      });
+    } catch (err) { console.error(JSON.stringify({ msg: "unplanned check failed", error: String(err).slice(0, 200) })); }
   }
 
   // ── runway 156: questions asked together (src/ask-batch.ts holds the rules). Each of these never throws. ──
@@ -19583,7 +19853,7 @@ cat > src/roster-guard.ts <<'HARBOR_EOF'
 /**
  * Roster guard (runway 135, part 1): a task goes only to an agent on the plan, in a role it holds.
  *
- * Pure rules: no network, no model, no clock. Nothing in Harbor calls this yet (part 2 connects it).
+ * Pure rules: no network, no model, no clock. Part 2 (bottom of this file) connects `unplanned` to what really happened.
  * Answers are never merged: "refused" carries one plain reason, and "could not read" is not "none".
  */
 
@@ -19591,7 +19861,8 @@ export const ROLES = ["planner", "builder", "checker", "scout", "reporter"] as c
 export type Role = (typeof ROLES)[number];
 
 export interface RosterEntry { id: string; role: string; engine: string; maxOpen: number }
-export interface Agent { id: string; role: Role; engine: string; maxOpen: number }
+/** role / maxOpen are null when the records do not say: "not on record" is an answer, never a guess. */
+export interface Agent { id: string; role: Role | null; engine: string; maxOpen: number | null }
 export interface Roster { readonly agents: ReadonlyMap<string, Agent> }
 
 /** A task as the guard needs it. For a checker task, builtBy is who built the work: null = nobody, undefined = not on record. */
@@ -19604,7 +19875,8 @@ export interface Seen { agentId: string; where: string; at: number }
 /** Same agent however it is written: case, spaces, look-alike unseen characters (zero-width, BOM, soft hyphen) and width forms. */
 export function normId(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
-  const s = raw.normalize("NFKC").replace(/[\p{Cf}\p{Cc}]/gu, "").replace(/\s+/gu, " ").trim().toLowerCase();
+  // whitespace first: a tab or newline between words is a space, not an unseen character to delete (part 2 fix)
+  const s = raw.normalize("NFKC").replace(/\s+/gu, " ").replace(/[\p{Cf}\p{Cc}]/gu, "").replace(/\s+/gu, " ").trim().toLowerCase();
   return s === "" ? null : s;
 }
 
@@ -19631,7 +19903,7 @@ export function makeRoster(entries: unknown): MadeRoster {
 
 export type Take =
   | { ok: true; agentId: string }
-  | { ok: false; reason: "not on the roster" | "wrong role" | "full" | "it would check its own work" | "task already held" | "cannot tell who built it" | "unreadable request" };
+  | { ok: false; reason: "not on the roster" | "wrong role" | "full" | "it would check its own work" | "task already held" | "cannot tell who built it" | "role or limit not on record" | "unreadable request" };
 
 /** Yes, or no with one reason. `open` is every task held now, by anyone. */
 export function mayTake(roster: Roster, agentId: unknown, task: Task, open: readonly Held[]): Take {
@@ -19640,6 +19912,7 @@ export function mayTake(roster: Roster, agentId: unknown, task: Task, open: read
   if (id === null || taskId === null || !Array.isArray(open)) return { ok: false, reason: "unreadable request" };
   const agent = roster.agents.get(id);
   if (!agent) return { ok: false, reason: "not on the roster" };
+  if (agent.role === null || agent.maxOpen === null) return { ok: false, reason: "role or limit not on record" };
   if (agent.role !== task.role) return { ok: false, reason: "wrong role" };
   if (task.role === "checker") {
     if (task.builtBy === undefined) return { ok: false, reason: "cannot tell who built it" };
@@ -19684,11 +19957,157 @@ export function unplanned(roster: Roster, seen: readonly Seen[]): { found: Unpla
   }
   return { found: [...first.values()], unreadable };
 }
+
+// ── Part 2: who really acted, and the daily naming ────────────────────────────────────────────────────────────────────
+
+export const WEEK_MS = 7 * 86_400_000;
+export interface SqlLike { exec(query: string, ...bindings: unknown[]): { toArray(): Record<string, unknown>[] } }
+/** The records this file needs; AgentRecord (src/agent-records.ts) fits. */
+export interface RecordLike { id: string; names: string[]; engine: string; work: string[] | null }
+
+/** Kinds of work (docs/delegation.md) that mean one role. A kind not listed here is not guessed. */
+const ROLE_OF_WORK: Record<string, Role> = { code: "builder", check: "checker", scout: "scout", research: "scout", digest: "reporter", spec: "planner" };
+
+const wholeWord = (name: string, text: string): boolean => {
+  const n = normId(name), t = normId(text);
+  return n !== null && t !== null && new RegExp(`(?<![\\p{L}\\p{N}])${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}])`, "u").test(t);
+};
+/** The record's id when the name is its id or answers to one of its names (whole word); else the name itself, cleaned. */
+export function resolveAgent(records: readonly RecordLike[], raw: unknown): string | null {
+  const id = normId(raw);
+  if (id === null) return null;
+  for (const r of records) if (normId(r.id) === id || r.names.some((n) => wholeWord(n, id))) return normId(r.id);
+  return id;
+}
+
+/** The roster of agents Harbor knows (the connection records). Role comes from the kinds of work only when they all mean one role; the limit is not in the records, so it is null. */
+export function rosterFromRecords(records: unknown): MadeRoster {
+  if (!Array.isArray(records)) return { ok: false, reason: "the agent records are not a list" };
+  if (records.length === 0) return { ok: false, reason: "the agent records are empty" };
+  const agents = new Map<string, Agent>();
+  for (const [i, r] of (records as Partial<RecordLike>[]).entries()) {
+    const id = normId(r?.id);
+    if (id === null) return { ok: false, reason: `record ${i + 1} has no readable id` };
+    if (agents.has(id)) return { ok: false, reason: `${id} is on the records twice` };
+    const roles = new Set((Array.isArray(r.work) ? r.work : []).map((w) => ROLE_OF_WORK[w]));
+    const role = roles.size === 1 && !roles.has(undefined as never) ? [...roles][0]! : null;
+    agents.set(id, { id, role, engine: typeof r.engine === "string" ? r.engine : "", maxOpen: null });
+  }
+  return { ok: true, roster: { agents } };
+}
+
+/** One plain line for a person or a thread: no mentions, markup, links or line breaks, short. */
+export function safeName(raw: unknown, max = 40): string {
+  const t = String(raw ?? "").normalize("NFKC").replace(/[\p{Cf}\p{Cc}]/gu, " ").replace(/[@#\[\]<>`*_~|\\:/]/g, "").replace(/\s+/g, " ").trim();
+  return t.length > max ? `${t.slice(0, max - 1).trimEnd()}…` : t;
+}
+
+export interface Scan {
+  /** "could not read" = the roster or every source failed; "ok" with an empty list = nothing found. */
+  state: "ok" | "could not read";
+  reason?: string;
+  found: Unplanned[];
+  /** Sources that could not be read this time (a partial answer, never "nothing"). */
+  sourcesFailed: string[];
+  unreadable: number;
+}
+
+const tableThere = (sql: SqlLike, t: string): boolean => sql.exec("SELECT 1 AS n FROM sqlite_master WHERE type = 'table' AND name = ?", t).toArray().length > 0;
+
+/**
+ * Who acted in the last seven days: builds (attempts), hand-overs (handoff_lines) and agent messages (seen_agents).
+ * A person can write a hand-over line too: their names are left out, and when nobody can say who is a person (`people` null) hand-overs
+ * count as not read. A build whose agent nobody recorded is no agent.
+ * Private work is left out entirely. A table that was never made is "nothing found"; one that fails to read is a failed source.
+ */
+export function actedLastWeek(sql: SqlLike, records: readonly RecordLike[], now: number, people: readonly string[] | null = []): { seen: Seen[]; sourcesFailed: string[] } {
+  const seen: Seen[] = [], sourcesFailed: string[] = [], from = now - WEEK_MS;
+  const source = (name: string, table: string, query: string, make: (r: Record<string, unknown>) => Seen | null, ...b: unknown[]) => {
+    try {
+      if (!tableThere(sql, table)) return;
+      for (const r of sql.exec(query, ...b).toArray()) { const s = make(r); if (s) seen.push(s); }
+    } catch { sourcesFailed.push(name); }
+  };
+  const num = (v: unknown) => (typeof v === "number" ? v : Number(v));
+  source("builds", "attempts", "SELECT repo, issue, agent, at FROM attempts WHERE at >= ? AND at <= ?",
+    (r) => (["", "unknown", "null"].includes(normId(r.agent) ?? "") || privateBuild(sql, String(r.repo), num(r.issue)) ? null : { agentId: String(r.agent), where: `a build of ${safeName(r.repo, 60)} #${num(r.issue)}`, at: num(r.at) }), from, now);
+  const human = new Set((people ?? []).flatMap((p) => { const n = normId(p); return n ? [n, n.split(" ")[0]!] : []; }));
+  if (people === null) sourcesFailed.push("hand-overs");
+  else source("hand-overs", "handoff_lines", "SELECT task, by_name, seen_at FROM handoff_lines WHERE private = 0 AND seen_at >= ? AND seen_at <= ?",
+    (r) => human.has(normId(r.by_name) ?? "") ? null : ({ agentId: String(r.by_name), where: `a hand-over of ${safeName(r.task, 60)}`, at: num(r.seen_at) }), from, now);
+  source("messages", "seen_agents", "SELECT agent, place, at FROM seen_agents WHERE last >= ? AND at <= ?",
+    (r) => ({ agentId: String(r.agent), where: `a message in ${safeName(r.place, 60)}`, at: num(r.at) }), from, now);
+  return { seen: seen.map((s) => ({ ...s, agentId: resolveAgent(records, s.agentId) ?? "" })), sourcesFailed };
+}
+function privateBuild(sql: SqlLike, repo: string, issue: number): boolean {
+  try { return sql.exec("SELECT 1 AS n FROM items WHERE issue = ? AND issue_repo = ? AND origin_space IS NOT NULL LIMIT 1", issue, repo).toArray().length > 0; }
+  catch { return true; } // can't tell: treat as private
+}
+
+/** The whole look: roster from the records, sources from the database, strangers named. Never throws. */
+export function scanUnplanned(sql: SqlLike, records: unknown, now: number, people: readonly string[] | null = []): Scan {
+  try {
+    const made = rosterFromRecords(records);
+    if (!made.ok) return { state: "could not read", reason: made.reason, found: [], sourcesFailed: [], unreadable: 0 };
+    if (!Number.isFinite(now)) return { state: "could not read", reason: "the clock is not readable", found: [], sourcesFailed: [], unreadable: 0 };
+    const { seen, sourcesFailed } = actedLastWeek(sql, records as RecordLike[], now, people);
+    if (sourcesFailed.length === 3) return { state: "could not read", reason: "no record of work could be read", found: [], sourcesFailed, unreadable: 0 };
+    const out = unplanned(made.roster, seen);
+    return { state: "ok", found: out.found.map((f) => ({ ...f, agentId: safeName(f.agentId) || "(unreadable name)", firstWhere: safeName(f.firstWhere, 90) })), sourcesFailed, unreadable: out.unreadable };
+  } catch (e) {
+    return { state: "could not read", reason: safeName(String(e), 80), found: [], sourcesFailed: [], unreadable: 0 };
+  }
+}
+
+export interface Store { get(key: string): Promise<unknown>; put(key: string, value: unknown): Promise<void> }
+const chains = new WeakMap<object, Promise<unknown>>();
+
+/**
+ * Once a day: say each unknown agent once, ever, in #team. The day and the name are marked before the post, so two events at once
+ * or a restart in the middle say it once; a failed post takes the name back so the next day tries again. Returns the names said.
+ */
+export function dailyUnplanned(d: { store: Store; sql: SqlLike; records: unknown; now: number; day: string; people?: readonly string[] | null; post: (text: string) => Promise<void> }): Promise<string[]> {
+  const run = (chains.get(d.store) ?? Promise.resolve()).then(async () => {
+    if ((await d.store.get("unplanned:day")) === d.day) return [];
+    const scan = scanUnplanned(d.sql, d.records, d.now, d.people);
+    if (scan.state !== "ok") { await d.store.put("unplanned:last", { day: d.day, state: scan.state, reason: scan.reason ?? "" }); return []; } // try again at the next tick
+    await d.store.put("unplanned:day", d.day);
+    const said = new Set(Array.isArray(await d.store.get("unplanned:said")) ? ((await d.store.get("unplanned:said")) as string[]) : []);
+    const fresh = scan.found.filter((f) => !said.has(f.agentId));
+    if (!fresh.length) return [];
+    await d.store.put("unplanned:said", [...said, ...fresh.map((f) => f.agentId)].slice(-500));
+    try {
+      await d.post(`👀 An agent nobody planned: ${fresh.map((f) => `**${f.agentId}** (first seen: ${f.firstWhere})`).join("; ")}. It is not on the roster. I only name it; I stop nobody.`);
+    } catch {
+      await d.store.put("unplanned:said", [...said].slice(-500));
+      return [];
+    }
+    return fresh.map((f) => f.agentId);
+  });
+  chains.set(d.store, run.catch(() => undefined));
+  return run;
+}
+
+/** Remember that an agent spoke in a shared Space (first and last time; private Spaces are never passed in). Never throws; true when a row was added. */
+export function noteAgentSeen(sql: SqlLike, agentName: unknown, place: unknown, at: number): boolean {
+  try {
+    const agent = safeName(agentName, 60), where = safeName(place, 60);
+    if (!agent || !where || !Number.isFinite(at)) return false;
+    sql.exec("CREATE TABLE IF NOT EXISTS seen_agents (agent TEXT NOT NULL, place TEXT NOT NULL, at INTEGER NOT NULL, last INTEGER NOT NULL, PRIMARY KEY (agent, place))");
+    sql.exec("DELETE FROM seen_agents WHERE last < ?", at - 2 * WEEK_MS);
+    const had = sql.exec("SELECT 1 AS n FROM seen_agents WHERE agent = ? AND place = ?", agent, where).toArray().length;
+    if (had) { sql.exec("UPDATE seen_agents SET last = MAX(last, ?) WHERE agent = ? AND place = ?", at, agent, where); return false; } // still at work: it stays on the screen
+    sql.exec("INSERT OR IGNORE INTO seen_agents (agent, place, at, last) VALUES (?,?,?,?)", agent, where, at, at);
+    return true;
+  } catch { return false; }
+}
 HARBOR_EOF
 
 cat > src/ticket-graph.ts <<'HARBOR_EOF'
 // Runway 134, part 1: tickets that wait for each other, and one first look.
-// Pure code: no network, no model, no clock. Nothing in Harbor calls it yet.
+// Pure code: no model, no clock. Part 2 (bottom of the file) reads GitHub only through a function it is handed.
+
+import { pullFor } from "./live";
 
 export type TicketState = "open" | "done" | "dropped";
 export type TriageState = "needs-info" | "ready" | "needs-person" | "duplicate" | "wont-do";
@@ -19825,7 +20244,8 @@ export function readBlockedBy(text: unknown): number[] | null {
   if (typeof text !== "string") return null;
   const clean = stripQuoted(text);
   const found = new Set<number>();
-  const add = (s: string) => { for (const m of s.matchAll(/#(\d{1,15})\b/g)) { const n = Number(m[1]); if (Number.isSafeInteger(n) && n > 0) found.add(n); } };
+  // "owner/repo#12" is a ticket in another repo, not #12 here (part 1 read it as #12: fixed in part 2).
+  const add = (s: string) => { for (const m of s.matchAll(/(?<![\w./-])#(\d{1,15})\b/g)) { const n = Number(m[1]); if (Number.isSafeInteger(n) && n > 0) found.add(n); } };
   for (const m of clean.matchAll(/^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?depends on:?(?:\*\*)?:?[ \t]*(.*)$/gim)) add(m[1]);
   for (const m of clean.matchAll(/\bblocked by[ \t]+(#\d+(?:[ \t]*(?:,|and|&)[ \t]*#\d+)*)/gi)) add(m[1]);
   return [...found].sort(cmp);
@@ -19871,13 +20291,177 @@ export function whyWaiting(ticket: Ticket, tickets: Ticket[]): string {
   if (circle && circle.kind === "circle") return `Needs a person: it is in a circle with ${nums(circle.tickets.filter((n) => n !== ticket.number))}.`;
   const open = bl.filter((b) => by.get(b)!.state !== "done");
   if (open.length) return `Waiting for ${nums(open)}.`;
-  return "Ready: nothing is blocking it.";
+  return NOTHING_BLOCKS;
 }
 
 function nums(ns: number[]): string {
   const s = [...ns].sort(cmp);
   const shown = s.slice(0, 3).map((n) => `#${n}`).join(", ");
   return s.length > 3 ? `${shown} and ${s.length - 3} more` : shown;
+}
+
+/** Blockers named as "owner/repo#12" on a "Depends on:" line. They live in another repo and are looked up there. */
+export function readOtherRepoBlockers(text: unknown): Array<{ repo: string; number: number }> {
+  if (typeof text !== "string") return [];
+  const out = new Map<string, { repo: string; number: number }>();
+  for (const line of stripQuoted(text).matchAll(/^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?depends on:?(?:\*\*)?:?[ \t]*(.*)$/gim))
+    for (const m of line[1].matchAll(/(?<![\w./-])([\w.-]{1,100}\/[\w.-]{1,100})#(\d{1,15})\b/g)) {
+      const n = Number(m[2]);
+      if (Number.isSafeInteger(n) && n > 0) out.set(`${m[1].toLowerCase()}#${n}`, { repo: m[1].toLowerCase(), number: n });
+    }
+  return [...out.values()];
+}
+
+// ── Runway 134, part 2: what each waiting train issue waits for. Reads and shows; scripts/dispatch.mjs still decides. ──
+
+export interface RawIssue { number: number; state?: string; state_reason?: string | null; title?: string | null; body?: unknown; labels?: Array<{ name?: string } | string>; pull_request?: unknown }
+/** A looked-up ticket: the issue, null = GitHub says it does not exist, "unread" = could not ask. Three answers, never merged. */
+export type Found = RawIssue | null | "unread";
+export interface WaitRow { repo: string; number: number; title: string | null; line: string }
+export interface WaitRead { rows: WaitRow[]; /** repos that could not be read at all */ blind: string[]; /** numbers only: circles, dropped or missing blockers */ alerts: string[] }
+
+const NOTHING_BLOCKS = "Ready: nothing is blocking it.";
+const hasLabel = (i: RawIssue, name: string) => (i.labels ?? []).some((l) => (typeof l === "string" ? l : l?.name) === name);
+/** Same rule as dispatch.mjs: only "closed as completed" is done. Any other close means it will not be done. */
+const stateOf = (i: RawIssue): TicketState => (i.state !== "closed" ? "open" : i.state_reason === "completed" ? "done" : "dropped");
+const MAX_LOOKUPS = 40;
+
+/** A title for a phone line: one line, no markup, no mentions, no control or direction characters, 50 characters. */
+export function plainTitle(t: unknown): string | null {
+  if (typeof t !== "string") return null;
+  const s = t.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069`*_\[\]<>|\\]/g, " ").replace(/@/g, "@\u200b").replace(/\s+/g, " ").trim();
+  if (!s) return null;
+  const cp = Array.from(s);
+  return cp.length > 50 ? `${cp.slice(0, 49).join("")}…` : s;
+}
+
+/** The waiting lines for one repo's open train issues. `rows` holds only issues with no builder and no pull request yet. */
+export function waitingLines(repo: string, open: RawIssue[], found: Map<string, Found>, isPrivate: (n: number) => boolean = () => false, back: (n: number) => boolean = () => false): { rows: WaitRow[]; alerts: string[] } {
+  const here = repo.toLowerCase();
+  const tickets: Ticket[] = [];
+  const seen = new Set<number>();
+  const foundAt = (r: string, n: number): Found | undefined => found.get(`${r.toLowerCase()}#${n}`);
+  for (const i of open) if (!seen.has(i.number)) { seen.add(i.number); tickets.push({ number: i.number, state: "open", blockedBy: [] }); }
+  const local = new Map<number, number[]>(), unread = new Map<number, string[]>(), extra = new Map<number, Array<{ ref: string; st: "open" | "done" | "dropped" | "missing" | "unread" }>>();
+  const mine = (n: number) => tickets.find((t) => t.number === n)!;
+  const asTicket = (n: number, f: RawIssue) => { if (!seen.has(n)) { seen.add(n); tickets.push({ number: n, state: stateOf(f), blockedBy: [] }); } };
+  for (const i of open) {
+    const want = readBlockedBy(i.body ?? "");
+    if (want === null) { unread.set(i.number, ["its description"]); continue; }
+    const ok: number[] = [];
+    for (const b of want) {
+      if (seen.has(b) && open.some((o) => o.number === b)) { ok.push(b); continue; }
+      const f = foundAt(here, b);
+      if (f === undefined || f === "unread" || (f && f.pull_request)) { unread.set(i.number, [...(unread.get(i.number) ?? []), `#${b}`]); continue; }
+      if (f === null) { ok.push(b); continue; } // not in the list: problems() calls it missing
+      asTicket(b, f); ok.push(b);
+    }
+    local.set(i.number, ok);
+    for (const o of readOtherRepoBlockers(i.body ?? "")) {
+      const ref = `${o.repo}#${o.number}`;
+      if (o.repo === here) { // a spelled-out link to this repo is a local blocker
+        const f = foundAt(here, o.number);
+        if (f === undefined || f === "unread" || (f && f.pull_request)) unread.set(i.number, [...(unread.get(i.number) ?? []), `#${o.number}`]);
+        else { if (f) asTicket(o.number, f); ok.push(o.number); }
+        continue;
+      }
+      const f = foundAt(o.repo, o.number);
+      extra.set(i.number, [...(extra.get(i.number) ?? []), { ref, st: f === undefined || f === "unread" || (f !== null && !!f.pull_request) ? "unread" : f === null ? "missing" : stateOf(f) }]);
+    }
+  }
+  for (const [n, ok] of local) mine(n).blockedBy = [...new Set(ok)];
+  const probs = problems(tickets), alerts: string[] = [];
+  const waiting = open.filter((i) => !hasLabel(i, "building") && !i.pull_request && !back(i.number)); // back = its pull request is open: it started and returned
+  const names = new Set(waiting.map((i) => i.number));
+  for (const p of probs) {
+    if (p.kind === "circle" && p.tickets.some((n) => names.has(n))) alerts.push(`${here.split("/")[1]}: ${nums(p.tickets)} wait for each other`);
+    else if ((p.kind === "missing" || p.kind === "dropped") && names.has(p.ticket)) alerts.push(`${here.split("/")[1]}: #${p.ticket} waits for #${p.blocker}, which ${p.kind === "missing" ? "does not exist" : "was dropped"}`);
+    else if (p.kind === "self" && names.has(p.ticket)) alerts.push(`${here.split("/")[1]}: #${p.ticket} waits for itself`);
+  }
+  for (const [n, list] of extra) if (names.has(n)) for (const e of list) if (e.st === "missing" || e.st === "dropped") alerts.push(`${here.split("/")[1]}: #${n} waits for ${e.ref}, which ${e.st === "missing" ? "does not exist" : "was dropped"}`);
+  const rows: WaitRow[] = waiting.map((i) => {
+    const base = whyWaiting(mine(i.number), tickets), ex = extra.get(i.number) ?? [], bad = unread.get(i.number) ?? [];
+    let line = base;
+    if (base.startsWith("Needs a person")) line = base;
+    else if (bad.length || ex.some((e) => e.st === "unread")) line = `Could not read ${[...bad, ...ex.filter((e) => e.st === "unread").map((e) => e.ref)].join(", ")}, so it is not known what it waits for.`;
+    else if (ex.some((e) => e.st === "missing")) line = `Needs a person: blocker ${ex.filter((e) => e.st === "missing").map((e) => e.ref).join(", ")} does not exist.`;
+    else if (ex.some((e) => e.st === "dropped")) line = `Needs a person: blocker ${ex.filter((e) => e.st === "dropped").map((e) => e.ref).join(", ")} was dropped.`;
+    else if (ex.some((e) => e.st === "open")) {
+      const refs = ex.filter((e) => e.st === "open").map((e) => e.ref).join(", ");
+      line = base.startsWith("Waiting for ") ? `${base.slice(0, -1)} and ${refs}.` : `Waiting for ${refs}.`;
+    }
+    if (hasLabel(i, "needs-human")) line = "Needs a person: the dispatcher took it out of the queue.";
+    else if (line === NOTHING_BLOCKS) line = hasLabel(i, "ready") ? "Ready: it starts when a slot is free." : "Not queued: it has no ready label, so it is built in an agent's own app or waits for a yes.";
+    return { repo, number: i.number, title: isPrivate(i.number) ? null : plainTitle(i.title), line };
+  }).sort((a, b) => a.number - b.number);
+  return { rows, alerts };
+}
+
+/** Reads each repo's open train issues and their blockers through `get` (GitHub GET). A repo it cannot read is `blind`, never empty. */
+export async function readWaiting(get: (path: string) => Promise<unknown>, repos: string[], isPrivate: (repo: string, n: number) => boolean = () => false): Promise<WaitRead> {
+  const out: WaitRead = { rows: [], blind: [], alerts: [] };
+  const gone = (e: unknown) => /\b(404|410)\b/.test(String(e));
+  await Promise.all([...new Set(repos.map((r) => r.toLowerCase()))].map(async (repo) => {
+    try {
+      const open: RawIssue[] = [];
+      for (let page = 1; page <= 5; page++) {
+        const got = await get(`/repos/${repo}/issues?state=open&labels=train&per_page=100&page=${page}`);
+        if (!Array.isArray(got)) throw new Error("not a list");
+        open.push(...(got as RawIssue[]).filter((i) => i && typeof i.number === "number" && !i.pull_request));
+        if (got.length < 100) break;
+        if (page === 5) throw new Error("too many to read");
+      }
+      const found = new Map<string, Found>(), need: Array<[string, number]> = [];
+      const inList = new Set(open.map((i) => i.number));
+      for (const i of open) {
+        for (const b of readBlockedBy(i.body ?? "") ?? []) if (!inList.has(b)) need.push([repo, b]);
+        for (const o of readOtherRepoBlockers(i.body ?? "")) need.push([o.repo, o.number]);
+      }
+      let looked = 0;
+      for (const [r, n] of need) {
+        const key = `${r}#${n}`;
+        if (found.has(key)) continue;
+        if (r !== repo && !repos.some((x) => x.toLowerCase() === r)) { found.set(key, "unread"); continue; } // not a repo Harbor reads
+        if (++looked > MAX_LOOKUPS) { found.set(key, "unread"); continue; }
+        try { found.set(key, (await get(`/repos/${r}/issues/${n}`)) as RawIssue); }
+        catch (e) { found.set(key, gone(e) ? null : "unread"); }
+      }
+      // An issue whose pull request is open has started and come back. If the pull requests can't be read, that is said beside the list.
+      let pulls: { number: number; body?: string | null; head?: { ref?: string } }[] = [];
+      try { const got = await get(`/repos/${repo}/pulls?state=open&per_page=100`); if (!Array.isArray(got)) throw new Error("not a list"); pulls = got; } catch { out.blind.push(repo); }
+      const r = waitingLines(repo, open, found, (n) => isPrivate(repo, n), (n) => pullFor(n, pulls) !== null);
+      out.rows.push(...r.rows); out.alerts.push(...r.alerts);
+    } catch { out.blind.push(repo); }
+  }));
+  out.rows.sort((a, b) => a.repo.localeCompare(b.repo) || a.number - b.number);
+  out.alerts.sort();
+  return out;
+}
+
+/** The answer to "@LLD Agent waiting": at most 14 lines. "Could not read" and "nothing waits" are different sentences. */
+export function waitingReply(r: WaitRead): string {
+  const short = (repo: string) => repo.split("/")[1] ?? repo;
+  const note = r.blind.length ? `Could not read ${r.blind.map(short).join(" and ")} on GitHub.` : "";
+  if (!r.rows.length) return r.blind.length ? `${note} So it is not known what is waiting there.` : "Nothing is waiting: every open train issue has started.";
+  const room = 14 - (note ? 1 : 0), many = r.rows.length > room, take = many ? room - 1 : room;
+  const lines = r.rows.slice(0, take).map((w) => `${short(w.repo)}#${w.number}${w.title ? ` ${w.title}` : ""}: ${w.line}`);
+  if (many) lines.push(`and ${r.rows.length - take} more.`);
+  if (note) lines.push(note);
+  return lines.join("\n");
+}
+
+/** Rings once per distinct set of problems, across two events at once and a restart. `ring` failing leaves it to try again. */
+export async function ringOnce(memo: { last?: string }, store: { get(k: string): Promise<unknown>; put(k: string, v: string): Promise<unknown> }, alerts: string[], ring: (body: string) => Promise<unknown>): Promise<boolean> {
+  const key = [...new Set(alerts)].sort().join("\n");
+  if (!key) { if (memo.last) { memo.last = undefined; await store.put("waiting:rung", "").catch(() => {}); } return false; } // cleared: the same trouble later rings again
+  if (memo.last === key) return false; // set before the first await: a second event at once sees it
+  const before = memo.last; memo.last = key;
+  try {
+    if ((await store.get("waiting:rung")) === key) return false;
+    await ring(key.split("\n").slice(0, 8).join("\n"));
+    await store.put("waiting:rung", key);
+    return true;
+  } catch (err) { memo.last = before; throw err; }
 }
 HARBOR_EOF
 
@@ -20911,7 +21495,7 @@ HARBOR_EOF
 cat > src/wake-on-change.ts <<'HARBOR_EOF'
 // Wake only when something changed (runway 193, part 1).
 // Pure code: no network, no model, no clock. The caller passes the time and stores the returned `next`.
-// Nothing in Harbor calls this yet.
+// Part 2 adds `watcher()`, which the night watch in src/intake.ts calls; the rest is unchanged.
 
 export const FAILED_LOOKS_BEFORE_ALERT = 3;
 const DAY_MS = 86_400_000;
@@ -21102,6 +21686,104 @@ export function week(log: readonly LogEntry[], now?: number): Week {
     if (e.look === "failed") w.failed++;
   }
   return w;
+}
+
+// ---- the night watch (runway 193, part 2) ------------------------------------------------------
+
+export const SAFETY_NET_MS = 6 * 3_600_000;
+/** No quiet hours and no daily cap: builds may run at night. */
+export const WATCH_RULES: Rules = { quietStart: 0, quietEnd: 0 };
+const KEY = { state: "nightwatch:state", start: "nightwatch:start", log: "nightwatch:log" } as const;
+
+/** What the dispatcher looks at: open train issues with labels, open pull requests with their head, the pause switch. No times, no counters. */
+export function dispatcherFingerprint(issues: unknown, pulls: unknown, paused: boolean, failed: readonly number[] = []): string {
+  if (!Array.isArray(issues) || !Array.isArray(pulls)) throw new TypeError("night watch: GitHub's list could not be read");
+  const label = (l: unknown) => typeof l === "string" ? l : (l as { name?: unknown } | null)?.name;
+  const rows = issues.map((i: any) => {
+    if (!i || typeof i.number !== "number") throw new TypeError("night watch: an issue could not be read");
+    const labels = (Array.isArray(i.labels) ? i.labels : []).map(label);
+    if (labels.some((n: unknown) => typeof n !== "string")) throw new TypeError("night watch: a label could not be read");
+    return { n: i.number, labels: (labels as string[]).slice().sort() };
+  }).sort((a, b) => a.n - b.n);
+  const prs = pulls.map((p: any) => {
+    if (!p || typeof p.number !== "number" || typeof p.head?.sha !== "string") throw new TypeError("night watch: a pull request could not be read");
+    return { n: p.number, head: p.head.sha as string };
+  }).sort((a, b) => a.n - b.n);
+  return fingerprint({ issues: rows, pulls: prs, paused, failed: failed.slice().sort((a, b) => a - b) });
+}
+/**
+ * Failed builds among these issues, one entry for each failure. A failed build changes no label: the builder only edits its
+ * comment, and the dispatcher then owes a retry (scripts/dispatch.mjs, the same words). Without this it would wait six hours.
+ */
+export function failedBuilds(comments: unknown, building: readonly number[]): number[] {
+  if (!Array.isArray(comments)) throw new TypeError("night watch: the comments could not be read");
+  return comments.flatMap((c: any) => {
+    const n = Number(/\/issues\/(\d+)$/.exec(String(c?.issue_url ?? ""))?.[1]);
+    return c?.user?.login === "claude[bot]" && /encountered an error/i.test(String(c?.body ?? "")) && building.includes(n) ? [n] : [];
+  });
+}
+/** While Grok or Gemini holds a build, the dispatcher may owe a move to Claude by the clock alone: look every hour then. */
+export const HANDED_OUT_NET_MS = 3_600_000;
+
+export interface WatchIO {
+  get(key: string): Promise<unknown>;
+  put(key: string, value: unknown): Promise<void>;
+  /** Reads GitHub. Throws when it could not; `waiting` is true when a `ready` or `building` issue is open. */
+  look(): Promise<{ fingerprint: string; waiting: boolean; handedOut?: boolean }>;
+  start(): Promise<void>;
+  alert(title: string, body: string): Promise<void>;
+}
+export interface WatchResult { outcome: string; started: boolean; startFailed: boolean }
+interface WatchLog extends LogEntry { started: boolean; waiting: boolean | null }
+
+/** Starts that were saved: a look that found work waiting and did not start the dispatcher (before, every such look started it). */
+export function savedStarts(log: unknown, now: number): { saved: number; looks: number } | "unreadable" | "none" {
+  if (log === undefined || log === null) return "none";
+  if (!Array.isArray(log)) return "unreadable";
+  const w = week(log as LogEntry[], now);
+  if (w.unreadable) return "unreadable";
+  const inWeek = (log as WatchLog[]).filter((e) => e.at > now - WEEK_MS && e.at <= now);
+  return { saved: inWeek.filter((e) => e.waiting === true && !e.started && e.look === "ok").length, looks: w.looks };
+}
+
+/** One watcher per Durable Object: a second watch that starts while one is running does nothing, so the dispatcher starts once. */
+export function watcher(): (io: WatchIO, now: number) => Promise<WatchResult> {
+  let busy = false;
+  return async (io, now) => {
+    if (busy) return { outcome: "another watch is running", started: false, startFailed: false };
+    busy = true;
+    try { return await watchOnce(io, now); } finally { busy = false; }
+  };
+}
+
+async function watchOnce(io: WatchIO, now: number): Promise<WatchResult> {
+  let saved: unknown = null, unreadable = false;
+  try { saved = (await io.get(KEY.state)) ?? null; readState(saved); } catch { unreadable = true; saved = null; } // unreadable: start anyway, then begin again
+  const prevWoken = unreadable ? null : (saved as WakeState | null)?.woken ?? null;
+  let look: Look = { ok: false }, waiting: boolean | null = null, netMs = SAFETY_NET_MS;
+  try { const l = await io.look(); look = { ok: true, fingerprint: l.fingerprint }; waiting = l.waiting; if (l.handedOut) netMs = HANDED_OUT_NET_MS; } catch { /* a failed look is not "no change" */ }
+  const d = decide(saved as WakeState | null, look, now, WATCH_RULES);
+  let lastStart: unknown; try { lastStart = await io.get(KEY.start); } catch { lastStart = undefined; }
+  const net = typeof lastStart !== "number" || !Number.isFinite(lastStart) || lastStart > now || now - lastStart >= netMs;
+  const base = d.action === "wake" ? (waiting ? "changed" : "changed, nothing waiting") : d.action === "alert" ? "three looks failed" : unreadable ? "saved state unreadable" : net ? "six hours" : d.reason;
+  const go = d.action === "alert" || unreadable || (look.ok ? (d.action === "wake" || net) && waiting === true : net);
+  if (d.action === "alert") await io.alert("Night watch could not read GitHub", "Three looks in a row failed, so Harbor started the sprint dispatcher anyway. It will not say this again until a look works.").catch(() => {});
+  let started = false, startFailed = false, outcome = go ? "started the dispatcher" : look.ok ? "nothing new" : "could not look";
+  let next = d.next;
+  if (go) {
+    try { await io.start(); started = true; await io.put(KEY.start, now); outcome = "started the dispatcher"; console.log(JSON.stringify({ msg: "night watch started the dispatcher", why: base })); }
+    catch (err) {
+      startFailed = true; outcome = `failed: ${String(err).slice(0, 120)}`;
+      next = { ...d.next, woken: prevWoken ?? d.next.woken }; // the change is still owed a start
+    }
+  } else if (look.ok) outcome = waiting ? `nothing new (${d.reason})` : "nothing waiting";
+  try { await io.put(KEY.state, next); } catch { /* the next look starts again, which is the safe direction */ }
+  try {
+    const old = await io.get(KEY.log), prior = Array.isArray(old) ? (old as WatchLog[]).filter((e) => e && e.at > now - WEEK_MS) : [];
+    if (old !== undefined && old !== null && !Array.isArray(old)) throw new TypeError("log unreadable"); // kept for a person; the status line says so
+    await io.put(KEY.log, [...prior, { at: now, action: d.action, look: d.look, started, waiting } satisfies WatchLog]);
+  } catch { /* the record must never stop the watch */ }
+  return { outcome, started, startFailed };
 }
 HARBOR_EOF
 
