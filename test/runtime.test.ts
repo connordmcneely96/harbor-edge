@@ -125,3 +125,28 @@ export default { async test() {
   assert.match(reviewBrief(orderFrom("**Goal:** g"), [{ filename: "src/a.ts", patch: "+x" }]), /Goal: g/);
   assert.equal(plainWords("_a_ @b"), "a b");
 } };`));
+
+test("the silence watch stores its state and reads Harbor's own tables in a real Durable Object", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { silenceWatch, silenceLine } from "./src/silence.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.st = state.storage; this.sql = state.storage.sql; }
+  async run() {
+    const now = Date.UTC(2026, 11, 31, 12), day = 86400000, alerts = [];
+    this.sql.exec("CREATE TABLE IF NOT EXISTS deliveries (id TEXT PRIMARY KEY, at INTEGER)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS health (at INTEGER, version TEXT, status INTEGER, ms INTEGER)");
+    this.sql.exec("INSERT INTO deliveries (id, at) VALUES ('a', ?)", now - 3 * day);
+    for (let i = 0; i < 6; i++) this.sql.exec("INSERT INTO health (at, version, status, ms) VALUES (?, 'v', 503, 5)", now - i * 1000);
+    await this.st.put("silence:since", now - 30 * day);
+    await this.st.put("lastRun", { at: new Date(now - day).toISOString(), ms: 1, log: [] });
+    const io = () => ({ id: "x", get: (k) => this.st.get(k), put: async (k, v) => void (v === undefined ? await this.st.delete(k) : await this.st.put(k, v)), paused: async () => false,
+      lastHook: () => { const n = this.sql.exec("SELECT MAX(at) AS at FROM deliveries").toArray()[0]?.at; return n == null ? null : Number(n); },
+      errorRows: (since) => this.sql.exec("SELECT at, status FROM health WHERE status >= 500 AND at >= ?", since).toArray().map((r) => ({ at: Number(r.at), status: Number(r.status) })),
+      deployedAt: () => null, alert: async (a) => void alerts.push(a.title) });
+    const [a, b] = await Promise.all([silenceWatch(io(), now), silenceWatch(io(), now)]);
+    assert.deepEqual([a.ran, b.ran].sort(), [false, true]);
+    await silenceWatch(io(), now + 60000); // a later watch over the same stored state
+    assert.deepEqual(alerts.sort(), ["GitHub webhook is late", "Harbor is failing requests"]);
+    assert.match(silenceLine(await this.st.get("silence:last")), /late: GitHub webhook; not seen yet: morning standup, Sunday numbers/);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
