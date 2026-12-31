@@ -65,3 +65,44 @@ export function stallAlert(i: StallIssue, now: number) {
 export function needsHumanAlert(i: StallIssue) {
   return { level: "high" as const, title: `Needs a person: #${i.number}`, body: `${oneLine(i.title)} left the queue. The reason is on the issue. Remove needs-human and add ready to try again.`, url: i.url };
 }
+
+// ---- runway 144, part 2: a hung build (decisions only; the tracker in src/dispatch-id.ts makes the calls) ----
+
+/** Silence this long is "slow" (no alert). Hung needs the same silence as the stall alert, so one build rings once. */
+export const SLOW_MS = 60 * 60 * 1000;
+
+/** The silence limits for one engine: the same ones the stall alert uses. */
+export function hungRules(engine: string): { slowMs: number; hungMs: number } {
+  return { slowMs: SLOW_MS, hungMs: /^(grok|gemini)$/i.test(engine) ? STALL_SLOW_MS : STALL_MS };
+}
+
+const OPEN_RUN = new Set(["queued", "in_progress", "waiting", "pending", "requested"]);
+
+/**
+ * Is a builder run open for this issue? `runs` are the queued and in-progress runs of the repo, or null when GitHub
+ * could not be read ("unreadable", never "none"). A run waiting in line is open. A run that names another issue is
+ * ignored; a run that names none might be this one, so it counts as open (a missed hung build is better than a false one).
+ */
+export function lookFor(runs: unknown, issue: number): "open" | "none" | "unreadable" {
+  if (!Array.isArray(runs)) return "unreadable";
+  for (const r of runs as Array<Record<string, any>>) {
+    if (!r || typeof r !== "object" || !OPEN_RUN.has(String(r.status))) continue;
+    if (!/claude/i.test(`${r.name ?? ""} ${r.path ?? ""}`)) continue;
+    const other = String(r.head_branch ?? "").match(/issue-(\d+)/);
+    if (other && Number(other[1]) !== issue) continue;
+    return "open";
+  }
+  return "none";
+}
+
+/** The one alert for a hung build: the link, what was last heard, and whether another start is allowed. Private builds show no title. */
+export function hungAlert(i: { number: number; title: string; url: string; heard: string | null; hours: number; retry: boolean; private?: boolean }) {
+  const heard = !i.heard ? "Nothing was heard from it." : i.private ? "It did answer earlier." : `Last heard: "${oneLine(i.heard).slice(0, 120)}".`;
+  const what = i.private ? "A private build" : oneLine(i.title);
+  return {
+    level: "high" as const,
+    title: `Build hung for ${Math.max(1, i.hours)}h: #${i.number}`,
+    body: `${what} has no open run and no news. ${heard} ${i.retry ? "One more start is allowed: comment @claude on the issue." : "No further start is allowed."}`,
+    ...(i.private ? {} : { url: i.url }),
+  };
+}

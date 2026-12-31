@@ -378,3 +378,23 @@ export default { async test() {
   assert.ok(!JSON.stringify(data.get(LOG_KEY)).includes("sk-ant"));
   assert.match(await hookLine(store, T), /5 stops this week \\(secret-in-call ×5\\)/);
 } };`));
+
+// runway 144, part 2: the start records are kept and read in Cloudflare's own runtime; a failing store never throws into the caller.
+test("start records are kept, settled and rung once in Cloudflare's own runtime", () => inWorkerd(`import assert from "node:assert/strict";
+import { Tracker, BOOK_KEY } from "./src/dispatch-id.ts";
+export default { async test() {
+  const data = new Map(), alerts = []; let now = Date.parse("2026-12-31T00:00:00Z");
+  const store = { get: async (k) => data.get(k), put: async (k, v) => { data.set(k, structuredClone(v)); } };
+  const none = { workflow_runs: [] };
+  const io = { store, now: () => now, random: () => Math.random(), paused: async () => false, isPrivate: () => false, filed: async () => null,
+    gh: async (m, p) => /runs\\?status/.test(p) ? none : /comments|pulls/.test(p) ? [] : { state: "open", updated_at: "2026-12-31T00:00:00Z" },
+    alert: async (a) => { alerts.push(a); }, say: async () => {} };
+  const t = new Tracker(io);
+  const ids = await Promise.all([t.save("build:o/r:i1", "claude", { repo: "o/r", title: "T" }), t.save("build:o/r:i1", "claude", { repo: "o/r", title: "T" })]);
+  assert.equal(ids[0], ids[1]);
+  await t.sent(ids[0], 7, "https://github.com/o/r/issues/7");
+  now += 4 * 3600_000; await t.sweep(); await t.sweep();
+  assert.equal(alerts.length, 1); assert.equal(data.get(BOOK_KEY).records[0].state, "lost");
+  const broken = new Tracker({ ...io, store: { get: async () => { throw new Error("down"); }, put: async () => { throw new Error("down"); } } });
+  assert.equal(await broken.save("x", "claude", { repo: "o/r", title: "T" }), null); await broken.sweep(); await broken.hook("issues", "o/r", { action: "closed", issue: { number: 7 } });
+} };`));
