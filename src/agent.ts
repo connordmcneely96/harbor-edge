@@ -45,6 +45,7 @@ import { intakeOf } from "./tenant";
 import { parseComplaints } from "./complaint-read";
 import { guarded, isBreakerOpen, mcpName, modelName } from "./breaker-use";
 import { parseSpaceCommand, type SpaceCmd } from "./space-context";
+import { nightCheckIntent } from "./night-audit";
 
 const INSTANCE = "harbor-primary";
 const THREAD_WINDOW = 40;
@@ -587,6 +588,7 @@ export class AgentBrain extends DurableObject<Env> {
       }
       const dv = deliveryCommand(inv.trigger.body, selfName);
       if (dv) return void (await say(await intake.delivery({ kind: "ask", ask: dv, spaceId }).catch(() => "Could not read that. That is not the same as nothing found.")));
+      if (nightCheckIntent(withoutSelf(inv.trigger.body, selfName))) return void (await say(await intake.nightText("page"))); // runway 141
       const rc = repoCommand(inv.trigger.body, selfName);
       if (rc) {
         await this.loadNames();

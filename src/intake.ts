@@ -61,6 +61,7 @@ import { encodeRunModel } from "./run-model";
 import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } from "./trace";
 import { admit, effortUsd, riskOf, riskText, waitingLine, type RiskNote, type WaitKind } from "./admission";
 import { ensurePullCounts, readPullCounts, recordMainMerges, recordPullList, recordPullWebhook, readPullGaps, renderStandup, savePullGaps } from "./pull-counts";
+import { nightPage, nightStandup } from "./night-audit";
 import { buildStandup, centralDateLabel, centralDay, centralHour, inClaimOrder, type StandupCard, type StandupIssue, type StandupPull } from "./standup";
 import { drain, enqueue, enqueueMerge, ensureInbox, openCount, prune, step, timerKey, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
@@ -4181,6 +4182,7 @@ export class IntakeBrain extends DurableObject<Env> {
     if (!result.empty && prev?.fingerprint && prev.fingerprint === result.fingerprint)
       text = "🧭 **Morning standup — " + label + "**: nothing changed since yesterday." + (result.waiting ? " Still waiting for Connor: " + result.waiting + " · [board](" + this.webUrl().replace(/\/$/, "") + "/harbor/)" : "");
 
+    text += "\n" + (await this.nightText("standup", now).catch(() => "🌙 Night check: could not read the night's record.")); // runway 141: never stops the standup
     // Claim the day before posting: two runs at once, or a restart after the post, never post a second.
     let claimed = false;
     await inClaimOrder(() => this.ctx.blockConcurrencyWhile(async () => {
@@ -7017,6 +7019,18 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       try { tries = sql.exec("SELECT repo, issue, agent, at, outcome FROM attempts WHERE at >= ?", now - 7 * 86_400_000).toArray().filter((t) => !privateTask(sql, String(t.repo), Number(t.issue))).map((t) => ({ agent: String(t.agent), at: Number(t.at), outcome: String(t.outcome) })); } catch { tries = null; }
       return (short ? agentTimeLine : agentTimeText)(agentTime({ runs, tries, known: [...new Set(AGENT_RECORDS.map((r) => r.engine)), "antigravity"], now }));
     } catch { return "Could not read Harbor's record of runs and tries. That is not the same as none."; }
+  }
+
+  /** Runway 141: the night check from Harbor's own tables. Never throws; private work is never named. */
+  async nightText(mode: "standup" | "page", now = Date.now()): Promise<string> {
+    try {
+      const sql = this.ctx.storage.sql, keys = new Set<string>();
+      for (const r of sql.exec("SELECT issue, issue_repo, target_repo FROM items WHERE origin_space IS NOT NULL AND issue IS NOT NULL").toArray()) keys.add(`${r.issue_repo ?? r.target_repo ?? this.repo()}#${r.issue}`.toLowerCase());
+      const spaces = await this.harbor("GET", "/v1/spaces").then((x) => (x as { spaces?: { id: string; name: string; kind: string }[] }).spaces ?? null, () => null);
+      const shared = new Set((spaces ?? []).filter((x) => x.kind !== "direct" && !this.privateSpaceNames().includes(squash(x.name))).map((x) => x.id));
+      for (const r of sql.exec("SELECT repo, issue, space_id FROM hub WHERE issue IS NOT NULL").toArray()) if (!shared.has(String(r.space_id))) keys.add(`${r.repo}#${r.issue}`.toLowerCase());
+      return (mode === "page" ? nightPage : nightStandup)(sql, now, spaces ? keys : null); // Spaces unreadable: nothing is named
+    } catch { return mode === "page" ? "Could not read the night's record.\n" : "🌙 Night check: could not read the night's record."; }
   }
 }
 const receiptBusy = new Set<string>();
