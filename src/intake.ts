@@ -116,6 +116,7 @@ import { answeredText, fixComment, strayed, lookFirst, notesProblem, type FixNot
 import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
 import { silenceLine, silenceWatch } from "./silence";
 import { tideReport, type Fact, type TideReport } from "./tide";
+import { readTeam, recordLine, recordNight, type RecordIO } from "./room-record";
 import { ensureHealth, KEEP_MS as HEALTH_KEEP_MS, lookDue, ROLLBACK_PATH, ROWS_MAX, verdict, type Hit } from "./health";
 import { logFor, noteOf, recordPullFiles, recordRun } from "./work-log";
 import { pullReceiptText, receiptDue } from "./receipt";
@@ -3436,6 +3437,7 @@ export class IntakeBrain extends DurableObject<Env> {
       await this.hubLine(),
       await this.wakeLine(),
       await this.roomLine(),
+      recordLine(await this.ctx.storage.get("roomrec:last").catch(() => "unreadable"), this.env),
       await this.approvedSprintsLine(),
       autopilotStatusLine(
         (await this.ctx.storage.get<PlanningRound>("autopilot:round")) ?? null,
@@ -4322,6 +4324,7 @@ export class IntakeBrain extends DurableObject<Env> {
    */
   async watch(): Promise<void> {
     await this.silenceCheck().catch(() => {}); // runway 185: it never stops the rest of the watch
+    await recordNight(this.roomRecordIO(), Date.now()).catch(() => {}); // runway 68: the nightly copy; never throws, never stops the watch
     if (!this.env.INTAKE_GH_TOKEN || (await this.paused())) return;
     for (const u of unsettled(this.ctx.storage.sql).filter((x) => !x.told)) { // 39: said once, by a person settled
       this.ctx.storage.sql.exec("UPDATE effects SET told = 1 WHERE key = ?", u.key);
@@ -6502,6 +6505,12 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   }
   private async hearAskReply(r: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string }): Promise<void> {
     try { await hearAskReply(this.ctx.storage.sql, r, this.askPorts(), Date.now()); } catch { /* a reply is never stopped by this */ }
+  }
+  /** Runway 68: what the nightly copy of #team (src/room-record.ts) needs from Harbor. */
+  private roomRecordIO(): RecordIO {
+    const st = this.ctx.storage;
+    return { id: "room-record", env: this.env, get: (k) => st.get(k), put: async (k, v) => void (await st.put(k, v)), list: (p) => st.list({ prefix: p }),
+      read: async () => readTeam((p) => this.harbor("GET", p), await this.digestSpace(), (n) => this.privateSpaceNames().includes(squash(n))), alert: (a) => this.alert(a) };
   }
   /** Runway 205, part 2: an agent's progress note or review form in a thread (src/progress-note.ts). Keeps it; never replies; never throws. */
   private async hearProgress(r: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string; createdAt?: number }): Promise<void> {
