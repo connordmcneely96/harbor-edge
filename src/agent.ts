@@ -36,6 +36,7 @@ import type { IntakeBrain } from "./intake";
 import { callTool, checkPlan, listGated, mcpIntent, mcpServers, tokenVar, type McpServer, toolErrorWords } from "./mcp";
 import { LISTING_START, approveTool, checkTool, gateFor, gateStates, gateStatus, switchTool, toolGateIntent, turnOff, type SwitchAnswer, type SwitchRequest } from "./tool-gate";
 import { renderSkill, renderSkills, skillsIntent } from "./skills";
+import { deadLetterCommand } from "./dead-letter";
 import { quizCommand } from "./knowledge-quiz";
 import { appSend, orbitMcpUrl, type AppsEnv, missingFor } from "./apps";
 import { intakeOf } from "./tenant";
@@ -505,6 +506,9 @@ export class AgentBrain extends DurableObject<Env> {
       // Runway 23, part 2: the foreman's plans. Before the rest: a plan's words may say "build" or "approve", and those are never orders.
       const fm = action === "chat" ? foremanCommand(inv.trigger.body, selfName) : null;
       if (fm) { await this.loadNames(); return void (await say(await intake.foremanCommand(fm, spaceId, threadRootId, { id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "someone", agent: this.agents.has(inv.trigger.authorId) }))); }
+      // Runway 192, part 2: "set aside", "try again <n>", "drop <n>". Before the rest: "drop 12" is not a card's tracker ID.
+      const dl = action === "chat" ? deadLetterCommand(inv.trigger.body, selfName) : null;
+      if (dl) { await this.loadNames(); return void (await say(await intake.deadLetters(dl, !this.agents.has(inv.trigger.authorId)).catch(() => "Could not read the set-aside list. That is not the same as nothing set aside."))); }
       // People decide. An agent can mention this agent too (Grok and Gemini, 22 Dec), so its words never approve or start anything.
       if (decides(action, inv.trigger.body, selfName)) {
         await this.loadNames();

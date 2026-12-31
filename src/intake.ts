@@ -114,6 +114,7 @@ import { askItems, bridgeView, cardItems, collect, holdItems, merge as mergeQueu
 import { HOLD_BUTTONS, decideByVote, gateOutside, getHold, listHolds, heldNotice, holdStatusLine, noAdmins } from "./hold";
 import { heldLineToday, heldMailLine, mailRef, markRead as markMailRead, pendingCards, processMail, rulesFrom as mailRules, type Mail } from "./mail-gate";
 import { saveAndCheck, sameMeaning, sayResult } from "./read-back";
+import { dropOne, ensureResends, keep, keepFailed, listSetAside, noticeTick, sendOne, tick as resendTick, tryAgain, watchSend, type Place, type Seen } from "./dead-letter";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet, ROUNDUP_HOUR, roundup } from "./later";
 import { costsOf, qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
 import { KEY_FIX, ensureOutbox, keyRefused, logWrite, once, outboxLine, outcomeOf, unsettled } from "./outbox";
@@ -3598,12 +3599,13 @@ export class IntakeBrain extends DurableObject<Env> {
   }
 
   /** Send a phone alert (630T). Never throws; the caller has already posted in Rowboat. */
-  private async alert(a: Alert): Promise<string[]> {
+  private async alert(a: Alert, opts: { private?: boolean; isNotice?: boolean } = {}): Promise<string[]> {
     if (a.fyi) { // 109: news, not a question
       await this.ctx.storage.put("roundup", [...((await this.ctx.storage.get<Held[]>("roundup")) ?? []), { title: a.title.slice(0, 120), body: "" }].slice(-HELD_MAX));
       return ["kept for the evening round-up"];
     }
-    const sent = await notify(this.env, a);
+    const seen: Seen[] = [], sent = await notify(this.env, a, watchSend(seen));
+    this.keepFailed(a, seen, opts); // 192: a place that said no is tried again later; never throws
     const pushed = await this.pushAll(a).catch(() => null); // Harbor's own alerts (300) go beside the channels
     if (pushed) sent.push(pushed);
     if (sent.some((s) => s.includes("failed"))) console.error(JSON.stringify({ msg: "alert failed", sent }));
@@ -3742,6 +3744,7 @@ export class IntakeBrain extends DurableObject<Env> {
       if (!waiting.has(id)) this.ctx.storage.sql.exec("DELETE FROM snoozes WHERE member = ? AND item = ?", m, id); // decided meanwhile
       else if (Number(r.until) <= now && !Number(r.told)) { this.ctx.storage.sql.exec("UPDATE snoozes SET told = 1 WHERE member = ? AND item = ?", m, id); due.set(m, [...(due.get(m) ?? []), waiting.get(id)!]); }
     }
+    await this.resendRound(now); // runway 192, part 2: failed alerts and posts; never throws
     await this.deliverFollowups(now); // runway 105: dated follow-ups
     await askSweep(this.askHost()); // runway 21, part 2: never throws
     await this.foremanTick(now); // runway 23: typed jobs; never throws
@@ -4185,9 +4188,37 @@ export class IntakeBrain extends DurableObject<Env> {
   }
 
   private async say(spaceId: string, rootId: string, body: string): Promise<void> {
-    await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: rootId, body, actingMode: "direct" }).catch((err) =>
-      console.error(JSON.stringify({ msg: "post to thread failed", error: String(err).slice(0, 200) })),
-    );
+    await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: rootId, body, actingMode: "direct" }).catch((err) => {
+      console.error(JSON.stringify({ msg: "post to thread failed", error: String(err).slice(0, 200) }));
+      const r = this.resends(); // 192: tried again later; its words are never listed (private threads look like any other)
+      if (r) try { keep(r, { key: `post:${crypto.randomUUID()}`, place: "post", kind: "post", payload: JSON.stringify({ spaceId, rootId, body }), meant: "a post in a thread", dest: "Rowboat", private: true }, err, Date.now(), Math.random()); } catch { /* a failed note about a failed post must not stop the post's caller */ }
+    });
+  }
+
+  // ── a failed alert or post is tried again, then set aside (runway 192, part 2) ─────────────────────────────────────
+  /** The table is made on first use, so a table that can't be made never stops an alert or a post. Null = not usable. */
+  private resends() {
+    try { const sql = this.ctx.storage.sql; ensureResends(sql); return sql; } catch (err) { console.error(JSON.stringify({ msg: "resend table failed", error: String(err).slice(0, 120) })); return null; }
+  }
+  private keepFailed(a: Alert, seen: Seen[], opts: { private?: boolean; isNotice?: boolean }): void {
+    try { const r = this.resends(); if (r) keepFailed(r, crypto.randomUUID(), a, seen, Date.now(), Math.random(), opts); } catch (err) { console.error(JSON.stringify({ msg: "keeping a failed alert failed", error: String(err).slice(0, 120) })); }
+  }
+  /** Every five minutes (dueTick): send what is due, then at most one notice a day. Never throws. */
+  private async resendRound(now: number): Promise<void> {
+    const r = this.resends(); if (!r) return;
+    await resendTick(r, now, Math.random(), { send: async (row, payload) => {
+      if (row.kind === "post") { const p = JSON.parse(payload) as { spaceId: string; rootId: string; body: string }; await this.harbor("POST", `/v1/spaces/${p.spaceId}/messages`, { threadRoot: p.rootId, body: p.body, actingMode: "direct" }); }
+      else await sendOne(this.env, row.place as Place, JSON.parse(payload) as Alert);
+    } }).catch((err) => console.error(JSON.stringify({ msg: "resend round failed", error: String(err).slice(0, 120) })));
+    await noticeTick(r, now, async (text) => void (await this.alert({ level: "high", title: "Harbor could not send some things", body: text, url: this.webUrl() }, { isNotice: true }))).catch((err) => console.error(JSON.stringify({ msg: "resend notice failed", error: String(err).slice(0, 120) })));
+  }
+  /** `@LLD Agent set aside` / `try again <id>` / `drop <id>`. Only a person changes anything. */
+  async deadLetters(c: { op: "list" } | { op: "again" | "drop"; id: number | null }, person: boolean): Promise<string> {
+    const r = this.resends(), now = Date.now();
+    if (!r) return "Could not read the set-aside list. That is not the same as nothing set aside.";
+    if (c.op === "list") return listSetAside(r, now);
+    if (!person) return "Only a person can do that.";
+    return c.id === null ? "Say which one: `try again <id>` or `drop <id>`." : c.op === "again" ? tryAgain(r, c.id, now) : dropOne(r, c.id, now);
   }
 
   /** Runway 40: a backup run ended. It counts as a success only when the copy was restored, compared and stored. */
