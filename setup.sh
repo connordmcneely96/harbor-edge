@@ -29918,7 +29918,7 @@ export async function openConnection(store: ScopeStore, who: { id: string; admin
   const ok = await change(store, cmd.server, (cur) => [...cur.filter((e) => e.conn.id !== conn.id), { conn, spaceName: sp.name, priv }]);
   if (!ok) return `The record for ${nice(cmd.server)} could not be read or saved, so nothing was opened.`;
   const label = priv && sharedScreen ? "a private Space" : nice(sp.name);
-  return `🔓 **${nice(cmd.server)}** may ${cmd.action === "write" ? "read and change" : "read"} **${label}** ${cmd.untilCut ? "until you cut it" : dur({ conn, spaceName: sp.name, priv })}. Cut it any time with \`@LLD Agent cut ${nice(cmd.server)}\`.`;
+  return `🔓 **${nice(cmd.server)}** may ${cmd.action === "write" ? "read and change" : "read"} **${label}** ${cmd.untilCut ? "until you cut it" : dur({ conn, spaceName: sp.name, priv })}. Every Space that is not opened is closed for it now, shared ones too. Cut it any time with \`@LLD Agent cut ${nice(cmd.server)}\`.`;
 }
 
 /** Cut every connection of a server at once. A server with nothing on record says so (not the same as "could not read"). */
