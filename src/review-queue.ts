@@ -29,6 +29,10 @@ export interface RawQueueItem {
   createdAt?: number | null;
   private?: boolean;
   owner?: string;
+  /** Where a tap goes (the screen that opens today). A path or an https address; anything else is dropped. */
+  link?: string | null;
+  /** Why an agent could not settle it. One of WHY_PERSON; anything else is worked out from the kind. */
+  whyPerson?: string;
 }
 
 export interface QueueSource {
@@ -54,12 +58,19 @@ export interface QueueItem {
   sources: string[];
   private: boolean;
   owner: string | null;
+  link: string | null;
+  why: WhyPerson;
 }
+
+export const WHY_PERSON = ["money", "access", "deploy or settings", "live data", "sending something out", "a choice about the product"] as const;
+export type WhyPerson = (typeof WHY_PERSON)[number];
 
 export interface ReviewQueue {
   status: "ok" | "nothing found" | "could not read";
   items: QueueItem[];
   unreadableSources: string[];
+  /** Sources that never recorded anything. Not the same as "could not read" and not the same as "nothing found". */
+  notOnRecord: string[];
   skippedPrivateCount: number;
   now: number;
 }
@@ -127,6 +138,30 @@ function priorityRank(item: QueueItem): number {
   return 3;
 }
 
+/** A tap goes to a path in this app or an https address. Anything else (javascript:, data:, a bare word) is no link. */
+function linkOf(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  const s = v.trim();
+  return /^https:\/\/[^\s<>"']{1,300}$/.test(s) || /^\/[^\s<>"'/][^\s<>"']{0,299}$/.test(s) ? s : null;
+}
+
+/** Why an agent could not settle this, in a few words. A stated reason wins; else the kind decides; else the words of the line. */
+function whyOf(kind: QueueItemKind, stated: unknown, text: string): WhyPerson {
+  if (typeof stated === "string" && (WHY_PERSON as readonly string[]).includes(stated)) return stated as WhyPerson;
+  if (kind === "pull request") return "deploy or settings";
+  if (kind === "held message") return "sending something out";
+  if (kind === "expired sign-in") return "access";
+  if (kind === "question") {
+    const t = text.toLowerCase();
+    if (/\b(pay|paid|money|cost|price|budget|invoice|refund)\b/.test(t)) return "money";
+    if (/\b(token|key|password|login|log in|sign in|access|permission)\b/.test(t)) return "access";
+    if (/\b(deploy|setting|settings|config|secret|workflow)\b/.test(t)) return "deploy or settings";
+    if (/\b(live|production|prod|real data|database)\b/.test(t)) return "live data";
+    if (/\b(send|email|post|publish|announce|tweet)\b/.test(t)) return "sending something out";
+  }
+  return "a choice about the product";
+}
+
 function canView(item: RawQueueItem, viewer: string | null): boolean {
   if (item.private !== true) return true;
   if (!viewer) return false;
@@ -141,13 +176,14 @@ function canView(item: RawQueueItem, viewer: string | null): boolean {
  */
 export function merge(sources: unknown, now: number, viewer?: string | null): ReviewQueue {
   if (!Array.isArray(sources) || typeof now !== "number" || !Number.isFinite(now)) {
-    return { status: "could not read", items: [], unreadableSources: [], skippedPrivateCount: 0, now: 0 };
+    return { status: "could not read", items: [], unreadableSources: [], notOnRecord: [], skippedPrivateCount: 0, now: 0 };
   }
   if (sources.length === 0) {
-    return { status: "nothing found", items: [], unreadableSources: [], skippedPrivateCount: 0, now };
+    return { status: "nothing found", items: [], unreadableSources: [], notOnRecord: [], skippedPrivateCount: 0, now };
   }
   const viewerClean = cleanText(viewer ?? "", 100) || null;
   const unreadableSources: string[] = [];
+  const notOnRecord: string[] = [];
   const byKey = new Map<string, QueueItem>();
   let skippedPrivateCount = 0;
 
@@ -159,6 +195,11 @@ export function merge(sources: unknown, now: number, viewer?: string | null): Re
     const src = rawSource as QueueSource;
     const srcName = cleanText(src.name, 80) || "unnamed source";
     if (src.status === "nothing found" && !src.error && src.items === undefined) continue;
+    // Fault in part 1: "not on record" fell through to "could not read". They are different answers.
+    if (src.status === "not on record" && !src.error && src.items === undefined) {
+      notOnRecord.push(srcName);
+      continue;
+    }
     if (src.status === "could not read" || src.error || !Array.isArray(src.items)) {
       unreadableSources.push(srcName);
       continue;
@@ -186,6 +227,7 @@ export function merge(sources: unknown, now: number, viewer?: string | null): Re
         if (typeof item.createdAt === "number" && Number.isFinite(item.createdAt)) {
           existing.createdAt = existing.createdAt === null ? item.createdAt : Math.min(existing.createdAt, item.createdAt);
         }
+        if (!existing.link) existing.link = linkOf(item.link);
         if (existing.yesDoes === "not on record") existing.yesDoes = cleanText(item.yesDoes, 160) || "not on record";
         if (existing.howToUndo === "not on record") existing.howToUndo = cleanText(item.howToUndo, 160) || "not on record";
         const may = namesOf(item.whoMayDecide);
@@ -229,6 +271,8 @@ export function merge(sources: unknown, now: number, viewer?: string | null): Re
         sources: [srcName],
         private: item.private === true,
         owner: item.private === true ? cleanText(item.owner, 80) || null : null,
+        link: linkOf(item.link),
+        why: whyOf(kind, item.whyPerson, `${item.what ?? item.title ?? ""}`),
       };
       byKey.set(key, normalized);
     }
@@ -251,6 +295,7 @@ export function merge(sources: unknown, now: number, viewer?: string | null): Re
     status: items.length > 0 ? "ok" : unreadableSources.length > 0 ? "could not read" : "nothing found",
     items,
     unreadableSources: [...new Set(unreadableSources)].sort(),
+    notOnRecord: [...new Set(notOnRecord)].sort(),
     skippedPrivateCount,
     now,
   };
@@ -299,24 +344,138 @@ export function clear(
   };
 }
 
+/** How many wait, and whether that is a floor: with an unreadable source the true number can only be higher. */
+export function countOf(list: ReviewQueue | null | undefined): { n: number; atLeast: boolean } | null {
+  if (!list || !Array.isArray(list.items)) return null; // could not read: never 0
+  return { n: list.items.length, atLeast: list.unreadableSources.length > 0 };
+}
+export function countWord(list: ReviewQueue | null | undefined): string {
+  const c = countOf(list);
+  return c ? `${c.atLeast ? "at least " : ""}${c.n}` : "could not read";
+}
+
+/** What one person put off stays out until it is due: `later` maps an item's id to the time it comes back. */
+export function applyLater(list: ReviewQueue, later: unknown, now: number): ReviewQueue {
+  if (!list || !Array.isArray(list.items) || !later || typeof later !== "object" || !Number.isFinite(now)) return list;
+  const map = later as Record<string, unknown>;
+  const off = (id: string) => Object.prototype.hasOwnProperty.call(map, id) && typeof map[id] === "number" && (map[id] as number) > now;
+  const items = list.items.filter((i) => !off(i.id));
+  return items.length === list.items.length ? list : { ...list, items, status: items.length ? "ok" : list.unreadableSources.length ? "could not read" : "nothing found" };
+}
+
+type Reader = () => unknown[] | null | undefined | Promise<unknown[] | null | undefined>;
+/**
+ * Run each reader on its own. A throw is "could not read" for that source only; null/undefined is "not on record";
+ * an empty array is "nothing found". One failing reader never stops the others, and nothing here throws.
+ */
+export async function collect(readers: Record<string, Reader>): Promise<QueueSource[]> {
+  const out: QueueSource[] = [];
+  for (const [name, read] of Object.entries(readers ?? {})) {
+    try {
+      const got = await read();
+      if (got === null || got === undefined) out.push({ name, status: "not on record" });
+      else if (!Array.isArray(got)) out.push({ name, status: "could not read", error: "not a list" });
+      else out.push({ name, status: got.length ? "ok" : "nothing found", items: got });
+    } catch (e) {
+      out.push({ name, status: "could not read", error: cleanText(e instanceof Error ? e.message : String(e), 80) || "error" });
+    }
+  }
+  return out;
+}
+
+const waited = (since: unknown) => (typeof since === "number" && Number.isFinite(since) && since > 0 ? since : null);
+/** Cards and specs Harbor already has (the Bridge's Decide rows). Private ones carry no owner, so no one else sees them. */
+export function cardItems(rows: unknown, isPrivate: (r: Record<string, unknown>) => boolean = () => false): RawQueueItem[] {
+  if (!Array.isArray(rows)) return [];
+  return rows.filter((r): r is Record<string, unknown> => !!r && typeof r === "object").map((r) => {
+    const spec = r.kind === "spec";
+    return {
+      id: String(r.id ?? ""), kind: spec ? "spec" : "card", what: String(r.title || "(untitled)"), link: typeof r.link === "string" ? r.link : null,
+      yesDoes: spec ? "Files the build issue; a builder starts." : "Drafts a spec for you to check; nothing is built yet.",
+      howToUndo: spec ? "Close the issue on GitHub." : "Skip the draft.",
+      createdAt: waited(r.since), private: isPrivate(r), whyPerson: "a choice about the product",
+    };
+  });
+}
+/** Open pull requests whose checks are green: ready for a person to merge. */
+export function pullItems(rows: unknown): RawQueueItem[] {
+  if (!Array.isArray(rows)) return [];
+  return rows.filter((r): r is Record<string, unknown> => !!r && typeof r === "object" && r.state === "open" && /^(success|passed|green)$/i.test(String(r.checks ?? ""))).map((r) => ({
+    id: `pr:${String(r.repo)}#${Number(r.pr)}`, kind: "pull request", what: `Pull request #${Number(r.pr)} in ${String(r.repo).split("/").pop()}`, link: typeof r.url === "string" ? r.url : null,
+    yesDoes: "Merges it into main. Nothing is deployed.", howToUndo: "Revert the merge on GitHub; a deploy is a separate step.",
+    proof: "checks passed", createdAt: waited(r.updated_at), risk: "medium",
+  }));
+}
+/** Held messages: what is held and where from. The sender, the words and the address never go in the line. */
+export function holdItems(rows: unknown): RawQueueItem[] {
+  if (!Array.isArray(rows)) return [];
+  return rows.filter((r): r is Record<string, unknown> => !!r && typeof r === "object" && r.state === "held").map((r) => ({
+    id: `hold:${Number(r.id)}`, kind: "held message", what: `A ${String(r.source ?? "message")} was held back`, deadlineAt: typeof r.heldAt === "number" ? r.heldAt + 14 * 86_400_000 : null,
+    yesDoes: "Releases it so Harbor reads it.", howToUndo: "Drop keeps it out; once released it can't be called back.", createdAt: waited(r.heldAt), risk: "high",
+  }));
+}
+/** Builders that stopped with a question. A private build's question is never carried. */
+export function questionItems(rows: unknown): RawQueueItem[] {
+  if (!Array.isArray(rows)) return [];
+  return rows.filter((r): r is Record<string, unknown> => !!r && typeof r === "object" && !!r.blocked).map((r) => {
+    const b = r.blocked as { private?: boolean; question?: string | null; at?: string | null };
+    const priv = b.private === true;
+    return {
+      id: `ask:${String(r.id)}`, kind: "question", what: priv ? "A builder asks a question" : String(b.question || r.title || "A builder asks a question"),
+      link: typeof r.issue === "string" ? r.issue : null, yesDoes: "Your answer lets the builder go on.", howToUndo: "Comment again to change the answer.",
+      stopsWork: true, createdAt: b.at ? Date.parse(b.at) || null : null, private: priv,
+    } as RawQueueItem;
+  });
+}
+/** A sign-in that ran out: one line each. `names` is what ran out ("GitHub", "Nexus Sprints"). */
+export function signInItems(names: unknown): RawQueueItem[] {
+  if (!Array.isArray(names)) return [];
+  return names.filter((n): n is string => typeof n === "string" && !!n.trim()).map((n) => ({
+    id: `signin:${cleanText(n, 40).toLowerCase()}`, kind: "expired sign-in", what: `${cleanText(n, 40)} sign-in ran out`,
+    yesDoes: "Signing in again lets Harbor read it.", howToUndo: "Sign out there to cut Harbor off.", stopsWork: true, risk: "medium",
+  }));
+}
+
+/** The list as the Bridge carries it: no private item, no owner, plain data only. */
+export function bridgeView(list: ReviewQueue): { status: ReviewQueue["status"]; items: QueueItem[]; unreadable: string[]; notOnRecord: string[]; hidden: number } {
+  const items = list.items.filter((i) => !i.private); // `hidden` says how many private ones wait, and nothing else about them
+  return { status: list.status, items, unreadable: list.unreadableSources, notOnRecord: list.notOnRecord, hidden: list.skippedPrivateCount + list.items.length - items.length };
+}
+
+/**
+ * `@LLD Agent my list`. A person gets their own list (what they put off stays out). An agent gets the list with no private
+ * item. This only reads: there is no way to clear a line from here. Never throws.
+ */
+export function myListText(sources: unknown, now: number, asker: Actor & { later?: unknown }): string {
+  try {
+    const agent = asker.kind === "agent" || asker.isAgent === true || /\bagent\b/i.test(asker.name ?? "");
+    const base = merge(sources, now, agent ? null : asker.name);
+    return queueText(agent ? base : applyLater(base, asker.later, now));
+  } catch {
+    return "Could not read the list. That is not the same as nothing waiting.";
+  }
+}
+
 /** Format at most 14 lines for a phone, listing unread sources at the top and how many more wait. */
 export function queueText(list: ReviewQueue): string {
-  if (!list || (list.status === "could not read" && list.unreadableSources.length === 0)) return "could not read queue";
+  if (!list || !Array.isArray(list.items) || (list.status === "could not read" && list.unreadableSources.length === 0 && list.items.length === 0)) return "could not read queue";
   const lines: string[] = [];
   if (list.unreadableSources.length > 0) {
     lines.push(`Could not read: ${list.unreadableSources.join(", ")}`);
   }
+  if ((list.notOnRecord ?? []).length > 0) lines.push(`Not on record: ${list.notOnRecord.join(", ")}`);
+  if (list.skippedPrivateCount > 0) lines.push(`${list.skippedPrivateCount} more in a private Space, not shown here.`);
   if (list.items.length === 0) {
-    lines.push(list.unreadableSources.length > 0 ? "Nothing in the rest. The list is not complete." : "nothing found waiting for a person.");
+    if (!list.skippedPrivateCount) lines.push(list.unreadableSources.length > 0 ? "Nothing in the rest. The list is not complete." : "nothing found waiting for a person.");
     return lines.slice(0, MAX_PHONE_LINES).join("\n");
   }
-  lines.push(`Waiting for a person: ${list.items.length}`);
+  lines.push(`Waiting for a person: ${countWord(list)}`);
   const reserveFooter = list.items.length > MAX_PHONE_LINES - lines.length ? 1 : 0;
   const maxItems = Math.max(0, MAX_PHONE_LINES - lines.length - reserveFooter);
   const shown = list.items.slice(0, maxItems);
   for (const [idx, item] of shown.entries()) {
     lines.push(
-      `${idx + 1}. [${item.placedBy}] ${item.what} (${item.proof}; decide: ${item.whoMayDecide.join("/") || "not on record"})`,
+      `${idx + 1}. [${item.placedBy}] ${item.what}: ${item.why}. Yes: ${item.yesDoes}. Undo: ${item.howToUndo}. (${item.proof}; decide: ${item.whoMayDecide.join("/") || "not on record"})`,
     );
   }
   const remaining = list.items.length - shown.length;

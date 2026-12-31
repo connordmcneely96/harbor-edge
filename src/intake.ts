@@ -106,7 +106,8 @@ import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId,
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 import { engineOf, extractPatch, refusePatch } from "./patch";
 import { PLANTED_LINE, plantedLine, plantedOrders } from "./planted";
-import { HOLD_BUTTONS, decideByVote, gateOutside, getHold, heldNotice, holdStatusLine, noAdmins } from "./hold";
+import { bridgeView, cardItems, collect, holdItems, merge as mergeQueue, myListText, pullItems, questionItems, signInItems, type QueueSource } from "./review-queue";
+import { HOLD_BUTTONS, decideByVote, gateOutside, getHold, listHolds, heldNotice, holdStatusLine, noAdmins } from "./hold";
 import { saveAndCheck, sameMeaning, sayResult } from "./read-back";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet, ROUNDUP_HOUR, roundup } from "./later";
 import { costsOf, qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
@@ -3140,6 +3141,7 @@ export class IntakeBrain extends DurableObject<Env> {
       sprints: { line: await this.sprintsLine(), source: "Nexus Sprints (knowledge-mcp)" },
       github,
       decide, building, pulls, builds,
+      waiting: await this.reviewList().then(bridgeView).catch(() => null), // runway 181: one list; null = could not read, never "nothing"
       ...(await this.hubLines()),
       seats: await this.seatReport(),
       loopStopped,
@@ -6640,6 +6642,44 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   /** Runway 133 part 2: one record (tool, rule, outcome, time; never a value) of a tool call Harbor made. Never throws: the call it sits beside goes on. */
   async toolHookRecord(rec: HookRecord): Promise<boolean> {
     try { await addHookRecord(this.ctx.storage, rec); return true; } catch { return false; }
+  }
+  // ── runway 181, part 2: one list of what waits for a person. Reads what Harbor already has; never throws. ──
+  private async reviewSources(): Promise<QueueSource[]> {
+    const sql = this.ctx.storage.sql, q = (t: string, ...a: unknown[]) => sql.exec(t, ...a).toArray();
+    const org = this.env.AGENT_ORG ?? "", priv = new Set(q("SELECT id FROM items WHERE origin_space IS NOT NULL").map((r) => trackerId(String(r.id))));
+    const rows = (status: string, kind: string) => q("SELECT id, title, card, space_id, root_id, created_at FROM items WHERE status = ? ORDER BY created_at LIMIT 200", status).map((r) => ({
+      kind, id: trackerId(String(r.id)), since: Number(r.created_at) || null, link: r.space_id && r.root_id ? `/${org}/s/${r.space_id}/t/${r.root_id}` : null,
+      title: (JSON.parse(String(r.card ?? "{}")) as { proposal_title?: string }).proposal_title || String(r.title ?? ""),
+    }));
+    const gh = Object.entries(this.ghSnapshot.access);
+    return collect({
+      cards: () => cardItems(rows("posted", "card"), (r) => priv.has(String(r.id))),
+      specs: () => cardItems(rows("spec", "spec"), (r) => priv.has(String(r.id))),
+      "pull requests": () => {
+        const blind = gh.filter(([, a]) => a && !a.ok).map(([repo]) => repo.split("/")[1]);
+        if (blind.length) throw new Error(`GitHub unreadable: ${blind.join(", ")}`);
+        return pullItems(q("SELECT repo, pr, url, state, checks, updated_at FROM pulls WHERE state = 'open'"));
+      },
+      "held messages": () => (q("SELECT 1 AS n FROM sqlite_master WHERE name = 'held_messages'").length ? holdItems(listHolds(sql)) : null),
+      "questions from agents": () => questionItems(q("SELECT id, title, issue, issue_repo, origin_space, build FROM items WHERE status = 'promoted' AND build LIKE '%blocked%'").flatMap((r) => {
+        try { const b = JSON.parse(String(r.build)) as { state?: string; question?: string | null; at?: string }; return b.state === "blocked" ? [{ id: trackerId(String(r.id)), title: r.title, issue: r.issue ? `https://github.com/${String(r.issue_repo ?? this.repo())}/issues/${r.issue}` : null, blocked: { private: !!r.origin_space, question: b.question ? clipQuestion(b.question) : null, at: b.at } }] : []; } catch { return []; }
+      })),
+      "sign-ins": async () => {
+        const last = await this.ctx.storage.get<{ ok: boolean; what: string }>("sprints:last"), ran: string[] = [];
+        if (gh.some(([, a]) => a && !a.ok && /\b401\b|bad credentials|expired/i.test(a.error ?? ""))) ran.push("GitHub");
+        if (last && !last.ok && (await this.ctx.storage.get("sprints:tokens")) && /\b401\b|invalid_grant|unauthori|expired|refresh/i.test(last.what)) ran.push("Nexus Sprints");
+        return !gh.length && !last ? null : signInItems(ran);
+      },
+    });
+  }
+  /** The merged list. `viewer` null = the shared Bridge: no private item. */
+  private async reviewList(viewer: string | null = null) { return mergeQueue(await this.reviewSources(), Date.now(), viewer); }
+  /** `@LLD Agent my list`: a person's own list (Later respected), or an agent's, with no private item. Never throws. */
+  async myList(asker: { id: string; name: string; agent: boolean }): Promise<string> {
+    try {
+      const later = asker.agent ? {} : (await this.laterOf(asker.id)).later;
+      return myListText(await this.reviewSources(), Date.now(), { name: asker.name, kind: asker.agent ? "agent" : "person", later });
+    } catch { return "Could not read the list. That is not the same as nothing waiting."; }
   }
 }
 const receiptBusy = new Set<string>();
