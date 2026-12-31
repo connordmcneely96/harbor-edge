@@ -487,4 +487,3 @@ export async function mailHook(request: Request, env: MailEnv, accept: Accept, n
   if (r.outcome === "limit") return new Response("daily limit reached, try again later", { status: 429, headers: { "retry-after": "3600" } });
   return Response.json({ ok: true, outcome: r.outcome });
 }
-
