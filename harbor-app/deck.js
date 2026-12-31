@@ -123,7 +123,7 @@ export function createDeck({ api, apex, org, sheet, done, later = () => {} }) {
       const left = new Set(items.map((x) => x.id)), loaded = new Set();
       const show = (i) => { if (loaded.has(i) || !items[i]) return; loaded.add(i); fill(pages[i], items[i], () => { left.delete(items[i].id); const n = items.findIndex((x, k) => k > i && left.has(x.id)), at = n >= 0 ? n : items.findIndex((x) => left.has(x.id)); if (at < 0) return sheet.close(); go(at); }, () => { left.add(items[i].id); if (sheet.isOpen) go(i); }); };
       const go = (i, smooth = true) => { show(i); pages[i].scrollIntoView({ behavior: smooth && !matchMedia("(prefers-reduced-motion: reduce)").matches ? "smooth" : "instant", block: "nearest", inline: "start" }); say(i); };
-      const say = (i) => { count.textContent = `${i + 1} of ${items.length}`; };
+      const say = (i) => { count.textContent = `${i + 1} of ${items.length}`; prev.disabled = i <= 0; next.disabled = i >= items.length - 1; };
       for (const x of items) {
         const p = el("section", "deck-card"), h = el("h3", "", x.title); p.setAttribute("aria-label", x.title);
         p.append(h, el("p", "hint", [x.kind === "spec" ? "Spec to approve" : `Card${x.priority ? `, ${x.priority}` : ""}`, x.lane && `${x.lane} lane`, x.shipped && `part built in ${x.shipped.repo} #${x.shipped.pr}`].filter(Boolean).join(" · ")));
@@ -134,7 +134,8 @@ export function createDeck({ api, apex, org, sheet, done, later = () => {} }) {
       deck.addEventListener("scroll", () => { cancelAnimationFrame(raf); raf = requestAnimationFrame(() => { const i = Math.round(deck.scrollLeft / Math.max(1, deck.clientWidth)); if (Math.abs(deck.scrollLeft - i * deck.clientWidth) < 4) { show(i); show(i + 1); } say(Math.min(items.length - 1, Math.max(0, i))); }); }, { passive: true });
       const box = el("div", "deck-box"), nav = el("div", "deck-nav");
       const step = (d, label, text) => { const b = el("button", "btn-ghost", text); b.type = "button"; b.setAttribute("aria-label", label); b.addEventListener("click", () => { const i = Math.round(deck.scrollLeft / Math.max(1, deck.clientWidth)) + d; if (pages[i]) go(i); }); return b; };
-      nav.append(step(-1, "Previous card", "Back"), count, step(1, "Next card", "Next")); box.append(deck, nav);
+      const prev = step(-1, "Previous card", "Back"), next = step(1, "Next card", "Next");
+      nav.append(prev, count, next); box.append(deck, nav);
       sheet.open("Decide", box, { wide: true, fit: true });
       go(Math.min(first, items.length - 1), false); show(first + 1);
       return true;

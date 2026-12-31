@@ -457,6 +457,12 @@ async function loadProgress() {
   }
 }
 
+/** The sign-in has ended: what this browser kept of the team's work goes, and nothing of it stays readable behind the sign-in box. */
+function signedOut() {
+  for (const k of [STORE, PROGRESS]) try { localStorage.removeItem(k); } catch { /* storage off: nothing was kept */ }
+  document.body.classList.add("signed-out");
+}
+
 async function load() {
   if (!CFG.api) { set("asof", "Harbor app isn't configured (config.js)."); return; }
   try {
@@ -464,10 +470,10 @@ async function load() {
     let res = await get();
     // Signed out on Harbor's side: start the session from this browser's Rowboat sign-in, then try once more.
     if (res.status === 401 && CFG.apex && (await mintSession(CFG.apex))) res = await get();
-    if (res.status === 401) { $("gate").hidden = false; set("asof", "Signed out"); set("b-asof", "Signed out"); return; }
+    if (res.status === 401) { signedOut(); $("gate").hidden = false; set("asof", "Signed out"); set("b-asof", "Signed out"); return; }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const d = await res.json();
-    $("gate").hidden = true;
+    $("gate").hidden = true; document.body.classList.remove("signed-out");
     try { localStorage.setItem(STORE, JSON.stringify(d)); } catch { /* storage off: fine */ }
     render(d);
     loadProgress(); // after the Bridge, so the sign-in is already sorted out
