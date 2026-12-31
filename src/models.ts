@@ -80,7 +80,8 @@ export function costUsd(model: string, tokensIn: number, tokensOut: number): num
 export class BudgetError extends Error {}
 
 type ChatMsg = { role: "system" | "user" | "assistant"; content: string };
-export type Completion = { text: string; usd: number; model: string };
+/** tokensIn/tokensOut/cachedIn are what the provider reported; null = not reported (never a guess, never 0). */
+export type Completion = { text: string; usd: number; model: string; tokensIn?: number | null; tokensOut?: number | null; cachedIn?: number | null };
 
 /** Workers AI, through AI Gateway unless AI_GATEWAY is "off". */
 export async function workersAI(env: Env, r: Route, messages: ChatMsg[], maxTokens = 1200): Promise<Completion> {
@@ -98,7 +99,10 @@ export async function workersAI(env: Env, r: Route, messages: ChatMsg[], maxToke
   const text = stripThinking(typeof raw === "string" ? raw : JSON.stringify(raw));
   const inTok = Number(out.usage?.prompt_tokens ?? 0) || Math.ceil(messages.reduce((n, m) => n + m.content.length, 0) / 4);
   const outTok = Number(out.usage?.completion_tokens ?? 0) || Math.ceil(text.length / 4);
-  return { text, usd: costUsd(r.model, inTok, outTok), model: r.model };
+  const said = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
+  const u = out.usage as Record<string, any> | undefined;
+  const cachedIn = said(u?.prompt_tokens_details?.cached_tokens ?? u?.cached_tokens);
+  return { text, usd: costUsd(r.model, inTok, outTok), model: r.model, tokensIn: said(u?.prompt_tokens), tokensOut: said(u?.completion_tokens), cachedIn };
 }
 
 /** Gemini, for PUBLIC content only. Through AI Gateway when CF_AIG_TOKEN and CF_ACCOUNT_ID are set. */
