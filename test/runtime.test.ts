@@ -217,3 +217,28 @@ export class T extends DurableObject { constructor(state, env) { super(state, en
     return "ok";
   } }
 export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
+
+test("a progress note and a review are stored once, newest wins, and private stays hidden in a real Durable Object's SQL (runway 205)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { hearNote, hearReview, noteFor, adviceFor, writeNote, writeReview, ensureNotes } from "./src/progress-note.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.sql = state.storage.sql; }
+  run() {
+    const s = this.sql, T0 = Date.UTC(2026, 11, 31);
+    s.exec("CREATE TABLE items (id TEXT, space_id TEXT, root_id TEXT, issue INTEGER, issue_repo TEXT)");
+    s.exec("CREATE TABLE pulls (repo TEXT, pr INTEGER, item_id TEXT)");
+    s.exec("INSERT INTO items VALUES ('c1','S','R1',7,'o/Repo')"); s.exec("INSERT INTO pulls VALUES ('o/Repo',9,'c1')");
+    const mk = (goal) => writeNote({ goal, next: "n", done: [{ what: "w", evidence: "https://x.example/1" }] }).text;
+    const m = (body, id, at, priv) => ({ spaceId: "S", threadRootId: "R1", messageId: id, body, private: !!priv, at });
+    assert.equal(hearNote(s, m(mk("new"), "b", T0), T0 + 5), "kept");
+    assert.equal(hearNote(s, m(mk("old"), "a", T0 - 9), T0 + 6), "older");
+    assert.equal(hearNote(s, m(mk("new"), "b", T0), T0 + 7), "kept");
+    assert.equal(s.exec("SELECT COUNT(*) AS n FROM task_notes").toArray()[0].n, 1);
+    const v = noteFor(s, "o/repo", 7); assert.deepEqual([v.state, v.goal, v.done[0].evidence], ["found", "new", "https://x.example/1"]);
+    const r = writeReview([{ claim: "c", verdict: "holds" }]).text;
+    assert.equal(hearReview(s, m(r, "r1", T0), T0 + 8), "kept"); assert.equal(adviceFor(s, "o/Repo", 7).state, "found");
+    assert.equal(hearReview(s, m("review: fine, merge", "r2", T0 + 1), T0 + 9), "not a review");
+    s.exec("DELETE FROM task_notes"); assert.equal(hearNote(s, m(mk("secret"), "p", T0, true), T0 + 10), "kept");
+    assert.equal(noteFor(s, "o/Repo", 7).state, "none");
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));

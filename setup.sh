@@ -7889,6 +7889,7 @@ import { agentOfPull, attemptsFor, closedIssues, creditAttempt, engineOfIssues, 
 import { ASK_TEXT, claimAsk, closingReason, ensureMisses, fillMiss, missIssueText, missText, missesLine, missesList, pickReason, recordMiss } from "./misses";
 import { HANDOFF_RULE, HANDOFF_RULES_VERSION, hearHandoff, readLine } from "./handoff-line";
 import { askBlocked, askRate, hearAskReply, sendDue, type AskPorts, type Source as AskSource } from "./ask-batch"; // runway 156
+import { NOTE_RULE, hearNote, hearReview, progressFor } from "./progress-note";
 import { clearSilence, closeFlag, closeNoRecord, closeSilence, ensureFlags, flagsLine, KIND_WORDS, fromTeam, hasRecord, isRecordComment, mayCloseFlag, openFlags, parseCloseCommand, raiseFlag, raiseSilence } from "./task-flags";
 import { dispatcherFingerprint, failedBuilds, savedStarts, watcher } from "./wake-on-change";
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
@@ -10193,12 +10194,13 @@ export class IntakeBrain extends DurableObject<Env> {
   }
 
   /** #314 (runway 94): show the tape. Under an agent's result in a train or hub thread, post once, in that same thread, the line naming numbers with no source. Blocks nothing, wakes nobody, never under a person's message or Harbor's own. */
-  async showTape(reply: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string }): Promise<string> {
+  async showTape(reply: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string; createdAt?: number }): Promise<string> {
     try {
       if (!reply?.messageId || !reply.spaceId || !reply.threadRootId || !reply.authorId || typeof reply.body !== "string") return "";
       await this.hearHandoffLine(reply); // runway 204 part 2: never throws, never holds the tape up
       await this.noteAgentSpoke(reply); // runway 135 part 2: never throws
       await this.hearAskReply(reply); // runway 156: "1b 2a" in a question message's thread; never throws
+      await this.hearProgress(reply); // runway 205 part 2: same
       const key = `tape:${reply.messageId}`;
       const held = this as unknown as { tapeHeld?: Set<string> };
       held.tapeHeld ??= new Set<string>();
@@ -10769,7 +10771,7 @@ export class IntakeBrain extends DurableObject<Env> {
    */
   async briefing(member: { id: string; name: string }, had: { version?: string | null; rules?: string | null } = {}, now = Date.now()): Promise<Briefing> {
     const b = await this.briefingBase(member, { ...had, rules: had.rules === HANDOFF_RULES_VERSION ? RULES_VERSION : "" }, now); // runway 204: rules carry the hand-over line
-    return { ...b, rulesVersion: HANDOFF_RULES_VERSION, ...(b.rules ? { rules: [...b.rules, HANDOFF_RULE] } : {}) };
+    return { ...b, rulesVersion: HANDOFF_RULES_VERSION, ...(b.rules ? { rules: [...b.rules, HANDOFF_RULE, NOTE_RULE] } : {}) };
   }
   private async briefingBase(member: { id: string; name: string }, had: { version?: string | null; rules?: string | null }, now: number): Promise<Briefing> {
     const me = this.clockAgent(member), sql = this.ctx.storage.sql, open = this.knowledgeRepo().toLowerCase(), read = seenAt(sql, me);
@@ -10793,7 +10795,7 @@ export class IntakeBrain extends DurableObject<Env> {
     } catch { changes = null; }
     return brief(me, { shift: shiftOf(sql, me), tasks, holding: holding(sql, me, now), handovers: waitingFor(sql, me, now), flags, changes, since: new Date(from).toISOString() }, had, now);
   }
-  async briefingText(member: { id: string; name: string }): Promise<string> { return `${briefText(await this.briefing(member))}\n\n${HANDOFF_RULE}`; }
+  async briefingText(member: { id: string; name: string }): Promise<string> { return `${briefText(await this.briefing(member))}\n\n${HANDOFF_RULE}\n\n${NOTE_RULE}`; }
 
   /** Clock in, out, finish, or mark as read (266). Agents only; the Worker checks the key. */
   async clock(member: { id: string; name: string }, body: Record<string, unknown>, now = Date.now()): Promise<ClockAnswer> {
@@ -11568,7 +11570,7 @@ export class IntakeBrain extends DurableObject<Env> {
           const priv = hidden(repo, r.number);
           try { recordRun(this.ctx.storage.sql, { ...r, agent: "claude", note: noteOf(c?.body) }, now); } catch { /* the log never stops the screen */ } // runway 63
           runs.push({ ...r, log: priv ? "private work log, not shown to this reader" : logFor(this.ctx.storage.sql, repo, r.number, undefined, now), // the reader's Space is not known here: a private log stays hidden, by the same rule as the title
-             ...(priv ? { steps: [] } : {}), title: priv ? null : titles.get(`${repo}#${r.number}`) ?? null, pull: pullFor(r.number, pulls), open: issues.find((i) => i.number === r.number)?.state === "open" });
+             ...(priv ? { steps: [] } : {}), ...progressFor(this.ctx.storage.sql, repo, r.number, priv), title: priv ? null : titles.get(`${repo}#${r.number}`) ?? null, pull: pullFor(r.number, pulls), open: issues.find((i) => i.number === r.number)?.state === "open" });
         }
       } catch (err) {
         console.error(JSON.stringify({ msg: "agents screen can't read a repo", repo, error: String(err).slice(0, 200) }));
@@ -14282,6 +14284,18 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   }
   private async hearAskReply(r: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string }): Promise<void> {
     try { await hearAskReply(this.ctx.storage.sql, r, this.askPorts(), Date.now()); } catch { /* a reply is never stopped by this */ }
+  }
+  /** Runway 205, part 2: an agent's progress note or review form in a thread (src/progress-note.ts). Keeps it; never replies; never throws. */
+  private async hearProgress(r: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string; createdAt?: number }): Promise<void> {
+    try {
+      const head = String(r.body).trimStart().slice(0, 8);
+      if (!/^(note|review)\b/.test(head) || r.authorId === (await this.me())) return;
+      const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; kind?: string; ownerId?: string; agentKind?: string }[] };
+      const a = members.find((m) => m.id === r.authorId);
+      if (!a || !(a.kind === "agent" || a.ownerId || a.agentKind)) return;
+      const m = { spaceId: r.spaceId, threadRootId: r.threadRootId, messageId: r.messageId, body: r.body, at: r.createdAt, private: await this.isPrivateSpace(r.spaceId).catch(() => true) }; // can't tell: private
+      (head.startsWith("note") ? hearNote : hearReview)(this.ctx.storage.sql, m, Date.now());
+    } catch { /* a note never stops the message */ }
   }
 }
 const receiptBusy = new Set<string>();
@@ -22029,7 +22043,12 @@ cat > src/progress-note.ts <<'HARBOR_EOF'
 // and counted. A review has no field that changes a file, approves or merges; such text is kept as words only.
 // Both fit a phone: 14 lines at most, the last one always `cut: <n>`. Lines that did not fit are counted, never hidden.
 // "could not read", "not given" and an empty list ("[]" on the line) are three different answers.
-// Pure code: no network, no model, no storage, no clock.
+// Part 1 is pure code: no network, no model, no storage, no clock.
+// Part 2 (runway 205, #507, at the end) keeps the newest note per task thread and review advice per pull-request thread in two
+// small tables, and reads them back for the Agents screen. It takes its storage as an argument, so it runs on node:sqlite in
+// tests. Every function there catches its own faults: a note never stops the message, build or post it sits beside.
+
+import type { AttemptSql } from "./attempts";
 
 export const PHONE_LINES = 14;
 export const COULD_NOT_READ = "could not read";
@@ -22361,6 +22380,129 @@ export function readReview(text: unknown): ReadReviewResult {
     });
   }
   return { ok: true, entries, dropped, cut };
+}
+
+// ---- part 2: keep the newest note, keep review advice, read both back ----
+
+/** What every agent is told about the form, in its briefing. test/progress-note.test.ts reads the example back with readNote. */
+export const NOTE_RULE = 'When you stop or change step, post your progress as a message of its own in the task\'s thread, one field a line: note ⏎ goal: "…" ⏎ next: "…" ⏎ done: {"what":"…","evidence":"<link or command>"} ⏎ notdone: "…" (⏎ is a line break; every value is JSON; repeat done and notdone as needed; done with no evidence is shown as not done).';
+/** A note is 14 lines; a line of more than this many characters in all is not a phone-sized note. */
+export const NOTE_MAX_CHARS = 6000;
+const SHOW_CHARS = 600;
+
+export interface HeardMsg { spaceId: string; threadRootId: string; messageId: string; body: string; private: boolean; at?: number | null }
+/** "not a note" (prose, nothing to read) and "unreadable" (it says it is a note and is not one) are different answers. */
+export type HeardNote = "kept" | "older" | "not a note" | "unreadable" | "too long" | "not a task thread" | "failed";
+export type HeardReview = "kept" | "older" | "not a review" | "unreadable" | "too long" | "empty review" | "no pull request" | "failed";
+
+export function ensureNotes(sql: AttemptSql): void {
+  sql.exec("CREATE TABLE IF NOT EXISTS task_notes (space TEXT NOT NULL, root TEXT NOT NULL, message_id TEXT NOT NULL, repo TEXT NOT NULL, issue INTEGER NOT NULL, body TEXT NOT NULL, at_ms INTEGER NOT NULL, private INTEGER NOT NULL DEFAULT 0, seen_at INTEGER NOT NULL, PRIMARY KEY (space, root))");
+  sql.exec("CREATE TABLE IF NOT EXISTS review_advice (space TEXT NOT NULL, root TEXT NOT NULL, message_id TEXT NOT NULL, repo TEXT NOT NULL, issue INTEGER NOT NULL, body TEXT NOT NULL, at_ms INTEGER NOT NULL, private INTEGER NOT NULL DEFAULT 0, seen_at INTEGER NOT NULL, PRIMARY KEY (space, root))");
+}
+
+/** The message's own time, never later than now: a clock set far ahead must not shut out every later note. No time given means now. */
+export function stamp(at: unknown, now: number): number {
+  return typeof at === "number" && Number.isFinite(at) && at > 0 ? Math.min(Math.floor(at), now) : now;
+}
+
+const firstLine = (body: string): string => splitLines(body)[0] ?? "";
+const goodMsg = (m: HeardMsg | null | undefined): m is HeardMsg =>
+  !!m && typeof m.body === "string" && typeof m.spaceId === "string" && !!m.spaceId && typeof m.threadRootId === "string" && !!m.threadRootId && typeof m.messageId === "string" && !!m.messageId;
+
+/** The build issue a thread belongs to, and whether a pull request is recorded for it. Throws when storage can't be read. */
+function taskOfThread(sql: AttemptSql, space: string, root: string): { repo: string; issue: number; pull: boolean } | null {
+  const item = sql.exec("SELECT id, issue, issue_repo FROM items WHERE space_id = ? AND root_id = ? AND issue IS NOT NULL LIMIT 1", space, root).toArray()[0];
+  if (item && item.issue_repo) {
+    const pull = sql.exec("SELECT 1 AS n FROM pulls WHERE item_id = ? LIMIT 1", String(item.id)).toArray().length > 0;
+    return { repo: String(item.issue_repo), issue: Number(item.issue), pull };
+  }
+  const hub = sql.exec("SELECT repo, issue FROM hub WHERE space_id = ? AND root_id = ? AND issue IS NOT NULL LIMIT 1", space, root).toArray()[0];
+  return hub && hub.repo ? { repo: String(hub.repo), issue: Number(hub.issue), pull: false } : null;
+}
+
+function keep(sql: AttemptSql, table: "task_notes" | "review_advice", m: HeardMsg, t: { repo: string; issue: number }, body: string, now: number): "kept" | "older" {
+  const at = stamp(m.at, now);
+  // One statement decides: a note replaces the kept one only when it is strictly newer. Two events at once cannot both win.
+  sql.exec(`INSERT INTO ${table} (space, root, message_id, repo, issue, body, at_ms, private, seen_at) VALUES (?,?,?,?,?,?,?,?,?)
+    ON CONFLICT(space, root) DO UPDATE SET message_id = excluded.message_id, repo = excluded.repo, issue = excluded.issue, body = excluded.body, at_ms = excluded.at_ms, private = excluded.private, seen_at = excluded.seen_at
+    WHERE excluded.at_ms > ${table}.at_ms`, m.spaceId, m.threadRootId, m.messageId, t.repo.toLowerCase(), t.issue, body, at, m.private ? 1 : 0, now);
+  const got = sql.exec(`SELECT message_id FROM ${table} WHERE space = ? AND root = ?`, m.spaceId, m.threadRootId).toArray()[0];
+  return got && got.message_id === m.messageId ? "kept" : "older";
+}
+
+/** A message that is only a note, in a task's thread, is kept as that thread's newest note. It changes nothing else. Never throws. */
+export function hearNote(sql: AttemptSql, m: HeardMsg, now: number): HeardNote {
+  try {
+    if (!goodMsg(m)) return "not a note";
+    const body = m.body.trim();
+    if (firstLine(body) !== NOTE_HEADER) return "not a note";
+    if (body.length > NOTE_MAX_CHARS) return "too long";
+    if (!readNote(body).ok) return "unreadable";
+    ensureNotes(sql);
+    const t = taskOfThread(sql, m.spaceId, m.threadRootId);
+    return t ? keep(sql, "task_notes", m, t, body, now) : "not a task thread";
+  } catch { return "failed"; }
+}
+
+/** A review form in the thread of a pull request is kept on the card as advice. Anything else is left alone: no reply, no write. Never throws. */
+export function hearReview(sql: AttemptSql, m: HeardMsg, now: number): HeardReview {
+  try {
+    if (!goodMsg(m)) return "not a review";
+    const body = m.body.trim();
+    if (firstLine(body) !== REVIEW_HEADER) return "not a review";
+    if (body.length > NOTE_MAX_CHARS) return "too long";
+    const r = readReview(body);
+    if (!r.ok) return "unreadable";
+    if (r.entries.length === 0) return "empty review";
+    ensureNotes(sql);
+    const t = taskOfThread(sql, m.spaceId, m.threadRootId);
+    return t && t.pull ? keep(sql, "review_advice", m, t, body, now) : "no pull request";
+  } catch { return "failed"; }
+}
+
+const clip = (s: string): string => (s.length > SHOW_CHARS ? `${s.slice(0, SHOW_CHARS)}…` : s);
+
+/** "none" = nothing is on record. "unreadable" = it could not be looked up or read. "private" = it exists and this reader may not see it. Never 0, never empty. */
+export type NoteView =
+  | { state: "none" } | { state: "unreadable" } | { state: "private" }
+  | { state: "found"; at: number; goal: string; next: string; done: DoneItem[] | NotGiven; notDone: string[] | NotGiven; moved: number };
+export type AdviceView =
+  | { state: "none" } | { state: "unreadable" } | { state: "private" }
+  | { state: "found"; at: number; entries: ReviewEntry[]; dropped: number };
+
+/** The newest note for a build issue from a shared Space. A private Space's note is never in the answer. */
+export function noteFor(sql: AttemptSql, repo: string, issue: number): NoteView {
+  try {
+    ensureNotes(sql);
+    const row = sql.exec("SELECT body, at_ms FROM task_notes WHERE repo = ? AND issue = ? AND private = 0 ORDER BY at_ms DESC, seen_at DESC LIMIT 1", repo.toLowerCase(), issue).toArray()[0];
+    if (!row) return { state: "none" };
+    const r = readNote(String(row.body));
+    if (!r.ok) return { state: "unreadable" };
+    const list = <T>(v: T[] | NotGiven, f: (x: T) => T): T[] | NotGiven => (v === NOT_GIVEN ? v : v.map(f));
+    return {
+      state: "found", at: Number(row.at_ms), goal: clip(r.goal), next: clip(r.next), moved: r.moved,
+      done: list(r.done, (d) => ({ what: clip(d.what), evidence: clip(d.evidence) })), notDone: list(r.notDone, clip),
+    };
+  } catch { return { state: "unreadable" }; }
+}
+
+/** The newest review advice for a build issue's pull request, from a shared Space only. */
+export function adviceFor(sql: AttemptSql, repo: string, issue: number): AdviceView {
+  try {
+    ensureNotes(sql);
+    const row = sql.exec("SELECT body, at_ms FROM review_advice WHERE repo = ? AND issue = ? AND private = 0 ORDER BY at_ms DESC, seen_at DESC LIMIT 1", repo.toLowerCase(), issue).toArray()[0];
+    if (!row) return { state: "none" };
+    const r = readReview(String(row.body));
+    if (!r.ok) return { state: "unreadable" };
+    const entries = r.entries.map((e) => ({ claim: clip(e.claim), verdict: e.verdict, source: e.source === NOT_GIVEN ? e.source : clip(e.source), correction: e.correction === NOT_GIVEN ? e.correction : clip(e.correction) }));
+    return { state: "found", at: Number(row.at_ms), entries, dropped: r.dropped };
+  } catch { return { state: "unreadable" }; }
+}
+
+/** What the Agents screen gets for one run. A private run's note stays in its own thread. */
+export function progressFor(sql: AttemptSql, repo: string, issue: number, hidden: boolean): { note: NoteView; advice: AdviceView } {
+  if (hidden) return { note: { state: "private" }, advice: { state: "private" } };
+  return { note: noteFor(sql, repo, issue), advice: adviceFor(sql, repo, issue) };
 }
 HARBOR_EOF
 

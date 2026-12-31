@@ -66,6 +66,7 @@ import { agentOfPull, attemptsFor, closedIssues, creditAttempt, engineOfIssues, 
 import { ASK_TEXT, claimAsk, closingReason, ensureMisses, fillMiss, missIssueText, missText, missesLine, missesList, pickReason, recordMiss } from "./misses";
 import { HANDOFF_RULE, HANDOFF_RULES_VERSION, hearHandoff, readLine } from "./handoff-line";
 import { askBlocked, askRate, hearAskReply, sendDue, type AskPorts, type Source as AskSource } from "./ask-batch"; // runway 156
+import { NOTE_RULE, hearNote, hearReview, progressFor } from "./progress-note";
 import { clearSilence, closeFlag, closeNoRecord, closeSilence, ensureFlags, flagsLine, KIND_WORDS, fromTeam, hasRecord, isRecordComment, mayCloseFlag, openFlags, parseCloseCommand, raiseFlag, raiseSilence } from "./task-flags";
 import { dispatcherFingerprint, failedBuilds, savedStarts, watcher } from "./wake-on-change";
 import { SWEEP_EVERY_MS, issuesWithPull, needsHumanAlert, needsHumanCard, stallAlert, stallKey, stalledBuilds } from "./stall";
@@ -2370,12 +2371,13 @@ export class IntakeBrain extends DurableObject<Env> {
   }
 
   /** #314 (runway 94): show the tape. Under an agent's result in a train or hub thread, post once, in that same thread, the line naming numbers with no source. Blocks nothing, wakes nobody, never under a person's message or Harbor's own. */
-  async showTape(reply: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string }): Promise<string> {
+  async showTape(reply: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string; createdAt?: number }): Promise<string> {
     try {
       if (!reply?.messageId || !reply.spaceId || !reply.threadRootId || !reply.authorId || typeof reply.body !== "string") return "";
       await this.hearHandoffLine(reply); // runway 204 part 2: never throws, never holds the tape up
       await this.noteAgentSpoke(reply); // runway 135 part 2: never throws
       await this.hearAskReply(reply); // runway 156: "1b 2a" in a question message's thread; never throws
+      await this.hearProgress(reply); // runway 205 part 2: same
       const key = `tape:${reply.messageId}`;
       const held = this as unknown as { tapeHeld?: Set<string> };
       held.tapeHeld ??= new Set<string>();
@@ -2946,7 +2948,7 @@ export class IntakeBrain extends DurableObject<Env> {
    */
   async briefing(member: { id: string; name: string }, had: { version?: string | null; rules?: string | null } = {}, now = Date.now()): Promise<Briefing> {
     const b = await this.briefingBase(member, { ...had, rules: had.rules === HANDOFF_RULES_VERSION ? RULES_VERSION : "" }, now); // runway 204: rules carry the hand-over line
-    return { ...b, rulesVersion: HANDOFF_RULES_VERSION, ...(b.rules ? { rules: [...b.rules, HANDOFF_RULE] } : {}) };
+    return { ...b, rulesVersion: HANDOFF_RULES_VERSION, ...(b.rules ? { rules: [...b.rules, HANDOFF_RULE, NOTE_RULE] } : {}) };
   }
   private async briefingBase(member: { id: string; name: string }, had: { version?: string | null; rules?: string | null }, now: number): Promise<Briefing> {
     const me = this.clockAgent(member), sql = this.ctx.storage.sql, open = this.knowledgeRepo().toLowerCase(), read = seenAt(sql, me);
@@ -2970,7 +2972,7 @@ export class IntakeBrain extends DurableObject<Env> {
     } catch { changes = null; }
     return brief(me, { shift: shiftOf(sql, me), tasks, holding: holding(sql, me, now), handovers: waitingFor(sql, me, now), flags, changes, since: new Date(from).toISOString() }, had, now);
   }
-  async briefingText(member: { id: string; name: string }): Promise<string> { return `${briefText(await this.briefing(member))}\n\n${HANDOFF_RULE}`; }
+  async briefingText(member: { id: string; name: string }): Promise<string> { return `${briefText(await this.briefing(member))}\n\n${HANDOFF_RULE}\n\n${NOTE_RULE}`; }
 
   /** Clock in, out, finish, or mark as read (266). Agents only; the Worker checks the key. */
   async clock(member: { id: string; name: string }, body: Record<string, unknown>, now = Date.now()): Promise<ClockAnswer> {
@@ -3745,7 +3747,7 @@ export class IntakeBrain extends DurableObject<Env> {
           const priv = hidden(repo, r.number);
           try { recordRun(this.ctx.storage.sql, { ...r, agent: "claude", note: noteOf(c?.body) }, now); } catch { /* the log never stops the screen */ } // runway 63
           runs.push({ ...r, log: priv ? "private work log, not shown to this reader" : logFor(this.ctx.storage.sql, repo, r.number, undefined, now), // the reader's Space is not known here: a private log stays hidden, by the same rule as the title
-             ...(priv ? { steps: [] } : {}), title: priv ? null : titles.get(`${repo}#${r.number}`) ?? null, pull: pullFor(r.number, pulls), open: issues.find((i) => i.number === r.number)?.state === "open" });
+             ...(priv ? { steps: [] } : {}), ...progressFor(this.ctx.storage.sql, repo, r.number, priv), title: priv ? null : titles.get(`${repo}#${r.number}`) ?? null, pull: pullFor(r.number, pulls), open: issues.find((i) => i.number === r.number)?.state === "open" });
         }
       } catch (err) {
         console.error(JSON.stringify({ msg: "agents screen can't read a repo", repo, error: String(err).slice(0, 200) }));
@@ -6459,6 +6461,18 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   }
   private async hearAskReply(r: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string }): Promise<void> {
     try { await hearAskReply(this.ctx.storage.sql, r, this.askPorts(), Date.now()); } catch { /* a reply is never stopped by this */ }
+  }
+  /** Runway 205, part 2: an agent's progress note or review form in a thread (src/progress-note.ts). Keeps it; never replies; never throws. */
+  private async hearProgress(r: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string; createdAt?: number }): Promise<void> {
+    try {
+      const head = String(r.body).trimStart().slice(0, 8);
+      if (!/^(note|review)\b/.test(head) || r.authorId === (await this.me())) return;
+      const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; kind?: string; ownerId?: string; agentKind?: string }[] };
+      const a = members.find((m) => m.id === r.authorId);
+      if (!a || !(a.kind === "agent" || a.ownerId || a.agentKind)) return;
+      const m = { spaceId: r.spaceId, threadRootId: r.threadRootId, messageId: r.messageId, body: r.body, at: r.createdAt, private: await this.isPrivateSpace(r.spaceId).catch(() => true) }; // can't tell: private
+      (head.startsWith("note") ? hearNote : hearReview)(this.ctx.storage.sql, m, Date.now());
+    } catch { /* a note never stops the message */ }
   }
 }
 const receiptBusy = new Set<string>();
