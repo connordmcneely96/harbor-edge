@@ -26665,6 +26665,265 @@ export function logText(log: WorkLog | null | undefined, readerInSpace?: LogRead
 }
 HARBOR_EOF
 
+cat > src/fleet-check.ts <<'HARBOR_EOF'
+// Fleet check: is every agent described, needed and safe to share (runway 173, part 1, #425).
+// Pure code: no network, no model, no storage, no clock read. Changes nothing; a person decides.
+
+export const DAY_MS = 24 * 60 * 60 * 1000;
+export const UNUSED_DAYS_MS = 30 * DAY_MS;
+
+export interface FleetAgent {
+  id?: string;
+  name: string;
+  description?: string;
+  owner?: string;
+  tools?: string[];
+  output?: string;
+  permissions?: string[];
+  /** Optional text fields checked for safety before sharing. */
+  prompt?: string;
+  notes?: string;
+  readOnly?: boolean;
+}
+
+export interface AgentUsage {
+  /** Milliseconds since epoch (UTC) of last recorded run. */
+  lastUsed?: number | null;
+  usesThisMonth?: number | null;
+  costThisMonth?: number | null;
+}
+
+export type FindingKind =
+  | "no-description"
+  | "no-owner"
+  | "unused-30-days"
+  | "same-job"
+  | "maybe-same-job"
+  | "over-privileged"
+  | "not-safe-to-share";
+
+export interface FleetFinding {
+  kind: FindingKind;
+  where: string;
+  detail: string;
+}
+
+export interface FleetRow {
+  id: string;
+  name: string;
+  description: string | "not on record";
+  owner: string | "not on record";
+  lastUsed: string | "not on record";
+  usesThisMonth: number | "not on record";
+  costThisMonth: number | "not on record";
+  permissions: string[];
+  findings: FleetFinding[];
+}
+
+export interface FleetReport {
+  status: "ok" | "nothing found" | "could not read";
+  rows: FleetRow[];
+}
+
+export interface FleetCheckOptions {
+  /** People's names that should not appear in shareable agent text. */
+  privateNames?: string[];
+}
+
+const KEY_RES: RegExp[] = [
+  /(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{8,}/g,
+  /(?:sk|pk|rk|xai|rbk|crsr|xox[abeprs]|glpat|whsec)[_-][A-Za-z0-9_-]{8,}/g,
+  /AIza[A-Za-z0-9_-]{20,}/g,
+  /(?:AKIA|ASIA)[A-Z0-9]{12,}/g,
+  /eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}/g,
+];
+const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
+const PRIVATE_ADDR_RE =
+  /\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|127\.0\.0\.1|localhost)\b/i;
+const WRITE_PERMS = new Set(["post", "delete", "write", "merge", "deploy", "spend", "edit", "send"]);
+const WRITE_JOB_WORDS = /\b(?:post|delete|edit|write|merge|deploy|send|update|create|modify|reply|comment)\b/i;
+const READ_JOB_WORDS =
+  /\b(?:read|reads|read-only|watch|monitor|summarize|summary|report|check|digest|list|search|scout)\b/i;
+
+const own = (o: object, k: string): boolean => Object.prototype.hasOwnProperty.call(o, k);
+
+function cleanName(v: unknown, fallback = "unknown"): string {
+  if (typeof v !== "string") return fallback;
+  const s = v
+    .normalize("NFKC")
+    .replace(/[\u0000-\u001f\u007f-\u009f​-‏‪-‮﻿]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 80);
+  return s || fallback;
+}
+
+function normList(v: unknown): string[] {
+  if (!Array.isArray(v)) return [];
+  return [...new Set(v.map((x) => cleanName(x, "").toLowerCase()).filter(Boolean))].sort();
+}
+
+function safeCheck(field: string, value: unknown, privateNames: string[]): FleetFinding[] {
+  if (typeof value !== "string" || !value.trim()) return [];
+  const findings: FleetFinding[] = [];
+  for (const re of KEY_RES) {
+    re.lastIndex = 0;
+    const m = re.exec(value);
+    if (m) {
+      // Never print the key itself: only its place and its first two characters.
+      const prefix = m[0].slice(0, 2);
+      findings.push({
+        kind: "not-safe-to-share",
+        where: field,
+        detail: `key or token starting with "${prefix}" found in ${field}`,
+      });
+      break;
+    }
+  }
+  if (EMAIL_RE.test(value)) {
+    findings.push({ kind: "not-safe-to-share", where: field, detail: `email address found in ${field}` });
+  }
+  if (PRIVATE_ADDR_RE.test(value)) {
+    findings.push({ kind: "not-safe-to-share", where: field, detail: `private address found in ${field}` });
+  }
+  const lower = value.toLowerCase();
+  for (const name of privateNames) {
+    const clean = cleanName(name, "").toLowerCase();
+    if (clean.length >= 2 && lower.includes(clean)) {
+      findings.push({
+        kind: "not-safe-to-share",
+        where: field,
+        detail: `private name from caller list found in ${field}`,
+      });
+      break;
+    }
+  }
+  return findings;
+}
+
+function isReadOnlyJob(agent: FleetAgent): boolean {
+  if (agent.readOnly === true) return true;
+  const desc = typeof agent.description === "string" ? agent.description.trim() : "";
+  if (!desc) return false;
+  return READ_JOB_WORDS.test(desc) && !WRITE_JOB_WORDS.test(desc);
+}
+
+/**
+ * Inspect a fleet of agents against usage records at caller-supplied timestamp `now`.
+ * Missing usage is always "not on record", never "unused".
+ */
+export function checkFleet(
+  agents: unknown,
+  usage: unknown,
+  now: number,
+  opts: FleetCheckOptions = {},
+): FleetReport {
+  if (!Array.isArray(agents) || typeof now !== "number" || !Number.isFinite(now)) {
+    return { status: "could not read", rows: [] };
+  }
+  if (agents.length === 0) return { status: "nothing found", rows: [] };
+
+  const usageMap =
+    usage && typeof usage === "object" && !Array.isArray(usage) ? (usage as Record<string, AgentUsage>) : {};
+  const privateNames = Array.isArray(opts.privateNames) ? opts.privateNames : [];
+
+  const parsed = agents
+    .filter((a): a is FleetAgent => Boolean(a && typeof a === "object" && !Array.isArray(a)))
+    .map((a, idx) => {
+      const id = cleanName(a.id ?? a.name, `agent-${idx + 1}`);
+      const name = cleanName(a.name ?? a.id, id);
+      const description = typeof a.description === "string" ? a.description.trim() : "";
+      const owner = typeof a.owner === "string" ? a.owner.trim() : "";
+      const tools = normList(a.tools);
+      const output = cleanName(a.output, "").toLowerCase();
+      const permissions = normList(a.permissions);
+      return { raw: a, id, name, description, owner, tools, output, permissions };
+    });
+  if (parsed.length === 0) return { status: "could not read", rows: [] };
+
+  const rows: FleetRow[] = parsed.map((entry) => {
+    const findings: FleetFinding[] = [];
+    if (!entry.description) findings.push({ kind: "no-description", where: "description", detail: "no description" });
+    if (!entry.owner) findings.push({ kind: "no-owner", where: "owner", detail: "no owner" });
+
+    const u = own(usageMap, entry.id)
+      ? usageMap[entry.id]
+      : own(usageMap, entry.name)
+        ? usageMap[entry.name]
+        : undefined;
+    let lastUsed: string | "not on record" = "not on record";
+    let usesThisMonth: number | "not on record" = "not on record";
+    let costThisMonth: number | "not on record" = "not on record";
+    if (u && typeof u === "object") {
+      if (typeof u.lastUsed === "number" && Number.isFinite(u.lastUsed)) {
+        lastUsed = new Date(u.lastUsed).toISOString();
+        // Day 30 is allowed; strictly over 30 days is flagged.
+        if (now - u.lastUsed > UNUSED_DAYS_MS) {
+          findings.push({
+            kind: "unused-30-days",
+            where: "usage",
+            detail: `not used for more than 30 days (last used ${lastUsed})`,
+          });
+        }
+      }
+      if (typeof u.usesThisMonth === "number" && Number.isFinite(u.usesThisMonth) && u.usesThisMonth >= 0) {
+        usesThisMonth = u.usesThisMonth;
+      }
+      if (typeof u.costThisMonth === "number" && Number.isFinite(u.costThisMonth) && u.costThisMonth >= 0) {
+        costThisMonth = u.costThisMonth;
+      }
+    }
+
+    if (isReadOnlyJob(entry.raw)) {
+      const extra = entry.permissions.filter((p) => WRITE_PERMS.has(p));
+      if (extra.length > 0) {
+        findings.push({
+          kind: "over-privileged",
+          where: "permissions",
+          detail: `may ${extra.join(", ")} but job only reads`,
+        });
+      }
+    }
+
+    findings.push(...safeCheck("name", entry.raw.name, privateNames));
+    findings.push(...safeCheck("description", entry.raw.description, privateNames));
+    findings.push(...safeCheck("prompt", entry.raw.prompt, privateNames));
+    findings.push(...safeCheck("notes", entry.raw.notes, privateNames));
+
+    return {
+      id: entry.id,
+      name: entry.name,
+      description: entry.description ? cleanName(entry.description, "not on record") : "not on record",
+      owner: entry.owner ? cleanName(entry.owner, "not on record") : "not on record",
+      lastUsed,
+      usesThisMonth,
+      costThisMonth,
+      permissions: entry.permissions,
+      findings,
+    };
+  });
+
+  // Check for duplicate or maybe-same-job agents across the fleet.
+  for (let i = 0; i < parsed.length; i++) {
+    for (let j = i + 1; j < parsed.length; j++) {
+      const a = parsed[i]!;
+      const b = parsed[j]!;
+      const descA = a.description.toLowerCase();
+      const descB = b.description.toLowerCase();
+      if (descA && descA === descB) {
+        rows[i]!.findings.push({ kind: "same-job", where: "description", detail: `same job as ${b.name}` });
+        rows[j]!.findings.push({ kind: "same-job", where: "description", detail: `same job as ${a.name}` });
+      } else if (a.tools.length > 0 && a.tools.join(",") === b.tools.join(",") && a.output && a.output === b.output) {
+        rows[i]!.findings.push({ kind: "maybe-same-job", where: "tools/output", detail: `maybe the same job as ${b.name}` });
+        rows[j]!.findings.push({ kind: "maybe-same-job", where: "tools/output", detail: `maybe the same job as ${a.name}` });
+      }
+    }
+  }
+
+  return { status: "ok", rows };
+}
+HARBOR_EOF
+
 cat > tsconfig.json <<'HARBOR_EOF'
 {
   "compilerOptions": {
