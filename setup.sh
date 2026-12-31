@@ -6613,9 +6613,9 @@ export function freeModelsCommand(body: string, selfName = ""): boolean {
   return /^free models[.!?]?$/i.test(withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "));
 }
 
-/** "@LLD Agent history of <sprint>" (runway 165, part 2): who changed that sprint's approval, done mark or break, newest first. Only reads. */
+/** "@LLD Agent history of <sprint>" (runway 165, part 2): who changed that sprint's approval, done mark or break, newest first. Only reads. Only a sprint's own number counts: "history of pumps" is a question for the model. */
 export function historyCommand(body: string, selfName = ""): string | null {
-  const m = /^history of (.{1,80}?)\s*[.!?]?$/i.exec(withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "));
+  const m = /^history of (?:sprint |runway )?#?([a-z]{0,3}-?\d{1,4}[a-z]?)[.!?]?$/i.exec(withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "));
   return m ? m[1]! : null;
 }
 
@@ -30646,13 +30646,14 @@ const when = (at: number) => { if (!at) return "before the log"; const d = new D
 /** "@LLD Agent history of <sprint>": who changed it, when, old and new, newest first, at most ten lines. "could not read", "no history yet" and "nothing found" are three answers. */
 export async function sprintHistory(kv: Tx, sprint: string): Promise<string> {
   const id = sprint.trim(); if (!id) return "Say which sprint: history of <sprint>.";
+  const same = (f: string) => f.toLowerCase() === id.toLowerCase(); // a phone writes "29C" for "29c"
   const rows: { at: number; v: number; m: string; l: LogLine; f: FieldChange }[] = [], unread: string[] = [], cut: string[] = []; let any = false;
   for (const m of SPRINT_MAPS) {
     const r = await readMap(kv, m);
     if (!r.ok) { unread.push(m); continue; }
     if (r.store.version > 0) any = true;
     if (r.store.dropped) cut.push(`${m}: ${r.store.dropped} older line${r.store.dropped === 1 ? "" : "s"} dropped, the last ${KEEP_LINES} are kept`);
-    for (const l of r.store.log) for (const f of l.fields) if (f.field === id) rows.push({ at: l.at, v: l.version, m, l, f });
+    for (const l of r.store.log) for (const f of l.fields) if (same(f.field)) rows.push({ at: l.at, v: l.version, m, l, f });
   }
   rows.sort((a, b) => b.at - a.at || SPRINT_MAPS.indexOf(b.m as SprintMap) - SPRINT_MAPS.indexOf(a.m as SprintMap) || b.v - a.v);
   const lines = rows.slice(0, 10).map(({ m, l, f }) => `• ${when(l.at)} · ${m} · ${clean(l.who, 40)}: ${show(f.old, f.oldGone)} → ${show(f.new, f.newGone)}`);

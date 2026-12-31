@@ -117,9 +117,9 @@ export function freeModelsCommand(body: string, selfName = ""): boolean {
   return /^free models[.!?]?$/i.test(withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "));
 }
 
-/** "@LLD Agent history of <sprint>" (runway 165, part 2): who changed that sprint's approval, done mark or break, newest first. Only reads. */
+/** "@LLD Agent history of <sprint>" (runway 165, part 2): who changed that sprint's approval, done mark or break, newest first. Only reads. Only a sprint's own number counts: "history of pumps" is a question for the model. */
 export function historyCommand(body: string, selfName = ""): string | null {
-  const m = /^history of (.{1,80}?)\s*[.!?]?$/i.exec(withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "));
+  const m = /^history of (?:sprint |runway )?#?([a-z]{0,3}-?\d{1,4}[a-z]?)[.!?]?$/i.exec(withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "));
   return m ? m[1]! : null;
 }
 

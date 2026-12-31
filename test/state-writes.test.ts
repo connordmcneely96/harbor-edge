@@ -182,7 +182,7 @@ test("names with odd characters are kept as they are in the record", async () =>
   assert.equal(({} as Record<string, unknown>).polluted, undefined);
 });
 test("history of <sprint> is read from the words, and nothing else is taken for it", () => {
-  assert.equal(historyCommand("history of 165", ""), "165"); assert.equal(historyCommand("[@LLD Agent](#member:x) History of `runway 165`?", "LLD Agent"), "runway 165");
-  for (const t of ["history", "history of", "the history of x", "approve history of x", ""]) assert.equal(historyCommand(t, ""), null, t);
+  assert.equal(historyCommand("history of 165", ""), "165"); assert.equal(historyCommand("[@LLD Agent](#member:x) History of `runway 165`?", "LLD Agent"), "165"); assert.equal(historyCommand("history of sprint 29c", ""), "29c"); assert.equal(historyCommand("history of H-21", ""), "H-21");
+  for (const t of ["history of pumps", "history of the project", "history", "history of", "the history of x", "approve history of x", ""]) assert.equal(historyCommand(t, ""), null, t);
 });
 test("every map name is covered", () => assert.deepEqual([...SPRINT_MAPS], ["approved", "confirmed", "broken"]));
