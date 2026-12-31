@@ -8,6 +8,7 @@
 // Pure SQL on the Durable Object's SQLite, so tests run it on node:sqlite.
 
 import { RECORD_MARK, scrub, type AttemptSql } from "./attempts";
+import { ensureHandoffs } from "./handoff-line";
 
 export type FlagKind = "no_record" | "quiet" | "stuck" | "no_briefing";
 export const QUIET_MS = 24 * 3_600_000;
@@ -29,6 +30,7 @@ export function ensureFlags(sql: AttemptSql): void {
     closed_note TEXT,
     PRIMARY KEY (repo, issue, kind)
   )`);
+  try { ensureHandoffs(sql); } catch { /* the hand-over table never stops the flags table or the start */ }
 }
 
 /** Raise a flag unless this task already has one of the kind (open or closed). Returns true when it is new. */
