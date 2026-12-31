@@ -52,3 +52,27 @@ describe("needs-human card", () => {
     assert.equal(needsHumanCard({ ...hook("needs-human"), action: "unlabeled" }), null);
   });
 });
+
+// runway 144, part 2
+import { hungAlert, hungRules, lookFor, STALL_MS, STALL_SLOW_MS } from "../src/stall.ts";
+describe("hung build decisions", () => {
+  test("rules: the same silence as the stall alert, and the slow line is below it", () => {
+    assert.equal(hungRules("claude").hungMs, STALL_MS); assert.equal(hungRules("Grok").hungMs, STALL_SLOW_MS);
+    assert.ok(hungRules("gemini").slowMs < hungRules("gemini").hungMs);
+  });
+  test("look: unreadable is not none, a queued run is open, another issue's run is ignored", () => {
+    assert.equal(lookFor(null, 1), "unreadable"); assert.equal(lookFor("x", 1), "unreadable");
+    assert.equal(lookFor([], 1), "none");
+    assert.equal(lookFor([{ status: "queued", name: "Claude Code" }], 1), "open");
+    assert.equal(lookFor([{ status: "completed", name: "Claude Code" }], 1), "none");
+    assert.equal(lookFor([{ status: "in_progress", name: "CI" }], 1), "none");
+    assert.equal(lookFor([{ status: "in_progress", name: "Claude Code", head_branch: "claude/issue-2-a" }], 1), "none");
+    assert.equal(lookFor([null, { status: "in_progress", name: "Claude Code", head_branch: "claude/issue-1-a" }], 1), "open");
+  });
+  test("the alert names the link and the last word; a private one names neither", () => {
+    const a = hungAlert({ number: 5, title: "A\nB", url: "https://x/5", heard: "last  words", hours: 0, retry: false });
+    assert.equal(a.url, "https://x/5"); assert.match(a.title, /1h: #5/); assert.match(a.body, /last words/); assert.match(a.body, /No further start/);
+    const p = hungAlert({ number: 5, title: "Secret", url: "https://x/5", heard: null, hours: 4, retry: true, private: true });
+    assert.ok(!("url" in p)); assert.doesNotMatch(p.body, /Secret/); assert.match(p.body, /Nothing was heard/);
+  });
+});
