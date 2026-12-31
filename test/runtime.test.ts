@@ -306,3 +306,36 @@ export class T extends DurableObject {
     return "ok";
   } }
 export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("m")).run(), "ok"); } };`, true));
+
+test("the nightly copy signs, stores, reads back, lists and compares in Cloudflare's own runtime (runway 68)", () => inWorkerd(`import assert from "node:assert/strict";
+import { recordNight, recordLine, signRequest, s3Store } from "./src/room-record.ts";
+export default { async test() {
+  const h = await signRequest({ method: "GET", url: new URL("https://examplebucket.s3.amazonaws.com/test.txt"), accessKey: "AKIAIOSFODNN7EXAMPLE", secretKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", region: "us-east-1", payloadHash: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", at: new Date("2013-05-24T00:00:00Z"), extra: { range: "bytes=0-9" } });
+  assert.match(h.authorization, /Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41$/);
+  const env = { BLOBS_S3_BUCKET: "b", BLOBS_S3_ENDPOINT: "https://acct.r2.example", BLOBS_S3_ACCESS_KEY_ID: "KEY1", BLOBS_S3_SECRET_ACCESS_KEY: "sec" };
+  const files = new Map(), seen = [];
+  const send = async (r) => {
+    seen.push([r.method, r.redirect]);
+    if (!r.headers.get("authorization").includes("Credential=KEY1/")) return new Response("<Error/>", { status: 403 });
+    const u = new URL(r.url);
+    if (r.method === "PUT") { files.set(u.pathname, new TextDecoder("utf-8", { ignoreBOM: true }).decode(await r.arrayBuffer())); return new Response(null, { status: 200 }); }
+    if (u.pathname === "/b") return new Response("<R><IsTruncated>false</IsTruncated>" + [...files.keys()].map((k) => "<Contents><Key>" + k.slice(3) + "</Key></Contents>").join("") + "</R>");
+    return files.has(u.pathname) ? new Response(files.get(u.pathname)) : new Response("", { status: 404 });
+  };
+  const kv = new Map(), alerts = [];
+  const io = (e, s) => ({ id: "rt" + Math.random(), env: e, get: async (k) => kv.get(k), put: async (k, v) => void kv.set(k, v), list: async (p) => new Map([...kv].filter(([k]) => k.startsWith(p))),
+    read: async () => [{ id: "A1", date: "2026-12-30T10:00:00Z", text: "\\ufeffcafé 🙂", space: "team", visibility: "shared" }, { id: "P1", text: "private", space: "mine", private: true }], alert: async (a) => void alerts.push(a), send: s });
+  const night = Date.UTC(2026, 11, 31, 8, 30);
+  assert.equal((await recordNight(io(env, send), night - 60 * 60 * 1000)).ran, false, "01:30 Central waits");
+  const r = await recordNight(io(env, send), night);
+  assert.deepEqual([r.last.status, r.last.written, r.last.onRecord, r.last.expected, r.last.skipped.private], ["ok", 1, 1, 1, 1]);
+  assert.equal([...files.values()][0], "\\ufeffcafé 🙂");
+  assert.ok(seen.every(([, redirect]) => redirect === "manual"));
+  assert.match(recordLine(r.last, env), /counts match/);
+  const refused = await recordNight(io({ ...env, BLOBS_S3_ACCESS_KEY_ID: "BAD" }, send), night + 86400000);
+  assert.equal(refused.last.status, "refused");
+  assert.equal((await recordNight(io({ ...env, BLOBS_S3_BUCKET: "" }, send), night + 2 * 86400000)).last.status, "not set up");
+  const dead = await recordNight(io(env, async () => { throw new TypeError("down"); }), night + 3 * 86400000);
+  assert.equal(dead.last.status, "no answer");
+  assert.throws(() => s3Store({ ...env, BLOBS_S3_ENDPOINT: "http://x.example" }));
+} };`));
