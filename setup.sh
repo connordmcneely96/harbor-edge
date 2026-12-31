@@ -30714,6 +30714,7 @@ cat > src/cross-check.ts <<'HARBOR_EOF'
 import { routeTask } from "./router";
 import { chapterOf } from "./review";
 import { engineMember, handoffBlock, type TrainMember } from "./train";
+import { checkerPack, mergeVerdicts, overall, phoneText, readVerdicts, type CriterionPoint } from "./criterion-check";
 
 export const ENGINES = ["gemini", "claude", "grok"] as const;
 export type Engine = (typeof ENGINES)[number];
@@ -31003,6 +31004,7 @@ const COUNTED = ["asking", "asked", "answered", "nobody", "unsure"];
 type Row = Record<string, unknown>;
 
 const rowsOf = (io: CrossIO, repo: string, pr: number): Row[] => io.sql.exec("SELECT * FROM cross_checks WHERE repo = ? AND pr = ? ORDER BY round", repo, pr).toArray();
+const getState = (io: CrossIO, r: Row): string => String(io.sql.exec("SELECT state FROM cross_checks WHERE repo = ? AND pr = ? AND round = ?", r.repo, r.pr, r.round).toArray()[0]?.state ?? "");
 const setState = (io: CrossIO, r: Row, state: string, note: string | null = null) => io.sql.exec("UPDATE cross_checks SET state = ?, note = COALESCE(?, note) WHERE repo = ? AND pr = ? AND round = ?", state, note, r.repo, r.pr, r.round);
 /** Requests made today (UTC), the ones that count against the limit. */
 export function sentToday(io: CrossIO): number {
@@ -31098,12 +31100,15 @@ export async function onGreen(io: CrossIO, g: Green): Promise<Result> {
     if (who.to !== "engine") return skip("no other engine", `Cross-check skipped: ${plainWords(who.reason, 200)}.`);
     const member = engineMember(members, who.engine)!;
 
-    let order: Order = {};
+    let order: StoredOrder = {};
     if (g.issue && g.issueRepo) {
       try { order = orderFrom(((await io.gh(`/repos/${g.issueRepo}/issues/${g.issue}`)) as { body?: unknown })?.body); } catch { return cannot("the order"); }
+      order.points = pointsFrom(order.proof);
     }
+    order.ref = pull.headRef;
+    order.lines = files.reduce((n, f) => n + (Number(f.additions) || 0) + (Number(f.deletions) || 0), 0);
     io.sql.exec("UPDATE cross_checks SET builder = ?, engine = ?, member = ?, space = ?, root = ?, files = ?, ord = ?, state = 'waiting' WHERE repo = ? AND pr = ? AND round = ? AND state = 'checking'", builder, who.engine, member.id, g.space, g.root, JSON.stringify(files.map((f) => f.filename)), JSON.stringify(order), repo, pr, round);
-    return await sendRow(io, repo, pr, round, member, brief(order, files));
+    return await sendRow(io, repo, pr, round, member, blindAsk(order, files, builder));
   } catch (err) {
     console.error(JSON.stringify({ msg: "cross-check failed", error: String(err).slice(0, 200) }));
     return "failed";
@@ -31113,7 +31118,66 @@ export async function onGreen(io: CrossIO, g: Green): Promise<Result> {
 /** Rowboat's mention link, with the name made plain first: a name with brackets or a newline can't add a second link. */
 const mention = (m: TrainMember) => `[@${plainWords(m.displayName, 60) || "agent"}](#member:${String(m.id).replace(/[^\w-]/g, "")})`;
 
-const brief = (order: Order, files: ChangeFile[]) => reviewBrief(order, files);
+/** What the order file stores beside goal, files and proof (runway 154): the points, the branch and the size of the change. */
+interface StoredOrder extends Order { points?: CriterionPoint[] | null; ref?: string; lines?: number }
+
+/** One point per line (or per ";") of the issue's Proof part. No Proof part: null, which is "not on record", never an empty list. */
+export function pointsFrom(proof: unknown): CriterionPoint[] | null {
+  const t = typeof proof === "string" ? proof : "";
+  const parts = t.split(/\r?\n|;/).map((l) => l.replace(/^\s*(?:[-*]|\d{1,2}[.)])\s+/, "").replace(/^\s*\[[ xX]\]\s*/, "").trim()).filter(Boolean).slice(0, 20);
+  return parts.length ? parts.map((text, i) => ({ id: `P${i + 1}`, text: text.slice(0, 400) })) : null;
+}
+
+const ZW = "[\\u200b-\\u200f\\u2060\\ufeff]*";
+/** The builder's name, its branch and commit trailers, taken out of any text the checker will see. */
+export function hideBuilder(v: string, builder: Engine | null, headRef?: string | null): string {
+  let t = String(v ?? "").normalize("NFKC");
+  const ref = String(headRef ?? "").trim();
+  if (ref) t = t.split(ref).join("[branch]");
+  t = t.replace(/^[^\S\n]*(?:co-authored-by|signed-off-by|generated with)\b.*$/gim, "[commit line]");
+  const names = new Set<string>(builder ? [builder] : []);
+  const fromRef = builderOf(ref); if (fromRef) names.add(fromRef);
+  for (const n of names) t = t.replace(new RegExp(`(?<![A-Za-z0-9])${n.split("").join(ZW)}(?![A-Za-z0-9])`, "gi"), "[builder]");
+  return t;
+}
+
+/** The ask: points, the change and how to answer, with the builder left out. Says in one line what was left out. */
+export function blindAsk(order: StoredOrder, files: ChangeFile[], builder: Engine | null): string {
+  const ref = order.ref ?? null;
+  const hide = (x: string) => hideBuilder(x, builder, ref);
+  const shown = files.filter((f) => chapterOf(f.filename) !== "made");
+  let left = ALL_LINES;
+  const cuts: string[] = [];
+  const pack = checkerPack(
+    { points: (Array.isArray(order.points) ? order.points : []).map((p) => ({ id: p.id, text: hide(p.text) })) },
+    { files: shown.map((f) => {
+      const lines = typeof f.patch === "string" && f.patch ? f.patch.split("\n") : [];
+      const take = Math.max(0, Math.min(lines.length, FILE_LINES, left));
+      left -= take;
+      if (lines.length > take) cuts.push(`${hide(f.filename)}: ${lines.length - take} of ${lines.length} lines`);
+      return { path: hide(f.filename), kind: "file" as const, content: hide(lines.slice(0, take).join("\n")) };
+    }) },
+  );
+  const note = !Array.isArray(order.points) ? "The issue has no Proof part, so there are no points to check. Say so, and report only what you find wrong." : "";
+  const generated = files.filter((f) => chapterOf(f.filename) === "made").map((f) => hide(f.filename));
+  return [
+    "Left out on purpose: the builder's name, its message, its score and the time.",
+    ...(pack.omitted.length ? [`Also not given: ${pack.omitted.join(", ")}.`] : []),
+    ...(note ? [note] : []),
+    pack.prompt,
+    ...(generated.length ? [`Generated files, named but not included: ${generated.join(", ")}`] : []),
+    ...(cuts.length ? [`Cut because the change is long: ${cuts.join("; ")}`] : []),
+    "",
+    "Answer with one line per point, like `P1: PASS | proof`, where proof is a command and its result, file:line, or a picture. A PASS without proof counts as UNTESTED.",
+    "Then give each other finding with the file, the line, what is wrong, and the steps to repeat it. A finding without steps does not count.",
+  ].join("\n");
+}
+
+const askFor = (ordJson: unknown, files: ChangeFile[], builder: Engine | null): string => {
+  let o: StoredOrder = {};
+  try { const v = JSON.parse(String(ordJson ?? "{}")) as unknown; if (v && typeof v === "object") o = v as StoredOrder; } catch { /* an order that can't be read is "not on record" */ }
+  return blindAsk(o, files, builder);
+};
 
 async function tell(io: CrossIO, g: { space: string; root: string }, body: string): Promise<void> {
   try { await io.post(g.space, g.root, body); } catch { /* the thread line is a courtesy; its failure stops nothing */ }
@@ -31156,7 +31220,7 @@ export async function sweep(io: CrossIO): Promise<string> {
         const files = await readFiles(io, g.repo, g.pr);
         const member = engineMember(await io.members(), String(r.engine));
         if (!member || handoffBlock(member) || !files.length) continue; // try again next time
-        if (await sendRow(io, g.repo, g.pr, Number(r.round), member, brief(JSON.parse(String(r.ord ?? "{}")) as Order, files)) === "asked") n++;
+        if (await sendRow(io, g.repo, g.pr, Number(r.round), member, askFor(r.ord, files, engineName(r.builder))) === "asked") n++;
       } catch { /* next time */ }
     }
     for (const r of io.sql.exec("SELECT * FROM cross_checks WHERE state = 'asked'").toArray()) {
@@ -31176,12 +31240,29 @@ async function settle(io: CrossIO, r: Row): Promise<void> {
   const mine = (at >= 0 ? msgs.slice(at + 1) : msgs).filter((m) => m.memberId === r.member);
   const files: string[] = JSON.parse(String(r.files ?? "[]"));
   if (mine.length) {
+    // An answer about an older commit says nothing about this one. If the head can't be read, wait: not "fine", not "stale".
+    let head = "";
+    try { head = String(((await io.gh(`/repos/${r.repo}/pulls/${r.pr}`)) as { head?: { sha?: unknown } })?.head?.sha ?? ""); } catch { return; }
+    if (!head) return;
+    if (getState(io, r) !== "asked") return; // another sweep settled it while this one waited: one note only
+    const round = Number(r.round);
+    if (head !== String(r.head ?? "")) {
+      setState(io, r, "answered", "answer was about an older commit");
+      await tell(io, { space, root }, `Cross-check, round ${round}: the answer was about an older commit (${plainWords(String(r.head ?? "").slice(0, 7), 10)}), so it was dropped. The newest commit (${plainWords(head.slice(0, 7), 10)}) has not been checked. Advice only. A person merges.`);
+      return;
+    }
     const reads = mine.map((m) => readFindings(m.body, files));
     const rv = reads.find((x) => x.status !== "unreadable") ?? reads[reads.length - 1]!; // the first readable answer, else the last
-    const round = Number(r.round);
+    let ord: StoredOrder = {};
+    try { const v = JSON.parse(String(r.ord ?? "{}")) as unknown; if (v && typeof v === "object") ord = v as StoredOrder; } catch { /* not on record */ }
+    const points = Array.isArray(ord.points) ? ord.points : null; // no Proof part: not on record, never an empty list
+    const vr = mergeVerdicts(mine.map((m) => readVerdicts(typeof m.body === "string" ? m.body : null, points)));
+    const ov = overall(vr.verdicts, { changedLines: Number(ord.lines) || 0, largeChange: files.length >= 25 });
+    const said = vr.status === "not_on_record" ? "The issue has no Proof part, so there were no points to check." : vr.status === "could_not_read" ? "Could not read the answer." : vr.status === "nothing_found" ? "The answer had no line for any point." : "";
     const step = nextStep(round, rv.findings);
     setState(io, r, "answered", rv.status);
-    await tell(io, { space, root }, reviewNote({ reviewer: String(r.engine), round, findings: rv.findings, dropped: rv.dropped, counts: rv.counts, status: rv.status, step }));
+    const note = reviewNote({ reviewer: String(r.engine), round, findings: rv.findings, dropped: rv.dropped, counts: rv.counts, status: rv.status, step });
+    await tell(io, { space, root }, `${said ? `${said}\n` : ""}${phoneText({ overall: ov, verdicts: vr.verdicts })}\n\n${note}`);
     return;
   }
   if (io.now() - Number(r.asked_at) >= ANSWER_HOURS * HOUR_MS) {
@@ -31355,7 +31436,8 @@ function hasConcreteProof(proof: string | null): boolean {
   if (!trimmed) return false;
   // File and line, command+result/exit, or picture reference.
   if (/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+:\d+/.test(trimmed)) return true;
-  if (/(?:exit(?:\s*code)?\s*=?\s*\d+|stdout|stderr|ran\s+`?[^`]+`?)/i.test(trimmed)) return true;
+  // "ran out of time" is not proof: a command in backticks, an exit code, or a labelled output is.
+  if (/(?:\bexit(?:\s*code)?\s*=?\s*\d+|\b(?:stdout|stderr)\s*[:=]|\bran\s+`[^`]+`)/i.test(trimmed)) return true;
   if (/\.(?:png|jpg|jpeg|webp|gif|svg)\b/i.test(trimmed)) return true;
   if (/^picture\s*:/i.test(trimmed)) return true;
   return false;
@@ -31459,6 +31541,32 @@ export function readVerdicts(
   return { status, verdicts, droppedUnknown: droppedIds.length, droppedIds };
 }
 
+const STATUS_RANK: Record<ReadVerdictsStatus, number> = { read: 0, nothing_found: 1, could_not_read: 2, not_on_record: 3 };
+
+/**
+ * Several answers from the checker for the same points. Per point the worst real answer wins, so a later answer
+ * never turns a fail into a pass. An answer that did not mention a point does not undo one that did.
+ */
+export function mergeVerdicts(list: ReadVerdictsResult[] | null | undefined): ReadVerdictsResult {
+  const all = Array.isArray(list) ? list.filter((x) => !!x && Array.isArray(x.verdicts)) : [];
+  if (!all.length) return { status: "could_not_read", verdicts: [], droppedUnknown: 0, droppedIds: [] };
+  const status = all.map((x) => x.status).sort((a, b) => STATUS_RANK[a] - STATUS_RANK[b])[0]!;
+  const order: string[] = [];
+  const by = new Map<string, Verdict[]>();
+  for (const x of all) for (const v of x.verdicts) {
+    if (!by.has(v.id)) { by.set(v.id, []); order.push(v.id); }
+    by.get(v.id)!.push(v);
+  }
+  const verdicts = order.map((id) => {
+    const vs = by.get(id)!;
+    const said = vs.filter((v) => v.note !== "no answer given");
+    const pool = said.length ? said : vs;
+    return pool.reduce((a, b) => (WORST.indexOf(b.status) < WORST.indexOf(a.status) ? b : a));
+  });
+  const droppedIds = all.flatMap((x) => x.droppedIds ?? []);
+  return { status, verdicts, droppedUnknown: droppedIds.length, droppedIds };
+}
+
 export type OverallStatus = "pass" | "needs work" | "look again";
 
 export interface OverallResult {
@@ -31483,6 +31591,7 @@ export function overall(verdicts: Verdict[], options: OverallOptions = {}): Over
     return { status: "needs work", reason: "no verdicts on record", counts };
   }
   for (const v of verdicts) {
+    if (!v || typeof v !== "object") { counts.UNTESTED += 1; continue; }
     if (v.status === "PASS" && hasConcreteProof(v.proof)) counts.PASS += 1;
     else if (v.status === "FAIL") counts.FAIL += 1;
     else if (v.status === "SOMETIMES_FAILS") counts.SOMETIMES_FAILS += 1;
@@ -31523,7 +31632,8 @@ export function phoneText(result: { overall?: OverallResult; verdicts: Verdict[]
   if (summary.counts.PASS > 0 && lines.length < MAX_PHONE_LINES) {
     lines.push(`PASS: ${summary.counts.PASS}`);
   }
-  for (const [i, l] of lines.entries()) { const one = l.replace(/[\p{C}\p{Z}]+/gu, " ").trim(); lines[i] = one.length > 160 ? `${one.slice(0, 159)}…` : one; }
+  // The checker's words go into a thread: no mention, link markup or tag can come through.
+  for (const [i, l] of lines.entries()) { const one = l.replace(/[\p{C}\p{Z}]+/gu, " ").replace(/[@<>`\[\]]/g, "").trim(); lines[i] = one.length > 160 ? `${one.slice(0, 159)}…` : one; }
   if (lines.length <= MAX_PHONE_LINES) return lines.join("\n");
   const hidden = lines.length - (MAX_PHONE_LINES - 1);
   return [...lines.slice(0, MAX_PHONE_LINES - 1), `... +${hidden} more`].join("\n");
