@@ -57,7 +57,7 @@ import { ensureTrace, readTrace, recordDeploy, recordTrace, renderTimeline } fro
 import { admit, effortUsd, riskOf, riskText, waitingLine, type RiskNote, type WaitKind } from "./admission";
 import { ensurePullCounts, readPullCounts, recordMainMerges, recordPullList, recordPullWebhook, readPullGaps, renderStandup, savePullGaps } from "./pull-counts";
 import { buildStandup, centralDateLabel, centralDay, centralHour, inClaimOrder, type StandupCard, type StandupIssue, type StandupPull } from "./standup";
-import { drain, enqueue, ensureInbox, openCount, prune, type InboxRow } from "./inbox";
+import { drain, enqueue, enqueueMerge, ensureInbox, openCount, prune, step, timerKey, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
 import { usageWeek } from "./usage-week";
 import { agentOfPull, attemptsFor, closedIssues, creditAttempt, engineOfIssues, ensureAttempts, handoffRecord, recordAttempt } from "./attempts";
@@ -188,8 +188,10 @@ type SpecDraft = { draft: Draft; gate: GateResult; repo: string; at: number };
 /** What the notebook bridge (GitHub Action) reports back to /_intake/notebook. */
 type NotebookReply = { spaceId: string; rootId: string };
 type NotebookResult = { op: string; ok: boolean; auth?: boolean; quiet?: boolean; text?: string; reply?: NotebookReply | null };
+type MergePayload = { repo: string; pr: number; title: string; url: string; itemId: string; by: string };
+type TimerPayload = { job: "standup" | "week"; period: string; at: number };
 export type Paused = { by: string; at: string; reason: string };
-type GhPull = { number: number; title: string; html_url: string; body?: string | null; merged?: boolean; head?: { ref?: string; sha?: string } };
+type GhPull = { number: number; title: string; html_url: string; body?: string | null; merged?: boolean; merge_commit_sha?: string | null; head?: { ref?: string; sha?: string } };
 // ── Build state from GitHub (638V) ──────────────────────────────────────────
 // Harbor learns about PRs from webhooks; a missed delivery used to leave a merged build stuck under "Building".
 // syncBuilds() reads GitHub itself and fixes the record. A builder run that errors (the Claude workflow comments
@@ -247,7 +249,7 @@ export function decideKeys(r: Record<string, unknown>): string[] {
 }
 
 /** A PR merged into the default branch, read from its merge commit (8 Nov). Needs only Contents: read. */
-export type MainMerge = { pr: number; branch: string; title: string; at: number; url: string };
+export type MainMerge = { pr: number; branch: string; title: string; at: number; url: string; sha?: string };
 type MergeCommit = { sha?: string; commit?: { message?: string; committer?: { date?: string } | null } };
 
 /** "Merge pull request #104 from owner/claude/issue-102-…\n\nH-68NQ2B · title" → { pr 104, branch, title, at }. Other commits are skipped. */
@@ -257,7 +259,7 @@ export function mainMerges(repo: string, commits: MergeCommit[]): MainMerge[] {
     const msg = c.commit?.message ?? "";
     const m = msg.match(/^Merge pull request #(\d+) from [^/\s]+\/(\S+)/);
     if (!m) continue;
-    out.push({ pr: Number(m[1]), branch: m[2], title: msg.split("\n").slice(1).join(" ").replace(/\s+/g, " ").trim(), at: Date.parse(c.commit?.committer?.date ?? "") || 0, url: `https://github.com/${repo}/pull/${m[1]}` });
+    out.push({ pr: Number(m[1]), branch: m[2], title: msg.split("\n").slice(1).join(" ").replace(/\s+/g, " ").trim(), at: Date.parse(c.commit?.committer?.date ?? "") || 0, url: `https://github.com/${repo}/pull/${m[1]}`, ...(c.sha ? { sha: c.sha } : {}) });
   }
   return out;
 }
@@ -683,7 +685,7 @@ export class IntakeBrain extends DurableObject<Env> {
       try {
         await this.checkApprovals(log);
         await this.syncBuilds(log, true).catch((err) => log.push(`build sync failed: ${String(err).slice(0, 120)}`));
-        if (job === "weekly") { await this.weekInNumbers(log).catch((err) => void log.push(`weekly numbers failed: ${String(err).slice(0, 120)}`)); await this.weekly(log); }
+        if (job === "weekly") { await this.timerRow("week", isoWeek()).catch((err) => void log.push(`weekly numbers failed: ${String(err).slice(0, 120)}`)); await this.weekly(log); }
         else {
           await this.run(log);
           await this.reportCaptures(started).catch((err) => log.push(`save reports failed: ${String(err).slice(0, 120)}`));
@@ -700,7 +702,7 @@ export class IntakeBrain extends DurableObject<Env> {
       await this.ctx.storage.put(job === "weekly" ? "lastSprint" : "lastRun", { at: new Date(started).toISOString(), ms: Date.now() - started, log: log.slice(-40) });
       // #250: one morning standup in #team after the daily job, even when intake found no links.
       // An intake started by hand in the middle of the night doesn't use up the day's standup.
-      if (job === "daily" && centralHour(Date.now()) >= 5) await this.morningStandup().catch((err) => console.error(JSON.stringify({ msg: "morning standup failed", error: String(err).slice(0, 200) })));
+      if (job === "daily" && centralHour(Date.now()) >= 5) await this.timerRow("standup", centralDay(Date.now())).catch((err) => console.error(JSON.stringify({ msg: "morning standup failed", error: String(err).slice(0, 200) })));
       // A run started from chat reports back in that thread, so "no cards" always comes with a reason.
       const reply = job === "daily" ? await this.ctx.storage.get<{ spaceId: string; rootId: string }>("runReply") : undefined;
       if (reply) {
@@ -2559,7 +2561,7 @@ export class IntakeBrain extends DurableObject<Env> {
     if (!this.env.INTAKE_GH_TOKEN || (!force && Date.now() - this.lastBuildSync < 120_000)) return tally;
     this.lastBuildSync = Date.now();
     const sql = (q: string, ...a: unknown[]) => this.ctx.storage.sql.exec(q, ...a).toArray();
-    type Pull = GhPull & { state?: string; merged_at?: string | null };
+    type Pull = GhPull & { state?: string; merged_at?: string | null; merge_commit_sha?: string | null };
     // Every dispatched card still open on the board. Settled ones (closed without a PR) drop out, so a long tail of
     // them can't crowd older builds out of the check (7 Nov: six merged 2 Nov builds sat under "Building").
     const rows = sql(`SELECT * FROM items WHERE status = 'promoted' AND issue IS NOT NULL
@@ -2638,9 +2640,9 @@ export class IntakeBrain extends DurableObject<Env> {
       if (r.build) sql("UPDATE items SET build = NULL WHERE id = ?", r.id);
       tally.fixed++;
       log.push(`build sync: ${shortId(String(r.id))} → PR #${pr.number} ${state}`);
-      if (state === "merged") await this.gardenUpdate(String(r.id), "built", { pr: pr.html_url }).catch(() => {});
+      if (state === "merged") await this.queueMerge(repo, pr, String(r.id)); // the Shipped note, the garden and the next build run from the inbox row
     };
-    const fromMerge = (m: MainMerge): Pull => ({ number: m.pr, title: m.title, html_url: m.url, state: "closed", merged_at: new Date(m.at || Date.now()).toISOString() });
+    const fromMerge = (m: MainMerge): Pull => ({ number: m.pr, title: m.title, html_url: m.url, state: "closed", merged_at: new Date(m.at || Date.now()).toISOString(), merge_commit_sha: m.sha ?? null });
 
     let freed = false;
     for (const r of rows) {
@@ -2718,18 +2720,19 @@ export class IntakeBrain extends DurableObject<Env> {
       } catch { /* best-effort */ }
     }
     // Pull requests Harbor recorded as open but wasn't told about since (hand-made PRs, missed webhooks): ask GitHub.
-    for (const p of sql("SELECT repo, pr FROM pulls WHERE state = 'open' ORDER BY updated_at DESC LIMIT 20")) {
+    for (const p of sql("SELECT repo, pr, item_id FROM pulls WHERE state = 'open' ORDER BY updated_at DESC LIMIT 20")) {
       try {
-        const g = (await this.gh("GET", `/repos/${String(p.repo)}/pulls/${p.pr}`)) as { state?: string; merged_at?: string | null; closed_at?: string | null };
+        const g = (await this.gh("GET", `/repos/${String(p.repo)}/pulls/${p.pr}`)) as { state?: string; merged_at?: string | null; closed_at?: string | null; merge_commit_sha?: string | null; title?: string; html_url?: string };
         const now = g.merged_at ? "merged" : g.state === "open" ? "open" : g.state ? "closed" : null;
         if (now && now !== "open") {
           sql("UPDATE pulls SET state = ?, updated_at = ? WHERE repo = ? AND pr = ?", now, Date.parse(g.merged_at ?? g.closed_at ?? "") || Date.now(), p.repo, p.pr);
           tally.fixed++; freed = true;
+          if (now === "merged" && p.item_id) await this.queueMerge(String(p.repo), { number: Number(p.pr), title: g.title ?? "", html_url: g.html_url ?? "", merge_commit_sha: g.merge_commit_sha } as GhPull, String(p.item_id));
         }
       } catch {
         // No PR access: a merge on main still proves it merged.
         const m = (mergeState.get(String(p.repo))?.list ?? []).find((x) => x.pr === Number(p.pr));
-        if (m) { sql("UPDATE pulls SET state = 'merged', updated_at = ? WHERE repo = ? AND pr = ?", m.at || Date.now(), p.repo, p.pr); tally.fixed++; freed = true; }
+        if (m) { sql("UPDATE pulls SET state = 'merged', updated_at = ? WHERE repo = ? AND pr = ?", m.at || Date.now(), p.repo, p.pr); tally.fixed++; freed = true; if (p.item_id) await this.queueMerge(String(p.repo), { number: m.pr, title: m.title, html_url: m.url, merge_commit_sha: m.sha }, String(p.item_id)); }
       }
     }
     // A person's own PR whose title starts with a waiting card's tracker ID ("H-44PKCG · …") ships that card when it
@@ -2745,7 +2748,6 @@ export class IntakeBrain extends DurableObject<Env> {
           sql("UPDATE items SET status = 'promoted', issue_repo = COALESCE(issue_repo, ?), approved_by = COALESCE(approved_by, ?) WHERE id = ?", repo, `merged ${repo.split("/")[1]} #${m.pr}`, r.id);
           await recordPull(r, repo, fromMerge(m), "merged");
           freed = true;
-          if (r.space_id && r.root_id) await this.say(String(r.space_id), String(r.root_id), `✅ Shipped: ${repo.split("/")[1]} [#${m.pr}](${m.url}) carries this card's ID and merged. · ID \`${t}\``).catch(() => {});
           break;
         }
       }
@@ -3152,24 +3154,29 @@ export class IntakeBrain extends DurableObject<Env> {
     return qualityOf(rows, tries, Date.now() - ago * 86_400_000, days);
   }
   /** Sunday evening in Texas, once a week (37): how the work went, for the team. Claimed first, so a retry never posts a second. */
-  private async weekInNumbers(log: string[]): Promise<void> {
-    const week = isoWeek(), key = "quality:week";
+  private async weekInNumbers(log: string[], week = isoWeek(), proposal = true): Promise<void> {
+    const key = "quality:week";
     if (!this.env.AGENT_KEY || !this.env.AGENT_ORG) return;
-    // 36: two runs at once: the first to get here claims the week before any await. Numbers already out: the proposal has its own claim.
+    // 36: two runs at once: the first to get here holds the week in memory. The week is marked after the post (runway 104: a post that failed or was cut off is tried again by its inbox row).
     if (this.proposing.has("n" + week)) return; // the other run is posting both
     this.proposing.add("n" + week);
     try {
-      if ((await this.ctx.storage.get(key)) === week) { this.proposing.delete("n" + week); return void (await this.weekProposal(week, log)); }
-      await this.ctx.storage.put(key, week);
+      if ((await this.ctx.storage.get(key)) === week) { this.proposing.delete("n" + week); return void (proposal && (await this.weekProposal(week, log))); }
       const got = await this.recentPulls(3), rows = got && (got.flatMap(([, r]) => r) as PullRow[]);
       // Sunday evening in Texas is already Monday, a new week, in UTC: the spend is the week that just ended.
       const s = this.ctx.storage.sql.exec("SELECT COALESCE(SUM(usd), 0) AS usd, COALESCE(SUM(calls), 0) AS calls FROM spend WHERE week = ?", isoWeek(new Date(Date.now() - 86_400_000))).toArray()[0], spent = { usd: Number(s?.usd ?? 0), calls: Number(s?.calls ?? 0) };
-      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: weekMessage(this.quality(rows, 7), this.quality(rows, 7, 7), spent), actingMode: "direct" });
+      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: weekMessage(this.quality(rows, 7), this.quality(rows, 7, 7), spent), actingMode: "direct" }).catch((err) => this.maybeSaid(key, week, err));
+      await this.ctx.storage.put(key, week);
       log.push("weekly: posted the week in numbers");
     } finally { this.proposing.delete("n" + week); }
-    await this.weekProposal(week, log);
+    if (proposal) await this.weekProposal(week, log);
   }
   private proposing = new Set<string>();
+  /** A refused post did not happen, so it may be tried again. When only the answer was lost it may be there already: the week stays claimed, so #team never gets it twice. */
+  private async maybeSaid(key: string, week: string, err: unknown): Promise<never> {
+    if (outcomeOf(err) === "unknown") await this.ctx.storage.put(key, week);
+    throw err;
+  }
   /** Right after the numbers, once a week (36): what next week can hold. Proposes only; files, labels and approves nothing. */
   private async weekProposal(week: string, log: string[]): Promise<void> {
     const key = "proposal:week";
@@ -3177,7 +3184,6 @@ export class IntakeBrain extends DurableObject<Env> {
     this.proposing.add(week);
     try {
       if ((await this.ctx.storage.get(key)) === week) return;
-      await this.ctx.storage.put(key, week);
       let body: string;
       try {
         const { states, src } = await this.sprintStates();
@@ -3185,7 +3191,8 @@ export class IntakeBrain extends DurableObject<Env> {
         else if (!src.builds) body = proposalUnread("GitHub's build issues");
         else body = proposalMessage(proposalOf(src.list, states, src.builds, src.rows, Date.now(), new Set(Object.keys(stillWaiting(await this.approvedSprints(), src.builds)))));
       } catch { body = proposalUnread("the sprint list"); }
-      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body, actingMode: "direct" });
+      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body, actingMode: "direct" }).catch((err) => this.maybeSaid(key, week, err));
+      await this.ctx.storage.put(key, week);
       log.push("weekly: posted the sprint proposal");
     } finally { this.proposing.delete(week); }
   }
@@ -3866,6 +3873,7 @@ export class IntakeBrain extends DurableObject<Env> {
    * One per Central date, claimed before posting, so a retry, a restart or a clock change never posts a second.
    * Reads only: it never closes, relabels or marks anything. Paused Harbor posts nothing.
    */
+  private sayingStandup = new Set<string>();
   private async morningStandup(now = Date.now()): Promise<void> {
     if (!this.env.AGENT_KEY || !this.env.AGENT_ORG) return;
     if (await this.paused()) return;
@@ -3934,8 +3942,8 @@ export class IntakeBrain extends DurableObject<Env> {
       }
     }
 
-    const prev = await this.ctx.storage.get<{ day: string; at: number; fingerprint?: string }>("standup:last");
-    if (prev?.day === day) return;
+    const prev = await this.ctx.storage.get<{ day: string; at: number; fingerprint?: string; sent?: boolean }>("standup:last");
+    if (prev?.day === day && (prev.sent !== false || this.sayingStandup.has(day))) return; // sent: false = claimed, and the worker stopped before the post answered (runway 104)
     const label = centralDateLabel(now);
     const result = buildStandup({ now, since: prev?.at ?? null, pulls, issues, cards, flags: openFlags(sql), boardUrl: this.webUrl().replace(/\/$/, "") + "/harbor/", dateLabel: label });
     let text = result.text;
@@ -3945,20 +3953,22 @@ export class IntakeBrain extends DurableObject<Env> {
     // Claim the day before posting: two runs at once, or a restart after the post, never post a second.
     let claimed = false;
     await inClaimOrder(() => this.ctx.blockConcurrencyWhile(async () => {
-      const last = await this.ctx.storage.get<{ day: string }>("standup:last");
-      if (last?.day === day) return;
-      await this.ctx.storage.put("standup:last", { day, at: now, fingerprint: result.fingerprint });
+      const last = await this.ctx.storage.get<{ day: string; sent?: boolean }>("standup:last");
+      if (last?.day === day && (last.sent !== false || this.sayingStandup.has(day))) return;
+      await this.ctx.storage.put("standup:last", { day, at: prev?.at ?? now - 86_400_000, fingerprint: prev?.fingerprint, sent: false });
+      this.sayingStandup.add(day);
       claimed = true;
     }));
     if (!claimed) return;
     try {
       const spaceId = await this.digestSpace();
       await this.harbor("POST", "/v1/spaces/" + spaceId + "/messages", { body: text, actingMode: "direct" });
+      await this.ctx.storage.put("standup:last", { day, at: now, fingerprint: result.fingerprint, sent: true });
     } catch (err) {
       // Not said, so tomorrow's standup must still cover it. The day stays claimed: it may have gone through.
       await this.ctx.storage.put("standup:last", { day, at: prev?.at ?? now - 86_400_000, fingerprint: prev?.fingerprint });
       throw err;
-    }
+    } finally { this.sayingStandup.delete(day); }
 
     // Stale work: tell the owning task in its own thread, once per task a day, with no mention (so no extra wake).
     for (const n of result.notes) {
@@ -4041,9 +4051,13 @@ export class IntakeBrain extends DurableObject<Env> {
         await this.autopilotOnPull(String(item.id), pr.html_url).catch(() => {});
       } else if (payload.action === "closed") {
         const state = pr.merged ? "merged" : "closed";
+        const by = (payload.pull_request as { merged_by?: { login?: string } }).merged_by?.login ?? "";
+        // Runway 104, part 2: a merge is in the inbox (repo, number, merge commit) before anything is done with it; the Shipped note,
+        // the next build and the rest run from that row, so a restart finishes them once. The answer to GitHub stays quick.
+        if (pr.merged) await this.queueMerge(repo, pr, String(item.id), by, true);
         this.ctx.storage.sql.exec("INSERT OR REPLACE INTO pulls (repo, pr, item_id, url, state, checks, head, updated_at) VALUES (?,?,?,?,?,COALESCE((SELECT checks FROM pulls WHERE repo = ? AND pr = ?), ''),?,?)", repo, pr.number, item.id, pr.html_url, state, repo, pr.number, pr.head?.sha ?? "", Date.now());
-        this.traceEvent(String(item.id), pr.merged ? "merged" : "closed", `${repo}#${pr.number}`);
-        if (pr.merged) recordStageMerged(this.ctx.storage.sql, repo, pr.number, (payload.pull_request as { merged_by?: { login?: string } }).merged_by?.login ?? "", Date.now()); // 90: Done carries the person's name
+        if (pr.merged) { recordStageMerged(this.ctx.storage.sql, repo, pr.number, by, Date.now()); return "ok"; } // 90: Done carries the person's name
+        this.traceEvent(String(item.id), "closed", `${repo}#${pr.number}`);
         if (!pr.merged) await this.droppedMiss(item, repo, pr, payload.pull_request as { closed_at?: string }); // runway 77
         await tell(item, pr.merged ? `✅ ${link} merged.` : `✗ ${link} closed without merging.`);
         // A person merged it, and this webhook is the read-back: that is the evidence for "done".
@@ -4410,11 +4424,76 @@ export class IntakeBrain extends DurableObject<Env> {
     await drain(sql, "room", crypto.randomUUID(), (row: InboxRow) => this.roomPost(JSON.parse(row.payload) as { id: number; body: string }), () => Date.now(), async (row, why) => {
       await this.roomNote(`comment ${row.key}: not posted, ${why}`);
     });
-    for (const kind of ["train", "mention", "room"] as const) {
+    // Runway 104, part 2: merges and timed jobs. A row given up on says so once, naming the pull request or the job.
+    await drain(sql, "merge", crypto.randomUUID(), (row: InboxRow) => this.runMerge(row), () => Date.now(), async (row, why) => {
+      const p = JSON.parse(row.payload) as MergePayload;
+      await this.alert({ level: "high", title: `Merge not finished: PR #${p.pr} in ${p.repo.split("/")[1]}`, body: `Harbor could not finish the work for this merge (${why}). Open the pull request and check the card, the next build and the notes.`, url: p.url });
+    });
+    await drain(sql, "timer", crypto.randomUUID(), (row: InboxRow) => this.runTimer(row), () => Date.now(), async (row, why) => {
+      const p = JSON.parse(row.payload) as TimerPayload;
+      await this.alert({ level: "high", title: `Timed job not done: ${p.job} for ${p.period}`, body: `Harbor could not finish the ${p.job} job for ${p.period}: ${why}. It will not try again by itself today.` });
+    });
+    for (const kind of ["train", "mention", "room", "merge", "timer"] as const) {
       const { open, nextAt } = openCount(sql, kind);
       if (!open || nextAt === null) continue;
       const at = Math.max(nextAt, Date.now() + 1_000), cur = await this.ctx.storage.getAlarm();
       if (cur === null || cur > at) await this.ctx.storage.setAlarm(at);
+    }
+  }
+
+  /** Alarm soon, and not an intake run: the alarm drains the inbox first. */
+  private async wakeInbox(ms: number): Promise<void> {
+    const jobs = new Set((await this.ctx.storage.get<string[]>("jobs")) ?? []);
+    jobs.add("inbox");
+    await this.ctx.storage.put("jobs", [...jobs]);
+    const at = Date.now() + ms, cur = await this.ctx.storage.getAlarm();
+    if (cur === null || cur > at) await this.ctx.storage.setAlarm(at);
+  }
+
+  /**
+   * Runway 104, part 2: a merged pull request goes in the inbox under its repo, number and merge commit. The webhook and the
+   * re-read of GitHub name the same row, so the work runs once. The re-read never restarts a row that was given up on.
+   */
+  private async queueMerge(repo: string, pr: GhPull, itemId: string, by = "", revive = false): Promise<boolean> {
+    const payload: MergePayload = { repo, pr: pr.number, title: String(pr.title ?? ""), url: String(pr.html_url ?? ""), itemId, by };
+    const added = enqueueMerge(this.ctx.storage.sql, repo, pr.number, String(pr.merge_commit_sha ?? ""), payload, Date.now(), revive);
+    if (added) await this.wakeInbox(500).catch(() => {}); // the row is safe; the next alarm picks it up anyway
+    return added;
+  }
+
+  /** One merge's work, a named step at a time: a step done before a crash is not done again. Posts throw, so a lost post is tried again. */
+  private async runMerge(row: InboxRow): Promise<void> {
+    const sql = this.ctx.storage.sql, p = JSON.parse(row.payload) as MergePayload;
+    const item = sql.exec("SELECT * FROM items WHERE id = ?", p.itemId).toArray()[0];
+    if (!item) return;
+    const link = `[PR #${p.pr}](${p.url})`;
+    await step(sql, row, "trace", async () => this.traceEvent(p.itemId, "merged", `${p.repo}#${p.pr}`));
+    await step(sql, row, "note", async () => {
+      if (!item.space_id || !item.root_id) return;
+      const space = String(item.space_id), root = String(item.root_id), body = `✅ ${link} merged. · ID \`${shortId(String(item.id))}\``;
+      // A second try first looks whether the note is already there: the post may have gone through and only its answer was lost.
+      if (row.attempts > 1 && ((await this.harbor("GET", `/v1/spaces/${space}/threads/${root}?limit=200`)) as { messages?: Msg[] }).messages?.some((m) => m.body === body)) return;
+      await this.harbor("POST", `/v1/spaces/${space}/messages`, { threadRoot: root, body, actingMode: "direct" });
+    });
+    await step(sql, row, "sprints", () => this.sprintsNote(item, "done", `PR #${p.pr} merged by ${p.by || "a person"}: ${p.url}`));
+    const level = "normal" as const; // as before: a merge is something to deploy, not only news
+    await step(sql, row, "alert", () => this.alert({ level, title: `PR #${p.pr} merged in ${p.repo.split("/")[1]}`, body: `${p.title}. Run Deploy Harbor if it should go live.`, url: p.url }));
+    await step(sql, row, "garden", () => this.gardenUpdate(String(item.id), "built", { pr: p.url }));
+    await step(sql, row, "next", () => this.dispatchQueued([])); // a lane slot may have freed up
+  }
+
+  /** A timed job that posts, once for the day (or week) it belongs to. The alarm adds the row; a given-up row is not added again. */
+  private async timerRow(job: TimerPayload["job"], period: string): Promise<void> {
+    if (!enqueue(this.ctx.storage.sql, "timer", timerKey(job, period), { job, period, at: Date.now() } satisfies TimerPayload, Date.now(), false)) return;
+    await this.drainInbox();
+  }
+
+  private async runTimer(row: InboxRow): Promise<void> {
+    const sql = this.ctx.storage.sql, p = JSON.parse(row.payload) as TimerPayload;
+    if (p.job === "standup") await step(sql, row, "post", () => this.morningStandup(p.at));
+    else {
+      await step(sql, row, "numbers", () => this.weekInNumbers([], p.period, false));
+      await step(sql, row, "proposal", () => this.weekProposal(p.period, []));
     }
   }
 
