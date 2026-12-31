@@ -21,6 +21,7 @@ function brain() {
   b.harbor = async (m: string, p: string, body?: any) => {
     if (m === "GET" && p.endsWith("/invocations")) return { invocations: world.invocations };
     if (p === "/v1/members") return { members: [{ id: "u1", displayName: "Connor" }] };
+    if (p === "/v1/spaces") return { spaces: [{ id: "s", name: "team", kind: "shared" }] };
     if (m === "POST") seen.harbor.push([p, body]);
     return {};
   };
@@ -72,7 +73,7 @@ test("a stopped build asks once, the reply restarts the same issue, and its pull
   assert.equal(state(), "waiting");
   assert.equal(seen.alerts.length, 1, "one alert per needs-you");
   assert.equal(seen.harbor.filter(([p, x]) => p.endsWith("/inv1/update") && x.state === "waiting").length, 1);
-  assert.match(b.hubLines()[0].text, /waits for you/);
+  assert.match((await b.hubLines()).engines[0].text, /waits for you: ./);
 
   world.invocations = [{ id: "inv2", state: "pending", answers: "inv1", conversation: { spaceId: "s", threadRootId: "root" }, trigger: { messageId: "m", authorId: "u1", body: "[@Claude](#member:c) yes, go ahead" }, updatedAt: "" }];
   await b.hubSweepOnce();
