@@ -129,6 +129,7 @@ export function cronRunsPerWeek(expr) {
     else dayMatches = domOk || dowOk; // standard cron OR
     if (dayMatches) matchingDays++;
   }
+  if (matchingDays === 0) return null; // 31 February never comes: not a schedule we can read as runs
   const weeks = totalDays / 7;
   return Math.round(((matchingDays * perDay) / weeks) * 100) / 100;
 }
@@ -280,7 +281,7 @@ export function parseSourceTimers(content, filePath) {
         source: filePath,
         line: i + 1,
         kind: fn,
-        schedule: ms !== null ? `${ms}ms` : match[3].trim(),
+        schedule: ms === null ? match[3].trim() : fn === "setTimeout" ? `once, ${ms}ms after it is set` : `every ${ms}ms`,
         runsPerWeek: fn === "setInterval" && ms !== null ? perWeek(ms) : null,
         eventAlternative: extractEventComment(lines, i),
       });
@@ -293,8 +294,9 @@ export function parseSourceTimers(content, filePath) {
         source: filePath,
         line: i + 1,
         kind: "alarm",
-        schedule: ms !== null ? `every ${ms}ms` : arg,
-        runsPerWeek: ms !== null ? perWeek(ms) : null,
+        // An alarm fires once. How often it is set again is decided while the code runs, so no weekly number is claimed.
+        schedule: ms !== null ? `once, ${ms}ms after it is set` : arg,
+        runsPerWeek: null,
         eventAlternative: extractEventComment(lines, i),
       });
     } else if (/\basync\s+alarm\s*\(/.test(line) || /\balarm\s*\(\s*\)\s*(?::\s*[^{]+)?\{/.test(line)) {
@@ -334,9 +336,9 @@ function listFilesRecursive(dir, exts) {
   return results;
 }
 
-/** Determine whether a single saved run record found something. */
+/** Did a saved run find something? null when the record does not say: that is not an empty run. */
 function runFoundSomething(run) {
-  if (!run || typeof run !== "object") return false;
+  if (!run || typeof run !== "object") return null;
   if (typeof run.found === "boolean") return run.found;
   if (typeof run.found === "number") return run.found > 0;
   if (typeof run.foundSomething === "boolean") return run.foundSomething;
@@ -345,7 +347,7 @@ function runFoundSomething(run) {
   if (Array.isArray(run.findings)) return run.findings.length > 0;
   if (typeof run.findings === "number") return run.findings > 0;
   if (typeof run.count === "number") return run.count > 0;
-  return false;
+  return null;
 }
 
 /** Attach run statistics and flags to discovered routines. */
@@ -362,8 +364,9 @@ export function attachRuns(routines, runsData) {
       const id = item.routine ?? item.name ?? item.id ?? item.source ?? item.file ?? item.schedule;
       return id !== undefined && id !== null && keys.has(String(id).toLowerCase());
     });
-    const totalRuns = matched.length;
-    const foundRuns = matched.filter(runFoundSomething).length;
+    const answers = matched.map(runFoundSomething).filter((x) => x !== null);
+    const totalRuns = answers.length;
+    const foundRuns = answers.filter(Boolean).length;
     const emptyRuns = totalRuns - foundRuns;
     return {
       ...r,

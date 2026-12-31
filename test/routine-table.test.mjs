@@ -99,7 +99,8 @@ test("src timers and alarms are detected with static intervals", () => {
   assert.equal(found.length, 3);
   assert.equal(found[0].runsPerWeek, 336);
   assert.equal(found[0].eventAlternative, "webhook delivery");
-  assert.equal(found[1].runsPerWeek, 168);
+  assert.equal(found[1].runsPerWeek, null); // an alarm fires once
+  assert.match(found[1].schedule, /^once, 3600000ms/);
   assert.equal(found[1].eventAlternative, NOT_ON_RECORD);
   assert.equal(found[2].runsPerWeek, null);
 });
@@ -156,4 +157,13 @@ test("break: odd characters in names stay on one safe table line", () => {
   const cleaned = cleanCell(odd);
   assert.doesNotMatch(cleaned, /[\r\n@\u202e\u0000]/);
   assert.equal(cleaned.includes("\\|"), true);
+});
+
+test("an alarm is never counted as repeating, a run that says nothing is not an empty run, 31 February is unread", () => {
+  const [a] = parseSourceTimers("await this.ctx.storage.setAlarm(Date.now() + 1000);", "src/x.ts");
+  assert.equal(a.runsPerWeek, null);
+  assert.equal(cronRunsPerWeek("0 9 31 2 *"), null);
+  const [r] = attachRuns([{ name: "n", source: "s", line: 1, schedule: "x", runsPerWeek: 5 }], [{ name: "n" }, { name: "n" }, { name: "n", found: true }]);
+  assert.equal(r.totalRuns, 1);
+  assert.equal(r.mostlyEmpty, false);
 });
