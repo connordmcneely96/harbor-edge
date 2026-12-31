@@ -59,12 +59,23 @@ const KEY_SHAPES: RegExp[] = [
   /\bxox[abprs]-[A-Za-z0-9-]{10,}/, /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*/, /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
   /\bbearer\s+[A-Za-z0-9._~+/-]{20,}/i,
   /\b(?:api[_-]?key|secret|token|passwd|password|private[_-]?key|access[_-]?key)\b["']?\s*[:=]\s*["']?[^\s"']{8,}/i,
-  /\b[0-9a-fA-F]{40,}\b/, /(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/_-]{40,}={0,2}(?![A-Za-z0-9+/=_-])/,
-];
+ ];
+/** One part of an ordinary path, branch or file name: a word, a number, a short capital word. */
+const PLAIN_PART = /^(?:[A-Z]?[a-z]+\d{0,4}|[A-Z]{1,5}|\d+)$/;
+/** A long run of letters and digits that no ordinary link, path, branch name or commit explains. */
+function longRandom(t: string): boolean {
+  // The address of a page is not a key. What follows "?" or "#" can be, so it stays; and the shapes above were tried on all of it.
+  const rest = t.replace(/https?:\/\/[^\s?#]+/g, " ").replace(/\b(?:commit|sha|at)\s+[0-9a-f]{40}\b/g, " ");
+  if (/\b[0-9a-fA-F]{40,}\b/.test(rest)) return true;
+  return (rest.match(/[A-Za-z0-9+/_-]{40,}/g) ?? []).some((run) => {
+    const parts = run.split(/[/_+-]+/).filter(Boolean);
+    return parts.filter((p) => PLAIN_PART.test(p)).length < parts.length * 0.7;
+  });
+}
 /** True for anything that looks like a key. Unseen characters are removed first so they cannot split one. */
 export function looksLikeKey(text: string): boolean {
   const t = text.normalize("NFKC").replace(UNSEEN_ALL, "");
-  return KEY_SHAPES.some((r) => r.test(t));
+  return KEY_SHAPES.some((r) => r.test(t)) || longRandom(t);
 }
 
 /** Write a note. Refuses empty text, an unknown Space, a writer who is not allowed in, a bad time and anything that looks like a key. */

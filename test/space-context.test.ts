@@ -179,3 +179,9 @@ describe("leakCheck", () => {
     assert.equal(leakCheck(undefined as never, planted(), "team").status, "unreadable");
   });
 });
+
+test("review: ordinary links, paths, branches and commits are not keys; real shapes still are", () => {
+  for (const t of ["See https://github.com/connordmcneely96/harbor-edge/issues/481 for it", "https://github.com/connordmcneely96/Nexus-Prime-AI-OS/blob/main/docs/02-architecture/system-map.md", "docs/02-architecture/system-one-judgments-and-more.md", "claude/issue-504-20261231-0616-why-is-this-one-waiting", "fixed in commit 0b1707a4c4b3f2a1908f7e6d5c4b3a2918273645"]) assert.equal(looksLikeKey(t), false, t);
+  const fake = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEYabc1";
+  for (const t of [fake, `https://x.test/?t=${fake}`, "a1b2c3d4e5".repeat(4), `https://x.test/ghp_${"a1".repeat(15)}`]) assert.equal(looksLikeKey(t), true, t);
+});
