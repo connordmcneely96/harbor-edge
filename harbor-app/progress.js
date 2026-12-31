@@ -71,6 +71,23 @@ export function qualityList(q, before) {
   box.append(dl); return box;
 }
 
+/** Cost per passed build (202), under the quality numbers. null = could not read; [] = none on record; an old answer has no field at all. */
+export function costRows(costs) {
+  if (costs === null) return [["Cost per passed build", "Could not read", ""]];
+  if (!Array.isArray(costs)) return [];
+  if (!costs.length) return [["Cost per passed build", "None on record", ""]];
+  return costs.filter((c) => c && typeof c === "object").map((c) => {
+    const n = Number.isFinite(c.passed) ? c.passed : 0;
+    return [String(c.agent ?? "unknown").slice(0, 40), `${n} passed · ${String(c.text ?? "not on record")}`, ""];
+  });
+}
+export function costList(costs) {
+  const rows = costRows(costs); if (!rows.length) return null;
+  const box = el("div", "quality"), dl = el("dl", "facts flat"); box.append(el("p", "quality-h", "Cost per build that passed"));
+  for (const [k, v] of rows) { const r = el("div"); r.append(el("dt", "", k), el("dd", "", v)); dl.append(r); }
+  box.append(dl); return box;
+}
+
 /** Backups (40), folded: when the last tested copy was made, and every run behind it. */
 export function backupBox(list) {
   const box = el("details", "backups"), good = list.find((b) => b.status === "success"), body = el("div");
@@ -106,6 +123,7 @@ export function renderProgress(p, { card, line, stale = false }) {
     if (p?.weeks?.length) kids.push(weekChart(p.weeks));
     else if (p) kids.push(el("p", "hint", "Merges a week: unknown. GitHub could not be read."));
     if (p?.quality) kids.push(qualityList(p.quality, p.qualityBefore));
+    try { const c = p && "costs" in p ? costList(p.costs) : null; if (c) kids.push(c); } catch { /* the cost lines never stop the card */ }
     if (p?.backups?.length) kids.push(backupBox(p.backups));
     kids.push(el("p", "fresh", p ? `${stale ? "Offline. " : ""}${freshness(p)}` : "Can't read the sprint list right now."));
     card.replaceChildren(...kids);

@@ -77,13 +77,18 @@ export function createAgents({ api, apex, $, sheet, ask }) {
 
   function detail(r) {
     const box = el("div", "run"), key = `${r.repo}#${r.number}`, live = el("div", "run-live");
-    const paint = (x) => {
+    let paint = (x) => {
       const tag = el("span", `tag ${STATE[x.state][1]}`, STATE[x.state][0]), top = el("div", "sp-top");
       top.append(el("p", "sp-name", title(x)), tag);
       const when = x.state === "working" ? `Started ${span(Date.now() - x.startedAt)} ago` : x.took ? `Took ${x.took}, ${span(Date.now() - x.updatedAt)} ago` : `Last word ${span(Date.now() - x.updatedAt)} ago`;
       live.replaceChildren(top, el("p", "hint", `Claude, ${place(x)}. ${when}.`), ...(x.steps?.length ? [steps(x)] : [el("p", "", stepLine(x))]));
     };
-    paint(r); box.append(live);
+    // The work log (runway 63): folded, and the same element on every repaint so an open fold stays open. Plain text only, never HTML.
+    const fold = el("details", "run-log"), pre = el("pre", "", ""); pre.style.whiteSpace = "pre-wrap"; pre.style.overflowWrap = "anywhere"; pre.style.font = "inherit"; pre.style.margin = "8px 0";
+    fold.append(el("summary", "", "What it planned and did"), pre);
+    const paintLog = (x) => { fold.hidden = typeof x.log !== "string" || !x.log; pre.textContent = typeof x.log === "string" ? x.log : ""; };
+    const paintAll = paint; paint = (x) => { paintAll(x); paintLog(x); };
+    paint(r); box.append(live, fold);
     const links = el("div", "run-links");
     const link = (label, href, reader) => { const a = el("a", "btn-ghost", label); a.href = href; a.target = "_blank"; a.rel = "noopener noreferrer"; if (!reader) a.dataset.github = "1"; links.append(a); };
     if (r.pull) link(`Read pull request #${r.pull}`, `https://github.com/${r.repo}/pull/${r.pull}`, true);

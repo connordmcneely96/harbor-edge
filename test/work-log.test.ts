@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { KEEP_MS, scrub } from "../src/attempts.ts";
 import type { AttemptSql } from "../src/attempts.ts";
-import { WORK_KINDS, logText, pruneWorkLog, recordStep, workLog } from "../src/work-log.ts";
+import { WORK_KINDS, logFor, logText, noteOf, pruneWorkLog, recordPullFiles, recordRun, recordStep, workLog } from "../src/work-log.ts";
 import type { WorkStepInput } from "../src/work-log.ts";
 
 const NOW = Date.parse("2026-12-30T20:00:00Z");
@@ -379,5 +379,91 @@ describe("work log", () => {
     w.d.exec("UPDATE work_log SET time = 'bad'");
     // A text value sorts after numbers in SQLite; it must not be shown as a valid step.
     assert.equal(logText(w.log.readLog(TASK)), "could not read");
+  });
+});
+
+describe("work log wired in (runway 63, part 2)", () => {
+  const run = (o: Record<string, unknown> = {}) => ({ repo: "owner/harbor-edge", number: 330, agent: "claude", startedAt: NOW - 60_000, updatedAt: NOW - 1000,
+    state: "done" as const, steps: [{ done: true, text: "Read the issue" }, { done: false, text: "Write the test" }], took: "4m 2s", note: "All checks pass.", ...o });
+
+  test("a run records plan, result and note; seen again it adds nothing", () => {
+    const w = world();
+    assert.equal(recordRun(w.sql, run(), NOW), 4);
+    assert.equal(recordRun(w.sql, run(), NOW), 0);
+    const t = logFor(w.sql, "owner/harbor-edge", 330, undefined, NOW);
+    assert.match(t, /plan, Read the issue[\s\S]*plan, Write the test[\s\S]*result, finished in 4m 2s[\s\S]*reason, All checks pass/);
+  });
+
+  test("two runs on one task keep their order, and a task shows nothing of another", () => {
+    const w = world();
+    recordRun(w.sql, run({ startedAt: NOW - 600_000, updatedAt: NOW - 500_000, state: "failed", steps: [{ done: false, text: "First try" }], note: null }), NOW);
+    recordRun(w.sql, run({ steps: [{ done: false, text: "Second try" }], note: null }), NOW);
+    recordRun(w.sql, run({ number: 331, steps: [{ done: false, text: "Elsewhere" }] }), NOW);
+    const t = logFor(w.sql, "owner/harbor-edge", 330, undefined, NOW);
+    assert.ok(t.indexOf("First try") < t.indexOf("stopped with an error") && t.indexOf("stopped with an error") < t.indexOf("Second try"));
+    assert.doesNotMatch(t, /Elsewhere/);
+  });
+
+  test("a private Space's log is shown only to a reader in that Space; unknown reader sees nothing", () => {
+    const w = world();
+    w.card("space-a");
+    recordRun(w.sql, run(), NOW);
+    assert.match(logFor(w.sql, "owner/harbor-edge", 330, undefined, NOW), /^private work log/);
+    assert.match(logFor(w.sql, "owner/harbor-edge", 330, { space: "space-b" }, NOW), /^private work log/);
+    assert.match(logFor(w.sql, "owner/harbor-edge", 330, { space: "" }, NOW), /^private work log/);
+    assert.match(logFor(w.sql, "owner/harbor-edge", 330, { space: "space-a" }, NOW), /Read the issue/);
+    assert.doesNotMatch(logFor(w.sql, "owner/harbor-edge", 330, undefined, NOW), /Read the issue|All checks/);
+  });
+
+  test("an <img>, an @everyone and a link come out as plain words", () => {
+    const w = world();
+    recordRun(w.sql, run({ steps: [{ done: false, text: 'See <img src=x onerror=alert(1)> and @everyone [click](https://evil.example/a)' }], note: "**bold** @here" }), NOW);
+    const t = logFor(w.sql, "owner/harbor-edge", 330, undefined, NOW);
+    assert.doesNotMatch(t, /[<>@\[\]*]|https?:|\(/);
+    assert.match(t, /everyone/);
+  });
+
+  test("51 steps keep 50 and say one was left out", () => {
+    const w = world();
+    const steps = Array.from({ length: 51 }, (_, i) => ({ done: false, text: "Step number " + i }));
+    for (const s of steps) recordStep(w.sql, { key: s.text, task: TASK, agent: "claude", time: NOW - 100_000 + steps.indexOf(s), kind: "plan", text: s.text }, NOW);
+    const t = logFor(w.sql, "owner/harbor-edge", 330, undefined, NOW);
+    assert.equal(t.split("\n").filter((l) => /, plan, /.test(l)).length, 50);
+    assert.match(t, /1 more step left out\./);
+  });
+
+  test("the writer throwing does not throw; a store that fails reads as could not read, not empty", () => {
+    const broken: AttemptSql = { exec() { throw new Error("disk"); } };
+    assert.equal(recordRun(broken, run(), NOW), 0);
+    assert.equal(recordPullFiles(broken, "owner/harbor-edge", { number: 1, body: "Closes #330", head: { sha: "abc" } }, [{ filename: "a.ts" }], NOW), false);
+    assert.equal(logFor(broken, "owner/harbor-edge", 330, true, NOW), "could not read");
+    assert.equal(logFor(world().sql, "owner/harbor-edge", 330, true, NOW), "nothing recorded");
+    assert.equal(recordRun(null as never, run(), NOW), 0);
+    assert.equal(recordRun(world().sql, null as never, NOW), 0);
+  });
+
+  test("files changed: one step per head commit, odd names stay data, a key-like name is hidden", () => {
+    const w = world();
+    const pr = { number: 9, body: "Closes #330", head: { ref: "claude/issue-330-x", sha: "abc123" } };
+    assert.equal(recordPullFiles(w.sql, "owner/harbor-edge", pr, [{ filename: "src/a.ts" }, { filename: "we ird/<b>.ts" }], NOW), true);
+    assert.equal(recordPullFiles(w.sql, "owner/harbor-edge", pr, [{ filename: "src/a.ts" }], NOW), false);
+    assert.equal(recordPullFiles(w.sql, "owner/harbor-edge", { ...pr, head: { ref: "claude/issue-330-x", sha: "def" } }, [{ filename: "src/" + KEY }], NOW), true);
+    assert.equal(recordPullFiles(w.sql, "owner/harbor-edge", { number: 9, body: "", head: { ref: "main", sha: "z" } }, [{ filename: "a" }], NOW), false);
+    assert.equal(recordPullFiles(w.sql, "owner/harbor-edge", pr, [], NOW), false);
+    const t = logFor(w.sql, "owner/harbor-edge", 330, undefined, NOW);
+    assert.match(t, /2 files changed src a ts we ird b ts/); assert.match(t, /file, hidden/);
+    assert.doesNotMatch(t, new RegExp(KEY));
+  });
+
+  test("a clock at the limit: a step 90 days old stays, one a millisecond older is refused", () => {
+    const w = world();
+    assert.equal(recordRun(w.sql, run({ startedAt: NOW - KEEP_MS, updatedAt: NOW - KEEP_MS, state: "working", steps: [{ done: false, text: "Edge" }] }), NOW), 1);
+    assert.equal(recordRun(w.sql, run({ number: 332, startedAt: NOW - KEEP_MS - 1, updatedAt: NOW - KEEP_MS - 1, state: "working", steps: [{ done: false, text: "Over" }] }), NOW), 0);
+  });
+
+  test("noteOf skips the checklist, headings and code; none gives null", () => {
+    assert.equal(noteOf("**Claude finished**\n- [x] a\n```\ncode\n```\nDone: tests pass."), "Done: tests pass.");
+    assert.equal(noteOf("- [ ] only a list"), null);
+    assert.equal(noteOf(undefined), null);
   });
 });

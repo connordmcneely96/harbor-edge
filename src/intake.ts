@@ -48,7 +48,7 @@
  */
 import { brief, briefText, clock, ensureBriefing, holding, notesSince, seenAt, shiftOf, waitingFor, type Agent as ClockAgent, type Answer as ClockAnswer, type Briefing, type Change, type Task as BriefTask } from "./briefing";
 import { AGENT_RECORDS, answersTo } from "./agent-records";
-import { check as seatCheck } from "./seat-rights";
+import { check as seatCheck, SEAT_GATE, watchCall, watchLine } from "./seat-rights";
 import { BACKUP_RUN, backupLine, isLate, type BackupDrill } from "./backups";
 import { LABEL as GUARD_LABEL, comment as guardComment, findings as guardFindings, type PullFile as GuardFile } from "./guard";
 import * as followupsApi from "./followups";
@@ -71,6 +71,7 @@ import { engineMember, handoffBlock, mentionToken, trainEngine, trainKey, trainP
 import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
 import type { Env } from "./worker";
+import { decideRoute } from "./router";
 import { BudgetError, ROUTER_VERSION, assertDataRule, dataRulesLine, extractJson, geminiPublic, route, weeklyCaps, workersAI, type Agent } from "./models";
 import { alertChannels, alertsLine, notify, telegramChats, telegramDiagnose, type Alert } from "./notify";
 import { newVapid, pushText, sendPush, type PushSub, type VapidKeys } from "./push";
@@ -95,15 +96,17 @@ import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId,
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 import { engineOf, extractPatch, refusePatch } from "./patch";
 import { PLANTED_LINE, plantedLine, plantedOrders } from "./planted";
+import { HOLD_BUTTONS, decideByVote, gateOutside, getHold, heldNotice, holdStatusLine, noAdmins } from "./hold";
 import { saveAndCheck, sameMeaning, sayResult } from "./read-back";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet, ROUNDUP_HOUR, roundup } from "./later";
-import { qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
+import { costsOf, qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
 import { KEY_FIX, ensureOutbox, keyRefused, logWrite, once, outboxLine, outcomeOf, unsettled } from "./outbox";
 import { claimLine, forJudging } from "./claims";
 import { redText, whyRed, type Job, type Why } from "./red";
 import { answeredText, fixComment, strayed, lookFirst, notesProblem, type FixNote } from "./fix";
 import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
 import { ensureHealth, KEEP_MS as HEALTH_KEEP_MS, lookDue, ROLLBACK_PATH, ROWS_MAX, verdict, type Hit } from "./health";
+import { logFor, noteOf, recordPullFiles, recordRun } from "./work-log";
 import { pullReceiptText, receiptDue } from "./receipt";
 import { crewOf, heldBy, newestRuns, pullFor, runOf, sayComment, sayProblem, type GhComment, type GhIssue, type Run } from "./live";
 import { HUB_LABEL, HUB_READ_ERROR, HUB_RECHECK_MS, apiBillingOn, buildHubLines, decideBilling, heartbeatDue, answerComment, hubCapabilities, hubIssue, hubProgress, needsYou, hubRepos, isAdmin, pickRepo, type HubInvocation, type HubLine, type HubRowInput, type HubSeatInput } from "./hub";
@@ -936,6 +939,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const send = (r: Request) => { if (tok) r.headers.set("authorization", `Bearer ${tok}`); return base(r); };
       return orbitRoute(request, { ORBIT_MCP_URL: mcpUrl }, send);
     }
+    if (url.pathname === "/_intake/route") return Response.json(await this.routeKind(url.searchParams.get("title") ?? "", url.searchParams.get("kind") ?? "", url.searchParams.get("private") === "1"));
     return new Response("Not found", { status: 404 });
   }
 
@@ -1018,6 +1022,7 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     // Over the daily cap waits for the next run: the inbox marker has already moved past it, so it would never be seen again.
     for (const c of (await this.ctx.storage.get<Candidate[]>("intake:left")) ?? []) add(c);
+    await this.addReleased(add, log); // runway 112: a held source a person released
     log.push(`candidates: ${candidates.length}`);
     if (!candidates.length) return;
     const over = candidates.slice(this.dailyCap());
@@ -1038,6 +1043,7 @@ export class IntakeBrain extends DurableObject<Env> {
     for (const [i, c] of batch.entries()) {
       // Decision guard: a source we couldn't read (only a link, a login wall, an empty page) never becomes a card.
       await this.enrich(c).catch(() => {});
+      if (c.source !== "idea" && (await this.holdOutside(c, log))) continue; // runway 112: planted orders wait for a person
       c.facts = await this.sourceFacts(c).catch(() => null);
       // 638Y: a sign-in page, an app shell (CSS/JS only) or an uploaded file is not content, unless the person said what it is.
       const unseen = c.facts && ["sign-in-wall", "code-dump", "upload"].includes(c.facts.kind) && substance(c.note ?? "").length < 40;
@@ -2104,8 +2110,10 @@ export class IntakeBrain extends DurableObject<Env> {
   // ── 640B · Claude's seat in the engine hub (src/hub.ts) ───────────────────────────────────────
 
   /** Runway 107: the gateway asks before passing an agent's call to Rowboat. A person's call is always ok. A refused post by a draft-only seat is kept as a draft for a person. */
-  async seatGate(call: { agent: boolean; who: string; method: string; path: string; body?: string }): Promise<{ ok: boolean; reason?: string; lacks?: string; kept?: boolean }> {
+  async seatGate(call: { agent: boolean; who: string; method: string; path: string; body?: string; skipped?: boolean }): Promise<{ ok: boolean; reason?: string; lacks?: string; kept?: boolean }> {
     if (!call?.agent) return { ok: true };
+    // Part 2: watching only. It writes what it would refuse (src/seat-rights.ts), keeps no draft, and always answers ok.
+    if (SEAT_GATE === "watch") { await watchCall(this.ctx.storage, call).catch(() => {}); return { ok: true }; }
     const v = seatCheck({ who: call.who, method: call.method, path: call.path, body: call.body });
     if (v.ok) return { ok: true };
     let kept = false;
@@ -2274,6 +2282,7 @@ export class IntakeBrain extends DurableObject<Env> {
       },
       seats: async () => seatsFrom(((await this.harbor("GET", "/v1/members")) as { members: { id: string; displayName?: string; kind?: string; ownerId?: string; agentKind?: string }[] }).members),
       isPrivate: async () => this.isPrivateSpace(await this.digestSpace()).catch(() => true),
+      routeKind: (title, kind) => this.routeKind(title, kind, true), // sprint text is the team's: only a model that doesn't train on it
     });
   }
 
@@ -3195,7 +3204,7 @@ export class IntakeBrain extends DurableObject<Env> {
   /** For the progress card on the Bridge (294): counts only, no sprint text. */
   async sprintProgress(): Promise<Record<string, unknown>> {
     const { states, src } = await this.sprintStates();
-    return { at: new Date(src.at).toISOString(), github: src.builds !== null && src.pulls !== null, ...progressOf(src.list, states, src.weeks), quality: this.quality(src.rows, 28), qualityBefore: this.quality(src.rows, 28, 28), backups: await this.backups() };
+    return { at: new Date(src.at).toISOString(), github: src.builds !== null && src.pulls !== null, ...progressOf(src.list, states, src.weeks), quality: this.quality(src.rows, 28), qualityBefore: this.quality(src.rows, 28, 28), costs: this.costs(), backups: await this.backups() };
   }
   /** The last `days`, ending `ago` days back. Null when GitHub could not be read: unknown is not zero. */
   private quality(rows: PullRow[] | null | undefined, days: number, ago = 0): Quality | null {
@@ -3321,6 +3330,7 @@ export class IntakeBrain extends DurableObject<Env> {
       this.standup().replace(/^\n?/, ""),
       flagsLine(openFlags(this.ctx.storage.sql)),
       missesLine(this.ctx.storage.sql),
+      holdStatusLine(this.ctx.storage.sql, this.holdAdmins()), // runway 112
       `Cards waiting for ✅: ${n("posted")} · specs waiting for approval: ${n("spec")} · queued for a lane: ${n("queued")}. Lane limit ${this.maxOpenPerLane()}, daily intake cap ${this.dailyCap()}.`,
       await this.deployLine(),
       await this.backupLine(),
@@ -3341,6 +3351,7 @@ export class IntakeBrain extends DurableObject<Env> {
       ),
       await this.sprintsLine(),
       await this.breakerLine(),
+      await watchLine(this.ctx.storage).catch(() => "Seat watch: could not read the log."),
       await this.loopLine(),
       ruleStatusLine([...(await this.ctx.storage.list({ prefix: RULES_KEY })).values()] as never[]),
     ].filter(Boolean).join("\n");
@@ -3651,7 +3662,9 @@ export class IntakeBrain extends DurableObject<Env> {
           const c = comments.find((x) => x.user?.login === "claude[bot]" && x.issue_url?.endsWith(`/issues/${r.number}`) && Date.parse(x.created_at ?? "") === r.startedAt);
           if (r.state === "done" && c && builderVerdict([c])?.state === "blocked") r.state = "blocked";
           const priv = hidden(repo, r.number);
-          runs.push({ ...r, ...(priv ? { steps: [] } : {}), title: priv ? null : titles.get(`${repo}#${r.number}`) ?? null, pull: pullFor(r.number, pulls), open: issues.find((i) => i.number === r.number)?.state === "open" });
+          try { recordRun(this.ctx.storage.sql, { ...r, agent: "claude", note: noteOf(c?.body) }, now); } catch { /* the log never stops the screen */ } // runway 63
+          runs.push({ ...r, log: priv ? "private work log, not shown to this reader" : logFor(this.ctx.storage.sql, repo, r.number, undefined, now), // the reader's Space is not known here: a private log stays hidden, by the same rule as the title
+             ...(priv ? { steps: [] } : {}), title: priv ? null : titles.get(`${repo}#${r.number}`) ?? null, pull: pullFor(r.number, pulls), open: issues.find((i) => i.number === r.number)?.state === "open" });
         }
       } catch (err) {
         console.error(JSON.stringify({ msg: "agents screen can't read a repo", repo, error: String(err).slice(0, 200) }));
@@ -4249,6 +4262,7 @@ export class IntakeBrain extends DurableObject<Env> {
         files.push(...got);
         if (got.length < 100) break;
       }
+      recordPullFiles(this.ctx.storage.sql, repo, pr, files, Date.now()); // runway 63: never throws
       await checkRules({ gh: (m, p, b) => this.gh(m, p, b), get: (k) => this.ctx.storage.get(k), put: (k, v) => this.ctx.storage.put(k, v), priorTries: (r, n, p) => { try { return Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM attempts WHERE repo = ? AND issue = ? AND key != ?", r.toLowerCase(), n, `pr:${r.toLowerCase()}#${p}`).toArray()[0]?.n ?? 0); } catch { return 0; } } }, repo, pr, files).catch((err) => console.error(JSON.stringify({ msg: "loop rules failed", error: String(err).slice(0, 200) }))); // runway 130: report only
       const cut = files.length >= 3000, list = guardFindings(files), hit = list.length > 0 || cut; // GitHub lists at most 3000 files
       if (hit) await this.gh("POST", `/repos/${repo}/issues/${pr.number}/labels`, { labels: [GUARD_LABEL] });
@@ -5536,6 +5550,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
 
   /** A vote went through the gateway: act on it if a person tapped a card's button. */
   async onVote(spaceId: string, messageId: string, answerId: number): Promise<void> {
+    if (await this.onHoldVote(spaceId, messageId, answerId)) return; // runway 112
     const sp = await this.ctx.storage.get<SpecPoll>(`specpoll:${messageId}`);
     if (sp) {
       const { message } = (await this.harbor("GET", `/v1/spaces/${spaceId}/messages/${messageId}`)) as { message: Msg };
@@ -6066,6 +6081,84 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     if (prev !== null && next === prev) return; // nothing changed: no empty commit (the main guard would flag it)
     await this.gh("PUT", `/repos/${repo}/contents/${path}`, { message, content: b64(next), ...(sha ? { sha } : {}) });
   }
+
+  /** Runway 209: who routes a kind the table does not know. One call, inside the spend cap and the breaker; a failure is "a person decides". */
+  async routeKind(title: string, kind: string, isPrivate: boolean) {
+    const r = route("lld.answer", this.env, isPrivate ? "team" : "public");
+    return decideRoute({ kind, title }, {
+      dataClass: isPrivate ? "team" : "public", noTraining: r.provider === "workers-ai",
+      ask: async (prompt) => {
+        await this.spendCheck(r.agent);
+        const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You return strict JSON. /no_think" }, { role: "user", content: prompt }], 200));
+        this.spendRecord(r.agent, out.usd);
+        return out.text;
+      },
+    });
+  }
+  /** Cost per passed build for the Bridge (202). Null = could not read the log; [] = nothing found. Never throws. */
+  private costs(): ReturnType<typeof costsOf> | null {
+    try { return costsOf(this.ctx.storage.sql.exec("SELECT repo, issue, agent, at, outcome FROM attempts").toArray().map((t) => ({ repo: String(t.repo), issue: Number(t.issue), agent: String(t.agent), at: Number(t.at), outcome: String(t.outcome) })), Date.now(), 28); } catch { return null; }
+  }
+  // ── runway 112: planted orders wait for a person (the rules are in hold.ts) ──
+
+  /** Who may release: HARBOR_ADMINS, and while that is empty the people who may merge. Both are lists only a person edits. */
+  private holdAdmins(): string { return this.env.HARBOR_ADMINS?.trim() ? this.env.HARBOR_ADMINS : this.env.MERGE_MEMBERS ?? ""; }
+
+  /** True = held; the caller skips the source. Never throws and never lets a source through on a failure. The held text is never kept. */
+  private async holdOutside(c: Candidate, log: string[]): Promise<boolean> {
+    try {
+      const g = gateOutside(this.ctx.storage.sql, { source: "message", text: `${c.title}\n${c.text}`, link: c.url, hiddenOrders: c.hidden }, Date.now());
+      if (!g.held) return false;
+      log.push(`held ${c.id}${g.failed ? " (store failed)" : ""}`);
+      const row = g.row;
+      if (row) await this.ctx.storage.put(`holdcand:${row.id}`, { id: c.id, source: c.source, url: c.url, title: "", author: "", text: "", ...(c.privateSpace ? { privateSpace: c.privateSpace } : {}), ...(c.by ? { by: c.by } : {}), ...(c.note ? { note: c.note } : {}) } satisfies Candidate);
+      if (row && row.state !== "held") return true;
+      const key = row ? String(row.id) : `x:${c.id}`;
+      const space = c.privateSpace ?? (await this.digestSpace()); // a private save is answered in its own space only
+      let line = await this.ctx.storage.get<string>(`holdline:${key}`);
+      if (!line) {
+        line = ((await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: heldNotice(g, this.holdAdmins()), actingMode: "direct" })) as { message: { id: string } }).message.id;
+        await this.ctx.storage.put(`holdline:${key}`, line);
+      }
+      if (row && !noAdmins(this.holdAdmins()) && !(await this.ctx.storage.get(`holdbtn:${key}`))) {
+        const question = "Release or drop this held item?";
+        const poll = ((await this.harbor("POST", `/v1/spaces/${space}/messages`, { threadRoot: line, body: `${question}\n1. Release\n2. Drop`, poll: { question, answers: HOLD_BUTTONS.map((text, i) => ({ text, emoji: i ? "🗑️" : "✅" })), durationHours: BUTTON_HOURS }, actingMode: "direct" })) as { message: { id: string } }).message.id;
+        await this.ctx.storage.put(`holdpoll:${poll}`, { holdId: row.id });
+        await this.ctx.storage.put(`holdbtn:${key}`, poll);
+      }
+    } catch (err) {
+      log.push(`hold line failed: ${String(err).slice(0, 120)}`); // the source stays held; the next run tries the line again
+    }
+    return true;
+  }
+
+  /** A tap on Release or Drop. True when the message is a held-item poll. */
+  private async onHoldVote(spaceId: string, messageId: string, answerId: number): Promise<boolean> {
+    const hp = await this.ctx.storage.get<{ holdId: number }>(`holdpoll:${messageId}`);
+    if (!hp) return false;
+    try {
+      const { message } = (await this.harbor("GET", `/v1/spaces/${spaceId}/messages/${messageId}`)) as { message: Msg & { threadRoot?: string } };
+      const agents = await this.agentIds(); // cannot tell who is an agent: nobody is released
+      for (const id of (message.poll?.votes ?? []).find((v) => v.answerId === answerId)?.memberIds ?? []) {
+        const d = decideByVote(this.ctx.storage.sql, hp.holdId, answerId, { id, name: await this.nameOf(id), agent: agents.has(id) }, this.holdAdmins());
+        if (d.changed && answerId === 1) await this.schedule("daily");
+        if (d.changed || d.refused) await this.say(spaceId, message.threadRoot ?? messageId, d.message);
+      }
+    } catch { /* nothing is released on an error */ }
+    return true;
+  }
+
+  /** Released holds come back as candidates (kept in storage, so a restart in the middle loses nothing). */
+  private async addReleased(add: (c: Candidate) => void, log: string[]): Promise<void> {
+    try {
+      for (const [k, c] of await this.ctx.storage.list<Candidate>({ prefix: "holdcand:" })) {
+        const row = getHold(this.ctx.storage.sql, Number(k.slice(9)));
+        if (!row || row.state === "dropped" || row.state === "expired" || this.ctx.storage.sql.exec("SELECT 1 FROM items WHERE id = ?", c.id).toArray().length) await this.ctx.storage.delete(k);
+        else if (row.state === "released") await this.addLinks(c.url, add, { note: c.note, privateSpace: c.privateSpace, by: c.by }); // read again; the released hold lets it pass
+      }
+    } catch (err) { log.push(`released holds not read: ${String(err).slice(0, 120)}`); }
+  }
+
 
   /** Runway 152: the change receipt for a pull request, read from GitHub. "" means send the plain line; this never throws. */
   private async receiptFor(repo: string, pr: number, sha: string): Promise<string> {
