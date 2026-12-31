@@ -125,3 +125,26 @@ export default { async test() {
   assert.match(reviewBrief(orderFrom("**Goal:** g"), [{ filename: "src/a.ts", patch: "+x" }]), /Goal: g/);
   assert.equal(plainWords("_a_ @b"), "a b");
 } };`));
+
+test("kept draft pairs are stored, de-duplicated and capped in a real Durable Object's SQL", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { noteFirstDraft, keepApproved, lessonsText, MAX_PAIRS } from "./src/draft-pairs.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.sql = state.storage.sql; }
+  run() {
+    const spec = (n, d) => ({ title: "Spec " + n, description: d, acceptance: ["a"], evidence: ["b"], out_of_scope: [] });
+    const w = { approvedBy: "Connor", card: "H-AAAAAA", privateSpace: false, at: Date.UTC(2026, 11, 31) };
+    assert.equal(lessonsText(this.sql).startsWith("📚 No lesson yet: no edited specs"), true);
+    for (let n = 1; n <= MAX_PAIRS + 1; n++) {
+      assert.equal(noteFirstDraft(this.sql, "i" + n, spec(n, "one"), false, n), "kept");
+      assert.equal(keepApproved(this.sql, "i" + n, spec(n, "two"), w).result, "kept");
+    }
+    noteFirstDraft(this.sql, "i202", spec(202, "one"), false, 1);
+    assert.equal(keepApproved(this.sql, "i202", spec(202, "one"), w).result, "unchanged");
+    const n = this.sql.exec("SELECT COUNT(*) AS n FROM draft_pairs").toArray()[0].n;
+    assert.equal(n, MAX_PAIRS);
+    assert.equal(this.sql.exec("SELECT COUNT(*) AS n FROM draft_pairs WHERE instr(draft, 'Spec 1' || char(10)) = 1").toArray()[0].n, 0);
+    assert.equal(this.sql.exec("SELECT COUNT(*) AS n FROM draft_pairs WHERE instr(draft, 'Spec 2' || char(10)) = 1").toArray()[0].n, 1);
+    assert.match(lessonsText(this.sql), /\\d+ lessons? from 200 kept pairs/);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));

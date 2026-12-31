@@ -85,6 +85,7 @@ import { checkPull as checkRules, ruleStatusLine, KEY as RULES_KEY } from "./loo
 import { failureSignature, judge, loadThread, loopStatusLine, noteDone, noteFailure, stopLine, type LoopEvent, type LoopRole, type ThreadLoop } from "./loop-guard";
 import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
 import { craftRoute, scrapeRoute } from "./craft-anything";
+import { keepApproved, lessonsText, noteFirstDraft } from "./draft-pairs";
 import { buildTask, isTaskRecord, type TaskOrigin, type TaskRecord } from "./task-shape";
 import { proposalMessage, proposalOf, proposalUnread } from "./proposal";
 import { DEPLOYS, SPRINT_LIST_PATH, SPRINT_LIST_TTL, approvedLine, buildsByRunway, confirmedLine, liveUpTo, mergesByWeek, parseSprintList, progressOf, pullsByRunway, settle, stateNow, stillWaiting, whyNotApprovable, type DoneRule, type LiveUpTo, type SprintApproval, type SprintBuild, type SprintList, type SprintProgress, type SprintSource, type SprintState } from "./sprint-list";
@@ -5379,6 +5380,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       await this.putFile(this.knowledgeRepo(), `knowledge/specs/${specSlug}.md`, () => specMd, `Garden: spec ${d.title.slice(0, 60)}`).catch(() => {});
       await this.gardenUpdate(itemId, "approved", { spec: `specs/${specSlug}`, repo: saved.repo });
     }
+    this.draftPairNote(itemId, "approved", approvedBy, d);
     await this.promote(itemId, log);
     if (!row.origin_space) await this.notebook("add", { items: [{ title: `Approved spec — ${d.title}`.slice(0, 200), content: renderSpec(d, saved.gate, saved.repo, { url: String(row.url), title: String(row.title) }, cell) }] }).catch(() => {});
     return "approved";
@@ -5583,6 +5585,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   /** Re-draft one spec. An approved-but-unfiled spec goes back to waiting for approval first, so the new draft is approved again by a person. */
   private async redraft(itemId: string, notes: string): Promise<void> {
     await this.reviseMiss(itemId, notes); // runway 77: a person's revise note is the miss
+    this.draftPairNote(itemId, "first");
     // An approved spec waits for a lane as 'approved', or as 'queued' once a lane was full (promote()).
     this.ctx.storage.sql.exec("UPDATE items SET status = 'spec' WHERE id = ? AND status IN ('approved','queued') AND issue IS NULL", itemId);
     this.bridgeCache = null;
@@ -6333,6 +6336,21 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   private async crossCheck(space: string, root: string, repo: string, pr: number, head: string, item: Record<string, unknown>): Promise<void> {
     if (await this.paused()) return;
     await crossCheckGreen(this.crossIO(), { repo, pr, head, space, root, issue: item.issue == null ? null : Number(item.issue), issueRepo: item.issue_repo == null ? null : String(item.issue_repo) });
+  }
+
+  /** Runway 206: keep a revised spec's first draft beside the approved one. Never throws, never awaited work: it can't stop an approval or a revise. */
+  private draftPairNote(itemId: string, step: "first" | "approved", approvedBy = "", d?: unknown): void {
+    try {
+      const sql = this.ctx.storage.sql, row = sql.exec("SELECT draft, origin_space FROM items WHERE id = ?", itemId).toArray()[0];
+      if (!row) return;
+      if (step === "first") void noteFirstDraft(sql, itemId, (JSON.parse(String(row.draft ?? "null")) as SpecDraft | null)?.draft, !!row.origin_space, Date.now());
+      else void keepApproved(sql, itemId, d, { approvedBy, card: trackerId(itemId), privateSpace: !!row.origin_space, at: Date.now() });
+    } catch { /* a failure to keep a pair is not a failure to approve */ }
+  }
+
+  /** `@LLD Agent lessons`. */
+  lessonsLine(): string {
+    return lessonsText(this.ctx.storage.sql);
   }
 }
 const receiptBusy = new Set<string>();
