@@ -60,11 +60,11 @@ test("all 35 controls have an answer, and no answer is for an unknown control", 
   assert.deepEqual(ids.filter((i) => !Object.hasOwn(answers, i)), []);
   assert.deepEqual(Object.keys(answers).filter((k) => !ids.includes(k)), []);
 });
-test("every proof and caller still points at a real file and line, and a failure names the control", () => {
+test("every proof and caller still points at real code, and a failure names the control", () => {
   assert.deepEqual(gone(answers), []);
   // The check can fail: a line that moved, a file that is gone, and a caller that is gone are each named.
-  const bad = gone({ "AUT-05": { ...answers["AUT-05"], proof: "src/merge.ts:99999" }, "DIS-01": { ...answers["DIS-01"], proof: "src/nope.ts:1" }, "RES-04": { ...answers["RES-04"], calledBy: ["src/intake.ts:99999999"] } });
-  assert.equal(bad.length, 3); assert.match(bad[0], /^AUT-05: proof src\/merge\.ts:99999: the file has no line/); assert.match(bad[1], /^DIS-01: .*isn't there/); assert.match(bad[2], /^RES-04: caller/);
+  const bad = gone({ "AUT-05": { ...answers["AUT-05"], proof: "src/merge.ts#function nobodyMerges" }, "DIS-01": { ...answers["DIS-01"], proof: "src/nope.ts:1" }, "RES-04": { ...answers["RES-04"], calledBy: ["src/intake.ts#noSuchCall("] } });
+  assert.equal(bad.length, 3); assert.match(bad[0], /^AUT-05: proof src\/merge\.ts#function nobodyMerges: the file no longer holds/); assert.match(bad[1], /^DIS-01: .*isn't there/); assert.match(bad[2], /^RES-04: caller/);
 });
 test("each answer is checked on the file's own date and none of them turns into not checked", () => {
   const c = readControls(raw), r = judge(c.controls, answers, ROOT, FILE_NOW);
@@ -77,8 +77,8 @@ test("each answer is checked on the file's own date and none of them turns into 
 test("a met answer with no caller, or a caller that is gone, is not met", () => {
   assert.equal(one(met({ calledBy: [] })).state, "not checked");
   assert.match(one(met({ calledBy: undefined })).why, /what calls it/);
-  assert.match(one(met({ calledBy: ["package.json"] })).why, /not a file and line/);
-  assert.match(one(met({ calledBy: ["nope.ts:1"] })).why, /not a file and line/);
+  assert.match(one(met({ calledBy: ["package.json"] })).why, /not a file and a place/);
+  assert.match(one(met({ calledBy: ["nope.ts:1"] })).why, /not a file and a place/);
 });
 test("the page is made again from the answers and matches docs/agent-baseline.md", () => {
   const d = mkdtempSync(join(tmpdir(), "ab-page-")), out = join(d, "page.md"), said = [];
@@ -109,32 +109,14 @@ test("the public files hold no secret, address, private repo name or way in", ()
   }
 });
 
-// A line that moved but is still some other code would pass "the line exists". So each place also names what must be on that line.
-const ANCHORS = {
-  ".github/workflows/ci.yml:29": "npm run typecheck", ".github/workflows/ci.yml:31": "npm test", ".github/workflows/ci.yml:33": "check-embeds", ".github/workflows/main-guard.yml:12": "Main guard",
-  "scripts/planted-faults.mjs:1": "Planted-fault", "scripts/skills-gate.mjs:1": "node", "skills/registry.json:1": "{",
-  "src/agent-records.ts:16": "interface AgentRecord", "src/agent-records.ts:40": "AGENT_RECORDS",
-  "src/agent.ts:475": "mcpServers(", "src/agent.ts:479": "renderSkills", "src/agent.ts:732": "turnOff(", "src/agent.ts:788": "gateFor(", "src/agent.ts:818": "callTool(",
-  "src/attempts.ts:15": "KEEP_MS", "src/breaker-use.ts:254": "function guarded", "src/budget-watch.ts:86": "function noteWatch", "src/cross-check.ts:339": "function onGreen", "src/guard.ts:29": "function findings",
-  "src/intake.ts:777": "HARBOR_INTERNAL_KEY", "src/intake.ts:1462": "spendCheck(", "src/intake.ts:1487": "guarded(", "src/intake.ts:2651": "paused()", "src/intake.ts:2973": "AGENT_RECORDS", "src/intake.ts:3813": "crewOf(",
-  "src/intake.ts:3881": "mayMerge(", "src/intake.ts:3956": "mayMerge(", "src/intake.ts:4286": "this.crossCheck(", "src/intake.ts:4370": "crossCheckSweep(", "src/intake.ts:6446": "AGENT_RECORDS", "src/intake.ts:6477": "crossCheckGreen(",
-  "src/mcp.ts:160": "is off:", "src/merge.ts:11": "function mayMerge", "src/models.ts:16": "ROUTER_VERSION", "src/outbox.ts:73": "function logWrite", "src/receipt.ts:439": "function pullReceiptText",
-  "src/roster-guard.ts:217": "function dailyUnplanned", "src/sandbox-policy.ts:97": "function checkBox", "src/seat-rights.ts:120": "function check", "src/seat-rights.ts:133": "SEAT_GATE",
-  "src/tool-gate.ts:170": "function fingerprint", "src/tool-gate.ts:255": "function permissions", "src/tool-gate.ts:299": "function revoke", "src/tool-gate.ts:479": "gateFor",
-  "src/tool-hook.ts:446": "function addRecord", "src/trace.ts:30": "function recordTrace", "src/trust.ts:496": "function failedCheck",
-};
-/** Places whose line no longer holds what it is meant to, each naming its control. A place with no anchor is a miss too. */
-const drifted = (all, root = ROOT) => Object.entries(all).flatMap(([id, a]) => [a?.proof, ...(a?.calledBy ?? [])].filter((p) => typeof p === "string" && /:\d+$/.test(p)).flatMap((p) => {
-  const [f, n] = [p.replace(/:\d+$/, ""), Number(p.replace(/^.*:/, ""))], want = ANCHORS[p];
-  if (!want) return [`${id}: ${p} has no anchor in the test`];
-  try { const row = readFileSync(join(root, f), "utf8").split("\n")[n - 1] ?? ""; return row.includes(want) ? [] : [`${id}: ${p} no longer holds "${want}"`]; } catch { return [`${id}: ${p} could not be read`]; }
-}));
-test("each proof line still holds the code it was chosen for, and a moved line names its control", () => {
-  assert.deepEqual(drifted(answers), []);
-  const bad = drifted({ "AUT-05": { proof: "src/merge.ts:12" }, "RES-02": { proof: "src/tool-gate.ts:299", calledBy: ["src/mcp.ts:161"] }, "DIS-01": { proof: "src/agent-records.ts:41" }, "X-1": { proof: "package.json:1" } });
-  assert.equal(bad.length, 4); assert.match(bad[0], /^AUT-05: src\/merge\.ts:12 has no anchor/);
-  assert.deepEqual(drifted({ "AUT-05": { proof: "src/merge.ts:11", calledBy: ["src/intake.ts:3956"] } }, ROOT), []);
-  // the same anchor on the wrong line is what a real move looks like
-  const moved = { ...ANCHORS }; ANCHORS["src/merge.ts:11"] = "something that moved away";
-  try { assert.match(drifted({ "AUT-05": { proof: "src/merge.ts:11" } })[0], /^AUT-05: src\/merge\.ts:11 no longer holds/); } finally { ANCHORS["src/merge.ts:11"] = moved["src/merge.ts:11"]; }
+test("review: proofs name code, not line numbers, so an ordinary change elsewhere never turns this red", () => {
+  const places = Object.values(answers).flatMap((a) => [a.proof, ...(a.calledBy ?? [])]).filter((p) => p !== undefined);
+  assert.ok(places.length > 40); assert.deepEqual(places.filter((p) => !/^[\w./-]+#.{4,}$/.test(p)), []);
+  assert.ok(!Object.values(answers).some((a) => /\.ts:\d/.test(a.note)), "a line number in a note goes out of date");
+  const d = mkdtempSync(join(tmpdir(), "ab-move-"));
+  try {
+    writeFileSync(join(d, "a.ts"), "one\ntwo\nexport function pay() {}\n"); assert.equal(proofOk("a.ts#function pay", d).ok, true);
+    writeFileSync(join(d, "a.ts"), "new\nlines\nhere\none\ntwo\nexport function pay() {}\n"); assert.equal(proofOk("a.ts#function pay", d).ok, true);
+    writeFileSync(join(d, "a.ts"), "export function buy() {}\n"); assert.match(proofOk("a.ts#function pay", d).why, /no longer holds/); assert.match(proofOk("b.ts#x", d).why, /isn't there/);
+  } finally { rmSync(d, { recursive: true, force: true }); }
 });

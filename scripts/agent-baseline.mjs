@@ -32,14 +32,14 @@ export function readControls(raw) {
   return { controls: list, questions: raw.questions };
 }
 
-/** "src/x.ts:12" must be a real file inside the repo, with that line in it. A link must be https. */
+/** "src/x.ts:12" must be a real file inside the repo, with that line in it. "src/x.ts#function pay" must hold those words: it survives a line that moves. A link must be https. */
 export function proofOk(proof, root, fs = { readFileSync, realpathSync, statSync }) {
   if (typeof proof !== "string" || !proof.trim()) return { ok: false, why: "no proof given" };
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(proof)) {
     let u; try { u = new URL(proof); } catch { return { ok: false, why: "the link can't be read" }; }
     return u.protocol === "https:" && !u.username && !/\s/.test(proof) ? { ok: true, link: true } : { ok: false, why: "the link isn't a plain https link" };
   }
-  const m = /^(.+?)(?::(\d+))?$/.exec(proof.trim());
+  const m = /^([^#]+?)(?::(\d+)|#(.+))?$/.exec(proof.trim()); if (!m) return { ok: false, why: "no proof given" };
   try {
     const top = fs.realpathSync(resolve(root)), file = fs.realpathSync(resolve(top, m[1]));
     if (file === top || !file.startsWith(top + sep)) return { ok: false, why: "the file is outside the repo" };
@@ -49,6 +49,7 @@ export function proofOk(proof, root, fs = { readFileSync, realpathSync, statSync
       if (Number(m[2]) < 1 || Number(m[2]) > rows.length) return { ok: false, why: `the file has no line ${m[2]}` };
       if (!rows[Number(m[2]) - 1].trim()) return { ok: false, why: `line ${m[2]} is empty` };
     }
+    if (m[3] && !fs.readFileSync(file, "utf8").includes(m[3])) return { ok: false, why: `the file no longer holds "${line(m[3], 60)}"` };
     return { ok: true, link: false };
   } catch (e) { return { ok: false, why: e?.code === "ENOENT" ? "the file isn't there" : "the file could not be read" }; }
 }
@@ -74,7 +75,7 @@ export function judge(controls, answers, root, now, fs) {
     // What calls it: each named place must be real too, or "met" is for code nothing runs.
     const by = Array.isArray(a.calledBy) ? a.calledBy : [];
     if (!by.length) return row("not checked", "it says met, but not what calls it");
-    for (const c of by) { const q = proofOk(c, root, fs); if (!q.ok || q.link || !/:\d+$/.test(String(c))) return row("not checked", `it says met, but a caller is not a file and line (${line(c, 60)})`); }
+    for (const c of by) { const q = proofOk(c, root, fs); if (!q.ok || q.link || !/:\d+$|#./.test(String(c))) return row("not checked", `it says met, but a caller is not a file and a place in it (${line(c, 60)})`); }
     return row("met", line(a.note, 400), { proof: line(a.proof), link: p.link, calledBy: by.map((c) => line(c, 80)) });
   });
   rows.sort((x, y) => STATES.indexOf(x.state) - STATES.indexOf(y.state));
