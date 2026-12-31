@@ -306,3 +306,23 @@ export class T extends DurableObject {
     return "ok";
   } }
 export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("m")).run(), "ok"); } };`, true));
+
+test("a repeated mistake is proposed once from a real Durable Object's SQL, in Cloudflare's own runtime (runway 127)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { ensureMisses, recordMiss } from "./src/misses.ts";
+import { ruleStep, rulesReply, declineProposal } from "./src/rule-from-mistake.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.sql = state.storage.sql; }
+  async run() {
+    const now = Date.UTC(2026, 11, 31); ensureMisses(this.sql);
+    for (const ref of ["PR 4", "PR 5"]) recordMiss(this.sql, { key: ref, repo: "o/r", ref, kind: "dropped", agent: "claude", lane: "engine", at: now - 1000, reason: "say what you could not review" }, now);
+    const posts = [];
+    const host = { sql: this.sql, read: async () => ({ state: "read", text: "- Keep PRs small.\\n" }), post: async (b) => { posts.push(b); }, refused: () => true };
+    assert.equal(await ruleStep(host, now), 1);
+    assert.equal(await ruleStep(host, now), 0);
+    assert.equal(posts.length, 1); assert.match(posts[0], /pull\\/4/);
+    assert.match(rulesReply(this.sql, { state: "unread" }, now), /could not read AGENTS.md/);
+    assert.match(declineProposal(this.sql, /ID .(\\w+)./.exec(posts[0])[1]), /Turned down/);
+    assert.equal(await ruleStep({ ...host, sql: { exec() { throw new Error("down"); } } }, now), 0);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
