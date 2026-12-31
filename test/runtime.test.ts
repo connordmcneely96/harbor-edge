@@ -265,3 +265,14 @@ export class T extends DurableObject { constructor(state, env) { super(state, en
     return "ok";
   } }
 export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
+
+test("the fleet check answers inside Cloudflare's own runtime, and an unreadable store or list never throws", () => inWorkerd(`import assert from "node:assert/strict";
+import { fleetReply } from "./src/fleet-check.ts";
+export default { async test() {
+  const ok = fleetReply({ exec: () => ({ toArray: () => [] }) }, ["Claude"], Date.UTC(2026, 11, 31));
+  assert.match(ok, /^Fleet check: 6 agents/);
+  assert.match(ok, /week: no use on record/);
+  const down = fleetReply({ exec: () => { throw new Error("down"); } }, null, Date.UTC(2026, 11, 31));
+  assert.match(down, /Room members: could not read/);
+  assert.match(fleetReply({ exec: () => ({ toArray: () => [] }) }, null, NaN), /could not read the agent records/);
+} };`));
