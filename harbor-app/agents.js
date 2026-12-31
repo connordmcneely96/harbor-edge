@@ -279,6 +279,7 @@ export function createAgents({ api, apex, $, sheet, ask }) {
           }
           kids.push(d);
         }
+        if (j.toolsRead === false) kids.push(el("p", "hint blocked", "Harbor could not read the tool list. That is not the same as no tools."));
       }
       body.replaceChildren(...kids);
     })().catch(() => body.replaceChildren(el("p", "hint", "Harbor could not read this.")));
