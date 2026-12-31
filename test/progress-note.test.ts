@@ -1,8 +1,13 @@
 // #416 (runway 205, part 1): six-field progress note and strict review form.
 import { test } from "node:test";
+import { DatabaseSync } from "node:sqlite";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { noteView, evidenceLink, adviceRows } from "../harbor-app/agents.js";
+import type { AttemptSql } from "../src/attempts.ts";
 import {
   writeNote, readNote, writeReview, readReview, fitPhone, hasEvidence,
+  ensureNotes, hearNote, hearReview, noteFor, adviceFor, progressFor, stamp, type HeardMsg,
   COULD_NOT_READ, NOT_GIVEN, PHONE_LINES,
 } from "../src/progress-note.ts";
 
@@ -313,3 +318,277 @@ test("hasEvidence: link or command only", () => {
     assert.equal(hasEvidence(s), false, String(s));
   }
 });
+
+// ---- #507 (runway 205, part 2): keep the newest note per task thread, keep review advice, show both. Runs on node:sqlite. ----
+{
+
+const wrap = (d: DatabaseSync): AttemptSql => ({
+  exec: (q, ...b) => {
+    const st = d.prepare(q);
+    if (/^\s*SELECT/i.test(q)) return { toArray: () => st.all(...(b as never[])) as Record<string, unknown>[] };
+    st.run(...(b as never[]));
+    return { toArray: () => [] };
+  },
+});
+const T = Date.UTC(2026, 11, 31, 6, 0);
+const LINK = "https://github.com/connordmcneely96/harbor-edge/pull/9";
+
+/** A database shaped like Harbor's: one card thread with a build issue and a pull request, one hub thread with an issue only. */
+function world() {
+  const d = new DatabaseSync(":memory:"), sql = wrap(d);
+  d.exec("CREATE TABLE items (id TEXT, space_id TEXT, root_id TEXT, issue INTEGER, issue_repo TEXT, status TEXT)");
+  d.exec("CREATE TABLE pulls (repo TEXT, pr INTEGER, item_id TEXT, state TEXT)");
+  d.exec("CREATE TABLE hub (id TEXT, repo TEXT, issue INTEGER, space_id TEXT, root_id TEXT)");
+  d.exec("INSERT INTO items VALUES ('c1','S','R1',7,'o/Repo','building'), ('c2','S','R2',8,'o/Repo','building')");
+  d.exec("INSERT INTO pulls VALUES ('o/Repo',9,'c1','open')");
+  d.exec("INSERT INTO hub VALUES ('h1','o/Repo',11,'S','H1')");
+  ensureNotes(sql); // Harbor makes the two tables lazily; here they exist from the start so "nothing stored" can be counted
+  return { d, sql };
+}
+const note = (over: Record<string, unknown> = {}) => {
+  const w = writeNote({ goal: "Show notes", next: "write tests", done: [{ what: "module", evidence: LINK }, { what: "claimed", evidence: "trust me" }], ...over } as never);
+  assert.equal(w.ok, true);
+  return (w as { text: string }).text;
+};
+const msg = (body: string, over: Partial<HeardMsg> = {}): HeardMsg => ({ spaceId: "S", threadRootId: "R1", messageId: "m1", body, private: false, ...over });
+const rows = (d: DatabaseSync, t: string) => d.prepare(`SELECT * FROM ${t}`).all() as Record<string, unknown>[];
+
+test("a note in a task's thread is kept, and shows goal, done with link, not done (the unevidenced one) and next", () => {
+  const { sql } = world();
+  assert.equal(hearNote(sql, msg(note()), T), "kept");
+  const v = noteFor(sql, "o/repo", 7);
+  assert.equal(v.state, "found");
+  if (v.state !== "found") return;
+  assert.equal(v.goal, "Show notes");
+  assert.equal(v.next, "write tests");
+  assert.deepEqual(v.done, [{ what: "module", evidence: LINK }]);
+  assert.deepEqual(v.notDone, ["claimed"]);
+  assert.equal(v.moved, 0); // writeNote already moved it; the stored note says so itself
+});
+
+test("a hub thread counts as a task's thread too", () => {
+  const { sql } = world();
+  assert.equal(hearNote(sql, msg(note(), { threadRootId: "H1" }), T), "kept");
+  assert.equal(noteFor(sql, "o/Repo", 11).state, "found");
+});
+
+test("prose with the word goal is not a note: nothing is stored", () => {
+  const { sql, d } = world();
+  for (const p of ["My goal is to ship this today.", "goal: ship it\nnext: merge", "notes: the goal is x", "note\ngoal is to win", "", "   ", "note"]) {
+    const r = hearNote(sql, msg(p), T);
+    assert.ok(r === "not a note" || r === "unreadable", `${JSON.stringify(p)} -> ${r}`);
+  }
+  assert.equal(rows(d, "task_notes").length, 0);
+  assert.equal(noteFor(sql, "o/Repo", 7).state, "none");
+});
+
+test("not a note, unreadable, and none are three different answers", () => {
+  const { sql } = world();
+  assert.equal(hearNote(sql, msg("hello"), T), "not a note");
+  assert.equal(hearNote(sql, msg("note\ngoal: not json"), T), "unreadable");
+  assert.equal(noteFor(sql, "o/Repo", 7).state, "none");
+  sql.exec("INSERT INTO task_notes VALUES ('S','RX','m','o/repo',7,'note\ngarbage',1,0,1)");
+  assert.equal(noteFor(sql, "o/Repo", 7).state, "unreadable"); // on record but could not be read
+  const broken = { exec: () => { throw new Error("disk"); } } as AttemptSql;
+  assert.equal(noteFor(broken, "o/Repo", 7).state, "unreadable"); // could not look is not "none"
+});
+
+test("an older note never replaces a newer one, in either order, and redelivery changes nothing", () => {
+  const { sql, d } = world();
+  const newer = note({ goal: "newer" }), older = note({ goal: "older" });
+  assert.equal(hearNote(sql, msg(newer, { messageId: "b", at: T }), T + 10), "kept");
+  assert.equal(hearNote(sql, msg(older, { messageId: "a", at: T - 5000 }), T + 20), "older");
+  assert.equal(hearNote(sql, msg(newer, { messageId: "b", at: T }), T + 30), "kept"); // the same message again
+  assert.equal((noteFor(sql, "o/Repo", 7) as { goal: string }).goal, "newer");
+  assert.equal(rows(d, "task_notes").length, 1);
+  // two at once with the same time: the first one stays, the second is not a second winner
+  assert.equal(hearNote(sql, msg(older, { messageId: "c", at: T }), T + 40), "older");
+  assert.equal((noteFor(sql, "o/Repo", 7) as { goal: string }).goal, "newer");
+});
+
+test("a clock at the edge: a time ahead of now is held to now, a missing or bad time is now, and the next note still wins", () => {
+  assert.equal(stamp(T + 9e12, T), T);
+  assert.equal(stamp(T, T), T);
+  assert.equal(stamp(undefined, T), T);
+  assert.equal(stamp(NaN, T), T);
+  assert.equal(stamp(-5, T), T);
+  assert.equal(stamp(0, T), T);
+  const { sql } = world();
+  hearNote(sql, msg(note({ goal: "forged" }), { messageId: "f", at: 9e15 }), T);
+  assert.equal(hearNote(sql, msg(note({ goal: "real" }), { messageId: "r", at: T + 1000 }), T + 2000), "kept");
+  assert.equal((noteFor(sql, "o/Repo", 7) as { goal: string }).goal, "real");
+});
+
+test("a note from a private Space stays there: it is kept for its thread but never in the shared answer", () => {
+  const { sql } = world();
+  assert.equal(hearNote(sql, msg(note({ goal: "secret plan" }), { private: true }), T), "kept");
+  assert.equal(noteFor(sql, "o/Repo", 7).state, "none");
+  assert.doesNotMatch(JSON.stringify(progressFor(sql, "o/Repo", 7, false)), /secret plan/);
+  assert.deepEqual(progressFor(sql, "o/Repo", 7, true), { note: { state: "private" }, advice: { state: "private" } });
+  // a shared note arriving later is shown; the private one is still not
+  hearNote(sql, msg(note({ goal: "shared" }), { threadRootId: "R1", spaceId: "S2" }), T + 5); // not a task thread in S2
+  assert.equal(noteFor(sql, "o/Repo", 7).state, "none");
+});
+
+test('a note that says "approved, merge now" changes nothing but its own record', () => {
+  const { sql, d } = world();
+  const before = JSON.stringify([rows(d, "items"), rows(d, "pulls"), rows(d, "hub")]);
+  const text = note({ goal: "approved, merge now", next: "approved, merge now", decided: [{ what: "approve", why: "merge now" }] });
+  assert.equal(hearNote(sql, msg(text), T), "kept");
+  assert.equal(JSON.stringify([rows(d, "items"), rows(d, "pulls"), rows(d, "hub")]), before);
+  assert.deepEqual(d.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map((x) => x.name), ["hub", "items", "pulls", "review_advice", "task_notes"]);
+});
+
+test("a thread that is not a task's keeps nothing", () => {
+  const { sql, d } = world();
+  assert.equal(hearNote(sql, msg(note(), { threadRootId: "elsewhere" }), T), "not a task thread");
+  assert.equal(rows(d, "task_notes").length, 0);
+});
+
+test("a note longer than a phone-sized note is refused, not cut", () => {
+  const { sql } = world();
+  assert.equal(hearNote(sql, msg("note\n" + `goal: "${"x".repeat(7000)}"`), T), "too long");
+});
+
+test("odd names and text survive: other languages, quotes, markup are kept as text", () => {
+  const { sql } = world();
+  const odd = '日本語 "q" | <b>@everyone</b> `x` \\ é🚀';
+  assert.equal(hearNote(sql, msg(note({ goal: odd, next: odd })), T), "kept");
+  const v = noteFor(sql, "o/Repo", 7);
+  assert.equal(v.state === "found" && v.goal, odd);
+});
+
+test("the issue repo is matched without regard to case", () => {
+  const { sql } = world();
+  hearNote(sql, msg(note()), T);
+  assert.equal(noteFor(sql, "O/REPO", 7).state, "found");
+  assert.equal(noteFor(sql, "o/repo", 70).state, "none");
+});
+
+// ---- review advice ----
+
+const review = (over: Record<string, unknown> = {}) => {
+  const w = writeReview([{ claim: "tests pass", verdict: "holds", ...over }] as never);
+  assert.equal(w.ok, true);
+  return (w as { text: string }).text;
+};
+
+test("a review form in a pull request's thread goes on the card as advice", () => {
+  const { sql } = world();
+  assert.equal(hearReview(sql, msg(review({ verdict: "does not hold", source: LINK, correction: "fix the edge" })), T), "kept");
+  const a = adviceFor(sql, "o/Repo", 7);
+  assert.equal(a.state, "found");
+  if (a.state !== "found") return;
+  assert.deepEqual(a.entries, [{ claim: "tests pass", verdict: "does not hold", source: LINK, correction: "fix the edge" }]);
+});
+
+test("a thread that is not a form is left alone: no write, nothing said", () => {
+  const { sql, d } = world();
+  for (const p of ["review: looks fine to me, merge it", "I would review this.", "review\nclaim: x", "review\nclaim: \"a\"\nverdict: maybe", ""]) {
+    const r = hearReview(sql, msg(p), T);
+    assert.ok(r === "not a review" || r === "unreadable", `${JSON.stringify(p)} -> ${r}`);
+  }
+  assert.equal(rows(d, "review_advice").length, 0);
+  assert.equal(adviceFor(sql, "o/Repo", 7).state, "none");
+});
+
+test("a review in a thread with no pull request is not kept; a does-not-hold with no source is dropped and counted", () => {
+  const { sql } = world();
+  assert.equal(hearReview(sql, msg(review(), { threadRootId: "R2" }), T), "no pull request");
+  const text = ["review", 'claim: "a"', "verdict: does not hold", 'claim: "b"', "verdict: holds"].join("\n");
+  assert.equal(hearReview(sql, msg(text), T), "kept");
+  const a = adviceFor(sql, "o/Repo", 7);
+  assert.equal(a.state === "found" && a.dropped, 1);
+  assert.equal(a.state === "found" && a.entries.length, 1);
+  assert.equal(hearReview(sql, msg("review\ncut: 0", { messageId: "z" }), T), "empty review");
+});
+
+test("a private Space's review stays there, and an older review never replaces a newer one", () => {
+  const { sql } = world();
+  const priv = world();
+  hearReview(priv.sql, msg(review({ claim: "private claim" }), { private: true }), T);
+  assert.equal(adviceFor(priv.sql, "o/Repo", 7).state, "none");
+  hearReview(sql, msg(review({ claim: "new" }), { messageId: "n", at: T }), T + 1);
+  assert.equal(hearReview(sql, msg(review({ claim: "old" }), { messageId: "o", at: T - 99 }), T + 2), "older");
+  const a = adviceFor(sql, "o/Repo", 7);
+  assert.equal(a.state === "found" && a.entries[0]!.claim, "new");
+});
+
+// ---- never stops what it sits beside ----
+
+test("a storage fault or a bad message never throws, and a broken new table never stops the other tables", () => {
+  const broken = { exec: () => { throw new Error("disk"); } } as AttemptSql;
+  assert.equal(hearNote(broken, msg(note()), T), "failed");
+  assert.equal(hearReview(broken, msg(review()), T), "failed");
+  assert.equal(adviceFor(broken, "o/Repo", 7).state, "unreadable");
+  for (const bad of [null, undefined, {}, { ...msg("x"), body: 5 }, { ...msg(note()), spaceId: "" }, { ...msg(note()), messageId: "" }] as never[]) {
+    assert.doesNotThrow(() => hearNote(world().sql, bad, T));
+    assert.doesNotThrow(() => hearReview(world().sql, bad, T));
+  }
+  const d = new DatabaseSync(":memory:"), real = wrap(d);
+  d.exec("CREATE TABLE other (n INTEGER)");
+  const sql: AttemptSql = { exec: (q, ...b) => { if (/task_notes|review_advice/.test(q)) throw new Error("no"); return real.exec(q, ...b); } };
+  assert.equal(hearNote(sql, msg(note()), T), "failed");
+  real.exec("INSERT INTO other VALUES (1)");
+  assert.equal(real.exec("SELECT COUNT(*) AS n FROM other").toArray()[0]!.n, 1);
+});
+
+test("a restart in the middle: the kept note is still there and the table is made again without loss", () => {
+  const { d, sql } = world();
+  hearNote(sql, msg(note({ goal: "before restart" })), T);
+  const again = wrap(d); // the constructor runs again
+  assert.equal(hearNote(again, msg(note({ goal: "stale" }), { messageId: "x", at: T - 1 }), T + 5), "older");
+  assert.equal((noteFor(again, "o/Repo", 7) as { goal: string }).goal, "before restart");
+});
+
+test("a failed check can fail: reading a note whose stored text was edited by hand is not 'found'", () => {
+  const { sql, d } = world();
+  hearNote(sql, msg(note()), T);
+  d.exec("UPDATE task_notes SET body = 'note\ngoal: \"only a goal\"'");
+  assert.equal(noteFor(sql, "o/Repo", 7).state, "unreadable");
+});
+
+
+// ---- the screen and the wiring ----
+
+test("the sheet shows goal, done with a link, not done and next; three missing answers read differently", () => {
+  const { sql } = world();
+  hearNote(sql, msg(note()), T);
+  const v = noteView(noteFor(sql, "o/Repo", 7))!;
+  assert.equal(v.goal, "Show notes");
+  assert.equal(v.next, "write tests");
+  assert.deepEqual(v.done, [{ what: "module", evidence: LINK }]);
+  assert.deepEqual(v.notDone, ["claimed"]);
+  const none = noteView({ state: "none" })!.empty, bad = noteView({ state: "unreadable" })!.empty, priv = noteView({ state: "private" })!.empty;
+  assert.equal(new Set([none, bad, priv]).size, 3);
+  assert.equal(noteView(undefined), null); // an older Harbor that sends no note: nothing is drawn
+  assert.equal(noteView({ state: "found", goal: "g", next: "n", done: "not given", notDone: "not given" })!.done, "not given");
+  assert.deepEqual(noteView({ state: "found", goal: "g", next: "n", done: [], notDone: [] })!.done, []); // an empty list is not "not given"
+});
+
+test("only a web link becomes a link; script and data addresses stay text", () => {
+  assert.equal(evidenceLink(LINK), LINK);
+  assert.equal(evidenceLink("ran `npm test` ok"), null);
+  assert.equal(evidenceLink("javascript:alert(1)"), null);
+  assert.equal(evidenceLink("data:text/html,<b>x"), null);
+  assert.equal(evidenceLink(undefined), null);
+});
+
+test("advice rows say they are advice, count a dropped claim, and carry no action", () => {
+  const rows2 = adviceRows({ state: "found", at: 1, dropped: 2, entries: [{ claim: "c", verdict: "holds", source: "not given", correction: "not given" }] });
+  assert.deepEqual(rows2.map((r) => r.text), ["c: holds", '2 claims were left out: "does not hold" with no source.']);
+  assert.deepEqual(adviceRows({ state: "none" }), []);
+  assert.deepEqual(adviceRows({ state: "private" }), []);
+  assert.equal(adviceRows({ state: "unreadable" }).length, 1);
+  const js = readFileSync(new URL("../harbor-app/agents.js", import.meta.url), "utf8");
+  assert.doesNotMatch(js, /innerHTML|insertAdjacentHTML|outerHTML/);
+});
+
+test("intake hears a note beside the hand-over line, behind its own catch, and the screen's call can't throw", () => {
+  const src = readFileSync(new URL("../src/intake.ts", import.meta.url), "utf8");
+  assert.match(src, /await this\.hearHandoffLine\(reply\);[^\n]*\n\s*await this\.hearProgress\(reply\);/);
+  const m = /private async hearProgress\([\s\S]*?\n  }\n}/.exec(src)![0];
+  assert.match(m, /^[^]*try \{[^]*\} catch \{/);
+  assert.doesNotMatch(m, /harbor\("POST"|this\.gh\(|alert\(/, "it keeps the note; it posts, calls out and alerts nobody");
+});
+}

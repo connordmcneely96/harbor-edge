@@ -46,6 +46,70 @@ export function trustLines(trust) {
     meta: t.state === "set" ? [when(t.since), `set by ${t.who}`] : t.state === "none" ? ["Never set by anyone"] : [],
   }));
 }
+/**
+ * The agent's own progress note for the sheet (runway 205, part 2): goal, done with links, not done, next. Three answers stay
+ * apart: no note on record, a note that could not be read, and a note that is hidden because its Space is private.
+ * "done" with no link is already under not done (Harbor moved it). Returns null when there is nothing to say.
+ */
+export function noteView(note) {
+  if (!note || typeof note !== "object") return null;
+  if (note.state === "none") return { empty: "No note from the agent yet." };
+  if (note.state === "private") return { empty: "Private: its note stays in its own thread." };
+  if (note.state !== "found") return { empty: "Harbor could not read the agent's note." };
+  const done = note.done === "not given" ? null : Array.isArray(note.done) ? note.done.map((d) => ({ what: String(d?.what ?? ""), evidence: String(d?.evidence ?? "") })) : null;
+  return {
+    goal: String(note.goal ?? ""), next: String(note.next ?? ""),
+    done: done ?? "not given", notDone: note.notDone === "not given" ? "not given" : Array.isArray(note.notDone) ? note.notDone.map(String) : "not given",
+  };
+}
+/** The first web link in a piece of evidence, or null. Only http(s) ever becomes a link. */
+export function evidenceLink(text) {
+  const m = /https?:\/\/[^\s"'<>`]+/i.exec(String(text ?? "")); if (!m) return null;
+  try { const u = new URL(m[0]); return u.protocol === "https:" || u.protocol === "http:" ? u.href : null; } catch { return null; }
+}
+/** Review advice on the card, as plain rows: "claim: verdict". Nothing here can approve or merge anything. */
+export function adviceRows(advice) {
+  if (!advice || advice.state === "none") return [];
+  if (advice.state === "private") return [];
+  if (advice.state !== "found") return [{ text: "Harbor could not read the review.", source: null }];
+  const rows = (advice.entries ?? []).map((e) => ({ text: `${e.claim}: ${e.verdict}${e.correction && e.correction !== "not given" ? `. Fix: ${e.correction}` : ""}`, source: e.source && e.source !== "not given" ? e.source : null }));
+  if (advice.dropped > 0) rows.push({ text: `${advice.dropped} ${advice.dropped === 1 ? "claim was" : "claims were"} left out: "does not hold" with no source.`, source: null });
+  return rows;
+}
+function noteBox(x) {
+  const box = el("div", "run-note"), v = noteView(x.note);
+  if (v) {
+    box.append(el("h3", "", "Agent's note"));
+    if (v.empty) box.append(el("p", "hint", v.empty));
+    else {
+      const sec = (label, body) => { box.append(el("p", "hint", label), body); };
+      const text = (t) => el("p", "", t);
+      sec("Goal", text(v.goal));
+      const doneList = el("ul", "steps");
+      if (v.done === "not given") doneList.append(el("li", "", "Not given"));
+      else if (!v.done.length) doneList.append(el("li", "", "Nothing yet"));
+      else for (const d of v.done) {
+        const li = el("li", "done"), href = evidenceLink(d.evidence);
+        li.append(el("span", "", d.what + " "));
+        if (href) { const a = el("a", "", "link"); a.href = href; a.target = "_blank"; a.rel = "noopener noreferrer"; li.append(a); } else li.append(el("code", "", d.evidence));
+        doneList.append(li);
+      }
+      sec("Done", doneList);
+      const nd = el("ul", "steps");
+      if (v.notDone === "not given") nd.append(el("li", "", "Not given")); else if (!v.notDone.length) nd.append(el("li", "", "Nothing")); else for (const t of v.notDone) nd.append(el("li", "", t));
+      sec("Not done", nd);
+      sec("Next", text(v.next));
+    }
+  }
+  const adv = adviceRows(x.advice);
+  if (adv.length) {
+    box.append(el("h3", "", "Review advice"), el("p", "hint", "Advice only. It does not approve or merge anything."));
+    const ul = el("ul", "steps");
+    for (const r of adv) { const li = el("li", "", r.text); const h = r.source && evidenceLink(r.source); if (h) { const a = el("a", "", " source"); a.href = h; a.target = "_blank"; a.rel = "noopener noreferrer"; li.append(a); } else if (r.source) li.append(el("span", "", ` (${r.source})`)); ul.append(li); }
+    box.append(ul);
+  }
+  return box;
+}
 const title = (r) => r.title ?? "A private task";
 const place = (r) => `${r.repo.split("/")[1]} #${r.number}`;
 
@@ -96,7 +160,7 @@ export function createAgents({ api, apex, $, sheet, ask }) {
       const tag = el("span", `tag ${STATE[x.state][1]}`, STATE[x.state][0]), top = el("div", "sp-top");
       top.append(el("p", "sp-name", title(x)), tag);
       const when = x.state === "working" ? `Started ${span(Date.now() - x.startedAt)} ago` : x.took ? `Took ${x.took}, ${span(Date.now() - x.updatedAt)} ago` : `Last word ${span(Date.now() - x.updatedAt)} ago`;
-      live.replaceChildren(top, el("p", "hint", `Claude, ${place(x)}. ${when}.`), ...(x.steps?.length ? [steps(x)] : [el("p", "", stepLine(x))]));
+      live.replaceChildren(top, el("p", "hint", `Claude, ${place(x)}. ${when}.`), ...(x.steps?.length ? [steps(x)] : [el("p", "", stepLine(x))]), ...(() => { try { return [noteBox(x)]; } catch { return []; } })()); // the note never stops the steps
     };
     // The work log (runway 63): folded, and the same element on every repaint so an open fold stays open. Plain text only, never HTML.
     const fold = el("details", "run-log"), pre = el("pre", "", ""); pre.style.whiteSpace = "pre-wrap"; pre.style.overflowWrap = "anywhere"; pre.style.font = "inherit"; pre.style.margin = "8px 0";
