@@ -207,3 +207,11 @@ describe("explain", () => {
     assert.equal(line, "hard → mid: cheapest allowed for hard; left: 750c (25% used)");
   });
 });
+
+test("review: past 80 percent a step down that costs more is not taken", () => {
+  const dear: ModelEntry[] = [{ id: "easy-dear", kinds: ["easy"], mayTrain: false, price: P(9) }, { id: "normal-cheap", kinds: ["normal"], mayTrain: false, price: P(2) }];
+  const d = route("normal", "a1", budget(900), dear, opts());
+  assert.deepEqual([d.model, d.steppedDown], ["normal-cheap", false]); assert.match(d.why, /would not be cheaper/);
+  const only = route("normal", "a1", budget(900), [dear[0]!], opts());
+  assert.deepEqual([only.model, only.steppedDown], ["easy-dear", true]); // nothing for normal: down is the only way
+});

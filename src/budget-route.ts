@@ -177,7 +177,8 @@ export function route(kind: Kind, agent: string, budget: Budget, models: ModelEn
   let why = `cheapest allowed for ${kind}`;
   if (down) {
     const alt = cheapest(models, down, agent, opts);
-    if ("model" in alt) { pick = alt; steppedDown = true; why = `${percentUsed}% of budget used, one step down to ${down}`; }
+    if ("model" in alt && "model" in pick && alt.price.perMillion >= pick.price.perMillion) why += `; ${percentUsed}% used, and a step down would not be cheaper`;
+    else if ("model" in alt) { pick = alt; steppedDown = true; why = `${percentUsed}% of budget used, one step down to ${down}`; }
     else why += `; ${percentUsed}% used but no allowed step down`;
   } else if (high80) why += `; ${percentUsed}% used but no allowed step down`;
   if (!("model" in pick)) {
