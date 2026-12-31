@@ -36,6 +36,7 @@ import type { IntakeBrain } from "./intake";
 import { callTool, checkPlan, listGated, mcpIntent, mcpServers, tokenVar, type McpServer, toolErrorWords } from "./mcp";
 import { LISTING_START, approveTool, checkTool, gateFor, gateStates, gateStatus, switchTool, toolGateIntent, turnOff, type SwitchAnswer, type SwitchRequest } from "./tool-gate";
 import { renderSkill, renderSkills, skillsIntent } from "./skills";
+import { quizCommand } from "./knowledge-quiz";
 import { appSend, orbitMcpUrl, type AppsEnv, missingFor } from "./apps";
 import { intakeOf } from "./tenant";
 import { guarded, isBreakerOpen, mcpName, modelName } from "./breaker-use";
@@ -175,6 +176,11 @@ export function repoCommand(body: string, selfName = ""): { kind: "target"; id: 
   // Repo names may be spoken with spaces ("harbor edge") — join them with dashes, as cardIntent does.
   const m = text.match(/^(?:target|build) (\S+) (?:in |to |on )?(?:the )?([\w./ -]+?)(?: repo)?[.!?]?$/i);
   return m ? { kind: "target", id: m[1]!, repo: m[2]!.trim().replace(/\s+/g, "-") } : null;
+}
+
+/** Runway 26: "quiz", "answer …", "mark right", "quiz weekly on". Kept apart from repoCommand's type. */
+export function quizIntent(body: string, selfName = ""): ReturnType<typeof quizCommand> {
+  return quizCommand(withoutSelf(body, selfName));
 }
 
 /** Commands that decide something. Agents may ask, read and draft; only a person approves, skips, picks a repo or starts work. */
@@ -467,6 +473,10 @@ export class AgentBrain extends DurableObject<Env> {
         await this.loadNames();
         return void (await say(await this.toolGateAnswer(tg, servers.find((x) => x.name === tg.server)!, inv.trigger.authorId, threadRootId)));
       }
+      // Runway 26: the weekly quiz. A person's own record; an agent is refused inside.
+      const qz = action === "chat" ? quizIntent(inv.trigger.body, selfName) : null;
+      if (qz) await this.loadNames(); // who is an agent must be known before anything is stored
+      if (qz) return void (await say(await intake.quizReply(qz, { id: inv.trigger.authorId, agent: this.agents.has(inv.trigger.authorId), admin: this.mayResume(inv.trigger.authorId, this.names.get(inv.trigger.authorId) ?? "someone") }, spaceId, inv.id)));
       // Runway 89: "trust <agent> <1-4>". Before the rest, and it refuses an agent itself, on record.
       if (action === "chat") {
         const tr = await intake.trustCommand(ownWords(inv.trigger.body, true), inv.trigger.authorId);

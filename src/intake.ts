@@ -142,6 +142,7 @@ import {
 import { NotebookDesk, pickNotes } from "./notebook-fallback";
 import { onGreen as crossCheckGreen, sweep as crossCheckSweep, type CrossIO } from "./cross-check";
 import { spaceStep, type SpaceReply, type SpaceRequest } from "./space-context";
+import { runQuiz, sundayPost, type QuizOp } from "./knowledge-quiz";
 import { readWaiting, ringOnce, waitingReply, type WaitRead } from "./ticket-graph";
 import { firstAnswers, planningAskStep, seatsFrom, type AskIO, type AskState } from "./planning-ask";
 import { NO_QUESTION, PRIVATE_BLOCKED_LABEL, claimBlockedAlert, clipQuestion, extractBlockedQuestion, questionKey, readBoardStage, readStageRow, recordStageBlock, recordStageCheck, recordStageMerged, recordStageUnblock } from "./stage-store";
@@ -3741,6 +3742,7 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.foremanTick(now); // runway 23: typed jobs; never throws
     await this.unplannedDaily(now); // runway 135 part 2: never throws
     await this.sendAsks(now); // runway 156: set-time questions; never throws
+    await this.quizTick(now); // runway 26: the Sunday line; never throws
     await this.nbDesk().tick(); // runway 45: late notebook answers, the probe; never throws
     const subs = await this.pushSubs();
     for (const [m, titles] of due) await this.pushTo(backAlert(titles, home), subs.filter((s) => s.memberId === m)).catch(() => null);
@@ -6649,6 +6651,23 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   }
   async foremanTick(now: number): Promise<void> {
     try { await foreman.foremanTick(this.foremanHost(), now); } catch (err) { console.error(JSON.stringify({ msg: "foreman failed", error: String(err).slice(0, 200) })); }
+  }
+  /** Runway 26: `@LLD Agent quiz`. The record is each person's own; a private card is asked only in its own private Space. */
+  async quizReply(cmd: QuizOp, who: { id: string; agent: boolean; admin: boolean }, spaceId: string, eventId: string): Promise<string> {
+    let spacePrivate: boolean | null = null; // can't tell stays "can't tell": no private card is asked
+    if (!who.agent) try { spacePrivate = await this.isPrivateSpace(spaceId); } catch { /* unknown */ }
+    return runQuiz(this.quizDeps(), { ...who, spaceId, spacePrivate }, cmd, eventId);
+  }
+  /** Runway 26: the Sunday line, once. It names no note, so nothing private can reach #team. Never throws. */
+  async quizTick(now: number): Promise<void> {
+    try {
+      if (!this.env.AGENT_KEY || !this.env.AGENT_ORG) return;
+      await sundayPost({ store: this.quizDeps().store, now, post: async (line) => { await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: line, actingMode: "direct" }); }, lost: (err) => outcomeOf(err) === "unknown" });
+    } catch (err) { console.error(JSON.stringify({ msg: "quiz tick failed", error: String(err).slice(0, 200) })); }
+  }
+  private quizDeps() {
+    const st = this.ctx.storage;
+    return { store: { get: (k: string) => st.get(k), put: (k: string, v: unknown) => st.put(k, v) }, now: Date.now(), rows: async () => { try { return st.sql.exec("SELECT id, url, title, card, status, origin_space FROM items").toArray(); } catch { return null; } } };
   }
   /** Runway 205, part 2: an agent's progress note or review form in a thread (src/progress-note.ts). Keeps it; never replies; never throws. */
   private async hearProgress(r: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string; createdAt?: number }): Promise<void> {

@@ -6494,6 +6494,7 @@ import type { IntakeBrain } from "./intake";
 import { callTool, checkPlan, listGated, mcpIntent, mcpServers, tokenVar, type McpServer, toolErrorWords } from "./mcp";
 import { LISTING_START, approveTool, checkTool, gateFor, gateStates, gateStatus, switchTool, toolGateIntent, turnOff, type SwitchAnswer, type SwitchRequest } from "./tool-gate";
 import { renderSkill, renderSkills, skillsIntent } from "./skills";
+import { quizCommand } from "./knowledge-quiz";
 import { appSend, orbitMcpUrl, type AppsEnv, missingFor } from "./apps";
 import { intakeOf } from "./tenant";
 import { guarded, isBreakerOpen, mcpName, modelName } from "./breaker-use";
@@ -6633,6 +6634,11 @@ export function repoCommand(body: string, selfName = ""): { kind: "target"; id: 
   // Repo names may be spoken with spaces ("harbor edge") — join them with dashes, as cardIntent does.
   const m = text.match(/^(?:target|build) (\S+) (?:in |to |on )?(?:the )?([\w./ -]+?)(?: repo)?[.!?]?$/i);
   return m ? { kind: "target", id: m[1]!, repo: m[2]!.trim().replace(/\s+/g, "-") } : null;
+}
+
+/** Runway 26: "quiz", "answer …", "mark right", "quiz weekly on". Kept apart from repoCommand's type. */
+export function quizIntent(body: string, selfName = ""): ReturnType<typeof quizCommand> {
+  return quizCommand(withoutSelf(body, selfName));
 }
 
 /** Commands that decide something. Agents may ask, read and draft; only a person approves, skips, picks a repo or starts work. */
@@ -6925,6 +6931,10 @@ export class AgentBrain extends DurableObject<Env> {
         await this.loadNames();
         return void (await say(await this.toolGateAnswer(tg, servers.find((x) => x.name === tg.server)!, inv.trigger.authorId, threadRootId)));
       }
+      // Runway 26: the weekly quiz. A person's own record; an agent is refused inside.
+      const qz = action === "chat" ? quizIntent(inv.trigger.body, selfName) : null;
+      if (qz) await this.loadNames(); // who is an agent must be known before anything is stored
+      if (qz) return void (await say(await intake.quizReply(qz, { id: inv.trigger.authorId, agent: this.agents.has(inv.trigger.authorId), admin: this.mayResume(inv.trigger.authorId, this.names.get(inv.trigger.authorId) ?? "someone") }, spaceId, inv.id)));
       // Runway 89: "trust <agent> <1-4>". Before the rest, and it refuses an agent itself, on record.
       if (action === "chat") {
         const tr = await intake.trustCommand(ownWords(inv.trigger.body, true), inv.trigger.authorId);
@@ -8906,6 +8916,7 @@ import {
 import { NotebookDesk, pickNotes } from "./notebook-fallback";
 import { onGreen as crossCheckGreen, sweep as crossCheckSweep, type CrossIO } from "./cross-check";
 import { spaceStep, type SpaceReply, type SpaceRequest } from "./space-context";
+import { runQuiz, sundayPost, type QuizOp } from "./knowledge-quiz";
 import { readWaiting, ringOnce, waitingReply, type WaitRead } from "./ticket-graph";
 import { firstAnswers, planningAskStep, seatsFrom, type AskIO, type AskState } from "./planning-ask";
 import { NO_QUESTION, PRIVATE_BLOCKED_LABEL, claimBlockedAlert, clipQuestion, extractBlockedQuestion, questionKey, readBoardStage, readStageRow, recordStageBlock, recordStageCheck, recordStageMerged, recordStageUnblock } from "./stage-store";
@@ -12505,6 +12516,7 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.foremanTick(now); // runway 23: typed jobs; never throws
     await this.unplannedDaily(now); // runway 135 part 2: never throws
     await this.sendAsks(now); // runway 156: set-time questions; never throws
+    await this.quizTick(now); // runway 26: the Sunday line; never throws
     await this.nbDesk().tick(); // runway 45: late notebook answers, the probe; never throws
     const subs = await this.pushSubs();
     for (const [m, titles] of due) await this.pushTo(backAlert(titles, home), subs.filter((s) => s.memberId === m)).catch(() => null);
@@ -15413,6 +15425,23 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   }
   async foremanTick(now: number): Promise<void> {
     try { await foreman.foremanTick(this.foremanHost(), now); } catch (err) { console.error(JSON.stringify({ msg: "foreman failed", error: String(err).slice(0, 200) })); }
+  }
+  /** Runway 26: `@LLD Agent quiz`. The record is each person's own; a private card is asked only in its own private Space. */
+  async quizReply(cmd: QuizOp, who: { id: string; agent: boolean; admin: boolean }, spaceId: string, eventId: string): Promise<string> {
+    let spacePrivate: boolean | null = null; // can't tell stays "can't tell": no private card is asked
+    if (!who.agent) try { spacePrivate = await this.isPrivateSpace(spaceId); } catch { /* unknown */ }
+    return runQuiz(this.quizDeps(), { ...who, spaceId, spacePrivate }, cmd, eventId);
+  }
+  /** Runway 26: the Sunday line, once. It names no note, so nothing private can reach #team. Never throws. */
+  async quizTick(now: number): Promise<void> {
+    try {
+      if (!this.env.AGENT_KEY || !this.env.AGENT_ORG) return;
+      await sundayPost({ store: this.quizDeps().store, now, post: async (line) => { await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: line, actingMode: "direct" }); }, lost: (err) => outcomeOf(err) === "unknown" });
+    } catch (err) { console.error(JSON.stringify({ msg: "quiz tick failed", error: String(err).slice(0, 200) })); }
+  }
+  private quizDeps() {
+    const st = this.ctx.storage;
+    return { store: { get: (k: string) => st.get(k), put: (k: string, v: unknown) => st.put(k, v) }, now: Date.now(), rows: async () => { try { return st.sql.exec("SELECT id, url, title, card, status, origin_space FROM items").toArray(); } catch { return null; } } };
   }
   /** Runway 205, part 2: an agent's progress note or review form in a thread (src/progress-note.ts). Keeps it; never replies; never throws. */
   private async hearProgress(r: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string; createdAt?: number }): Promise<void> {
@@ -39759,8 +39788,9 @@ function canReadNote(note: SavedNote, reader: string | null): boolean {
   return owner === reader.toLowerCase();
 }
 
+/** Weeks start on Sunday 00:00 UTC (the epoch is a Thursday, so shift by three days): on Sunday, when the post says "ready", a new five really is. */
 function weekBucket(now: number): number {
-  return Math.floor(now / WEEK_MS);
+  return Math.floor((now - 3 * DAY_MS) / WEEK_MS);
 }
 
 function meaningfulWords(text: string): string[] {
@@ -39773,13 +39803,14 @@ function meaningfulWords(text: string): string[] {
 }
 
 function cloneHistory(history: QuizHistory | null | undefined): QuizHistory {
-  const entries: Record<string, NoteHistoryEntry> = {};
+  // No prototype: a note called "__proto__" is an ordinary key, kept and counted like the rest.
+  const entries: Record<string, NoteHistoryEntry> = Object.create(null);
   if (history?.entries && typeof history.entries === "object") {
     for (const [k, v] of Object.entries(history.entries)) {
       if (v && typeof v === "object") entries[k] = { ...v };
     }
   }
-  const weeklyPicks: Record<string, string[]> = {};
+  const weeklyPicks: Record<string, string[]> = Object.create(null);
   if (history?.weeklyPicks && typeof history.weeklyPicks === "object") {
     for (const [k, v] of Object.entries(history.weeklyPicks)) {
       if (Array.isArray(v)) weeklyPicks[k] = v.filter((x): x is string => typeof x === "string");
@@ -39798,7 +39829,7 @@ function entryFor(history: QuizHistory, noteId: string): NoteHistoryEntry | null
 /**
  * Pick up to five notes for the current week.
  * Order: never asked first, then answered wrong, then oldest asked.
- * Never picks the same note two weeks in a row; asking twice in the same week returns the same set.
+ * A right answer is not asked two weeks in a row (a wrong one comes back in a week); asking twice in the same week returns the same set.
  */
 export function pickNotes(
   notes: unknown,
@@ -39912,7 +39943,8 @@ export function pickNotes(
       : typeof e?.lastAskedAt === "number" && Number.isFinite(e.lastAskedAt)
         ? weekBucket(e.lastAskedAt)
         : null;
-    if (lastWeek !== null && lastWeek === weekId - 1) {
+    // A wrong answer comes back in a week (its own date decides below); only a right one is never asked two weeks running.
+    if (lastWeek !== null && lastWeek === weekId - 1 && e?.lastResult !== "wrong") {
       skippedRecentCount++;
       continue;
     }
@@ -40099,6 +40131,234 @@ export function next(
     attempts: (typeof prev?.attempts === "number" ? prev.attempts : 0) + 1,
   };
   return { status: "ok", history: nextHistory, dueAt, intervalWeeks, rightStreak };
+}
+
+// ── Part 2 (runway 26, #616): the quiz itself. Storage, rows and the post come in as arguments; nothing here reads a clock. ──
+
+export interface QuizStore {
+  get(key: string): Promise<unknown>;
+  put(key: string, value: unknown): Promise<void>;
+}
+/** The columns of an `items` row that a note is made from. */
+export interface ItemRow {
+  id?: unknown; url?: unknown; title?: unknown; card?: unknown; status?: unknown; origin_space?: unknown;
+}
+export interface QuizWho { id: string; agent: boolean; admin: boolean; spaceId: string; spacePrivate: boolean | null }
+export interface QuizDeps {
+  store: QuizStore;
+  /** The saved cards; null = could not read them (never the same as none). */
+  rows(): Promise<ItemRow[] | null>;
+  now: number;
+}
+export type QuizOp =
+  | { op: "start" }
+  | { op: "answer"; text: string }
+  | { op: "mark"; result: "right" | "wrong" }
+  | { op: "weekly"; on: boolean | null };
+
+interface Session { week: number; ids: string[]; idx: number; right: number; wrong: number; dropped: number; skipped: number; pending: string | null; lastEvent: string | null; lastReply: string | null }
+
+/** `quiz`, `answer <words>`, `mark right|wrong`, `quiz weekly on|off` (the agent's own name already removed). Pinned parsing, never a model. */
+export function quizCommand(body: string): QuizOp | null {
+  const t = String(body ?? "").replace(/`/g, " ").replace(/\s+/g, " ").trim();
+  if (/^quiz[.!?]?$/i.test(t)) return { op: "start" };
+  const w = t.match(/^quiz weekly(?: (on|off))?[.!?]?$/i);
+  if (w) return { op: "weekly", on: w[1] ? w[1]!.toLowerCase() === "on" : null };
+  const a = t.match(/^answer(?:[:\s]\s*(.*))?$/i);
+  if (a) return { op: "answer", text: a[1] ?? "" };
+  if (/^(?:i )?can'?t tell[.!?]?$/i.test(t)) return { op: "answer", text: "can't tell" };
+  const m = t.match(/^mark (right|wrong)[.!?]?$/i);
+  return m ? { op: "mark", result: m[1]!.toLowerCase() as "right" | "wrong" } : null;
+}
+
+const locks = new Map<string, Promise<unknown>>();
+/** One person's events run one after the other; two people never wait for each other. */
+function serial<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const run = (locks.get(key) ?? Promise.resolve()).catch(() => undefined).then(fn);
+  const tail = run.catch(() => undefined);
+  locks.set(key, tail);
+  void tail.then(() => { if (locks.get(key) === tail) locks.delete(key); });
+  return run;
+}
+
+const histKey = (id: string) => `quiz:hist:${id}`;
+const sessKey = (id: string) => `quiz:sess:${id}`;
+const parse = <T>(v: unknown): T | null => {
+  if (typeof v !== "string") return null;
+  try { const o = JSON.parse(v); return o && typeof o === "object" ? (o as T) : null; } catch { return null; }
+};
+
+/**
+ * Notes from cards Harbor already read: a rule, a limit or a word's meaning (a card's insight), never its summary.
+ * A card that is not enough is counted. A private card is a note only for the person asking from its own private Space.
+ */
+export function notesFromRows(rows: ItemRow[], who: QuizWho): { notes: SavedNote[]; unreadable: number } {
+  const notes: SavedNote[] = [];
+  let unreadable = 0;
+  for (const r of rows) {
+    const id = cleanText(r?.id, 120);
+    if (!id) continue;
+    const card = typeof r.card === "string" ? parse<{ title?: unknown; insights?: unknown }>(r.card) : r.card && typeof r.card === "object" ? (r.card as { title?: unknown; insights?: unknown }) : null;
+    if (!card) { unreadable++; continue; }
+    const facts = Array.isArray(card.insights) ? card.insights.map((x) => cleanText(x, 200)).filter((x) => meaningfulWords(x).length >= 3) : [];
+    const origin = cleanText(r.origin_space, 120);
+    const status = cleanText(r.status, 30).toLowerCase();
+    const mine = !!origin && origin === who.spaceId && who.spacePrivate === true;
+    notes.push({
+      id, what: cleanText(card.title, 140) || cleanText(r.title, 140), keyFact: facts[0] ?? "", link: cleanText(r.url, 300),
+      deleted: status === "deleted" || status === "dropped",
+      ...(origin ? { private: true, owner: mine ? who.id : "" } : {}),
+    });
+  }
+  return { notes, unreadable };
+}
+
+async function loadNotes(d: QuizDeps, who: QuizWho): Promise<{ notes: SavedNote[]; unreadable: number } | null> {
+  const rows = await d.rows();
+  return Array.isArray(rows) ? notesFromRows(rows, who) : null;
+}
+
+const show = (q: QuizQuestion, n: number, of: number) => `Question ${n} of ${of}: ${q.prompt}\nReply \`@LLD Agent answer <your words>\`, or \`@LLD Agent can't tell\`.`;
+
+async function currentQuestion(d: QuizDeps, who: QuizWho, s: Session): Promise<{ q: QuizQuestion | null; note: SavedNote | null; unread?: true }> {
+  const got = await loadNotes(d, who);
+  if (!got) return { q: null, note: null, unread: true };
+  const byId = new Map(got.notes.map((n) => [n.id, n]));
+  while (s.idx < s.ids.length) {
+    const n = byId.get(s.ids[s.idx]!);
+    const q = n && !isDeleted(n) && canReadNote(n, who.id) ? makeQuestion(n) : null;
+    if (q) return { q, note: n! };
+    s.dropped++; s.idx++; // deleted (or gone) since it was picked: dropped and counted
+  }
+  return { q: null, note: null };
+}
+
+function finish(s: Session): string {
+  const bits = [`That's the week: ${s.right} right, ${s.wrong} wrong.`];
+  if (s.wrong) bits.push("What was wrong comes back in a week; what was right in two, then four, then eight.");
+  if (s.dropped) bits.push(`${s.dropped} note${s.dropped === 1 ? " was" : "s were"} dropped: deleted, or private and not for this Space.`);
+  return bits.join(" ");
+}
+
+/** One call per event. `eventId` (the invocation's id) makes a redelivered event answer once. Never throws: a failure is words. */
+export async function runQuiz(d: QuizDeps, who: QuizWho, cmd: QuizOp, eventId = ""): Promise<string> {
+  try {
+    if (who.agent) return "The quiz is for people. An agent can't take it.";
+    const id = cleanText(who.id, 120);
+    if (!id) return "Could not tell who is asking, so no quiz was started.";
+    if (cmd.op === "weekly") return await weekly(d, who, cmd.on);
+    return await serial(id, () => step(d, who, id, cmd, eventId));
+  } catch (err) {
+    console.error(JSON.stringify({ msg: "quiz failed", error: String(err).slice(0, 200) }));
+    return "Could not read or save the quiz just now. Nothing was changed; try again.";
+  }
+}
+
+async function step(d: QuizDeps, who: QuizWho, id: string, cmd: QuizOp, eventId: string): Promise<string> {
+  // Nothing kept yet is an empty record. Something kept that can't be read is not: starting over would wipe it.
+  const kept = async <T>(k: string): Promise<T | null> => { const v = await d.store.get(k); if (v === undefined || v === null) return null; const o = parse<T>(v); if (!o) throw new Error(`${k.split(":")[1]} record can't be read`); return o; };
+  const hist = (await kept<QuizHistory>(histKey(id))) ?? {};
+  let s = await kept<Session>(sessKey(id));
+  if (s && eventId && s.lastEvent === eventId && s.lastReply) return s.lastReply; // the same event twice (a restart): same answer, nothing counted twice
+  const save = async (reply: string) => {
+    if (s) { s.lastEvent = eventId || null; s.lastReply = reply; await d.store.put(sessKey(id), JSON.stringify(s)); }
+    return reply;
+  };
+  const week = weekBucket(d.now);
+  if (cmd.op === "start") {
+    if (s && s.week === week && s.idx < s.ids.length) {
+      const { q } = await currentQuestion(d, who, s);
+      return await save(q ? `Still going (${s.idx} of ${s.ids.length} done).\n${show(q, s.idx + 1, s.ids.length)}` : finish(s));
+    }
+    if (s && s.week === week) return finish(s) + " Come back next week.";
+    const got = await loadNotes(d, who);
+    if (!got) return "Could not read the saved cards, so no quiz was started. This is not the same as having none.";
+    const picked = pickNotes(got.notes, hist, d.now, { reader: id });
+    if (picked.status === "could not read") return "Could not read the notes, so no quiz was started.";
+    if (picked.status === "nothing found") return `Nothing found to ask about yet${picked.deletedCount ? ` (${picked.deletedCount} deleted)` : ""}${got.unreadable ? `; ${got.unreadable} card${got.unreadable === 1 ? "" : "s"} could not be read` : ""}. Save a few links and try again.`;
+    const { questions, skippedCount } = buildQuestions(picked.notes);
+    await d.store.put(histKey(id), JSON.stringify(picked.history)); // the five are kept: asking twice gives the same five
+    if (!questions.length) return `Nothing to ask: ${skippedCount} note${skippedCount === 1 ? " has" : "s have"} too little in them for a question.`;
+    s = { week, ids: questions.map((q) => q.noteId), idx: 0, right: 0, wrong: 0, dropped: 0, skipped: skippedCount, pending: null, lastEvent: null, lastReply: null };
+    const lead = [`${questions.length} question${questions.length === 1 ? "" : "s"} this week.`];
+    if (skippedCount) lead.push(`${skippedCount} note${skippedCount === 1 ? "" : "s"} skipped: not enough in ${skippedCount === 1 ? "it" : "them"} for a question.`);
+    if (picked.deletedCount) lead.push(`${picked.deletedCount} deleted, dropped.`);
+    if (picked.skippedPrivateCount) lead.push(`${picked.skippedPrivateCount} private, not yours to be asked here.`);
+    return await save(`${lead.join(" ")}\n${show(questions[0]!, 1, questions.length)}`);
+  }
+  if (!s || s.week !== week || s.idx >= s.ids.length) return "No question is waiting. Say `@LLD Agent quiz` to start the week.";
+  const { q, note, unread } = await currentQuestion(d, who, s);
+  if (unread) return "Could not read the saved cards, so the question is still waiting. Try again.";
+  if (!q || !note) return await save(finish(s)); // every note left was deleted: counted and dropped
+  const link = q.link === "not on record" ? "Source: not on record." : `Source: ${q.link}`;
+  const advance = async (result: GradeResult, head: string) => {
+    const n = next(hist, note.id, result, d.now);
+    if (n.status !== "ok") return "Could not record that answer, so it was not counted. Try again.";
+    await d.store.put(histKey(id), JSON.stringify(n.history));
+    if (result === "right") s!.right++; else s!.wrong++;
+    s!.idx++; s!.pending = null;
+    const after = await currentQuestion(d, who, s!);
+    const tail = after.q ? show(after.q, s!.idx + 1, s!.ids.length) : finish(s!);
+    return await save(`${head}\n${link}\n\n${tail}`);
+  };
+  if (cmd.op === "mark") {
+    if (s.pending !== note.id) return "Nothing is waiting to be marked. Answer the question first.";
+    return await advance(cmd.result, cmd.result === "right" ? "Marked right." : "Marked wrong. It comes back in a week.");
+  }
+  if (cmd.op !== "answer") return "Say `@LLD Agent quiz`.";
+  if (!cmd.text.trim()) return "Say your answer after the word answer, or `can't tell` to see it.";
+  const g = /^can'?t tell$/i.test(cmd.text.trim())
+    ? { status: "ok" as const, result: "can't tell" as GradeResult, answer: q.answer }
+    : grade(cmd.text, q);
+  if (g.status !== "ok" || !g.result) return "Could not check that answer, so it was not counted.";
+  if (g.result === "can't tell") {
+    s.pending = note.id;
+    return await save(`Answer: ${g.answer}\n${link}\nYou decide: \`@LLD Agent mark right\` or \`@LLD Agent mark wrong\`.`);
+  }
+  return await advance(g.result, g.result === "right" ? `Right. ${g.answer}` : `Not quite. Answer: ${g.answer}`);
+}
+
+async function weekly(d: QuizDeps, who: QuizWho, on: boolean | null): Promise<string> {
+  const cur = await d.store.get("quiz:weekly");
+  if (on === null) return cur === true ? "The Sunday quiz post is on." : cur === false || cur === undefined ? "The Sunday quiz post is off." : "Could not read whether the Sunday post is on.";
+  if (!who.admin) return "Only an admin can switch the Sunday post.";
+  await d.store.put("quiz:weekly", on);
+  return on ? "The Sunday post is on: one line each Sunday, \"five questions are ready\"." : "The Sunday post is off.";
+}
+
+/** Central time, Sunday from 10:00: the day's name, so a clock at midnight's edge is decided by Texas, not UTC. */
+export function centralSunday(now: number): string | null {
+  if (!Number.isFinite(now)) return null;
+  const f = new Intl.DateTimeFormat("en-US", { timeZone: "America/Chicago", weekday: "short", hour: "2-digit", hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit" });
+  const p = Object.fromEntries(f.formatToParts(new Date(now)).map((x) => [x.type, x.value]));
+  return p.weekday === "Sun" && Number(p.hour) >= 10 ? `${p.year}-${p.month}-${p.day}` : null;
+}
+
+export const SUNDAY_LINE = "Five questions are ready. Say `@LLD Agent quiz` to start.";
+
+/**
+ * The Sunday line, once per Sunday. The day is claimed before the post, so two ticks or a restart cannot post it twice;
+ * a refused post gives the claim back, a post whose answer was lost keeps it. Returns what happened; never throws.
+ */
+export async function sundayPost(d: { store: QuizStore; now: number; post(line: string): Promise<void>; lost(err: unknown): boolean }): Promise<"posted" | "off" | "not sunday" | "already" | "failed" | "could not read"> {
+  try {
+    return await serial("sunday", async () => {
+      const on = await d.store.get("quiz:weekly");
+      if (on !== true) return on === undefined || on === false ? "off" : "could not read";
+      const day = centralSunday(d.now);
+      if (!day) return "not sunday";
+      if ((await d.store.get("quiz:sunday")) === day) return "already";
+      await d.store.put("quiz:sunday", day);
+      try { await d.post(SUNDAY_LINE); return "posted"; }
+      catch (err) {
+        if (!d.lost(err)) await d.store.put("quiz:sunday", "");
+        return "failed";
+      }
+    });
+  } catch (err) {
+    console.error(JSON.stringify({ msg: "quiz sunday failed", error: String(err).slice(0, 200) }));
+    return "failed";
+  }
 }
 HARBOR_EOF
 

@@ -535,3 +535,24 @@ export class T extends DurableObject { constructor(state, env) { super(state, en
     return "ok";
   } }
 export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("f")).run(), "ok"); } };`, true));
+
+test("the weekly quiz keeps each person's record and the Sunday claim in a Durable Object's storage, and a refusing store is an answer, in Cloudflare's own runtime (runway 26)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { runQuiz, sundayPost, SUNDAY_LINE } from "./src/knowledge-quiz.ts";
+export class T extends DurableObject {
+  async run() {
+    const st = this.ctx.storage, store = { get: (k) => st.get(k), put: (k, v) => st.put(k, v) }, now = Date.parse("2026-12-27T17:00:00Z");
+    const rows = Array.from({ length: 6 }, (_, i) => ({ id: "c" + i, url: "https://x.test/" + i, title: "T", status: "posted", origin_space: null, card: JSON.stringify({ title: "Card " + i, insights: ["Rule " + i + ": keep alpha below limit always"] }) }));
+    const d = { store, now, rows: async () => rows }, me = (id) => ({ id, agent: false, admin: true, spaceId: "s", spacePrivate: false });
+    const [a, b] = await Promise.all([runQuiz(d, me("a"), { op: "start" }, "1"), runQuiz(d, me("b"), { op: "start" }, "2")]);
+    assert.match(a, /5 questions/); assert.match(b, /5 questions/);
+    assert.match(await runQuiz(d, me("a"), { op: "answer", text: "Rule 0: keep alpha below limit always" }, "3"), /^Right\\./);
+    assert.match(await runQuiz(d, me("a"), { op: "start" }, "4"), /Still going \\(1 of 5 done\\)/); // read back from storage
+    assert.match(await runQuiz({ ...d, store: { get: async () => { throw new Error("storage down"); }, put: async () => {} } }, me("a"), { op: "start" }), /Could not read or save/);
+    assert.match(await runQuiz(d, { ...me("bot"), agent: true }, { op: "start" }), /can't take it/);
+    await runQuiz(d, me("a"), { op: "weekly", on: true });
+    const posts = [], go = () => sundayPost({ store, now, post: async (l) => void posts.push(l), lost: () => false });
+    assert.deepEqual([await go(), await go()], ["posted", "already"]); assert.deepEqual(posts, [SUNDAY_LINE]);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("q")).run(), "ok"); } };`, true));
