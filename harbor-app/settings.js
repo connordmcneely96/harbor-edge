@@ -20,6 +20,12 @@ export function createSettings({ api, apex, sheet, info }) {
     const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.error || (r.status === 401 ? "Signed out. Sign in through Rowboat, then come back." : `Refused (HTTP ${r.status}).`)); return j;
   }
   const post = (body) => ask({ method: "POST", body: JSON.stringify(body) });
+  /** The team's rule for "done". Reading it uses the Bridge's own numbers; null = couldn't read. */
+  async function doneRule(set) {
+    const go = () => fetch(`${api}/api/v1/sprints/${set ? "approve" : "progress"}`, { credentials: "include", headers: { accept: "application/json", ...(set ? { "content-type": "application/json" } : {}) }, ...(set ? { method: "POST", body: JSON.stringify({ action: "rule", rule: set }) } : {}) });
+    let r = await go(); if (r.status === 401 && apex && (await mintSession(apex))) r = await go();
+    const j = await r.json().catch(() => ({})); if (!r.ok || (set && j.ok !== true)) throw new Error(j.text || j.error || (r.status === 401 ? "Signed out. Sign in through Rowboat, then come back." : `Refused (HTTP ${r.status}).`)); return j;
+  }
   const mine = async () => (await navigator.serviceWorker.ready).pushManager.getSubscription();
 
   async function turnOn() {
@@ -85,6 +91,18 @@ export function createSettings({ api, apex, sheet, info }) {
         b.addEventListener("click", () => { window.HARBOR_TEXT?.set(v); buzz(10); for (const x of text.children) x.setAttribute("aria-pressed", String(x === b)); }); text.append(b);
       }
       box.append(row("Text size", el("span", "", "Harbor follows your phone. Add to it here."), text));
+
+      // Sprints turn done by themselves once live, or a person checks each one (Connor, 30 Dec). One setting for the whole team.
+      const done = el("button", "switch"), doneWhy = el("span", "", "Reading…"); done.type = "button"; done.disabled = true; done.setAttribute("role", "switch"); done.setAttribute("aria-label", "Mark sprints done by themselves"); done.setAttribute("aria-checked", "false"); doneWhy.setAttribute("role", "status");
+      const doneText = (on) => (on ? "On for the whole team. A sprint is done once it is merged and live." : "Off for the whole team. You open a sprint and tap I saw it work.");
+      doneRule().then((p) => { if (p.rule !== "live" && p.rule !== "person") throw new Error("Not read"); done.setAttribute("aria-checked", String(p.rule === "live")); done.disabled = false; doneWhy.textContent = doneText(p.rule === "live"); }).catch(() => { doneWhy.textContent = "Couldn't read this setting. Open Settings again in a moment."; });
+      done.addEventListener("click", async () => {
+        if (done.getAttribute("aria-busy") === "true") return;
+        const on = done.getAttribute("aria-checked") !== "true"; done.setAttribute("aria-busy", "true"); done.setAttribute("aria-checked", String(on)); buzz(10);
+        try { await doneRule(on ? "live" : "person"); doneWhy.textContent = doneText(on); info.changed?.(); } catch (e) { done.setAttribute("aria-checked", String(!on)); doneWhy.textContent = e instanceof TypeError ? "No connection. Nothing changed." : e.message; }
+        done.setAttribute("aria-busy", "false");
+      });
+      box.append(row("Mark sprints done by themselves", doneWhy, done));
 
       const links = el("div", "rows"), go = (text, href) => { const a = el("a", "find-row", text); a.href = href; a.addEventListener("click", () => sheet.close()); links.append(a); };
       go("Tool catalog", "#/catalog"); go("Rowboat's own settings and members", `#/r/${info.org}`); go("Rowboat classic", `/${info.org}?classic`);

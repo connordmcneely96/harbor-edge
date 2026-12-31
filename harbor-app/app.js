@@ -560,7 +560,7 @@ if (typeof document !== "undefined" && document.getElementById("app")) {
     deck = createDeck({ ...door, later: (id, until) => { if (!bridge) return; const { [id]: _, ...rest } = bridge.later ?? {}; bridge = { ...bridge, later: until ? { ...rest, [id]: until } : rest, back: (bridge.back ?? []).filter((x) => x !== id) }; }, done: () => { if (bridge) render(bridge, shown); setTimeout(load, 1500); } });
     compose = createCompose({ ...door, repos: () => bridge?.repos ?? [] });
     agents = createAgents({ ...door, $, ask: (name) => compose.open("", name) }); agents.init(); $("agents-manage").href = `#/r/${CFG.org}/agents`;
-    const settings = createSettings({ ...door, info: { org: CFG.org, you: () => bridge?.you, id: () => bridge?.youId, themed: () => scene?.wake() } }), pull = createPull({ ...door, merged: () => load() });
+    const settings = createSettings({ ...door, info: { org: CFG.org, you: () => bridge?.you, id: () => bridge?.youId, themed: () => scene?.wake(), changed: () => { progressAt = 0; loadProgress(); } } }), pull = createPull({ ...door, merged: () => load() });
     $("settings-open").addEventListener("click", () => settings.open());
     for (const b of document.querySelectorAll("[data-new]")) b.addEventListener("click", () => compose.open());
     // A card opens in the deck; a pull request opens in the reader. Anything else, and any modified click, goes where it says.

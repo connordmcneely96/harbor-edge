@@ -882,15 +882,21 @@ async function sprintsRoute(request: Request, env: Env, url: URL): Promise<Respo
   return Response.json(data, { headers: { ...cors, "Cache-Control": "private, no-store" } });
 }
 
-const SPRINT_ACTIONS = ["approve", "undo", "seen", "unseen"];
+const SPRINT_ACTIONS = ["approve", "undo", "seen", "unseen", "broken"];
 /** POST /api/v1/sprints/approve (293, 294): a person approves a sprint or says they saw it work, or takes either back. Records only: nothing starts here. */
 async function sprintApproveRoute(request: Request, env: Env, url: URL): Promise<Response> {
   const p = await personPost(request, env, url);
   if (p instanceof Response) return p;
   const { say, member, body } = p;
-  if (!body || typeof body.id !== "string" || !body.id || body.id.length > 40 || !SPRINT_ACTIONS.includes(body.action as string)) return say(400, { error: "send {id, action: approve|undo|seen|unseen}" });
-  if (body.action === "seen" || body.action === "unseen") {
-    const r = await (async () => intakeOf(env).confirmSprint(body.id as string, body.action === "seen", member.id!, member.displayName ?? ""))().catch(() => null);
+  if (body?.action === "rule") { // the team's setting: done by itself once live, or a person checks each one
+    const rule = body.rule;
+    if (rule !== "live" && rule !== "person") return say(400, { error: "send {action: rule, rule: live|person}" });
+    const r = await (async (): Promise<{ status: number; ok: boolean; text: string }> => intakeOf(env).setDoneRule(rule, member.id!, member.displayName ?? ""))().catch(() => null);
+    return r ? say(r.status, { ok: r.ok, text: r.text }) : say(502, { error: "Harbor couldn't save that. Nothing changed. Try again in a moment." });
+  }
+  if (!body || typeof body.id !== "string" || !body.id || body.id.length > 40 || !SPRINT_ACTIONS.includes(body.action as string)) return say(400, { error: "send {id, action: approve|undo|seen|unseen|broken}" });
+  if (body.action === "seen" || body.action === "unseen" || body.action === "broken") {
+    const r = await (async (): Promise<{ status: number; ok: boolean; text: string }> => body.action === "broken" ? intakeOf(env).breakSprint(body.id as string, member.id!, member.displayName ?? "") : intakeOf(env).confirmSprint(body.id as string, body.action === "seen", member.id!, member.displayName ?? ""))().catch(() => null);
     return r ? say(r.status, { ok: r.ok, text: r.text }) : say(502, { error: "Harbor couldn't finish that. Nothing changed. Try again in a moment." });
   }
   const answer = await (async () => intakeOf(env).approveSprint(body.id as string, body.action as "approve" | "undo", member.id!, member.displayName ?? ""))().catch(() => null);
@@ -7726,7 +7732,7 @@ import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract,
 import { craftRoute, scrapeRoute } from "./craft-anything";
 import { buildTask, isTaskRecord, type TaskOrigin, type TaskRecord } from "./task-shape";
 import { proposalMessage, proposalOf, proposalUnread } from "./proposal";
-import { SPRINT_LIST_PATH, SPRINT_LIST_TTL, approvedLine, buildsByRunway, confirmedLine, mergesByWeek, parseSprintList, progressOf, pullsByRunway, stateNow, stillWaiting, whyNotApprovable, type SprintApproval, type SprintBuild, type SprintList, type SprintProgress, type SprintSource, type SprintState } from "./sprint-list";
+import { DEPLOYS, SPRINT_LIST_PATH, SPRINT_LIST_TTL, approvedLine, buildsByRunway, confirmedLine, liveUpTo, mergesByWeek, parseSprintList, progressOf, pullsByRunway, settle, stateNow, stillWaiting, whyNotApprovable, type DoneRule, type LiveUpTo, type SprintApproval, type SprintBuild, type SprintList, type SprintProgress, type SprintSource, type SprintState } from "./sprint-list";
 import { grokTemplatesRoute } from "./grok-bot-templates";
 import { grokbotFeedRoute } from "./fetch-grokbot-templates";
 import { nemotronRoutingRoute } from "./nemo-nemotron-routing";
@@ -10831,7 +10837,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const got = await this.recentPulls(12);
       const pulls: SprintSource["pulls"] = got && {};
       for (const [repo, rows] of got ?? []) for (const [n, p] of Object.entries(pullsByRunway(repo, rows))) (pulls![n] ??= []).push(...p);
-      this.sprintFile = { at: Date.now(), list, builds, pulls, weeks: got && mergesByWeek(got.flatMap(([, rows]) => rows), Date.now()), rows: got && (got.flatMap(([, rows]) => rows) as PullRow[]).map(({ title, created_at, merged_at, closed_at }) => ({ title, created_at, merged_at, closed_at })) };
+      this.sprintFile = { at: Date.now(), live: await this.liveMerges(), list, builds, pulls, weeks: got && mergesByWeek(got.flatMap(([, rows]) => rows), Date.now()), rows: got && (got.flatMap(([, rows]) => rows) as PullRow[]).map(({ title, created_at, merged_at, closed_at }) => ({ title, created_at, merged_at, closed_at })) };
     } catch (err) {
       if (!this.sprintFile) throw err;
     }
@@ -10854,20 +10860,37 @@ export class IntakeBrain extends DurableObject<Env> {
     return out;
   }
 
+  /** Up to when each build repo's merges are live. This Worker knows its own version's time; when the runs can't be read, ten minutes before it is safe: a deploy takes less. */
+  private async liveMerges(): Promise<LiveUpTo> {
+    const out: LiveUpTo = {};
+    for (const repo of this.buildRepos()) {
+      const name = repo.split("/")[1]!.toLowerCase(), file = DEPLOYS[name], own = name === "harbor-edge";
+      if (!file) continue;
+      const v = own ? this.env.CF_VERSION_METADATA?.timestamp : null;
+      if (own && !v) continue;
+      const got = (await this.gh("GET", `/repos/${repo}/actions/workflows/${file}/runs?branch=main&status=success&per_page=50`).catch(() => null)) as { workflow_runs?: unknown } | null;
+      const at = liveUpTo(got?.workflow_runs, v) ?? (own && !Array.isArray(got?.workflow_runs) && Number.isFinite(Date.parse(v!)) ? new Date(Date.parse(v!) - 600_000).toISOString() : null);
+      if (at) out[repo] = at;
+    }
+    return out;
+  }
+  private async doneRule(): Promise<DoneRule> { return (await this.ctx.storage.get("sprints:rule")) === "person" ? "person" : "live"; }
+  private async brokenSprints(): Promise<Record<string, SprintApproval>> { return (await this.ctx.storage.get<Record<string, SprintApproval>>("sprints:broken")) ?? {}; }
+
   private async confirmedSprints(): Promise<Record<string, SprintApproval>> {
     return (await this.ctx.storage.get<Record<string, SprintApproval>>("sprints:confirmed")) ?? {};
   }
 
-  private async sprintStates(): Promise<{ states: Record<string, SprintState>; src: SprintSource; confirmed: Record<string, SprintApproval> }> {
-    const src = await this.sprintSource(), confirmed = await this.confirmedSprints();
-    const states = Object.fromEntries(src.list.sprints.map((s) => [s.id, stateNow(s, { seenAt: src.list.seenAt, builds: src.builds?.[s.id], pulls: src.pulls?.[s.id], confirmed: !!confirmed[s.id] })]));
-    return { states, src, confirmed };
+  private async sprintStates(): Promise<{ states: Record<string, SprintState>; src: SprintSource; confirmed: Record<string, SprintApproval>; broken: Record<string, SprintApproval>; rule: DoneRule }> {
+    const src = await this.sprintSource(), confirmed = await this.confirmedSprints(), broken = await this.brokenSprints(), rule = await this.doneRule();
+    const states = Object.fromEntries(src.list.sprints.map((s) => [s.id, s.status === "done" ? "done" : settle(stateNow(s, { seenAt: src.list.seenAt, builds: src.builds?.[s.id], pulls: src.pulls?.[s.id], confirmed: !!confirmed[s.id] }), { rule, live: src.live ?? {}, seenAt: src.list.seenAt, pulls: src.pulls?.[s.id], broken: broken[s.id] })])) as Record<string, SprintState>;
+    return { states, src, confirmed, broken, rule };
   }
 
   /** For the progress card on the Bridge (294): counts only, no sprint text. */
   async sprintProgress(): Promise<Record<string, unknown>> {
-    const { states, src } = await this.sprintStates();
-    return { at: new Date(src.at).toISOString(), github: src.builds !== null && src.pulls !== null, ...progressOf(src.list, states, src.weeks), quality: this.quality(src.rows, 28), qualityBefore: this.quality(src.rows, 28, 28), costs: this.costs(), backups: await this.backups() };
+    const { states, src, rule } = await this.sprintStates();
+    return { rule, at: new Date(src.at).toISOString(), github: src.builds !== null && src.pulls !== null, ...progressOf(src.list, states, src.weeks), quality: this.quality(src.rows, 28), qualityBefore: this.quality(src.rows, 28, 28), costs: this.costs(), backups: await this.backups() };
   }
   /** The last `days`, ending `ago` days back. Null when GitHub could not be read: unknown is not zero. */
   private quality(rows: PullRow[] | null | undefined, days: number, ago = 0): Quality | null {
@@ -10932,18 +10955,42 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /** For the Sprints screen. Null builds means GitHub's issues could not be read. */
   async sprintList(): Promise<Record<string, unknown>> {
-    const { states, src, confirmed } = await this.sprintStates();
+    const { states, src, confirmed, broken, rule } = await this.sprintStates();
     return {
-      ...src.list, states, builds: src.builds, pulls: src.pulls, confirmed, approved: stillWaiting(await this.approvedSprints(), src.builds),
+      ...src.list, rule, live: Object.keys(src.live ?? {}).length > 0, broken, states, builds: src.builds, pulls: src.pulls, confirmed, approved: stillWaiting(await this.approvedSprints(), src.builds),
       at: new Date(src.at).toISOString(), progress: progressOf(src.list, states, src.weeks),
     };
   }
 
-  /** A person saw a built sprint work, or takes that back (294). This is the only way a sprint becomes done outside the plan. */
+  /** The team's setting: sprints turn done by themselves once live, or a person checks each one. People only (the Worker checks). */
+  async setDoneRule(rule: DoneRule, memberId: string, name: string): Promise<{ status: number; ok: boolean; text: string }> {
+    const admins = this.env.HARBOR_ADMINS;
+    if (admins?.trim() && !isAdmin(admins, memberId, name)) return { status: 403, ok: false, text: `Only ${admins} can change this.` };
+    const no = sayResult(await saveAndCheck(() => this.ctx.storage.put("sprints:rule", rule), () => this.ctx.storage.get("sprints:rule"), (f) => f === rule), "that setting");
+    if (no) return no;
+    return { status: 200, ok: true, text: rule === "live" ? "On. A sprint is done once it is merged and live." : "Off. A sprint stays built until someone taps I saw it work." };
+  }
+
+  /** A person says a sprint that is live doesn't work: it goes back to built until something newer is merged for it, or a person says it works now. */
+  async breakSprint(id: string, memberId: string, name: string): Promise<{ status: number; ok: boolean; text: string }> {
+    const admins = this.env.HARBOR_ADMINS;
+    if (admins?.trim() && !isAdmin(admins, memberId, name)) return { status: 403, ok: false, text: `Only ${admins} can change this.` };
+    const { states, src, confirmed, broken } = await this.sprintStates(), s = src.list.sprints.find((x) => x.id === id);
+    if (!s) return { status: 404, ok: false, text: "That sprint isn't in the list any more. Reload the page." };
+    if (s.status === "done") return { status: 409, ok: false, text: "The plan itself says this one is done. Tell Claude what is wrong." };
+    if (states[id] !== "done") return { status: 409, ok: false, text: "It isn't marked done." };
+    broken[id] = { by: name || "someone", at: new Date().toISOString(), title: s.title.slice(0, 160) };
+    const no = sayResult(await saveAndCheck(() => this.ctx.storage.put("sprints:broken", broken), () => this.ctx.storage.get("sprints:broken"), (f) => sameMeaning(f, broken)), "that");
+    if (no) return no;
+    if (confirmed[id]) { delete confirmed[id]; await this.ctx.storage.put("sprints:confirmed", confirmed); }
+    return { status: 200, ok: true, text: "Noted. It counts as built, not done, until a fix is live." };
+  }
+
+  /** A person saw a built sprint work, or takes that back (294). */
   async confirmSprint(id: string, seen: boolean, memberId: string, name: string): Promise<{ status: number; ok: boolean; text: string }> {
     const admins = this.env.HARBOR_ADMINS;
     if (admins?.trim() && !isAdmin(admins, memberId, name)) return { status: 403, ok: false, text: `Only ${admins} can mark a sprint done.` };
-    const { states, src, confirmed } = await this.sprintStates();
+    const { states, src, confirmed, broken } = await this.sprintStates();
     const s = src.list.sprints.find((x) => x.id === id);
     if (!s) return { status: 404, ok: false, text: "That sprint isn't in the list any more. Reload the page." };
     if (seen) {
@@ -10956,6 +11003,7 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     const no = sayResult(await saveAndCheck(() => this.ctx.storage.put("sprints:confirmed", confirmed), () => this.ctx.storage.get("sprints:confirmed"), (f) => sameMeaning(f, confirmed)), "that sprint's done mark");
     if (no) return no;
+    if (seen && broken[id]) { delete broken[id]; await this.ctx.storage.put("sprints:broken", broken); }
     return { status: 200, ok: true, text: seen ? "Marked done." : "Taken back. It shows as built again." };
   }
 
@@ -26127,7 +26175,7 @@ export function approvedLine(approved: Record<string, SprintApproval>): string {
 
 // ── the map follows GitHub (runway 294 / 649L) ──────────────────────────────
 
-/** Where a sprint stands. done = a person saw it work. built = merged, not yet seen working. left = nothing merged. */
+/** Where a sprint stands. done = merged and live, or a person saw it work (a team setting, see DoneRule). built = merged, not done yet. left = nothing merged. */
 export type SprintState = "done" | "built" | "part" | "review" | "building" | "todo" | "hold" | "skip";
 export interface SprintPull { number: number; url: string; state: "open" | "merged"; at: string; part: boolean; /** Part number; 0 = a slice with no number. */ n?: number; of?: number; repo: string }
 type Pull = { number?: number; title?: string; html_url?: string; state?: string; draft?: boolean; merged_at?: string | null; created_at?: string };
@@ -26163,6 +26211,38 @@ export function stateNow(s: SprintEntry, now: { seenAt?: string; builds?: Sprint
   return plan;
 }
 
+/**
+ * Who says "done" (Connor, 30 Dec 2026): by itself once it is merged and live, or a person who saw it work. A team setting; by itself is the default.
+ */
+export type DoneRule = "live" | "person";
+/** The time up to which each build repo's merges are live. A repo that is missing is not known, which is not "nothing is live". */
+export type LiveUpTo = Record<string, string>;
+/** Which workflow puts a repo's main live. */
+export const DEPLOYS: Record<string, string> = { "harbor-edge": "deploy.yml", "nexus-prime-ai-os": "shell.yml" };
+
+/**
+ * When the live version was started. A run counts from its start, because that is the code it took. `version` is the running version's own
+ * time: after a rollback it is an old one, so later deploys stop counting. Null = not known.
+ */
+export function liveUpTo(runs: unknown, version?: string | null): string | null {
+  const v = version == null ? Infinity : Date.parse(version);
+  if (Number.isNaN(v)) return null;
+  const at = (Array.isArray(runs) ? runs : []).filter((r) => r?.conclusion === "success").map((r) => Date.parse(r?.created_at ?? "")).filter((t) => t <= v);
+  return at.length ? new Date(Math.max(...at)).toISOString() : null;
+}
+
+/** A built sprint becomes done when everything merged for it is live, unless a person said it doesn't work and nothing was merged since. */
+export function settle(state: SprintState, now: { rule: DoneRule; live: LiveUpTo; seenAt?: string; pulls?: SprintPull[]; broken?: SprintApproval }): SprintState {
+  if (state !== "built" && state !== "done") return state;
+  const merged = (now.pulls ?? []).filter((p) => p.state === "merged");
+  if (now.broken && !merged.some((p) => Date.parse(p.at) > Date.parse(now.broken!.at))) return "built";
+  if (state === "done" || now.rule !== "live") return state;
+  const isLive = (repo: string, at: string) => Date.parse(at) <= Date.parse(now.live[repo] ?? "");
+  // Merges from before the plan's last check are in the plan's own "built": live once any repo went live after that check.
+  const fresh = merged.filter((p) => Date.parse(p.at) > Date.parse(now.seenAt ?? ""));
+  return (fresh.length ? fresh.every((p) => isLive(p.repo, p.at)) : Object.keys(now.live).some((r) => isLive(r, now.seenAt ?? ""))) ? "done" : "built";
+}
+
 export interface Tally { done: number; built: number; doing: number; left: number; total: number }
 /** Four piles a person can read at a glance. Work the plan set aside is in none of them, and not in the total. */
 export function tally(states: SprintState[]): Tally {
@@ -26193,7 +26273,7 @@ export function mergesByWeek(pulls: unknown[], now: number, weeks = 12): { start
 }
 
 /** What Harbor last read: the list, and GitHub's side of it. Null means GitHub could not be read. */
-export interface SprintSource { at: number; /** title and dates only, for the quality numbers (102) */ rows?: { title?: string; created_at?: string; merged_at?: string | null; closed_at?: string | null }[] | null; list: SprintList; builds: Record<string, SprintBuild[]> | null; pulls: Record<string, SprintPull[]> | null; weeks: SprintProgress["weeks"] }
+export interface SprintSource { at: number; /** Empty = could not be read. */ live?: LiveUpTo; /** title and dates only, for the quality numbers (102) */ rows?: { title?: string; created_at?: string; merged_at?: string | null; closed_at?: string | null }[] | null; list: SprintList; builds: Record<string, SprintBuild[]> | null; pulls: Record<string, SprintPull[]> | null; weeks: SprintProgress["weeks"] }
 export interface SprintProgress { groups: (Tally & { key: string; name: string; sections: (Tally & { name: string })[] })[]; weeks: { start: string; merged: number }[] | null }
 export function progressOf(list: SprintList, states: Record<string, SprintState>, weeks: SprintProgress["weeks"]): SprintProgress {
   return {

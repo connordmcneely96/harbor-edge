@@ -4,7 +4,7 @@
 
 import { renderBackupStatus } from "./backups.js";
 
-export const PILES = [["done", "Done", "A person saw it work"], ["built", "Built", "Merged, not checked yet"], ["doing", "In progress", "Part built, building or in review"], ["left", "Left", "Nothing merged yet"]];
+export const PILES = [["done", "Done", "Merged and live, or a person saw it work"], ["built", "Built", "Merged, not live or not checked yet"], ["doing", "In progress", "Part built, building or in review"], ["left", "Left", "Nothing merged yet"]];
 
 /** "24%": what is built or done, of everything planned. One decimal under 10%, so early progress still shows. */
 export function percent(t) {

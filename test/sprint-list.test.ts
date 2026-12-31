@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import worker from "../src/worker.ts";
 import { IntakeBrain } from "../src/intake.ts";
-import { approvedLine, buildsByRunway, mergesByWeek, parseSprintList, pullsByRunway, stateNow, stillWaiting, tally, whyNotApprovable } from "../src/sprint-list.ts";
+import { approvedLine, buildsByRunway, liveUpTo, mergesByWeek, parseSprintList, pullsByRunway, settle, stateNow, stillWaiting, tally, whyNotApprovable } from "../src/sprint-list.ts";
 // @ts-expect-error plain JS module
 import { pickSprints, stateOf, tallyOf } from "../harbor-app/sprints.js";
 // @ts-expect-error plain JS module
@@ -143,6 +143,8 @@ describe("the two routes", () => {
     ];
     for (const [r, status] of refused) assert.equal((await r).status, status);
     assert.equal(calls.length, 1);
+    // The "done by themselves" switch: a person only, and only its two values.
+    for (const [who, rule, status] of [[null, "live", 401], ["robot", "live", 403], ["owned", "person", 403], ["connor", "always", 400], ["connor", undefined, 400]] as const) assert.equal((await post(who, { action: "rule", rule })).status, status);
   });
 });
 
@@ -245,5 +247,55 @@ describe("the map follows GitHub (294)", () => {
     w.issues = null;
     const q = await mk().sprintProgress();
     assert.deepEqual([q.github, q.weeks], [false, null]);
+  });
+});
+
+describe("done by itself once live (Connor, 30 Dec)", () => {
+  const seenAt = "2026-12-29T16:30:00Z", R = "o/harbor-edge";
+  const pr = (at: string, title = "x (runway 264)") => ({ number: 1, title, state: "closed", merged_at: at, html_url: "u" });
+  const go = (o: { rule?: "live" | "person"; live?: Record<string, string>; at?: string; broken?: string; state?: "built" | "part" | "done" }) =>
+    settle(o.state ?? "built", { rule: o.rule ?? "live", live: o.live ?? { [R]: "2026-12-30T12:00:00Z" }, seenAt, pulls: o.at ? pullsByRunway(R, [pr(o.at)])["264"] : [], ...(o.broken ? { broken: { by: "Kurt", at: o.broken, title: "t" } } : {}) });
+  test("merged and live is done; merged after the deploy began, part built, or deploys that can't be read are not", () => {
+    assert.equal(go({ at: "2026-12-30T11:00:00Z" }), "done");
+    assert.equal(go({ at: "2026-12-30T12:00:01Z" }), "built");
+    assert.equal(go({ at: "2026-12-30T11:00:00Z", live: {} }), "built");
+    assert.equal(go({ at: "2026-12-30T11:00:00Z", live: { "o/other": "2027-01-01T00:00:00Z" } }), "built", "another repo's deploy says nothing");
+    assert.equal(go({ at: "2026-12-30T11:00:00Z", state: "part" }), "part");
+    assert.equal(go({}), "done", "built in the plan, and a deploy ran after the plan was checked");
+    assert.equal(go({ live: { [R]: "2026-12-29T10:00:00Z" } }), "built");
+  });
+  test("with the setting off a person decides; 'it doesn't work' holds until something newer is live", () => {
+    assert.equal(go({ at: "2026-12-30T11:00:00Z", rule: "person" }), "built");
+    assert.equal(go({ state: "done", rule: "person" }), "done");
+    assert.equal(go({ at: "2026-12-30T11:00:00Z", broken: "2026-12-30T11:30:00Z" }), "built");
+    assert.equal(go({ at: "2026-12-30T11:00:00Z", broken: "2026-12-30T10:00:00Z" }), "done");
+  });
+  test("a deploy counts from its start; a failed one doesn't; after a rollback the later ones stop counting", () => {
+    const run = (created_at: string, conclusion = "success") => ({ created_at, conclusion });
+    const runs = [run("2026-12-30T12:00:00Z", "failure"), run("2026-12-30T10:00:00Z"), run("2026-12-29T10:00:00Z")];
+    assert.equal(liveUpTo(runs, "2026-12-30T10:04:00Z"), "2026-12-30T10:00:00.000Z");
+    assert.equal(liveUpTo(runs, "2026-12-29T10:04:00Z"), "2026-12-29T10:00:00.000Z");
+    assert.equal(liveUpTo(runs), "2026-12-30T10:00:00.000Z");
+    for (const bad of [null, {}, [], [run("nonsense")]]) assert.equal(liveUpTo(bad), null);
+    assert.equal(liveUpTo(runs, "nonsense"), null);
+  });
+  test("in Harbor: live turns it done, a person can say it doesn't work and take that back, the switch is kept and admins only", async () => {
+    const { w, mk } = world({ HARBOR_ADMINS: "Connor", CF_VERSION_METADATA: { id: "v", timestamp: "2026-12-30T12:05:00Z" } });
+    const d = JSON.parse(w.text!); d.seenAt = seenAt; d.sprints[0].status = "built"; w.text = JSON.stringify(d); w.issues = [];
+    const id = d.sprints[0].id, state = async () => (await mk().sprintList()).states[id];
+    assert.equal(await state(), "done", "the runs can't be read here, so ten minutes before this version");
+    assert.equal((await mk().breakSprint(id, "m9", "Pat")).status, 403);
+    assert.equal((await mk().breakSprint(d.sprints[2].id, "m1", "Connor")).status, 409, "the plan's own done");
+    assert.equal((await mk().breakSprint(id, "m1", "Connor")).ok, true);
+    assert.equal(await state(), "built");
+    assert.equal((await mk().confirmSprint(id, true, "m1", "Connor")).ok, true);
+    assert.equal(await state(), "done");
+    assert.equal((await mk().setDoneRule("person", "m9", "Pat")).status, 403);
+    assert.equal((await mk().confirmSprint(id, false, "m1", "Connor")).ok, true);
+    assert.equal((await mk().setDoneRule("person", "m1", "Connor")).ok, true);
+    assert.equal(await state(), "built");
+    assert.equal((await mk().sprintProgress()).rule, "person");
+    const blind = world(); blind.w.text = w.text; blind.w.issues = [];
+    assert.equal((await blind.mk().sprintList()).states[id], "built", "no version time: not known, so not done");
   });
 });

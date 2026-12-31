@@ -91,7 +91,12 @@ export function sprintBody(s, data, act) {
   const yes = data.approved?.[s.id], open = builds.some((b) => LIVE.includes(b.state));
   const now = data.states?.[s.id] ?? s.status, seen = data.confirmed?.[s.id];
   // What a person can do here: say a built one works, take that back, or approve what is left.
-  const can = now === "built" ? ["seen", "I saw it work", "Try it first. This marks it done."]
+  const auto = data.rule === "live", bad = data.broken?.[s.id];
+  if (now === "built" && auto && !bad && data.live) box.append(el("p", "hint", "Merged, not live yet. It turns to done by itself after the next deploy."));
+  const can = now === "built" && bad ? ["seen", "It works now", `${bad.by} said it doesn't work.`]
+    : now === "built" && auto && data.live ? null
+    : now === "done" && auto && s.status !== "done" ? ["broken", "It doesn't work", seen ? `${seen.by} saw it work.` : "Done by itself: merged and live."]
+    : now === "built" ? ["seen", "I saw it work", "Try it first. This marks it done."]
     : seen && s.status !== "done" ? ["unseen", "Take back", `${seen.by} saw it work.`]
     : now === "done" || now === "skip" || open ? null
     : yes ? ["undo", "Take back", `Approved by ${yes.by}. Waiting for Claude to file the build.`] : ["approve", "Approve", ""];
@@ -184,7 +189,7 @@ export function createSprints({ api, apex, $, sheet }) {
     const body = await res.json().catch(() => ({}));
     if (res.status === 401) return { ok: false, text: "Signed out. Sign in through Rowboat, then come back." };
     if (!res.ok || body.ok !== true) return { ok: false, text: String(body.text ?? body.error ?? `Refused (HTTP ${res.status}).`) };
-    if (action === "seen" || action === "unseen") { await load(true); buzz(15); toast(body.text || "Saved."); return { ok: true, text: body.text }; } // the server's count is the record
+    if (["seen", "unseen", "broken"].includes(action)) { await load(true); buzz(15); toast(body.text || "Saved."); return { ok: true, text: body.text }; } // the server's count is the record
     data.approved = { ...data.approved };
     if (action === "approve" && body.approval) data.approved[id] = body.approval; else delete data.approved[id];
     const y = scrollY; draw(); refresh(); scrollTo(0, y); buzz(15); toast(body.text || "Saved.");

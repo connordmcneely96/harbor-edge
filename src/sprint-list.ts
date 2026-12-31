@@ -89,7 +89,7 @@ export function approvedLine(approved: Record<string, SprintApproval>): string {
 
 // ── the map follows GitHub (runway 294 / 649L) ──────────────────────────────
 
-/** Where a sprint stands. done = a person saw it work. built = merged, not yet seen working. left = nothing merged. */
+/** Where a sprint stands. done = merged and live, or a person saw it work (a team setting, see DoneRule). built = merged, not done yet. left = nothing merged. */
 export type SprintState = "done" | "built" | "part" | "review" | "building" | "todo" | "hold" | "skip";
 export interface SprintPull { number: number; url: string; state: "open" | "merged"; at: string; part: boolean; /** Part number; 0 = a slice with no number. */ n?: number; of?: number; repo: string }
 type Pull = { number?: number; title?: string; html_url?: string; state?: string; draft?: boolean; merged_at?: string | null; created_at?: string };
@@ -125,6 +125,38 @@ export function stateNow(s: SprintEntry, now: { seenAt?: string; builds?: Sprint
   return plan;
 }
 
+/**
+ * Who says "done" (Connor, 30 Dec 2026): by itself once it is merged and live, or a person who saw it work. A team setting; by itself is the default.
+ */
+export type DoneRule = "live" | "person";
+/** The time up to which each build repo's merges are live. A repo that is missing is not known, which is not "nothing is live". */
+export type LiveUpTo = Record<string, string>;
+/** Which workflow puts a repo's main live. */
+export const DEPLOYS: Record<string, string> = { "harbor-edge": "deploy.yml", "nexus-prime-ai-os": "shell.yml" };
+
+/**
+ * When the live version was started. A run counts from its start, because that is the code it took. `version` is the running version's own
+ * time: after a rollback it is an old one, so later deploys stop counting. Null = not known.
+ */
+export function liveUpTo(runs: unknown, version?: string | null): string | null {
+  const v = version == null ? Infinity : Date.parse(version);
+  if (Number.isNaN(v)) return null;
+  const at = (Array.isArray(runs) ? runs : []).filter((r) => r?.conclusion === "success").map((r) => Date.parse(r?.created_at ?? "")).filter((t) => t <= v);
+  return at.length ? new Date(Math.max(...at)).toISOString() : null;
+}
+
+/** A built sprint becomes done when everything merged for it is live, unless a person said it doesn't work and nothing was merged since. */
+export function settle(state: SprintState, now: { rule: DoneRule; live: LiveUpTo; seenAt?: string; pulls?: SprintPull[]; broken?: SprintApproval }): SprintState {
+  if (state !== "built" && state !== "done") return state;
+  const merged = (now.pulls ?? []).filter((p) => p.state === "merged");
+  if (now.broken && !merged.some((p) => Date.parse(p.at) > Date.parse(now.broken!.at))) return "built";
+  if (state === "done" || now.rule !== "live") return state;
+  const isLive = (repo: string, at: string) => Date.parse(at) <= Date.parse(now.live[repo] ?? "");
+  // Merges from before the plan's last check are in the plan's own "built": live once any repo went live after that check.
+  const fresh = merged.filter((p) => Date.parse(p.at) > Date.parse(now.seenAt ?? ""));
+  return (fresh.length ? fresh.every((p) => isLive(p.repo, p.at)) : Object.keys(now.live).some((r) => isLive(r, now.seenAt ?? ""))) ? "done" : "built";
+}
+
 export interface Tally { done: number; built: number; doing: number; left: number; total: number }
 /** Four piles a person can read at a glance. Work the plan set aside is in none of them, and not in the total. */
 export function tally(states: SprintState[]): Tally {
@@ -155,7 +187,7 @@ export function mergesByWeek(pulls: unknown[], now: number, weeks = 12): { start
 }
 
 /** What Harbor last read: the list, and GitHub's side of it. Null means GitHub could not be read. */
-export interface SprintSource { at: number; /** title and dates only, for the quality numbers (102) */ rows?: { title?: string; created_at?: string; merged_at?: string | null; closed_at?: string | null }[] | null; list: SprintList; builds: Record<string, SprintBuild[]> | null; pulls: Record<string, SprintPull[]> | null; weeks: SprintProgress["weeks"] }
+export interface SprintSource { at: number; /** Empty = could not be read. */ live?: LiveUpTo; /** title and dates only, for the quality numbers (102) */ rows?: { title?: string; created_at?: string; merged_at?: string | null; closed_at?: string | null }[] | null; list: SprintList; builds: Record<string, SprintBuild[]> | null; pulls: Record<string, SprintPull[]> | null; weeks: SprintProgress["weeks"] }
 export interface SprintProgress { groups: (Tally & { key: string; name: string; sections: (Tally & { name: string })[] })[]; weeks: { start: string; merged: number }[] | null }
 export function progressOf(list: SprintList, states: Record<string, SprintState>, weeks: SprintProgress["weeks"]): SprintProgress {
   return {
