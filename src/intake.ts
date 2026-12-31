@@ -71,6 +71,7 @@ import { engineMember, handoffBlock, mentionToken, trainEngine, trainKey, trainP
 import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
 import type { Env } from "./worker";
+import { decideRoute } from "./router";
 import { BudgetError, ROUTER_VERSION, assertDataRule, dataRulesLine, extractJson, geminiPublic, route, weeklyCaps, workersAI, type Agent } from "./models";
 import { alertChannels, alertsLine, notify, telegramChats, telegramDiagnose, type Alert } from "./notify";
 import { newVapid, pushText, sendPush, type PushSub, type VapidKeys } from "./push";
@@ -935,6 +936,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const send = (r: Request) => { if (tok) r.headers.set("authorization", `Bearer ${tok}`); return base(r); };
       return orbitRoute(request, { ORBIT_MCP_URL: mcpUrl }, send);
     }
+    if (url.pathname === "/_intake/route") return Response.json(await this.routeKind(url.searchParams.get("title") ?? "", url.searchParams.get("kind") ?? "", url.searchParams.get("private") === "1"));
     return new Response("Not found", { status: 404 });
   }
 
@@ -2273,6 +2275,7 @@ export class IntakeBrain extends DurableObject<Env> {
       },
       seats: async () => seatsFrom(((await this.harbor("GET", "/v1/members")) as { members: { id: string; displayName?: string; kind?: string; ownerId?: string; agentKind?: string }[] }).members),
       isPrivate: async () => this.isPrivateSpace(await this.digestSpace()).catch(() => true),
+      routeKind: (title, kind) => this.routeKind(title, kind, true), // sprint text is the team's: only a model that doesn't train on it
     });
   }
 
@@ -6063,6 +6066,20 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const next = update(prev);
     if (prev !== null && next === prev) return; // nothing changed: no empty commit (the main guard would flag it)
     await this.gh("PUT", `/repos/${repo}/contents/${path}`, { message, content: b64(next), ...(sha ? { sha } : {}) });
+  }
+
+  /** Runway 209: who routes a kind the table does not know. One call, inside the spend cap and the breaker; a failure is "a person decides". */
+  async routeKind(title: string, kind: string, isPrivate: boolean) {
+    const r = route("lld.answer", this.env, isPrivate ? "team" : "public");
+    return decideRoute({ kind, title }, {
+      dataClass: isPrivate ? "team" : "public", noTraining: r.provider === "workers-ai",
+      ask: async (prompt) => {
+        await this.spendCheck(r.agent);
+        const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You return strict JSON. /no_think" }, { role: "user", content: prompt }], 200));
+        this.spendRecord(r.agent, out.usd);
+        return out.text;
+      },
+    });
   }
   /** Cost per passed build for the Bridge (202). Null = could not read the log; [] = nothing found. Never throws. */
   private costs(): ReturnType<typeof costsOf> | null {
