@@ -12,24 +12,16 @@ const CATALOG = [
   {
     id: "build-it",
     label: "Build it",
-    text: "Build it.",
+    text: "@LLD Agent build this",
     places: ["card"],
-    canShow: (facts) => facts.hasCard === true && facts.paused === false && facts.buildsAvailable === true,
+    canShow: (facts) => facts.hasCard === true && facts.paused === false && facts.buildsAvailable === true && facts.harborHere === true,
   },
   {
     id: "revise",
     label: "Revise",
-    text: "Revise this: ",
-    places: ["card", "build"],
-    canShow: (facts) => facts.hasCard === true || facts.hasBuild === true,
-  },
-  {
-    // Fills "Send back: " only. The person's own words follow; nothing is sent. Shown only when that build waits for a person.
-    id: "send-back",
-    label: "Send back",
-    text: "Send back: ",
-    places: ["build", "thread"],
-    canShow: (facts) => facts.hasBuild === true && facts.buildWaiting === true,
+    text: "@LLD Agent revise: ",
+    places: ["card"],
+    canShow: (facts) => facts.specWaiting === true && facts.harborHere === true, // Harbor revises a spec, not a card with none
   },
   {
     id: "ask-claude",
@@ -48,7 +40,7 @@ const CATALOG = [
   {
     id: "make-audio",
     label: "Make audio",
-    text: "Make audio for this.",
+    text: "@LLD Agent notebook audio",
     places: ["card", "thread", "bridge"],
     canShow: (facts) => facts.hasNotebook === true,
   },
@@ -168,26 +160,22 @@ function sameThread(link, thread) {
 }
 
 /**
- * Work out the place and the facts for one open thread from the last Bridge answer the app already loaded.
- * Returns null when there is no answer (could not read: no buttons). A fact the Bridge did not carry is left out (undefined),
- * so its button is left out. Never turns a missing list into "no card" or "no build".
+ * Work out the place and the facts for one open thread, from the last Bridge answer the app already loaded and the people in this Space.
+ * Returns null when either is missing (could not read: no buttons). A fact nobody carried is left out, so its button is left out.
+ * Every text is a command Harbor really hears: a mention plus the words src/agent.ts reads. A button nobody hears is worse than none.
  */
-export function threadFacts(bridge, thread) {
+export function threadFacts(bridge, thread, people) {
   if (!bridge || typeof bridge !== "object" || !thread || typeof thread.space !== "string" || typeof thread.root !== "string") return null;
-  const facts = {};
-  if (typeof bridge.paused === "boolean") facts.paused = bridge.paused;
+  if (!Array.isArray(people) || !people.length) return null;
+  const here = (name) => people.some((p) => p && p.displayName === name);
+  const facts = { harborHere: here("LLD Agent"), claudeAvailable: here("Claude") };
+  // The Bridge sends null when Harbor runs, and who paused it when it doesn't.
+  if ("paused" in bridge) facts.paused = bridge.paused !== null && bridge.paused !== false;
   let place = "thread";
   if (Array.isArray(bridge.decide)) {
-    facts.hasCard = bridge.decide.some((x) => x && sameThread(x.link, thread));
-    if (facts.hasCard) place = "card";
-  }
-  if (Array.isArray(bridge.building)) {
-    const hit = bridge.building.find((x) => x && sameThread(x.link, thread));
-    facts.hasBuild = !!hit;
-    if (hit) {
-      facts.buildWaiting = !!hit.blocked && !hit.failed;
-      if (place === "thread") place = "build";
-    }
+    const card = bridge.decide.find((x) => x && sameThread(x.link, thread));
+    facts.hasCard = !!card;
+    if (card) { place = "card"; facts.buildsAvailable = card.kind === "card" && !card.shipped; facts.specWaiting = card.kind === "spec"; } // a spec is decided with its own buttons
   }
   return { place, facts };
 }

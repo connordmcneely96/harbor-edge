@@ -245,7 +245,7 @@ export function createChat({ api: host, apex, org, $, sheet, decide = async () =
       const key = `${cur.space}/${cur.root ?? ""}`;
       if (key !== chipKey) { chipKey = key; chipsShown = false; box.replaceChildren(); }
       if (chipsShown || !cur.root) return;
-      const f = threadFacts(lastBridge(), cur); if (!f) return;
+      const f = threadFacts(lastBridge(), cur, people); if (!f) return;
       const r = chipsWithStatus(f.place, f.facts), bar = r.status === "ok" ? renderChips(r.chips, fillBox) : null;
       if (bar) { box.replaceChildren(bar); chipsShown = true; }
     } catch { /* no buttons is fine */ }
