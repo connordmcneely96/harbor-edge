@@ -24,6 +24,14 @@ const CATALOG = [
     canShow: (facts) => facts.hasCard === true || facts.hasBuild === true,
   },
   {
+    // Fills "Send back: " only. The person's own words follow; nothing is sent. Shown only when that build waits for a person.
+    id: "send-back",
+    label: "Send back",
+    text: "Send back: ",
+    places: ["build", "thread"],
+    canShow: (facts) => facts.hasBuild === true && facts.buildWaiting === true,
+  },
+  {
     id: "ask-claude",
     label: "Ask Claude",
     text: "@Claude ",
@@ -152,4 +160,34 @@ export function render(chips, fill, doc = globalThis.document) {
     bar.appendChild(btn);
   }
   return bar;
+}
+
+function sameThread(link, thread) {
+  const m = /^\/[^/?#]+\/s\/([^/?#]+)\/t\/([^/?#]+)/.exec(typeof link === "string" ? link : "");
+  return !!m && m[1] === thread.space && m[2] === thread.root;
+}
+
+/**
+ * Work out the place and the facts for one open thread from the last Bridge answer the app already loaded.
+ * Returns null when there is no answer (could not read: no buttons). A fact the Bridge did not carry is left out (undefined),
+ * so its button is left out. Never turns a missing list into "no card" or "no build".
+ */
+export function threadFacts(bridge, thread) {
+  if (!bridge || typeof bridge !== "object" || !thread || typeof thread.space !== "string" || typeof thread.root !== "string") return null;
+  const facts = {};
+  if (typeof bridge.paused === "boolean") facts.paused = bridge.paused;
+  let place = "thread";
+  if (Array.isArray(bridge.decide)) {
+    facts.hasCard = bridge.decide.some((x) => x && sameThread(x.link, thread));
+    if (facts.hasCard) place = "card";
+  }
+  if (Array.isArray(bridge.building)) {
+    const hit = bridge.building.find((x) => x && sameThread(x.link, thread));
+    facts.hasBuild = !!hit;
+    if (hit) {
+      facts.buildWaiting = !!hit.blocked && !hit.failed;
+      if (place === "thread") place = "build";
+    }
+  }
+  return { place, facts };
 }
