@@ -20629,6 +20629,237 @@ export function readReview(text: unknown): ReadReviewResult {
 }
 HARBOR_EOF
 
+cat > src/auto-label.ts <<'HARBOR_EOF'
+// Runway 207, part 1: "Automated by", and a weekly cap on what a helper posts.
+// Pure code. No network, no model, no clock of its own: the caller passes the time in.
+// It never posts anything itself. "Could not read", "not on record" and "nothing found"
+// are different answers here and are never turned into one another, or into 0.
+
+// ---------- the label ----------
+
+export type Handler = { helper: string; person: string };
+
+export type LabelResult =
+  | { status: "labelled"; text: string; line: string }
+  | { status: "already"; text: string }
+  | { status: "refused"; reason: "no-person" | "no-helper" | "bad-name" | "empty-post" }
+  | { status: "unreadable"; reason: string };
+
+export type StripResult =
+  | { status: "found"; text: string; helper: string; person: string }
+  | { status: "none"; text: string }
+  | { status: "unreadable"; reason: string };
+
+const MAX_NAME = 80;
+// Zero-width characters and the like that a platform may add or drop around spaces.
+const INVISIBLE = "\\u200b-\\u200d\\u2060\\ufeff\\u00ad";
+const S = `[\\s${INVISIBLE}]`;
+const BREAKS = "\\n\\r\\u2028\\u2029\\u0085";
+// Not a person: a placeholder that means "nobody".
+const NOBODY = /^(none|nobody|no one|n\/a|na|null|undefined|unknown|tbd|-+|\?+|\.+)$/i;
+
+function cleanName(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const s = raw
+    .normalize("NFC")
+    .replace(new RegExp(`[${INVISIBLE}]`, "g"), "")
+    .replace(/[\p{Cc}\p{Zl}\p{Zp}\p{Cf}]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return s;
+}
+
+/** Adds one plain last line "Automated by <helper>, checked by <person>". Refuses with no person. */
+export function label(post: unknown, handler: unknown): LabelResult {
+  if (typeof post !== "string") return { status: "unreadable", reason: "post is not text" };
+  const h = handler && typeof handler === "object" ? (handler as Record<string, unknown>) : null;
+  if (!h) return { status: "refused", reason: "no-person" };
+  const person = cleanName(h.person);
+  if (!person || NOBODY.test(person)) return { status: "refused", reason: "no-person" };
+  const helper = cleanName(h.helper);
+  if (!helper || NOBODY.test(helper)) return { status: "refused", reason: "no-helper" };
+  for (const n of [helper, person]) {
+    // A name that could be read as the label's own words would make strip() cut the wrong thing.
+    if (n.length > MAX_NAME || /automated\s+by/i.test(n) || /[,，]\s*checked\s+by/i.test(n)) {
+      return { status: "refused", reason: "bad-name" };
+    }
+  }
+  if (!post.trim()) return { status: "refused", reason: "empty-post" };
+  if (strip(post).status === "found") return { status: "already", text: post };
+  const line = `Automated by ${helper}, checked by ${person}`;
+  return { status: "labelled", text: `${post.trimEnd()}\n${line}`, line };
+}
+
+const START = new RegExp(`Automated${S}+by`, "giu");
+// The label must be the last thing in the text. A false "none" gives a second visible label;
+// a false "found" would cut a person's own words, so only the end of the text counts.
+const LINE = new RegExp(
+  `Automated${S}+by${S}+([^]{1,200}?)${S}*[,，]${S}*checked${S}+by${S}+([^\\s${INVISIBLE}][^${BREAKS}]{0,199}?)${S}*$`,
+  "iuy",
+);
+
+/** Finds the label line again, also after changed quotes, spaces or line breaks, and removes it. */
+export function strip(text: unknown): StripResult {
+  if (typeof text !== "string") return { status: "unreadable", reason: "text is not text" };
+  const starts = [...text.matchAll(START)].map((m) => m.index as number);
+  for (let i = starts.length - 1; i >= 0; i--) {
+    LINE.lastIndex = starts[i];
+    const m = LINE.exec(text);
+    if (m) {
+      const tidy = (x: string) => x.replace(new RegExp(`[${INVISIBLE}]`, "g"), "").replace(/\s+/g, " ").trim();
+      return {
+        status: "found",
+        text: text.slice(0, starts[i]).trimEnd(),
+        helper: tidy(m[1]),
+        person: tidy(m[2]),
+      };
+    }
+  }
+  return { status: "none", text };
+}
+
+// ---------- the weekly cap ----------
+
+export type PostRecord = {
+  account: string;
+  kind: string;
+  /** An id for the draft. The same draft sent twice is one post. */
+  draft?: string;
+  /** Only "posted" counts. Anything else (draft, queued, failed) is not a post. */
+  status: string;
+  /** When it was posted: ms since 1970, a Date, or an ISO string with Z or an offset. */
+  postedAt?: number | Date | string;
+};
+
+export type Caps = {
+  /** IANA name, for example "America/Chicago". Weeks start on Monday 00:00 there. */
+  timeZone: string;
+  account: string;
+  kind: string;
+  /** Posts allowed per week for this account and kind. 0 is a real cap. */
+  perWeek: number;
+};
+
+export type MayPost =
+  | { status: "allowed"; used: number; cap: number; left: number }
+  | { status: "refused"; used: number; cap: number; opensAt: string | null; opensAtMs: number | null }
+  | { status: "unreadable"; reason: string };
+
+const DAY = 86_400_000;
+const formatters = new Map<string, Intl.DateTimeFormat>();
+
+function formatter(tz: string): Intl.DateTimeFormat {
+  let f = formatters.get(tz);
+  if (!f) {
+    f = new Intl.DateTimeFormat("en-US", { timeZone: tz, year: "numeric", month: "numeric", day: "numeric" });
+    formatters.set(tz, f);
+  }
+  return f;
+}
+
+/** The local calendar day of an instant, as days since 1970-01-01. */
+function localDay(ms: number, f: Intl.DateTimeFormat): number {
+  const p: Record<string, number> = {};
+  for (const part of f.formatToParts(new Date(ms))) {
+    if (part.type === "year" || part.type === "month" || part.type === "day") p[part.type] = Number(part.value);
+  }
+  const d = new Date(0);
+  d.setUTCFullYear(p.year, p.month - 1, p.day);
+  d.setUTCHours(0, 0, 0, 0);
+  return Math.round(d.getTime() / DAY);
+}
+
+/** 1970-01-01 was a Thursday, so (day + 3) % 7 is 0 on a Monday. */
+function mondayOf(day: number): number {
+  return day - (((day + 3) % 7) + 7) % 7;
+}
+
+function toMs(v: unknown): number | null {
+  if (typeof v === "number") return Number.isFinite(v) ? v : null;
+  if (v instanceof Date) return Number.isFinite(v.getTime()) ? v.getTime() : null;
+  // A string with no zone would be read in the machine's zone: not accepted.
+  if (typeof v === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/i.test(v)) {
+    const t = Date.parse(v);
+    return Number.isFinite(t) ? t : null;
+  }
+  return null;
+}
+
+function key(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  const s = v.normalize("NFC").trim();
+  return s ? s : null;
+}
+
+/** The first instant after `from` whose local day is `targetDay` or later. */
+function firstInstantOnDay(targetDay: number, from: number, f: Intl.DateTimeFormat): number {
+  let lo = from; // before the day
+  let hi = from + 9 * DAY; // after it
+  while (hi - lo > 1) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (localDay(mid, f) >= targetDay) hi = mid;
+    else lo = mid;
+  }
+  return hi;
+}
+
+/**
+ * Is one more post allowed for this account and kind in the week that holds `now`?
+ * Weeks start on Monday 00:00 in caps.timeZone. At the cap the answer is no, with when it opens.
+ * Two callers asking at once both see the same history: the caller must record a post before
+ * the next question, as this function cannot.
+ */
+export function mayPost(history: unknown, now: unknown, caps: unknown): MayPost {
+  const bad = (reason: string): MayPost => ({ status: "unreadable", reason });
+  if (!Array.isArray(history)) return bad("history is not a list");
+  const c = caps && typeof caps === "object" ? (caps as Record<string, unknown>) : null;
+  if (!c) return bad("no caps given");
+  const account = key(c.account);
+  const kind = key(c.kind);
+  if (!account) return bad("caps has no account");
+  if (!kind) return bad("caps has no kind");
+  const cap = c.perWeek;
+  if (typeof cap !== "number" || !Number.isInteger(cap) || cap < 0) return bad("caps has no whole-number perWeek");
+  if (typeof c.timeZone !== "string" || !c.timeZone) return bad("caps has no time zone");
+  let f: Intl.DateTimeFormat;
+  try {
+    f = formatter(c.timeZone);
+  } catch {
+    return bad("unknown time zone");
+  }
+  const nowMs = toMs(now);
+  if (nowMs === null) return bad("now is not a time");
+
+  const thisWeek = mondayOf(localDay(nowMs, f));
+  // The earliest posting of each draft; a draft sent again is not a second post.
+  const first = new Map<string, number>();
+  for (let i = 0; i < history.length; i++) {
+    const e = history[i];
+    if (!e || typeof e !== "object") return bad(`history entry ${i} is not a record`);
+    const r = e as Record<string, unknown>;
+    const a = key(r.account);
+    const k = key(r.kind);
+    if (!a || !k) return bad(`history entry ${i} has no account or kind`);
+    if (typeof r.status !== "string") return bad(`history entry ${i} has no status`);
+    if (a !== account || k !== kind) continue;
+    if (r.status !== "posted") continue; // a draft counts only when posted
+    const d = key(r.draft);
+    if (!d) return bad(`history entry ${i} is posted with no draft id`);
+    const t = toMs(r.postedAt);
+    if (t === null) return bad(`history entry ${i} is posted with no readable time`);
+    const seen = first.get(d);
+    if (seen === undefined || t < seen) first.set(d, t);
+  }
+  let used = 0;
+  for (const t of first.values()) if (mondayOf(localDay(t, f)) === thisWeek) used++;
+
+  if (used < cap) return { status: "allowed", used, cap, left: cap - used };
+  if (cap === 0) return { status: "refused", used, cap, opensAt: null, opensAtMs: null };
+  const opens = firstInstantOnDay(thisWeek + 7, nowMs, f);
+  return { status: "refused", used, cap, opensAt: new Date(opens).toISOString(), opensAtMs: opens };
+}
+HARBOR_EOF
+
 cat > src/later.ts <<'HARBOR_EOF'
 /**
  * Later and quiet hours (runway 306 / 649X). A snooze is one person's own: it never hides a card from anyone else, and it decides
