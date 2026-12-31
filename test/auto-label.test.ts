@@ -263,3 +263,94 @@ describe("mayPost", () => {
     assert.equal(JSON.stringify(h), copy);
   });
 });
+
+// ---------- part 2: keeping, approving, the weekly limit ----------
+import { DatabaseSync } from "node:sqlite";
+import { approveDraft, approvedWords, draftsText, offerDraft, rejectDraft, unlabelDraft, PER_WEEK, type Sql } from "../src/auto-label.ts";
+
+const mkSql = (): Sql => {
+  const db = new DatabaseSync(":memory:");
+  return { exec: (q: string, ...b: any[]) => { const st = db.prepare(q); if (/^\s*SELECT/i.test(q)) return { toArray: () => st.all(...b) as Record<string, unknown>[] }; st.run(...b); return { toArray: () => [] }; } };
+};
+const spec = (n: string, d = "one") => ({ title: `Spec ${n}`, description: d, acceptance: ["a"], evidence: ["b"], out_of_scope: [] });
+const WED = Date.UTC(2026, 11, 30, 18); // Wednesday 30 Dec 2026
+const P = { name: "Connor", person: true };
+
+describe("drafts: approve, limit, edit", () => {
+  test("an agent's tap, or a tap nobody can name, never adds the label", () => {
+    const s = mkSql();
+    offerDraft(s, "i1", spec("1"), "H-AAAAAA", false);
+    for (const person of [false, undefined as any, "yes" as any]) {
+      assert.equal(approveDraft(s, "i1", { name: "Grok", person }, WED).result, "not-checked");
+    }
+    assert.match(draftsText(s, WED), /1 waiting, 0 approved/);
+    const ok = approveDraft(s, "i1", P, WED);
+    assert.equal(ok.result, "approved");
+    if (ok.result === "approved") assert.equal(ok.text.split("\n").at(-1), "Automated by Spec writer, checked by Connor");
+  });
+
+  test("the sixth draft in a week waits and names the day; next Monday there is room", () => {
+    const s = mkSql();
+    for (let i = 1; i <= PER_WEEK + 1; i++) offerDraft(s, `i${i}`, spec(String(i)), `H-${i}`, false);
+    for (let i = 1; i <= PER_WEEK; i++) assert.equal(approveDraft(s, `i${i}`, P, WED + i).result, "approved");
+    const sixth = approveDraft(s, "i6", P, WED + 99);
+    assert.equal(sixth.result, "waits");
+    if (sixth.result === "waits") assert.equal(sixth.opensAt?.slice(0, 10), "2027-01-04");
+    assert.match(approvedWords(sixth), /2027-01-04/);
+    assert.match(draftsText(s, WED), /limit reached \(5 of 5\), room again 2027-01-04/);
+    assert.equal(approveDraft(s, "i6", P, Date.UTC(2027, 0, 4, 12)).result, "approved");
+  });
+
+  test("edited words lose the label and ask again; a revise does too", () => {
+    const s = mkSql();
+    offerDraft(s, "i1", spec("1"), "H-1", false);
+    approveDraft(s, "i1", P, WED);
+    assert.equal(offerDraft(s, "i1", spec("1", "two"), "H-1", false), "edited");
+    assert.match(draftsText(s, WED), /1 waiting, 0 approved/);
+    assert.equal(approveDraft(s, "i1", P, WED).result, "approved");
+    assert.equal(unlabelDraft(s, "i1"), "unlabelled");
+    assert.equal(unlabelDraft(s, "i1"), "none");
+  });
+
+  test("two taps at once count once", () => {
+    const s = mkSql();
+    offerDraft(s, "i1", spec("1"), "H-1", false);
+    assert.equal(approveDraft(s, "i1", P, WED).result, "approved");
+    assert.equal(approveDraft(s, "i1", P, WED).result, "already");
+    assert.match(draftsText(s, WED), /1 approved this week, 4 of 5 left/);
+  });
+
+  test("private, unreadable, rejected and odd names", () => {
+    const s = mkSql();
+    assert.equal(offerDraft(s, "p", spec("p"), "H-P", true), "private");
+    assert.equal(offerDraft(s, "x", null, "H-X", false), "unreadable");
+    assert.equal(approveDraft(s, "p", P, WED).result, "none");
+    assert.match(draftsText(s, WED), /No drafts on record/);
+    offerDraft(s, "i1", spec("1"), "H-1", false);
+    assert.equal(approveDraft(s, "i1", { name: "x, checked by y", person: true }, WED).result, "not-checked");
+    assert.equal(approveDraft(s, "i1", { name: "", person: true }, WED).result, "not-checked");
+    assert.equal(approveDraft(s, "i1", { name: "Zoë 🚀`@all", person: true }, WED).result, "approved");
+    assert.equal(rejectDraft(s, "i1"), "rejected");
+    assert.equal(rejectDraft(s, "nope"), "none");
+  });
+
+  test("a broken store never throws and is never read as empty", () => {
+    const down: Sql = { exec: () => { throw new Error("down"); } };
+    assert.equal(offerDraft(down, "i", spec("1"), "H", false), "failed");
+    assert.equal(approveDraft(down, "i", P, WED).result, "failed");
+    assert.equal(rejectDraft(down, "i"), "failed");
+    assert.equal(unlabelDraft(down, "i"), "failed");
+    assert.match(draftsText(down, WED), /Could not read the drafts/);
+    assert.match(approvedWords({ result: "failed" }), /Could not read/);
+    assert.equal(approveDraft(mkSql(), "i", P, Number.NaN).result, "none");
+  });
+
+  test("a clock exactly on Monday midnight (Central) starts a new week", () => {
+    const s = mkSql();
+    for (let i = 1; i <= PER_WEEK; i++) { offerDraft(s, `i${i}`, spec(String(i)), `H${i}`, false); approveDraft(s, `i${i}`, P, WED); }
+    offerDraft(s, "z", spec("z"), "Hz", false);
+    const mondayChicago = Date.UTC(2027, 0, 4, 6); // 00:00 CST
+    assert.equal(approveDraft(s, "z", P, mondayChicago - 1).result, "waits");
+    assert.equal(approveDraft(s, "z", P, mondayChicago).result, "approved");
+  });
+});

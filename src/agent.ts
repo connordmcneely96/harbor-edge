@@ -594,6 +594,7 @@ export class AgentBrain extends DurableObject<Env> {
       }
       const dv = deliveryCommand(inv.trigger.body, selfName);
       if (dv) return void (await say(await intake.delivery({ kind: "ask", ask: dv, spaceId }).catch(() => "Could not read that. That is not the same as nothing found.")));
+      if (/^drafts[.!?]?$/i.test(withoutSelf(inv.trigger.body, selfName).replace(/`/g, "").trim())) return void (await say(await intake.draftsLine())); // runway 207
       if (nightCheckIntent(withoutSelf(inv.trigger.body, selfName))) return void (await say(await intake.nightText("page"))); // runway 141
       const rc = repoCommand(inv.trigger.body, selfName);
       if (rc) {

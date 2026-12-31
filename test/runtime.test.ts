@@ -266,6 +266,23 @@ export class T extends DurableObject { constructor(state, env) { super(state, en
   } }
 export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
 
+test("approved drafts are stored, limited and unlabelled by an edit in a real Durable Object's SQL", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { offerDraft, approveDraft, draftsText } from "./src/auto-label.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.sql = state.storage.sql; }
+  run() {
+    const spec = (n, d) => ({ title: "Spec " + n, description: d, acceptance: ["a"], evidence: ["b"], out_of_scope: [] });
+    const now = Date.UTC(2026, 11, 30, 18);
+    for (let n = 1; n <= 6; n++) offerDraft(this.sql, "i" + n, spec(n, "one"), "H-" + n, false);
+    for (let n = 1; n <= 5; n++) assert.equal(approveDraft(this.sql, "i" + n, { name: "Connor", person: true }, now).result, "approved");
+    assert.equal(approveDraft(this.sql, "i6", { name: "Connor", person: true }, now).result, "waits");
+    assert.equal(approveDraft(this.sql, "i1", { name: "Connor", person: true }, now).result, "already");
+    assert.equal(offerDraft(this.sql, "i1", spec(1, "two"), "H-1", false), "edited");
+    assert.match(draftsText(this.sql, now), /2 waiting, 4 approved/);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
+
 test("the fleet check answers inside Cloudflare's own runtime, and an unreadable store or list never throws", () => inWorkerd(`import assert from "node:assert/strict";
 import { fleetReply } from "./src/fleet-check.ts";
 export default { async test() {
