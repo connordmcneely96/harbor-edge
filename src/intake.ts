@@ -4213,10 +4213,10 @@ export class IntakeBrain extends DurableObject<Env> {
     await noticeTick(r, now, async (text) => void (await this.alert({ level: "high", title: "Harbor could not send some things", body: text, url: this.webUrl() }, { isNotice: true }))).catch((err) => console.error(JSON.stringify({ msg: "resend notice failed", error: String(err).slice(0, 120) })));
   }
   /** `@LLD Agent set aside` / `try again <id>` / `drop <id>`. Only a person changes anything. */
-  async deadLetters(c: { op: "list" } | { op: "again" | "drop"; id: number | null }, person: boolean): Promise<string> {
+  async deadLetters(c: { op: "list" } | { op: "again" | "drop"; id: number | null }, person: boolean, spaceId = ""): Promise<string> {
     const r = this.resends(), now = Date.now();
     if (!r) return "Could not read the set-aside list. That is not the same as nothing set aside.";
-    if (c.op === "list") return listSetAside(r, now);
+    if (c.op === "list") return listSetAside(r, now, !!spaceId && (await this.isPrivateSpace(spaceId).catch(() => false)));
     if (!person) return "Only a person can do that.";
     return c.id === null ? "Say which one: `try again <id>` or `drop <id>`." : c.op === "again" ? tryAgain(r, c.id, now) : dropOne(r, c.id, now);
   }

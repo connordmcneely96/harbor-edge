@@ -7004,7 +7004,7 @@ export class AgentBrain extends DurableObject<Env> {
       if (fm) { await this.loadNames(); return void (await say(await intake.foremanCommand(fm, spaceId, threadRootId, { id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "someone", agent: this.agents.has(inv.trigger.authorId) }))); }
       // Runway 192, part 2: "set aside", "try again <n>", "drop <n>". Before the rest: "drop 12" is not a card's tracker ID.
       const dl = action === "chat" ? deadLetterCommand(inv.trigger.body, selfName) : null;
-      if (dl) { await this.loadNames(); return void (await say(await intake.deadLetters(dl, !this.agents.has(inv.trigger.authorId)).catch(() => "Could not read the set-aside list. That is not the same as nothing set aside."))); }
+      if (dl) { await this.loadNames(); return void (await say(await intake.deadLetters(dl, !this.agents.has(inv.trigger.authorId), spaceId).catch(() => "Could not read the set-aside list. That is not the same as nothing set aside."))); }
       // People decide. An agent can mention this agent too (Grok and Gemini, 22 Dec), so its words never approve or start anything.
       if (decides(action, inv.trigger.body, selfName)) {
         await this.loadNames();
@@ -13049,10 +13049,10 @@ export class IntakeBrain extends DurableObject<Env> {
     await noticeTick(r, now, async (text) => void (await this.alert({ level: "high", title: "Harbor could not send some things", body: text, url: this.webUrl() }, { isNotice: true }))).catch((err) => console.error(JSON.stringify({ msg: "resend notice failed", error: String(err).slice(0, 120) })));
   }
   /** `@LLD Agent set aside` / `try again <id>` / `drop <id>`. Only a person changes anything. */
-  async deadLetters(c: { op: "list" } | { op: "again" | "drop"; id: number | null }, person: boolean): Promise<string> {
+  async deadLetters(c: { op: "list" } | { op: "again" | "drop"; id: number | null }, person: boolean, spaceId = ""): Promise<string> {
     const r = this.resends(), now = Date.now();
     if (!r) return "Could not read the set-aside list. That is not the same as nothing set aside.";
-    if (c.op === "list") return listSetAside(r, now);
+    if (c.op === "list") return listSetAside(r, now, !!spaceId && (await this.isPrivateSpace(spaceId).catch(() => false)));
     if (!person) return "Only a person can do that.";
     return c.id === null ? "Say which one: `try again <id>` or `drop <id>`." : c.op === "again" ? tryAgain(r, c.id, now) : dropOne(r, c.id, now);
   }
@@ -15929,8 +15929,8 @@ export function deadLetterCommand(body: string, selfName = ""): { op: "list" } |
   return null;
 }
 const whenOf = (at: number, now: number): string => { const m = Math.round((now - at) / 60_000); return !Number.isFinite(m) || m < 0 ? "just now" : m < 60 ? `${m} min ago` : m < 2880 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} days ago`; };
-/** Never words from a private item or a post. "Could not read", "nothing set aside" and "not on record" stay three answers. */
-export function listSetAside(sql: ResendSql, now: number): string {
+/** `words`: only in a person's own Space may an alert's title show; an alert can be about private work and the list may be asked anywhere. Never words from a private item or a post. "Could not read", "nothing set aside" and "not on record" stay three answers. */
+export function listSetAside(sql: ResendSql, now: number, words = false): string {
   let rows: Record<string, unknown>[], waiting: number;
   try {
     rows = sql.exec("SELECT * FROM resends WHERE state = 'parked' ORDER BY id DESC LIMIT 20").toArray();
@@ -15939,7 +15939,7 @@ export function listSetAside(sql: ResendSql, now: number): string {
   if (!Number.isFinite(waiting)) return "Could not read how many are waiting. That is not the same as none.";
   const tail = waiting ? [`${waiting} more ${waiting === 1 ? "is" : "are"} waiting to be tried again.`] : [];
   if (!rows.length) return ["Nothing is set aside.", ...tail].join("\n");
-  const lines = rows.map((r) => { const x = rowOf(r); return `#${x.id} · ${x.private ? `a private item (${x.place})` : `${x.meant} → ${x.dest}`} · ${scrub(x.reason, 120)} · ${whenOf(Number(r.at), now)}`; });
+  const lines = rows.map((r) => { const x = rowOf(r); return `#${x.id} · ${x.private ? `a private item (${x.place})` : words ? `${x.meant} → ${x.dest}` : `an ${x.kind} → ${x.dest}`} · ${scrub(x.reason, 120)} · ${whenOf(Number(r.at), now)}`; });
   return ["Set aside (say `try again <id>` or `drop <id>`):", ...lines, ...tail].join("\n");
 }
 export function tryAgain(sql: ResendSql, id: number, now: number): string {
@@ -16000,11 +16000,12 @@ export function watchSend(seen: Seen[], send: (r: Request) => Promise<Response> 
 }
 /** Keeps a row for each place that did not take it. `ok` places leave nothing. */
 export function keepFailed(sql: ResendSql, id: string, a: Alert, seen: Seen[], now: number, random: number, opts: { private?: boolean; isNotice?: boolean } = {}): string[] {
-  const out: string[] = [];
+  const out: string[] = [], reached = seen.some((s) => s.status !== undefined && s.status >= 200 && s.status < 300);
   for (const s of seen) {
     if ((s.place !== "ntfy" && s.place !== "Telegram") || (s.status !== undefined && s.status >= 200 && s.status < 300)) continue;
     const err = s.status !== undefined ? new SendFailure(`${s.place} answered ${s.status}`, s.status, s.retryAfterMs) : new SendFailure(`${s.place}: no answer (${s.error ?? "unknown"})`);
     const r = keep(sql, { key: `alert:${id}:${s.place}`, place: s.place, kind: "alert", payload: JSON.stringify(a), meant: `alert "${a.title}"`, dest: s.place, ...opts }, err, now, random);
+    if (reached) sql.exec("UPDATE resends SET noticed = 1 WHERE key = ?", `alert:${id}:${s.place}`); // it did reach the person elsewhere: listed, but no notice about it
     out.push(`${s.place}: ${typeof r === "string" ? r : r.error}`);
   }
   return out;

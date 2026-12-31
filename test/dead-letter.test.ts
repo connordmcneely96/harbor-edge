@@ -100,7 +100,7 @@ test("a clock moved back doesn't wait for ever, and the same key twice is one ro
 test("after the last try it is set aside, listed without private words, tried again once and dropped", async () => {
   const sql = mem(); keep(sql, { key: "p", place: "ntfy", kind: "alert", payload: JSON.stringify(A), meant: 'alert "SECRETWORDS"', dest: "ntfy", private: true }, { status: 401 }, T0, 0);
   keep(sql, { key: "q", place: "Telegram", kind: "alert", payload: JSON.stringify(A), meant: 'alert "Build failed"', dest: "Telegram" }, { status: 400 }, T0, 0);
-  const l = listSetAside(sql, T0 + 3_600_000); assert.ok(!l.includes("SECRETWORDS")); assert.match(l, /#2 · alert "Build failed"/);
+  const l = listSetAside(sql, T0 + 3_600_000, true); assert.ok(!l.includes("SECRETWORDS")); assert.match(l, /#2 · alert "Build failed"/); assert.match(listSetAside(sql, T0 + 3_600_000), /#2 · an alert → /); assert.ok(!listSetAside(sql, T0 + 3_600_000).includes("Build failed"));
   assert.match(tryAgain(sql, 2, T0), /will be sent again/); assert.match(tryAgain(sql, 2, T0), /already waiting/); assert.match(tryAgain(sql, 99, T0), /not on the set-aside list/);
   let n = 0; await tick(sql, T0 + 1, 0, { send: async () => void n++ }); assert.equal(n, 1);
   assert.match(dropOne(sql, 1, T0), /cleared/); assert.match(dropOne(sql, 1, T0), /already cleared/); assert.match(dropOne(sql, 7, T0), /not on/);
@@ -145,4 +145,12 @@ test("a throw or a dead table in the new part never stops the alert beside it", 
   const seen: Seen[] = [{ place: "ntfy", status: 429 }];
   assert.throws(() => keepFailed({ exec: () => { throw new Error("no table"); } }, "i", A, seen, T0, 0), /no table/); // the caller (IntakeBrain.keepFailed) catches this
   assert.equal(keep(mem(), { key: " ", place: "ntfy", kind: "alert", payload: "{}", meant: "", dest: "" }, {}, T0, 0).hasOwnProperty("error"), true);
+});
+
+test("review: an alert that reached the phone another way is listed, but brings no notice", async () => {
+  const sql = mem(), said: string[] = [], no = [{ place: "ntfy", status: 400 }];
+  keepFailed(sql, "x", A, [...no, { place: "Telegram", status: 200 }], T0, 0.5);
+  assert.equal(await noticeTick(sql, T0, async (t) => void said.push(t)), "none"); assert.match(listSetAside(sql, T0), /#1/);
+  keepFailed(sql, "y", A, [...no, { place: "Telegram", status: 500 }], T0, 0.5);
+  assert.equal(await noticeTick(sql, T0, async (t) => void said.push(t)), "sent"); assert.equal(said.length, 1);
 });

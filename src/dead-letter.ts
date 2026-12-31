@@ -178,8 +178,8 @@ export function deadLetterCommand(body: string, selfName = ""): { op: "list" } |
   return null;
 }
 const whenOf = (at: number, now: number): string => { const m = Math.round((now - at) / 60_000); return !Number.isFinite(m) || m < 0 ? "just now" : m < 60 ? `${m} min ago` : m < 2880 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} days ago`; };
-/** Never words from a private item or a post. "Could not read", "nothing set aside" and "not on record" stay three answers. */
-export function listSetAside(sql: ResendSql, now: number): string {
+/** `words`: only in a person's own Space may an alert's title show; an alert can be about private work and the list may be asked anywhere. Never words from a private item or a post. "Could not read", "nothing set aside" and "not on record" stay three answers. */
+export function listSetAside(sql: ResendSql, now: number, words = false): string {
   let rows: Record<string, unknown>[], waiting: number;
   try {
     rows = sql.exec("SELECT * FROM resends WHERE state = 'parked' ORDER BY id DESC LIMIT 20").toArray();
@@ -188,7 +188,7 @@ export function listSetAside(sql: ResendSql, now: number): string {
   if (!Number.isFinite(waiting)) return "Could not read how many are waiting. That is not the same as none.";
   const tail = waiting ? [`${waiting} more ${waiting === 1 ? "is" : "are"} waiting to be tried again.`] : [];
   if (!rows.length) return ["Nothing is set aside.", ...tail].join("\n");
-  const lines = rows.map((r) => { const x = rowOf(r); return `#${x.id} · ${x.private ? `a private item (${x.place})` : `${x.meant} → ${x.dest}`} · ${scrub(x.reason, 120)} · ${whenOf(Number(r.at), now)}`; });
+  const lines = rows.map((r) => { const x = rowOf(r); return `#${x.id} · ${x.private ? `a private item (${x.place})` : words ? `${x.meant} → ${x.dest}` : `an ${x.kind} → ${x.dest}`} · ${scrub(x.reason, 120)} · ${whenOf(Number(r.at), now)}`; });
   return ["Set aside (say `try again <id>` or `drop <id>`):", ...lines, ...tail].join("\n");
 }
 export function tryAgain(sql: ResendSql, id: number, now: number): string {
@@ -249,11 +249,12 @@ export function watchSend(seen: Seen[], send: (r: Request) => Promise<Response> 
 }
 /** Keeps a row for each place that did not take it. `ok` places leave nothing. */
 export function keepFailed(sql: ResendSql, id: string, a: Alert, seen: Seen[], now: number, random: number, opts: { private?: boolean; isNotice?: boolean } = {}): string[] {
-  const out: string[] = [];
+  const out: string[] = [], reached = seen.some((s) => s.status !== undefined && s.status >= 200 && s.status < 300);
   for (const s of seen) {
     if ((s.place !== "ntfy" && s.place !== "Telegram") || (s.status !== undefined && s.status >= 200 && s.status < 300)) continue;
     const err = s.status !== undefined ? new SendFailure(`${s.place} answered ${s.status}`, s.status, s.retryAfterMs) : new SendFailure(`${s.place}: no answer (${s.error ?? "unknown"})`);
     const r = keep(sql, { key: `alert:${id}:${s.place}`, place: s.place, kind: "alert", payload: JSON.stringify(a), meant: `alert "${a.title}"`, dest: s.place, ...opts }, err, now, random);
+    if (reached) sql.exec("UPDATE resends SET noticed = 1 WHERE key = ?", `alert:${id}:${s.place}`); // it did reach the person elsewhere: listed, but no notice about it
     out.push(`${s.place}: ${typeof r === "string" ? r : r.error}`);
   }
   return out;
