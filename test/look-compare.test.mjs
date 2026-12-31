@@ -115,3 +115,19 @@ test("different picture sizes count as a change and small smoothing is absorbed"
     cleanup(before, after, out);
   }
 });
+
+test("review: a missing or empty folder is an error, never no change; new screens don't use up the pairs", () => {
+  const dir = mkdtempSync(join(tmpdir(), "cmp-"));
+  try {
+    const [a, b, empty] = ["a", "b", "empty"].map((n) => { const d = join(dir, n); mkdirSync(d); return d; });
+    assert.throws(() => compareFolders(join(dir, "none"), a, null), /no such folder/);
+    assert.throws(() => compareFolders(empty, empty, null), /nothing was compared/);
+    const img = (v) => encodePng(20, 20, Buffer.alloc(1600, v));
+    for (let i = 0; i < 12; i++) { writeFileSync(join(a, `s${i}.png`), img(10)); writeFileSync(join(b, `s${i}.png`), img(200)); }
+    writeFileSync(join(b, "fresh.png"), img(1));
+    const r = compareFolders(a, b, null);
+    assert.equal(r.leftOut, 0);
+    assert.equal(r.changes.filter((c) => c.pair).length, 12);
+    assert.equal(r.changes.filter((c) => c.status === "new").length, 1);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

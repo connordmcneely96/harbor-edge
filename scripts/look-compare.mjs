@@ -13,6 +13,8 @@ import { deflateSync, inflateSync } from "node:zlib";
 
 export const CHANNEL_TOLERANCE = 8;
 export const MAX_PAIRS = 12;
+/** Under this share a change is still listed, but marked small: a clock that moved on between two runs looks like this. */
+export const SMALL_SHARE = 0.002;
 
 const PNG_SIG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 
@@ -194,7 +196,8 @@ function drawText(rgba, width, height, text, startX, startY, scale, color) {
 
 /** Render a side-by-side PNG with "BEFORE" and "AFTER" labels at the top. */
 export function makeSideBySidePng(beforeImg, afterImg) {
-  const headerH = 24;
+  const scale = Math.max(2, Math.round(beforeImg.width / 130)); // readable once a phone shrinks the picture
+  const headerH = 5 * scale + 14;
   const gap = 4;
   const width = beforeImg.width + gap + afterImg.width;
   const height = headerH + Math.max(beforeImg.height, afterImg.height);
@@ -208,8 +211,8 @@ export function makeSideBySidePng(beforeImg, afterImg) {
     rgba[idx + 3] = 255;
   }
   // Labels in the header bar.
-  drawText(rgba, width, height, "BEFORE", 6, 7, 2, [240, 244, 248]);
-  drawText(rgba, width, height, "AFTER", beforeImg.width + gap + 6, 7, 2, [240, 244, 248]);
+  drawText(rgba, width, height, "BEFORE", 6, 7, scale, [240, 244, 248]);
+  drawText(rgba, width, height, "AFTER", beforeImg.width + gap + 6, 7, scale, [240, 244, 248]);
   // Copy before pixels.
   for (let y = 0; y < beforeImg.height; y++) {
     const srcOff = y * beforeImg.width * 4;
@@ -267,7 +270,7 @@ export function compareImages(beforeImg, afterImg, tolerance = CHANNEL_TOLERANCE
     }
   }
   const total = width * height;
-  const share = total > 0 ? Math.round((changedPixels / total) * 10000) / 10000 : 0;
+  const share = total > 0 ? Math.max(changedPixels ? 0.0001 : 0, Math.round((changedPixels / total) * 10000) / 10000) : 0;
   const changed = changedPixels > 0;
   return {
     changed,
@@ -279,7 +282,8 @@ export function compareImages(beforeImg, afterImg, tolerance = CHANNEL_TOLERANCE
 }
 
 function listPngs(dir) {
-  if (!dir || !existsSync(dir)) return [];
+  // A folder that isn't there must not read as "nothing changed".
+  if (!dir || !existsSync(dir)) throw new Error(`no such folder: ${dir}`);
   return readdirSync(dir)
     .filter((f) => f.toLowerCase().endsWith(".png"))
     .sort((a, b) => a.localeCompare(b));
@@ -297,6 +301,7 @@ export function compareFolders(beforeDir, afterDir, outDir, tolerance = CHANNEL_
   const beforeFiles = new Set(listPngs(beforeDir));
   const afterFiles = new Set(listPngs(afterDir));
   const allNames = [...new Set([...beforeFiles, ...afterFiles])].sort((a, b) => a.localeCompare(b));
+  if (allNames.length === 0) throw new Error("no pictures in either folder: nothing was compared");
   const findings = [];
   const unreadable = (screen, name) =>
     findings.push({ screen, file: name, status: "could not compare", share: 1, area: null, size: null, pair: null });
@@ -346,6 +351,7 @@ export function compareFolders(beforeDir, afterDir, outDir, tolerance = CHANNEL_
       area: cmp.area,
       size: cmp.size,
       sizeChanged: cmp.sizeChanged,
+      small: cmp.share < SMALL_SHARE,
       pair: `${screen}-compare.png`,
       _beforeImg: beforeImg,
       _afterImg: afterImg,
@@ -353,8 +359,10 @@ export function compareFolders(beforeDir, afterDir, outDir, tolerance = CHANNEL_
   }
 
   findings.sort((a, b) => b.share - a.share || a.screen.localeCompare(b.screen));
-  const kept = findings.slice(0, MAX_PAIRS);
-  const leftOut = Math.max(0, findings.length - MAX_PAIRS);
+  // The limit is on pairs. A new, removed or unreadable screen makes no pair, so it is always named.
+  const pairs = findings.filter((f) => f.pair);
+  const kept = [...findings.filter((f) => !f.pair), ...pairs.slice(0, MAX_PAIRS)];
+  const leftOut = Math.max(0, pairs.length - MAX_PAIRS);
 
   if (outDir) {
     mkdirSync(outDir, { recursive: true });
@@ -398,10 +406,16 @@ if (isMain) {
     process.stderr.write("Usage: node scripts/look-compare.mjs <before folder> <after folder> --out <folder>\n");
     process.exit(1);
   }
-  const summary = compareFolders(resolve(args.before), resolve(args.after), resolve(args.out));
+  let summary;
+  try {
+    summary = compareFolders(resolve(args.before), resolve(args.after), resolve(args.out));
+  } catch (err) {
+    process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+    process.exit(2);
+  }
   if (summary.leftOut > 0) {
     process.stdout.write(`Wrote ${summary.changes.length} change(s) (${summary.leftOutText}).\n`);
   } else {
-    process.stdout.write(`Wrote ${summary.changes.length} change(s).\n`);
+    process.stdout.write(`Wrote ${summary.changes.length} change(s), ${summary.changes.filter((c) => c.small).length} of them small.\n`);
   }
 }
