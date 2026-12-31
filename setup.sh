@@ -5684,7 +5684,7 @@ async function eachId(ids: string[], run: (id: string) => Promise<string>): Prom
   return out.join("\n");
 }
 
-export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "decisions" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | { kind: "reassign"; taskId: string; engine: "gemini" | "claude" | "grok" } | { kind: "miss"; text: string } | { kind: "misses" } | { kind: "clockin" } | { kind: "followup"; op: "check" | "list" | "cancel"; text: string } | { kind: "scoreboard" } | { kind: "explain"; id: string } | null {
+export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "decisions" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | { kind: "reassign"; taskId: string; engine: "gemini" | "claude" | "grok" } | { kind: "miss"; text: string } | { kind: "misses" } | { kind: "lessons" } | { kind: "clockin" } | { kind: "followup"; op: "check" | "list" | "cancel"; text: string } | { kind: "scoreboard" } | { kind: "explain"; id: string } | null {
   let text = withoutSelf(body, selfName);
   // Drop "harbor"/"please" only as whole words, so a repo named "harbor-edge" survives.
   text = text.replace(/`/g, " ").trim().replace(/^(?:(?:harbor|please)\s+)+/i, "").replace(/\s+please$/i, "").trim().replace(/\s+/g, " ");
@@ -5695,6 +5695,7 @@ export function repoCommand(body: string, selfName = ""): { kind: "target"; id: 
   if (t) return { kind: "trace", id: t[1]! };
   if (/^(?:clock in|briefing)[.!?]?$/i.test(text)) return { kind: "clockin" }; // runway 264
   if (/^misses[.!?]?$/i.test(text)) return { kind: "misses" }; // runway 77
+  if (/^lessons[.!?]?$/i.test(text)) return { kind: "lessons" }; // runway 206
   const fu = text.match(/^check back\s+(.+)$/i);
   if (fu) return { kind: "followup", op: "check", text: fu[1]! }; // runway 105
   if (/^follow-?ups[.!?]?$/i.test(text)) return { kind: "followup", op: "list", text: "" };
@@ -6073,6 +6074,7 @@ export class AgentBrain extends DurableObject<Env> {
           rc.kind === "repos" ? await intake.reposLine()
           : rc.kind === "clockin" ? (this.agents.has(inv.trigger.authorId) ? await intake.briefingText({ id: inv.trigger.authorId, name: who }) : "The briefing is for agents. Your list is on the Bridge.")
           : rc.kind === "followup" ? await intake.followupCommand(rc.op, rc.text, spaceId, threadRootId, { id: inv.trigger.authorId, name: who, agent: this.agents.has(inv.trigger.authorId), admin: !!this.env.HARBOR_ADMINS && this.mayResume(inv.trigger.authorId, who) })
+          : rc.kind === "lessons" ? intake.lessonsLine()
           : rc.kind === "scoreboard" ? await intake.scoreboard()
           : rc.kind === "explain" ? await intake.explain(rc.id, inv.conversation?.spaceId ?? null)
           : rc.kind === "miss" || rc.kind === "misses" ? await intake.missCommand(rc.kind, rc.kind === "miss" ? rc.text : "", spaceId, threadRootId)
@@ -7912,6 +7914,7 @@ import { checkPull as checkRules, ruleStatusLine, KEY as RULES_KEY } from "./loo
 import { failureSignature, judge, loadThread, loopStatusLine, noteDone, noteFailure, stopLine, type LoopEvent, type LoopRole, type ThreadLoop } from "./loop-guard";
 import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
 import { craftRoute, scrapeRoute } from "./craft-anything";
+import { keepApproved, lessonsText, noteFirstDraft } from "./draft-pairs";
 import { buildTask, isTaskRecord, type TaskOrigin, type TaskRecord } from "./task-shape";
 import { proposalMessage, proposalOf, proposalUnread } from "./proposal";
 import { DEPLOYS, SPRINT_LIST_PATH, SPRINT_LIST_TTL, approvedLine, buildsByRunway, confirmedLine, liveUpTo, mergesByWeek, parseSprintList, progressOf, pullsByRunway, settle, stateNow, stillWaiting, whyNotApprovable, type DoneRule, type LiveUpTo, type SprintApproval, type SprintBuild, type SprintList, type SprintProgress, type SprintSource, type SprintState } from "./sprint-list";
@@ -13246,6 +13249,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       await this.putFile(this.knowledgeRepo(), `knowledge/specs/${specSlug}.md`, () => specMd, `Garden: spec ${d.title.slice(0, 60)}`).catch(() => {});
       await this.gardenUpdate(itemId, "approved", { spec: `specs/${specSlug}`, repo: saved.repo });
     }
+    this.draftPairNote(itemId, "approved", approvedBy, d);
     await this.promote(itemId, log);
     if (!row.origin_space) await this.notebook("add", { items: [{ title: `Approved spec — ${d.title}`.slice(0, 200), content: renderSpec(d, saved.gate, saved.repo, { url: String(row.url), title: String(row.title) }, cell) }] }).catch(() => {});
     return "approved";
@@ -13450,6 +13454,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   /** Re-draft one spec. An approved-but-unfiled spec goes back to waiting for approval first, so the new draft is approved again by a person. */
   private async redraft(itemId: string, notes: string): Promise<void> {
     await this.reviseMiss(itemId, notes); // runway 77: a person's revise note is the miss
+    this.draftPairNote(itemId, "first");
     // An approved spec waits for a lane as 'approved', or as 'queued' once a lane was full (promote()).
     this.ctx.storage.sql.exec("UPDATE items SET status = 'spec' WHERE id = ? AND status IN ('approved','queued') AND issue IS NULL", itemId);
     this.bridgeCache = null;
@@ -14296,6 +14301,21 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       const m = { spaceId: r.spaceId, threadRootId: r.threadRootId, messageId: r.messageId, body: r.body, at: r.createdAt, private: await this.isPrivateSpace(r.spaceId).catch(() => true) }; // can't tell: private
       (head.startsWith("note") ? hearNote : hearReview)(this.ctx.storage.sql, m, Date.now());
     } catch { /* a note never stops the message */ }
+  }
+
+  /** Runway 206: keep a revised spec's first draft beside the approved one. Never throws, never awaited work: it can't stop an approval or a revise. */
+  private draftPairNote(itemId: string, step: "first" | "approved", approvedBy = "", d?: unknown): void {
+    try {
+      const sql = this.ctx.storage.sql, row = sql.exec("SELECT draft, origin_space FROM items WHERE id = ?", itemId).toArray()[0];
+      if (!row) return;
+      if (step === "first") void noteFirstDraft(sql, itemId, (JSON.parse(String(row.draft ?? "null")) as SpecDraft | null)?.draft, !!row.origin_space, Date.now());
+      else void keepApproved(sql, itemId, d, { approvedBy, card: trackerId(itemId), privateSpace: !!row.origin_space, at: Date.now() });
+    } catch { /* a failure to keep a pair is not a failure to approve */ }
+  }
+
+  /** `@LLD Agent lessons`. */
+  lessonsLine(): string {
+    return lessonsText(this.ctx.storage.sql);
   }
 }
 const receiptBusy = new Set<string>();
@@ -21503,6 +21523,87 @@ export function lessons(pairs: unknown): Lessons {
 export function asCase(p: Pair): EvalCase | null {
   if (!isPair(p)) return null;
   return { id: p.id, kind: p.kind, input: p.input, expected: p.final, draft: p.draft, drafter: p.drafter, approver: p.approver, at: p.at };
+}
+
+// ---- keeping them (runway 206, part 2) ----------------------------------------------------------------
+// Harbor's own table, made on first use inside the guarded calls below, so a failure here can never stop
+// the approval, and never the start of the Durable Object. Nothing in this section throws.
+
+export const MAX_PAIRS = 200;
+export const DRAFTER = "Spec writer";
+
+/** The part of a SQL handle used here (a Durable Object's `ctx.storage.sql`). */
+export type Sql = { exec(query: string, ...bindings: any[]): { toArray(): Record<string, unknown>[] } };
+
+const tables = (sql: Sql): void => {
+  sql.exec("CREATE TABLE IF NOT EXISTS draft_first (item_id TEXT PRIMARY KEY, text TEXT NOT NULL, at INTEGER NOT NULL)");
+  sql.exec("CREATE TABLE IF NOT EXISTS draft_pairs (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, drafter TEXT NOT NULL, approver TEXT NOT NULL, at INTEGER NOT NULL, draft TEXT NOT NULL, final TEXT NOT NULL, input TEXT, card TEXT NOT NULL DEFAULT '')");
+};
+
+const lines = (v: unknown): string[] => (Array.isArray(v) ? v.filter(isStr) : []);
+/** A spec draft as plain text. null: not readable as a draft (never an empty string). */
+export function specText(d: unknown): string | null {
+  if (!d || typeof d !== "object") return null;
+  const o = d as Record<string, unknown>;
+  if (!isStr(o.title) || !o.title.trim()) return null;
+  const list = (h: string, v: unknown) => (lines(v).length ? [`${h}:`, ...lines(v).map((x) => `- ${x}`)] : []);
+  return [o.title, isStr(o.description) ? o.description : "", ...list("Acceptance", o.acceptance), ...list("Evidence", o.evidence), ...list("Out of scope", o.out_of_scope)]
+    .filter((x) => x !== "").join("\n");
+}
+
+export type Noted = "kept" | "already" | "private" | "unreadable" | "failed";
+/** A spec is about to be re-drafted: keep the draft a person is revising, once. The first one wins. */
+export function noteFirstDraft(sql: Sql, itemId: string, draft: unknown, privateSpace: boolean, at: number): Noted {
+  try {
+    if (privateSpace) return "private";
+    const text = specText(draft);
+    if (text === null || looksLikeKey(text)) return "unreadable";
+    tables(sql);
+    if (sql.exec("SELECT 1 AS n FROM draft_first WHERE item_id = ?", itemId).toArray().length) return "already";
+    sql.exec("INSERT OR IGNORE INTO draft_first (item_id, text, at) VALUES (?, ?, ?)", itemId, text, at);
+    return "kept";
+  } catch { return "failed"; }
+}
+
+export type Kept = "kept" | "again" | "not-revised" | "unchanged" | "refused" | "failed";
+/** The approved spec: with a revised first draft on record, keep the pair. `approvedBy` comes from the record. */
+export function keepApproved(sql: Sql, itemId: string, finalDraft: unknown, who: { approvedBy: string; card: string; privateSpace: boolean; at: number }): { result: Kept; reason?: string } {
+  try {
+    tables(sql);
+    const first = sql.exec("SELECT text FROM draft_first WHERE item_id = ?", itemId).toArray()[0];
+    sql.exec("DELETE FROM draft_first WHERE item_id = ?", itemId); // the next revise starts from the next draft
+    if (!first) return { result: "not-revised" };
+    const final = specText(finalDraft);
+    if (final === null) return { result: "refused", reason: "could not read the approved spec" };
+    if (String(first.text) === final) return { result: "unchanged" };
+    const r = pair(String(first.text), final, {
+      kind: "spec", drafter: DRAFTER, approver: who.approvedBy.replace(/\s*\(typed[^)]*\)\s*$/, ""), at: who.at,
+      origin: who.privateSpace ? "private-space" : "team-space",
+    });
+    if (!r.ok) return { result: "refused", reason: r.reason };
+    const p = r.pair;
+    if (sql.exec("SELECT 1 AS n FROM draft_pairs WHERE id = ?", p.id).toArray().length) return { result: "again" };
+    sql.exec("INSERT OR IGNORE INTO draft_pairs (id, kind, drafter, approver, at, draft, final, input, card) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", p.id, p.kind, p.drafter, p.approver, p.at, p.draft, p.final, p.input, who.card);
+    sql.exec(`DELETE FROM draft_pairs WHERE seq NOT IN (SELECT seq FROM draft_pairs ORDER BY seq DESC LIMIT ${MAX_PAIRS})`);
+    return { result: "kept" };
+  } catch { return { result: "failed" }; }
+}
+
+const show = (s: string): string => (s.trim() ? s.replace(/[`@\n]/g, (c) => (c === "@" ? "@​" : " ")).slice(0, 80) : "(nothing)");
+/** `@LLD Agent lessons`. Could not read, nothing kept and no lesson yet are three different answers. */
+export function lessonsText(sql: Sql): string {
+  let rows: Record<string, unknown>[];
+  try {
+    tables(sql);
+    rows = sql.exec("SELECT id, kind, drafter, approver, at, draft, final, input, card FROM draft_pairs ORDER BY seq").toArray();
+  } catch { return "📚 Could not read the kept edits just now, so I can't say whether there is a lesson. Try again in a minute."; }
+  const l = lessons(rows);
+  const cards = new Map(rows.map((r) => [String(r.id), String(r.card || "")]));
+  const note = l.skipped ? ` (${l.skipped} could not be read)` : "";
+  if (!rows.length) return "📚 No lesson yet: no edited specs are kept so far (0 pairs). Nothing changes by itself; a person decides what to change in a prompt.";
+  if (!l.lessons.length) return `📚 No lesson yet: ${l.read} pair${l.read === 1 ? "" : "s"} kept${note}. An edit counts as a lesson when it was made ${LESSON_MIN} times or more.`;
+  const out = l.lessons.slice(0, 10).map((x) => `- "${show(x.from)}" → "${show(x.to)}": ${x.count} times (${x.pairs.map((id) => cards.get(id) || "unknown card").join(", ")})`);
+  return [`📚 ${l.lessons.length} lesson${l.lessons.length === 1 ? "" : "s"} from ${l.read} kept pairs${note}:`, ...out, "Nothing changes by itself: a person decides whether a prompt should change."].join("\n");
 }
 HARBOR_EOF
 
