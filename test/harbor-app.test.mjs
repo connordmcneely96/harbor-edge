@@ -13,7 +13,7 @@ import { mkdtempSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { appConfig, installApp } from "../web-theme/apply.mjs";
-import { nextEvents, blockedLine, waitedLine } from "../harbor-app/app.js";
+import { nextEvents, blockedLine, waitedLine, agentRows } from "../harbor-app/app.js";
 import { bridgeCors } from "../src/worker.ts";
 import { groupEntries } from "../harbor-app/catalog.js";
 
@@ -813,5 +813,42 @@ describe("Builds board stage labels and blocked questions (runway 90, part 2)", 
     const reviewBlocked = buildMeta({ ...base, pull: { pr: 7 }, stage: { kind: "blocked", label: "Blocked", question: null } }, "review");
     assert.ok(reviewBlocked.includes("Blocked"));
     assert.ok(reviewBlocked.includes("No question written"));
+  });
+});
+
+describe("Bridge agentRows (#328)", () => {
+  test("waiting (⏸) before working (🛠), thread link preferred over GitHub, no link stays plain text", () => {
+    const rows = agentRows({
+      engines: [
+        { id: "w1", state: "working", glyph: "🛠", text: "Claude is building", link: "https://github.com/o/r/issues/1" },
+        { id: "q1", state: "waiting", glyph: "⏸", text: "Grok waits for you: Approve?", thread: "/lld/s/team/t/root1", issueUrl: "https://github.com/o/r/issues/2" },
+        { id: "q2", state: "waiting", glyph: "⏸", text: "Antigravity waits for you: No question written", link: "https://github.com/o/r/issues/3" },
+        { id: "q3", state: "waiting", glyph: "⏸", text: "Claude waits for you: No question written", link: null },
+        { id: "q4", state: "waiting", glyph: "⏸", text: "Bad link", link: "javascript:alert(1)" },
+      ],
+    });
+    assert.deepEqual(rows.map((r) => [r.glyph, r.kind, r.href]), [
+      ["⏸", "waiting", "#/chat/team/root1"],
+      ["⏸", "waiting", "https://github.com/o/r/issues/3"],
+      ["⏸", "waiting", null],
+      ["⏸", "waiting", null],
+      ["🛠", "working", "https://github.com/o/r/issues/1"],
+    ]);
+  });
+
+  test("eleven jobs show ten and 'and 1 more'; empty record shows nothing; read failure says 'Agents: could not read'", () => {
+    const ten = Array.from({ length: 10 }, (_, i) => ({ id: `j${i}`, state: "working", glyph: "🛠", text: `Claude is building`, link: null }));
+    const withMore = agentRows({ engines: ten, enginesMore: 1 });
+    assert.equal(withMore.length, 11);
+    assert.equal(withMore[10].title, "and 1 more");
+    assert.equal(withMore[10].href, null);
+
+    assert.deepEqual(agentRows({ engines: [] }), []);
+    assert.deepEqual(agentRows({}), []);
+
+    const err = agentRows({ engines: [], enginesError: "Agents: could not read" });
+    assert.deepEqual(err.map((r) => [r.kind, r.title, r.href]), [["error", "Agents: could not read", null]]);
+    const nullErr = agentRows({ engines: null });
+    assert.deepEqual(nullErr.map((r) => [r.kind, r.title, r.href]), [["error", "Agents: could not read", null]]);
   });
 });
