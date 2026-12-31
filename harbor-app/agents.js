@@ -46,6 +46,94 @@ export function trustLines(trust) {
     meta: t.state === "set" ? [when(t.since), `set by ${t.who}`] : t.state === "none" ? ["Never set by anyone"] : [],
   }));
 }
+/**
+ * The waiting list in words. `undefined` = not sent (null result: nothing shown); `null` = could not be read; `rows` empty = read, nothing waits.
+ * Every word is plain text; the title is null for a private task.
+ */
+export function waitingLines(w) {
+  if (w === undefined) return null;
+  if (w === null || typeof w !== "object" || !Array.isArray(w.rows)) return [{ tag: "Unread", tagClass: "blocked", name: "Harbor could not read what is waiting.", meta: ["That is not the same as nothing waiting."] }];
+  const out = w.rows.map((r) => ({ tag: /^Needs a person|^Could not read/.test(String(r.line)) ? "Needs a look" : "Waiting", tagClass: /^Needs a person|^Could not read/.test(String(r.line)) ? "blocked" : "open", name: r.title ?? "A private task", meta: [`${String(r.repo).split("/")[1] ?? r.repo} #${r.number}`, String(r.line)] }));
+  for (const b of Array.isArray(w.blind) ? w.blind : []) out.push({ tag: "Unread", tagClass: "blocked", name: `Could not read ${String(b).split("/")[1] ?? b}.`, meta: ["So this list may be incomplete."] });
+  return out.length ? out : [{ tag: "", tagClass: "", name: "Nothing is waiting.", meta: ["Every open train issue has started."] }];
+}
+/**
+ * "Not on the plan" (runway 135, part 2): agents that acted in the last 7 days and are not on the roster. Three answers stay
+ * different: `undefined` = this Harbor does not send it (nothing shown), "could not read", and "none found".
+ */
+export function planLines(p) {
+  if (p === undefined) return null;
+  if (!p || typeof p !== "object" || (p.state !== "ok" && p.state !== "could not read")) return [{ name: "Could not read", meta: ["Harbor could not read who has been working."] }];
+  if (p.state === "could not read") return [{ name: "Could not read", meta: [typeof p.reason === "string" && p.reason ? p.reason : "Harbor could not read who has been working."] }];
+  const part = Array.isArray(p.sourcesFailed) && p.sourcesFailed.length ? [`Could not read: ${p.sourcesFailed.join(", ")}.`] : [];
+  const found = (Array.isArray(p.found) ? p.found : []).filter((f) => f && typeof f.agentId === "string");
+  if (!found.length) return [{ name: "None found", meta: ["Nobody outside the plan acted in the last 7 days.", ...part] }, ];
+  return [...found.map((f) => ({ name: f.agentId, meta: [`First seen: ${f.firstWhere}`, Number.isFinite(f.firstAt) ? `${span(Date.now() - f.firstAt)} ago` : "time not on record"] })), ...(part.length ? [{ name: "Partly read", meta: part }] : [])];
+}
+/**
+ * The agent's own progress note for the sheet (runway 205, part 2): goal, done with links, not done, next. Three answers stay
+ * apart: no note on record, a note that could not be read, and a note that is hidden because its Space is private.
+ * "done" with no link is already under not done (Harbor moved it). Returns null when there is nothing to say.
+ */
+export function noteView(note) {
+  if (!note || typeof note !== "object") return null;
+  if (note.state === "none") return { empty: "No note from the agent yet." };
+  if (note.state === "private") return { empty: "Private: its note stays in its own thread." };
+  if (note.state !== "found") return { empty: "Harbor could not read the agent's note." };
+  const done = note.done === "not given" ? null : Array.isArray(note.done) ? note.done.map((d) => ({ what: String(d?.what ?? ""), evidence: String(d?.evidence ?? "") })) : null;
+  return {
+    goal: String(note.goal ?? ""), next: String(note.next ?? ""),
+    done: done ?? "not given", notDone: note.notDone === "not given" ? "not given" : Array.isArray(note.notDone) ? note.notDone.map(String) : "not given",
+  };
+}
+/** The first web link in a piece of evidence, or null. Only http(s) ever becomes a link. */
+export function evidenceLink(text) {
+  const m = /https?:\/\/[^\s"'<>`]+/i.exec(String(text ?? "")); if (!m) return null;
+  try { const u = new URL(m[0]); return u.protocol === "https:" || u.protocol === "http:" ? u.href : null; } catch { return null; }
+}
+/** Review advice on the card, as plain rows: "claim: verdict". Nothing here can approve or merge anything. */
+export function adviceRows(advice) {
+  if (!advice || advice.state === "none") return [];
+  if (advice.state === "private") return [];
+  if (advice.state !== "found") return [{ text: "Harbor could not read the review.", source: null }];
+  const rows = (advice.entries ?? []).map((e) => ({ text: `${e.claim}: ${e.verdict}${e.correction && e.correction !== "not given" ? `. Fix: ${e.correction}` : ""}`, source: e.source && e.source !== "not given" ? e.source : null }));
+  if (advice.dropped > 0) rows.push({ text: `${advice.dropped} ${advice.dropped === 1 ? "claim was" : "claims were"} left out: "does not hold" with no source.`, source: null });
+  return rows;
+}
+function noteBox(x) {
+  const box = el("div", "run-note"), v = noteView(x.note);
+  if (v) {
+    box.append(el("h3", "", "Agent's note"));
+    if (v.empty) box.append(el("p", "hint", v.empty));
+    else {
+      const sec = (label, body) => { box.append(el("p", "hint", label), body); };
+      const text = (t) => el("p", "", t);
+      sec("Goal", text(v.goal));
+      const doneList = el("ul", "steps");
+      if (v.done === "not given") doneList.append(el("li", "", "Not given"));
+      else if (!v.done.length) doneList.append(el("li", "", "Nothing yet"));
+      else for (const d of v.done) {
+        const li = el("li", "done"), href = evidenceLink(d.evidence);
+        li.append(el("span", "", d.what + " "));
+        if (href) { const a = el("a", "", "link"); a.href = href; a.target = "_blank"; a.rel = "noopener noreferrer"; li.append(a); } else li.append(el("code", "", d.evidence));
+        doneList.append(li);
+      }
+      sec("Done", doneList);
+      const nd = el("ul", "steps");
+      if (v.notDone === "not given") nd.append(el("li", "", "Not given")); else if (!v.notDone.length) nd.append(el("li", "", "Nothing")); else for (const t of v.notDone) nd.append(el("li", "", t));
+      sec("Not done", nd);
+      sec("Next", text(v.next));
+    }
+  }
+  const adv = adviceRows(x.advice);
+  if (adv.length) {
+    box.append(el("h3", "", "Review advice"), el("p", "hint", "Advice only. It does not approve or merge anything."));
+    const ul = el("ul", "steps");
+    for (const r of adv) { const li = el("li", "", r.text); const h = r.source && evidenceLink(r.source); if (h) { const a = el("a", "", " source"); a.href = h; a.target = "_blank"; a.rel = "noopener noreferrer"; li.append(a); } else if (r.source) li.append(el("span", "", ` (${r.source})`)); ul.append(li); }
+    box.append(ul);
+  }
+  return box;
+}
 const title = (r) => r.title ?? "A private task";
 const place = (r) => `${r.repo.split("/")[1]} #${r.number}`;
 
@@ -96,7 +184,7 @@ export function createAgents({ api, apex, $, sheet, ask }) {
       const tag = el("span", `tag ${STATE[x.state][1]}`, STATE[x.state][0]), top = el("div", "sp-top");
       top.append(el("p", "sp-name", title(x)), tag);
       const when = x.state === "working" ? `Started ${span(Date.now() - x.startedAt)} ago` : x.took ? `Took ${x.took}, ${span(Date.now() - x.updatedAt)} ago` : `Last word ${span(Date.now() - x.updatedAt)} ago`;
-      live.replaceChildren(top, el("p", "hint", `Claude, ${place(x)}. ${when}.`), ...(x.steps?.length ? [steps(x)] : [el("p", "", stepLine(x))]));
+      live.replaceChildren(top, el("p", "hint", `Claude, ${place(x)}. ${when}.`), ...(x.steps?.length ? [steps(x)] : [el("p", "", stepLine(x))]), ...(() => { try { return [noteBox(x)]; } catch { return []; } })()); // the note never stops the steps
     };
     // The work log (runway 63): folded, and the same element on every repaint so an open fold stays open. Plain text only, never HTML.
     const fold = el("details", "run-log"), pre = el("pre", "", ""); pre.style.whiteSpace = "pre-wrap"; pre.style.overflowWrap = "anywhere"; pre.style.font = "inherit"; pre.style.margin = "8px 0";
@@ -136,6 +224,17 @@ export function createAgents({ api, apex, $, sheet, ask }) {
     sheet.open(place(r), box, { closed: () => { shown = null; } });
   }
 
+  function drawPlan(p) {
+    let wrap = $("agents-plan-wrap");
+    if (!wrap) {
+      const crewList = $("agents-crew")?.closest("section"); if (!crewList) return;
+      wrap = el("section", "list"); wrap.id = "agents-plan-wrap"; wrap.setAttribute("aria-labelledby", "h-plan");
+      const h = el("h2", "", "Not on the plan"), note = el("p", "hint", "Harbor only names them. It stops nobody."), ol = el("ol", "rows"); ol.id = "agents-plan";
+      wrap.append(h, note, ol); crewList.after(wrap);
+    }
+    const lines = planLines(p); wrap.hidden = !lines;
+    if (lines) $("agents-plan").replaceChildren(...lines.map((l) => line("", { tag: "", tagClass: "", name: l.name, meta: l.meta })));
+  }
   function drawTrust(trust) {
     let wrap = $("agents-trust-wrap");
     if (!wrap) {
@@ -147,6 +246,21 @@ export function createAgents({ api, apex, $, sheet, ask }) {
     }
     const lines = trustLines(trust); wrap.hidden = !lines;
     if (lines) $("agents-trust").replaceChildren(...lines.map((l) => { const li = line("", { tag: "", tagClass: "", name: l.name || l.text, meta: l.name ? [l.text, ...l.meta] : l.meta }); return li; }));
+  }
+
+  /**
+   * Waiting builds and what each waits for (runway 134, part 2). `undefined` = this Harbor does not send it (nothing shown),
+   * `null` = it could not be read (said so, never "nothing waits"), a list = what it read; a repo it could not read is named.
+   */
+  function drawWaiting(w) {
+    let wrap = $("agents-waiting-wrap");
+    if (!wrap) {
+      const anchor = $("agents-after-wrap"); if (!anchor) return;
+      wrap = el("section", "list"); wrap.id = "agents-waiting-wrap"; wrap.setAttribute("aria-labelledby", "h-waiting");
+      const h = el("h2", "", "Waiting to start"); h.id = "h-waiting"; const ol = el("ol", "rows"); ol.id = "agents-waiting"; wrap.append(h, ol); anchor.after(wrap);
+    }
+    const lines = waitingLines(w); wrap.hidden = !lines;
+    if (lines) $("agents-waiting").replaceChildren(...lines.map((l) => line("", { tag: l.tag, tagClass: l.tagClass, name: l.name, meta: l.meta })));
   }
 
   function draw({ stale = false } = {}) {
@@ -177,6 +291,8 @@ export function createAgents({ api, apex, $, sheet, ask }) {
     const usageLis = use.map((u) => { const li = line("", { tag: "", tagClass: "", name: u.name, meta: [u.text] }); li.classList.add("usage"); li.firstChild.append(el("span", "usage-before", u.before)); return li; });
     $("agents-budget").replaceChildren(...budgetLis, ...usageLis);
     $("agents-budget-wrap").hidden = !rows.length && !use.length;
+    try { drawWaiting(d.waiting); } catch { /* the waiting list never stops the rest of the screen */ }
+    try { drawPlan(d.notOnPlan); } catch { /* naming never stops the rest of the screen */ }
     try { drawTrust(d.trust); } catch { /* the levels never stop the rest of the screen */ }
     $("agents-status").textContent = stale ? "Offline. This is how it stood when last read." : d.blind.length ? `Harbor can't read ${d.blind.join(" and ")} right now, so work there may be missing.` : "";
     const x = shown && find(shown.key); if (x) shown.paint(x); // the steps move; a half-typed follow-up stays
