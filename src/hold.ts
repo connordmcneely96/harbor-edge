@@ -34,6 +34,8 @@ export interface HoldInput {
   sourceId?: string;
   /** Stable delivery id. Without it, the source link or id identifies the delivery. */
   deliveryId?: string;
+  /** The source hid orders where people do not see them (a page comment). Held unless a team member sent it. */
+  hiddenOrders?: boolean;
 }
 
 export interface HeldMessage {
@@ -111,8 +113,8 @@ export function shouldHold(text: unknown, from: unknown): boolean {
     if (!plantedOrders(text).planted) return false;
     return !teamPerson(from);
   } catch {
-    // An unreadable identity is an outside sender.
-    return plantedOrders(text).planted;
+    // An unreadable identity is an outside sender. Text that cannot be scanned is held too (it never passes on a throw).
+    try { return plantedOrders(text).planted; } catch { return true; }
   }
 }
 
@@ -262,7 +264,7 @@ export function hold(sql: HoldSql, input: HoldInput, now = Date.now()): HoldResu
   const before = find();
   if (before) return { held: true, duplicate: true, row: before };
 
-  if (!shouldHold(input.text, input.from)) return { held: false, duplicate: false, row: null };
+  if (!(input.hiddenOrders === true ? !teamPerson(input.from) : shouldHold(input.text, input.from))) return { held: false, duplicate: false, row: null };
 
   if (leaks(ref, input.text) || leaks(delivery, input.text)) {
     throw new Error("hold: source reference contains the message; use a separate link or id");
@@ -375,4 +377,69 @@ export function heldLine(row: (Pick<HeldMessage, "source" | "reference" | "kinds
     row.state === "expired" ? "Expired, not run" : "Held for a person";
   const shown = reference ? source + " " + reference.replace(/@/g, "") : source;
   return status + ": " + shown + ". Orders found: " + (kinds.length ? kinds.join(", ") : "unknown") + ".";
+}
+
+// ── Runway 112, part 2: the wiring helpers. intake.ts calls these; each one fails closed. ──
+
+const names = (setting: unknown): string[] => (typeof setting === "string" ? setting : "").split(",").map((s) => s.trim()).filter(Boolean);
+export const noAdmins = (setting: unknown): boolean => names(setting).length === 0;
+
+export interface Gate { held: boolean; duplicate: boolean; row: HeldMessage | null; failed: boolean }
+
+/**
+ * Asks shouldHold first. Ordinary text passes. A throw anywhere in the hold (a full store, a bad link) means held, never passed:
+ * then `row` is null and `failed` is true. A hold a person already released lets the source through, once.
+ */
+export function gateOutside(sql: HoldSql, input: HoldInput, now = Date.now()): Gate {
+  let planted: boolean;
+  try { planted = input.hiddenOrders === true || shouldHold(input.text, input.from); } catch { planted = true; }
+  if (!planted) return { held: false, duplicate: false, row: null, failed: false };
+  try {
+    ensureHolds(sql);
+    const r = hold(sql, input, now);
+    if (r.duplicate && r.row?.state === "released") return { held: false, duplicate: true, row: r.row, failed: false };
+    return { ...r, failed: false };
+  } catch {
+    return { held: true, duplicate: false, row: null, failed: true };
+  }
+}
+
+export interface HoldVoter { id: string; name?: string; agent: boolean }
+export const HOLD_BUTTONS = ["Release", "Drop"] as const;
+
+/** Answer 1 releases, answer 2 drops. Only a person listed in HARBOR_ADMINS counts; an empty list means nobody. Never throws. */
+export function decideByVote(sql: HoldSql, holdId: number, answerId: number, voter: HoldVoter, admins: unknown, now = Date.now()): HoldDecision & { refused: boolean } {
+  const refuse = (message: string) => ({ changed: false, state: null, message, row: null, refused: true });
+  try {
+    if (answerId !== 1 && answerId !== 2) return refuse("Refused: unknown button.");
+    const list = names(admins).map((s) => s.toLowerCase());
+    if (!list.length) return refuse("Refused: No admin is set, so nobody can release or drop.");
+    if (voter.agent) return refuse("Refused: an agent cannot release or drop.");
+    if (!list.includes(String(voter.id).toLowerCase()) && !(voter.name && list.includes(voter.name.toLowerCase()))) {
+      return refuse("Refused: only a person who may approve or merge here can release or drop.");
+    }
+    const by: HoldIdentity = { id: voter.id, kind: "person", signedIn: true };
+    const d = (answerId === 1 ? release : drop)(sql, holdId, by, [voter.id], now);
+    return { ...d, refused: d.message.startsWith("Refused") };
+  } catch {
+    return refuse("Refused: Harbor could not record the answer. Nothing ran.");
+  }
+}
+
+/** One status line. "Could not read" is its own answer, never 0. */
+export function holdStatusLine(sql: HoldSql, admins: unknown, now = Date.now()): string {
+  try {
+    expireHolds(sql, now);
+    const n = Number(sql.exec("SELECT COUNT(*) AS n FROM held_messages WHERE state = 'held'").toArray()[0]?.n);
+    if (!Number.isSafeInteger(n) || n < 0) return "Held for a person: could not read the count.";
+    return "Held for a person: " + n + "." + (n > 0 && noAdmins(admins) ? " No admin is set, so nobody can release them." : "");
+  } catch {
+    return "Held for a person: could not read the count.";
+  }
+}
+
+/** The text of the line in #team. No buttons are offered when nobody could press them. */
+export function heldNotice(g: Pick<Gate, "row" | "failed">, admins: unknown): string {
+  const base = g.row ? heldLine(g.row) : "Held for a person: Harbor could not record it, so it did not run.";
+  return base + (noAdmins(admins) ? " No admin is set, so nobody can release it." : " Only a person who may approve or merge here can press Release or Drop.");
 }
