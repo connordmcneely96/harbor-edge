@@ -106,10 +106,11 @@ export function addedFrom(files: { filename: string; patch?: string }[]): Record
   for (const f of files) if (typeof f?.patch === "string") out[f.filename] = f.patch.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++")).map((l) => l.slice(1));
   return out;
 }
-/**
+/*
  * setup.sh carries a copy of every src file, so nearly every change touches it. When each changed line in it is also a
  * changed line of another file here, it is only that copy, and the file itself says nothing. Anything else in it still asks.
  */
+const END = ["HARBOR", "EOF"].join("_"); // in two pieces, so this file can be embedded itself
 export function onlyCopies(files: { filename: string; patch?: string }[]): boolean {
   const lines = (p: string, sign: "+" | "-") => p.split("\n").filter((l) => l.startsWith(sign) && !l.startsWith(sign.repeat(3))).map((l) => l.slice(1));
   const setup = files.find((f) => f.filename === "setup.sh");
@@ -120,7 +121,7 @@ export function onlyCopies(files: { filename: string; patch?: string }[]): boole
     const left = new Map<string, number>();
     for (const f of others) for (const l of lines(f.patch!, sign)) left.set(l, (left.get(l) ?? 0) + 1);
     for (const l of lines(setup.patch, sign)) {
-      if (!l || l === "HARBOR_EOF" || /^cat > src\/[\w./-]+ <<'HARBOR_EOF'$/.test(l) || /^mkdir -p src\/[\w./-]+$/.test(l)) continue;
+      if (!l || l === END || (l.endsWith(` <<'${END}'`) && /^cat > src\/[\w./-]+ <<'\w+'$/.test(l)) || /^mkdir -p src\/[\w./-]+$/.test(l)) continue;
       const n = left.get(l) ?? 0; if (!n) return false; left.set(l, n - 1);
     }
   }
