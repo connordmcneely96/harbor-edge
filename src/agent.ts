@@ -73,6 +73,12 @@ function withoutSelf(body: string, selfName = ""): string {
   return words.join(" ");
 }
 
+/** The words after the opening mention, line breaks kept. With `ids`, a member picked from the mention list later on becomes that member's id. */
+export function ownWords(body: string, ids = false): string {
+  const t = body.replace(/^\s*\[@[^\]]+\]\(#member:[^)]+\)[ \t]*/, "");
+  return ids ? t.replace(/\[@[^\]]+\]\(#member:([^)]+)\)/g, "$1") : t;
+}
+
 /** "@LLD Agent pause please" → "pause". Only a message that is just the command counts. */
 export function command(body: string, selfName = ""): "pause" | "resume" | "status" | "run" | "alerttest" | null {
   let text = withoutSelf(body, selfName);
@@ -422,6 +428,11 @@ export class AgentBrain extends DurableObject<Env> {
       if (tg) {
         await this.loadNames();
         return void (await say(await this.toolGateAnswer(tg, servers.find((x) => x.name === tg.server)!, inv.trigger.authorId, threadRootId)));
+      }
+      // Runway 89: "trust <agent> <1-4>". Before the rest, and it refuses an agent itself, on record.
+      if (action === "chat") {
+        const tr = await intake.trustCommand(ownWords(inv.trigger.body, true), inv.trigger.authorId);
+        if (tr !== null) return void (await say(tr));
       }
       // People decide. An agent can mention this agent too (Grok and Gemini, 22 Dec), so its words never approve or start anything.
       if (decides(action, inv.trigger.body, selfName)) {

@@ -31,6 +31,21 @@ export function budgetRows(spend) {
     return { name, pct, bar: Math.min(100, pct), level: pct >= 100 ? "fail" : pct >= 80 ? "blocked" : "", text: `${m(s.usd)} of ${m(s.cap)}`, calls: `${s.calls ?? 0} calls` };
   });
 }
+/**
+ * Each agent's trust level in words (runway 89, part 2). Three different answers stay different: `undefined` = this Harbor does not
+ * send levels yet (nothing is shown), `null` = they could not be read, a row with state "none" = never set.
+ */
+export function trustLines(trust) {
+  if (trust === undefined) return null;
+  if (trust === null) return [{ name: "", text: "Harbor can't read the levels right now.", meta: [] }];
+  if (!Array.isArray(trust) || !trust.length) return [{ name: "", text: "No agents are on record.", meta: [] }];
+  const when = (iso) => { const t = Date.parse(iso); return Number.isFinite(t) ? `since ${new Date(t).toISOString().slice(0, 10)}` : "since a date that can't be read"; };
+  return trust.filter((t) => t && typeof t === "object").map((t) => ({
+    name: String(t.name ?? ""),
+    text: t.state === "unreadable" ? "Level can't be read" : `Level ${t.level}: ${t.words}`,
+    meta: t.state === "set" ? [when(t.since), `set by ${t.who}`] : t.state === "none" ? ["Never set by anyone"] : [],
+  }));
+}
 const title = (r) => r.title ?? "A private task";
 const place = (r) => `${r.repo.split("/")[1]} #${r.number}`;
 
@@ -121,6 +136,19 @@ export function createAgents({ api, apex, $, sheet, ask }) {
     sheet.open(place(r), box, { closed: () => { shown = null; } });
   }
 
+  function drawTrust(trust) {
+    let wrap = $("agents-trust-wrap");
+    if (!wrap) {
+      const crewList = $("agents-crew")?.closest("section"); if (!crewList) return;
+      wrap = el("section", "list"); wrap.id = "agents-trust-wrap"; wrap.setAttribute("aria-labelledby", "h-trust");
+      const h = el("h2", "", "How much each may do alone"); h.id = "h-trust";
+      const note = el("p", "hint", "Shown and recorded only. For now a level does not stop or allow anything. Only a person can raise it."), ol = el("ol", "rows"); ol.id = "agents-trust";
+      wrap.append(h, note, ol); crewList.after(wrap);
+    }
+    const lines = trustLines(trust); wrap.hidden = !lines;
+    if (lines) $("agents-trust").replaceChildren(...lines.map((l) => { const li = line("", { tag: "", tagClass: "", name: l.name || l.text, meta: l.name ? [l.text, ...l.meta] : l.meta }); return li; }));
+  }
+
   function draw({ stale = false } = {}) {
     const d = data, now = $("agents-now"), after = $("agents-after"), crew = $("agents-crew"), tries = $("agents-tries");
     if (!d) return;
@@ -149,6 +177,7 @@ export function createAgents({ api, apex, $, sheet, ask }) {
     const usageLis = use.map((u) => { const li = line("", { tag: "", tagClass: "", name: u.name, meta: [u.text] }); li.classList.add("usage"); li.firstChild.append(el("span", "usage-before", u.before)); return li; });
     $("agents-budget").replaceChildren(...budgetLis, ...usageLis);
     $("agents-budget-wrap").hidden = !rows.length && !use.length;
+    try { drawTrust(d.trust); } catch { /* the levels never stop the rest of the screen */ }
     $("agents-status").textContent = stale ? "Offline. This is how it stood when last read." : d.blind.length ? `Harbor can't read ${d.blind.join(" and ")} right now, so work there may be missing.` : "";
     const x = shown && find(shown.key); if (x) shown.paint(x); // the steps move; a half-typed follow-up stays
   }

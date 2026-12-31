@@ -103,6 +103,7 @@ import { costsOf, qualityOf, weekMessage, type PullRow, type Quality } from "./q
 import { KEY_FIX, ensureOutbox, keyRefused, logWrite, once, outboxLine, outcomeOf, unsettled } from "./outbox";
 import { claimLine, forJudging } from "./claims";
 import { redText, whyRed, type Job, type Why } from "./red";
+import { failedCheck, parseTrustCommand, trustCommand, trustLadder, trustRows, type TeamMember, type TrustRow } from "./trust";
 import { answeredText, fixComment, strayed, lookFirst, notesProblem, type FixNote } from "./fix";
 import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
 import { ensureHealth, KEEP_MS as HEALTH_KEEP_MS, lookDue, ROLLBACK_PATH, ROWS_MAX, verdict, type Hit } from "./health";
@@ -3676,7 +3677,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const tries = (() => { try { return this.ctx.storage.sql.exec("SELECT repo, issue, agent, at, outcome, why FROM attempts ORDER BY at DESC, rowid DESC LIMIT 12").toArray(); } catch { return []; } })();
     const data = {
       at: new Date(now).toISOString(), paused: paused ? { by: paused.by, at: paused.at } : null, blind,
-      runs: list, held, crew: crewOf(list, held, seats), usage: usageWeek(this.ctx.storage.sql, now),
+      runs: list, held, crew: crewOf(list, held, seats), usage: usageWeek(this.ctx.storage.sql, now), trust: await this.trustForScreen(),
       tries: tries.map((t) => ({ repo: String(t.repo), issue: Number(t.issue), agent: String(t.agent), at: Number(t.at), outcome: String(t.outcome), why: String(t.why), title: hidden(String(t.repo), Number(t.issue)) ? null : [...titles].find(([k]) => k.toLowerCase() === `${t.repo}#${t.issue}`)?.[1] ?? null })),
     };
     if (!blind.length) this.liveCache = { at: now, data };
@@ -4133,7 +4134,7 @@ export class IntakeBrain extends DurableObject<Env> {
     }
 
     if (event === "check_suite" && payload.action === "completed") {
-      const suite = payload.check_suite as { id?: number | string; conclusion?: string; head_sha?: string; app?: { slug?: string }; pull_requests?: { number: number }[] };
+      const suite = payload.check_suite as { id?: number | string; conclusion?: string; head_sha?: string; head_branch?: string; app?: { slug?: string }; pull_requests?: { number: number }[] };
       if (suite.app?.slug !== "github-actions") return "other app";
       for (const ref of suite.pull_requests ?? []) {
         const row = this.ctx.storage.sql.exec("SELECT * FROM pulls WHERE repo = ? AND pr = ?", repo, ref.number).toArray()[0];
@@ -4145,6 +4146,7 @@ export class IntakeBrain extends DurableObject<Env> {
         const item = this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ?", row.item_id).toArray()[0];
         const ok = suite.conclusion === "success";
         const why = ok ? null : await this.whyRed(repo, ref.number, String(suite.head_sha ?? ""));
+        if (!ok) await this.trustCheck(repo, ref.number, String(suite.head_sha ?? ""), suite.head_branch, why!.cause); // runway 89: the machine failing lowers nobody
         const receipt = ok ? await this.receiptFor(repo, ref.number, String(suite.head_sha ?? "")) : ""; // 152: the receipt replaces the longer text, in the same one message
         await tell(item, `${ok ? "🟢 Checks passed" : `🔴 Checks ${suite.conclusion ?? "failed"}`} on [PR #${ref.number}](${row.url})${ok ? " — ready for review." : ` — ${redText(why!)}`}${receipt}`);
         await this.alert(ok
@@ -6181,6 +6183,35 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
         runs: runs as never, runsTruncated: !!runs && Number(checks?.total_count) > runs.length,
       });
     } catch { return ""; } finally { receiptBusy.delete(key); }
+  }
+
+  // ── Trust ladder (runway 89, part 2, src/trust.ts): shown and recorded only; nothing stops or allows work because of it ──
+  private async trustTeam(): Promise<TeamMember[]> {
+    return ((await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: TeamMember[] }).members;
+  }
+  /** `@LLD Agent trust <agent> <level>`. Null when the text is not that command. Who asked is read from the member list, not the text. */
+  async trustCommand(body: string, actorId: string): Promise<string | null> {
+    try {
+      if (!parseTrustCommand(body)) return null;
+      // Nobody named as an admin: the people who may merge decide, so a level can still be raised by a person.
+      return trustCommand(trustLadder(this.ctx.storage.sql), body, actorId, await this.trustTeam(), this.env.HARBOR_ADMINS?.trim() ? this.env.HARBOR_ADMINS : this.env.MERGE_MEMBERS);
+    } catch (err) {
+      console.error(JSON.stringify({ msg: "trust command failed", error: String(err).slice(0, 200) }));
+      return "Harbor could not read or save the trust level just now, so nothing changed. Try again in a moment.";
+    }
+  }
+  /** One row per agent for the Agents screen; null when it can't be read (never an empty list that looks like "no agents"). */
+  private async trustForScreen(): Promise<TrustRow[] | null> {
+    try { return trustRows(trustLadder(this.ctx.storage.sql), await this.trustTeam()); } catch { return null; }
+  }
+  /** A red check: counts against the agent's branch only when the change failed. Never throws into the webhook that called it. */
+  private async trustCheck(repo: string, pr: number, sha: string, branch: unknown, cause: Why["cause"]): Promise<void> {
+    try {
+      const r = failedCheck(trustLadder(this.ctx.storage.sql), { branch, members: await this.trustTeam(), cause, eventId: `${repo.toLowerCase()}#${pr}:${sha}` });
+      if (r.line) await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: r.line, actingMode: "direct" });
+    } catch (err) {
+      console.error(JSON.stringify({ msg: "trust: a failed check was not counted", error: String(err).slice(0, 200) }));
+    }
   }
 }
 const receiptBusy = new Set<string>();
