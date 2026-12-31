@@ -36,7 +36,7 @@ Clock in first: `node scripts/harbor-seat.mjs brief` (or **@LLD Agent clock in**
 6. **`WEB_DOMAIN` must not be a subdomain of `APEX_DOMAIN`.** Harbor would read it as an org slug.
 7. Wire types come from `rowboat/apps/harbor/packages/protocol`. Import them; don't redeclare.
 8. **Rowboat is pinned** by commit SHA (`ROWBOAT_REF` in `harbor.config.env`). Upgrade it in a PR; `rowboat_contract` in `setup.sh` and `deploy-web.sh` must pass at the new commit.
-9. Keep each change small and in a PR with a one-line "how to verify from the phone" note.
+9. Keep each change small and in a PR with a `# QA` part: numbered steps a person can follow on a phone, each with what should happen. Say what was not checked.
 
 ## Read the page for the part you change
 
