@@ -919,7 +919,7 @@ test("loadout sheet words: not on record, could not read and a real set stay apa
   const part = { name: "M", statusText: "Ready", payerText: "an API key" };
   const set = loadoutLines({ record: "on-record", model: part, harness: null, skills: [], tools: [part], pays: "an API key" });
   assert.deepEqual(set.map((l) => l.label), ["Model", "Runtime", "Skills", "Tools", "Who pays"]);
-  assert.equal(set[1].text, "not set");
+  assert.equal(set[1].text, "not on record");
   assert.equal(set[2].text, "none");
   const grey = partLine({ ...part, pickable: false, reason: "needs set-up first" });
   assert.ok(grey.grey && /Not available: needs set-up first/.test(grey.text));
