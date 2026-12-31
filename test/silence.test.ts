@@ -82,3 +82,14 @@ test("break cases: empty input, bad input, and restart state round-trip", () => 
   const r2 = check([rule], [{ name: "hb", time: T0 }], T0 + HOUR_MS + 2, saved);
   assert.equal(r2.alarms.length, 0);
 });
+
+test("review: silent stays silent when its last event leaves the list, and a broken rule is named", () => {
+  const rule = { name: "backup", intervalMs: HOUR_MS };
+  const a = check([rule], [{ name: "backup", time: 0 }], 5 * HOUR_MS);
+  assert.deepEqual([a.results[0]!.status, a.alarms.length], ["silent", 1]);
+  const b = check([rule], [], 5 * HOUR_MS + DAY_MS, a.state);
+  assert.deepEqual([b.results[0]!.status, b.alarms.map((x) => x.kind)], ["silent", ["reminder"]]);
+  assert.equal(check([rule], [], 5 * HOUR_MS).results[0]!.status, "never seen");
+  assert.deepEqual(check([{ name: "heartbeat" }, null], [], 1).badRules, ["heartbeat", "a rule with no name"]);
+  assert.deepEqual(check("x", [], 1, a.state).state, a.state); // one bad read does not forget an open alarm
+});

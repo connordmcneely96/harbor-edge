@@ -39,6 +39,8 @@ export interface RuleState {
   active: boolean;
   lastAlarmAt: number | null;
   lastStatus: RuleStatus;
+  /** The last good time seen, kept so an old event leaving the caller's list does not turn "silent" into "never seen". */
+  lastSeenAt?: number | null;
 }
 
 export type SilenceState = Record<string, RuleState>;
@@ -63,6 +65,8 @@ export interface CheckOutput {
   results: RuleResult[];
   alarms: SilenceAlarm[];
   badTimeCount: number;
+  /** Rules that could not be read. They watch nothing, so they are named. */
+  badRules: string[];
   state: SilenceState;
 }
 
@@ -122,10 +126,10 @@ export function check(
   prevState: SilenceState = {},
 ): CheckOutput {
   if (!Array.isArray(rules) || !Array.isArray(events) || typeof now !== "number" || !Number.isFinite(now)) {
-    return { status: "could not read", results: [], alarms: [], badTimeCount: 0, state: {} };
+    return { status: "could not read", results: [], alarms: [], badTimeCount: 0, badRules: [], state: prevState && typeof prevState === "object" ? { ...prevState } : {} };
   }
   if (rules.length === 0) {
-    return { status: "nothing found", results: [], alarms: [], badTimeCount: 0, state: { ...prevState } };
+    return { status: "nothing found", results: [], alarms: [], badTimeCount: 0, badRules: [], state: { ...prevState } };
   }
 
   let badTimeCount = 0;
@@ -146,16 +150,21 @@ export function check(
   const nextState: SilenceState = {};
   const results: RuleResult[] = [];
   const alarms: SilenceAlarm[] = [];
+  const badRules: string[] = [];
 
   for (const rawRule of rules) {
     let rule: SilenceRule;
     try {
       rule = expect(rawRule as SilenceRuleInput);
     } catch {
+      badRules.push(cleanName((rawRule as { name?: unknown } | null)?.name, "a rule with no name"));
       continue;
     }
+    const prev = prevState && typeof prevState === "object" ? prevState[rule.name] : undefined;
     const limitMs = rule.intervalMs + rule.graceMs;
-    const lastSeenAt = latestByName.get(rule.name) ?? null;
+    const kept = validTime(prev?.lastSeenAt, now) ? prev!.lastSeenAt! : null;
+    const heard = latestByName.get(rule.name) ?? null;
+    const lastSeenAt = heard === null ? kept : kept === null ? heard : Math.max(heard, kept);
     const ageMs = lastSeenAt === null ? null : now - lastSeenAt;
     let status: RuleStatus;
     if (lastSeenAt === null) {
@@ -169,7 +178,6 @@ export function check(
     }
     results.push({ name: rule.name, status, lastSeenAt, ageMs, limitMs });
 
-    const prev = prevState && typeof prevState === "object" ? prevState[rule.name] : undefined;
     const wasActive = Boolean(prev?.active);
     let lastAlarmAt = typeof prev?.lastAlarmAt === "number" && Number.isFinite(prev.lastAlarmAt) ? prev.lastAlarmAt : null;
 
@@ -181,18 +189,18 @@ export function check(
         alarms.push({ rule: rule.name, kind: "reminder", message: `${rule.name} is still ${status}`, at: now });
         lastAlarmAt = now;
       }
-      nextState[rule.name] = { active: true, lastAlarmAt, lastStatus: status };
+      nextState[rule.name] = { active: true, lastAlarmAt, lastStatus: status, lastSeenAt };
     } else if (status === "fine") {
       if (wasActive) {
         alarms.push({ rule: rule.name, kind: "recovered", message: `${rule.name} is back`, at: now });
       }
-      nextState[rule.name] = { active: false, lastAlarmAt: null, lastStatus: "fine" };
+      nextState[rule.name] = { active: false, lastAlarmAt: null, lastStatus: "fine", lastSeenAt };
     } else {
       nextState[rule.name] = { active: false, lastAlarmAt: null, lastStatus: "never seen" };
     }
   }
 
-  return { status: "ok", results, alarms, badTimeCount, state: nextState };
+  return { status: "ok", results, alarms, badTimeCount, badRules, state: nextState };
 }
 
 /** Count errors in the last 10 minutes; emit ONE alarm when strictly above `limit`. */
