@@ -26,7 +26,7 @@ test("proof: 24 hours with only one try is shaky, not down", () => {
     T0 + DAY_MS + 1000,
   );
   assert.equal(s, "shaky");
-  assert.equal(route(s), "document feed");
+  assert.equal(route(s), "notebook"); // shaky is not down: nothing moves yet
   const down = state(
     [
       { at: T0, ok: true },
@@ -75,4 +75,16 @@ test("break cases: never set up, unreadable, empty", () => {
   assert.equal(stateWithStatus(null, T0).status, "not on record");
   assert.equal(stateWithStatus("bad", T0).status, "could not read");
   assert.equal(stateWithStatus([], T0).status, "nothing found");
+});
+
+test("review: two quick failures move nobody and say nothing; down says so once, and so does coming back", () => {
+  assert.equal(route("shaky", "notebook"), "notebook"); assert.equal(route("shaky", "document feed"), "document feed");
+  assert.equal(say("working", "shaky"), null); assert.equal(say("shaky", "working"), null);
+  assert.match(say("shaky", "down")!, /is down/); assert.equal(say("down", "shaky"), null);
+  assert.match(say("shaky", "working", "document feed")!, /working again/);
+});
+test("review: two links that differ by a capital in the path are two sources", () => {
+  const f = appendFeed(appendFeed([], { title: "a", link: "https://youtu.be/AbC" }).feed, { title: "b", link: "https://YOUTU.be/abC" });
+  assert.equal(f.added, true);
+  assert.equal(appendFeed(f.feed, { title: "a", link: "https://YouTu.be/AbC/" }).added, false);
 });

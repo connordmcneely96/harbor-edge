@@ -44,7 +44,9 @@ function cleanText(v: unknown, maxLen = 200): string {
 }
 
 function normalizeKey(raw: string): string {
-  const s = cleanText(raw, 400).toLowerCase();
+  const t = cleanText(raw, 400);
+  // Only the site's name ignores case: in a path it counts (two videos can differ by one capital letter).
+  const s = t.replace(/^([a-z][a-z0-9+.-]*:\/\/)?([^/?#]+)/i, (m) => m.toLowerCase());
   return s.replace(/\/+$/, "");
 }
 
@@ -131,19 +133,20 @@ export function stateWithStatus(
   return { status: "ok", state: state(history as BridgeHistory | BridgeEvent[], now) };
 }
 
-/** Route questions to the notebook when working, or to the plain document feed otherwise. */
-export function route(currentState: NotebookState): NotebookRoute {
+/**
+ * Where questions go. `current` is where they go now. Shaky changes nothing: before it is down the notebook keeps its turn, and
+ * on the way back the document keeps its turn until two good answers in a row.
+ */
+export function route(currentState: NotebookState, current: NotebookRoute = "notebook"): NotebookRoute {
+  if (currentState === "shaky") return current;
   return currentState === "working" ? "notebook" : "document feed";
 }
 
-/** One line for #team when the state changes, and null when it does not. */
-export function say(before: NotebookState, after: NotebookState): string | null {
-  if (before === after) return null;
+/** One line for #team when questions start going somewhere else, and null when they don't. `current` is where they went until now. */
+export function say(before: NotebookState, after: NotebookState, current: NotebookRoute = before === "down" || before === "never set up" ? "document feed" : "notebook"): string | null {
+  if (before === after || route(after, current) === current) return null;
   if (after === "down") {
     return "Notebook bridge is down; using the plain document feed (questions answered from the document, no audio).";
-  }
-  if (after === "shaky") {
-    return "Notebook bridge is shaky; using the plain document feed (questions answered from the document, no audio).";
   }
   if (after === "working") {
     return "Notebook bridge is working again; routing back to the notebook (audio available).";
