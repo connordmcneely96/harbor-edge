@@ -357,3 +357,14 @@ test("decide: a missing id, an agent and a bad time are refusals, not answers", 
   assert.equal(decide(w.host, id, { kind: "person", name: "grok" }, true), "refused");
   w.at(T0 - 1); assert.equal(decide(w.host, id, { kind: "person", name: "C" }, true), "refused");
 });
+
+test("review: late is told once, a card cut off while posting comes back, old requests are cleared", async () => {
+  const w = world(); await bigAsk(w.host, grok, ask(), "s", "r");
+  w.votes.set(w.posts[0]!.id, [{ answerId: 1, memberIds: ["c-id"] }]);
+  w.at(T0 + 24 * H); for (let i = 0; i < 4; i++) await askSweep(w.host);
+  assert.equal(w.posts.filter((p) => p.body.startsWith("Too late")).length, 1);
+  const c = world(); await bigAsk(c.host, grok, ask(), "s", "r");
+  c.db.exec("UPDATE big_asks SET poll_id = 'posting'"); await askSweep(c.host); assert.equal(c.posts.length, 1);
+  c.at(T0 + 180_000); await askSweep(c.host); assert.equal(c.posts.length, 2);
+  c.at(T0 + 120 * 24 * H); await askSweep(c.host); assert.equal(c.db.prepare("SELECT COUNT(*) n FROM big_asks").get()!.n, 0);
+});

@@ -24817,6 +24817,7 @@ export interface AskHost {
 export type AskState = "waiting" | "yes" | "no" | "too late" | "used" | "noted";
 export const YES = 1, NO = 2;
 const SENDING_STALE_MS = 60_000;
+const KEEP_MS = 90 * 86_400_000;
 
 export function ensureAsks(sql: AskSql): boolean {
   try {
@@ -24898,7 +24899,7 @@ export async function cardStep(host: AskHost, now: number): Promise<void> {
     for (const r of host.sql.exec("SELECT * FROM big_asks WHERE poll_id IS NULL AND req LIKE '%\"level\":3%'").toArray().map(rowOf)) {
       if (!r || r.req.level !== 3 || r.req.decision || now >= r.req.expiresAt) continue;
       try {
-        host.sql.exec("UPDATE big_asks SET poll_id = 'posting' WHERE id = ? AND poll_id IS NULL", r.req.id);
+        host.sql.exec("UPDATE big_asks SET poll_id = 'posting', reply_at = ? WHERE id = ? AND poll_id IS NULL", now, r.req.id);
         if (changed(host.sql) !== 1) continue;
         let pollId: string | null = null;
         try { pollId = await host.post(r.space, r.root, cardText(r.req), { question: "Allow this?", answers: ["Yes", "No"], hours: 24 }); } finally {
@@ -24921,7 +24922,12 @@ export async function applyVotes(host: AskHost, id: string): Promise<boolean> {
       for (const memberId of votes.find((v) => v.answerId === answerId)?.memberIds ?? []) {
         const res = decide(host, id, { kind: agents.has(memberId) ? "agent" : "person", name: await host.nameOf(memberId).catch(() => "") }, answerId === YES);
         if (res === "ok") return await replyStep(host).then(() => true);
-        if (res === "late") { await host.post(r.space, r.root, `Too late: ${clean(r.req.action, 40)} on ${clean(r.req.target, 80)} ran out. The agent has to ask again.`).catch(() => ""); return true; }
+        if (res === "late") {
+          // Told once: the sweep looks at these again every five minutes.
+          host.sql.exec("UPDATE big_asks SET reply = 'sent' WHERE id = ? AND reply != 'sent'", id);
+          if (changed(host.sql) !== 1) return true;
+          await host.post(r.space, r.root, `Too late: ${clean(r.req.action, 40)} on ${clean(r.req.target, 80)} ran out. The agent has to ask again.`).catch(() => ""); return true;
+        }
         if (res === "done") return true;
       }
     }
@@ -24987,8 +24993,12 @@ export async function replyStep(host: AskHost): Promise<void> {
 export async function askSweep(host: AskHost): Promise<void> {
   try {
     if (!ensureAsks(host.sql)) return;
-    await cardStep(host, host.now());
-    for (const r of host.sql.exec("SELECT id FROM big_asks WHERE poll_id IS NOT NULL AND poll_id != 'posting' AND req NOT LIKE '%\"decision\"%'").toArray()) await applyVotes(host, String(r.id));
+    const now = host.now();
+    // Harbor stopped while posting a card: without this the request would wait for ever with no buttons.
+    host.sql.exec("UPDATE big_asks SET poll_id = NULL WHERE poll_id = 'posting' AND (reply_at IS NULL OR reply_at < ?)", now - 2 * SENDING_STALE_MS);
+    for (const r of host.sql.exec("SELECT * FROM big_asks").toArray().map(rowOf)) if (r && now - r.req.expiresAt > KEEP_MS) host.sql.exec("DELETE FROM big_asks WHERE id = ?", r.req.id);
+    await cardStep(host, now);
+    for (const r of host.sql.exec("SELECT * FROM big_asks WHERE poll_id IS NOT NULL AND poll_id != 'posting' AND req NOT LIKE '%\"decision\"%' AND reply != 'sent'").toArray().map(rowOf)) if (r && now < r.req.expiresAt + 86_400_000) await applyVotes(host, r.req.id);
     await replyStep(host);
   } catch { /* the next pass tries again */ }
 }
