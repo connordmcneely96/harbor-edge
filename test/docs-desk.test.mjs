@@ -54,7 +54,7 @@ test("proof: planted removed command is listed with doc and line; existing one i
   const { dir, base, head } = makeRepo();
   try {
     const res = runDocsDesk({ repo: dir, fromRef: base, toRef: head });
-    assert.match(res.staleDocsMd, /docs\/guide\.md:1/);
+    assert.match(res.staleDocsMd, /`docs\/guide\.md`, line 1:/);
     assert.match(res.staleDocsMd, /npm run oldcmd/);
     assert.match(res.staleDocsMd, /\[removed in range\]/);
     assert.doesNotMatch(res.staleDocsMd, /npm run keepcmd/);
@@ -122,6 +122,23 @@ test("break: empty input and restart match identically", () => {
     execFileSync(process.execPath, [SCRIPT, base, head, "--repo", dir, "--out", outDir]);
     assert.equal(readFileSync(join(outDir, "CHANGES.md"), "utf8"), c1);
     assert.equal(readFileSync(join(outDir, "stale-docs.md"), "utf8"), s1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("review: a name that never existed here is not stale, a longer name does not hide a removed one, underscores stay", () => {
+  const { dir } = makeRepo();
+  try {
+    const run = (...a) => execFileSync("git", a, { cwd: dir, encoding: "utf8" }).trim();
+    writeFileSync(join(dir, "a.ts"), "env.OLD_FLAG; env.OLD_FLAG_TWO;\n");
+    run("add", "-A"); run("commit", "-qm", "flags"); const from = run("rev-parse", "HEAD");
+    writeFileSync(join(dir, "a.ts"), "env.OLD_FLAG_TWO;\n");
+    writeFileSync(join(dir, "docs", "guide.md"), "Set `OLD_FLAG`. See `src/Button.tsx` and `COPY_DST`.\n");
+    run("add", "-A"); run("commit", "-qm", "gone"); const to = run("rev-parse", "HEAD");
+    const { staleDocsMd } = runDocsDesk({ repo: dir, fromRef: from, toRef: to });
+    assert.match(staleDocsMd, /`OLD_FLAG`/);
+    assert.doesNotMatch(staleDocsMd, /Button|COPY/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

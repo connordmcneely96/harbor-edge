@@ -49,6 +49,9 @@ export function plainWords(raw) {
     .trim();
 }
 
+/** A name out of our own docs: kept as written (underscores matter), with only markup and unseen characters taken out. */
+const nameText = (raw) => "`" + String(raw ?? "").replace(CONTROL_RE, "").replace(/[`<>|]/g, "") + "`";
+
 /** Classify a PR title / subject into one of the five changelog areas. */
 export function classifyArea(title) {
   const s = String(title || "").toLowerCase();
@@ -96,7 +99,8 @@ export function parseMergedPrs(logOutput) {
     } else {
       continue;
     }
-    const title = plainWords(rawTitle) || "untitled";
+    // The runway number gets its own place at the end of the line, so it is not said twice.
+    const title = plainWords(rawTitle.replace(/\s*\((?:runway)\s+[^)]*\)\s*$/i, "")) || plainWords(rawTitle) || "untitled";
     const runway = extractRunway(`${rawTitle}\n${body}`);
     prs.push({
       hash: hash.trim(),
@@ -192,7 +196,7 @@ export function formatStaleDocsMd(findings, fromRef, toRef) {
   }
   for (const f of sorted) {
     const tag = f.removedInRange ? " [removed in range]" : "";
-    lines.push(`- ${plainWords(f.doc)}:${f.line} — missing ${f.kind}: ${plainWords(f.name)}${tag}`);
+    lines.push(`- ${nameText(f.doc)}, line ${f.line}: missing ${f.kind} ${nameText(f.name)}${tag}`);
   }
   lines.push("");
   return lines.join("\n");
@@ -264,6 +268,19 @@ export function runDocsDesk({ repo, fromRef, toRef }) {
     .filter((l) => l.startsWith("-") && !l.startsWith("---"))
     .join("\n");
 
+  // "No longer exists" means it once did. A name from someone else's guide (src/Button.tsx, a WebGPU flag) never did, and is not stale.
+  const past = new Map();
+  const everExisted = (ref) => {
+    const key = `${ref.kind} ${ref.name}`;
+    if (!past.has(key)) {
+      const name = ref.name.startsWith("npm run ") ? `"${ref.name.slice(8)}"` : ref.name;
+      const isFile = ref.kind === "path" || (ref.kind === "command" && !ref.name.startsWith("npm run "));
+      const where = isFile ? [toRef, "--", name] : [`-S${name}`, toRef, "--", ".", ":!docs", ":!skills", ":!.claude", ":!*.md"];
+      past.set(key, tryGit(repo, ["log", "-1", "--format=%h", ...where]).out.trim() !== "");
+    }
+    return past.get(key);
+  };
+
   const findings = [];
   const docPaths = [...treeFiles].filter(isDocPath).sort();
   for (const doc of docPaths) {
@@ -288,10 +305,10 @@ export function runDocsDesk({ repo, fromRef, toRef }) {
             removedInRange = deletedFiles.has(ref.name);
           }
         } else if (ref.kind === "setting") {
-          exists = codeCorpus.includes(ref.name);
+          exists = new RegExp(`(?<![A-Z0-9_])${ref.name}(?![A-Z0-9_])`).test(codeCorpus);
           removedInRange = !exists && removedLinesText.includes(ref.name);
         }
-        if (!exists) {
+        if (!exists && (removedInRange || everExisted(ref))) {
           findings.push({ doc, line: i + 1, kind: ref.kind, name: ref.name, removedInRange });
         }
       }
