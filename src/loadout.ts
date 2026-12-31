@@ -228,7 +228,9 @@ export function propose(current: unknown, change: unknown, menu: Menu): Proposal
   for (const [ids, kind] of [[removeSkills, "skill"], [removeTools, "tool"]] as const) {
     for (const id of ids) {
       const e = find(id, kind);
-      if (typeof e === "string") return refuse(e);
+      // Part 2 fix: something the set already holds but the menu no longer lists (a retired skill) can still be taken off.
+      const held = (kind === "skill" ? cur.skills : cur.tools).some((h) => keyOf(h) === keyOf(id));
+      if (typeof e === "string" && !(held && e.endsWith("is not on the menu"))) return refuse(e);
       remIds.push(keyOf(id));
     }
   }
@@ -316,4 +318,192 @@ export function undo(history: unknown): Undo {
     if (!same(s, current)) return { status: "ok", set: clone(s) };
   }
   return { status: "nothing-before" };
+}
+
+// ── Part 2 (runway 29c): the screen's data. Built only from what Harbor really knows; nothing here changes anything. ──
+
+/** Ready = answered lately (a runtime) or approved by a person (a tool). Not checked and needs set-up are different answers. */
+export type Status = "ready" | "not-checked" | "needs-setup";
+export const STATUS_TEXT: Record<Status, string> = { ready: "Ready", "not-checked": "Not checked", "needs-setup": "Needs set-up" };
+const statusOf = (v: unknown): Status => (v === "ready" || v === "needs-setup" ? v : "not-checked");
+
+export interface Facts {
+  /** The parts Harbor knows (models.ts routes, the skills list, the tool servers). */
+  entries: unknown;
+  /** Status by part id. A part with none is "not checked". */
+  status: unknown;
+  /** The agents Harbor knows, and why each runs where it does. */
+  agents: unknown;
+  /** Current set by agent id. A missing agent is "not on record"; one that cannot be read is "could not read". */
+  sets: unknown;
+}
+export interface PartView { kind: Kind; id: string; name: string; payerText: string; status: Status; statusText: string; pickable: boolean; reason: string | null; needsPerson: boolean }
+export interface SetPart { id: string; name: string; payerText: string; status: Status; statusText: string }
+export interface AgentView {
+  id: string; name: string; why: string;
+  record: "on-record" | "not-on-record" | "could-not-read";
+  model: SetPart | null; harness: SetPart | null; skills: SetPart[]; tools: SetPart[];
+  pays: string;
+  parts: PartView[];
+}
+export type ScreenResult = { ok: true; menu: PartView[]; agents: AgentView[]; note: string } | { ok: false; errors: string[] };
+export const NOTE = "Nothing here changes anything yet. A tap shows a card; a person applies it somewhere else.";
+
+const safeName = (s: unknown): string => (typeof s === "string" && s.trim().length > 0 && s.length <= 60 && !/[\p{C}\p{Zl}\p{Zp}]/u.test(s) && !looksSecret(s) ? s.normalize("NFC").trim() : "(unreadable name)");
+const safeWhy = (s: unknown): string => (typeof s === "string" && s.length <= 160 && !/[\p{C}]/u.test(s) && !looksSecret(s) ? s : "Not on record");
+
+/** Why a part is greyed for this agent, or null. A runtime is offered only when it answered lately; a part that needs set-up never. */
+function blocked(e: Readonly<Entry>, st: Status): string | null {
+  if (st === "needs-setup") return "needs set-up first";
+  if (e.kind === "harness" && st !== "ready") return "has not been checked: it has not answered lately";
+  return null;
+}
+
+function part(id: string, menu: Menu, status: Record<string, unknown>): SetPart {
+  const e = menu.byKey.get(keyOf(id)), st = e ? statusOf(status[e.id]) : "not-checked";
+  return { id: safeId(id), name: e ? e.name : safeId(id), payerText: payerText(e ? e.payer : "unknown"), status: st, statusText: STATUS_TEXT[st] };
+}
+
+/** Who pays for a whole set. An empty or unreadable set says so; an id off the menu is unknown, never free. */
+export function paysLine(set: LoadSet | null, menu: Menu): string {
+  return set ? payersOf(set, menu) : "not on record";
+}
+
+function agentList(v: unknown): { id: string; name: string; why: string }[] | null {
+  if (!Array.isArray(v)) return null;
+  const out: { id: string; name: string; why: string }[] = [];
+  for (const a of v) {
+    if (!isObj(a) || typeof a.id !== "string" || !ID_RE.test(a.id) || looksSecret(a.id)) return null;
+    if (out.some((o) => keyOf(o.id) === keyOf(a.id as string))) continue;
+    out.push({ id: a.id, name: safeName(a.name), why: safeWhy(a.why) });
+  }
+  return out;
+}
+
+/** The whole screen. Never throws. "Could not read" is an answer of its own and is never shown as "not on record". */
+export function screen(facts: unknown): ScreenResult {
+  try {
+    if (!isObj(facts)) return { ok: false, errors: ["could not read what Harbor knows"] };
+    const m = makeMenu(facts.entries);
+    if (!m.ok) return { ok: false, errors: m.errors };
+    const agents = agentList(facts.agents);
+    if (!agents) return { ok: false, errors: ["could not read the list of agents"] };
+    const status = isObj(facts.status) ? facts.status : {}, sets = isObj(facts.sets) ? facts.sets : {};
+    const view = (e: Readonly<Entry>): { st: Status; id: string } => ({ st: statusOf(status[e.id]), id: e.id });
+    const menu: PartView[] = m.menu.entries.map((e) => {
+      const { st } = view(e);
+      return { kind: e.kind, id: e.id, name: e.name, payerText: payerText(e.payer), status: st, statusText: STATUS_TEXT[st], pickable: false, reason: null, needsPerson: costsOrChanges(e) !== null };
+    });
+    const out: AgentView[] = agents.map((a) => {
+      const c = choices(m.menu, a.id), reason = new Map(c.greyed.map((g) => [keyOf(g.id), g.reason]));
+      const parts = menu.map((p) => {
+        const e = m.menu.byKey.get(keyOf(p.id)) as Readonly<Entry>;
+        const why = blocked(e, p.status) ?? reason.get(keyOf(p.id)) ?? null;
+        return { ...p, pickable: why === null, reason: why };
+      });
+      const raw = Object.prototype.hasOwnProperty.call(sets, a.id) ? sets[a.id] : undefined;
+      const set = raw === undefined ? null : readSet(raw);
+      const record = raw === undefined ? "not-on-record" : set ? "on-record" : "could-not-read";
+      const one = (id: string | null): SetPart | null => (id ? part(id, m.menu, status) : null);
+      return {
+        id: a.id, name: a.name, why: a.why, record, model: set ? one(set.model) : null, harness: set ? one(set.harness) : null,
+        skills: set ? set.skills.map((i) => part(i, m.menu, status)) : [], tools: set ? set.tools.map((i) => part(i, m.menu, status)) : [],
+        pays: record === "could-not-read" ? "could not read" : paysLine(set, m.menu), parts,
+      };
+    });
+    return { ok: true, menu, agents: out, note: NOTE };
+  } catch {
+    return { ok: false, errors: ["could not build the screen"] };
+  }
+}
+
+export interface Card {
+  state: "card" | "needs-person" | "refused";
+  /** Always set: why it was refused, or what a person must decide. */
+  reasons: string[];
+  before: string; after: string; pays: string; undo: string; note: string;
+}
+
+/** A card for one asked change: before, after, who pays, how to undo. It applies nothing. Never throws. */
+export function card(facts: unknown, agent: unknown, change: unknown): Card {
+  const refuse = (why: string): Card => ({ state: "refused", reasons: [why], before: "", after: "", pays: "", undo: "", note: NOTE });
+  try {
+    if (!isObj(facts) || typeof agent !== "string" || !agent.trim()) return refuse("could not read the request");
+    const m = makeMenu(facts.entries);
+    if (!m.ok) return refuse("could not read what Harbor knows");
+    const known = agentList(facts.agents);
+    if (!known) return refuse("could not read the list of agents");
+    const who = known.find((a) => keyOf(a.id) === keyOf(agent));
+    if (!who) return refuse("this agent is not on record");
+    const sets = isObj(facts.sets) ? facts.sets : {}, status = isObj(facts.status) ? facts.status : {};
+    if (!Object.prototype.hasOwnProperty.call(sets, who.id) || sets[who.id] === undefined) return refuse("this agent's set is not on record, so there is nothing to compare");
+    const cur = readSet(sets[who.id]);
+    if (!cur) return refuse("could not read this agent's set");
+    // The one asked change comes from a person tapping, never from an agent.
+    const ask = isObj(change) ? { ...change, agent: who.id, by: { kind: "person", id: "screen" } } : change;
+    const ids: string[] = [];
+    if (isObj(ask)) for (const k of ["model", "harness"]) if (typeof ask[k] === "string") ids.push(ask[k] as string);
+    if (isObj(ask)) for (const k of ["addSkills", "addTools"]) if (Array.isArray(ask[k])) for (const i of ask[k] as unknown[]) if (typeof i === "string") ids.push(i);
+    for (const i of ids) {
+      const e = m.menu.byKey.get(keyOf(i));
+      const why = e ? blocked(e, statusOf(status[e.id])) : null;
+      if (e && why) return refuse(`${e.name} ${why}`);
+    }
+    const p = propose(cur, ask, m.menu);
+    if (p.status === "refused") return refuse(p.reason);
+    const after = p.set;
+    const before = diffText(cur, after, m.menu);
+    return {
+      state: p.status === "yes" ? "card" : "needs-person",
+      reasons: p.status === "yes" ? [] : [...p.reasons, "A person decides."],
+      before: `Now: ${summary(cur, m.menu)}`,
+      after: `After: ${summary(after, m.menu)}`,
+      pays: before.split("\n").filter((l) => l.startsWith("Pays:")).join("") || `Pays: ${payersOf(cur, m.menu)} → ${payersOf(after, m.menu)}`,
+      undo: `To undo: ask for the "Now" set again (${summary(cur, m.menu)}). Nothing is changed yet, so there is nothing to undo today.`,
+      note: NOTE,
+    };
+  } catch {
+    return refuse("could not build the card");
+  }
+}
+const summary = (s: LoadSet, menu: Menu): string =>
+  [`model ${label(s.model, menu)}`, `runtime ${label(s.harness, menu)}`, `skills ${s.skills.length ? s.skills.map((i) => label(i, menu)).join(", ") : "none"}`, `tools ${s.tools.length ? s.tools.map((i) => label(i, menu)).join(", ") : "none"}`].join("; ");
+
+const RECENT_MS = 7 * 24 * 3_600_000;
+export interface FactsIn {
+  routes: { task: string; model: string }[];
+  skills: { id: string; name: string }[];
+  /** Tool servers from the catalog: `on` = approved by a person; `reached` false = could not be reached / not set up. */
+  tools: { id: string; name: string; on: boolean; notSetUp: boolean }[];
+  /** Last post time by seat id. A number = answered then; null = never; a missing key = Harbor does not track this runtime. */
+  seats: Record<string, number | null | undefined>;
+  now: number;
+  routerVersion: string;
+}
+const RUNTIMES: [string, string, Payer][] = [["claude", "Claude builder", "plan"], ["grok", "Grok", "unknown"], ["gemini", "Gemini", "unknown"], ["antigravity", "Antigravity", "unknown"]];
+
+/** What Harbor really knows, as the screen's input. A single odd part is left out, never the whole screen. */
+export function factsFrom(i: FactsIn): Facts & { leftOut: number } {
+  const entries: Entry[] = [], status: Record<string, Status> = {};
+  let leftOut = 0;
+  const add = (e: Entry, st: Status) => { if (makeMenu([e]).ok && !entries.some((x) => keyOf(x.id) === keyOf(e.id))) { entries.push(e); status[e.id] = st; } else leftOut++; };
+  for (const m of new Set(i.routes.map((r) => r.model))) add({ kind: "model", id: m, name: m.split("/").pop()!.slice(0, 60), payer: "unknown", tested: false }, "not-checked");
+  for (const [id, name, payer] of RUNTIMES) {
+    const at = i.seats[id], ok = typeof at === "number" && at <= i.now && i.now - at <= RECENT_MS;
+    add({ kind: "harness", id, name, payer, tested: false }, ok ? "ready" : "not-checked");
+  }
+  for (const s of i.skills) add({ kind: "skill", id: `skill:${s.id}`, name: s.name, payer: "free", tested: true }, "ready");
+  for (const t of i.tools) add({ kind: "tool", id: t.id, name: t.name, payer: "unknown", tested: t.on }, t.on ? "ready" : t.notSetUp ? "needs-setup" : "not-checked");
+  const lld = i.routes.find((r) => r.task === "lld.answer");
+  return {
+    entries, status, leftOut,
+    agents: [
+      { id: "lld", name: "LLD Agent", why: lld ? `Pinned route lld.answer (${i.routerVersion}): team threads stay on one no-training model.` : "Not on record" },
+      { id: "claude", name: "Claude", why: "The builder named by the engine label on a train issue." },
+      { id: "grok-chief", name: "Chief of Staff, Grok", why: "Woken by a mention." },
+      { id: "gemini-agent", name: "Gemini", why: "Woken by a mention." },
+      { id: "antigravity", name: "Antigravity", why: "Code hand-offs for Gemini." },
+    ],
+    sets: lld ? { lld: { model: lld.model, harness: null, skills: [], tools: [] } } : {},
+  };
 }

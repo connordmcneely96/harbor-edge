@@ -39,6 +39,10 @@ import { agentOf, intakeOf } from "./tenant";
 import { buildCatalog } from "./catalog";
 import { MAX_WATCH_BODY, readCapped } from "./seat-rights";
 import { mcpServers, tokenVar } from "./mcp";
+import { mailHook } from "./mail-gate";
+import { card as loadoutCard, factsFrom, screen as loadoutScreen } from "./loadout";
+import { route as modelRoute, ROUTER_VERSION, type Task } from "./models";
+import { SKILLS } from "./skills-data";
 
 export { AgentBrain, IntakeBrain, OrbitContainer, OpenWebUIContainer };
 export { ContainerProxy } from "@cloudflare/containers"; // carries Open WebUI's model calls to src/app-models.ts
@@ -130,6 +134,10 @@ export interface Env {
   BUILD_REPOS?: string;
   INTAKE_DAILY_CAP?: string;
   HARBOR_ADMINS?: string;
+  // Runway 25, part 2: email in. The secret makes /_mail/hook exist; senders is a comma list of addresses we know.
+  MAIL_HOOK_SECRET?: string;
+  MAIL_SENDERS?: string;
+  MAIL_ATTACHMENT_KINDS?: string;
 
   // H1 step 2 (632A/632B): model routing through AI Gateway, weekly caps per agent
   AI_GATEWAY?: string;
@@ -294,6 +302,7 @@ const worker = {
     if ((url.pathname === AGENTS_PATH || url.pathname.startsWith(`${AGENTS_PATH}/`)) && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return agentsRoute(request, env, url);
     }
+    if (url.pathname === "/api/v1/loadout" && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) return loadoutRoute(request, env, url);
     if (url.pathname === LATER_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return laterRoute(request, env, url);
     }
@@ -313,6 +322,8 @@ const worker = {
     if (url.pathname === "/_github/hook" && request.method === "POST" && url.hostname === env.APEX_DOMAIN) {
       return githubHook(request, env);
     }
+
+    if (url.pathname === "/_mail/hook" && url.hostname === env.APEX_DOMAIN) return mailHook(request, env, (m) => intakeOf(env).acceptMail(m), Date.now());
 
     if (url.pathname === "/audio-decisions" && url.hostname === env.APEX_DOMAIN) {
       return audioDecisions(request, env);
@@ -491,6 +502,40 @@ async function catalogRoute(request: Request, env: Env, url: URL): Promise<Respo
   const states = await (async () => agentOf(env).toolGateStates(all.map((s) => s.name)))().catch(() => null);
   const catalog = await buildCatalog({ servers: env.MCP_SERVERS, own: all.slice(listed.length), notSetUp: all.filter((s) => ownAppNotSetUp(s, env as unknown as AppsEnv)).map((s) => s.name), gate: (n) => states?.[n] ?? null, token: (n) => (env as unknown as Record<string, string | undefined>)[tokenVar(n)] });
   return Response.json(catalog, { headers: { ...cors, "Cache-Control": "private, no-store" } });
+}
+
+/**
+ * GET /api/v1/loadout (runway 29c, part 2): what each agent runs on and who pays. With ?agent= and a change (model, harness,
+ * addSkills, removeSkills, addTools, removeTools; lists comma-separated) it answers with a card instead. Read-only: it changes
+ * nothing. Built from models.ts routes, the skills list, the approved tool servers and seat records; no key, address or token.
+ */
+async function loadoutRoute(request: Request, env: Env, url: URL): Promise<Response> {
+  const g = await personGet(request, env, url);
+  if (g instanceof Response) return g;
+  try {
+    const listed = mcpServers(env.MCP_SERVERS);
+    const all = withAppServers(listed, env as unknown as AppsEnv);
+    const states = await (async () => agentOf(env).toolGateStates(all.map((s) => s.name)))().catch(() => null);
+    const cat = await buildCatalog({ servers: env.MCP_SERVERS, own: all.slice(listed.length), notSetUp: all.filter((s) => ownAppNotSetUp(s, env as unknown as AppsEnv)).map((s) => s.name), waitMs: 3000, gate: (n) => states?.[n] ?? null, token: (n) => (env as unknown as Record<string, string | undefined>)[tokenVar(n)] }).catch(() => null);
+    const seats = await (async () => intakeOf(env).seatPosts())().catch(() => ({}));
+    const tasks: Task[] = ["intake.read", "intake.score", "sprint.plan", "spec.write", "lld.answer"];
+    const facts = factsFrom({
+      routes: tasks.map((task) => ({ task, model: modelRoute(task, env as never).model })), skills: SKILLS.map((s) => ({ id: s.id, name: s.name })),
+      tools: (cat?.entries ?? []).filter((e) => e.kind === "mcp").map((e) => ({ id: e.id, name: e.name, on: e.on === true, notSetUp: e.state.code === "not-reached" })),
+      seats, now: Date.now(), routerVersion: ROUTER_VERSION,
+    });
+    const q = url.searchParams, list = (k: string) => (q.has(k) ? q.get(k)!.split(",").map((x) => x.trim()).filter(Boolean) : undefined);
+    if (q.has("agent")) {
+      const change: Record<string, unknown> = {};
+      for (const k of ["model", "harness"]) if (q.has(k)) change[k] = q.get(k);
+      for (const k of ["addSkills", "removeSkills", "addTools", "removeTools"]) if (list(k)) change[k] = list(k);
+      return g.say(200, { card: loadoutCard(facts, q.get("agent"), change), toolsRead: !!cat });
+    }
+    const r = loadoutScreen(facts);
+    return g.say(200, { ...r, toolsRead: !!cat, leftOut: facts.leftOut });
+  } catch {
+    return g.say(502, { error: "Harbor can't build this screen right now." });
+  }
 }
 
 const BRIEFING_PATH = "/api/v1/briefing";

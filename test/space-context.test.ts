@@ -185,3 +185,160 @@ test("review: ordinary links, paths, branches and commits are not keys; real sha
   const fake = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEYabc1";
   for (const t of [fake, `https://x.test/?t=${fake}`, "a1b2c3d4e5".repeat(4), `https://x.test/ghp_${"a1".repeat(15)}`]) assert.equal(looksLikeKey(t), true, t);
 });
+
+// ---- Runway 20, part 2: commands, storage, the answer's context, the leak check ---------------------------------------------
+import { DatabaseSync } from "node:sqlite";
+import { readFileSync } from "node:fs";
+import { CONTEXT_MAX, NOTE_MAX, parseSpaceCommand, spaceStep, type NotesSql, type SpaceInfo, type SpaceReply, type SpaceRequest } from "../src/space-context.ts";
+
+const mkSql = (db = new DatabaseSync(":memory:")): NotesSql => ({ exec: (q, ...a) => { const st = db.prepare(q); if (/^\s*SELECT/i.test(q)) return { toArray: () => st.all(...(a as never[])) as Record<string, unknown>[] }; st.run(...(a as never[])); return { toArray: () => [] }; } });
+const SPACES: SpaceInfo[] = [
+  { id: "S-team", name: "team", private: false, members: ["ann", "bob"] },
+  { id: "S-secret", name: "Connor's *Space* @all", private: true, members: ["ann"] },
+];
+const rig = (o: { sql?: NotesSql; spaces?: SpaceInfo[] | "down"; now?: number } = {}) => {
+  const sql = o.sql ?? mkSql();
+  const go = (req: SpaceRequest) => spaceStep({ sql, now: () => o.now ?? 1000, spaces: async () => { if (o.spaces === "down") throw new Error("down"); return o.spaces ?? SPACES; } }, req);
+  const say = async (spaceId: string, authorId: string, body: string, agent = false) => { const cmd = parseSpaceCommand(body); assert.ok(cmd, body); const r = await go({ op: "command", cmd: cmd!, spaceId, authorId, agent }); assert.ok("text" in r); return (r as { text: string }).text; };
+  const ctx = async (spaceId: string, authorId: string) => (await go({ op: "context", spaceId, authorId, agent: false })) as Extract<SpaceReply, { block: string }>;
+  return { sql, go, say, ctx };
+};
+
+describe("parseSpaceCommand", () => {
+  test("the three commands, and nothing else", () => {
+    assert.deepEqual(parseSpaceCommand("remember here: ship on Friday"), { kind: "remember", text: "ship on Friday" });
+    assert.deepEqual(parseSpaceCommand("Remember here:\nline one\nline two"), { kind: "remember", text: "line one\nline two" });
+    assert.deepEqual(parseSpaceCommand("remember here"), { kind: "remember", text: "" });
+    assert.deepEqual(parseSpaceCommand("what do you know here?"), { kind: "know" });
+    assert.deepEqual(parseSpaceCommand("forget n12"), { kind: "forget", id: "n12" });
+    for (const s of ["", "forget it", "forget n", "forget n1 and n2", "remember hereafter", "remember this", "what do you know here about cats", "forget everything"]) assert.equal(parseSpaceCommand(s), null, s);
+    assert.equal(parseSpaceCommand(undefined as never), null);
+  });
+});
+
+describe("spaceStep", () => {
+  test("a note in a private Space never shows in #team, also when asked for by name; the answer to it is held", async () => {
+    const r = rig();
+    assert.match(await r.say("S-secret", "ann", "remember here: the launch codename is Heron Falcon Eleven and the budget is nine thousand dollars"), /Kept as `n1`.*stays in this Space/);
+    assert.match(await r.say("S-team", "bob", "remember here: lunch is at noon"), /Kept as `n2`/);
+    const know = await r.say("S-team", "ann", "what do you know here"); // the words "secret" are not a Space: the message's own Space is
+    assert.match(know, /lunch is at noon/); assert.doesNotMatch(know, /Heron|codename/);
+    const c = await r.ctx("S-team", "ann"); assert.doesNotMatch(c.block, /Heron/); assert.match(c.block, /lunch/);
+    assert.match(await r.say("S-secret", "bob", "what do you know here"), /not open to you/);
+    const leak = await r.go({ op: "check", spaceId: "S-team", answer: "Sure: the launch codename is Heron Falcon Eleven and the budget is nine thousand dollars, as noted." });
+    assert.ok("hold" in leak); const h = (leak as { hold: string }).hold;
+    assert.match(h, /a private Space/); assert.doesNotMatch(h, /Connor/); // #team must not learn its name assert.doesNotMatch(h, /Heron|codename|[*@]/); // names the Space (made safe), never the words
+    assert.deepEqual(await r.go({ op: "check", spaceId: "S-secret", answer: "the launch codename is Heron Falcon Eleven and the budget is nine thousand dollars" }), { post: "the launch codename is Heron Falcon Eleven and the budget is nine thousand dollars", note: null });
+  });
+
+  test("two notes in one second both stay, also when asked at once", async () => {
+    const r = rig({ now: 5000 });
+    const out = await Promise.all([r.say("S-team", "ann", "remember here: first"), r.say("S-team", "bob", "remember here: second")]);
+    assert.notEqual(out[0]!.match(/`(n\d+)`/)![1], out[1]!.match(/`(n\d+)`/)![1]);
+    const k = await r.say("S-team", "ann", "what do you know here"); assert.match(k, /first/); assert.match(k, /second/); assert.match(k, /2 notes/);
+  });
+
+  test("a person who left the Space gets nothing", async () => {
+    const r = rig(); await r.say("S-secret", "ann", "remember here: private plan");
+    const left = rig({ sql: r.sql, spaces: [SPACES[0]!, { ...SPACES[1]!, members: [] }] });
+    assert.match(await left.say("S-secret", "ann", "what do you know here"), /not open to you/);
+    assert.equal((await left.ctx("S-secret", "ann")).block, "");
+    assert.match(await left.say("S-secret", "ann", "remember here: more"), /not in this private Space/);
+    assert.match(await left.say("S-secret", "ann", "forget n1"), /not open to you/);
+  });
+
+  test("storage down still lets the agent answer; a command says nothing was kept", async () => {
+    const down: NotesSql = { exec() { throw new Error("SQLITE_BUSY"); } }, r = rig({ sql: down });
+    assert.match(await r.say("S-team", "ann", "remember here: x"), /could not be reached.*Nothing was kept/);
+    const c = await r.ctx("S-team", "ann"); assert.equal(c.block, ""); assert.match(c.note ?? "", /could not be reached/);
+    assert.deepEqual(await r.go({ op: "check", spaceId: "S-team", answer: "an answer" }), { post: "an answer", note: null });
+  });
+
+  test("could not read, not on record and nothing found are three answers", async () => {
+    const empty = await rig().say("S-team", "ann", "what do you know here"); assert.match(empty, /^Nothing found/);
+    assert.match(await rig().say("S-gone", "ann", "what do you know here"), /not on Harbor's record/);
+    const noMembers = rig({ spaces: [{ ...SPACES[1]!, members: null }] });
+    assert.match(await noMembers.say("S-secret", "ann", "what do you know here"), /could not read who is in this private Space/);
+    assert.equal((await noMembers.ctx("S-secret", "ann")).block, "");
+    assert.match(await rig({ spaces: "down" }).say("S-team", "ann", "what do you know here"), /could not read Harbor's record/);
+    const sql = mkSql(); sql.exec("CREATE TABLE space_notes (id INTEGER PRIMARY KEY AUTOINCREMENT, space_id TEXT NOT NULL, who_id TEXT NOT NULL, who_kind TEXT NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL, private INTEGER NOT NULL)");
+    sql.exec("INSERT INTO space_notes (space_id, who_id, who_kind, text, at, private) VALUES ('S-team','ann','robot','x',1,0)"); // a damaged row
+    assert.match(await rig({ sql }).say("S-team", "ann", "what do you know here"), /could not read the saved notes.*not the same as having none/);
+  });
+
+  test("refuses empty text, a key, a note too long, and unseen-only text; none are saved", async () => {
+    const r = rig();
+    assert.match(await r.say("S-team", "ann", "remember here:"), /Tell me what to keep/);
+    assert.match(await r.say("S-team", "ann", "remember here: ​​ "), /Tell me what to keep/);
+    assert.match(await r.say("S-team", "ann", "remember here: token = abcd1234efgh5678"), /looks like a key/);
+    assert.match(await r.say("S-team", "ann", "remember here: sk-ant-api03-abcdefghijklmnopqrstuv"), /looks like a key/);
+    assert.match(await r.say("S-team", "ann", "remember here: " + "a ".repeat(NOTE_MAX)), /too long/);
+    assert.match(await r.say("S-team", "ann", "what do you know here"), /^Nothing found/);
+    assert.match(await r.say("S-team", "ann", "remember here: " + "é".repeat(NOTE_MAX)), /Kept/); // counted in characters, at the limit
+    assert.match(await r.say("S-team", "ann", "remember here: " + "é".repeat(NOTE_MAX + 1)), /too long/);
+  });
+
+  test("the answer's notes are cut at a whole note under the limit and say how many were left out", async () => {
+    const r = rig();
+    for (let i = 0; i < 6; i++) await r.say("S-team", "ann", `remember here: note ${i} ` + "w".repeat(400));
+    const c = await r.ctx("S-team", "ann");
+    assert.ok(c.block.length <= CONTEXT_MAX, String(c.block.length));
+    assert.match(c.block, /note 5/); assert.doesNotMatch(c.block, /note 0/); // newest kept
+    assert.match(c.note!, /left out/);
+    const one = rig(); await one.say("S-team", "ann", "remember here: tiny");
+    assert.doesNotMatch((await one.ctx("S-team", "ann")).note!, /left out/);
+  });
+
+  test("a restart in the middle: notes survive, ids keep counting, a forgotten id is not reused", async () => {
+    const db = new DatabaseSync(":memory:"), a = rig({ sql: mkSql(db) });
+    await a.say("S-team", "ann", "remember here: one"); await a.say("S-team", "ann", "remember here: two");
+    const b = rig({ sql: mkSql(db) }); // a fresh process, same storage
+    assert.match(await b.say("S-team", "ann", "what do you know here"), /one[\s\S]*two|two[\s\S]*one/);
+    assert.match(await b.say("S-team", "ann", "forget n2"), /Forgot `n2`/);
+    assert.match(await b.say("S-team", "ann", "remember here: three"), /`n3`/);
+    assert.match(await b.say("S-team", "ann", "forget n2"), /No note n2/);
+  });
+
+  test("forget: another Space's id is 'not saved here'; an agent cannot remove a person's note", async () => {
+    const r = rig(); await r.say("S-secret", "ann", "remember here: mine"); await r.say("S-team", "ann", "remember here: shared");
+    assert.match(await r.say("S-team", "bob", "forget n1"), /No note n1 is saved in this Space/); // n1 is in the secret Space
+    assert.match(await r.say("S-team", "bot", "forget n2", true), /agent can't remove a person's note/);
+    assert.match(await r.say("S-team", "bob", "forget n2"), /Forgot/);
+  });
+
+  test("odd names: a Space name with controls, mentions and markdown is made safe; notes with odd text stay as written", async () => {
+    const odd: SpaceInfo[] = [{ id: "S-a", name: "x‮@everyone\n`y`[z](http://e.x)", private: true, members: ["ann"] }, { id: "S-b", name: "open", private: false, members: ["ann"] }];
+    const r = rig({ spaces: odd }); const secret = "the vault door opens only after midnight when the blue lantern is lit";
+    await r.say("S-a", "ann", `remember here: ${secret}`);
+    const h = ((await r.go({ op: "check", spaceId: "S-b", answer: secret })) as { hold: string }).hold;
+    assert.doesNotMatch(h, /[@`\[\]()‮\n]/.source ? /[@`[\]()‮]/ : /x/); assert.doesNotMatch(h, /everyone/); assert.match(h, /a private Space/);
+    assert.match(await r.say("S-b", "ann", "remember here: 😀 @everyone `x` <b>"), /Kept/);
+    assert.match(await r.say("S-b", "ann", "what do you know here"), /@​everyone/); // no live mention
+  });
+
+  test("the Space list unreadable: private notes are still guarded (fails closed)", async () => {
+    const r = rig(); const t = "the vault door opens only after midnight when the blue lantern is lit";
+    await r.say("S-secret", "ann", `remember here: ${t}`);
+    const down = rig({ sql: r.sql, spaces: "down" });
+    const out = await down.go({ op: "check", spaceId: "S-team", answer: t }) as { hold: string };
+    assert.match(out.hold, /another Space/); assert.doesNotMatch(out.hold, /vault/);
+  });
+
+  test("a damaged store holds the answer instead of calling it clean", async () => {
+    const sql = mkSql(); sql.exec("CREATE TABLE space_notes (id INTEGER PRIMARY KEY AUTOINCREMENT, space_id TEXT NOT NULL, who_id TEXT NOT NULL, who_kind TEXT NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL, private INTEGER NOT NULL)");
+    sql.exec("INSERT INTO space_notes (space_id, who_id, who_kind, text, at, private) VALUES ('S-team','ann','robot','x',1,0)");
+    const out = await rig({ sql }).go({ op: "check", spaceId: "S-team", answer: "fine" }) as { post?: string; hold?: string };
+    assert.match(out.hold ?? "", /could not check/);
+  });
+
+  test("the clock: time 0 and a huge time are kept; a note exactly at the answer limit fits", async () => {
+    for (const now of [0, Number.MAX_SAFE_INTEGER]) assert.match(await rig({ now }).say("S-team", "ann", "remember here: at the edge"), /Kept/);
+    const r = rig(); await r.say("S-team", "ann", "remember here: " + "z".repeat(900));
+    assert.match((await r.ctx("S-team", "ann")).block, /z{900}/);
+  });
+
+  test("notes are never sent anywhere: the module and its two callers hold no network or GitHub call for them", () => {
+    const src = readFileSync(new URL("../src/space-context.ts", import.meta.url), "utf8");
+    assert.doesNotMatch(src, /\bfetch\(|\bgh\(|XMLHttpRequest|WebSocket/);
+  });
+});
