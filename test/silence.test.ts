@@ -155,7 +155,7 @@ test("proof: a missed standup rings once, again a day later, and once when it is
   assert.match(w.alerts[2]!.title, /back/);
 });
 
-test("proof: the first day after a deploy rings nothing, the next day it does", async () => {
+test("proof: the first day of this watch rings nothing, the next day it does", async () => {
   const w = world(); fresh(w, NOW - 3 * DAY_MS); w.hook = NOW - HOUR_MS; w.deployed = NOW - HOUR_MS;
   await silenceWatch(io(w), NOW);
   assert.equal(w.alerts.length, 0);
@@ -164,6 +164,25 @@ test("proof: the first day after a deploy rings nothing, the next day it does", 
   w.hook = NOW + 25 * HOUR_MS;
   await silenceWatch(io(w), NOW + 25 * HOUR_MS);
   assert.ok(w.alerts.length >= 1, "past the first day, a late job rings");
+});
+
+test("review: a deploy every few hours does not keep the alarm quiet, and health speaks first for failed requests", async () => {
+  const w = world(); old(w); fresh(w, NOW - 3 * DAY_MS); w.hook = NOW; w.deployed = NOW - HOUR_MS;
+  await silenceWatch(io(w), NOW);
+  assert.equal(w.alerts.length, 2, "intake and standup ring one hour after a deploy");
+  const b = world(); old(b); fresh(b, NOW); b.errs = Array.from({ length: BURST_LIMIT + 1 }, (_, i) => NOW - i); b.deployed = NOW - 5 * 60_000;
+  await silenceWatch(io(b), NOW);
+  assert.equal(b.alerts.length, 0);
+  b.deployed = NOW - 21 * 60_000;
+  await silenceWatch(io(b), NOW);
+  assert.equal(b.alerts.length, 1);
+});
+
+test("review: two days without a webhook is a quiet note that says when it is normal", async () => {
+  const w = world(); old(w); fresh(w, NOW); w.hook = NOW - 3 * DAY_MS;
+  await silenceWatch(io(w), NOW);
+  assert.deepEqual(w.alerts.map((a) => a.level), ["normal"]);
+  assert.match(w.alerts[0]!.body, /Normal if nobody worked/);
 });
 
 test("proof: two watches at once ring once", async () => {

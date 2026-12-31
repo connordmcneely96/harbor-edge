@@ -284,15 +284,18 @@ interface WatchedRule extends SilenceRuleInput {
   /** A pause stops it, so while paused it is never late. */
   stoppable: boolean;
 }
+const HOOK = "GitHub webhook";
 export const WATCHED: readonly WatchedRule[] = [
   { key: "intake", name: "daily intake", intervalMs: DAY_MS, graceMs: 6 * HOUR_MS, stoppable: true },
   { key: "standup", name: "morning standup", intervalMs: DAY_MS, graceMs: 6 * HOUR_MS, stoppable: true },
   { key: "numbers", name: "Sunday numbers", intervalMs: 7 * DAY_MS, graceMs: DAY_MS, stoppable: true },
   // The monthly backup has its own alert (35 days, backupLate): it is not watched here.
-  { key: "hook", name: "GitHub webhook", intervalMs: 2 * DAY_MS, stoppable: false },
+  { key: "hook", name: HOOK, intervalMs: 2 * DAY_MS, stoppable: false },
 ];
 export const BURST_LIMIT = 5;
 export const FIRST_DAY_MS = DAY_MS;
+/** Right after a deploy the health check (src/health.ts) speaks for failed requests, so this one waits: one fault, one alarm. */
+export const DEPLOY_QUIET_MS = 20 * MINUTE_MS;
 
 /** A time that is there, absent (null: not on record) or unreadable (the word "bad"). */
 type Read = number | null | "bad";
@@ -353,12 +356,13 @@ async function silenceWatchOnce(io: WatchIO, now: number): Promise<WatchOutcome>
   let pausedAt = (await io.get("silence:pausedAt")) as number | undefined;
   if (paused) { pausedAt = now; await io.put("silence:pausedAt", now); }
 
-  // The first day after a deploy rings nothing.
+  // The first day this watch exists rings nothing. Later deploys do not reset it: Harbor is deployed most days, so a day of
+  // quiet after each one would mean it never rings.
   let since = (await io.get("silence:since")) as number | undefined;
   if (typeof since !== "number" || !Number.isFinite(since)) { since = now; await io.put("silence:since", since); }
   const dep = io.deployedAt();
-  const quietUntil = Math.max(since, dep !== null && Number.isFinite(dep) ? dep : 0) + FIRST_DAY_MS;
-  const settling = now < quietUntil;
+  const settling = now < since + FIRST_DAY_MS;
+  const burstQuiet = settling || (dep !== null && Number.isFinite(dep) && now >= dep && now < dep + DEPLOY_QUIET_MS);
 
   const times = await readTimes(io, now);
   const watched = WATCHED.filter((r) => !(paused && r.stoppable));
@@ -384,12 +388,12 @@ async function silenceWatchOnce(io: WatchIO, now: number): Promise<WatchOutcome>
   try {
     const rows = io.errorRows(now - BURST_WINDOW_MS);
     burst = errorBurst(rows.map((r) => ({ name: "error", level: "error", error: `HTTP ${r.status}`, time: r.at })), now, BURST_LIMIT);
-    if (burst.alarm && !settling) {
+    if (burst.alarm && !burstQuiet) {
       const newest = Math.max(...rows.map((r) => r.at));
       const told = (await io.get("silence:burst")) as number | undefined;
       if (typeof told === "number" && told >= newest) burst = { ...burst, alarm: null }; // this burst was already said
       else await io.put("silence:burst", newest);
-    } else if (settling) burst = { ...burst, alarm: null };
+    } else if (burstQuiet) burst = { ...burst, alarm: null };
   } catch { burstBad = true; }
 
   await io.put("silence:last", {
@@ -404,6 +408,7 @@ async function silenceWatchOnce(io: WatchIO, now: number): Promise<WatchOutcome>
   for (const a of alarms) {
     await io.alert(a.kind === "recovered"
       ? { level: "normal", fyi: true, title: `${a.rule} is back`, body: "It ran again." }
+      : a.rule === HOOK ? { level: "normal", title: "No word from GitHub for two days", body: "Normal if nobody worked in that time. If somebody did, Harbor's GitHub webhook has stopped: look at its last deliveries on GitHub." }
       : { level: "high", title: a.message.charAt(0).toUpperCase() + a.message.slice(1), body: a.kind === "reminder" ? "Still not seen after another day. Ask @LLD Agent status." : "It should have run and has not. Ask @LLD Agent status." }).catch(() => undefined);
   }
   if (burst?.alarm) await io.alert({ level: "high", title: "Harbor is failing requests", body: `${burst.alarm.count} failed in 10 minutes (${burst.alarm.mostCommon}).` }).catch(() => undefined);

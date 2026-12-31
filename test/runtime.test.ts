@@ -145,7 +145,7 @@ export class T extends DurableObject { constructor(state, env) { super(state, en
     const [a, b] = await Promise.all([silenceWatch(io(), now), silenceWatch(io(), now)]);
     assert.deepEqual([a.ran, b.ran].sort(), [false, true]);
     await silenceWatch(io(), now + 60000); // a later watch over the same stored state
-    assert.deepEqual(alerts.sort(), ["GitHub webhook is late", "Harbor is failing requests"]);
+    assert.deepEqual(alerts.sort(), ["Harbor is failing requests", "No word from GitHub for two days"]);
     assert.match(silenceLine(await this.st.get("silence:last")), /late: GitHub webhook; not seen yet: morning standup, Sunday numbers/);
     return "ok";
   } }
