@@ -6,7 +6,7 @@ We choose tools by results on our own old jobs. This folder is the how-to. No sc
 
 1. Export our merged pull requests to a JSON list. Each item: `number`, `request` (the order as written), `baseCommit` (the commit before), `mergeCommit`, `testFiles`, `checkCommand`. Leave out anything from a private Space or direct message.
 2. `node scripts/bake-off-jobs.mjs --from prs.json --dry-run` shows what would be checked and calls nothing.
-3. `node scripts/bake-off-jobs.mjs --from prs.json --out docs/bake-off/<run>` runs the new tests on the old code, drops jobs that already pass, prints what was left out and why, and writes ten jobs. The list is the same when made twice.
+3. `node scripts/bake-off-jobs.mjs --from prs.json --out docs/bake-off/<run>` runs the new tests on the old code and on the fix, drops jobs that already pass on the old code or don't pass on the fix, prints what was left out and why, and writes ten jobs. The list is the same when made twice.
 
 A new model or a new set-up gets a **new** results folder `docs/bake-off/<run>/`. Never overwrite an old one.
 

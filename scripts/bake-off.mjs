@@ -336,6 +336,7 @@ export function formatReport(a, b, decision) {
     `Gained by B: ${list(decision.gained)}`,
     `Broken by B: ${list(decision.broken)}`,
     `Not run (excluded): ${list(decision.notRun)}`,
+    ...(a.config || b.config ? [] : ["Same limits on both sides: not on record. Neither file says its time limit, machine or test command."]),
     `No score (crashed, excluded): ${list(decision.noScore)}`,
     `Not counted (another model or set-up in the middle): ${list(decision.notCounted)}`,
   ];

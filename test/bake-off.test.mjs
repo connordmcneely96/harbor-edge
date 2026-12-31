@@ -195,3 +195,16 @@ test("break: a result naming only a model, an unknown result word, and missing c
   const sum = summarizeSetup({ model: "m", setup: "s", runs: { j0: P(0.25), j1: P(0.5) } });
   assert.equal(sum.cost, 0.75);
 });
+
+test("review: a job counts only when its test fails on the old code and passes on the fix", async () => {
+  const { checkOnOldCode } = await import("../scripts/bake-off-jobs.mjs");
+  const { execFileSync } = await import("node:child_process"), fs = await import("node:fs"), os = await import("node:os"), path = await import("node:path");
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "bo-test-")), g = (...a) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...a], { cwd: d, encoding: "utf8" }).trim();
+  try {
+    g("init", "-q"); fs.writeFileSync(path.join(d, "v"), "old"); g("add", "-A"); g("commit", "-qm", "1"); const base = g("rev-parse", "HEAD");
+    fs.writeFileSync(path.join(d, "v"), "new"); fs.writeFileSync(path.join(d, "t.sh"), "grep -q new v"); g("add", "-A"); g("commit", "-qm", "2"); const fix = g("rev-parse", "HEAD");
+    const c = (checkCommand) => checkOnOldCode(d)({ number: 1, baseCommit: base, mergeCommit: fix, testFiles: ["t.sh"], checkCommand });
+    assert.deepEqual([c("sh t.sh"), c("true"), c("exit 1"), c("no-such-cmd-x")], [false, true, "broken", null]);
+    assert.equal(g("worktree", "list").split("\n").length, 1); assert.equal(g("status", "--porcelain"), "");
+  } finally { fs.rmSync(d, { recursive: true, force: true }); }
+});

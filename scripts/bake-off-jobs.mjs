@@ -3,7 +3,8 @@
 // Starts no agent and spends nothing. A person runs the agents (see docs/bake-off/README.md).
 // The test run on old code happens only when asked for, never with --dry-run.
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { MIN_JOBS } from "./bake-off.mjs";
@@ -18,7 +19,8 @@ function cleanId(v) {
 /**
  * Turn merged-PR records into jobs. A candidate is
  * `{ number, request, baseCommit, mergeCommit, testFiles, checkCommand, private? }`.
- * `check(candidate)` returns true (tests pass on old code), false (fail) or null (could not run).
+ * `check(candidate)` returns true (tests pass on old code), false (fail there and pass on the fix), "broken" (fail on the fix
+ * too: a missing package, not the bug) or null (could not run).
  * Returns the first ten that fail on old code, in PR-number order, and why each other was left out.
  */
 export function makeJobs(candidates, check, opts = {}) {
@@ -41,6 +43,7 @@ export function makeJobs(candidates, check, opts = {}) {
     if (c.private === true || c.visibility === "private") { out("private space or direct message"); continue; }
     if (typeof c.request !== "string" || !c.request.trim()) { out("order as written not on record"); continue; }
     if (typeof c.baseCommit !== "string" || !SHA.test(c.baseCommit.trim())) { out("commit before not on record"); continue; }
+    if (typeof c.mergeCommit !== "string" || !SHA.test(c.mergeCommit.trim())) { out("commit of the fix not on record"); continue; }
     if (!Array.isArray(c.testFiles) || c.testFiles.filter((f) => typeof f === "string" && f.trim()).length === 0) {
       out("no tests came with the fix");
       continue;
@@ -51,6 +54,7 @@ export function makeJobs(candidates, check, opts = {}) {
     let r;
     try { r = check(c); } catch { r = null; }
     if (r === true) { out("tests already pass on the old code"); continue; }
+    if (r === "broken") { out("its tests don't pass on the fix either, so they prove nothing here"); continue; }
     if (r !== false) { out("could not run the tests on the old code"); continue; }
     seen.add(id);
     jobs.push({
@@ -90,23 +94,40 @@ function git(args, cwd) {
   return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
 }
 
-/** Run the new tests on the old code in a throwaway worktree. Runs only a command from our own job file. */
+/**
+ * Runs the new tests on the old code and then on the fix, each in its own folder outside the repo. Both are needed: without
+ * installed packages every test "fails on the old code", and that says nothing. Runs only a command from our own job file.
+ */
 export function checkOnOldCode(repo) {
   return (c) => {
-    const dir = join(repo, ".bake-off-tmp", `chk-${cleanId(String(c.number))}`);
-    try {
-      git(["worktree", "add", "--detach", dir, c.baseCommit], repo);
-      if (c.mergeCommit) git(["checkout", c.mergeCommit, "--", ...c.testFiles], dir);
+    const home = mkdtempSync(join(tmpdir(), "bake-off-")), dirs = [];
+    const run = (name, commit, tests) => {
+      const dir = join(home, name);
+      dirs.push(dir);
+      git(["worktree", "add", "--detach", dir, commit], repo);
+      if (tests) git(["checkout", c.mergeCommit.trim(), "--", ...c.testFiles], dir);
+      const deps = join(repo, "node_modules");
+      if (existsSync(deps) && !existsSync(join(dir, "node_modules"))) symlinkSync(deps, join(dir, "node_modules"));
+      const env = { ...process.env, CI: "1" };
+      delete env.NODE_TEST_CONTEXT;
       try {
-        execFileSync("sh", ["-c", c.checkCommand], { cwd: dir, stdio: "ignore", timeout: FIXED.timeLimitMs });
+        execFileSync("sh", ["-c", c.checkCommand], { cwd: dir, env, stdio: "ignore", timeout: FIXED.timeLimitMs });
         return true;
       } catch (e) {
-        return e && e.killed ? null : e && typeof e.status === "number" ? false : null;
+        return typeof e?.status === "number" && e.status !== 127 && e.status !== 126 ? false : null;
       }
+    };
+    try {
+      const old = run("old", c.baseCommit.trim(), true);
+      if (old !== false) return old;
+      const fixed = run("fix", c.mergeCommit.trim(), false);
+      return fixed === true ? false : fixed === false ? "broken" : null;
     } catch {
       return null;
     } finally {
-      try { git(["worktree", "remove", "--force", dir], repo); } catch { /* already gone */ }
+      for (const d of dirs) try { git(["worktree", "remove", "--force", d], repo); } catch { /* removed below */ }
+      rmSync(home, { recursive: true, force: true });
+      try { git(["worktree", "prune"], repo); } catch { /* nothing left */ }
     }
   };
 }
@@ -117,6 +138,11 @@ function main() {
   const val = (f) => { const i = argv.indexOf(f); return i >= 0 ? argv[i + 1] : undefined; };
   const input = val("--from");
   const outDir = val("--out");
+  if (outDir && existsSync(join(outDir, "config.json"))) {
+    console.error(`${outDir} already holds a bake-off. Use a new folder: old results are never overwritten.`);
+    process.exitCode = 1;
+    return;
+  }
   if (!input) {
     console.error("usage: node scripts/bake-off-jobs.mjs --from <merged-prs.json> [--out <folder>] [--dry-run]");
     process.exitCode = 1;
