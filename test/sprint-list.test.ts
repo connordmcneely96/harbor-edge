@@ -9,7 +9,7 @@ import { approvedLine, buildsByRunway, mergesByWeek, parseSprintList, pullsByRun
 // @ts-expect-error plain JS module
 import { pickSprints, stateOf, tallyOf } from "../harbor-app/sprints.js";
 // @ts-expect-error plain JS module
-import { percent } from "../harbor-app/progress.js";
+import { percent, started } from "../harbor-app/progress.js";
 
 const sp = (id: string, o: object = {}) => ({ id, title: "Sprint " + id, group: "harbor", section: "K", status: "todo", ...o });
 const LIST = { asOf: "2026-12-28", groups: [["harbor", "Harbor MVP"], ["master", "Master plan"]], sprints: [sp("264", { todo: ["One read-only call"] }), sp("268", { atlas: 1 }), sp("29p", { status: "done" }), sp("P9", { group: "master", section: "Phase 2", status: "skip" })] };
@@ -184,6 +184,25 @@ describe("the map follows GitHub (294)", () => {
     assert.equal(at("built", [pr("fix, part 2 (runway 268)")]), "built", "never backwards");
     assert.equal(at("todo", [pr("x (runway 268)")], { seenAt: undefined }), "todo");
     assert.equal(at("skip", [pr("x (runway 268)", { state: "open", merged_at: null })]), "skip");
+  });
+  test("the last part finishes a sprint; part 1 alone, a slice, and part 2 of 3 do not (30 Dec: 30 merges, the bar stood still)", () => {
+    const one = pr("a (runway 268, part 1)"), two = pr("b (runway 268, part 2)");
+    assert.equal(at("todo", [one, two]), "built");
+    assert.equal(at("part", [two]), "built", "part 1 was merged before the plan's last check");
+    assert.equal(at("todo", [one]), "part");
+    assert.equal(at("part", [pr("Catalog, first slice (runway 268)")]), "part");
+    assert.equal(at("todo", [one, pr("b (runway 268, part 2 of 3)")]), "part");
+    assert.equal(at("todo", [pr("a (runway 268, part 1 of 3)"), two]), "part", "three were promised");
+    assert.equal(at("todo", [one, pr("b (runway 268, part 2)", { merged_at: null })]), "part", "part 2 was closed, not merged");
+  });
+  test("one pull request for several sprints: a part belongs to its own group, an issue number is not a sprint", () => {
+    const got = pullsByRunway("o/r", [pr("Outbox (runway 39, part 1; 92, 101)"), pr("Charter check, part 1 (runway 87, #348)"), pr("Who checks (runway 66 and 74, part 1)")]);
+    assert.deepEqual(Object.fromEntries(Object.entries(got).map(([k, v]) => [k, v[0]!.part])), { 39: true, 66: true, 74: true, 87: true, 92: false, 101: false });
+  });
+  test("the headline says what has started, not only what is built", () => {
+    assert.equal(started({ doing: 42, total: 280 }), "built, 15% in progress");
+    assert.equal(started({ doing: 0, total: 280 }), "built");
+    assert.equal(started(null), "built");
   });
   test("open work shows; a person's word wins", () => {
     assert.equal(at("part", [pr("x (runway 268)", { state: "open", merged_at: null })]), "review");

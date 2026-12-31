@@ -26069,18 +26069,35 @@ export function parseSprintList(text: string): SprintList {
 
 type Issue = { number?: number; title?: string; html_url?: string; state?: string; state_reason?: string | null; created_at?: string; labels?: ({ name?: string } | string)[]; pull_request?: unknown };
 
+/**
+ * The sprints a title names, and which part of each: "(runway 268, part 1)", "(runway 39, part 1; 92, 101)", "(runway 66 and 74, part 1)".
+ * A ";" ends what a part belongs to. null = the whole sprint; 0 = a slice with no number. "part 1 of 3" says how many there are.
+ */
+export function namedIn(title: unknown): { id: string; part: number | null; of: number | null }[] {
+  const t = String(title ?? ""), m = t.match(/\(runway ([^)]*)\)/i);
+  if (!m) return [];
+  const partOf = (s: string) => { const p = s.match(/\bpart (\d+)(?: of (\d+))?/i); return p ? { part: Number(p[1]), of: p[2] ? Number(p[2]) : null } : /\bslice\b/i.test(s) ? { part: 0, of: null } : null; };
+  const inside = /\bpart \d|\bslice\b/i.test(m[1]!), whole = inside ? null : partOf(t.replace(m[0], ""));
+  const out = new Map<string, { id: string; part: number | null; of: number | null }>();
+  for (const g of m[1]!.split(";")) {
+    const p = partOf(g) ?? whole ?? { part: null, of: null };
+    for (const id of g.replace(/part \d+(?: of \d+)?/gi, "").replace(/#\d+/g, "").match(/\b\d+[a-z]?\b/g) ?? []) if (!out.has(id)) out.set(id, { id, ...p });
+  }
+  return [...out.values()];
+}
+
 /** Build issues by sprint number, read from titles such as "Loop limit (runway 268, part 1)" or "(runway 67, 88)". */
 export function buildsByRunway(issues: unknown): Record<string, SprintBuild[]> {
   const out: Record<string, SprintBuild[]> = {};
   for (const i of (Array.isArray(issues) ? issues : []) as Issue[]) {
     if (!i || typeof i.number !== "number" || i.pull_request) continue;
-    const m = String(i.title ?? "").match(/\(runway ([^)]*)\)/i);
-    if (!m) continue;
+    const named = namedIn(i.title);
+    if (!named.length) continue;
     const labels = (i.labels ?? []).map((l) => (typeof l === "string" ? l : l?.name ?? ""));
     const state: SprintBuild["state"] = i.state === "closed" ? (i.state_reason === "completed" ? "merged" : "closed")
       : labels.includes("building") ? "building" : labels.includes("ready") ? "ready" : "waiting";
     // "268, part 1" is one sprint; "67, 88" is two.
-    for (const n of new Set(m[1]!.replace(/part \d+/gi, "").match(/\b\d+[a-z]?\b/g) ?? [])) (out[n] ??= []).push({ number: i.number, url: String(i.html_url ?? ""), state, at: String(i.created_at ?? "") });
+    for (const { id: n } of named) (out[n] ??= []).push({ number: i.number, url: String(i.html_url ?? ""), state, at: String(i.created_at ?? "") });
   }
   for (const list of Object.values(out)) list.sort((a, b) => b.number - a.number);
   return out;
@@ -26112,7 +26129,7 @@ export function approvedLine(approved: Record<string, SprintApproval>): string {
 
 /** Where a sprint stands. done = a person saw it work. built = merged, not yet seen working. left = nothing merged. */
 export type SprintState = "done" | "built" | "part" | "review" | "building" | "todo" | "hold" | "skip";
-export interface SprintPull { number: number; url: string; state: "open" | "merged"; at: string; part: boolean; repo: string }
+export interface SprintPull { number: number; url: string; state: "open" | "merged"; at: string; part: boolean; /** Part number; 0 = a slice with no number. */ n?: number; of?: number; repo: string }
 type Pull = { number?: number; title?: string; html_url?: string; state?: string; draft?: boolean; merged_at?: string | null; created_at?: string };
 
 /** Pull requests by sprint number, from titles such as "Loop limit (runway 268, part 1)". A closed, unmerged one says nothing. */
@@ -26120,18 +26137,19 @@ export function pullsByRunway(repo: string, pulls: unknown): Record<string, Spri
   const out: Record<string, SprintPull[]> = {};
   for (const p of (Array.isArray(pulls) ? pulls : []) as Pull[]) {
     if (!p || typeof p.number !== "number" || (p.state !== "open" && !p.merged_at)) continue;
-    const m = String(p.title ?? "").match(/\(runway ([^)]*)\)/i);
-    if (!m) continue;
-    const part = /\bpart \d|\bslice\b/i.test(String(p.title));
-    for (const n of new Set(m[1]!.replace(/part \d+/gi, "").match(/\b\d+[a-z]?\b/g) ?? []))
-      (out[n] ??= []).push({ number: p.number, url: String(p.html_url ?? ""), state: p.merged_at ? "merged" : "open", at: String(p.merged_at ?? p.created_at ?? ""), part, repo });
+    for (const { id, part, of } of namedIn(p.title))
+      (out[id] ??= []).push({ number: p.number, url: String(p.html_url ?? ""), state: p.merged_at ? "merged" : "open", at: String(p.merged_at ?? p.created_at ?? ""), part: part !== null, ...(part !== null ? { n: part } : {}), ...(of !== null ? { of } : {}), repo });
   }
   return out;
 }
 
+/** Whether this merge is the last one the sprint needs. `most` is the largest "of N" any of its titles gives. */
+const finishes = (p: SprintPull, most: number): boolean => !p.part || ((p.n ?? 0) >= 2 && (p.n ?? 0) >= most) || (p.n === 1 && most === 1 && p.of === 1);
+
 /**
  * The state now: a person's own "I saw it work" first, then what GitHub shows, then the plan. A merge counts only when it is
  * newer than the plan's last check (`seenAt`), and never makes a sprint "done": only a person does that.
+ * Parts: part 1 alone is "part". Part 2 or later is the last one, so the sprint is built, unless a title says "part 2 of 3".
  */
 export function stateNow(s: SprintEntry, now: { seenAt?: string; builds?: SprintBuild[]; pulls?: SprintPull[]; confirmed?: boolean }): SprintState {
   const plan = s.status as SprintState;
@@ -26141,7 +26159,7 @@ export function stateNow(s: SprintEntry, now: { seenAt?: string; builds?: Sprint
   if ((now.builds ?? []).some((b) => b.state === "building" || b.state === "ready")) return "building";
   const since = Date.parse(now.seenAt ?? "");
   const merged = Number.isFinite(since) ? (now.pulls ?? []).filter((p) => p.state === "merged" && Date.parse(p.at) > since) : [];
-  if (merged.length && plan !== "built") return merged.every((p) => p.part) ? "part" : "built";
+  if (merged.length && plan !== "built") return merged.some((p) => finishes(p, Math.max(...(now.pulls ?? []).map((x) => x.of ?? 0)))) ? "built" : "part";
   return plan;
 }
 
