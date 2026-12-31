@@ -66,11 +66,13 @@ import { drain, enqueue, enqueueMerge, ensureInbox, openCount, prune, step, time
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
 import { usageWeek } from "./usage-week";
 import { addRecord as addHookRecord, hookLine, type HookRecord } from "./tool-hook";
-import { agentOfPull, attemptsFor, closedIssues, creditAttempt, engineOfIssues, ensureAttempts, handoffRecord, recordAttempt } from "./attempts";
+import { agentOfPull, attemptsFor, closedIssues, creditAttempt, engineOfIssues, ensureAttempts, handoffRecord, privateTask, recordAttempt } from "./attempts";
+import { agentTime, agentTimeLine, agentTimeText } from "./usage-tips";
 import { declineProposal, monthlyNote, ruleStep, rulesReply, type AgentsRead } from "./rule-from-mistake";
 import { ASK_TEXT, claimAsk, closingReason, ensureMisses, fillMiss, missIssueText, missText, missesLine, missesList, pickReason, recordMiss } from "./misses";
 import { HANDOFF_RULE, HANDOFF_RULES_VERSION, hearHandoff, readLine } from "./handoff-line";
 import { askBlocked, askRate, hearAskReply, sendDue, type AskPorts, type Source as AskSource } from "./ask-batch"; // runway 156
+import { answerWhere, hearClaim, readoutItems, readout as deliveryReadout, sameCommit as sameHead, type ClaimIO, type DeliveryAsk, type PullFacts } from "./delivery-words"; // runway 148, part 2
 import { NOTE_RULE, hearNote, hearReview, progressFor } from "./progress-note";
 import { clearSilence, closeFlag, closeNoRecord, closeSilence, ensureFlags, flagsLine, KIND_WORDS, fromTeam, hasRecord, isRecordComment, mayCloseFlag, openFlags, parseCloseCommand, raiseFlag, raiseSilence } from "./task-flags";
 import { dispatcherFingerprint, failedBuilds, savedStarts, watcher } from "./wake-on-change";
@@ -89,6 +91,7 @@ import { BudgetError, ROUTER_VERSION, assertDataRule, dataRulesLine, extractJson
 import { alertChannels, alertsLine, notify, telegramChats, telegramDiagnose, type Alert } from "./notify";
 import { newVapid, pushText, sendPush, type PushSub, type VapidKeys } from "./push";
 import { checksWord, layOut, type PullFile } from "./review";
+import { needsOf } from "./verdict-line"; // runway 153, part 2
 import { BREAKER_KEY, SPRINTS, alertFor, ask as breakerAskOne, breakerStatusLine, guarded, loadBreakers, modelName, report as breakerReportOne, retryAt, saveBreakers, type Verdict } from "./breaker-use";
 import type { Breakers } from "./breaker";
 import { promptHasNote, reuseKey, sqlReuseStore, withReuse, type ReuseStore } from "./answer-reuse";
@@ -105,6 +108,7 @@ import { grokbotFeedRoute } from "./fetch-grokbot-templates";
 import { nemotronRoutingRoute } from "./nemo-nemotron-routing";
 import { orbitRoute } from "./orbit-mcp";
 import { appSend, orbitMcpUrl, type AppsEnv } from "./apps";
+import { dueRetries, fetchFault, markRetried, nextRetryAt, pageFault, reasonsLine, recordReason, sortError, type ErrorFacts } from "./link-errors";
 import { factsBlock, githubFacts, githubTarget, pageFacts, type SourceFacts } from "./source-facts";
 import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId, randomToken, refreshTokens, sprintItem, sprintsBase, trackerId, type SprintStatus, type SprintsTokens } from "./sprints";
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
@@ -114,9 +118,11 @@ import { askItems, bridgeView, cardItems, collect, holdItems, merge as mergeQueu
 import { HOLD_BUTTONS, decideByVote, gateOutside, getHold, listHolds, heldNotice, holdStatusLine, noAdmins } from "./hold";
 import { heldLineToday, heldMailLine, mailRef, markRead as markMailRead, pendingCards, processMail, rulesFrom as mailRules, type Mail } from "./mail-gate";
 import { saveAndCheck, sameMeaning, sayResult } from "./read-back";
+import { changeMap, readMap, sprintHistory, type Kv, type SprintMap } from "./state-writes"; // runway 165, part 2
 import { dropOne, ensureResends, keep, keepFailed, listSetAside, noticeTick, sendOne, tick as resendTick, tryAgain, watchSend, type Place, type Seen } from "./dead-letter";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet, ROUNDUP_HOUR, roundup } from "./later";
 import { costsOf, qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
+import { watchHook, writeWatchLine, watchWrite } from "./write-gate";
 import { KEY_FIX, ensureOutbox, keyRefused, logWrite, once, outboxLine, outcomeOf, unsettled } from "./outbox";
 import { claimLine, forJudging } from "./claims";
 import { cardLine, compact, scan, weekLine } from "./manual-work";
@@ -621,6 +627,7 @@ export class IntakeBrain extends DurableObject<Env> {
   /** Per run: the threads that saved links, and which links couldn't be read. */
   private captureReports: { spaceId: string; rootId: string; ids: string[] }[] = [];
   private unreadableIds: string[] = [];
+  private faults = new Map<string, ErrorFacts>(); // runway 183: what the reader saw of a page, by candidate id
   private promoting = new Set<string>();
   private cache = new Map<string, { at: number; value: unknown }>();
   private plan: Plan | null = null;
@@ -696,6 +703,7 @@ export class IntakeBrain extends DurableObject<Env> {
   }
 
   async alarm(): Promise<void> {
+    await this.linkRetries().catch((err) => console.error(JSON.stringify({ msg: "link retries failed", error: String(err).slice(0, 200) })));
     await this.drainInbox().catch((err) => console.error(JSON.stringify({ msg: "inbox drain failed", error: String(err).slice(0, 200) })));
     const queued = (await this.ctx.storage.get<string[]>("jobs")) ?? ["daily"];
     await this.ctx.storage.put("jobs", []);
@@ -1391,7 +1399,9 @@ export class IntakeBrain extends DurableObject<Env> {
       // An error page or a file (video, image, PDF) is not the item's content: leave it thin so no card is made.
       const type = (res.headers.get("content-type") ?? "").toLowerCase();
       if (!res.ok || (type && !/text\/|html|xml|json/.test(type))) {
-        await res.body?.cancel().catch(() => {});
+        const peek = res.ok ? "" : await res.text().then((t) => t.slice(0, 3000)).catch(() => "");
+        if (res.ok) await res.body?.cancel().catch(() => {});
+        this.seen(link, pageFault(res, esc(peek.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1]?.trim() ?? ""), esc(peek.replace(/<(script|style)[\s\S]*?<\/\1>/gi, " ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " "))));
         return none;
       }
       const html = (await res.text()).slice(0, 400_000);
@@ -1399,8 +1409,10 @@ export class IntakeBrain extends DurableObject<Env> {
       const text = esc(html.replace(/<(script|style|noscript|svg)[\s\S]*?<\/\1>/gi, " ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ")).slice(0, 20_000);
       // Comments never reach the model or the card; an order hidden in one is still worth a warning.
       const hidden = plantedOrders((html.match(/<!--[\s\S]*?(?:-->|$)/g) ?? []).join("\n")).planted;
+      this.seen(link, pageFault(res, title, text));
       return { title, text, ...(hidden ? { hidden: true as const } : {}) };
-    } catch {
+    } catch (err) {
+      this.seen(link, fetchFault(err));
       return none;
     }
   }
@@ -1438,13 +1450,16 @@ export class IntakeBrain extends DurableObject<Env> {
   /** One line per unreadable link, where its card would have gone (private ones back to their space). */
   private async tellUnreadable(items: Candidate[]): Promise<void> {
     const bySpace = new Map<string, Candidate[]>();
+    const why = this.unreadableWhy(items);
+    await this.armRetry().catch(() => {});
     for (const c of items) {
+      if (why.get(c.id) === null) continue; // a retry is waiting and said so already
       const sp = c.privateSpace ?? (await this.digestSpace());
       bySpace.set(sp, [...(bySpace.get(sp) ?? []), c]);
     }
     for (const [sp, list] of bySpace) {
       await this.harbor("POST", `/v1/spaces/${sp}/messages`, {
-        body: `📭 I couldn't read ${list.length === 1 ? "this link" : `${list.length} links`}, so no card was made:\n${list.map((c) => `- ${c.url}`).join("\n")}\n\nSave it again with one sentence about what it is (🔖 then reply \`@LLD Agent save this — <what it's about>\`), or paste the text.`,
+        body: `📭 I couldn't read ${list.length === 1 ? "this link" : `${list.length} links`}, so no card was made:\n${list.map((c) => `- ${c.url}${why.get(c.id) ? ` — ${why.get(c.id)}` : ""}`).join("\n")}\n\nSave it again with one sentence about what it is (🔖 then reply \`@LLD Agent save this — <what it's about>\`), or paste the text.`,
         actingMode: "direct",
       });
     }
@@ -2408,6 +2423,7 @@ export class IntakeBrain extends DurableObject<Env> {
       await this.noteAgentSpoke(reply); // runway 135 part 2: never throws
       await this.hearAskReply(reply); // runway 156: "1b 2a" in a question message's thread; never throws
       await this.hearProgress(reply); // runway 205 part 2: same
+      await this.delivery({ kind: "hear", reply }).catch(() => {}); // runway 148 part 2: same, never throws
       const key = `tape:${reply.messageId}`;
       const held = this as unknown as { tapeHeld?: Set<string> };
       held.tapeHeld ??= new Set<string>();
@@ -3284,10 +3300,10 @@ export class IntakeBrain extends DurableObject<Env> {
     return out;
   }
   private async doneRule(): Promise<DoneRule> { return (await this.ctx.storage.get("sprints:rule")) === "person" ? "person" : "live"; }
-  private async brokenSprints(): Promise<Record<string, SprintApproval>> { return (await this.ctx.storage.get<Record<string, SprintApproval>>("sprints:broken")) ?? {}; }
+  private async brokenSprints(): Promise<Record<string, SprintApproval>> { return this.sprintMap("broken"); }
 
   private async confirmedSprints(): Promise<Record<string, SprintApproval>> {
-    return (await this.ctx.storage.get<Record<string, SprintApproval>>("sprints:confirmed")) ?? {};
+    return this.sprintMap("confirmed");
   }
 
   private async sprintStates(): Promise<{ states: Record<string, SprintState>; src: SprintSource; confirmed: Record<string, SprintApproval>; broken: Record<string, SprintApproval>; rule: DoneRule }> {
@@ -3320,7 +3336,7 @@ export class IntakeBrain extends DurableObject<Env> {
       // Sunday evening in Texas is already Monday, a new week, in UTC: the spend is the week that just ended.
       const s = this.ctx.storage.sql.exec("SELECT COALESCE(SUM(usd), 0) AS usd, COALESCE(SUM(calls), 0) AS calls FROM spend WHERE week = ?", isoWeek(new Date(Date.now() - 86_400_000))).toArray()[0], spent = { usd: Number(s?.usd ?? 0), calls: Number(s?.calls ?? 0) };
       const rm = await this.rulesMonth(); // runway 127: once a month, the rules nobody needs
-      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: weekMessage(this.quality(rows, 7), this.quality(rows, 7, 7), spent) + (await this.manualWeek()) + this.watchWeek() + this.freeWeek() + rm.text, actingMode: "direct" }).catch((err) => this.maybeSaid(key, week, err));
+      await this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: weekMessage(this.quality(rows, 7), this.quality(rows, 7, 7), spent) + (await this.manualWeek()) + this.watchWeek() + this.freeWeek() + rm.text + "\n" + (await this.agentTimeWeek(Date.now(), true)), actingMode: "direct" }).catch((err) => this.maybeSaid(key, week, err));
       await this.ctx.storage.put(key, week);
       await rm.done();
       log.push("weekly: posted the week in numbers");
@@ -3354,11 +3370,12 @@ export class IntakeBrain extends DurableObject<Env> {
   }
 
   private async approvedSprints(): Promise<Record<string, SprintApproval>> {
-    return (await this.ctx.storage.get<Record<string, SprintApproval>>("sprints:approved")) ?? {};
+    return this.sprintMap("approved");
   }
 
   private async approvedSprintsLine(): Promise<string> {
-    const all = await this.approvedSprints(), seen = await this.confirmedSprints();
+    let all: Record<string, SprintApproval>, seen: Record<string, SprintApproval>;
+    try { all = await this.approvedSprints(); seen = await this.confirmedSprints(); } catch { return "Sprint approvals: could not be read. That is not the same as none."; } // the status line still goes out
     if (!Object.keys(all).length && !Object.keys(seen).length) return approvedLine({});
     const src = await this.sprintSource().catch(() => null);
     return [approvedLine(stillWaiting(all, src?.builds ?? null)), confirmedLine(seen, src?.list ?? null)].filter(Boolean).join("\n");
@@ -3391,9 +3408,9 @@ export class IntakeBrain extends DurableObject<Env> {
     if (s.status === "done") return { status: 409, ok: false, text: "The plan itself says this one is done. Tell Claude what is wrong." };
     if (states[id] !== "done") return { status: 409, ok: false, text: "It isn't marked done." };
     broken[id] = { by: name || "someone", at: new Date().toISOString(), title: s.title.slice(0, 160) };
-    const no = sayResult(await saveAndCheck(() => this.ctx.storage.put("sprints:broken", broken), () => this.ctx.storage.get("sprints:broken"), (f) => sameMeaning(f, broken)), "that");
+    const no = sayResult(await changeMap(this.ctx.storage as unknown as Kv, "broken", () => ({ set: { [id]: { ...broken[id]! } } }), name || "someone", "it doesn't work"), "that");
     if (no) return no;
-    if (confirmed[id]) { delete confirmed[id]; await this.ctx.storage.put("sprints:confirmed", confirmed); }
+    if (confirmed[id]) await changeMap(this.ctx.storage as unknown as Kv, "confirmed", (d) => (Object.hasOwn(d, id) ? { remove: [id] } : null), name || "someone", "it doesn't work"); // broken wins in settle() if this one is refused
     return { status: 200, ok: true, text: "Noted. It counts as built, not done, until a fix is live." };
   }
 
@@ -3410,11 +3427,10 @@ export class IntakeBrain extends DurableObject<Env> {
       confirmed[id] = { by: name || "someone", at: new Date().toISOString(), title: s.title.slice(0, 160) };
     } else {
       if (!confirmed[id]) return { status: 409, ok: false, text: "The plan itself says this one is done." };
-      delete confirmed[id];
     }
-    const no = sayResult(await saveAndCheck(() => this.ctx.storage.put("sprints:confirmed", confirmed), () => this.ctx.storage.get("sprints:confirmed"), (f) => sameMeaning(f, confirmed)), "that sprint's done mark");
+    const no = sayResult(await changeMap(this.ctx.storage as unknown as Kv, "confirmed", (d) => (seen ? { set: { [id]: { ...confirmed[id]! } } } : Object.hasOwn(d, id) ? { remove: [id] } : null), name || "someone", seen ? "I saw it work" : "taken back"), "that sprint's done mark");
     if (no) return no;
-    if (seen && broken[id]) { delete broken[id]; await this.ctx.storage.put("sprints:broken", broken); }
+    if (seen && broken[id]) await changeMap(this.ctx.storage as unknown as Kv, "broken", (d) => (Object.hasOwn(d, id) ? { remove: [id] } : null), name || "someone", "I saw it work");
     return { status: 200, ok: true, text: seen ? "Marked done." : "Taken back. It shows as built again." };
   }
 
@@ -3427,8 +3443,7 @@ export class IntakeBrain extends DurableObject<Env> {
     if (!s) return { status: 404, ok: false, text: "That sprint isn't in the list any more. Reload the page." };
     const all = await this.approvedSprints();
     if (action === "undo") {
-      delete all[id];
-      const no = sayResult(await saveAndCheck(() => this.ctx.storage.put("sprints:approved", all), () => this.ctx.storage.get("sprints:approved"), (f) => sameMeaning(f, all)), "taking that approval back");
+      const no = sayResult(await changeMap(this.ctx.storage as unknown as Kv, "approved", (d) => (Object.hasOwn(d, id) ? { remove: [id] } : null), name || "someone", "approval taken back"), "taking that approval back");
       if (no) return no;
       return { status: 200, ok: true, text: "Taken back. It isn't approved now." };
     }
@@ -3436,9 +3451,8 @@ export class IntakeBrain extends DurableObject<Env> {
     const no = whyNotApprovable({ ...s, status: (await this.sprintStates()).states[id] ?? s.status }, builds?.[id]);
     if (no) return { status: 409, ok: false, text: no };
     const approval = { by: name || "someone", at: new Date().toISOString(), title: s.title.slice(0, 160) };
-    const fresh = await this.approvedSprints(); // read again just before the write: another person's approval during the checks above is kept
-    fresh[id] = approval;
-    const no2 = sayResult(await saveAndCheck(() => this.ctx.storage.put("sprints:approved", fresh), () => this.ctx.storage.get("sprints:approved"), (f) => sameMeaning(f, fresh)), "that approval");
+    // Only this sprint's field is written, inside one step that checks the version: another person's approval at the same moment is kept.
+    const no2 = sayResult(await changeMap(this.ctx.storage as unknown as Kv, "approved", () => ({ set: { [id]: { ...approval } } }), name || "someone", "approved"), "that approval");
     if (no2) return no2;
     return { status: 200, ok: true, text: "Approved.", approval };
   }
@@ -3452,6 +3466,7 @@ export class IntakeBrain extends DurableObject<Env> {
       this.standup().replace(/^\n?/, ""),
       flagsLine(openFlags(this.ctx.storage.sql)),
       missesLine(this.ctx.storage.sql),
+      reasonsLine(this.ctx.storage.sql, Date.now()), // runway 183
       holdStatusLine(this.ctx.storage.sql, this.holdAdmins()), // runway 112
       askLine(this.ctx.storage.sql, Date.now()), // runway 21, part 2
       `Cards waiting for ✅: ${n("posted")} · specs waiting for approval: ${n("spec")} · queued for a lane: ${n("queued")}. Lane limit ${this.maxOpenPerLane()}, daily intake cap ${this.dailyCap()}.`,
@@ -3459,6 +3474,7 @@ export class IntakeBrain extends DurableObject<Env> {
       await this.backupLine(),
       waitingLine([...(await this.ctx.storage.list<{ kind: WaitKind; detail?: string; item: string }>({ prefix: "admit:" })).entries()].filter(([k, w]) => k.startsWith("admit:") && typeof w?.item === "string" && this.ctx.storage.sql.exec("SELECT 1 FROM items WHERE id = ? AND status = 'queued'", w.item).toArray().length).map(([, w]) => w)),
       outboxLine(this.ctx.storage.sql),
+      writeWatchLine(this.ctx.storage.sql), // 187
       followupsApi.followupLine(this.ctx.storage.sql),
       alertsLine(this.env),
       dataRulesLine(this.env),
@@ -3878,11 +3894,26 @@ export class IntakeBrain extends DurableObject<Env> {
       state: p.merged ? "merged" : p.state === "closed" ? "closed" : p.draft ? "draft" : "open", conflicts: p.mergeable === false && !p.merged,
       add: p.additions, del: p.deletions, files: p.changed_files, more: Math.max(0, p.changed_files - files.length), secret,
       checks: { word: checks ? checksWord(runs) : "unknown", runs: runs.map((r) => ({ name: r.name, state: r.status !== "completed" ? "running" : r.conclusion, url: r.html_url })) },
-      chapters: layOut(files, { secret }), first: lookFirst(files), sha: p.head.sha,
+      chapters: layOut(files, { secret }), first: lookFirst(files), needs: needsOf(files, Math.max(0, p.changed_files - files.length)), sha: p.head.sha,
       // Notes go to the builder on this pull request's own branch, so it must be open and come from this repo.
       fix: { open: p.state === "open" && p.head.repo?.full_name?.toLowerCase() === repo.toLowerCase(), ...this.lastFix(repo, pr, p.head.sha) },
       ...(mayMerge(this.env.MERGE_MEMBERS, memberId) && p.state === "open" ? { merge: { sha: p.head.sha, block: mergeBlock(repo, p as unknown as MergePull, files, checks ? runs : null) } } : {}),
     };
+  }
+
+  /** Runway 153, part 2: must a person look at this pull request? Words for chat; never throws. */
+  async mustLook(pr: number, named?: string): Promise<string> {
+    try {
+      // The same number exists in more than one repo, so it is never guessed.
+      const seen = [...new Set(this.ctx.storage.sql.exec("SELECT repo FROM pulls WHERE pr = ?", pr).toArray().map((r) => String(r.repo)))].filter((r) => this.buildRepos().includes(r));
+      const repo = named ? this.matchRepo(named) : seen.length === 1 ? seen[0]! : null;
+      if (!repo) return named ? "Harbor only reads pull requests in its own build repos. `@LLD Agent repos` lists them." : `#${pr} is in more than one repo, or none I know. Say which: \`must I look at harbor-edge#${pr}\`.`;
+      const files = (await this.gh("GET", `/repos/${repo}/pulls/${pr}/files?per_page=100`)) as PullFile[];
+      const p = (await this.gh("GET", `/repos/${repo}/pulls/${pr}`)) as { changed_files?: number; base?: { repo?: { private?: boolean } } };
+      if (p.base?.repo?.private !== false) return `#${pr} is in a private repo, so its file names stay out of the thread. Open it in Harbor.`;
+      const n = needsOf(files, typeof p.changed_files === "number" ? Math.max(0, p.changed_files - files.length) : 0);
+      return n ? `#${pr}: ${n.line}. It blocks nothing; a person still merges.` : `I could not check #${pr}. Look on GitHub.`;
+    } catch { return `I could not read #${pr}, so I can't say. Look on GitHub.`; }
   }
 
   /** The last notes sent on a pull request, and whether a newer commit has come since. */
@@ -4241,6 +4272,7 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /** A verified GitHub webhook (worker.ts checks the signature). Posts status back into the card's thread. */
   async onGitHub(event: string, delivery: string, payload: Record<string, any>): Promise<string> {
+    watchHook(this.ctx.storage.sql, { signature: "ok" }); // 187: worker.ts checked the signature before this call
     if (!this.env.AGENT_KEY || !this.env.AGENT_ORG) return "agent not configured";
     if (delivery) {
       if (this.ctx.storage.sql.exec("SELECT 1 FROM deliveries WHERE id = ?", delivery).toArray().length) return "duplicate";
@@ -6290,6 +6322,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
 
   private async gh(method: string, path: string, body?: unknown): Promise<unknown> {
     if (method === "GET") return this.ghCall(method, path, body);
+    watchWrite(this.ctx.storage.sql, method, path, body); // 187: watch only, never throws, never waits
     try { const r = await this.ghCall(method, path, body); logWrite(this.ctx.storage.sql, method, path, "confirmed"); return r; }
     catch (err) { logWrite(this.ctx.storage.sql, method, path, outcomeOf(err)); throw err; }
   }
@@ -6629,6 +6662,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   /** Runway 25, part 2: sort one email (src/mail-gate.ts holds the rules). Throws only when the store is down; the route answers 503. */
   async acceptMail(mail: Mail): Promise<{ outcome: string }> {
     const sql = this.ctx.storage.sql, now = Date.now();
+    watchHook(sql, { signature: "ok" }, now); // 187: mail-gate checked the signature before this call
     const ref = await mailRef(mail.id);
     const r = processMail(sql, ref, mail, mailRules(this.env), now);
     // Nothing below may undo or fail the answer: the mail is already recorded.
@@ -6860,6 +6894,129 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   /** Runway 56: `links for <sprint>`. Three answers: found, none, not loaded; a failed read says so. */
   atlasLinksReply(sprint: string): string {
     return renderLinks(sprint, atlasLinks(this.ctx.storage.sql, sprint));
+  }
+  /** Runway 148, part 2 (rules in src/delivery-words.ts): hear an agent's claim, or answer `where is #N` / `readout`. Never throws. */
+  async delivery(op: { kind: "hear"; reply: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string } } | { kind: "ask"; ask: DeliveryAsk; spaceId: string }): Promise<string> {
+    const sql = this.ctx.storage.sql, asking = op.kind === "ask", send = "POST"; // GETs go through ghCall: reads only
+    try {
+      if (op.kind === "ask" && op.ask.kind === "readout") {
+        const priv = await this.isPrivateSpace(op.spaceId).catch(() => true), now = Date.now();
+        const rows = sql.exec("SELECT p.repo, p.pr, p.url, p.state, p.checks, p.head, p.updated_at, i.title, i.origin_space FROM pulls p LEFT JOIN items i ON i.id = p.item_id ORDER BY p.updated_at DESC LIMIT 20").toArray()
+          .filter((r) => !r.origin_space || (priv && r.origin_space === op.spaceId)) // another Space's private card never shows here
+          .map((r) => ({ repo: String(r.repo), pr: Number(r.pr), url: String(r.url ?? ""), state: String(r.state), checks: String(r.checks ?? ""), head: String(r.head ?? ""), updatedAt: Number(r.updated_at) || 0, title: r.title ? String(r.title) : null, private: !!r.origin_space }));
+        const items = readoutItems(rows, now);
+        return items ? deliveryReadout(items) : "Could not read today's list.";
+      }
+      const repos = this.buildRepos();
+      const named = (name: string) => { const n = name.toLowerCase(), hit = repos.filter((r) => r.toLowerCase() === n || r.split("/")[1]!.toLowerCase() === n); return hit.length === 1 ? hit[0]! : null; };
+      const io: ClaimIO = {
+        now: () => Date.now(), sql,
+        isMe: async (id) => id === (await this.me()),
+        isAgent: async (id) => { const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; kind?: string; ownerId?: string; agentKind?: string }[] }; const a = members.find((m) => m.id === id); return !!a && (a.kind === "agent" || !!a.ownerId || !!a.agentKind); },
+        isPrivate: (id) => this.isPrivateSpace(id),
+        repoOf: async (ref) => {
+          if (ref.repo) return named(ref.repo);
+          const seen = [...new Set(sql.exec("SELECT repo FROM pulls WHERE pr = ?", ref.number).toArray().map((r) => String(r.repo)))].filter((r) => repos.includes(r));
+          return seen.length === 1 ? seen[0]! : !seen.length && asking ? this.repo() : null; // a bare #N in an agent's message is never guessed
+        },
+        facts: async (repo, n): Promise<PullFacts | "not found" | null> => {
+          let p: { state?: string; merged?: boolean; merged_at?: string | null; html_url?: string; head?: { sha?: string }; base?: { repo?: { private?: boolean } } };
+          try { p = (await this.ghCall("GET", `/repos/${repo}/pulls/${n}`)) as typeof p; } catch (e) { return String(e).includes("→ 404") ? "not found" : null; }
+          const head = String(p.head?.sha ?? ""), merged = !!p.merged || !!p.merged_at, state = merged ? "merged" : p.state === "open" ? "open" : "closed";
+          if (!head || typeof p.html_url !== "string") return null;
+          let checks: PullFacts["checks"] = "unread";
+          if (state === "open") {
+            const [sha, done] = String(sql.exec("SELECT checks FROM pulls WHERE repo = ? AND pr = ?", repo, n).toArray()[0]?.checks ?? "").split(":");
+            if (done && sameHead(sha, head)) checks = done === "success" ? "green" : "failed";
+            else {
+              const runs = ((await this.ghCall("GET", `/repos/${repo}/commits/${head}/check-runs?per_page=100`).catch(() => null)) as { check_runs?: { status?: string; conclusion?: string | null }[] } | null)?.check_runs;
+              if (Array.isArray(runs)) checks = !runs.length ? "none" : runs.some((r) => r.status !== "completed") ? "running" : runs.every((r) => ["success", "neutral", "skipped"].includes(String(r.conclusion))) ? "green" : "failed";
+            }
+          }
+          const mergedAt = merged ? Date.parse(String(p.merged_at ?? "")) : NaN;
+          const live = merged ? ((await this.liveMerges().catch(() => ({}))) as Record<string, string>)[repo] : undefined, liveAt = Date.parse(String(live ?? ""));
+          return { repo, number: n, url: p.html_url, state, head, mergedAt: Number.isFinite(mergedAt) ? mergedAt : null, private: p.base?.repo?.private !== false, checks, liveAt: Number.isFinite(liveAt) ? liveAt : null };
+        },
+        post: async (space, root, body) => void (await this.harbor(send, `/v1/spaces/${encodeURIComponent(space)}/messages`, { threadRoot: root, body, actingMode: "direct" })),
+      };
+      if (op.kind === "hear") return await hearClaim(io, op.reply);
+      return op.ask.kind === "where" ? await answerWhere(io, op.ask) : "Could not read that.";
+    } catch { return asking ? "Could not read that. That is not the same as nothing found." : "failed quietly"; }
+  }
+  /** Runway 183: keep what the reader saw of a link (the key is the candidate id). */
+  private seen(link: string, fault: ErrorFacts): void {
+    try { this.faults.set(`url:${normalizeUrl(link)}`, fault); } catch { /* no key, no record */ }
+  }
+  /** Runway 183: why each unreadable link failed. Id → sentence; null = say nothing; no entry = keep today's sentence. */
+  private unreadableWhy(items: Candidate[]): Map<string, string | null> {
+    const out = new Map<string, string | null>();
+    for (const c of items) {
+      const fault = this.faults.get(c.id);
+      if (!fault) continue;
+      try {
+        const now = Date.now();
+        const r = recordReason(this.ctx.storage.sql, { key: c.id, url: c.url, sorted: sortError({ ...fault, url: c.url }, now), now, private: !!c.privateSpace, spaceId: c.privateSpace, by: c.by, note: c.note });
+        out.set(c.id, r.line);
+      } catch { /* the old sentence stands */ }
+    }
+    return out;
+  }
+  /** Runway 183: wake for the earliest wait that is not over. */
+  private async armRetry(): Promise<void> {
+    const t = nextRetryAt(this.ctx.storage.sql);
+    if (t === null) return;
+    const at = Math.max(t, Date.now() + 1000);
+    const cur = await this.ctx.storage.getAlarm();
+    if (cur === null || cur > at) await this.ctx.storage.setAlarm(at);
+  }
+  /** Runway 183: links whose wait is over are saved again, once (the key is the link), and read by the next run. */
+  private async linkRetries(): Promise<void> {
+    const due = dueRetries(this.ctx.storage.sql, Date.now());
+    for (const d of due) {
+      this.ctx.storage.sql.exec(
+        "INSERT INTO captures (key, body, note, by, space_id, private, at, used) VALUES (?,?,?,?,?,?,?,0) ON CONFLICT(key) DO UPDATE SET used = 0, at = excluded.at",
+        `retry:${d.key}`, d.url, d.note, d.by, d.spaceId, d.private ? 1 : 0, Date.now(),
+      );
+      markRetried(this.ctx.storage.sql, d.key);
+    }
+    if (due.length) {
+      const jobs = new Set((await this.ctx.storage.get<string[]>("jobs")) ?? []);
+      jobs.add("daily");
+      await this.ctx.storage.put("jobs", [...jobs]);
+    }
+    await this.armRetry();
+  }
+  /** Runway 165, part 2: a sprint map as it is now. Throws when it can't be read: never an empty map in its place. */
+  private async sprintMap(m: SprintMap): Promise<Record<string, SprintApproval>> {
+    const r = await readMap(this.ctx.storage as unknown as Kv, m);
+    if (!r.ok) throw new Error(`sprints:${m} could not be read`);
+    return structuredClone(r.data) as unknown as Record<string, SprintApproval>;
+  }
+  /** `@LLD Agent history of <sprint>`: who changed it, when, old and new. Reads only; never throws. */
+  async sprintHistoryCommand(sprint: string): Promise<string> {
+    try { return await sprintHistory(this.ctx.storage as unknown as Kv, sprint); } catch { return "Could not read the sprint history. That is not the same as nothing found."; }
+  }
+  /** Runway 142, part 2: per agent, the last 7 days (runs, time, pull requests, failures). Counts only, private work left out; a read that fails says so. Never throws. */
+  async agentTimeWeek(now = Date.now(), short = false): Promise<string> {
+    try {
+      const sql = this.ctx.storage.sql;
+      let runs: { agent: string; id: string; start: number; end: number | null }[] | null = [], tries: { agent: string; at: number; outcome: string }[] | null = [];
+      try { // no work_log table yet = no run on record, which is not the same as a failed read
+        if (sql.exec("SELECT 1 AS n FROM sqlite_master WHERE type = 'table' AND name = 'work_log'").toArray().length) {
+          const by = new Map<string, { agent: string; id: string; start: number; end: number | null }>();
+          for (const r of sql.exec("SELECT task, agent, key, time FROM work_log WHERE key LIKE 'run:%' AND private = 0 AND time >= ?", now - 7 * 86_400_000).toArray()) {
+            const m = /^run:(\d+):(plan:\d+|result)$/.exec(String(r.key));
+            if (!m) continue;
+            const id = `${r.task}|${r.agent}|${m[1]}`, got = by.get(id) ?? { agent: String(r.agent), id, start: Number(m[1]), end: null };
+            if (m[2] === "result") got.end = Number(r.time);
+            by.set(id, got);
+          }
+          runs = [...by.values()];
+        }
+      } catch { runs = null; }
+      try { tries = sql.exec("SELECT repo, issue, agent, at, outcome FROM attempts WHERE at >= ?", now - 7 * 86_400_000).toArray().filter((t) => !privateTask(sql, String(t.repo), Number(t.issue))).map((t) => ({ agent: String(t.agent), at: Number(t.at), outcome: String(t.outcome) })); } catch { tries = null; }
+      return (short ? agentTimeLine : agentTimeText)(agentTime({ runs, tries, known: [...new Set(AGENT_RECORDS.map((r) => r.engine)), "antigravity"], now }));
+    } catch { return "Could not read Harbor's record of runs and tries. That is not the same as none."; }
   }
 }
 const receiptBusy = new Set<string>();

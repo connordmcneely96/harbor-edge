@@ -1,5 +1,5 @@
 // The rule sits where the write happens (runway 187, part 1).
-// Pure code: no network, no model, no clock. The caller passes the time in. Nothing in Harbor calls it yet.
+// Pure code: no network, no model. The caller passes the time in (the watch at the end defaults to the clock). `gh()` in src/intake.ts calls the watch.
 // For writes Harbor itself makes. Commands are src/command-rules.ts, tool servers are src/tool-gate.ts, calls to them src/tool-hook.ts.
 // Order: deny, then ask, then allow. What no rule names is denied. A tool's own description, a name or a message never decides.
 
@@ -86,4 +86,113 @@ export function hookLine(c: HookCount | null | undefined): string {
   const dropped = c.failed + c.unsigned + c.unchecked;
   if (!c.accepted && !dropped) return "Outside events: nothing arrived.";
   return `Outside events: ${c.accepted} let in, ${dropped} dropped${dropped ? ` (${c.failed} wrong signature, ${c.unsigned} without one, ${c.unchecked} not checked)` : ""}.`;
+}
+
+// ── Watch only (runway 187, part 2) ─────────────────────────────────────────────────────────────────────────────────
+// Every write Harbor makes on GitHub goes through `gh()` in src/intake.ts. Just before it, `watchWrite` names the write, asks
+// `judgeWrite` and records the answer. Nothing is stopped: the answer is only counted. The record holds the kind, the target and
+// the answer, never a title, a comment, a file's words or a key. Nothing in here throws, waits or repeats a write.
+
+/** The one list of what Harbor does on GitHub today. A kind of write not named here is counted as "no rule names this". */
+export const WRITE_RULES: Policy = { rules: [
+  { effect: "allow", action: "issue.create", target: "*" },
+  { effect: "allow", action: "issue.comment", target: "*" },
+  { effect: "allow", action: "comment.edit", target: "*" },
+  { effect: "allow", action: "issue.label", target: "*" },
+  { effect: "allow", action: "issue.unlabel", target: "*" }, // a label can be put back, so this is not "remove"
+  { effect: "allow", action: "issue.update", target: "*" },
+  { effect: "allow", action: "issue.done", target: "*" }, // closing an issue: anyone can open it again, so it isn't named "close", which counts as final
+  { effect: "allow", action: "file.write", target: "*" },
+  { effect: "allow", action: "pr.merge", target: "*" }, // judgeWrite allows it only for a person at a screen
+  { effect: "allow", action: "workflow.dispatch", target: "*" },
+  { effect: "allow", action: "run.cancel", target: "*" },
+] };
+/** Every action the rules name, for the test that reads the code. */
+export const NAMED_ACTIONS = WRITE_RULES.rules.map((r) => r.action);
+
+export interface NamedWrite { write: Write; caller: Caller }
+const HARBOR: Caller = { id: "harbor", kind: "script" };
+const TAP: Caller = { id: "member-tap", kind: "person", atScreen: true };
+const unseen = (s: string) => { try { return decodeURIComponent(s); } catch { return s; } };
+/**
+ * Name one GitHub write from its method and path. A path no rule names comes back as `other.<method>`, which judgeWrite denies.
+ * `body` is read only for a close; its words never leave this function. The merge call is made only from a member's tap.
+ */
+export function nameWrite(method: string, path: string, body?: unknown): NamedWrite {
+  const m = String(method).toUpperCase(), p = String(path).split("?")[0]!;
+  const r = /^\/repos\/([^/]+\/[^/]+)\/(.*)$/.exec(p);
+  const w = (action: string, target: string, caller: Caller = HARBOR): NamedWrite => ({ write: { action, target }, caller });
+  if (r) {
+    const repo = unseen(r[1]!), rest = r[2]!;
+    let x: RegExpExecArray | null;
+    if (m === "POST" && rest === "issues") return w("issue.create", repo);
+    if (m === "POST" && (x = /^issues\/(\d+)\/comments$/.exec(rest))) return w("issue.comment", `${repo}#${x[1]}`);
+    if (m === "PATCH" && (x = /^issues\/comments\/(\d+)$/.exec(rest))) return w("comment.edit", `${repo}#comment-${x[1]}`);
+    if (m === "POST" && (x = /^issues\/(\d+)\/labels$/.exec(rest))) return w("issue.label", `${repo}#${x[1]}`);
+    if (m === "DELETE" && (x = /^issues\/(\d+)\/labels\/[^/]+$/.exec(rest))) return w("issue.unlabel", `${repo}#${x[1]}`);
+    if (m === "PATCH" && (x = /^issues\/(\d+)$/.exec(rest))) return w((body as { state?: unknown } | null | undefined)?.state === "closed" ? "issue.done" : "issue.update", `${repo}#${x[1]}`);
+    if (m === "PUT" && (x = /^contents\/(.+)$/.exec(rest))) return w("file.write", `${repo}/${unseen(x[1]!)}`);
+    if (m === "PUT" && (x = /^pulls\/(\d+)\/merge$/.exec(rest))) return w("pr.merge", `${repo}#${x[1]}`, TAP);
+    if (m === "POST" && rest === "dispatches") return w("workflow.dispatch", repo);
+    if (m === "POST" && (x = /^actions\/runs\/(\d+)\/cancel$/.exec(rest))) return w("run.cancel", `${repo}#run-${x[1]}`);
+  }
+  return w(`other.${m.toLowerCase().replace(/[^a-z]/g, "") || "write"}`, unseen(p).slice(0, 120) || "unknown");
+}
+
+export interface WatchSql { exec(q: string, ...a: unknown[]): { toArray(): Record<string, unknown>[] } }
+export const WEEK_MS = 7 * 86_400_000;
+let saveFailures = 0; // since this copy of Harbor started; a record that could not be saved is told, never taken as "none"
+export const failedSaves = (): number => saveFailures;
+export const resetFailedSaves = (): void => { saveFailures = 0; };
+
+export function ensureWatch(sql: WatchSql): void {
+  sql.exec("CREATE TABLE IF NOT EXISTS write_watch (at INTEGER, action TEXT, target TEXT, answer TEXT, why TEXT)");
+  sql.exec("CREATE INDEX IF NOT EXISTS write_watch_at ON write_watch(at)");
+  sql.exec("CREATE TABLE IF NOT EXISTS hook_watch (at INTEGER, outcome TEXT)");
+  sql.exec("CREATE INDEX IF NOT EXISTS hook_watch_at ON hook_watch(at)");
+}
+/**
+ * Name the write, judge it, record the answer. Synchronous and total: it returns nothing and throws nothing, so the write that
+ * follows is never stopped, slowed or repeated by it. Watch only: the answer is never used to hold the write back.
+ */
+export function watchWrite(sql: WatchSql, method: string, path: string, body?: unknown, now: number = Date.now()): void {
+  try {
+    const { write, caller } = nameWrite(method, path, body); let a = judgeWrite(write, caller, WRITE_RULES);
+    // The merge route runs only on a member's own tap, for the commit they were shown (src/merge.ts): that tap is the yes.
+    if (a.answer === "ask" && write.action === "pr.merge" && caller.kind === "person") a = { ...a, answer: "allow", why: "a person's own tap" };
+    // A file's name can hold a title, so the record keeps its folder only.
+    const target = write.action === "file.write" ? write.target.replace(/\/[^/]*$/, "/") : write.target;
+    ensureWatch(sql);
+    sql.exec("INSERT INTO write_watch (at, action, target, answer, why) VALUES (?, ?, ?, ?, ?)", now, write.action.slice(0, 40), target.slice(0, 120), a.answer, a.why.slice(0, 100));
+    if (Math.random() < 0.02) { sql.exec("DELETE FROM write_watch WHERE at < ?", now - 4 * WEEK_MS); sql.exec("DELETE FROM hook_watch WHERE at < ?", now - 4 * WEEK_MS); }
+  } catch { saveFailures++; }
+}
+/** A signed event was let in or dropped: count it by its reason. Never throws. */
+export function watchHook(sql: WatchSql, event: unknown, now: number = Date.now()): void {
+  try {
+    const r = hookOk(event), s = (event && typeof event === "object" ? (event as Event).signature : undefined);
+    const outcome = r.ok ? "accepted" : s === "failed" ? "failed" : s === "could not check" ? "unchecked" : "unsigned";
+    ensureWatch(sql);
+    sql.exec("INSERT INTO hook_watch (at, outcome) VALUES (?, ?)", now, outcome);
+  } catch { saveFailures++; }
+}
+
+const num = (v: unknown): number | null => { const n = Number(v); return v !== null && v !== undefined && Number.isFinite(n) ? n : null; };
+/** The status line. "Could not read" (storage said no), "not on record" (never written) and "none this week" are told apart. */
+export function writeWatchLine(sql: WatchSql, now: number = Date.now()): string {
+  const head = "Write watch (watch only, nothing is stopped):", since = now - WEEK_MS;
+  const lost = saveFailures ? ` ⚠ ${saveFailures} record${saveFailures === 1 ? "" : "s"} could not be saved since the last restart, so the counts may be low.` : "";
+  try {
+    const have = sql.exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('write_watch','hook_watch')").toArray().length;
+    if (have < 2) return `${head} not on record yet.${lost}`;
+    const q = (s: string, ...a: unknown[]) => num(sql.exec(s, ...a).toArray()[0]?.n);
+    const all = q("SELECT COUNT(*) AS n FROM write_watch WHERE at > ?", since), noRule = q("SELECT COUNT(*) AS n FROM write_watch WHERE at > ? AND answer = 'deny' AND why LIKE 'no rule%'", since), other = q("SELECT COUNT(*) AS n FROM write_watch WHERE at > ? AND answer != 'allow'", since);
+    if (all === null || noRule === null || other === null) return `${head} could not read the count.${lost}`;
+    const names = sql.exec("SELECT action, target, COUNT(*) AS n FROM write_watch WHERE at > ? AND answer != 'allow' GROUP BY action, target ORDER BY n DESC, action, target LIMIT 3", since).toArray().map((r) => `${r.action} on ${r.target}${Number(r.n) > 1 ? ` (${r.n} times)` : ""}`);
+    const hooks = (outcome: string) => q("SELECT COUNT(*) AS n FROM hook_watch WHERE at > ? AND outcome = ?", since, outcome);
+    const c = { accepted: hooks("accepted"), failed: hooks("failed"), unsigned: hooks("unsigned"), unchecked: hooks("unchecked") }; const k: HookCount = { accepted: c.accepted ?? 0, failed: c.failed ?? 0, unsigned: c.unsigned ?? 0, unchecked: c.unchecked ?? 0 }; // k is used only after the null check below
+    if (c.accepted === null || c.failed === null || c.unsigned === null || c.unchecked === null) return `${head} ${all} writes seen. Outside events: could not read.${lost}`;
+    const writes = all === 0 ? "no writes seen this week" : `${all} writes seen this week, ${noRule} no rule names${other > noRule ? `, ${other - noRule} more would be refused` : ""}${names.length ? ` (${names.join(", ")})` : ""}`;
+    return `${head} ${writes}. ${k.accepted + k.failed + k.unsigned + k.unchecked === 0 ? "Outside events: none let in this week." : hookLine(k)} (Events turned away before they reach Harbor are not counted here yet.)${lost}`;
+  } catch { return `${head} could not read it.${lost}`; }
 }

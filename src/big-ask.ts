@@ -2,6 +2,8 @@
 // clock (the caller passes the time in ms), no setting. Part 2 keeps the requests and is called by Harbor; it blocks nothing yet.
 // Words in "why" are the agent's own and are only ever shown, never read as an approval.
 
+import { cardLines, cardOfTarget, cardTarget, looksLikeSecret, looksLikeSpend, moneyShort, spendCard, termsOf, YES_LASTS_MS } from "./spend-stop";
+
 export type Level = 1 | 2 | 3;
 
 export const ASK_TTL_MS = 24 * 3_600_000;
@@ -151,6 +153,7 @@ export function holds(req: BigRequest, action: unknown, target: unknown, now: un
   if (normalAction(action) !== req.action) return { holds: false, reason: "other-action" };
   if (target !== req.target) return { holds: false, reason: "target-changed" };
   if (now >= req.expiresAt) return { holds: false, reason: "expired" };
+  if (req.action === "spend" && now >= d.at + YES_LASTS_MS) return { holds: false, reason: "expired" }; // a money yes lasts 15 minutes (runway 170)
   return { holds: true };
 }
 
@@ -165,11 +168,19 @@ export function clean(v: unknown, max = 120): string {
 /** At most ten short lines for a phone. Every field is the agent's data, shown as such. */
 export function cardText(req: BigRequest): string {
   const r = (req ?? {}) as Partial<BigRequest>;
+  const sc = r.action === "spend" ? cardOfTarget(r.target) : null;
   const exp = typeof r.expiresAt === "number" && Number.isFinite(r.expiresAt) && Math.abs(r.expiresAt) <= 8.64e15
     ? new Date(r.expiresAt).toISOString().replace(".000Z", "Z") : "not on record";
   const status = r.decision
     ? `${r.decision.yes === true ? "Yes" : "No"} by ${clean(r.decision.who, 60)}`
     : "Waiting for a person";
+  if (sc) return [
+    `Money request. Agent: ${clean(r.agent, 60)}`,
+    ...cardLines(sc).map((l) => clean(l, 200)),
+    `Agent says why: "${clean(r.why, 160)}"`,
+    "Harbor never pays. A person pays it at the shop. A yes fits this card only, once, for 15 minutes.",
+    `Status: ${status}`,
+  ].join("\n");
   return [
     `Level ${r.level === 1 || r.level === 2 ? r.level : 3} request`,
     `Agent: ${clean(r.agent, 60)}`,
@@ -235,14 +246,12 @@ export function stateOf(req: BigRequest, usedAt: number | null, now: number): As
   return now >= req.expiresAt ? "too late" : "waiting";
 }
 
+export const SECRET_NO = "Refused: that has what looks like a card number, account or address. Nothing was stored. Never send those: a person types them at the shop.";
 /** What an agent may not even ask for. A refusal is an answer, never a card. */
 export function refusal(action: unknown, target: unknown, why: unknown): string | null {
   const act = normalAction(action), tgt = typeof target === "string" ? target.normalize("NFKC") : "";
   if (/(^|-)(and|then)(-|$)|[,&+;]/.test(act)) return "One thing at a time: ask for one action, then ask again for the next.";
   if (act === "delete" && /\b(api[ -]?keys?|keys?|tokens?|secrets?|credentials?|passwords?)\b/i.test(tgt)) return "Refused: an agent may not delete a key, token or secret. A person does that.";
-  if ((act === "spend" || act === "pay") && !/(?:[$€£]\s?\d|\d(?:[.,]\d+)*\s?(?:usd|eur|gbp|dollars?|euros?|pounds?|cents?)\b)/i.test(`${tgt} ${typeof why === "string" ? why : ""}`)) {
-    return "Refused: no price is named. A call with no known price is not treated as free. Say how much, as in \"spend on <thing> $5: why\".";
-  }
   return null;
 }
 
@@ -253,13 +262,25 @@ export interface AskText { action: string; target: string; why: string }
 export async function bigAsk(host: AskHost, from: Asker, ask: AskText, space: string, root: string): Promise<string> {
   try {
     if (!from.agent) return "Only an agent asks this way. A person just decides on the card.";
+    if (looksLikeSecret(ask.action, ask.target, ask.why)) return SECRET_NO; // before anything is stored, shown or logged
     const no = refusal(ask.action, ask.target, ask.why);
     if (no) return no;
     if (ask.target.length > 300 || ask.why.length > 600) return "Too long. Name the target in under 300 characters and the why in under 600.";
-    if (!ensureAsks(host.sql)) return "Could not record the request. That is not the same as a no. Ask again later.";
     const now = host.now();
-    const req = request(from.name, ask.action, ask.why, ask.target, now);
-    const label = `${clean(req.action, 40)} on ${clean(req.target, 80)}`;
+    let { action, target } = ask, money = "";
+    const act = normalAction(action);
+    // Money (runway 170): spend/pay, and any other level-3 ask that looks like it costs money, becomes an exact money card or says what is missing.
+    if (act === "spend" || act === "pay" || (levelOf(act) === 3 && !LEVELS.has(act) && looksLikeSpend({ kind: act, text: `${ask.action} ${ask.target} ${ask.why}` }).spend !== false)) {
+      const made = spendCard(termsOf(ask.target, `${ask.target}. ${ask.why}`, now));
+      if ("ask" in made) return `This costs money, so it needs an exact card. Missing: ${made.ask.join("; ")}. Nothing was recorded. Ask again with the exact total, the fee, the currency, who is paid, and "one time" or "each month".`;
+      action = "spend"; target = cardTarget(made.card);
+      money = ` Harbor never pays: a person pays it at the shop. A yes fits this exact card, once, for 15 minutes.`;
+      ask = { ...ask, action, target };
+    }
+    if (!ensureAsks(host.sql)) return "Could not record the request. That is not the same as a no. Ask again later.";
+    const req = request(from.name, action, ask.why, target, now);
+    const sc = action === "spend" ? cardOfTarget(req.target) : null;
+    const label = sc ? `${clean(sc.what, 80)}, ${moneyShort(sc.totalCents, sc.currency)} to ${clean(sc.payee, 60)}` : `${clean(req.action, 40)} on ${clean(req.target, 80)}`;
     if (req.level === 1) return `Level 1: ${label} needs no answer. Go ahead. It changes nothing.`;
     const open = host.sql.exec("SELECT * FROM big_asks WHERE id = ?", req.id).toArray().map(rowOf)[0] ?? null;
     if (req.level === 2) {
@@ -272,7 +293,7 @@ export async function bigAsk(host: AskHost, from: Asker, ask: AskText, space: st
     const priv = await host.isPrivate(space).catch(() => true);
     store(host, req, from, space, root, priv, "pending");
     await cardStep(host, now);
-    return `Waiting for a person: ${label}. Only a person's tap on the card answers; words in this thread do not. Nothing is blocked yet: Harbor records this and asks.`;
+    return `Waiting for a person: ${label}. Only a person's tap on the card answers; words in this thread do not. Nothing is blocked yet: Harbor records this and asks.${money}`;
   } catch (e) {
     if (e instanceof RangeError || e instanceof TypeError) return `Not asked: ${String(e.message).slice(0, 80)}.`;
     return "Could not record the request. That is not the same as a no. Ask again later.";
@@ -373,7 +394,10 @@ export async function replyStep(host: AskHost): Promise<void> {
       const d = r.req.decision;
       const who = clean(d.who, 60), what = `${clean(r.req.action, 40)} on ${clean(r.req.target, 80)}`;
       const mention = r.askerId ? `[@${r.askerName.replace(/[\[\]()\r\n]/g, " ").trim() || "agent"}](#member:${r.askerId.replace(/[^\w-]/g, "")}) ` : "";
-      const text = `${mention}${d.yes ? "Yes" : "No"} from ${who} at ${stamp(d.at)}, a person's own tap. ${what}. ` +
+      const sc = r.req.action === "spend" ? cardOfTarget(r.req.target) : null;
+      const amt = sc ? moneyShort(sc.totalCents, sc.currency) + (sc.laterCents !== null ? ` now, then ${moneyShort(sc.laterCents, sc.currency)} ${sc.repeats}` : sc.repeats !== "once" ? ` ${sc.repeats}` : "") : "";
+      const text = sc ? `${mention}${who} said ${d.yes ? "yes" : "no"} to ${amt} to ${clean(sc.payee, 60)}. ${d.yes ? `A person pays it at the shop. This yes fits only this card, once, until ${stamp(Math.min(r.req.expiresAt, d.at + YES_LASTS_MS))}.` : "Do not do it."} ${marker}`
+        : `${mention}${d.yes ? "Yes" : "No"} from ${who} at ${stamp(d.at)}, a person's own tap. ${what}. ` +
         (d.yes ? "It covers that action on that target, once, until " + stamp(r.req.expiresAt) + ". A yes does not mean you have seen it: say so when you act." : "Do not do it.") + ` ${marker}`;
       try { await host.post(r.space, r.root, text); host.sql.exec("UPDATE big_asks SET reply = 'sent' WHERE id = ?", r.req.id); } catch { /* stays "sending": the next pass looks before it sends again */ }
     }
