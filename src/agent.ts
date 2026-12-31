@@ -33,6 +33,7 @@ import { getContainer } from "@cloudflare/containers";
 import type { Env } from "./worker";
 import { BudgetError, extractJson, route, workersAI } from "./models";
 import type { IntakeBrain } from "./intake";
+import { shadowIntent } from "./shadow-mode";
 import { callTool, checkPlan, listGated, mcpIntent, mcpServers, tokenVar, type McpServer, toolErrorWords } from "./mcp";
 import { LISTING_START, approveTool, checkTool, gateFor, gateStates, gateStatus, switchTool, toolGateIntent, turnOff, type SwitchAnswer, type SwitchRequest } from "./tool-gate";
 import { connectionsText, cutServer, openConnection, parseScopeCommand, scopeRefusal, spaceRefs, type ScopeCommand } from "./connection-scope";
@@ -512,7 +513,7 @@ export class AgentBrain extends DurableObject<Env> {
       const mi = action === "chat" && servers.length ? mcpIntent(withoutSelf(inv.trigger.body, selfName), servers.map((x) => x.name)) : null;
       if (mi) {
         await this.report(inv.id, { state: "working", activity: mi.kind === "list" ? "Reading tool lists" : `Asking ${mi.server}` });
-        return void (await say(await this.mcpAnswer(mi, servers, spaceId)));
+        return void (await say(await this.mcpAnswer(mi, servers, spaceId, threadRootId)));
       }
       // Tool gate (runway 259): check / approve tool / turn off, for allowlisted servers only. Never reaches the model.
       const tg = action === "chat" && servers.length ? toolGateIntent(withoutSelf(inv.trigger.body, selfName), servers.map((x) => x.name)) : null;
@@ -595,6 +596,7 @@ export class AgentBrain extends DurableObject<Env> {
       const dv = deliveryCommand(inv.trigger.body, selfName);
       if (dv) return void (await say(await intake.delivery({ kind: "ask", ask: dv, spaceId }).catch(() => "Could not read that. That is not the same as nothing found.")));
       if (nightCheckIntent(withoutSelf(inv.trigger.body, selfName))) return void (await say(await intake.nightText("page"))); // runway 141
+      if (shadowIntent(withoutSelf(inv.trigger.body, selfName))) return void (await say(await Promise.resolve().then(() => intake.shadowReportText()).catch(() => "Shadow report: could not read the records. That is not the same as nothing on record."))); // runway 157
       const rc = repoCommand(inv.trigger.body, selfName);
       if (rc) {
         await this.loadNames();
@@ -841,7 +843,7 @@ export class AgentBrain extends DurableObject<Env> {
 
   /** Team threads are private, so replies always run on Workers AI through AI Gateway (632B), never Gemini's free tier. */
   /** 639E: list allowlisted MCP tools, or answer a question with one read-only tool the model picks and code checks. */
-  private async mcpAnswer(mi: { kind: "list" } | { kind: "ask"; server: string; question: string }, servers: McpServer[], spaceId = ""): Promise<string> {
+  private async mcpAnswer(mi: { kind: "list" } | { kind: "ask"; server: string; question: string }, servers: McpServer[], spaceId = "", card = ""): Promise<string> {
     const token = (name: string) => (this.env as unknown as Record<string, string | undefined>)[tokenVar(name)];
     const send = (srv: McpServer) => appSend(this.env as unknown as AppsEnv, srv.url); // 639F: our own containers, no public round trip
     const store = this.ctx.storage;
@@ -883,6 +885,9 @@ export class AgentBrain extends DurableObject<Env> {
     let plan: { tool: string; args: Record<string, unknown> } | null = null;
     try { plan = checkPlan(extractJson(planText), tools); } catch { plan = null; }
     if (!plan) return `🔴 I couldn't match that to one of **${srv.name}**'s tools (${tools.map((t) => `\`${t.name}\``).join(", ")}). Try rewording.`;
+    // Runway 157: Harbor counts only the tool calls it makes itself, per card. A fault in the counter never stops the answer.
+    const cap = card ? await Promise.resolve().then(() => intakeOf(this.env).toolCall(card)).catch(() => null) : null; // a thread always has a root; no root, no count
+    if (cap && !cap.allowed) return `🛑 ${cap.text}`;
     let result;
     // The gate runs again on the list callTool itself reads, so nothing can change between the check and the call.
     let scopeSaid: string | null = null; // runway 162: the Space check runs inside the call, right before it goes out
