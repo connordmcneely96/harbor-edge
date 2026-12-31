@@ -189,3 +189,229 @@ test("a finding written as file:line counts, a file name that holds part of the 
   assert.match(note, /src\/approvals\.ts line 3/); assert.doesNotMatch(note, /approved/i);
   assert.match(reviewNote({ status: "empty" }), /Nothing was checked/);
 });
+
+// ---- Part 2 (runway 66): the flow ----
+import { DatabaseSync } from "node:sqlite";
+import { ANSWER_HOURS, DAILY_REQUESTS, builderOf, onGreen, onlyWords, orderFrom, plainWords, sentToday, sweep, type CrossIO, type ThreadMsg } from "../src/cross-check.ts";
+
+const H = 3_600_000;
+const DAY0 = Date.UTC(2026, 11, 30, 0, 0, 0);
+const MEMBERS = [{ id: "m-claude", displayName: "Claude" }, { id: "m-grok", displayName: "Grok" }, { id: "m-gem", displayName: "Gemini [x]" }];
+
+function world(o: { priv?: boolean | "throw" | "odd"; files?: { filename: string; patch?: string }[] | "throw"; ref?: string; members?: { id: string; displayName: string }[]; start?: number; postFails?: boolean; threadFails?: boolean } = {}) {
+  const db = new DatabaseSync(":memory:");
+  const w = { now: o.start ?? DAY0 + 10 * H, posts: [] as { root: string; body: string }[], thread: [] as ThreadMsg[], threadFails: !!o.threadFails, postFails: !!o.postFails, prState: "open", ghCalls: 0 };
+  const io: CrossIO = {
+    sql: { exec: (q: string, ...a: unknown[]) => { const st = db.prepare(q); if (/^\s*SELECT/i.test(q)) return { toArray: () => st.all(...(a as never[])) as Record<string, unknown>[] }; st.run(...(a as never[])); return { toArray: () => [] }; } },
+    now: () => w.now,
+    gh: async (path) => {
+      w.ghCalls++;
+      if (/\/pulls\/\d+\/files/.test(path)) { if (o.files === "throw") throw new Error("403"); return o.files ?? [{ filename: "src/a.ts", patch: "+x" }]; }
+      if (/\/pulls\/\d+$/.test(path)) return { state: w.prState, title: "t", head: { sha: "s1", ref: o.ref ?? "claude/issue-9-x", repo: { full_name: "o/r" } } };
+      if (/\/issues\/\d+$/.test(path)) return { body: "**Goal:** do it\n\n## Files you may touch\n\n`src/a.ts`\n\n## Proof\n\nA test." };
+      if (o.priv === "throw") throw new Error("500");
+      if (o.priv === "odd") return {};
+      return { private: o.priv === true };
+    },
+    members: async () => o.members ?? MEMBERS,
+    post: async (_s, root, body) => { if (w.postFails) throw new Error("down"); w.posts.push({ root, body }); return { id: `msg${w.posts.length}` }; },
+    thread: async () => { if (w.threadFails) throw new Error("down"); return w.thread; },
+  };
+  return { w, io };
+}
+const green = (pr = 1, head = "s1") => ({ repo: "o/R", pr, head, space: "sp", root: "rt", issue: 9, issueRepo: "o/r" });
+const asks = (w: ReturnType<typeof world>["w"]) => w.posts.filter((p) => p.body.includes("cross-check, round"));
+const said = (w: ReturnType<typeof world>["w"]) => w.posts.map((p) => p.body).join("\n---\n");
+
+test("proof: the builder is never its own checker (whole flow)", async () => {
+  const { w, io } = world({ members: [{ id: "m-claude", displayName: "Claude" }] });
+  assert.match(await onGreen(io, green()), /no other engine/);
+  assert.equal(asks(w).length, 0);
+  assert.match(said(w), /no seated engine other than claude/);
+  const b = world();
+  await onGreen(b.io, green());
+  assert.equal(asks(b.w).length, 1);
+  assert.doesNotMatch(asks(b.w)[0]!.body, /#member:m-claude/); // claude built it
+});
+
+test("proof: a private repo is skipped and the thread says why; nothing is read or asked", async () => {
+  const { w, io } = world({ priv: true });
+  assert.match(await onGreen(io, green()), /private repo/);
+  assert.equal(asks(w).length, 0);
+  assert.match(said(w), /repo is private/);
+  assert.equal(w.ghCalls, 1); // only the repo look-up: no change was fetched
+});
+
+test("could not read, not on record and nothing found are different answers", async () => {
+  for (const priv of ["throw", "odd"] as const) {
+    const { w, io } = world({ priv });
+    assert.match(await onGreen(io, green()), /could not read/);
+    assert.match(said(w), /could not read whether the repo is public/);
+    assert.doesNotMatch(said(w), /private|words/);
+    assert.equal(sentToday(io), 0);
+    // the row is gone, so a later green may try again
+    const again = world({ priv: false });
+    assert.equal(await onGreen(again.io, green()), "asked");
+  }
+  const f = world({ files: "throw" });
+  assert.match(await onGreen(f.io, green()), /could not read the changed files/);
+  const e = world({ files: [] });
+  assert.match(await onGreen(e.io, green()), /could not read the changed files/); // an empty list is not "only words"
+  assert.equal(onlyWords([]), false);
+  const unknownBuilder = world({ ref: "feature/x" });
+  assert.match(await onGreen(unknownBuilder.io, green()), /no other engine/);
+  assert.match(said(unknownBuilder.w), /builder is not known/);
+  assert.equal(builderOf("feature/x"), null);
+});
+
+test("a change of words only is skipped", async () => {
+  const { w, io } = world({ files: [{ filename: "README.md" }, { filename: "docs/a.txt" }] });
+  assert.match(await onGreen(io, green()), /only words/);
+  assert.equal(asks(w).length, 0);
+  const mixed = world({ files: [{ filename: "README.md" }, { filename: "src/a.ts", patch: "+x" }] });
+  assert.equal(await onGreen(mixed.io, green()), "asked");
+});
+
+test("proof: two green events at once make one request", async () => {
+  const { w, io } = world();
+  const r = await Promise.all([onGreen(io, green()), onGreen(io, green()), onGreen(io, green(1, "s2"))]);
+  assert.equal(asks(w).length, 1, JSON.stringify(r));
+  assert.equal(sentToday(io), 1);
+  assert.equal(await onGreen(io, green()), "already asked");
+});
+
+test("proof: the third of the day waits, and goes out the next day", async () => {
+  const { w, io } = world();
+  assert.equal(DAILY_REQUESTS, 2);
+  await Promise.all([1, 2, 3].map((n) => onGreen(io, green(n))));
+  assert.equal(asks(w).length, 2);
+  assert.equal(io.sql.exec("SELECT COUNT(*) AS n FROM cross_checks WHERE state = 'waiting'").toArray()[0]!.n, 1);
+  w.now += 5 * H; await sweep(io); assert.equal(asks(w).length, 2); // same day: still waits
+  w.now = DAY0 + 24 * H; await sweep(io);
+  assert.equal(asks(w).length, 3);
+});
+
+test("a clock at the edge of the limit: the day turns at 00:00:00.000 UTC", async () => {
+  const { w, io } = world({ start: DAY0 + 24 * H - 1 });
+  await onGreen(io, green(1)); await onGreen(io, green(2));
+  assert.equal(await onGreen(io, green(3)), "waits for tomorrow");
+  w.now = DAY0 + 24 * H; // the very next millisecond
+  assert.equal(sentToday(io), 0);
+  await sweep(io);
+  assert.equal(asks(w).length, 3);
+});
+
+test("a question for a pull request waiting on a closed pull request is dropped, not asked", async () => {
+  const { w, io } = world();
+  await Promise.all([1, 2, 3].map((n) => onGreen(io, green(n))));
+  w.prState = "closed"; w.now = DAY0 + 25 * H; await sweep(io);
+  assert.equal(asks(w).length, 2);
+});
+
+const answerWith = (w: ReturnType<typeof world>["w"], body: unknown) => w.thread.push({ id: "a1", memberId: "m-gem", body });
+const asked = async (o = {}) => { const x = world(o); await onGreen(x.io, green()); x.w.thread = [{ id: "msg1", memberId: "bot", body: "ask" }]; return x; };
+
+test("proof: an answer with no steps is dropped and counted; steps keep it", async () => {
+  const { w, io } = await asked();
+  answerWith(w, "File: src/a.ts\nLine: 3\nWrong: breaks\n\nFile: src/a.ts\nLine: 4\nWrong: also breaks\nSteps: 1. open it");
+  w.now += H; await sweep(io);
+  const note = w.posts[w.posts.length - 1]!.body;
+  assert.match(note, /Findings kept: 1/);
+  assert.match(note, /Dropped: 1 \(1 no steps to repeat it\)/);
+  assert.match(note, /Advice only\. A person merges\.$/);
+  assert.doesNotMatch(note, /approved/i);
+});
+
+test("proof: an empty answer is 'empty', not clean; unreadable is its own word", async () => {
+  const e = await asked(); answerWith(e.w, "   "); await sweep(e.io);
+  assert.match(e.w.posts.at(-1)!.body, /review was empty\. Nothing was checked/);
+  assert.doesNotMatch(e.w.posts.at(-1)!.body, /No findings/);
+  const u = await asked(); answerWith(u.w, "looks fine to me, nice work"); await sweep(u.io);
+  assert.match(u.w.posts.at(-1)!.body, /Could not read the review/);
+  const n = await asked(); answerWith(n.w, "No findings"); await sweep(n.io);
+  assert.match(n.w.posts.at(-1)!.body, /No findings kept/);
+});
+
+test("proof: no answer in 12 hours is one line, and no second request", async () => {
+  const { w, io } = await asked();
+  const at = w.now;
+  w.now = at + ANSWER_HOURS * H - 1; await sweep(io);
+  assert.doesNotMatch(said(w), /nobody checked/);
+  w.now = at + ANSWER_HOURS * H; await sweep(io); await sweep(io);
+  assert.equal((said(w).match(/nobody checked this/g) ?? []).length, 1);
+  assert.equal(await onGreen(io, green(1, "s9")), "already nobody");
+  assert.equal(asks(w).length, 1);
+});
+
+test("an unreadable thread is not 'nobody checked this'", async () => {
+  const { w, io } = await asked();
+  w.threadFails = true; w.now += 30 * H; await sweep(io);
+  assert.doesNotMatch(said(w), /nobody checked/);
+  w.threadFails = false; await sweep(io);
+  assert.match(said(w), /nobody checked this/);
+});
+
+test("rounds: a new commit after an answer asks again; the fourth never starts", async () => {
+  const { w, io } = world();
+  for (let round = 1; round <= 3; round++) {
+    assert.equal(await onGreen(io, green(1, `s${round}`)), "asked", `round ${round}`);
+    w.thread = [{ id: `msg${w.posts.length}`, memberId: "m-gem", body: "No findings" }];
+    // the ask id is msg<n>; the answer must come after it
+    w.thread = [{ id: `msg${w.posts.length}`, memberId: "x", body: "ask" }, { id: `r${round}`, memberId: "m-gem", body: "No findings" }];
+    w.now += H; await sweep(io);
+    w.now += 25 * H;
+  }
+  assert.match(await onGreen(io, green(1, "s4")), /needs a person/);
+  assert.equal(asks(w).length, 3);
+  assert.match(said(w), /3 rounds are done\. It is a person's now/);
+});
+
+test("a restart in the middle: stale half-done rows never cause a second request", async () => {
+  const { w, io } = world();
+  await onGreen(io, green(1));
+  io.sql.exec("UPDATE cross_checks SET state = 'asking' WHERE pr = 1"); // cut off in the post
+  w.now += 20 * 60_000; await sweep(io);
+  assert.equal(io.sql.exec("SELECT state FROM cross_checks WHERE pr = 1").toArray()[0]!.state, "unsure");
+  assert.equal(await onGreen(io, green(1, "s2")), "already unsure");
+  io.sql.exec("INSERT INTO cross_checks (repo, pr, round, state, head, made_at) VALUES ('o/r', 2, 1, 'checking', 's1', ?)", w.now - 20 * 60_000);
+  await sweep(io); // nothing was sent: it is removed so a later green can try
+  assert.equal(io.sql.exec("SELECT COUNT(*) AS n FROM cross_checks WHERE pr = 2").toArray()[0]!.n, 0);
+});
+
+test("a failed post is unknown, not 'not sent': it counts and is never repeated", async () => {
+  const { w, io } = world({ postFails: true });
+  assert.equal(await onGreen(io, green()), "unsure");
+  w.postFails = false;
+  assert.equal(await onGreen(io, green(1, "s2")), "already unsure");
+  assert.equal(asks(w).length, 0);
+  assert.equal(sentToday(io), 1);
+});
+
+test("nothing here throws: a broken table, a failing post, a failing thread, junk input", async () => {
+  const broken: CrossIO = { ...world().io, sql: { exec: () => { throw new Error("no table"); } } };
+  assert.equal(await onGreen(broken, green()), "failed");
+  assert.equal(await sweep(broken), "failed");
+  for (const junk of [null, undefined, {}, { repo: 5 }, { repo: "o/r", pr: "x" }] as never[]) assert.ok(typeof (await onGreen(world().io, junk ?? ({} as never))) === "string");
+  const { io } = world({ postFails: true, threadFails: true });
+  assert.ok(await onGreen(io, green(7)));
+  assert.ok(await sweep(io));
+});
+
+test("odd names stay plain: mentions, brackets, newlines and underscores", async () => {
+  const x = world({ members: [{ id: "m-claude", displayName: "Claude" }, { id: "m-g", displayName: "Grok]\n(#member:evil)" }] });
+  await onGreen(x.io, { ...green(), repo: "o/R" });
+  const ask = asks(x.w)[0]!.body;
+  assert.equal((ask.match(/#member:/g) ?? []).length, 1);
+  assert.equal(plainWords("@all [x](https://e.com) `a`"), "all x(e.com) a");
+  assert.equal(plainWords("tests/harbor_connection.py"), "tests/harbor_connection.py");
+  assert.equal(plainWords("_bold_ __x"), "bold x");
+  assert.equal(plainWords("a‮b\u0000c"), "abc");
+});
+
+test("the order is read from the GOAL issue; a missing part is left out", () => {
+  const o = orderFrom("**Goal:** build it\n\n## Files you may touch\n\n`a.ts`\n\n## Files you may not touch\n\nx\n\n## Proof\n\nA test.\n\n## Return\n\nz");
+  assert.equal(o.goal, "build it");
+  assert.equal(o.files, "`a.ts`");
+  assert.equal(o.proof, "A test.");
+  assert.deepEqual(orderFrom(null), {});
+});

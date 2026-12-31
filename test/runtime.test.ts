@@ -50,3 +50,15 @@ export default { async test() {
   assert.equal(check({ who: "Grok", method: "POST", path: "//V1/spaces/s/messages", body: '{"body":"x"}' }).ok, true);
   assert.equal(check({ who: "Grok", method: "POST", path: "/v1/spaces/s/MERGE", body: "{}" }).ok, false);
 } };`));
+
+test("the cross-check's reading, brief and note run in Cloudflare's own runtime", () => inWorkerd(`import assert from "node:assert/strict";
+import { orderFrom, plainWords, readFindings, reviewBrief, reviewNote } from "./src/cross-check.ts";
+export default { async test() {
+  const r = readFindings("File: src/harbor_a.ts\\nLine: 3\\nWrong: x\\nSteps: 1. open it", ["src/harbor_a.ts"]);
+  assert.equal(r.status, "read");
+  assert.equal(readFindings("  ", []).status, "empty");
+  assert.equal(readFindings("hello there", []).status, "unreadable");
+  assert.match(reviewNote({ reviewer: "grok", round: 1, findings: r.findings, status: r.status, step: "send back" }), /harbor_a\\.ts line 3.*Advice only\\. A person merges\\.$/s);
+  assert.match(reviewBrief(orderFrom("**Goal:** g"), [{ filename: "src/a.ts", patch: "+x" }]), /Goal: g/);
+  assert.equal(plainWords("_a_ @b"), "a b");
+} };`));
