@@ -43,6 +43,7 @@ import { connectionsText, cutServer, openConnection, parseScopeCommand, scopeRef
 import { renderSkill, renderSkills, skillsIntent } from "./skills";
 import { payIntent } from "./provider-rules";
 import { nightCommand } from "./night-shift"; // runway 284, part 2
+import { lookCommand } from "./second-look"; // runway 42
 import { deadLetterCommand } from "./dead-letter";
 import { candidatesText, scriptCandidatesIntent } from "./script-candidates";
 import { receiptsCommand } from "./doc-receipt";
@@ -504,6 +505,8 @@ export class AgentBrain extends DurableObject<Env> {
       if (sc) { await this.loadNames(); return void (await say(await intake.spaceNotes({ op: "command", cmd: sc, spaceId, authorId: inv.trigger.authorId, agent: this.agents.has(inv.trigger.authorId) }).then((r) => ("text" in r ? r.text : "I could not use notes here."), () => "The notes store could not be reached. Nothing was kept or changed."))); }
       const nc = action === "chat" ? nightCommand(withoutSelf(inv.trigger.body, selfName)) : null; // runway 284
       if (nc) return void (await say(await intake.nightSay(nc, inv.trigger.authorId).then((r) => r.text, () => "I could not reach the night shift. Nothing changed.")));
+      const lc = action === "chat" ? lookCommand(withoutSelf(inv.trigger.body, selfName)) : null; // runway 42
+      if (lc) return void (await say(await intake.lookSay(lc, inv.trigger.authorId).then((r) => r.text, () => "I could not reach the second look. Nothing changed.")));
       // Saving links (🔖 composer pick, "save this") and the personal share-button link.
       const cap = captureIntent(inv.trigger.body, selfName);
       if (action === "save" || cap) {
