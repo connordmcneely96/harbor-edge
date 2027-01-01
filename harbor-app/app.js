@@ -739,6 +739,7 @@ if (typeof document !== "undefined" && document.getElementById("app")) {
   startPwa();
   $("frame").addEventListener("load", () => { $("loadbar").hidden = true; });
   addEventListener("hashchange", go);
-  go(); setInterval(() => { if (!$("app").hidden || !$("builds").hidden) load(); }, 30_000);
+  go(); if ($("app").hidden && $("builds").hidden) load(); // opened on another screen: learn who is signed in, so what is read can be kept
+  setInterval(() => { if (!$("app").hidden || !$("builds").hidden) load(); }, 30_000);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });
 }
