@@ -81,6 +81,18 @@ jobs:
           echo "ANTHROPIC_BASE_URL=$GATEWAY" >> "$GITHUB_ENV"
           echo "Pays with: API key, through AI Gateway"
 
+      # 146: write down which sites a build reaches. Watch only: nothing is blocked. It runs before anything is
+      # downloaded. Its record of the run (sites, programs; file watching is off) goes to StepSecurity, an outside company.
+      # Connor said yes to that on 1 January 2027. Pinned to one exact version; `audit` must stay written here,
+      # because the action's own default is to block. Next step: a short allowed list, then `block`.
+      - name: Watch which sites this build reaches
+        if: env.HAS_KEY == 'true'
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        continue-on-error: true
+        with:
+          egress-policy: audit
+          disable-file-monitoring: true
+
       - uses: actions/checkout@v4
         if: env.HAS_KEY == 'true'
         with:
