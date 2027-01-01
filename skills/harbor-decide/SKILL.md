@@ -1,6 +1,6 @@
 ---
 name: harbor-decide
-description: Harbor card → spec → approve → build loop. Use when explaining or helping with intake cards, Build taps, specs, or lane status. Agents never approve their own work.
+description: Harbor card → spec → approve → build loop. Use when explaining or helping with intake cards, Build taps, specs, or lane status. Agents never approve their own work. Do not use it for work already approved and being built (harbor-ship covers that).
 ---
 
 # Decide and build a Harbor card

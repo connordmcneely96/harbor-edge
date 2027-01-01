@@ -55,9 +55,12 @@ jobs:
         uses: actions/upload-artifact@v4
         with: { name: look, path: look, retention-days: 14, if-no-files-found: ignore }
 
-  # One page of evidence for the person who merges (runway 143, 179, 190, 281; scripts/evidence.mjs). It blocks nothing.
+  # One page of evidence for the person who merges (runway 143, 179, 190, 281, 167, 186, 44, 203, 88; scripts/evidence.mjs). It blocks nothing.
   evidence:
     if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+      issues: read
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
@@ -67,11 +70,19 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      # The issue this closes, read before any code of this change runs. An empty file means it closes none; no file means it could not be read.
+      - name: Read the plan
+        run: |
+          n="$(printf '%s' "$BODY" | grep -oiE '(close[sd]?|fix(e[sd])?|resolve[sd]?):? +#[0-9]+' | head -n 1 | grep -oE '[0-9]+$' || true)"
+          if [ -z "$n" ]; then : > "$RUNNER_TEMP/issue.md"; elif ! gh api "repos/$GITHUB_REPOSITORY/issues/$n" --jq '.body // ""' > "$RUNNER_TEMP/issue.md"; then rm -f "$RUNNER_TEMP/issue.md"; fi
+        env:
+          BODY: ${{ github.event.pull_request.body }}
+          GH_TOKEN: ${{ github.token }}
       - run: npm ci
       - name: Write the page
         run: |
           printf '%s' "$BODY" > "$RUNNER_TEMP/body.md"
-          node scripts/evidence.mjs --base "$(git merge-base "$BASE" HEAD)" --title "$TITLE" --body "$RUNNER_TEMP/body.md" --out "$RUNNER_TEMP/evidence.md" && code=0 || code=$?
+          node scripts/evidence.mjs --base "$(git merge-base "$BASE" HEAD)" --title "$TITLE" --body "$RUNNER_TEMP/body.md" --issue "$RUNNER_TEMP/issue.md" --out "$RUNNER_TEMP/evidence.md" && code=0 || code=$?
           if [ -f "$RUNNER_TEMP/evidence.md" ]; then cat "$RUNNER_TEMP/evidence.md" >> "$GITHUB_STEP_SUMMARY"; else echo "The evidence page could not be written (exit $code)." >> "$GITHUB_STEP_SUMMARY"; fi
           if [ "$code" = 3 ]; then echo "::notice::A person should look at the evidence page (Summary)."; elif [ "$code" != 0 ]; then echo "::warning::A part of the evidence could not be checked. See Summary."; fi
         env:

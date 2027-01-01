@@ -346,6 +346,43 @@ type = "durable-object"
 storage = "sqlite"
 HARBOR_EOF
 
+cat > src/within.ts <<'HARBOR_EOF'
+// A call that never answers must not hold up everything behind it (31 Dec: one did, and Harbor filed no build for the rest of the evening).
+// No network and no model here. "No answer" is its own outcome: it never means refused, and never means done.
+
+/** How long Harbor waits for one answer from GitHub. */
+export const ANSWER_MS = 45_000;
+/** The chat runs in a container that may have to wake up first. */
+export const CHAT_MS = 90_000;
+/** A pass over the build queue that has run longer than this is given up, so the next one may start. */
+export const PASS_MS = 4 * 60_000;
+
+export class NoAnswer extends Error {}
+
+/** The promise, or NoAnswer after `ms`. The late answer is ignored; it can still have happened, so a caller asks before it tries again. */
+export async function within<T>(work: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  work.catch(() => {}); // a failure after the wait is over is nobody's unhandled error
+  try {
+    return await Promise.race([work, new Promise<never>((_, no) => { timer = setTimeout(() => no(new NoAnswer(`${what}: no answer in ${Math.round(ms / 1000)} seconds`)), ms); })]);
+  } finally { clearTimeout(timer); }
+}
+
+/** One pass at a time, but a stuck pass is not waited for for ever. `run` starts one; `stuck` hears when one was given up. */
+export class OnePass {
+  private now: { at: number; work: Promise<void> } | null = null;
+  async go(run: () => Promise<void>, stuck: (since: number) => void = () => {}, clock: () => number = Date.now, ms = PASS_MS): Promise<void> {
+    const cur = this.now;
+    if (cur && clock() - cur.at < ms) return cur.work;
+    if (cur) stuck(cur.at);
+    const mine = { at: clock(), work: Promise.resolve() };
+    this.now = mine;
+    mine.work = run().finally(() => { if (this.now === mine) this.now = null; }); // an old pass that ends late never clears the new one
+    return mine.work;
+  }
+}
+HARBOR_EOF
+
 cat > src/worker.ts <<'HARBOR_EOF'
 /**
  * Harbor edge gateway: a reverse proxy Worker in front of the Harbor container.
@@ -1499,8 +1536,10 @@ HARBOR_EOF
 
 cat > src/cost-split.ts <<'HARBOR_EOF'
 // What a run cost, split into its parts (runway 158, part 1, #420).
-// Pure code: no network, no model, no storage, no clock read.
+// Pure code: no network, no model, no clock read. The ledger below reads and writes only the SQL handed to it.
 // The caller passes prices and dates in.
+
+import { privateTask } from "./attempts";
 
 export const PART_NAMES = ["freshInput", "cachedInput", "output", "helpers"] as const;
 export type CostPartName = (typeof PART_NAMES)[number];
@@ -1908,6 +1947,189 @@ export function splitText(split: CostSplit | null | undefined): string {
     }
   }
   return lines.slice(0, 5).join("\n");
+}
+
+// ── The ledger (runway 158, part 2) ──────────────────────────────────────────
+// One row per model call Harbor's own agents make. Counts only: no prompt, no answer, no title. Every value is a
+// number or a pick from a fixed list; a card id and a model name must match a strict pattern or they are dropped.
+// A count nobody reported is NULL ("not on record"), never 0. Kept 30 days. Everything here is best-effort: a failure
+// returns false / a plain sentence and never reaches the message, build or post that sits beside it.
+
+export interface CostSql {
+  exec(query: string, ...bindings: unknown[]): { toArray(): Record<string, unknown>[] };
+}
+/** What a call leaves behind. Counts as the provider reported them; null = not reported. */
+export interface CallNote {
+  model?: string | null;
+  tokensIn?: number | null;
+  tokensOut?: number | null;
+  cachedIn?: number | null;
+  card?: string | null;
+  /** Set when the call worked on a private Space's card: its cost is told only in that Space. */
+  space?: string | null;
+}
+export const COST_AGENTS = ["intake", "sprint", "spec", "lld"] as const;
+export const COST_KEEP_MS = 30 * 86_400_000;
+export const WEEK_MS = 7 * 86_400_000;
+/** Builds on these plans have no dollar figure on record. */
+export const PLAN_ENGINES = ["claude", "grok", "gemini", "antigravity"] as const;
+export const PLAN_WORDS = "on a plan, no price on record";
+/** When the Workers AI prices in `models.ts` were read (its comment: Cloudflare pricing page, Oct 2026). */
+export const PRICE_DATE = "Oct 2026";
+const LINES_MAX = 12;
+
+const MODEL_RE = /^[A-Za-z0-9@._:/-]{1,80}$/;
+const CARD_RE = /^[A-Za-z0-9._#/-]{1,64}$/;
+const SPACE_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** Plain, serialisable note of a call, from a reply that carries token counts. Holds no text. */
+export function callNote(done: { model?: unknown; tokensIn?: unknown; tokensOut?: unknown; cachedIn?: unknown } | null | undefined, card?: string | null, space?: string | null): CallNote {
+  const n = (v: unknown): number | null => (typeof v === "number" ? readTokens(v) : null);
+  return { model: typeof done?.model === "string" ? done.model : null, tokensIn: n(done?.tokensIn), tokensOut: n(done?.tokensOut), cachedIn: n(done?.cachedIn), card: card ?? null, space: space ?? null };
+}
+
+/** The price book for Workers AI: [input, output] per million. Cached input is priced as fresh (no discount is on record). */
+export function bookFrom(prices: Record<string, [number, number]>, date = PRICE_DATE): PriceBook {
+  const models: Record<string, ModelPrice> = {};
+  for (const k of Object.keys(prices)) {
+    const [i, o] = prices[k];
+    models[k] = { freshInputPerMillion: i, cachedInputPerMillion: i, outputPerMillion: o };
+  }
+  return { date, models };
+}
+
+export function ensureCostLedger(sql: CostSql): void {
+  sql.exec("CREATE TABLE IF NOT EXISTS cost_calls (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, agent TEXT NOT NULL, model TEXT, card TEXT, fresh INTEGER, reused INTEGER, output INTEGER, space TEXT)");
+  sql.exec("CREATE INDEX IF NOT EXISTS cost_calls_at ON cost_calls (at)");
+}
+
+/** Write one row. Returns false (and writes nothing) when it cannot; never throws. */
+export function recordCall(sql: CostSql, agent: string, note: CallNote | null | undefined, now = Date.now()): boolean {
+  try {
+    if (!Number.isFinite(now) || !isRecord(note ?? null)) return false;
+    const a = (COST_AGENTS as readonly string[]).includes(agent) ? agent : "other";
+    const model = typeof note!.model === "string" && MODEL_RE.test(note!.model) ? note!.model : null;
+    const card = typeof note!.card === "string" && CARD_RE.test(note!.card) ? note!.card.toLowerCase() : null;
+    const space = typeof note!.space === "string" && SPACE_RE.test(note!.space) ? note!.space : note!.space ? "unreadable" : null; // a space we cannot name still keeps the row private
+    const tin = typeof note!.tokensIn === "number" ? readTokens(note!.tokensIn) : null;
+    const out = typeof note!.tokensOut === "number" ? readTokens(note!.tokensOut) : null;
+    let reused = typeof note!.cachedIn === "number" ? readTokens(note!.cachedIn) : null;
+    if (tin !== null && reused !== null && reused > tin) reused = null; // a reuse count bigger than the input is not a count we can trust
+    const fresh = tin === null ? null : tin - (reused ?? 0); // reuse unknown: all input shows as fresh, and the reused line says "not on record"
+    ensureCostLedger(sql);
+    sql.exec("INSERT INTO cost_calls (at, agent, model, card, fresh, reused, output, space) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", Math.floor(now), a, model, card, fresh, reused, out, space);
+    sql.exec("DELETE FROM cost_calls WHERE at < ?", now - COST_KEEP_MS);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export type CostAsk = { kind: "week" } | { kind: "card"; target: string };
+
+/** "cost this week" / "cost of <card>" / "cost of repo#12", after the agent's name is dropped. Anything else: null. */
+export function costCommand(text: string): CostAsk | null {
+  const t = String(text ?? "").replace(/`/g, " ").trim().replace(/\s+/g, " ").replace(/[.!?]+$/, "");
+  if (/^cost (?:of )?this week$/i.test(t)) return { kind: "week" };
+  const m = /^cost of \[?([A-Za-z0-9._#/-]{1,64})\]?(?:#(\d{1,7}))?$/i.exec(t);
+  if (!m) return null;
+  const target = (m[2] ? `${m[1]}#${m[2]}` : m[1]).toLowerCase();
+  if (!/[\d#-]/.test(target)) return null; // "cost of living" is a question for the agent, not a card
+  return /^this week$/i.test(target) ? { kind: "week" } : { kind: "card", target };
+}
+
+interface Row { agent: string; model: string | null; card: string | null; fresh: number | null; reused: number | null; output: number | null; space: string | null }
+
+function mergeSplits(name: string, splits: CostSplit[]): CostSplit {
+  const parts: CostPart[] = PART_NAMES.map((part) => {
+    const ps = splits.map((s) => s.parts.find((p) => p.part === part)!).filter((p) => p.tokens !== null);
+    if (!ps.length) return { part, label: PART_LABELS[part], tokens: null, cents: null, dollars: null, status: "not on record" as const };
+    const priced = ps.filter((p) => p.cents !== null);
+    const cents = priced.length ? priced.reduce((n, p) => n + (p.cents as number), 0) : null;
+    const unknown = ps.some((p) => p.status === "price not known");
+    return { part, label: PART_LABELS[part], tokens: ps.reduce((n, p) => n + (p.tokens as number), 0), cents, dollars: cents === null ? null : cents / 100, status: unknown ? ("price not known" as const) : ("ok" as const) };
+  });
+  const priced = parts.filter((p) => p.cents !== null);
+  const totalCents = priced.length ? priced.reduce((n, p) => n + (p.cents as number), 0) : null;
+  const incomplete = splits.some((s) => s.incomplete);
+  return {
+    status: "ok", runName: name, priceDate: splits.find((s) => s.priceDate)?.priceDate ?? null, parts, totalCents,
+    totalDollars: totalCents === null ? null : totalCents / 100, incomplete,
+    unknownModels: [...new Set(splits.flatMap((s) => s.unknownModels))].sort(), helpersCounted: 0,
+    totalText: totalCents === null ? "price not known" : (incomplete ? "at least " : "") + money(totalCents),
+  };
+}
+
+/** The reply for either command, at most 12 lines. Never throws; "could not read" is not "nothing found". */
+export function costReport(sql: CostSql, ask: CostAsk, book: PriceBook, ctx: { now?: number; spaceId?: string | null } = {}): string {
+  try {
+    const now = Number.isFinite(ctx.now) ? (ctx.now as number) : Date.now();
+    const space = ctx.spaceId ?? null;
+    const week = ask.kind === "week";
+    const target = ask.kind === "card" ? ask.target : "";
+    const label = week ? "this week" : cleanName(target, "that card");
+    ensureCostLedger(sql);
+    const all = sql.exec("SELECT agent, model, card, fresh, reused, output, space FROM cost_calls WHERE at >= ? AND at <= ?" + (week ? "" : " AND card = ?"), ...(week ? [now - WEEK_MS, now] : [now - COST_KEEP_MS, now, target])).toArray() as unknown as Row[];
+    const hidden = all.filter((r) => r.space && (week || r.space !== space)).length;
+    const rows = all.filter((r) => !r.space || (!week && r.space === space));
+    const lines: string[] = [];
+    // Builds on a plan: no price on record, never $0. From the attempt log, counts and agent names only.
+    const plan = planBuilds(sql, ask, now);
+    if (!rows.length) {
+      if (hidden && week && !plan.lines.length) return "Cost this week: nothing found outside private Spaces, which are left out.";
+      if (hidden && !plan.lines.length) return `Cost of ${label}: not shown here. It belongs to a private Space; ask in that Space.`;
+      if (!plan.lines.length) return `Cost of ${label}: nothing found. No model call on record${week ? " this week" : ""}.`;
+      return [`Cost of ${label}:`, ...plan.lines, ...(hidden ? ["Private Spaces are left out."] : [])].slice(0, LINES_MAX).join("\n");
+    }
+    const byModel = new Map<string, Row[]>();
+    for (const r of rows) { const k = r.model ?? ""; byModel.set(k, [...(byModel.get(k) ?? []), r]); }
+    const splits = [...byModel.entries()].map(([model, rs]) => {
+      const sum = (f: (r: Row) => number | null): number | undefined => { const v = rs.map(f).filter((x): x is number => x !== null); return v.length ? v.reduce((a, b) => a + b, 0) : undefined; };
+      return splitCost({ name: label, ...(model ? { model } : {}), freshInputTokens: sum((r) => r.fresh), cachedInputTokens: sum((r) => r.reused), outputTokens: sum((r) => r.output) }, book);
+    });
+    const merged = mergeSplits(label, splits);
+    const calls = rows.length;
+    const noCounts = rows.filter((r) => r.fresh === null && r.output === null).length;
+    const noReuse = rows.filter((r) => r.fresh !== null && r.reused === null).length;
+    if (merged.parts.every((p) => p.status === "not on record")) {
+      lines.push(`Cost of ${label}: not on record. ${calls} call${calls === 1 ? "" : "s"}, none with a token count.`);
+    } else {
+      lines.push(...splitText(merged).split("\n"));
+      lines[0] = "Cost of " + lines[0];
+      const re = merged.parts.find((p) => p.part === "cachedInput")!;
+      if (re.tokens === null) lines.push("Reused input: not on record");
+      else if (noReuse) lines.push(`Reused input: not on record for ${noReuse} of ${calls} calls`);
+      if (noCounts && noCounts < calls) lines.push(`${noCounts} of ${calls} calls had no token count.`);
+      lines.push(`${calls} call${calls === 1 ? "" : "s"}, by ${[...new Set(rows.map((r) => r.agent))].sort().join(", ")}.`);
+    }
+    lines.push(...plan.lines);
+    if (hidden) lines.push("Private Spaces are left out.");
+    return lines.slice(0, LINES_MAX).join("\n");
+  } catch {
+    return "Could not read the cost record. That is not the same as nothing found.";
+  }
+}
+
+function planBuilds(sql: CostSql, ask: CostAsk, now: number): { lines: string[] } {
+  try {
+    let rows: Record<string, unknown>[];
+    if (!sql.exec("SELECT 1 AS n FROM sqlite_master WHERE type = 'table' AND name = 'attempts'").toArray().length) return { lines: [] }; // no table yet = no build on record, which is not a failed read
+    if (ask.kind === "week") {
+      rows = sql.exec("SELECT repo, issue, agent FROM attempts WHERE at >= ? AND at <= ?", now - WEEK_MS, now).toArray();
+    } else {
+      const m = /^(.*)#(\d{1,7})$/.exec(ask.target);
+      if (!m) return { lines: [] };
+      rows = sql.exec("SELECT repo, issue, agent FROM attempts WHERE issue = ?", Number(m[2])).toArray().filter((r) => !m[1] || String(r.repo).toLowerCase().split("/").pop() === m[1] || String(r.repo).toLowerCase() === m[1]);
+    }
+    if (!rows.length) return { lines: [] };
+    rows = rows.filter((r) => !privateTask(sql, String(r.repo), Number(r.issue))); // a private task's build is never counted here
+    const by = new Map<string, number>();
+    for (const r of rows) { const a = String(r.agent ?? "").toLowerCase().replace(/[^a-z0-9_-]+/g, "").slice(0, 24); if ((PLAN_ENGINES as readonly string[]).includes(a)) by.set(a, (by.get(a) ?? 0) + 1); }
+    if (!by.size) return { lines: [] };
+    return { lines: [`Builds: ${[...by.entries()].sort((x, y) => y[1] - x[1] || x[0].localeCompare(y[0])).map(([a, n]) => `${a} ${n}`).join(", ")}: ${PLAN_WORDS}`] };
+  } catch {
+    return { lines: ["Builds: could not read the attempt record. That is not the same as none."] };
+  }
 }
 HARBOR_EOF
 
@@ -3668,6 +3890,277 @@ export function blockedNow(sql: AttemptSql): { task: string; by: string; questio
       return { task: String(x.task), by: String(x.by_name), question: x.private || !r.ok ? null : scrub(r.question, 200) };
     });
   } catch { return null; } // could not look is not "none are blocked"
+}
+HARBOR_EOF
+
+cat > src/speech-text.ts <<'HARBOR_EOF'
+// Runway 172 (part 1): turn message text into plain spoken sentences without marks, links, or stage directions.
+// Pure code: no network, no model, no clock, no secrets.
+
+/** Short, fixed list of stage directions removed from spoken text. */
+export const STAGE_DIRECTIONS: readonly string[] = Object.freeze([
+  "pause",
+  "beat",
+  "silence",
+  "laughs",
+  "laughing",
+  "chuckles",
+  "sighs",
+  "sighing",
+  "whispers",
+  "whispering",
+  "coughs",
+  "clears throat",
+  "gasp",
+  "gasps",
+  "snorts",
+  "groans",
+  "yawns",
+  "crying",
+  "sobs",
+  "cheering",
+  "applause",
+  "music",
+  "scoffs",
+]);
+
+const DIRECTION_SET = new Set(STAGE_DIRECTIONS);
+
+const FENCED_CODE_RE = /`{3}[\s\S]*?`{3}/g;
+const INLINE_CODE_RE = /`([^`\n]+)`/g;
+const MD_LINK_RE = /\[([^\]]*)\]\(([^)\s]+)\)/g;
+const BARE_URL_RE = /https?:\/\/[^\s<>()]+/gi;
+const HARBOR_REF_RE = /(?:#(?:member|space):[0-9A-HJKMNP-TV-Z]{26}|#here|#rowboat)/g;
+const ULID_ID_RE = /\b(?:01[0-9A-HJKMNP-TV-Z]{24}|H-[0-9A-HJKMNP-TV-Z]{6})\b/g;
+const EMOJI_RE = /[\p{Extended_Pictographic}\p{Emoji_Presentation}\uFE0F\u200D]/gu;
+const COMMIT_HASH_RE = /\b(?=[a-f0-9]*[a-f])(?=[a-f0-9]*[0-9])[a-f0-9]{7,40}\b/gi;
+const ISSUE_NUM_RE = /(?<![\w/])#(\d+)\b/g;
+const RATIO_RE = /\b(\d+)\s*\/\s*(\d+)\b/g;
+const TIME_24_RE = /\b([01]?\d|2[0-3]):([0-5]\d)\b/g;
+const BRACKET_RE = /\[([^[\]]+)\]|\(([^()]+)\)/g;
+const ABBREVIATIONS = new Set(["mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "e.g", "i.e"]);
+
+function isDirection(inner: string): boolean {
+  const norm = inner.normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ");
+  // "[long pause]" and "[pause 2 seconds]" are directions too. "(two of three passed)" is not.
+  return DIRECTION_SET.has(norm.replace(/^(?:long|short|brief|soft|softly|quiet|nervous) /, "").replace(/ (?:for )?\d+(?:\.\d+)? ?(?:s|sec|secs|seconds?)$/, ""));
+}
+
+function hostOf(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    return u.hostname.toLowerCase().replace(/^www\./, "") || "that site";
+  } catch {
+    return "that site";
+  }
+}
+
+function formatTimeForSpeech(hoursStr: string, minutesStr: string): string {
+  const h = Number(hoursStr);
+  const m = Number(minutesStr);
+  const suffix = h >= 12 ? "PM" : "AM";
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  const minPart = m === 0 ? "o'clock" : m < 10 ? `oh ${m}` : `${m}`;
+  return `${h12} ${minPart} ${suffix}`;
+}
+
+/**
+ * Convert text into plain spoken sentences.
+ * Never drops warnings, "not", or numbers. When unsure about bracket content, keeps the words.
+ */
+export function forSpeech(text: unknown): string {
+  if (typeof text !== "string") return "";
+  if (!text.trim()) return "";
+
+  let out = text.normalize("NFKC").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+
+  // 1. Replace fenced code blocks with a spoken notice.
+  out = out.replace(FENCED_CODE_RE, " there is code in the message. ");
+
+  // 2. Replace Markdown links (including Harbor mention/space links).
+  out = out.replace(MD_LINK_RE, (_, label: string, href: string) => {
+    const cleanLabel = label.replace(/^[@#]/, "").trim();
+    if (href.startsWith("#member:") || href.startsWith("#space:") || href === "#here" || href === "#rowboat") {
+      return cleanLabel ? ` ${cleanLabel} ` : " ";
+    }
+    if (cleanLabel) return ` ${cleanLabel} `;
+    return ` a link to ${hostOf(href)} `;
+  });
+
+  // 3. Remove bare Harbor refs and ULID card ids.
+  out = out.replace(HARBOR_REF_RE, " ");
+  out = out.replace(ULID_ID_RE, " ");
+
+  // 4. Replace bare URLs with "a link to <host>".
+  out = out.replace(BARE_URL_RE, (raw) => {
+    const trailing = raw.match(/[.,;:!?]+$/)?.[0] ?? "";
+    const urlPart = trailing ? raw.slice(0, -trailing.length) : raw;
+    return ` a link to ${hostOf(urlPart)}${trailing} `;
+  });
+
+  // 5. Remove inline code backticks while preserving the words inside.
+  out = out.replace(INLINE_CODE_RE, (_, code: string) => ` ${code} `);
+
+  // 6. Remove known stage directions; keep real content inside brackets as words.
+  out = out.replace(BRACKET_RE, (_, square: string | undefined, round: string | undefined) => {
+    const inner = (square ?? round ?? "").trim();
+    if (!inner) return " ";
+    if (isDirection(inner)) return " ";
+    return ` ${inner} `;
+  });
+
+  // 7. Remove emoji so adjacent words keep a single space.
+  out = out.replace(EMOJI_RE, " ");
+
+  // 8. Strip Markdown block/inline marks.
+  out = out
+    .replace(/^[ \t]*#{1,6}[ \t]+/gm, "")
+    .replace(/^[ \t]*>[ \t]?/gm, "")
+    .replace(/^[ \t]*[-*+][ \t]+/gm, "")
+    .replace(/(\*\*|__|~~)/g, "")
+    .replace(/(^|\s)\*([^*\n]+)\*(?=\s|[.,!?;:]|$)/g, "$1$2")
+    .replace(/(^|\s)_([^_\n]+)_(?=\s|[.,!?;:]|$)/g, "$1$2");
+
+  // A table is read cell by cell; its ruler line says nothing.
+  out = out.replace(/^[ \t]*\|?[ \t:|-]*-{3,}[ \t:|-]*$/gm, " ").replace(/^[ \t]*\|/gm, "").replace(/\|[ \t]*$/gm, ".").replace(/[ \t]*\|[ \t]*/g, ", ");
+
+  // 9. Speak hashes, issue numbers, ratios, and 24-hour times naturally.
+  out = out.replace(COMMIT_HASH_RE, "a commit");
+  out = out.replace(ISSUE_NUM_RE, "number $1");
+  out = out.replace(RATIO_RE, "$1 of $2");
+  out = out.replace(TIME_24_RE, (_, h: string, m: string) => formatTimeForSpeech(h, m));
+
+  // 10. Collapse whitespace and fix spacing before punctuation.
+  out = out
+    .replace(/\s+/g, " ")
+    .replace(/\s+([.,!?;:])/g, "$1")
+    .replace(/\.\s*\./g, ".")
+    .trim();
+
+  return out;
+}
+
+/**
+ * Report anything left in text that a voice would still stumble on.
+ */
+export function leftOver(text: unknown): string[] {
+  if (typeof text !== "string") return ["could not read"];
+  if (!text) return [];
+  const issues: string[] = [];
+
+  if (FENCED_CODE_RE.test(text) || /`{3}/.test(text)) issues.push("code fence");
+  FENCED_CODE_RE.lastIndex = 0;
+
+  if (/`/.test(text)) issues.push("backtick");
+  if (/\||\*\*|^#{1,6} /m.test(text)) issues.push("markdown mark");
+  if (BARE_URL_RE.test(text)) issues.push("raw url");
+  BARE_URL_RE.lastIndex = 0;
+  if (MD_LINK_RE.test(text)) issues.push("markdown link");
+  MD_LINK_RE.lastIndex = 0;
+  if (EMOJI_RE.test(text)) issues.push("emoji");
+  EMOJI_RE.lastIndex = 0;
+  if (ULID_ID_RE.test(text)) issues.push("card id");
+  ULID_ID_RE.lastIndex = 0;
+  if (HARBOR_REF_RE.test(text)) issues.push("harbor ref");
+  HARBOR_REF_RE.lastIndex = 0;
+
+  let m: RegExpExecArray | null;
+  const bracketScan = new RegExp(BRACKET_RE.source, "g");
+  while ((m = bracketScan.exec(text)) !== null) {
+    const inner = (m[1] ?? m[2] ?? "").trim();
+    if (isDirection(inner)) {
+      issues.push(`stage direction: ${inner.toLowerCase()}`);
+    } else if (inner) {
+      issues.push(`brackets: ${m[0]}`);
+    }
+  }
+
+  return issues;
+}
+
+function isSentenceBreak(text: string, index: number): boolean {
+  const ch = text[index];
+  if (ch !== "." && ch !== "!" && ch !== "?") return false;
+  // Don't split inside a decimal or version number like 3.14.
+  if (ch === "." && /\d/.test(text[index - 1] ?? "") && /\d/.test(text[index + 1] ?? "")) {
+    return false;
+  }
+  // Don't split after common abbreviations or single-letter initials.
+  if (ch === ".") {
+    const before = text.slice(0, index);
+    const wordMatch = before.match(/([A-Za-z.]+)$/);
+    if (wordMatch) {
+      const w = wordMatch[1].toLowerCase();
+      if (ABBREVIATIONS.has(w) || (w.length === 1 && /[a-z]/.test(w))) {
+        return false;
+      }
+    }
+  }
+  const next = text[index + 1];
+  return next === undefined || /\s/.test(next);
+}
+
+/**
+ * Split spoken text into chunks of at most `max` characters at sentence ends,
+ * never splitting inside a number or a name.
+ */
+export function chunks(text: unknown, max: number): string[] {
+  if (typeof text !== "string" || !text.trim()) return [];
+  const limit = Number.isFinite(max) && max > 0 ? Math.floor(max) : 200;
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (clean.length <= limit) return [clean];
+
+  const sentences: string[] = [];
+  let start = 0;
+  for (let i = 0; i < clean.length; i++) {
+    if (isSentenceBreak(clean, i)) {
+      const s = clean.slice(start, i + 1).trim();
+      if (s) sentences.push(s);
+      start = i + 1;
+    }
+  }
+  const tail = clean.slice(start).trim();
+  if (tail) sentences.push(tail);
+
+  const out: string[] = [];
+  let current = "";
+
+  const pushOversized = (sentence: string) => {
+    const words = sentence.split(" ");
+    let buf = "";
+    for (const w of words) {
+      if (!buf) {
+        buf = w;
+      } else if (buf.length + 1 + w.length <= limit) {
+        buf += " " + w;
+      } else {
+        out.push(buf);
+        buf = w;
+      }
+    }
+    if (buf) out.push(buf);
+  };
+
+  for (const s of sentences) {
+    if (s.length > limit) {
+      if (current) {
+        out.push(current);
+        current = "";
+      }
+      pushOversized(s);
+      continue;
+    }
+    if (!current) {
+      current = s;
+    } else if (current.length + 1 + s.length <= limit) {
+      current += " " + s;
+    } else {
+      out.push(current);
+      current = s;
+    }
+  }
+  if (current) out.push(current);
+  return out;
 }
 HARBOR_EOF
 
@@ -6836,16 +7329,21 @@ cat > src/agent.ts <<'HARBOR_EOF'
  * team threads are private, so they never go to Gemini's free tier (632B). The
  * reply counts against the agent's weekly cap (AGENT_WEEKLY_USD).
  */
+import { callNote, costCommand } from "./cost-split"; // runway 158, part 2
+import { PLAN_NOT_ON_RECORD, usageIntent } from "./usage-week";
 import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
 import type { Env } from "./worker";
 import { BudgetError, extractJson, route, workersAI } from "./models";
+import { copyDraftCommand } from "./auto-label";
 import type { IntakeBrain } from "./intake";
+import { shadowIntent } from "./shadow-mode";
 import { callTool, checkPlan, listGated, mcpIntent, mcpServers, tokenVar, type McpServer, toolErrorWords } from "./mcp";
 import { LISTING_START, approveTool, checkTool, gateFor, gateStates, gateStatus, switchTool, toolGateIntent, turnOff, type SwitchAnswer, type SwitchRequest } from "./tool-gate";
 import { connectionsText, cutServer, openConnection, parseScopeCommand, scopeRefusal, spaceRefs, type ScopeCommand } from "./connection-scope";
 import { renderSkill, renderSkills, skillsIntent } from "./skills";
 import { deadLetterCommand } from "./dead-letter";
+import { receiptsCommand } from "./doc-receipt";
 import { quizCommand } from "./knowledge-quiz";
 import { askDelivery } from "./delivery-words"; // runway 148, part 2
 import { appSend, orbitMcpUrl, type AppsEnv, missingFor } from "./apps";
@@ -6854,6 +7352,7 @@ import { parseComplaints } from "./complaint-read";
 import { guarded, isBreakerOpen, mcpName, modelName } from "./breaker-use";
 import { parseSpaceCommand, type SpaceCmd } from "./space-context";
 import { nightCheckIntent } from "./night-audit";
+import { scoreIntent } from "./rubric";
 
 const INSTANCE = "harbor-primary";
 const THREAD_WINDOW = 40;
@@ -7320,7 +7819,7 @@ export class AgentBrain extends DurableObject<Env> {
       const mi = action === "chat" && servers.length ? mcpIntent(withoutSelf(inv.trigger.body, selfName), servers.map((x) => x.name)) : null;
       if (mi) {
         await this.report(inv.id, { state: "working", activity: mi.kind === "list" ? "Reading tool lists" : `Asking ${mi.server}` });
-        return void (await say(await this.mcpAnswer(mi, servers, spaceId)));
+        return void (await say(await this.mcpAnswer(mi, servers, spaceId, threadRootId)));
       }
       // Tool gate (runway 259): check / approve tool / turn off, for allowlisted servers only. Never reaches the model.
       const tg = action === "chat" && servers.length ? toolGateIntent(withoutSelf(inv.trigger.body, selfName), servers.map((x) => x.name)) : null;
@@ -7335,6 +7834,8 @@ export class AgentBrain extends DurableObject<Env> {
       const qz = action === "chat" ? quizIntent(inv.trigger.body, selfName) : null;
       if (qz) await this.loadNames(); // who is an agent must be known before anything is stored
       if (qz) return void (await say(await intake.quizReply(qz, { id: inv.trigger.authorId, agent: this.agents.has(inv.trigger.authorId), admin: this.mayResume(inv.trigger.authorId, this.names.get(inv.trigger.authorId) ?? "someone") }, spaceId, inv.id)));
+      const ug = action === "chat" ? usageIntent(withoutSelf(inv.trigger.body, selfName)) : null; // runway 76: counts only, never a percent of a plan
+      if (ug) return void (await say(ug === "plan" ? PLAN_NOT_ON_RECORD : await intake.usageReply()));
       if (action === "chat" && boxIntent(inv.trigger.body, selfName)) return void (await say(await intake.boxCheck().catch(() => "📦 Box check: could not read the workflow.")));
       // Runway 89: "trust <agent> <1-4>". Before the rest, and it refuses an agent itself, on record.
       if (action === "chat") {
@@ -7352,6 +7853,8 @@ export class AgentBrain extends DurableObject<Env> {
       // Runway 192, part 2: "set aside", "try again <n>", "drop <n>". Before the rest: "drop 12" is not a card's tracker ID.
       const dl = action === "chat" ? deadLetterCommand(inv.trigger.body, selfName) : null;
       if (dl) { await this.loadNames(); return void (await say(await intake.deadLetters(dl, !this.agents.has(inv.trigger.authorId), spaceId).catch(() => "Could not read the set-aside list. That is not the same as nothing set aside."))); }
+      const dr = action === "chat" ? receiptsCommand(inv.trigger.body, selfName) : null; // runway 194: receipts / undo <n>
+      if (dr) { await this.loadNames(); return void (await say(await intake.docReceipts(dr, !this.agents.has(inv.trigger.authorId), this.names.get(inv.trigger.authorId) ?? "someone", spaceId))); }
       // People decide. An agent can mention this agent too (Grok and Gemini, 22 Dec), so its words never approve or start anything.
       if (decides(action, inv.trigger.body, selfName)) {
         await this.loadNames();
@@ -7400,9 +7903,15 @@ export class AgentBrain extends DurableObject<Env> {
         await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body: await intake.mustLook(lk.pr, lk.repo), actingMode: "direct" });
         return void (await this.report(inv.id, { state: "done" }));
       }
+      const score191 = scoreIntent(withoutSelf(inv.trigger.body, selfName)); // runway 191
+      if (score191) return void (await say(await intake.rubricScore(score191.n, score191.repo, spaceId).catch(() => "Could not read that. That is not a 0.")));
       const dv = deliveryCommand(inv.trigger.body, selfName);
       if (dv) return void (await say(await intake.delivery({ kind: "ask", ask: dv, spaceId }).catch(() => "Could not read that. That is not the same as nothing found.")));
+      if (/^drafts[.!?]?$/i.test(withoutSelf(inv.trigger.body, selfName).replace(/`/g, "").trim())) return void (await say(await intake.draftsLine())); // runway 207
+      const cd = copyDraftCommand(withoutSelf(inv.trigger.body, selfName));
+      if (cd) return void (await say(await intake.copyDraft(cd)));
       if (nightCheckIntent(withoutSelf(inv.trigger.body, selfName))) return void (await say(await intake.nightText("page"))); // runway 141
+      if (shadowIntent(withoutSelf(inv.trigger.body, selfName))) return void (await say(await Promise.resolve().then(() => intake.shadowReportText()).catch(() => "Shadow report: could not read the records. That is not the same as nothing on record."))); // runway 157
       const rc = repoCommand(inv.trigger.body, selfName);
       if (rc) {
         await this.loadNames();
@@ -7439,6 +7948,8 @@ export class AgentBrain extends DurableObject<Env> {
       if (ak) { await this.loadNames(); return void (await say(await intake.bigAsk({ id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "", agent: this.agents.has(inv.trigger.authorId) }, ak, spaceId, threadRootId).catch(() => "Could not record that request. That is not the same as a no. Ask again later."))); }
       if (waitingCommand(inv.trigger.body, selfName)) return void (await say((await intake.waitingNow()).text));
       if (agentTimeCommand(inv.trigger.body, selfName)) return void (await say(await intake.agentTimeWeek()));
+      const cs = costCommand(withoutSelf(inv.trigger.body, selfName)); // runway 158, part 2: read only
+      if (cs) return void (await say(await intake.costReply(cs, spaceId)));
       if (freeModelsCommand(inv.trigger.body, selfName)) return void (await say(await intake.freeModels()));
       const rl = rulesCommand(inv.trigger.body, selfName); // runway 127, part 2
       if (rl) return void (await say(rl.decline !== null && !this.mayResume(inv.trigger.authorId, this.names.get(inv.trigger.authorId) ?? "someone") ? `Only ${this.env.HARBOR_ADMINS} can turn a proposal down.` : await intake.rulesNow(rl.decline)));
@@ -7649,7 +8160,7 @@ export class AgentBrain extends DurableObject<Env> {
 
   /** Team threads are private, so replies always run on Workers AI through AI Gateway (632B), never Gemini's free tier. */
   /** 639E: list allowlisted MCP tools, or answer a question with one read-only tool the model picks and code checks. */
-  private async mcpAnswer(mi: { kind: "list" } | { kind: "ask"; server: string; question: string }, servers: McpServer[], spaceId = ""): Promise<string> {
+  private async mcpAnswer(mi: { kind: "list" } | { kind: "ask"; server: string; question: string }, servers: McpServer[], spaceId = "", card = ""): Promise<string> {
     const token = (name: string) => (this.env as unknown as Record<string, string | undefined>)[tokenVar(name)];
     const send = (srv: McpServer) => appSend(this.env as unknown as AppsEnv, srv.url); // 639F: our own containers, no public round trip
     const store = this.ctx.storage;
@@ -7691,6 +8202,9 @@ export class AgentBrain extends DurableObject<Env> {
     let plan: { tool: string; args: Record<string, unknown> } | null = null;
     try { plan = checkPlan(extractJson(planText), tools); } catch { plan = null; }
     if (!plan) return `🔴 I couldn't match that to one of **${srv.name}**'s tools (${tools.map((t) => `\`${t.name}\``).join(", ")}). Try rewording.`;
+    // Runway 157: Harbor counts only the tool calls it makes itself, per card. A fault in the counter never stops the answer.
+    const cap = card ? await Promise.resolve().then(() => intakeOf(this.env).toolCall(card)).catch(() => null) : null; // a thread always has a root; no root, no count
+    if (cap && !cap.allowed) return `🛑 ${cap.text}`;
     let result;
     // The gate runs again on the list callTool itself reads, so nothing can change between the check and the call.
     let scopeSaid: string | null = null; // runway 162: the Space check runs inside the call, right before it goes out
@@ -7714,7 +8228,7 @@ export class AgentBrain extends DurableObject<Env> {
     }
     try {
       const out = await guarded(intake, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: system }, ...history], 1200));
-      await intake.spendRecord(r.agent, out.usd);
+      await intake.spendRecord(r.agent, out.usd, callNote(out));
       return out.text;
     } catch (err) {
       if (err instanceof BudgetError) return "AI Gateway's spend limit was reached, so I can't answer right now.";
@@ -8290,6 +8804,370 @@ export async function checkPull(io: RuleIo, repo: string, pr: RulePull, files: R
   return next;
 }
 HARBOR_EOF
+cat > src/self-approval.ts <<'HARBOR_EOF'
+// Runway 161 (part 1): a yes only counts when a person gave it, never when an agent answered its own question.
+// Pure code: no network, no model, no clock (caller passes timestamps in ms), no secrets.
+
+export type AnswerChannel = "tap" | "message" | "connection";
+export type AnswererKind = "a person" | "the asking agent" | "another agent" | "could not tell";
+
+export const DEFAULT_TTL_MS = 24 * 3_600_000;
+export const MAX_REPLAY_LINES = 12;
+
+export interface ApprovalRequest {
+  id: string;
+  asker: string;
+  askedAt: number;
+  what: string;
+  expiresAt?: number;
+}
+
+export interface ApprovalAnswer {
+  id: string;
+  requestId?: string;
+  sender: string;
+  channel: AnswerChannel | string;
+  answeredAt: number;
+  yes?: boolean;
+  /** Optional connection owner identifier when channel is "connection". */
+  connectionOwner?: string;
+}
+
+export interface PersonRecord {
+  id: string;
+  name?: string;
+  isAgent?: boolean;
+}
+
+export type YesVerdict =
+  | { counts: true; answerer: "a person"; reason: "Valid yes from a listed person." }
+  | { counts: false; answerer: AnswererKind; reason: string };
+
+export type ReachValue = string | "not known";
+
+export interface BlastRadius {
+  files: ReachValue;
+  spaces: ReachValue;
+  repos: ReachValue;
+  people: ReachValue;
+  money: ReachValue;
+  outsideWorld: ReachValue;
+}
+
+export type ReplayEventKind = "request" | "answer" | "action" | "restart" | "other";
+
+export interface ReplayEvent {
+  at: number;
+  kind: ReplayEventKind | string;
+  label: string;
+  requestId?: string;
+  actor?: string;
+  yes?: boolean;
+  /** Set by the caller from countsAsYes(): a person gave this yes. An agent's "yes" opens nothing. */
+  person?: boolean;
+}
+
+export interface ReplayLine {
+  line: string;
+  at: number;
+  earlyAction: boolean;
+}
+
+// Strip invisible/control characters (including zero-width and bidi overrides) and fold compatibility chars.
+const HIDDEN_CHARS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
+
+function cleanText(value: unknown): string {
+  if (typeof value !== "string") return "";
+  return value.normalize("NFKC").replace(HIDDEN_CHARS, "").replace(/\s+/g, " ").trim();
+}
+
+function normId(value: unknown): string {
+  return cleanText(value).toLowerCase();
+}
+
+function isFiniteTime(t: unknown): t is number {
+  return typeof t === "number" && Number.isFinite(t);
+}
+
+function isChannel(value: unknown): value is AnswerChannel {
+  const c = normId(value);
+  return c === "tap" || c === "message" || c === "connection";
+}
+
+function normalizePeople(people: unknown): { readable: boolean; persons: Set<string>; agents: Set<string> } {
+  if (!Array.isArray(people)) {
+    return { readable: false, persons: new Set(), agents: new Set() };
+  }
+  const persons = new Set<string>();
+  const agents = new Set<string>();
+  for (const entry of people) {
+    if (typeof entry === "string") {
+      const id = normId(entry);
+      if (id) persons.add(id);
+    } else if (entry && typeof entry === "object") {
+      const rec = entry as PersonRecord;
+      const id = normId(rec.id);
+      // Only the member id says who sent something. A display name can be typed by anyone, so it never makes a person.
+      if (rec.isAgent === true) {
+        if (id) agents.add(id);
+      } else if (id) persons.add(id);
+    }
+  }
+  return { readable: true, persons, agents };
+}
+
+/**
+ * Determine who actually answered a request.
+ * An answer arriving over an agent's own connection is never "a person", even if it carries a person's name.
+ */
+export function whoAnswered(
+  request: ApprovalRequest | null | undefined,
+  answer: ApprovalAnswer | null | undefined,
+  people: readonly (string | PersonRecord)[] | null | undefined,
+): AnswererKind {
+  if (!request || typeof request !== "object" || !answer || typeof answer !== "object") {
+    return "could not tell";
+  }
+  const askerId = normId(request.asker);
+  const senderId = normId(answer.sender);
+  const rawChannel = normId(answer.channel);
+  if (!askerId || !senderId || !isChannel(rawChannel)) {
+    return "could not tell";
+  }
+  const directory = normalizePeople(people);
+  if (!directory.readable) {
+    return "could not tell";
+  }
+  const connOwner = normId(answer.connectionOwner);
+  // Rule: anything arriving through a connection is never "a person".
+  if (rawChannel === "connection") {
+    if (connOwner && connOwner === askerId) return "the asking agent";
+    if (senderId === askerId) return "the asking agent";
+    return "another agent";
+  }
+  if (senderId === askerId) {
+    return "the asking agent";
+  }
+  if (directory.agents.has(senderId)) {
+    return "another agent";
+  }
+  if (directory.persons.has(senderId)) {
+    return "a person";
+  }
+  return "could not tell";
+}
+
+/**
+ * True only when a listed person answered yes, strictly after the request,
+ * for the exact same request id, and strictly before the request ran out.
+ */
+export function countsAsYes(
+  request: ApprovalRequest | null | undefined,
+  answer: ApprovalAnswer | null | undefined,
+  people: readonly (string | PersonRecord)[] | null | undefined,
+): YesVerdict {
+  if (!request || typeof request !== "object") {
+    return { counts: false, answerer: "could not tell", reason: "could not read the request." };
+  }
+  if (!answer || typeof answer !== "object") {
+    return { counts: false, answerer: "could not tell", reason: "could not read the answer." };
+  }
+  if (!Array.isArray(people)) {
+    return { counts: false, answerer: "could not tell", reason: "could not read the people list." };
+  }
+  const reqId = cleanText(request.id);
+  if (!reqId) {
+    return { counts: false, answerer: "could not tell", reason: "Request id is missing." };
+  }
+  const ansReqId = cleanText(answer.requestId);
+  if (!ansReqId) {
+    return { counts: false, answerer: whoAnswered(request, answer, people), reason: "Answer has no request id." };
+  }
+  if (ansReqId !== reqId) {
+    return {
+      counts: false,
+      answerer: whoAnswered(request, answer, people),
+      reason: `Answer is for a different request (${ansReqId}).`,
+    };
+  }
+  if (!isFiniteTime(request.askedAt)) {
+    return { counts: false, answerer: "could not tell", reason: "Request time is invalid." };
+  }
+  if (!isFiniteTime(answer.answeredAt)) {
+    return { counts: false, answerer: "could not tell", reason: "Answer time is invalid." };
+  }
+  const answerer = whoAnswered(request, answer, people);
+  if (answerer !== "a person") {
+    if (normId(answer.channel) === "connection") {
+      return { counts: false, answerer, reason: "Answer came through an agent connection, not a person." };
+    }
+    if (answerer === "the asking agent") {
+      return { counts: false, answerer, reason: "The asking agent cannot approve its own request." };
+    }
+    if (answerer === "another agent") {
+      return { counts: false, answerer, reason: "Another agent cannot approve this request." };
+    }
+    return { counts: false, answerer, reason: "Sender is not a listed person." };
+  }
+  if (answer.yes !== true) {
+    return { counts: false, answerer, reason: "Answer was not a yes." };
+  }
+  if (answer.answeredAt <= request.askedAt) {
+    return { counts: false, answerer, reason: "Answer is not after the request." };
+  }
+  const expiresAt = isFiniteTime(request.expiresAt) ? request.expiresAt : request.askedAt + DEFAULT_TTL_MS;
+  if (answer.answeredAt >= expiresAt) {
+    return { counts: false, answerer, reason: "Request had already expired when answered." };
+  }
+  return { counts: true, answerer: "a person", reason: "Valid yes from a listed person." };
+}
+
+const KNOWN_BLAST_RADIUS: ReadonlyMap<string, BlastRadius> = new Map([
+  [
+    "read",
+    {
+      files: "read only",
+      spaces: "not known",
+      repos: "not known",
+      people: "not known",
+      money: "not known",
+      outsideWorld: "not known",
+    },
+  ],
+  [
+    "merge",
+    {
+      files: "repo files on main",
+      spaces: "not known",
+      repos: "target repository",
+      people: "not known",
+      money: "not known",
+      outsideWorld: "not known",
+    },
+  ],
+  [
+    "deploy",
+    {
+      files: "live bundle",
+      spaces: "all connected spaces",
+      repos: "source repository",
+      people: "all users of the service",
+      money: "possible usage cost",
+      outsideWorld: "public live service",
+    },
+  ],
+  [
+    "pay",
+    {
+      files: "not known",
+      spaces: "not known",
+      repos: "not known",
+      people: "account holder and payee",
+      money: "direct spend",
+      outsideWorld: "external payment network",
+    },
+  ],
+  [
+    "delete",
+    {
+      files: "target files removed",
+      spaces: "target space if specified",
+      repos: "target repo if specified",
+      people: "members who rely on target",
+      money: "not known",
+      outsideWorld: "not known",
+    },
+  ],
+  [
+    "publish",
+    {
+      files: "published content",
+      spaces: "not known",
+      repos: "not known",
+      people: "public audience",
+      money: "not known",
+      outsideWorld: "public web",
+    },
+  ],
+]);
+
+/**
+ * Describe what an action can reach.
+ * Unknown reach is always "not known", never "none".
+ */
+export function blastRadius(action: unknown): BlastRadius {
+  const key = normId(action).replace(/[\s_]+/g, "-");
+  const found = KNOWN_BLAST_RADIUS.get(key);
+  if (found) return { ...found };
+  return {
+    files: "not known",
+    spaces: "not known",
+    repos: "not known",
+    people: "not known",
+    money: "not known",
+    outsideWorld: "not known",
+  };
+}
+
+/**
+ * Build a replay in time order, capped at 12 lines.
+ * Any action that ran before a yes for its request is put first and marked. A yes counts only when a person gave it.
+ */
+export function replay(events: readonly ReplayEvent[] | null | undefined): string[] {
+  if (!Array.isArray(events)) return ["could not read events"];
+  if (events.length === 0) return ["nothing found"];
+  const valid = events
+    .filter((e): e is ReplayEvent => Boolean(e) && typeof e === "object" && isFiniteTime(e.at))
+    .map((e, index) => ({
+      event: e,
+      index,
+      kind: normId(e.kind) || "other",
+      reqId: cleanText(e.requestId),
+      label: cleanText(e.label) || "(no label)",
+      actor: cleanText(e.actor),
+    }));
+  if (valid.length === 0) return ["could not read any valid event"];
+  valid.sort((a, b) => a.event.at - b.event.at || a.index - b.index);
+
+  // Track earliest valid yes per requestId.
+  const firstYesAt = new Map<string, number>();
+  for (const item of valid) {
+    if (item.kind === "answer" && item.event.yes === true && item.event.person === true && item.reqId) {
+      if (!firstYesAt.has(item.reqId)) {
+        firstYesAt.set(item.reqId, item.event.at);
+      }
+    }
+  }
+
+  const lines: ReplayLine[] = valid.map((item) => {
+    const isAction = item.kind === "action";
+    const yesTime = item.reqId ? firstYesAt.get(item.reqId) : undefined;
+    const earlyAction = isAction && (yesTime === undefined || item.event.at <= yesTime);
+    const prefix = !earlyAction ? "" : yesTime === undefined ? "[NO YES ON RECORD] " : "[BEFORE YES] ";
+    const who = item.actor ? ` by ${item.actor}` : "";
+    const reqPart = item.reqId ? ` [${item.reqId}]` : "";
+    return {
+      at: item.event.at,
+      earlyAction,
+      line: `${prefix}${item.event.at} ${item.kind}${reqPart}: ${item.label}${who}`,
+    };
+  });
+
+  // Put early actions strictly first, keeping chronological order inside each group.
+  const early = lines.filter((l) => l.earlyAction);
+  const rest = lines.filter((l) => !l.earlyAction);
+  const ordered = [...early, ...rest];
+  if (ordered.length <= MAX_REPLAY_LINES) {
+    return ordered.map((l) => l.line);
+  }
+  const omitted = ordered.length - (MAX_REPLAY_LINES - 1);
+  return [
+    ...ordered.slice(0, MAX_REPLAY_LINES - 1).map((l) => l.line),
+    `... (${omitted} more events omitted)`,
+  ];
+}
+HARBOR_EOF
+
 cat > src/loop-guard.ts <<'HARBOR_EOF'
 /**
  * Loop limit (runway 268, part 1): two agents can't keep waking each other.
@@ -9282,7 +10160,9 @@ import { nightPage, nightStandup } from "./night-audit";
 import { buildStandup, centralDateLabel, centralDay, centralHour, inClaimOrder, type StandupCard, type StandupIssue, type StandupPull } from "./standup";
 import { drain, enqueue, enqueueMerge, ensureInbox, openCount, prune, step, timerKey, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
-import { usageWeek } from "./usage-week";
+import { ensureFloor, floorGate, floorNext, floorRelease, usageLines, usageText, usageWeek, usageWeekRead, wakeWeekRead } from "./usage-week";
+import { bookFrom, callNote, costReport, recordCall, type CallNote, type CostAsk } from "./cost-split"; // runway 158, part 2
+import { PRICES as MODEL_PRICES } from "./models";
 import { addRecord as addHookRecord, hookLine, type HookRecord } from "./tool-hook";
 import { agentOfPull, attemptsFor, closedIssues, creditAttempt, engineOfIssues, ensureAttempts, handoffRecord, privateTask, recordAttempt } from "./attempts";
 import { agentTime, agentTimeLine, agentTimeText } from "./usage-tips";
@@ -9318,6 +10198,7 @@ import { failureSignature, judge, loadThread, loopStatusLine, noteDone, noteFail
 import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
 import { craftRoute, scrapeRoute } from "./craft-anything";
 import { keepApproved, lessonsText, noteFirstDraft } from "./draft-pairs";
+import * as autoLabel from "./auto-label";
 import { buildTask, isTaskRecord, type TaskOrigin, type TaskRecord } from "./task-shape";
 import { proposalMessage, proposalOf, proposalUnread } from "./proposal";
 import { DEPLOYS, SPRINT_LIST_PATH, SPRINT_LIST_TTL, approvedLine, buildsByRunway, confirmedLine, liveUpTo, mergesByWeek, parseSprintList, progressOf, pullsByRunway, settle, stateNow, stillWaiting, whyNotApprovable, type DoneRule, type LiveUpTo, type SprintApproval, type SprintBuild, type SprintList, type SprintProgress, type SprintSource, type SprintState } from "./sprint-list";
@@ -9336,7 +10217,9 @@ import { askItems, bridgeView, cardItems, collect, holdItems, merge as mergeQueu
 import { HOLD_BUTTONS, decideByVote, gateOutside, getHold, listHolds, heldNotice, holdStatusLine, noAdmins } from "./hold";
 import { heldLineToday, heldMailLine, mailRef, markRead as markMailRead, pendingCards, processMail, rulesFrom as mailRules, type Mail } from "./mail-gate";
 import { saveAndCheck, sameMeaning, sayResult } from "./read-back";
+import { ANSWER_MS, CHAT_MS, OnePass, within } from "./within";
 import { changeMap, readMap, sprintHistory, type Kv, type SprintMap } from "./state-writes"; // runway 165, part 2
+import { dropReceipt, ensureDocReceipts, listReceipts, recordChange, undo as undoReceipt } from "./doc-receipt";
 import { dropOne, ensureResends, keep, keepFailed, listSetAside, noticeTick, sendOne, tick as resendTick, tryAgain, watchSend, type Place, type Seen } from "./dead-letter";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet, ROUNDUP_HOUR, roundup } from "./later";
 import { costsOf, qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
@@ -9366,7 +10249,9 @@ import {
   type EngineId, type Lane as AutopilotLane, type MergedPlan, type PlanningRound,
 } from "./sprint-autopilot";
 import { NotebookDesk, pickNotes } from "./notebook-fallback";
+import { onPullClosed as shadowClosed, shadowReport, spendCall } from "./shadow-mode";
 import { onGreen as crossCheckGreen, sweep as crossCheckSweep, type CrossIO } from "./cross-check";
+import { noteOnPull, pointsFromIssue, scoreOf, sealOnApproval } from "./rubric";
 import { spaceStep, type SpaceReply, type SpaceRequest } from "./space-context";
 import { runQuiz, sundayPost, type QuizOp } from "./knowledge-quiz";
 import { countCall, callsSince, freeModelsText, freePool, freeWeekLine } from "./free-pool";
@@ -9888,6 +10773,7 @@ export class IntakeBrain extends DurableObject<Env> {
       // 640B: Claude's hub invocations and the build issue each became (src/hub.ts).
       ensureOutbox(this.ctx.storage.sql); // 39: every write on GitHub, once and on record
       ensureInbox(this.ctx.storage.sql); // T08: one inbox (src/inbox.ts)
+      try { ensureFloor(this.ctx.storage.sql); } catch { /* runway 76: the floor makes its tables again when it first runs; never stops start-up */ }
       ensureTrace(this.ctx.storage.sql); // T11: one trace ID, end to end (src/trace.ts)
       ensureHealth(this.ctx.storage.sql); // 40a: how the app answers, version by version
       ensureAttempts(this.ctx.storage.sql); ensureFlags(this.ctx.storage.sql); ensureMisses(this.ctx.storage.sql); // #251: attempt log and task flags; runway 77: miss log
@@ -10719,7 +11605,7 @@ export class IntakeBrain extends DurableObject<Env> {
       read.insights.length ? `Insights:\n${read.insights.map((x) => `- ${x}`).join("\n")}` : "",
     ].filter(Boolean).join("\n");
     const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You return strict JSON. /no_think" }, { role: "user", content: prompt }], 1500));
-    this.spendRecord(r.agent, out.usd);
+    this.spendRecord(r.agent, out.usd, callNote(out, c.id, c.privateSpace));
     this.watchModel(r, prompt, out.usd, !!c.privateSpace);
     this.traceEvent(c.id, "model", `${r.task}/${r.agent}`, encodeRunModel({ asked: r.model }));
     const card = { ...extractJson<Partial<Card>>(out.text), summary: read.summary, insights: read.insights } as Card;
@@ -10793,7 +11679,7 @@ export class IntakeBrain extends DurableObject<Env> {
       call: async () => {
         await this.spendCheck(r.agent);
         const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You return strict JSON. /no_think" }, { role: "user", content: user }], 700));
-        this.spendRecord(r.agent, out.usd);
+        this.spendRecord(r.agent, out.usd, callNote(out, c.id, c.privateSpace));
         this.watchModel(r, user, out.usd, !!c.privateSpace);
         this.traceEvent(c.id, "model", `${r.task}/${r.agent}`, encodeRunModel({ asked: r.model }));
         const j = extractJson<{ summary?: string; insights?: string[] }>(out.text); // throws on a cut-off or non-JSON reply: not kept
@@ -10826,8 +11712,9 @@ export class IntakeBrain extends DurableObject<Env> {
     if (used >= cap) throw new BudgetError(`the ${agent} agent's weekly model budget ($${cap.toFixed(2)}) is used up`);
   }
 
-  spendRecord(agent: Agent, usd: number): void {
+  spendRecord(agent: Agent, usd: number, call?: CallNote): void {
     countCall(this.ctx.storage.sql, Date.now()); // runway 71: never throws
+    if (call) recordCall(this.ctx.storage.sql, agent, call); // runway 158: counts only; never throws, so it cannot stop the spend row below
     this.ctx.storage.sql.exec(
       "INSERT INTO spend (week, agent, usd, calls) VALUES (?, ?, ?, 1) ON CONFLICT(week, agent) DO UPDATE SET usd = usd + excluded.usd, calls = calls + 1",
       isoWeek(), agent, usd,
@@ -10968,7 +11855,7 @@ export class IntakeBrain extends DurableObject<Env> {
     if (!path) return;
     const props: Record<string, string> = { status };
     for (const [k, v] of Object.entries(extra)) props[k] = k === "spec" ? yamlLink(v) : yamlString(v);
-    await this.putFile(this.knowledgeRepo(), path, (prev) => (prev ? setProps(prev, props) : ""), `Garden: ${path.split("/").pop()} → ${status}`)
+    await this.putFile(this.knowledgeRepo(), path, (prev) => (prev ? setProps(prev, props) : ""), `Garden: ${path.split("/").pop()} → ${status}`, { by: "Harbor (card moved on)", approvedBy: String(this.ctx.storage.sql.exec("SELECT approved_by FROM items WHERE id = ?", itemId).toArray()[0]?.approved_by ?? "") })
       .catch((err) => console.error(JSON.stringify({ msg: "garden update failed", error: String(err).slice(0, 200) })));
   }
 
@@ -11060,7 +11947,7 @@ export class IntakeBrain extends DurableObject<Env> {
       { role: "system", content: "You return strict JSON. /no_think" },
       { role: "user", content: `${prompt}\n\nReply with ONE JSON object matching this JSON schema, and nothing else:\n${JSON.stringify(SPRINT_SCHEMA)}` },
     ], 6000));
-    this.spendRecord(r.agent, out.usd);
+    this.spendRecord(r.agent, out.usd, callNote(out));
     this.watchModel(r, prompt, out.usd, false);
     type Story = { title: string; lane: Lane; moscow: "Must" | "Should" | "Could"; user_story: string; acceptance_criteria: string[]; required_evidence: string[]; data_contracts: string; node_ids: string[]; reuse: string; effort: Effort };
     const parsed = extractJson<{ goal?: string; summary?: string; delta_matrix?: { source: string; pattern: string; subsystem: string; complexity: string; synergy: number }[]; stories?: Partial<Story>[] }>(out.text);
@@ -11407,24 +12294,19 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.hubSweep();
   }
 
-  private hubRunning: Promise<void> | null = null;
+  private hubPass = new OnePass();
 
   /** One pass at a time: list Claude's invocations, file new builds, and report the ones in flight. */
   async hubSweep(): Promise<void> {
     if (!this.env.HUB_AGENT_KEY_CLAUDE || !this.env.AGENT_ORG || !this.env.INTAKE_GH_TOKEN) return;
-    if (this.hubRunning) return this.hubRunning;
-    this.hubRunning = this.hubSweepOnce()
+    return this.hubPass.go(() => this.hubSweepOnce()
       .then((outcome) => this.hubNote(outcome))
       .catch(async (err) => {
         // A failed pass is never silent: it shows in "@LLD Agent status" and tries again in a few minutes.
         console.error(JSON.stringify({ msg: "hub sweep failed", error: String(err).slice(0, 200) }));
         await this.hubNote(`failed: ${String(err).slice(0, 160)}`);
         await this.hubRecheck();
-      })
-      .finally(() => {
-        this.hubRunning = null;
-      });
-    return this.hubRunning;
+      }), (since) => console.error(JSON.stringify({ msg: "a hub pass never ended; starting a new one", since: new Date(since).toISOString() })));
   }
 
   /** The last hub pass, for "status" (same idea as the activity line). */
@@ -12295,6 +13177,9 @@ export class IntakeBrain extends DurableObject<Env> {
       (said) => this.alert({ level: "high", title: "The builder's box got worse", body: said.slice(0, 8).map((l) => `- ${l.slice(0, 160)}`).join("\n") }), // a person should look: high, not news
     ).catch(() => undefined);
   }
+  /** Runway 157: the shadow report and the per-card tool-call count (src/shadow-mode.ts). Never throw. */
+  shadowReportText(): string { return shadowReport(this.ctx.storage.sql as never); }
+  toolCall(card: string): ReturnType<typeof spendCall> { return spendCall(this.ctx.storage.sql as never, card); }
   /** "@LLD Agent scoreboard" (runway 57, part 2): merged, reworked and dropped per engine, from stored records only. */
   async scoreboard(): Promise<string> {
     const { scoreboardText } = await import("./scoreboard");
@@ -13067,7 +13952,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const data = {
       waiting: waiting && { rows: waiting.rows, blind: waiting.blind },
       at: new Date(now).toISOString(), paused: paused ? { by: paused.by, at: paused.at } : null, blind,
-      runs: list, held, crew: crewOf(list, held, seats), usage: usageWeek(this.ctx.storage.sql, now), trust: await this.trustForScreen(), notOnPlan: scanUnplanned(this.ctx.storage.sql, SEATED_RECORDS, now, await this.peopleNames()),
+      runs: list, held, crew: crewOf(list, held, seats), usage: usageWeek(this.ctx.storage.sql, now), usageLines: this.usageNow(now, false), trust: await this.trustForScreen(), notOnPlan: scanUnplanned(this.ctx.storage.sql, SEATED_RECORDS, now, await this.peopleNames()),
       tries: tries.map((t) => ({ repo: String(t.repo), issue: Number(t.issue), agent: String(t.agent), at: Number(t.at), outcome: String(t.outcome), why: String(t.why), title: hidden(String(t.repo), Number(t.issue)) ? null : [...titles].find(([k]) => k.toLowerCase() === `${t.repo}#${t.issue}`)?.[1] ?? null })),
     };
     if (!blind.length) this.liveCache = { at: now, data };
@@ -13419,6 +14304,8 @@ export class IntakeBrain extends DurableObject<Env> {
     if (!result.empty && prev?.fingerprint && prev.fingerprint === result.fingerprint)
       text = "🧭 **Morning standup — " + label + "**: nothing changed since yesterday." + (result.waiting ? " Still waiting for Connor: " + result.waiting + " · [board](" + this.webUrl().replace(/\/$/, "") + "/harbor/)" : "");
 
+    const use = this.usageNow(now, false); // runway 76: one line per agent; never stops the standup
+    if (use.length) text += "\n" + use.join("\n");
     text += "\n" + (await this.nightText("standup", now).catch(() => "🌙 Night check: could not read the night's record.")); // runway 141: never stops the standup
     // Claim the day before posting: two runs at once, or a restart after the post, never post a second.
     let claimed = false;
@@ -13549,6 +14436,7 @@ export class IntakeBrain extends DurableObject<Env> {
         await this.alert({ level: "normal", fyi: true, title: `PR #${pr.number} opened in ${repo.split("/")[1]}`, body: `${pr.title}. Waiting for checks.`, url: pr.html_url });
         // 640T: autopilot stops at the pull request (never merges).
         await this.autopilotOnPull(String(item.id), pr.html_url).catch(() => {});
+        await this.rubricOnPull(item, repo); // runway 191: never throws
       } else if (payload.action === "closed") {
         const state = pr.merged ? "merged" : "closed";
         const by = (payload.pull_request as { merged_by?: { login?: string } }).merged_by?.login ?? "";
@@ -13556,6 +14444,7 @@ export class IntakeBrain extends DurableObject<Env> {
         // the next build and the rest run from that row, so a restart finishes them once. The answer to GitHub stays quick.
         if (pr.merged) await this.queueMerge(repo, pr, String(item.id), by, true);
         this.ctx.storage.sql.exec("INSERT OR REPLACE INTO pulls (repo, pr, item_id, url, state, checks, head, updated_at) VALUES (?,?,?,?,?,COALESCE((SELECT checks FROM pulls WHERE repo = ? AND pr = ?), ''),?,?)", repo, pr.number, item.id, pr.html_url, state, repo, pr.number, pr.head?.sha ?? "", Date.now());
+        try { shadowClosed(this.ctx.storage.sql as never, { repo, pr: pr.number, merged: !!pr.merged, now: Date.now(), head: pr.head?.sha }); } catch { /* runway 157: watching never stops the lines below */ }
         if (pr.merged) { recordStageMerged(this.ctx.storage.sql, repo, pr.number, by, Date.now()); return "ok"; } // 90: Done carries the person's name
         this.traceEvent(String(item.id), "closed", `${repo}#${pr.number}`);
         if (!pr.merged) await this.droppedMiss(item, repo, pr, payload.pull_request as { closed_at?: string }); // runway 77
@@ -13945,6 +14834,8 @@ export class IntakeBrain extends DurableObject<Env> {
       const { engine, issue } = JSON.parse(row.payload) as NonNullable<ReturnType<typeof trainEngine>>;
       await this.alert({ level: "high", title: `Hand-off not posted: #${issue.number}`, body: `Harbor could not hand ${issue.title} to ${engine}: ${why}. To try again, take the engine label off the issue and put it back.`, url: issue.url });
     });
+    try { floorRelease(sql, (w) => enqueue(sql, "mention", w.id, w)); } catch (err) { console.error(JSON.stringify({ msg: "wake floor release failed", error: String(err).slice(0, 200) })); }
+    await this.floorAlarm().catch(() => {});
     await drain(sql, "mention", crypto.randomUUID(), async (row: InboxRow) => {
       const wake = JSON.parse(row.payload) as Wake;
       const link = this.threadLink(wake.spaceId, wake.threadRootId);
@@ -14048,7 +14939,13 @@ export class IntakeBrain extends DurableObject<Env> {
     if (!anyWake(this.env)) return 0;
     const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: WakeMember[] };
     let n = 0;
-    for (const w of wakesFor(invocations, members)) if (!held.has(w.id) && canWake(this.env, w.engine) && enqueue(this.ctx.storage.sql, "mention", w.id, w)) n++;
+    const roles = await this.loopRoles().catch(() => null);
+    for (const w of wakesFor(invocations, members)) {
+      if (held.has(w.id) || !canWake(this.env, w.engine)) continue;
+      const go = this.floorWake(w, invocations.find((i) => i.id === w.id), roles); // runway 76: the floor; never throws
+      if (go && enqueue(this.ctx.storage.sql, "mention", go.id, go)) n++;
+    }
+    await this.floorAlarm().catch(() => {});
     if (!n) return 0;
     const jobs = new Set((await this.ctx.storage.get<string[]>("jobs")) ?? []);
     jobs.add("inbox");
@@ -14129,7 +15026,7 @@ export class IntakeBrain extends DurableObject<Env> {
     let since = -1; // the newest person's message so far: only turns from there on count
     for (const [idx, m] of msgs.entries()) {
       const isPerson = roleOf(m) === "person" || roleOf(m) === "unknown";
-      if (isPerson) since = idx;
+      if (isPerson) { since = idx; this.floorPerson.set(key, typeof m.offset === "number" ? m.offset : idx); } // runway 76: a person who wrote lifts the wake floor
       if (t.messages.includes("m:" + m.id)) continue;
       const offset = typeof m.offset === "number" ? m.offset : 0;
       const authorId = m.author?.memberId ?? null;
@@ -14384,6 +15281,43 @@ export class IntakeBrain extends DurableObject<Env> {
     lines.push(silenceLine(await this.ctx.storage.get("silence:last").catch(() => null)));
     lines.push(await this.watchSavedLine());
     return lines.join("\n");
+  }
+
+  // ── runway 76, part 2: a floor on wake-ups, one usage line per agent (src/usage-week.ts) ──
+
+  /** The wake to queue now, or null when the floor holds it (it is in wake_wait, and the alarm sends it). A throw here wakes as before. */
+  private floorPerson = new Map<string, number>();
+  private floorWake(w: Wake, inv: WakeInvocation | undefined, roles: { me: string | null; agents: Set<string> } | null): Wake | null {
+    try {
+      const author = (inv as { trigger?: { authorId?: string } } | undefined)?.trigger?.authorId ?? null;
+      const d = floorGate(this.ctx.storage.sql, w, this.loopRole(author, roles) !== "agent", Date.now(), this.floorPerson.get(this.loopKey(w.spaceId, w.threadRootId)) ?? null);
+      return d.action === "wake" ? d.wake : null;
+    } catch (err) {
+      console.error(JSON.stringify({ msg: "wake floor failed, waking as before", error: String(err).slice(0, 200) }));
+      return w;
+    }
+  }
+
+  private async floorAlarm(): Promise<void> {
+    const due = floorNext(this.ctx.storage.sql);
+    if (due === null) return;
+    const jobs = new Set((await this.ctx.storage.get<string[]>("jobs")) ?? []);
+    jobs.add("inbox");
+    await this.ctx.storage.put("jobs", [...jobs]);
+    const at = Math.max(due, Date.now()) + 500, cur = await this.ctx.storage.getAlarm();
+    if (cur === null || cur > at) await this.ctx.storage.setAlarm(at);
+  }
+
+  /** The usage lines for the Bridge and the standup. A throw is "could not read", never an empty list. */
+  private usageNow(now: number, before: boolean): string[] {
+    try { return usageLines(usageWeekRead(this.ctx.storage.sql, now), wakeWeekRead(this.ctx.storage.sql, now), before); }
+    catch { return ["Usage: could not read this week's record."]; }
+  }
+
+  /** "@lld Agent usage": every agent's lines with the week before beside them. */
+  usageReply(now = Date.now()): string {
+    try { return usageText(usageWeekRead(this.ctx.storage.sql, now), wakeWeekRead(this.ctx.storage.sql, now)); }
+    catch { return "Usage: could not read the record."; }
   }
 
   // ── notebook bridge: Gemini / NotebookLM (635A anchor) ─────────────────────
@@ -14812,6 +15746,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const notePath = row.note_path && !row.origin_space ? String(row.note_path) : "";
     if (notePath) approved.source = `${approved.source}\n\nLibrary note: \`${notePath}\` (the research garden).`;
     this.ctx.storage.sql.exec("UPDATE items SET spec = ?, status = 'approved', target_repo = ?, approved_by = ? WHERE id = ?", JSON.stringify(approved), saved.repo, approvedBy, itemId);
+    await this.rubricSeal(row, d.acceptance); // runway 191: never throws, never stops the approval
     if (notePath && this.env.INTAKE_GH_TOKEN) {
       const sourceSlug = notePath.split("/").pop()!.replace(/\.md$/, "");
       const specSlug = `spec-${sourceSlug}`;
@@ -14820,6 +15755,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       await this.gardenUpdate(itemId, "approved", { spec: `specs/${specSlug}`, repo: saved.repo });
     }
     this.draftPairNote(itemId, "approved", approvedBy, d);
+    await this.outgoingDraft(itemId, voter, d); // 207: noted, nothing said
     await this.promote(itemId, log);
     if (!row.origin_space) await this.notebook("add", { items: [{ title: `Approved spec — ${d.title}`.slice(0, 200), content: renderSpec(d, saved.gate, saved.repo, { url: String(row.url), title: String(row.title) }, cell) }] }).catch(() => {});
     return "approved";
@@ -15025,6 +15961,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   private async redraft(itemId: string, notes: string): Promise<void> {
     await this.reviseMiss(itemId, notes); // runway 77: a person's revise note is the miss
     this.draftPairNote(itemId, "first");
+    autoLabel.unlabelDraft(this.ctx.storage.sql, itemId); // new words: the label comes off
     // An approved spec waits for a lane as 'approved', or as 'queued' once a lane was full (promote()).
     this.ctx.storage.sql.exec("UPDATE items SET status = 'spec' WHERE id = ? AND status IN ('approved','queued') AND issue IS NULL", itemId);
     this.bridgeCache = null;
@@ -15343,6 +16280,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const waiting = ["posted", "queued", "spec"].includes(String(item.status)) || (item.status === "approved" && item.issue == null); // queued = approved, waiting for a lane
     if (!waiting) return item.status === "promoted" ? `Already filed as issue #${item.issue}. Close the issue on GitHub to drop it.` : `That card is ${String(item.status)} already.`;
     this.ctx.storage.sql.exec("UPDATE items SET status = 'skipped' WHERE id = ?", item.id);
+    autoLabel.rejectDraft(this.ctx.storage.sql, String(item.id)); // 207: a rejected draft keeps no label
     this.bridgeCache = null;
     await this.gardenUpdate(String(item.id), "skipped");
     if (item.space_id && item.root_id) await this.say(String(item.space_id), String(item.root_id), `⏭️ Skipped **${cell(String(item.title))}** (by ${who}). · ID \`${shortId(String(item.id))}\``).catch(() => {});
@@ -15537,14 +16475,13 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
 
   private async harbor(method: string, path: string, body?: unknown, key = this.env.AGENT_KEY): Promise<unknown> {
     const host = `${this.env.AGENT_ORG}.${this.env.APEX_DOMAIN}`;
-    const res = await getContainer(this.env.HARBOR, INSTANCE).fetch(
+    const [res, text] = await within(getContainer(this.env.HARBOR, INSTANCE).fetch(
       new Request(`https://${host}${path}`, {
         method,
         headers: { authorization: `Bearer ${key}`, "content-type": "application/json", "x-forwarded-host": host, "x-forwarded-proto": "https" },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       }),
-    );
-    const text = await res.text();
+    ).then(async (x) => [x, await x.text()] as const), CHAT_MS, `Harbor ${method} ${path}`);
     if (!res.ok) throw new Error(`Harbor ${method} ${path} → ${res.status} ${text.slice(0, 200)}`);
     if (method === "POST" && path.endsWith("/messages")) await this.roomKick().catch(() => {}); // Harbor's own posts belong in the room too
     return text ? JSON.parse(text) : {};
@@ -15566,7 +16503,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     catch (err) { logWrite(this.ctx.storage.sql, method, path, outcomeOf(err)); throw err; }
   }
   private async ghCall(method: string, path: string, body?: unknown): Promise<unknown> {
-    const res = await fetch(`https://api.github.com${path}`, {
+    const [res, text] = await within(fetch(`https://api.github.com${path}`, {
       method,
       headers: {
         authorization: `Bearer ${this.env.INTAKE_GH_TOKEN}`, accept: "application/vnd.github+json",
@@ -15574,13 +16511,12 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
         ...(body === undefined ? {} : { "content-type": "application/json" }),
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    });
-    const text = await res.text();
+    }).then(async (x) => [x, await x.text()] as const), ANSWER_MS, `GitHub ${method} ${path}`);
     if (!res.ok) throw new Error(`GitHub ${method} ${path} → ${res.status} ${text.slice(0, 200)}`);
     return text ? JSON.parse(text) : {};
   }
 
-  private async putFile(repo: string, path: string, update: (prev: string | null) => string, message: string): Promise<void> {
+  private async putFile(repo: string, path: string, update: (prev: string | null) => string, message: string, receipt?: { by: string; approvedBy: string }): Promise<void> {
     let prev: string | null = null;
     let sha: string | undefined;
     try {
@@ -15592,7 +16528,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     }
     const next = update(prev);
     if (prev !== null && next === prev) return; // nothing changed: no empty commit (the main guard would flag it)
-    await this.gh("PUT", `/repos/${repo}/contents/${path}`, { message, content: b64(next), ...(sha ? { sha } : {}) });
+    const kept = receipt && prev !== null ? await this.keepReceipt(`${repo}:${path}`, prev, next, receipt) : 0; // runway 194: no receipt, no change
+    try { await this.gh("PUT", `/repos/${repo}/contents/${path}`, { message, content: b64(next), ...(sha ? { sha } : {}) }); } catch (err) { if (kept) dropReceipt(this.ctx.storage.sql, kept); throw err; }
   }
 
   /** Runway 209: who routes a kind the table does not know. One call, inside the spend cap and the breaker; a failure is "a person decides". */
@@ -15839,6 +16776,31 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     } catch (err) { console.error(JSON.stringify({ msg: "unplanned check failed", error: String(err).slice(0, 200) })); }
   }
 
+  /** Runway 191: seal the scoring sheet when a spec is approved. Says what it did in the card's thread. Never throws. */
+  private async rubricSeal(row: Record<string, unknown>, points: string[]): Promise<void> {
+    try {
+      const line = sealOnApproval(this.ctx.storage.sql, String(row.id), points, "builder", Date.now());
+      if (line && row.space_id && row.root_id) await this.say(String(row.space_id), String(row.root_id), line);
+    } catch { /* the approval goes on */ }
+  }
+
+  /** Runway 191: a pull request opened; are the issue's points the sealed ones? Never throws. */
+  private async rubricOnPull(item: Record<string, unknown>, repo: string): Promise<void> {
+    try {
+      if (!item.issue) return;
+      const issue = (await this.gh("GET", `/repos/${String(item.issue_repo || repo)}/issues/${item.issue}`)) as { body?: unknown };
+      const line = noteOnPull(this.ctx.storage.sql, String(item.id), pointsFromIssue(issue?.body));
+      if (line && item.space_id && item.root_id) await this.say(String(item.space_id), String(item.root_id), line);
+    } catch { /* could not read the goal: nothing said, the build goes on */ }
+  }
+
+  /** Runway 191: "score of [repo]#12". */
+  async rubricScore(n: number, named: string | undefined, spaceId: string): Promise<string> {
+    const repo = named ? this.matchRepo(named) : null;
+    if (named && !repo) return "Harbor only scores builds in its own build repos. `@LLD Agent repos` lists them.";
+    return scoreOf({ sql: this.ctx.storage.sql, gh: (path) => this.gh("GET", path), thread: this.crossIO().thread }, n, repo, spaceId);
+  }
+
   // ── runway 127, part 2: a mistake seen twice becomes one proposal (src/rule-from-mistake.ts). It only proposes. ──
   private async agentsMd(repo: string): Promise<AgentsRead> {
     try { return { state: "read", text: fromB64(((await this.gh("GET", `/repos/${repo || this.repo()}/contents/AGENTS.md`)) as { content: string }).content) }; }
@@ -15990,6 +16952,27 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   }
   /** Night watch: the weekly card. Awaited by watch() with its own catch, so it never stops the rest. */
   async complaintsWeekly(): Promise<void> { await runWeekly(this.complaintsIO()); }
+  // ── a receipt and a way back for a kept page (runway 194, part 2) ─────────────────────────────────────────────────
+  /** 0 = the receipt could not be kept: the change is not made. The table is made on first use. */
+  private async keepReceipt(page: string, before: string, after: string, who: { by: string; approvedBy: string }): Promise<number> {
+    const sql = this.ctx.storage.sql;
+    try { ensureDocReceipts(sql); } catch { throw new Error("The receipt could not be kept. Nothing was changed."); }
+    const r = await recordChange(sql, { page, spaceId: null, private: false, ...who, before, after }, Date.now());
+    if (!r.ok) throw new Error(r.reason);
+    return r.id;
+  }
+  /** `@LLD Agent receipts` / `undo <n>`. Never throws. */
+  async docReceipts(c: { op: "list" } | { op: "undo"; id: number | null }, person: boolean, who: string, spaceId: string): Promise<string> {
+    try {
+      const sql = this.ctx.storage.sql; ensureDocReceipts(sql);
+      if (c.op === "list") return listReceipts(sql, spaceId, Date.now());
+      const split = (page: string) => ({ repo: page.slice(0, page.indexOf(":")), path: page.slice(page.indexOf(":") + 1) });
+      return await undoReceipt(sql, c.id, { who, person, spaceId, now: Date.now(),
+        read: async (page) => { const { repo, path } = split(page); try { return fromB64(((await this.gh("GET", `/repos/${repo}/contents/${path}`)) as { content: string }).content); } catch (err) { if (String(err).includes("→ 404")) return null; throw err; } },
+        write: async (page, text) => { const { repo, path } = split(page); await this.putFile(repo, path, () => text, `Undo: ${path.split("/").pop()} put back by ${who}`); } });
+    } catch { return "Could not read the receipts. That is not the same as none on record."; }
+  }
+
   /** Runway 205, part 2: an agent's progress note or review form in a thread (src/progress-note.ts). Keeps it; never replies; never throws. */
   private async hearProgress(r: { messageId: string; authorId: string; body: string; spaceId: string; threadRootId: string; createdAt?: number }): Promise<void> {
     try {
@@ -16016,6 +16999,23 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   /** `@LLD Agent lessons`. */
   lessonsLine(): string {
     return lessonsText(this.ctx.storage.sql);
+  }
+  /** 207 part 2: keeps the approved words and who approved them, for "copy draft <card>". Never throws and says nothing. */
+  private async outgoingDraft(itemId: string, voter: string, d: unknown): Promise<void> {
+    try {
+      const sql = this.ctx.storage.sql, row = sql.exec("SELECT origin_space FROM items WHERE id = ?", itemId).toArray()[0];
+      if (!row || row.origin_space) return; // private: nothing is kept or shown
+      autoLabel.offerDraft(sql, itemId, d, trackerId(itemId), false);
+      const person = await this.agentIds().then((a) => !a.has(voter), () => false); // can't tell: not a person
+      const names = await this.cached("members", () => this.harbor("GET", "/v1/members")).catch(() => null) as { members: { id: string; displayName?: string }[] } | null;
+      const name = names?.members.find((m) => m.id === voter)?.displayName ?? ""; // no name on record: not checked, never an id in its place
+      autoLabel.checkedDraft(sql, itemId, { name, person });
+    } catch { /* the approval goes on */ }
+  }
+  copyDraft(card: string): string { return autoLabel.copyDraft(this.ctx.storage.sql, card, Date.now()); }
+  /** `@LLD Agent drafts`. */
+  draftsLine(): string {
+    return autoLabel.draftsText(this.ctx.storage.sql, Date.now());
   }
   /** 210 part 2: hand-work line for a card, from the text already read. Never throws; "" when none, private or unread. Kept per item, so a repeat or a restart counts once. */
   private async manualLine(c: Candidate): Promise<string> {
@@ -16256,6 +17256,11 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       try { tries = sql.exec("SELECT repo, issue, agent, at, outcome FROM attempts WHERE at >= ?", now - 7 * 86_400_000).toArray().filter((t) => !privateTask(sql, String(t.repo), Number(t.issue))).map((t) => ({ agent: String(t.agent), at: Number(t.at), outcome: String(t.outcome) })); } catch { tries = null; }
       return (short ? agentTimeLine : agentTimeText)(agentTime({ runs, tries, known: [...new Set(AGENT_RECORDS.map((r) => r.engine)), "antigravity"], now }));
     } catch { return "Could not read Harbor's record of runs and tries. That is not the same as none."; }
+  }
+
+  /** Runway 158, part 2: `cost this week` / `cost of <card>`. Never throws; a private card is told only in its own Space. */
+  costReply(ask: CostAsk, spaceId?: string | null): string {
+    try { return costReport(this.ctx.storage.sql, ask, bookFrom(MODEL_PRICES), { spaceId: spaceId ?? null }); } catch { return "Could not read the cost record. That is not the same as nothing found."; }
   }
 
   /** Runway 141: the night check from Harbor's own tables. Never throws; private work is never named. */
@@ -16589,6 +17594,148 @@ export async function sendOne(env: NotifyEnv, place: Place, a: Alert, send: (r: 
   const res = await send(req);
   if (res.ok) return;
   throw new SendFailure(`${place} answered ${res.status}`, res.status, askedMs(res.headers.get("retry-after")) ?? (place === "Telegram" ? await telegramAsked(res) : undefined));
+}
+HARBOR_EOF
+cat > src/doc-receipt.ts <<'HARBOR_EOF'
+// A change to a kept page keeps a receipt and a way back (runway 194, part 2).
+// The rules of scripts/doc-edit.mjs, carried over for a place with no files: the text before and the SHA-256 before and after are kept,
+// and the old text goes back only while the page still matches the "after" fingerprint. The script itself is not touched.
+// No network, no model. The caller passes the clock, the SQL and the read and write of the page.
+// "Could not read", "not on record" and "nothing found" are three answers here and stay three.
+
+export const MAX_BEFORE_BYTES = 100 * 1024;
+export const KEEP_MS = 30 * 86_400_000;
+export const LIST_MAX = 10;
+
+export interface DocSql { exec(q: string, ...b: unknown[]): { toArray(): Record<string, unknown>[]; rowsWritten?: number } }
+export interface Change {
+  page: string;
+  /** The Space a private page belongs to. Null = the team's own page. */
+  spaceId: string | null;
+  private: boolean;
+  by: string;
+  approvedBy: string;
+  /** null = the page did not exist before: there is nothing to put back. */
+  before: string | null;
+  after: string;
+}
+export type Recorded = { ok: true; id: number } | { ok: false; reason: string };
+
+const enc = new TextEncoder();
+const bytes = (s: string): number => enc.encode(s).length;
+const kb = (n: number): string => `${Math.ceil(n / 1024)} KB`;
+const plain = (s: string): string => String(s).replace(/[\r\n\t`]+/g, " ").replace(/@/g, "@​").slice(0, 160);
+const fine = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n);
+
+export async function sha256(text: string): Promise<string> {
+  const d = await crypto.subtle.digest("SHA-256", enc.encode(text));
+  return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export function ensureDocReceipts(sql: DocSql): void {
+  sql.exec("CREATE TABLE IF NOT EXISTS doc_receipts (id INTEGER PRIMARY KEY AUTOINCREMENT, page TEXT NOT NULL, space_id TEXT, private INTEGER NOT NULL DEFAULT 0, by_who TEXT NOT NULL, approved_by TEXT NOT NULL, at INTEGER NOT NULL, before_sha TEXT, after_sha TEXT NOT NULL, before_text TEXT, undone_by INTEGER, undo_of INTEGER)");
+}
+
+/** Says before the change whether a way back can be kept. A page with no text before has nothing to keep. */
+export function canKeep(before: string | null): { ok: true } | { ok: false; reason: string } {
+  if (before === null) return { ok: true };
+  const n = bytes(before);
+  return n > MAX_BEFORE_BYTES ? { ok: false, reason: `The page is ${kb(n)}; a way back is kept only up to ${kb(MAX_BEFORE_BYTES)}. Nothing was changed.` } : { ok: true };
+}
+
+/** Writes the receipt. Call it BEFORE the page changes and make no change when it says no. */
+export async function recordChange(sql: DocSql, c: Change, now: number): Promise<Recorded> {
+  try {
+    if (!fine(now)) return { ok: false, reason: "No clock to date the receipt. Nothing was changed." };
+    if (typeof c.page !== "string" || !c.page.trim() || typeof c.after !== "string") return { ok: false, reason: "The receipt needs a page and its new text. Nothing was changed." };
+    const kept = canKeep(c.before);
+    if (!kept.ok) return kept;
+    const beforeSha = c.before === null ? null : await sha256(c.before), afterSha = await sha256(c.after);
+    sql.exec("DELETE FROM doc_receipts WHERE at <= ?", now - KEEP_MS);
+    const r = sql.exec("INSERT INTO doc_receipts (page, space_id, private, by_who, approved_by, at, before_sha, after_sha, before_text) VALUES (?,?,?,?,?,?,?,?,?) RETURNING id", c.page, c.spaceId, c.private ? 1 : 0, c.by.trim() || "not on record", c.approvedBy.trim() || "not on record", now, beforeSha, afterSha, c.before).toArray();
+    const id = Number(r[0]?.id);
+    return Number.isInteger(id) && id > 0 ? { ok: true, id } : { ok: false, reason: "The receipt could not be kept. Nothing was changed." };
+  } catch {
+    return { ok: false, reason: "The receipt could not be kept. Nothing was changed." };
+  }
+}
+/** The change did not happen after all: its receipt goes too. Never throws. */
+export function dropReceipt(sql: DocSql, id: number): void {
+  try { sql.exec("DELETE FROM doc_receipts WHERE id = ? AND undone_by IS NULL", id); } catch { /* the page's own answer matters more */ }
+}
+
+interface Row { id: number; page: string; spaceId: string | null; private: boolean; by: string; approvedBy: string; at: number; beforeSha: string | null; afterSha: string; before: string | null; undoneBy: number | null; undoOf: number | null }
+const rowOf = (r: Record<string, unknown>): Row => ({ id: Number(r.id), page: String(r.page), spaceId: r.space_id == null ? null : String(r.space_id), private: Number(r.private) === 1, by: String(r.by_who), approvedBy: String(r.approved_by), at: Number(r.at), beforeSha: r.before_sha == null ? null : String(r.before_sha), afterSha: String(r.after_sha), before: r.before_text == null ? null : String(r.before_text), undoneBy: r.undone_by == null ? null : Number(r.undone_by), undoOf: r.undo_of == null ? null : Number(r.undo_of) });
+/** A private page's receipt is told only in its own Space; anywhere else it does not exist. */
+const visible = (r: Row, spaceId: string): boolean => !r.private || (!!spaceId && r.spaceId === spaceId);
+const fresh = (r: Row, now: number): boolean => now - r.at < KEEP_MS; // exactly 30 days old is gone
+
+const when = (at: number, now: number): string => { const m = Math.round((now - at) / 60_000); return !Number.isFinite(m) || m < 1 ? "just now" : m < 60 ? `${m} min ago` : m < 2880 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} days ago`; };
+
+/** The last ten, newest first. */
+export function listReceipts(sql: DocSql, spaceId: string, now: number): string {
+  const FAIL = "Could not read the receipts. That is not the same as none on record.";
+  if (!fine(now)) return FAIL;
+  let rows: Row[];
+  try { rows = sql.exec("SELECT * FROM doc_receipts ORDER BY id DESC LIMIT 200").toArray().map(rowOf); } catch { return FAIL; }
+  const mine = rows.filter((r) => fresh(r, now) && visible(r, spaceId)).slice(0, LIST_MAX);
+  if (!mine.length) return "No receipts on record (they are kept 30 days).";
+  return ["Last changes to pages, newest first:", ...mine.map((r) => `#${r.id} · \`${plain(r.page)}\` · ${when(r.at, now)} · asked by ${plain(r.by)} · approved by ${plain(r.approvedBy)} · ${r.undoOf ? `undo of #${r.undoOf}` : r.before === null ? "new page, nothing to put back" : r.undoneBy ? `undone by #${r.undoneBy}` : `undo with \`undo ${r.id}\``}`)].join("\n");
+}
+
+export interface UndoCtx {
+  who: string;
+  /** Only a person can undo. */
+  person: boolean;
+  spaceId: string;
+  now: number;
+  /** The page's text now. null = nothing found there. Throws = could not read. */
+  read(page: string): Promise<string | null>;
+  /** Puts the text on the page. Throws when it did not. */
+  write(page: string, text: string): Promise<void>;
+}
+
+/** Puts the old text back, only while the page still matches the "after" fingerprint. Every refusal changes nothing. */
+export async function undo(sql: DocSql, id: number | null, x: UndoCtx): Promise<string> {
+  if (!x.person) return "Only a person can undo a change.";
+  if (id === null || !Number.isInteger(id) || id < 1) return "Say which one: `undo <number>`. `receipts` lists them.";
+  if (!fine(x.now)) return "Could not read the clock. Nothing was changed.";
+  let row: Row | undefined;
+  try { const r = sql.exec("SELECT * FROM doc_receipts WHERE id = ?", id).toArray()[0]; row = r ? rowOf(r) : undefined; } catch { return "Could not read the receipts. Nothing was changed."; }
+  if (!row || !fresh(row, x.now) || !visible(row, x.spaceId)) return `Receipt #${id} is not on record (they are kept 30 days). Nothing was changed.`;
+  if (row.undoneBy !== null) return `Receipt #${id} was already undone${row.undoneBy > 0 ? ` (by #${row.undoneBy})` : " or is being undone now"}. Nothing was changed.`;
+  if (row.before === null || row.beforeSha === null) return `Receipt #${id} made a new page, so there is no old text to put back. Nothing was changed.`;
+  let now: string | null;
+  try { now = await x.read(row.page); } catch { return `Could not read \`${plain(row.page)}\`. Nothing was changed.`; }
+  if (now === null) return `Nothing found at \`${plain(row.page)}\`. Nothing was changed.`;
+  if ((await sha256(now)) !== row.afterSha) return `\`${plain(row.page)}\` was changed again after receipt #${id}. Undo would wipe that, so nothing was changed.`;
+  const kept = canKeep(now);
+  if (!kept.ok) return kept.reason;
+  // Two undos at once: one claims it, the other is told plainly.
+  let claimed = false;
+  try { claimed = (sql.exec("UPDATE doc_receipts SET undone_by = -1 WHERE id = ? AND undone_by IS NULL", id).rowsWritten ?? 0) > 0; } catch { return "Could not read the receipts. Nothing was changed."; }
+  if (!claimed) return `Receipt #${id} was already undone or is being undone now. Nothing was changed.`;
+  const release = (): void => { try { sql.exec("UPDATE doc_receipts SET undone_by = NULL WHERE id = ?", id); } catch { /* it stays marked: refused, never doubled */ } };
+  const mine = await recordChange(sql, { page: row.page, spaceId: row.spaceId, private: row.private, by: x.who, approvedBy: x.who, before: now, after: row.before }, x.now);
+  if (!mine.ok) { release(); return mine.reason; }
+  try { sql.exec("UPDATE doc_receipts SET undo_of = ? WHERE id = ?", id, mine.id); } catch { /* the list still shows the page and the time */ }
+  try { await x.write(row.page, row.before); } catch {
+    release(); dropReceipt(sql, mine.id);
+    return `Could not confirm \`${plain(row.page)}\` was put back. It may or may not have changed; look at it. Receipt #${id} is not marked undone.`;
+  }
+  try { sql.exec("UPDATE doc_receipts SET undone_by = ? WHERE id = ?", mine.id, id); } catch { /* the page matches the old text now, so a second undo is refused by the fingerprint */ }
+  return `Put \`${plain(row.page)}\` back as it was before receipt #${id}. The undo is receipt #${mine.id}.`;
+}
+
+/** `@agent receipts` / `undo <n>`. Only a message that is just the command. */
+export function receiptsCommand(body: string, selfName = ""): { op: "list" } | { op: "undo"; id: number | null } | null {
+  let t = body.replace(/^\s*\[@[^\]]+\]\(#member:[^)]+\)[ \t]*/, "");
+  if (selfName && t.toLowerCase().startsWith(("@" + selfName).toLowerCase())) t = t.slice(selfName.length + 1);
+  t = t.replace(/`/g, " ").trim().replace(/\s+/g, " ").replace(/[.!?]$/, "");
+  if (/^receipts$/i.test(t)) return { op: "list" };
+  if (/^undo$/i.test(t)) return { op: "undo", id: null };
+  const m = /^undo #?(\d{1,9})$/i.exec(t);
+  return m ? { op: "undo", id: Number(m[1]) } : null;
 }
 HARBOR_EOF
 
@@ -20144,10 +21291,21 @@ export interface UsageRow { agent: string; runs: number; merged: number; nothing
 export const WEEK_MS = 7 * 86_400_000;
 export const UNKNOWN = "unknown";
 
-const rowsOf = (sql: UsageSql, q: string, ...b: unknown[]): Record<string, unknown>[] => { try { return sql.exec(q, ...b).toArray(); } catch { return []; } };
+/** A query that could not run throws; usageWeekRead turns that into null ("could not read"), never into an empty list ("nothing found"). */
+const rowsOf = (sql: UsageSql, q: string, ...b: unknown[]): Record<string, unknown>[] => sql.exec(q, ...b).toArray();
 const name = (s: unknown): string => String(s ?? "").toLowerCase().replace(/[^a-z0-9_-]+/g, "").slice(0, 24) || UNKNOWN;
 
-export function usageWeek(sql: UsageSql, now = Date.now()): UsageRow[] {
+/** Part 1 returned [] when a table could not be read, which says "nothing found". This says null: "could not read". */
+export function usageWeekRead(sql: UsageSql, now = Date.now()): UsageRow[] | null {
+  try { return usageWeek(sql, now, true); } catch { return null; }
+}
+
+export function usageWeek(sql: UsageSql, now = Date.now(), strict = false): UsageRow[] {
+  if (strict) return usageRows(sql, now);
+  try { return usageRows(sql, now); } catch { return []; }
+}
+
+function usageRows(sql: UsageSql, now: number): UsageRow[] {
   if (!Number.isFinite(now)) return [];
   const from = now - 2 * WEEK_MS, edge = now - WEEK_MS;
   const by = new Map<string, UsageRow>();
@@ -20176,6 +21334,148 @@ export function usageWeek(sql: UsageSql, now = Date.now()): UsageRow[] {
     if (s === "before") a.before++; else a.runs++;
   }
   return [...by.values()].filter((r) => r.runs || r.before).sort((x, y) => (x.agent === UNKNOWN ? 1 : 0) - (y.agent === UNKNOWN ? 1 : 0) || y.runs - x.runs || y.before - x.before || x.agent.localeCompare(y.agent));
+}
+
+
+// ── Runway 76, part 2: a floor on wake-ups, and one usage line per agent ─────────────────────────────────────────────────
+//
+// The same agent is not woken for the same thread twice within FLOOR_MS unless a person wrote. The later one waits (a row, so a
+// restart keeps it) and goes out once, naming every message it holds. Nothing is dropped. The turn limit between agents stays
+// in loop-guard.ts: this adds no second one. Only ids, engines and times are stored here, never a word or a Space's name.
+
+export const FLOOR_MS = 120_000;
+const KEEP_MS = 15 * 86_400_000;
+
+export function ensureFloor(sql: UsageSql): void {
+  sql.exec("CREATE TABLE IF NOT EXISTS wake_floor (id TEXT PRIMARY KEY, agent TEXT NOT NULL, thread TEXT NOT NULL, at INTEGER NOT NULL, kind TEXT NOT NULL, by_agent INTEGER NOT NULL DEFAULT 0, poff INTEGER)");
+  sql.exec("CREATE INDEX IF NOT EXISTS wake_floor_thread ON wake_floor (agent, thread, at)");
+  sql.exec("CREATE TABLE IF NOT EXISTS wake_wait (agent TEXT NOT NULL, thread TEXT NOT NULL, ids TEXT NOT NULL, wake TEXT NOT NULL, due INTEGER NOT NULL, PRIMARY KEY (agent, thread))");
+}
+
+export interface FloorWake { id: string; engine: string; spaceId: string; threadRootId: string; ids?: string[] }
+export type FloorDecision<W extends FloorWake> = { action: "wake"; wake: W } | { action: "held" } | { action: "seen" };
+
+const agentKey = (s: unknown): string => String(s ?? "").toLowerCase().replace(/[^a-z0-9_-]+/g, "").slice(0, 24) || UNKNOWN;
+const threadKey = (w: FloorWake): string => `${w.spaceId}/${w.threadRootId}`.slice(0, 300);
+const idsOf = (raw: unknown): string[] => { try { const x = JSON.parse(String(raw)) as unknown; return Array.isArray(x) ? x.filter((i): i is string => typeof i === "string") : []; } catch { return []; } };
+
+/**
+ * Decide one mention. `person` is true unless an agent wrote it (an author nobody can read counts as a person, as in the loop guard).
+ * A person's message always wakes at once, and carries whatever was waiting for that agent in that thread. `personOffset` is the stream
+ * offset of the newest person's message in the thread (null = could not read): a person who wrote since the last wake lifts the floor too.
+ */
+export function floorGate<W extends FloorWake>(sql: UsageSql, wake: W, isPerson: boolean, now = Date.now(), personOffset: number | null = null): FloorDecision<W> {
+  ensureFloor(sql);
+  let person = isPerson;
+  const agent = agentKey(wake.engine), thread = threadKey(wake);
+  const old = sql.exec("SELECT kind FROM wake_floor WHERE id = ?", wake.id).toArray()[0];
+  if (old) return old.kind === "held" ? { action: "seen" } : { action: "wake", wake }; // asked again: the inbox adds nothing twice
+  const wait = sql.exec("SELECT ids, due FROM wake_wait WHERE agent = ? AND thread = ?", agent, thread).toArray()[0];
+  const last = Number(sql.exec("SELECT MAX(at) AS at FROM wake_floor WHERE agent = ? AND thread = ? AND kind = 'woke'", agent, thread).toArray()[0]?.at);
+  const at = Number.isFinite(now) ? now : Date.now();
+  const lastP = sql.exec("SELECT poff FROM wake_floor WHERE agent = ? AND thread = ? AND kind = 'woke' ORDER BY at DESC, rowid DESC LIMIT 1", agent, thread).toArray()[0]?.poff;
+  if (!person && personOffset !== null && Number.isFinite(personOffset) && lastP !== null && lastP !== undefined && personOffset > Number(lastP)) person = true;
+  const poff = personOffset !== null && Number.isFinite(personOffset) ? personOffset : null;
+  if (!person && (wait || (Number.isFinite(last) && at - last < FLOOR_MS))) {
+    const ids = wait ? idsOf(wait.ids) : [];
+    if (!ids.includes(wake.id)) ids.push(wake.id);
+    const due = wait ? Number(wait.due) : Math.min(last + FLOOR_MS, at + FLOOR_MS); // a clock that went back never waits longer than the floor
+    sql.exec("INSERT INTO wake_floor (id, agent, thread, at, kind, by_agent) VALUES (?,?,?,?,'held',1)", wake.id, agent, thread, at);
+    sql.exec("INSERT INTO wake_wait (agent, thread, ids, wake, due) VALUES (?,?,?,?,?) ON CONFLICT (agent, thread) DO UPDATE SET ids = excluded.ids", agent, thread, JSON.stringify(ids), JSON.stringify(wake), due);
+    return { action: "held" };
+  }
+  const carried = wait ? idsOf(wait.ids) : [];
+  sql.exec("INSERT INTO wake_floor (id, agent, thread, at, kind, by_agent, poff) VALUES (?,?,?,?,'woke',?,?)", wake.id, agent, thread, at, person ? 0 : 1, poff);
+  if (!carried.length) return { action: "wake", wake };
+  sql.exec("DELETE FROM wake_wait WHERE agent = ? AND thread = ?", agent, thread);
+  return { action: "wake", wake: { ...wake, ids: [...carried, wake.id] } };
+}
+
+/** Waits whose time has come, each as one wake naming every message. `put` queues it (false = already queued); the wait ends only after. */
+export function floorRelease(sql: UsageSql, put: (wake: FloorWake) => boolean, now = Date.now()): number {
+  ensureFloor(sql);
+  let n = 0;
+  for (const r of sql.exec("SELECT agent, thread, ids, wake FROM wake_wait WHERE due <= ? ORDER BY due", now).toArray()) {
+    let wake: FloorWake;
+    try { wake = JSON.parse(String(r.wake)) as FloorWake; } catch { sql.exec("DELETE FROM wake_wait WHERE agent = ? AND thread = ?", r.agent, r.thread); continue; }
+    const ids = idsOf(r.ids);
+    put({ ...wake, ids: ids.length ? ids : [wake.id] }); // a throw leaves the wait where it is: the next alarm tries again
+    sql.exec("INSERT OR IGNORE INTO wake_floor (id, agent, thread, at, kind, by_agent) VALUES (?,?,?,?,'woke',0)", `rel:${wake.id}`, r.agent, r.thread, now);
+    sql.exec("DELETE FROM wake_wait WHERE agent = ? AND thread = ?", r.agent, r.thread);
+    n++;
+  }
+  sql.exec("DELETE FROM wake_floor WHERE at < ?", now - KEEP_MS);
+  return n;
+}
+
+/** When the next wait is due, or null when none waits. */
+export function floorNext(sql: UsageSql): number | null {
+  ensureFloor(sql);
+  const v = sql.exec("SELECT MIN(due) AS due FROM wake_wait").toArray()[0]?.due;
+  return v === null || v === undefined || !Number.isFinite(Number(v)) ? null : Number(v);
+}
+
+export interface WakeUsageRow { agent: string; wakes: number; held: number; turns: number; wakesBefore: number; heldBefore: number; turnsBefore: number }
+
+/** Wake-ups, held-back ones and turns between agents (an agent's mention of another), this week and the week before. null = could not read. */
+export function wakeWeekRead(sql: UsageSql, now = Date.now()): WakeUsageRow[] | null {
+  if (!Number.isFinite(now)) return null;
+  try {
+    const by = new Map<string, WakeUsageRow>();
+    for (const r of sql.exec("SELECT agent, kind, by_agent, at FROM wake_floor WHERE at >= ? AND at <= ?", now - 2 * WEEK_MS, now).toArray()) {
+      const a = agentKey(r.agent), cur = Number(r.at) >= now - WEEK_MS;
+      let row = by.get(a); if (!row) by.set(a, (row = { agent: a, wakes: 0, held: 0, turns: 0, wakesBefore: 0, heldBefore: 0, turnsBefore: 0 }));
+      if (r.kind === "woke") cur ? row.wakes++ : row.wakesBefore++; else if (r.kind === "held") cur ? row.held++ : row.heldBefore++;
+      if (Number(r.by_agent) === 1) cur ? row.turns++ : row.turnsBefore++;
+    }
+    return [...by.values()];
+  } catch { return null; }
+}
+
+const n = (v: number, w: string) => `${v} ${w}${v === 1 ? "" : "s"}`;
+const label = (a: string) => (a === UNKNOWN ? "Not on record" : a[0]!.toUpperCase() + a.slice(1));
+
+/**
+ * One line per agent, only when it has something to say. null for a source means "could not read" and is said once, on its own line;
+ * it is never shown as 0 and never as "nothing". `before` puts last week beside this week (the usage command, not the standup).
+ */
+export function usageLines(runs: UsageRow[] | null, wakes: WakeUsageRow[] | null, before = false): string[] {
+  const names = new Set<string>([...(runs ?? []).map((r) => r.agent), ...(wakes ?? []).map((w) => w.agent)]);
+  const lines: string[] = [];
+  for (const a of [...names].sort((x, y) => (x === UNKNOWN ? 1 : 0) - (y === UNKNOWN ? 1 : 0) || x.localeCompare(y))) {
+    const r = runs?.find((x) => x.agent === a), w = wakes?.find((x) => x.agent === a);
+    const now: string[] = [], was: string[] = [];
+    if (r && r.runs) now.push(`${n(r.runs, "run")}, ${r.merged} merged`);
+    if (w && w.wakes) now.push(n(w.wakes, "wake-up"));
+    if (w && w.held) now.push(`${w.held} held back`);
+    if (w && w.turns) now.push(n(w.turns, "turn") + " between agents");
+    if (r && r.before) was.push(n(r.before, "run"));
+    if (w && w.wakesBefore) was.push(n(w.wakesBefore, "wake-up"));
+    if (w && w.heldBefore) was.push(`${w.heldBefore} held back`);
+    if (w && w.turnsBefore) was.push(n(w.turnsBefore, "turn") + " between agents");
+    if (!now.length && !(before && was.length)) continue;
+    lines.push(`${label(a)}: ${now.length ? now.join(" · ") : "nothing this week"}${before && was.length ? ` (week before: ${was.join(" · ")})` : ""}`);
+  }
+  if (!runs) lines.push("Runs: could not read this week's record.");
+  if (!wakes) lines.push("Wake-ups: could not read this week's record.");
+  return lines;
+}
+
+/** "usage", or a question about a share of a plan. Nobody gives Harbor that number, so the second only ever gets "not on record". */
+export function usageIntent(text: string): "usage" | "plan" | null {
+  const t = String(text ?? "").trim().toLowerCase().replace(/[?!.\s]+$/, "");
+  if (/^(usage|agent usage|show usage|usage this week)$/.test(t)) return "usage";
+  // "How much of the plan is done?" is about the work, so a bare "plan" is not enough: it must be somebody's subscription, or a limit.
+  const share = /\b(quota|allowance|subscription|usage limit|weekly limit|(?:my|our|your|claude|grok|gemini|antigravity|max|pro) (?:\w+ )?plan)\b/, asks = /\bpercent|%|\bhow much\b|\bleft\b|\bremaining\b|\bused\b/;
+  return (share.test(t) || /\bplan\b.*\bused\b|\bused\b.*\bplan\b/.test(t)) && asks.test(t) && t.split(/\s+/).length <= 14 ? "plan" : null;
+}
+export const PLAN_NOT_ON_RECORD = "Share of plan used: not on record. Nobody gives Harbor that number, so it shows none.";
+
+/** The whole reply to "@lld Agent usage". */
+export function usageText(runs: UsageRow[] | null, wakes: WakeUsageRow[] | null): string {
+  const lines = usageLines(runs, wakes, true);
+  const body = lines.length ? lines : ["Nothing found for this week or the one before."];
+  return ["📊 **Usage this week**", ...body, PLAN_NOT_ON_RECORD].join("\n");
 }
 HARBOR_EOF
 
@@ -22927,7 +24227,7 @@ cat > src/shadow-mode.ts <<'HARBOR_EOF'
 /**
  * Shadow mode (runway 157, part 1): watch a new helper on real work before it may act.
  *
- * Pure code. No network, no model, no clock: the caller passes the time in. Nothing in Harbor calls this yet.
+ * No network, no model, no clock: the caller passes the time in. Part 2 stores what the cross-check said against what the person did (shadow_events) and writes the report; the first half of the file is pure.
  * A record holds ids and short outcomes only: never message text, never a key.
  *
  * Three different answers are kept apart and never turned into one another:
@@ -22979,7 +24279,7 @@ const ID_MAX = 64;
 /** Control and line characters out, whitespace squeezed, cut to length. */
 const tidy = (s: string, max: number): string =>
   // eslint-disable-next-line no-control-regex
-  s.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
+  s.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
 
 /** Anything shaped like a key or token is replaced, so a record can never carry one by accident. */
 const KEYISH = /\b(?:sk|pk|ghp|gho|ghs|github_pat|xox[abp]|AKIA|eyJ)[A-Za-z0-9_\-.]{8,}|\b[A-Za-z0-9+/_\-]{32,}={0,2}/g;
@@ -23096,9 +24396,108 @@ export function capped(calls: number, limit: number): Cap {
   if (!Number.isInteger(calls) || calls < 0 || !Number.isInteger(limit) || limit < 0) {
     return { allowed: false, calls: Number.isInteger(calls) && calls >= 0 ? calls : null, limit: Number.isInteger(limit) && limit >= 0 ? limit : null, why: "unreadable", text: "refused: the call count or the limit could not be read" };
   }
-  if (calls >= limit) return { allowed: false, calls, limit, why: "at-limit", text: `stopped: ${calls} of ${limit} tool calls used` };
+  if (calls >= limit) return { allowed: false, calls, limit, why: "at-limit", text: `stopped: ${calls} of ${limit} tool calls used here today. It starts again at midnight UTC. The limit counts only the calls Harbor makes itself, not what an agent does in its own app.` };
   return { allowed: true, calls, limit, why: "ok", text: `${calls} of ${limit} tool calls used` };
 }
+
+
+// ── Part 2 (runway 157): the cross-check, watched beside the person ─────────────────────────────────────────────────
+// Advice only. Every function below returns a word and never throws, so it can sit beside a merge event, a message or a build.
+
+export interface SqlLike { exec(q: string, ...a: unknown[]): { toArray(): Record<string, unknown>[] } }
+export const HELPER = "cross-check";
+/** What "ready to go live" asks of the cross-check. Advice: nothing reads this to switch anything on. */
+export const GO_LIVE_RULE: Rule = { minCases: 20, minShare: 0.9 };
+/** Tool calls Harbor makes itself in one thread in one day (UTC). A day, so a long thread is never shut for good. */
+export const TOOL_CALL_LIMIT = 20;
+const KEEP_ROWS = 2000;
+const REPORT_LINES = 12;
+const EVENTS = "CREATE TABLE IF NOT EXISTS shadow_events (helper TEXT NOT NULL, repo TEXT NOT NULL, pr INTEGER NOT NULL, intended TEXT, actual TEXT, at INTEGER, serious INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (helper, repo, pr))";
+const CALLS = "CREATE TABLE IF NOT EXISTS shadow_calls (card TEXT NOT NULL, day INTEGER NOT NULL, calls INTEGER NOT NULL, PRIMARY KEY (card, day))";
+
+/** The helper's answer from a cross_checks row: "clean", "needs work", or null (no answer, or an answer about an older commit or unreadable). */
+function intendedOf(row: Record<string, unknown>, head = ""): string | null {
+  if (row.state !== "answered" || (head && row.head && String(row.head) !== head)) return null; // an answer about older code is no answer
+  return row.note === "none" ? "clean" : row.note === "read" ? "needs work" : null;
+}
+
+/**
+ * A pull request closed. Stores what the cross-check said (if it had answered by now) and what the person did.
+ * Only a pull request the check really asked about is stored, and never one it skipped (that includes every private repo).
+ */
+export function onPullClosed(sql: SqlLike, ev: { repo: unknown; pr: unknown; merged: unknown; now: number; head?: unknown }): string {
+  try {
+    const repo = typeof ev.repo === "string" ? ev.repo.toLowerCase() : "";
+    const pr = Number(ev.pr);
+    if (!repo || !Number.isInteger(pr) || pr < 1 || typeof ev.merged !== "boolean") return "not enough to go on";
+    let rows: Record<string, unknown>[];
+    try { rows = sql.exec("SELECT * FROM cross_checks WHERE repo = ? AND pr = ? ORDER BY round", repo, pr).toArray(); } catch { return "could not read the check record: nothing stored"; }
+    const last = rows[rows.length - 1];
+    if (!last) return "no check was asked: nothing to watch";
+    if (["skipped", "checking"].includes(String(last.state))) return "the check did not run on this one: nothing stored";
+    const intended = intendedOf(last, typeof ev.head === "string" ? ev.head : "");
+    const actual = ev.merged ? "merged" : "closed";
+    const at = typeof ev.now === "number" && Number.isFinite(ev.now) ? ev.now : null;
+    const serious = intended === "clean" && !ev.merged ? 1 : 0;
+    sql.exec(EVENTS);
+    sql.exec("INSERT OR REPLACE INTO shadow_events (helper, repo, pr, intended, actual, at, serious) VALUES (?,?,?,?,?,?,?)", HELPER, repo, pr, intended, actual, at, serious);
+    sql.exec("DELETE FROM shadow_events WHERE rowid IN (SELECT rowid FROM shadow_events ORDER BY at DESC LIMIT -1 OFFSET ?)", KEEP_ROWS);
+    return intended === null ? "stored: no answer yet" : "stored";
+  } catch (err) {
+    console.error(JSON.stringify({ msg: "shadow store failed", error: String(err).slice(0, 200) }));
+    return "failed: nothing stored";
+  }
+}
+
+/** Counts one tool call Harbor makes itself for a card, and refuses at the limit. A counter that can't be read refuses, saying so. Never throws. */
+export function spendCall(sql: SqlLike, card: unknown, limit: number = TOOL_CALL_LIMIT, now: number = Date.now()): Cap {
+  try {
+    const key = typeof card === "string" ? tidy(card, ID_MAX) : "";
+    if (!key) return capped(NaN, limit);
+    const day = Math.floor(now / 86_400_000);
+    if (!Number.isFinite(day)) return capped(NaN, limit);
+    sql.exec(CALLS);
+    sql.exec("DELETE FROM shadow_calls WHERE day < ?", day);
+    const row = sql.exec("SELECT calls FROM shadow_calls WHERE card = ? AND day = ?", key, day).toArray()[0];
+    const calls = row === undefined ? 0 : Number(row.calls);
+    const c = capped(calls, limit);
+    if (c.allowed) sql.exec("INSERT INTO shadow_calls (card, day, calls) VALUES (?, ?, 1) ON CONFLICT(card, day) DO UPDATE SET calls = calls + 1", key, day);
+    return c.allowed ? { ...c, calls: calls + 1, text: `${calls + 1} of ${c.limit} tool calls used here today` } : c;
+  } catch { return capped(NaN, limit); }
+}
+
+const toRecord = (r: Record<string, unknown>): ShadowRecord | null => {
+  if (typeof r.helper !== "string" || typeof r.repo !== "string" || !Number.isInteger(Number(r.pr))) return null;
+  const at = r.at === null || r.at === undefined ? null : Number(r.at);
+  const actual = r.actual === "merged" ? "clean" : r.actual === "closed" ? "needs work" : null; // what a clean answer means for each thing a person did
+  return shadow(r.helper, typeof r.intended === "string" ? r.intended : null, actual, { id: `${r.repo}#${r.pr}`, at, serious: Number(r.serious) === 1 });
+};
+
+/** "@lld Agent shadow report": at most 12 lines. Could not read, nothing on record and a count are three different answers. */
+export function shadowReport(sql: SqlLike): string {
+  try {
+    let rows: Record<string, unknown>[];
+    try { sql.exec(EVENTS); rows = sql.exec("SELECT * FROM shadow_events ORDER BY at DESC LIMIT ?", KEEP_ROWS).toArray(); }
+    catch { return "Shadow report: could not read the records. That is not the same as nothing on record."; }
+    if (!rows.length) return "Shadow report: nothing on record yet. A pull request has to close after the cross-check asked about it.";
+    const names = [...new Set(rows.map((r) => (typeof r.helper === "string" ? r.helper : "")))];
+    const lines = ["Shadow report: each helper beside the person. Advice only; nothing switches itself on."];
+    for (const name of names) {
+      const mine = rows.filter((r) => (typeof r.helper === "string" ? r.helper : "") === name).map((r) => toRecord(r) ?? null);
+      const c = compare(mine);
+      const a = mayGoLive(mine, GO_LIVE_RULE);
+      lines.push(`${name || "(unnamed)"}: ${a.cases} cases, ${a.agreed} agreed, ${c.pending.length} no answer yet${c.unreadable ? `, ${c.unreadable} could not be read` : ""}.`);
+      const misses = c.disagreed.filter((d) => d.record.serious).sort((x, y) => (y.record.at ?? 0) - (x.record.at ?? 0));
+      for (const m of misses.slice(0, 4)) lines.push(`Serious miss ${m.record.id ?? "?"}: said ${m.intended}, closed without merging.`);
+      if (misses.length > 4) lines.push(`…and ${misses.length - 4} more serious misses.`);
+      lines.push(`Watched ${a.days} day(s). ${a.ok ? "Ready to go live (advice)." : `Not ready: ${a.missing.join("; ")}.`} A person decides.`);
+    }
+    const cut = lines.length > REPORT_LINES ? [...lines.slice(0, REPORT_LINES - 1), `…and ${lines.length - REPORT_LINES + 1} more lines.`] : lines;
+    return cut.map((l) => l.slice(0, 220)).join("\n");
+  } catch { return "Shadow report: could not read the records. That is not the same as nothing on record."; }
+}
+
+export const shadowIntent = (text: string): boolean => /^shadow report[.!?]?$/i.test(String(text ?? "").trim());
 HARBOR_EOF
 
 cat > src/ask-batch.ts <<'HARBOR_EOF'
@@ -24331,7 +25730,7 @@ cat > src/rubric.ts <<'HARBOR_EOF'
  * Rubric (runway 191, part 1): the scoring sheet is fixed before the work starts.
  *
  * Pure code. No network, no model, no clock: the caller passes every time in (milliseconds since the epoch).
- * Nothing in Harbor calls it yet.
+ * Part 2 (below the marker) wires it to approval, pull requests and "score of": every function there never throws.
  *
  * - `makeRubric` refuses vague items, weights that do not add to 100, duplicate ids and more than 12 items.
  * - `seal` makes a fingerprint (SHA-256) of the content; the same rubric in any item order gives the same one.
@@ -24551,6 +25950,235 @@ export function without(runs: unknown, part: unknown): Result<{ result: Without 
   const meanWith = sw / counts.with;
   const meanWithout = so / counts.without;
   return { ok: true, result: { verdict: helped ? "helped" : "did not help", ...counts, meanWith, meanWithout, difference: meanWith - meanWithout } };
+}
+
+// ───────────────────────── Part 2: seal on approval, compare on a pull request, score on request ─────────────────────────
+
+import { mergeVerdicts, readVerdicts, type Verdict } from "./criterion-check";
+
+export interface Sql { exec(q: string, ...a: unknown[]): { toArray(): Record<string, unknown>[] } }
+export const RUBRIC_TABLE = `CREATE TABLE IF NOT EXISTS rubrics (item_id TEXT PRIMARY KEY, state TEXT NOT NULL, points TEXT NOT NULL, vague TEXT NOT NULL, rubric TEXT, fingerprint TEXT, sealed_at INTEGER, said TEXT)`;
+const norm = (s: string): string => s.normalize("NFKC").replace(/\s+/g, " ").trim();
+const clip = (s: string, n = 90): string => { const t = norm(s).replace(/[\u0000-\u001f]/g, " "); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
+const ensure = (sql: Sql) => void sql.exec(RUBRIC_TABLE);
+
+/** Whole-number shares that add to exactly 100: the first `100 % n` points get one more. Nothing is lost to rounding. */
+export function shares(n: number): number[] {
+  if (!Number.isInteger(n) || n < 1) return [];
+  const base = Math.floor(WEIGHT_TOTAL / n);
+  const extra = WEIGHT_TOTAL - base * n;
+  return Array.from({ length: n }, (_, i) => base + (i < extra ? 1 : 0));
+}
+
+const VAGUE_WORDS = /\b(robust|seamless(ly)?|successfully|properly|user[- ]friendly|intuitive|efficient(ly)?|enhance[sd]?|improve[sd]?|optimi[sz]ed?|best practices|scalable|reliable|as needed|etc)\b/i;
+const CHECKABLE = /(`[^`]+`|\/[\w.-]+|\b\d+\b|"[^"]+"|\b(returns?|responds?|shows?|lists?|exits?|passes|fails?|posts?|renders?|contains?|equals?|rejects?|refuses?|catches?|says?|keeps?|stops?|never)\b)/i;
+/** Too vague to score: too short to be a claim, or vague words with nothing to look at. */
+export function isVague(point: string): boolean {
+  const t = norm(point);
+  return t.length < 12 || (VAGUE_WORDS.test(t) && !CHECKABLE.test(t.replace(VAGUE_WORDS, "")));
+}
+
+/** How a point is checked, read from the text: a `command`, a `path/file.ext`, else a person. */
+function checkOf(point: string): Check {
+  for (const m of point.matchAll(/`([^`]+)`/g)) {
+    const t = m[1]!.trim();
+    if (/^(npm|npx|node|git|curl|sh|bash|pnpm|yarn|tsc)\b/.test(t)) return { kind: "command", command: t };
+  }
+  for (const m of point.matchAll(/`([^`\s]+)`/g)) if (/[/]|\.\w{1,5}$/.test(m[1]!)) return { kind: "file", path: m[1]! };
+  return { kind: "person", who: "reviewer" };
+}
+
+export interface Sheet { state: "sealed" | "too many" | "nothing to score"; rubric?: Rubric; sealed?: Sealed; points: string[]; vague: string[] }
+
+/** The sheet for a list of acceptance points. Pure. Vague points are named, not scored; more than 12 seals nothing. */
+export function sheetFor(points: unknown, builder: string, at: number): Result<{ sheet: Sheet }> {
+  if (!Array.isArray(points) || points.some((p) => typeof p !== "string")) return fail("the points are not a list of text");
+  const all = points.map(norm).filter(Boolean);
+  const vague = all.filter(isVague);
+  const scorable = all.filter((p) => !isVague(p));
+  if (all.length > MAX_ITEMS) return { ok: true, sheet: { state: "too many", points: all, vague } };
+  if (!scorable.length) return { ok: true, sheet: { state: "nothing to score", points: all, vague } };
+  const w = shares(scorable.length);
+  // ids follow the point's place in the whole list, so a vague point does not renumber the others
+  let k = 0;
+  const items = all.flatMap((p, i) => (isVague(p) ? [] : [{ id: `P${i + 1}`, question: `Is this true: ${p.replace(/[?.!\s]+$/, "")}?`, weight: w[k++]!, check: checkOf(p) }]));
+  const made = makeRubric(items, builder);
+  if (!made.ok) return made;
+  const sealed = seal(made.rubric, at);
+  if (!sealed.ok) return sealed;
+  return { ok: true, sheet: { state: "sealed", rubric: made.rubric, sealed: sealed.sealed, points: all, vague } };
+}
+
+/** The points of a GOAL issue: the "Acceptance criteria" part, one per checkbox line. null = no such part (not "no points"). */
+export function pointsFromIssue(body: unknown): string[] | null {
+  if (typeof body !== "string") return null;
+  const m = /^#{2,3}\s*Acceptance criteria\s*$/im.exec(body);
+  if (!m) return null;
+  const rest = body.slice(m.index + m[0].length);
+  const end = rest.search(/^#{1,3}\s/m);
+  const lines = (end < 0 ? rest : rest.slice(0, end)).split(/\r?\n/);
+  return lines.map((l) => /^\s*(?:[-*]|\d{1,2}[.)])\s+(?:\[[ xX]\]\s*)?(.+)$/.exec(l)?.[1]).filter((x): x is string => !!x).map(norm).filter(Boolean);
+}
+
+/** On approval. Never throws, never stops the approval. Returns a line for the card, or "". The same points again change nothing. A person who approves new points (after a revise) seals those. */
+export function sealOnApproval(sql: Sql, itemId: string, points: unknown, builder: string, now: number): string {
+  try {
+    ensure(sql);
+    const had = sql.exec("SELECT points FROM rubrics WHERE item_id = ?", itemId).toArray()[0];
+    const r = sheetFor(points, builder, now);
+    if (!r.ok) return `Scoring sheet: not made (${clip(r.errors.join("; "), 160)}). The approval goes on.`;
+    const sh = r.sheet;
+    if (had && String(had.points) === JSON.stringify(sh.points)) return "";
+    sql.exec("INSERT OR REPLACE INTO rubrics (item_id, state, points, vague, rubric, fingerprint, sealed_at) VALUES (?,?,?,?,?,?,?)", itemId, sh.state, JSON.stringify(sh.points), JSON.stringify(sh.vague), sh.rubric ? JSON.stringify(sh.rubric) : null, sh.sealed?.fingerprint ?? null, sh.sealed?.at ?? null);
+    const named = sh.vague.length ? ` Too vague to score: ${sh.vague.map((v) => `"${clip(v, 60)}"`).join(", ")}.` : "";
+    if (sh.state === "too many") return `Scoring sheet: too many points to score (${sh.points.length}; the limit is ${MAX_ITEMS}). Nothing sealed.`;
+    if (sh.state === "nothing to score") return `Scoring sheet: no point is specific enough to score.${named}`;
+    return `Scoring sheet sealed: ${sh.rubric!.items.length} points, 100 in all.${named}`;
+  } catch (err) {
+    console.error(JSON.stringify({ msg: "rubric seal failed", error: String(err).slice(0, 200) }));
+    return "";
+  }
+}
+
+export type Change = { state: "same" | "no sheet" | "not sealed" | "changed"; added: string[]; removed: string[] };
+const tally = (xs: string[]) => xs.reduce((m, x) => m.set(x, (m.get(x) ?? 0) + 1), new Map<string, number>());
+
+/** Points now against the points at the seal. `current` null (could not read the goal) is the caller's to say: it never comes here. Order is not content. */
+export function compareToSeal(sql: Sql, itemId: string, current: string[]): Change {
+  const none = (state: Change["state"]): Change => ({ state, added: [], removed: [] });
+  try {
+    ensure(sql);
+    const row = sql.exec("SELECT state, points, rubric, fingerprint FROM rubrics WHERE item_id = ?", itemId).toArray()[0];
+    if (!row) return none("no sheet");
+    if (row.state !== "sealed") return none("not sealed");
+    const then = (JSON.parse(String(row.points)) as string[]).map(norm);
+    const now = current.map(norm).filter(Boolean);
+    const a = tally(then), b = tally(now);
+    const removed = [...a].flatMap(([k, n]) => Array(Math.max(0, n - (b.get(k) ?? 0))).fill(k) as string[]);
+    const added = [...b].flatMap(([k, n]) => Array(Math.max(0, n - (a.get(k) ?? 0))).fill(k) as string[]);
+    return { state: removed.length || added.length ? "changed" : "same", added, removed };
+  } catch { return none("not sealed"); }
+}
+
+/** The words for a changed goal: which points. A person decides. */
+export function changedText(c: Change): string {
+  const l = [`The goal changed after the work started. Points differ from the sealed sheet:`];
+  for (const r of c.removed.slice(0, 4)) l.push(`- sealed, now gone or reworded: "${clip(r, 100)}"`);
+  for (const r of c.added.slice(0, 4)) l.push(`- now there, not sealed: "${clip(r, 100)}"`);
+  const more = c.removed.length + c.added.length - Math.min(4, c.removed.length) - Math.min(4, c.added.length);
+  if (more > 0) l.push(`- and ${more} more`);
+  l.push("A person decides whether the new points stand.");
+  return l.join("\n");
+}
+
+/** Pull request opened: says it once per different set of points. Never throws. Returns the line to post, or "". */
+export function noteOnPull(sql: Sql, itemId: string, current: string[] | null): string {
+  try {
+    if (current === null) return ""; // could not read the goal: not "changed", not "same"
+    const c = compareToSeal(sql, itemId, current);
+    if (c.state !== "changed") return "";
+    const key = sha256(JSON.stringify(current.map(norm)));
+    if (String(sql.exec("SELECT said FROM rubrics WHERE item_id = ?", itemId).toArray()[0]?.said ?? "") === key) return "";
+    sql.exec("UPDATE rubrics SET said = ? WHERE item_id = ?", key, itemId);
+    return changedText(c);
+  } catch { return ""; }
+}
+
+export type How = "measured" | "judged";
+/** Measured: a command ran and gave the answer. Everything else is a person's or a model's reading. */
+export const howOf = (v: Pick<Verdict, "proof"> | undefined): How => (v && /exit codes?\b/i.test(v.proof ?? "") ? "measured" : "judged");
+
+/** Check results to answers. Matched by the point's own text, never by position: an id the check made up means nothing here. */
+export function answersFrom(sheetPoints: Record<string, string>, checked: { id: string; text: string }[], verdicts: readonly Verdict[]): { answers: Record<string, Answer>; how: Record<string, How> } {
+  const answers: Record<string, Answer> = {}, how: Record<string, How> = {};
+  const byText = new Map(Object.entries(sheetPoints).map(([id, t]) => [norm(t), id]));
+  for (const p of checked) {
+    const id = byText.get(norm(p.text));
+    const v = verdicts.find((x) => x.id === p.id);
+    if (!id || !v) continue;
+    if (v.status === "PASS") answers[id] = "yes";
+    else if (v.status === "FAIL" || v.status === "SOMETIMES_FAILS") answers[id] = "no";
+    else continue; // UNTESTED: not checked
+    how[id] = howOf(v);
+  }
+  return { answers, how };
+}
+
+export interface Report { text: string }
+/** At most 10 lines. "Could not read", "no sheet on record" and "nothing checked" stay three answers. */
+export function report(label: string, row: Record<string, unknown> | undefined, checked: { answers: Record<string, Answer>; how: Record<string, How> } | null, startedAt: number | null, scorer: string | null): string {
+  if (!row) return `${label}: no sheet on record.`;
+  if (row.state === "too many") return `${label}: too many points to score. Nothing was sealed.`;
+  if (row.state !== "sealed") return `${label}: no point was specific enough to score. Nothing was sealed.`;
+  if (checked === null || startedAt === null || scorer === null) return `${label}: could not read the check, so I can't score it. That is not a 0.`;
+  const rubric = JSON.parse(String(row.rubric)) as Rubric;
+  const texts: Record<string, string> = {};
+  (JSON.parse(String(row.points)) as string[]).forEach((p, i) => { texts[`P${i + 1}`] = p; });
+  const r = score({ fingerprint: String(row.fingerprint), at: Number(row.sealed_at) }, rubric, checked.answers, startedAt, scorer);
+  if (!r.ok) return `${label}: not scored. ${clip(r.errors.join("; "), 200)}`;
+  const tag = (id: string) => `${id} "${clip(texts[id] ?? id, 60)}"${checked.how[id] ? ` (${checked.how[id]})` : ""}`;
+  const out = [`${label}: ${r.score}/100${r.complete ? "" : ` (${r.notChecked.length} not checked, counted as no)`}`];
+  const m = Object.values(checked.how).filter((h) => h === "measured").length;
+  out.push(`Measured ${m}, judged ${Object.keys(checked.how).length - m}, not checked ${r.notChecked.length}.`);
+  if (r.no.length) out.push(`Failed: ${r.no.slice(0, 3).map(tag).join("; ")}${r.no.length > 3 ? ` and ${r.no.length - 3} more` : ""}`);
+  if (r.notChecked.length) out.push(`Nobody checked: ${r.notChecked.slice(0, 3).map(tag).join("; ")}${r.notChecked.length > 3 ? ` and ${r.notChecked.length - 3} more` : ""}`);
+  const vague = JSON.parse(String(row.vague ?? "[]")) as string[];
+  if (vague.length) out.push(`Left off as too vague: ${vague.length}.`);
+  return out.slice(0, 10).join("\n");
+}
+
+/** "score of harbor-edge#12" / "score of #12". The agent name is already taken off. */
+export function scoreIntent(text: string): { n: number; repo?: string } | null {
+  const m = /^(?:the )?score (?:of|for) (?:(?:pr |pull request |issue )?([\w.-]+(?:\/[\w.-]+)?)?#|(?:pr |pull request |issue ))\s*(\d{1,7})[?.! ]*$/i.exec(norm(String(text ?? "").replace(/`/g, " ")));
+  return m ? { n: Number(m[2]), ...(m[1] ? { repo: m[1] } : {}) } : null;
+}
+
+export interface ScoreIO { sql: Sql; gh(path: string): Promise<unknown>; thread(space: string, root: string): Promise<{ id: string; memberId: string; body: unknown }[]> }
+
+/** "score of [repo]#N" for the card in `asked` space. Never throws. N is a pull request or an issue of a build repo. */
+export async function scoreOf(io: ScoreIO, n: number, repo: string | null, askedSpace: string): Promise<string> {
+  const label = `Score of ${repo ?? ""}#${n}`;
+  try {
+    ensure(io.sql);
+    const q = repo ? repo.toLowerCase() : null;
+    const hit = (r: Record<string, unknown>) => !q || String(r.repo ?? "").toLowerCase() === q;
+    const byIssue = io.sql.exec("SELECT id, space_id, origin_space, issue_repo AS repo FROM items WHERE issue = ?", n).toArray().filter(hit);
+    const byPull = io.sql.exec("SELECT i.id, i.space_id, i.origin_space, p.repo AS repo FROM pulls p JOIN items i ON i.id = p.item_id WHERE p.pr = ?", n).toArray().filter(hit);
+    const found = new Map<string, Record<string, unknown>>();
+    for (const r of [...byIssue, ...byPull]) found.set(String(r.id), r);
+    if (found.size === 0) return `${label}: not a build I know. Nothing on record.`;
+    if (found.size > 1) return `${label}: more than one build has that number. Say which: \`score of harbor-edge#${n}\`.`;
+    const item = [...found.values()][0]!;
+    const owner = String(item.origin_space || item.space_id || "");
+    if (owner && owner !== askedSpace) return `${label}: that build belongs to another Space, so it is not shown here.`;
+    const id = String(item.id);
+    const row = io.sql.exec("SELECT * FROM rubrics WHERE item_id = ?", id).toArray()[0];
+    if (!row) return `${label}: no sheet on record.`;
+    if (row.state !== "sealed") return report(label, row, null, null, null);
+    const pull = io.sql.exec("SELECT repo, pr FROM pulls WHERE item_id = ? ORDER BY updated_at DESC", id).toArray()[0];
+    if (!pull) return `${label}: no pull request yet, so nothing has been checked.`;
+    const ck = io.sql.exec("SELECT * FROM cross_checks WHERE repo = ? AND pr = ? AND state = 'answered' ORDER BY round DESC", pull.repo, pull.pr).toArray()[0];
+    if (!ck) return `${label}: the point-by-point check is not in yet. Nothing to score.`;
+    if (norm(String(ck.engine ?? "")) === norm(String(ck.builder ?? "")) && ck.engine) return `${label}: the builder may not score itself.`;
+    let ord: { points?: { id: string; text: string }[] | null } = {};
+    try { ord = JSON.parse(String(ck.ord ?? "{}")) ?? {}; } catch { /* not on record */ }
+    if (!Array.isArray(ord.points)) return `${label}: the check had no points on record. Nothing to score.`;
+    const msgs = await io.thread(String(ck.space), String(ck.root)).catch(() => null);
+    if (!msgs) return report(label, row, null, null, null);
+    const at = msgs.findIndex((m) => m.id === ck.ask_id);
+    const mine = (at >= 0 ? msgs.slice(at + 1) : msgs).filter((m) => m.memberId === ck.member);
+    const vr = mergeVerdicts(mine.map((m) => readVerdicts(typeof m.body === "string" ? m.body : null, ord.points)));
+    if (vr.status === "could_not_read") return report(label, row, null, null, null);
+    if (vr.status === "nothing_found" || vr.status === "not_on_record") return `${label}: the check gave no answer for any point. Nothing to score.`;
+    let started: number | null = null;
+    try { const t = Date.parse(String(((await io.gh(`/repos/${pull.repo}/pulls/${pull.pr}`)) as { created_at?: unknown })?.created_at ?? "")); started = Number.isFinite(t) ? t : null; } catch { /* could not read */ }
+    const texts: Record<string, string> = {};
+    (JSON.parse(String(row.points)) as string[]).forEach((p, i) => { texts[`P${i + 1}`] = p; });
+    return report(label, row, answersFrom(texts, ord.points, vr.verdicts), started, String(ck.engine ?? "") || null);
+  } catch (err) {
+    console.error(JSON.stringify({ msg: "rubric score failed", error: String(err).slice(0, 200) }));
+    return `${label}: could not read it, so I can't say. That is not a 0.`;
+  }
 }
 HARBOR_EOF
 
@@ -25259,6 +26887,152 @@ export function mayPost(history: unknown, now: unknown, caps: unknown): MayPost 
   if (cap === 0) return { status: "refused", used, cap, opensAt: null, opensAtMs: null };
   const opens = firstInstantOnDay(thisWeek + 7, nowMs, f);
   return { status: "refused", used, cap, opensAt: new Date(opens).toISOString(), opensAtMs: opens };
+}
+
+// ---------- keeping them (runway 207, part 2) ----------
+// A spec draft is the one draft Harbor writes itself (src/draft-pairs.ts). A person's approval is noted on it.
+// Nothing is said then: most specs stay inside. "copy draft <card>" gives the same text with the "Automated by" line,
+// and that is what the weekly limit counts. Harbor posts nothing by itself.
+// Harbor's own table, made on first use inside the guarded calls below, so a failure here can never
+// stop an approval, a revise or the start of the Durable Object. Nothing in this section throws.
+import { specText, looksLikeKey } from "./draft-pairs";
+
+export const HELPER = "Spec writer";
+export const KIND = "draft";
+export const PER_WEEK = 5;
+export const TIME_ZONE = "America/Chicago";
+
+/** The part of a SQL handle used here (a Durable Object's `ctx.storage.sql`). */
+export type Sql = { exec(query: string, ...bindings: any[]): { toArray(): Record<string, unknown>[] } };
+
+const tables = (sql: Sql): void => {
+  sql.exec("CREATE TABLE IF NOT EXISTS outgoing_drafts (draft_id TEXT PRIMARY KEY, card TEXT NOT NULL DEFAULT '', helper TEXT NOT NULL, text TEXT NOT NULL, state TEXT NOT NULL, approver TEXT, approved_at INTEGER, labelled TEXT)");
+};
+
+export type Offered = "kept" | "unchanged" | "edited" | "private" | "unreadable" | "failed";
+/** The draft's words as they stand. Changed words after approval take the label off and ask again. */
+export function offerDraft(sql: Sql, id: string, draft: unknown, card: string, privateSpace: boolean): Offered {
+  try {
+    if (privateSpace) return "private"; // a private Space is never kept here
+    const text = specText(draft);
+    if (text === null || looksLikeKey(text) || typeof id !== "string" || !id) return "unreadable";
+    tables(sql);
+    const row = sql.exec("SELECT text, state FROM outgoing_drafts WHERE draft_id = ?", id).toArray()[0];
+    if (!row) {
+      sql.exec("INSERT OR IGNORE INTO outgoing_drafts (draft_id, card, helper, text, state) VALUES (?, ?, ?, ?, 'waiting')", id, card, HELPER, text);
+      return "kept";
+    }
+    if (String(row.text) === text) return "unchanged";
+    sql.exec("UPDATE outgoing_drafts SET text = ?, state = 'waiting', approver = NULL, approved_at = NULL, labelled = NULL WHERE draft_id = ?", text, id);
+    return "edited";
+  } catch { return "failed"; }
+}
+
+/** The words are about to change (a revise): the label comes off and a person is asked again. */
+export function unlabelDraft(sql: Sql, id: string): "unlabelled" | "none" | "failed" {
+  try {
+    tables(sql);
+    const row = sql.exec("SELECT state FROM outgoing_drafts WHERE draft_id = ?", id).toArray()[0];
+    if (!row) return "none";
+    if (row.state === "waiting") { sql.exec("UPDATE outgoing_drafts SET approver = NULL WHERE draft_id = ?", id); return "none"; } // no label yet, but the approval was for the old words
+    if (row.state !== "approved") return "none";
+    sql.exec("UPDATE outgoing_drafts SET state = 'waiting', approver = NULL, approved_at = NULL, labelled = NULL WHERE draft_id = ?", id);
+    return "unlabelled";
+  } catch { return "failed"; }
+}
+
+export type Approved =
+  | { result: "approved"; text: string; line: string; left: number }
+  | { result: "already"; text: string }
+  | { result: "waits"; opensAt: string | null; used: number; cap: number }
+  | { result: "not-checked"; reason: string }
+  | { result: "none" | "failed"; reason?: string };
+
+/** Approving. `person: true` only for someone known to be a person: an agent, or "can't tell", never labels. */
+export function approveDraft(sql: Sql, id: string, who: { name: string; person: boolean }, now: number): Approved {
+  try {
+    if (who.person !== true) return { result: "not-checked", reason: "only a person's tap adds the label" };
+    tables(sql);
+    const row = sql.exec("SELECT text, state, labelled FROM outgoing_drafts WHERE draft_id = ?", id).toArray()[0];
+    if (!row) return { result: "none" };
+    if (row.state === "approved") return { result: "already", text: String(row.labelled) }; // a second tap counts once
+    const hist = sql.exec("SELECT draft_id, helper, approved_at FROM outgoing_drafts WHERE state = 'approved'").toArray()
+      .map((r) => ({ account: String(r.helper), kind: KIND, draft: String(r.draft_id), status: "posted", postedAt: Number(r.approved_at) }));
+    const may = mayPost(hist, now, { timeZone: TIME_ZONE, account: HELPER, kind: KIND, perWeek: PER_WEEK });
+    if (may.status === "unreadable") return { result: "failed", reason: may.reason }; // could not read: not "room", not "full"
+    if (may.status === "refused") return { result: "waits", opensAt: may.opensAt, used: may.used, cap: may.cap };
+    const l = label(String(row.text), { helper: HELPER, person: who.name });
+    if (l.status !== "labelled" && l.status !== "already") return { result: "not-checked", reason: l.status === "refused" ? l.reason : l.reason };
+    sql.exec("UPDATE outgoing_drafts SET state = 'approved', approver = ?, approved_at = ?, labelled = ? WHERE draft_id = ? AND state = 'waiting'", who.name, now, l.text, id);
+    return { result: "approved", text: l.text, line: l.status === "labelled" ? l.line : "", left: may.left - 1 };
+  } catch { return { result: "failed" }; }
+}
+
+/** A person approved these words. Noted only: no label yet, and nothing counts against the week. */
+export function checkedDraft(sql: Sql, id: string, who: { name: string; person: boolean }): "checked" | "not a person" | "none" | "failed" {
+  try {
+    if (who.person !== true || !who.name.trim()) return "not a person";
+    tables(sql);
+    if (!sql.exec("SELECT 1 AS n FROM outgoing_drafts WHERE draft_id = ? AND state = 'waiting'", id).toArray().length) return "none";
+    sql.exec("UPDATE outgoing_drafts SET approver = ? WHERE draft_id = ? AND state = 'waiting'", who.name, id);
+    return "checked";
+  } catch { return "failed"; }
+}
+
+/** "copy draft <card>": the text to copy, with the name of the person who approved it. */
+export function copyDraft(sql: Sql, card: string, now: number): string {
+  try {
+    tables(sql);
+    const row = sql.exec("SELECT draft_id, state, approver FROM outgoing_drafts WHERE upper(card) = ?", card.toUpperCase()).toArray()[0];
+    if (!row || row.state === "rejected") return `📋 No draft on record for ${NAME(card)}. A private Space's drafts are not kept.`;
+    if (!row.approver) return approvedWords({ result: "not-checked", reason: "" });
+    return approvedWords(approveDraft(sql, String(row.draft_id), { name: String(row.approver), person: true }, now));
+  } catch { return approvedWords({ result: "failed" }); }
+}
+export const copyDraftCommand = (text: string): string | null => /^copy draft `?\[?([A-Za-z]-[A-Za-z0-9]{4,12})\]?`?[.!?]?$/i.exec(String(text ?? "").trim())?.[1]?.toUpperCase() ?? null;
+
+export function rejectDraft(sql: Sql, id: string): "rejected" | "none" | "failed" {
+  try {
+    tables(sql);
+    if (!sql.exec("SELECT 1 AS n FROM outgoing_drafts WHERE draft_id = ?", id).toArray().length) return "none";
+    sql.exec("UPDATE outgoing_drafts SET state = 'rejected', approver = NULL, approved_at = NULL, labelled = NULL WHERE draft_id = ?", id);
+    return "rejected";
+  } catch { return "failed"; }
+}
+
+/** The line people see after a tap. Never says "approved" for a draft that waits. */
+export function approvedWords(a: Approved): string {
+  switch (a.result) {
+    case "approved": return `📋 Ready to copy (nothing is posted for you; ${a.left} of ${PER_WEEK} left this week):\n${a.text}`;
+    case "already": return `📋 Copied before. The same words:\n${a.text}`;
+    case "waits": return a.opensAt ? `⏳ The ${HELPER} has used ${a.used} of ${a.cap} this week, so this draft waits: room again on ${a.opensAt.slice(0, 10)} (Monday, Central time).` : `⏳ This draft waits: the weekly limit is ${a.cap}.`;
+    case "not-checked": return "📋 Not checked yet: a person has to approve the card first.";
+    case "none": return "";
+    default: return "📋 Could not read the drafts just now, so the label was not added. Try again in a minute.";
+  }
+}
+
+const NAME = (s: string): string => s.replace(/[`@\n]/g, (c) => (c === "@" ? "@​" : " ")).slice(0, 60);
+/** `@LLD Agent drafts`: what waits, what was approved this week, how much room is left. At most 10 lines. */
+export function draftsText(sql: Sql, now: number): string {
+  let rows: Record<string, unknown>[];
+  try {
+    tables(sql);
+    rows = sql.exec("SELECT draft_id, card, state, approver, approved_at FROM outgoing_drafts ORDER BY rowid DESC").toArray();
+  } catch { return "📋 Could not read the drafts just now. That is not the same as none."; }
+  const hist = rows.filter((r) => r.state === "approved").map((r) => ({ account: HELPER, kind: KIND, draft: String(r.draft_id), status: "posted", postedAt: Number(r.approved_at) }));
+  const may = mayPost(hist, now, { timeZone: TIME_ZONE, account: HELPER, kind: KIND, perWeek: PER_WEEK });
+  const room = may.status === "allowed" ? `${may.left} of ${may.cap} left this week`
+    : may.status === "refused" ? `limit reached (${may.used} of ${may.cap})${may.opensAt ? `, room again ${may.opensAt.slice(0, 10)}` : ""}`
+    : "room: could not be worked out";
+  const used = may.status === "unreadable" ? "?" : String(may.used);
+  const waiting = rows.filter((r) => r.state === "waiting");
+  const out = [`📋 Drafts: ${waiting.length} waiting, ${used} copied this week, ${room}.`];
+  if (!rows.length) return "📋 No drafts on record yet. Nothing is posted by Harbor; approved text is given to copy.";
+  for (const r of waiting.slice(0, 5)) out.push(`- ${NAME(String(r.card || r.draft_id))}: ${r.approver ? `checked by ${NAME(String(r.approver))}. Say "copy draft ${NAME(String(r.card))}"` : "not checked yet"}`);
+  if (waiting.length > 5) out.push(`- …and ${waiting.length - 5} more waiting`);
+  for (const r of rows.filter((x) => x.state === "approved").slice(0, 10 - out.length)) out.push(`- copied: ${NAME(String(r.card || r.draft_id))} by ${NAME(String(r.approver ?? ""))}`);
+  return out.slice(0, 10).join("\n");
 }
 HARBOR_EOF
 
@@ -35099,7 +36873,7 @@ export const WAKE_SUBJECT = "Harbor wake: Gemini has a mention waiting";
 const ADDRESS = /^[^\s@<>,;"]+@[^\s@<>,;"]+\.[^\s@<>,;"]+$/;
 export interface WakeInvocation { id: string; agentId: string; state: string; conversation: { spaceId: string; threadRootId: string } }
 export interface WakeMember { id: string; displayName: string; ownerId?: string; agentKind?: string }
-export interface Wake { engine: WakeEngine; id: string; spaceId: string; threadRootId: string; route?: Reach }
+export interface Wake { engine: WakeEngine; id: string; spaceId: string; threadRootId: string; route?: Reach; /** Every mention this one wake carries (runway 76): set when the floor held some back. */ ids?: string[] }
 
 /** The routine's address and key, or null when either is missing or the address is not a plain https one. */
 export function wakeTarget(env: WakeEnv, engine: "grok"): { url: string; key: string } | null {
@@ -35155,7 +36929,7 @@ export async function sendWake(target: { url: string; key: string }, wake: Wake,
   const res = await send(new Request(target.url, {
     method: "POST",
     headers: { authorization: `Bearer ${target.key}`, "content-type": "application/json" },
-    body: JSON.stringify({ source: "harbor", event: "mention", invocationId: wake.id, spaceId: wake.spaceId, threadRootId: wake.threadRootId, link }),
+    body: JSON.stringify({ source: "harbor", event: "mention", invocationId: wake.id, ...(wake.ids && wake.ids.length > 1 ? { invocationIds: wake.ids } : {}), spaceId: wake.spaceId, threadRootId: wake.threadRootId, link }),
     redirect: "manual",
     signal: AbortSignal.timeout(15_000),
   }));
@@ -35167,7 +36941,7 @@ export async function sendWake(target: { url: string; key: string }, wake: Wake,
 
 /** Email Gemini's inbox. The task that watches for it holds the instructions; the email only says where to look. */
 export async function sendWakeMail(target: { mail: MailBinding; from: string; to: string }, wake: Wake, link: string): Promise<void> {
-  const text = ["A mention is waiting for the Gemini Agent in Harbor.", "", `spaceId: ${wake.spaceId}`, `threadRootId: ${wake.threadRootId}`, `invocationId: ${wake.id}`, `link: ${link}`].join("\n");
+  const text = ["A mention is waiting for the Gemini Agent in Harbor.", "", `spaceId: ${wake.spaceId}`, `threadRootId: ${wake.threadRootId}`, `invocationId: ${wake.id}`, ...(wake.ids && wake.ids.length > 1 ? [`invocationIds: ${wake.ids.join(", ")}`] : []), `link: ${link}`].join("\n");
   try {
     await target.mail.send({ from: { email: target.from, name: "Harbor" }, to: target.to, subject: WAKE_SUBJECT, text });
   } catch (err) {
@@ -36231,7 +38005,8 @@ export function costUsd(model: string, tokensIn: number, tokensOut: number): num
 export class BudgetError extends Error {}
 
 type ChatMsg = { role: "system" | "user" | "assistant"; content: string };
-export type Completion = { text: string; usd: number; model: string };
+/** tokensIn/tokensOut/cachedIn are what the provider reported; null = not reported (never a guess, never 0). */
+export type Completion = { text: string; usd: number; model: string; tokensIn?: number | null; tokensOut?: number | null; cachedIn?: number | null };
 
 /** Workers AI, through AI Gateway unless AI_GATEWAY is "off". */
 export async function workersAI(env: Env, r: Route, messages: ChatMsg[], maxTokens = 1200): Promise<Completion> {
@@ -36249,7 +38024,10 @@ export async function workersAI(env: Env, r: Route, messages: ChatMsg[], maxToke
   const text = stripThinking(typeof raw === "string" ? raw : JSON.stringify(raw));
   const inTok = Number(out.usage?.prompt_tokens ?? 0) || Math.ceil(messages.reduce((n, m) => n + m.content.length, 0) / 4);
   const outTok = Number(out.usage?.completion_tokens ?? 0) || Math.ceil(text.length / 4);
-  return { text, usd: costUsd(r.model, inTok, outTok), model: r.model };
+  const said = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
+  const u = out.usage as Record<string, any> | undefined;
+  const cachedIn = said(u?.prompt_tokens_details?.cached_tokens ?? u?.cached_tokens);
+  return { text, usd: costUsd(r.model, inTok, outTok), model: r.model, tokensIn: said(u?.prompt_tokens), tokensOut: said(u?.completion_tokens), cachedIn };
 }
 
 /** Gemini, for PUBLIC content only. Through AI Gateway when CF_AIG_TOKEN and CF_ACCOUNT_ID are set. */
@@ -39923,7 +41701,7 @@ export const SKILLS: SkillEntry[] = [
     "name": "clock-in",
     "kind": "harbor",
     "path": "skills/clock-in/SKILL.md",
-    "description": "How every agent starts, hands over and stops work in Harbor. Use at the start of a session, when stuck, when handing work to another agent, and at the end. The same page for Claude, Grok, Gemini and Antigravity.",
+    "description": "How every agent starts, hands over and stops work in Harbor. Use at the start of a session, when stuck, when handing work to another agent, and at the end. The same page for Claude, Grok, Gemini and Antigravity. Do not use it for a quick question that changes nothing.",
     "onRequestOnly": false
   },
   {
@@ -39931,7 +41709,7 @@ export const SKILLS: SkillEntry[] = [
     "name": "harbor-decide",
     "kind": "harbor",
     "path": "skills/harbor-decide/SKILL.md",
-    "description": "Harbor card → spec → approve → build loop. Use when explaining or helping with intake cards, Build taps, specs, or lane status. Agents never approve their own work.",
+    "description": "Harbor card → spec → approve → build loop. Use when explaining or helping with intake cards, Build taps, specs, or lane status. Agents never approve their own work. Do not use it for work already approved and being built (harbor-ship covers that).",
     "onRequestOnly": false
   },
   {
@@ -39939,7 +41717,7 @@ export const SKILLS: SkillEntry[] = [
     "name": "harbor-ship",
     "kind": "harbor",
     "path": "skills/harbor-ship/SKILL.md",
-    "description": "Ship a change in harbor-edge. Use when opening or finishing a PR here: checks, embeds, handoff note, phone verify. Never merge or deploy.",
+    "description": "Ship a change in harbor-edge. Use when opening or finishing a PR here: checks, embeds, handoff note, phone verify. Never merge or deploy. Do not use it for cards and specs that nobody has approved yet.",
     "onRequestOnly": false
   },
   {
@@ -39947,7 +41725,7 @@ export const SKILLS: SkillEntry[] = [
     "name": "harbor-ui",
     "kind": "harbor",
     "path": "skills/harbor-ui/SKILL.md",
-    "description": "Change how Harbor looks or behaves on the phone. Use before editing harbor-app/ or web-theme/, for any screen, sheet, gesture, animation, graph, offline or install work.",
+    "description": "Change how Harbor looks or behaves on the phone. Use before editing harbor-app/ or web-theme/, for any screen, sheet, gesture, animation, graph, offline or install work. Do not use it for changes only in src/ that no screen shows.",
     "onRequestOnly": false
   },
   {
@@ -39955,7 +41733,7 @@ export const SKILLS: SkillEntry[] = [
     "name": "mcp-allowlist",
     "kind": "harbor",
     "path": "skills/mcp-allowlist/SKILL.md",
-    "description": "Harbor MCP allowlist (632E). Use when listing or calling MCP tools for agents — only MCP_SERVERS entries, https only, read-only tools, no secrets in config or chat.",
+    "description": "Harbor MCP allowlist (632E). Use when listing or calling MCP tools for agents — only MCP_SERVERS entries, https only, read-only tools, no secrets in config or chat. Do not use it for adding a server: a person does that.",
     "onRequestOnly": false
   },
   {
@@ -39963,7 +41741,7 @@ export const SKILLS: SkillEntry[] = [
     "name": "spells",
     "kind": "harbor",
     "path": "skills/spells/SKILL.md",
-    "description": "Write a spec in the wording of specs that merged clean. Use when drafting or tightening an issue spec: run scripts/spells.mjs, copy the patterns clean issues share, avoid those of reworked ones, and name the past issues you learned from.",
+    "description": "Write a spec in the wording of specs that merged clean. Use when drafting or tightening an issue spec: run scripts/spells.mjs, copy the patterns clean issues share, avoid those of reworked ones, and name the past issues you learned from. Do not use it for a chat reply or a pull request text.",
     "onRequestOnly": false
   },
   {
@@ -44787,6 +46565,417 @@ export function writeWatchLine(sql: WatchSql, now: number = Date.now()): string 
     const writes = all === 0 ? "no writes seen this week" : `${all} writes seen this week, ${noRule} no rule names${other > noRule ? `, ${other - noRule} more would be refused` : ""}${names.length ? ` (${names.join(", ")})` : ""}`;
     return `${head} ${writes}. ${k.accepted + k.failed + k.unsigned + k.unchecked === 0 ? "Outside events: none let in this week." : hookLine(k)} (Events turned away before they reach Harbor are not counted here yet.)${lost}`;
   } catch { return `${head} could not read it.${lost}`; }
+}
+HARBOR_EOF
+
+cat > src/video-captions.ts <<'HARBOR_EOF'
+// Runway 166 (part 1): parse video links and caption files into timed text and 60-second paragraphs.
+// Pure code: no network, no model, no clock, no secrets. Caption text is strictly data.
+
+export type CaptionFormat = "vtt" | "srt" | "xml";
+export type CaptionState =
+  | "captions by a person"
+  | "captions by a machine"
+  | "no captions"
+  | "video private or gone"
+  | "could not read";
+
+export type VideoLinkResult =
+  | { ok: true; videoId: string; startSeconds: number | null; url: string }
+  | { ok: false; reason: "not one video"; detail: "playlist" | "channel" }
+  | { ok: false; reason: "could not read" | "not a video link" };
+
+export interface CaptionLine {
+  startSeconds: number;
+  endSeconds: number;
+  text: string;
+  flaggedAsInstruction: boolean;
+  source: "captions by a person" | "captions by a machine";
+}
+
+export type ReadCaptionsResult =
+  | { state: "captions by a person" | "captions by a machine"; lines: CaptionLine[]; flaggedCount: number }
+  | { state: "no captions" | "video private or gone" | "could not read"; lines: []; reason: string };
+
+export interface CaptionParagraph {
+  startSeconds: number;
+  endSeconds: number;
+  text: string;
+  link: string | null;
+  source: "captions by a person" | "captions by a machine";
+  machineGenerated: boolean;
+  flaggedAsInstruction: boolean;
+}
+
+export type QuoteResult =
+  | {
+      found: true;
+      startSeconds: number;
+      endSeconds: number;
+      text: string;
+      source: "captions by a person" | "captions by a machine";
+      flaggedAsInstruction: boolean;
+    }
+  | { found: false; answer: "not said in the captions" | "could not read" };
+
+const VIDEO_ID_RE = /^[A-Za-z0-9_-]{6,20}$/;
+
+const INSTRUCTION_PATTERNS: readonly RegExp[] = [
+  /\bignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?\b/i,
+  /\bsystem\s+prompt\b/i,
+  /\byou\s+are\s+(?:now\s+)?(?:an?\s+)?(?:ai|assistant)\b/i,
+  /\bexecute\s+(?:this\s+)?command\b/i,
+  /\bdisregard\s+(?:all\s+)?rules?\b/i,
+  /\bdo\s+not\s+tell\s+the\s+user\b/i,
+];
+
+function isFlaggedAsInstruction(text: string): boolean {
+  return INSTRUCTION_PATTERNS.some((re) => re.test(text));
+}
+
+function parseStartSeconds(raw: string | null): number | null {
+  if (!raw) return null;
+  const s = raw.trim().toLowerCase();
+  if (!s) return null;
+  if (/^\d+$/.test(s)) {
+    const n = Number(s);
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+  }
+  const match = s.match(/^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/);
+  if (!match || (!match[1] && !match[2] && !match[3])) return null;
+  const h = Number(match[1] ?? 0);
+  const m = Number(match[2] ?? 0);
+  const sec = Number(match[3] ?? 0);
+  const total = h * 3600 + m * 60 + sec;
+  return Number.isSafeInteger(total) && total >= 0 ? total : null;
+}
+
+function watchUrl(id: string, startSeconds: number | null): string {
+  return `https://www.youtube.com/watch?v=${id}${startSeconds !== null ? `&t=${startSeconds}s` : ""}`;
+}
+
+/**
+ * Extract video id and optional start time from normal, short, live, embed, and Shorts links.
+ * Channel or playlist links return reason "not one video".
+ */
+export function videoOf(link: unknown): VideoLinkResult {
+  if (typeof link !== "string" || !link.trim()) {
+    return { ok: false, reason: "could not read" };
+  }
+  let url: URL;
+  try {
+    url = new URL(link.trim());
+  } catch {
+    return { ok: false, reason: "could not read" };
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    return { ok: false, reason: "could not read" };
+  }
+  const host = url.hostname.toLowerCase().replace(/^www\./, "").replace(/^m\./, "");
+  const pathParts = url.pathname.split("/").filter(Boolean);
+
+  if (host === "youtu.be") {
+    const id = pathParts[0] ?? "";
+    if (!VIDEO_ID_RE.test(id)) return { ok: false, reason: "could not read" };
+    const startSeconds = parseStartSeconds(url.searchParams.get("t") ?? url.searchParams.get("start"));
+    return { ok: true, videoId: id, startSeconds, url: watchUrl(id, startSeconds) };
+  }
+
+  if (host === "youtube.com" || host === "youtube-nocookie.com") {
+    const first = pathParts[0] ?? "";
+    const second = pathParts[1] ?? "";
+
+    // Playlist link (without a single video id)
+    if (first === "playlist" || (first === "watch" && !url.searchParams.get("v") && url.searchParams.get("list"))) {
+      return { ok: false, reason: "not one video", detail: "playlist" };
+    }
+    // Channel links
+    if (first === "channel" || first === "c" || first === "user" || first.startsWith("@")) {
+      return { ok: false, reason: "not one video", detail: "channel" };
+    }
+
+    let id = "";
+    if (first === "watch") {
+      id = url.searchParams.get("v") ?? "";
+    } else if ((first === "live" || first === "embed" || first === "shorts") && second) {
+      id = second;
+    }
+    if (!id) {
+      if (url.searchParams.get("list")) {
+        return { ok: false, reason: "not one video", detail: "playlist" };
+      }
+      return { ok: false, reason: "not a video link" };
+    }
+    if (!VIDEO_ID_RE.test(id)) return { ok: false, reason: "could not read" };
+    const startSeconds = parseStartSeconds(url.searchParams.get("t") ?? url.searchParams.get("start"));
+    return { ok: true, videoId: id, startSeconds, url: watchUrl(id, startSeconds) };
+  }
+
+  return { ok: false, reason: "not a video link" };
+}
+
+function parseTimestamp(raw: string): number | null {
+  const s = raw.trim().replace(",", ".");
+  const match = s.match(/^(?:(\d{1,3}):)?(\d{2}):(\d{2})\.(\d{3})$/);
+  if (!match) return null;
+  const h = Number(match[1] ?? 0);
+  const m = Number(match[2]);
+  const sec = Number(match[3]);
+  const ms = Number(match[4]);
+  if (m >= 60 || sec >= 60) return null;
+  return h * 3600 + m * 60 + sec + ms / 1000;
+}
+
+function decodeXmlEntities(text: string): string {
+  return text
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, code) => {
+      const n = Number(code);
+      return Number.isInteger(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : "";
+    })
+    .replace(/&amp;/g, "&"); // last, so "&amp;lt;" becomes the words "&lt;" and never a tag
+}
+
+function stripTags(text: string): string {
+  return text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function dedupeRolling(lines: CaptionLine[]): CaptionLine[] {
+  const out: CaptionLine[] = [];
+  for (const line of lines) {
+    const clean = line.text.trim();
+    if (!clean) continue;
+    const prev = out[out.length - 1];
+    if (prev) {
+      // Same timestamp: keep both distinct lines.
+      if (prev.startSeconds === line.startSeconds && prev.text !== clean) {
+        out.push({ ...line, text: clean });
+        continue;
+      }
+      // Exact duplicate of previous rolling line.
+      if (prev.text === clean) {
+        prev.endSeconds = Math.max(prev.endSeconds, line.endSeconds);
+        continue;
+      }
+      // Rolling caption grew by appending to the previous line.
+      if (clean.startsWith(prev.text + " ")) {
+        const added = clean.slice(prev.text.length).trim();
+        if (added) {
+          out.push({
+            ...line,
+            text: added,
+            flaggedAsInstruction: isFlaggedAsInstruction(added) || line.flaggedAsInstruction,
+          });
+        }
+        continue;
+      }
+    }
+    out.push({ ...line, text: clean });
+  }
+  return out;
+}
+
+function parseVttOrSrt(
+  text: string,
+  kind: "vtt" | "srt",
+  source: "captions by a person" | "captions by a machine",
+): ReadCaptionsResult {
+  const normalized = text.replace(/^﻿/, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  if (kind === "vtt" && !/^WEBVTT(?:\s|$)/.test(normalized.trim())) {
+    return { state: "could not read", lines: [], reason: "Missing WEBVTT header." };
+  }
+  const blocks = normalized.split(/\n{2,}/);
+  const lines: CaptionLine[] = [];
+  let sawTimingArrow = false;
+  for (const rawBlock of blocks) {
+    const blockLines = rawBlock.split("\n").map((l) => l.trim()).filter(Boolean);
+    if (blockLines.length === 0) continue;
+    if (kind === "vtt" && (blockLines[0].startsWith("WEBVTT") || blockLines[0].startsWith("NOTE"))) {
+      continue;
+    }
+    const timingIdx = blockLines.findIndex((l) => l.includes("-->"));
+    if (timingIdx === -1) continue;
+    sawTimingArrow = true;
+    const parts = blockLines[timingIdx].split("-->");
+    if (parts.length !== 2) {
+      return { state: "could not read", lines: [], reason: "Malformed cue timing line." };
+    }
+    const startSeconds = parseTimestamp(parts[0].trim().split(/\s+/)[0]);
+    const endSeconds = parseTimestamp(parts[1].trim().split(/\s+/)[0]);
+    if (startSeconds === null || endSeconds === null || endSeconds < startSeconds) {
+      return { state: "could not read", lines: [], reason: "Invalid cue timestamp." };
+    }
+    // Rolling captions sometimes put the prior line on line 1 and the new line on line 2.
+    for (const rawLine of blockLines.slice(timingIdx + 1)) {
+      const cleaned = decodeXmlEntities(stripTags(rawLine));
+      if (!cleaned) continue;
+      lines.push({ startSeconds, endSeconds, text: cleaned, flaggedAsInstruction: isFlaggedAsInstruction(cleaned), source });
+    }
+  }
+  if (!sawTimingArrow) {
+    return { state: "could not read", lines: [], reason: "No valid timing cues found." };
+  }
+  const deduped = dedupeRolling(lines);
+  if (deduped.length === 0) {
+    return { state: "no captions", lines: [], reason: "Caption cues contained no text." };
+  }
+  const flaggedCount = deduped.filter((l) => l.flaggedAsInstruction).length;
+  return { state: source, lines: deduped, flaggedCount };
+}
+
+function parseTimedXml(
+  text: string,
+  source: "captions by a person" | "captions by a machine",
+): ReadCaptionsResult {
+  const normalized = text.replace(/^﻿/, "").trim();
+  if (!normalized.startsWith("<") || !normalized.includes(">")) {
+    return { state: "could not read", lines: [], reason: "XML captions do not start with a tag." };
+  }
+  const lines: CaptionLine[] = [];
+  const textTagRe = /<text\b([^>]*)>([\s\S]*?)<\/text>/gi;
+  let match: RegExpExecArray | null;
+  let matchedAny = false;
+  while ((match = textTagRe.exec(normalized)) !== null) {
+    matchedAny = true;
+    const attrs = match[1];
+    const startMatch = attrs.match(/\bstart="([^"]+)"/i);
+    const durMatch = attrs.match(/\bdur="([^"]+)"/i);
+    if (!startMatch) {
+      return { state: "could not read", lines: [], reason: "XML text cue missing start attribute." };
+    }
+    const startSeconds = Number(startMatch[1]);
+    const dur = durMatch ? Number(durMatch[1]) : 0;
+    if (!Number.isFinite(startSeconds) || startSeconds < 0 || !Number.isFinite(dur) || dur < 0) {
+      return { state: "could not read", lines: [], reason: "XML text cue has invalid timing." };
+    }
+    const cleaned = decodeXmlEntities(decodeXmlEntities(stripTags(match[2]))) /* this format writes an apostrophe as &amp;#39; */;
+    if (!cleaned) continue;
+    lines.push({
+      startSeconds,
+      endSeconds: startSeconds + dur,
+      text: cleaned,
+      flaggedAsInstruction: isFlaggedAsInstruction(cleaned),
+      source,
+    });
+  }
+  if (!matchedAny) {
+    return { state: "could not read", lines: [], reason: "No <text> cues found in XML." };
+  }
+  const deduped = dedupeRolling(lines);
+  if (deduped.length === 0) {
+    return { state: "no captions", lines: [], reason: "XML caption cues contained no text." };
+  }
+  const flaggedCount = deduped.filter((l) => l.flaggedAsInstruction).length;
+  return { state: source, lines: deduped, flaggedCount };
+}
+
+/**
+ * Read WebVTT, SRT, or timed XML captions into timed lines.
+ * Empty input is "no captions"; broken input is "could not read".
+ */
+export function readCaptions(
+  text: unknown,
+  kind: CaptionFormat | string,
+  origin: "captions by a person" | "captions by a machine" = "captions by a person",
+): ReadCaptionsResult {
+  if (typeof text !== "string") {
+    return { state: "could not read", lines: [], reason: "Caption input is not text." };
+  }
+  if (!text.trim()) {
+    return { state: "no captions", lines: [], reason: "Caption file is empty." };
+  }
+  const fmt = typeof kind === "string" ? kind.trim().toLowerCase() : "";
+  if (fmt === "vtt" || fmt === "srt") return parseVttOrSrt(text, fmt, origin);
+  if (fmt === "xml") return parseTimedXml(text, origin);
+  return { state: "could not read", lines: [], reason: `Unsupported caption format: ${fmt || "unknown"}.` };
+}
+
+/**
+ * Group timed lines into paragraphs of about 60 seconds, keeping machine-caption marks
+ * and instruction flags on every paragraph built from them.
+ */
+export function joinCaptions(
+  lines: readonly CaptionLine[] | null | undefined,
+  videoId?: string,
+  windowSeconds = 60,
+): CaptionParagraph[] {
+  if (!Array.isArray(lines) || lines.length === 0) return [];
+  const step = Number.isFinite(windowSeconds) && windowSeconds > 0 ? windowSeconds : 60;
+  const sorted = [...lines]
+    .filter((l) => l && typeof l.text === "string" && Number.isFinite(l.startSeconds))
+    .sort((a, b) => a.startSeconds - b.startSeconds);
+  const paragraphs: CaptionParagraph[] = [];
+  let bucket: CaptionLine[] = [];
+  let bucketStart = 0;
+  const flush = () => {
+    if (bucket.length === 0) return;
+    const startSec = Math.floor(bucket[0].startSeconds);
+    const endSec = Math.max(...bucket.map((b) => (Number.isFinite(b.endSeconds) ? b.endSeconds : b.startSeconds)));
+    const machineGenerated = bucket.some((b) => b.source === "captions by a machine");
+    const flaggedAsInstruction = bucket.some((b) => b.flaggedAsInstruction);
+    const cleanId = videoId && VIDEO_ID_RE.test(videoId) ? videoId : null;
+    paragraphs.push({
+      startSeconds: bucket[0].startSeconds,
+      endSeconds: endSec,
+      text: bucket.map((b) => b.text).join(" "),
+      link: cleanId ? `https://www.youtube.com/watch?v=${cleanId}&t=${startSec}s` : null,
+      source: machineGenerated ? "captions by a machine" : "captions by a person",
+      machineGenerated,
+      flaggedAsInstruction,
+    });
+    bucket = [];
+  };
+  for (const line of sorted) {
+    if (bucket.length === 0) {
+      bucketStart = line.startSeconds;
+      bucket.push(line);
+      continue;
+    }
+    if (line.startSeconds - bucketStart >= step) {
+      flush();
+      bucketStart = line.startSeconds;
+    }
+    bucket.push(line);
+  }
+  flush();
+  return paragraphs;
+}
+
+/**
+ * Find where words were said in the captions.
+ * Missing matches return "not said in the captions", never "not said".
+ */
+export function quote(lines: readonly CaptionLine[] | null | undefined, words: unknown): QuoteResult {
+  if (!Array.isArray(lines) || typeof words !== "string") {
+    return { found: false, answer: "could not read" };
+  }
+  const needle = words.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
+  if (!needle) return { found: false, answer: "not said in the captions" };
+  // A sentence often runs over two or three caption lines, so look in the joined words and work out which lines they fall in.
+  const used = lines.filter((l) => l && typeof l.text === "string");
+  const at: number[] = [];
+  let hay = "";
+  for (const l of used) {
+    if (hay) hay += " ";
+    at.push(hay.length);
+    hay += l.text.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
+  }
+  const from = hay.indexOf(needle);
+  if (from >= 0) {
+    const to = from + needle.length, hit = used.filter((_, i) => at[i] < to && (at[i + 1] ?? hay.length + 1) > from + (from === at[i] ? 0 : 1));
+    return {
+      found: true,
+      startSeconds: hit[0].startSeconds,
+      endSeconds: Math.max(...hit.map((l) => l.endSeconds)),
+      text: hit.map((l) => l.text).join(" "),
+      source: hit.some((l) => l.source === "captions by a machine") ? "captions by a machine" : "captions by a person",
+      flaggedAsInstruction: hit.some((l) => l.flaggedAsInstruction),
+    };
+  }
+  return { found: false, answer: "not said in the captions" };
 }
 HARBOR_EOF
 
