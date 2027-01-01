@@ -110,6 +110,10 @@ These rules from those pages hold for every change:
 - Gemini has two seats: the **Gemini Agent** (the app: research, digests, answers, started by the wake email) and **Antigravity** (code, on a schedule). `engine:gemini` hand-offs go to the member named Antigravity when there is one; it gets no wake email. With `ANTIGRAVITY_API_KEY` (a paid Gemini API key) and `ANTIGRAVITY_SEAT_KEY` set, a mention starts the same agent at once (`src/antigravity.ts`): at most 6 runs a day (`ANTIGRAVITY_DAILY_RUNS`) and 3 million tokens a run (`ANTIGRAVITY_MAX_TOKENS`). Without them, or past the limit, its hourly run picks the mention up.
 - Off until the repo secrets `GROK_WAKE_URL` and `GROK_WAKE_KEY` are set. They never go in `harbor.config.env`, chat or a log.
 
+## Batches and links (docs/batch-rules.md)
+
+- Every agent gets its own list in every batch. Every link behind a sprint is read in full before its order is filed: X to Grok, video to Gemini, code and pages to Claude. The order carries a "Sources read" part, and `node scripts/link-readers.mjs check` must pass.
+
 ## Any AI can build (docs/building.md)
 
 - Whichever AI Connor asks may build, in Harbor or in its own app; being asked is the permission. An agent with a shell hands in with `scripts/harbor-seat.mjs reply` (a job from Harbor) or `submit` (asked in its own app). Everything ends as one pull request that a person merges.
