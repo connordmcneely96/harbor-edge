@@ -128,9 +128,9 @@
    "cost": "Free",
    "limit": "About 40 requests a minute",
    "private": "Treat as not private: testing terms",
-   "good": "Trying Kimi K3.1 Pro, GLM 5.3 Flash and MiniMax M3.1 Flash",
-   "catch": "Testing only. Its terms rule out real use in a product.",
-   "source": "https://byoklist.com/guides/nvidia-api-key"
+   "good": "Trying big open models, such as Nemotron 3 Ultra and DeepSeek V4.1 Flash, on long public text",
+   "catch": "Testing and trying out only. Real use needs a paid NVIDIA licence. They publish no official limit.",
+   "source": "https://klymentiev.com/blog/nvidia-nim-free-credits"
   },
   {
    "name": "Google AI Studio",
@@ -144,29 +144,38 @@
   {
    "name": "Groq",
    "cost": "Free plan",
-   "limit": "10 requests a minute, 100 a day for each model",
+   "limit": "10 requests a minute and 100 a day for each model, 200,000 tokens a day. One limit for the whole account.",
    "private": "Not checked",
    "good": "Very fast short answers from gpt-oss and Qwen3.8 27B",
    "catch": "The free limit was cut in mid-December 2026, too small for building code",
-   "source": "https://gravity.fast/data/free-llm-api-tiers/"
+   "source": "https://console.groq.com/docs/rate-limits"
   },
   {
    "name": "OpenRouter",
    "cost": "Free models, or pay as you go",
-   "limit": "20 requests a minute and 50 a day; 1,000 a day after you buy 10 credits",
+   "limit": "20 requests a minute and 50 a day; 1,000 a day once you have bought $10 of credits",
    "private": "Depends on the model's host: check each one",
    "good": "One key for hundreds of models",
-   "catch": "Free models change without notice",
-   "source": "https://gravity.fast/data/free-llm-api-tiers/"
+   "catch": "A failed try counts toward the day. Buying credits costs 5.5% extra. Free models change without notice.",
+   "source": "https://openrouter.ai/pricing"
+  },
+  {
+   "name": "Requesty",
+   "cost": "Free models, or pay as you go",
+   "limit": "200 requests a day by its pricing page; its guide says 50 for a new account",
+   "private": "Depends on the model's host: check each one",
+   "good": "A spare when OpenRouter's free day is used up. No card.",
+   "catch": "Its own pages disagree on the limit, and each free model has an end date.",
+   "source": "https://docs.requesty.ai/features/free-models.md"
   },
   {
    "name": "Cloudflare Workers AI",
    "cost": "10,000 neurons a day free, then $0.011 for 1,000",
    "limit": "300 text requests a minute",
-   "private": "Not checked",
-   "good": "Harbor already runs here. It can also run our own trained add-on (LoRA).",
-   "catch": "Several newer models need the paid Workers plan",
-   "source": "https://gravity.fast/data/free-llm-api-tiers/"
+   "private": "Yes: Cloudflare does not train on it",
+   "good": "Harbor already runs here. Search by meaning is almost free: about 65 million tokens a day with EmbeddingGemma 2.",
+   "catch": "DeepSeek V4.1 Flash and GLM 5.3 need the paid Workers plan or credits, and building code uses up the free day after a few small jobs.",
+   "source": "https://developers.cloudflare.com/workers-ai/platform/pricing/"
   },
   {
    "name": "SambaNova",
@@ -205,12 +214,21 @@
    "source": "https://opencode.ai/docs/go/"
   },
   {
-   "name": "DeepSeek or Fireworks, pay as you go",
-   "cost": "DeepSeek V4.1 Flash from $0.15 in and $0.60 out for 1M tokens",
+   "name": "DeepSeek, pay as you go",
+   "cost": "V4.1 Flash: $0.15 in and $0.60 out for 1M tokens, $0.003 for repeated text",
    "limit": "Your own spend limit",
-   "private": "Fireworks: read its terms. DeepSeek: public content only until someone checks",
+   "private": "No: public content only until someone checks",
    "good": "Busy days, when the free places are full",
-   "catch": "Set a spend limit first. DeepSeek doubles its price at busy hours.",
+   "catch": "Double price 7 to 10 pm and midnight to 4 am US Central (winter time), on weekdays in UTC. Weekends are at the low price.",
+   "source": "https://api-docs.deepseek.com/quick_start/pricing/"
+  },
+  {
+   "name": "Fireworks, pay as you go",
+   "cost": "GLM 5.3 Flash: $0.15 in and $0.50 out for 1M tokens, half that on Flex or Spot",
+   "limit": "Your own spend limit",
+   "private": "Read its terms first",
+   "good": "Flex: half price for work that can wait. DeepSeek V4.1 Flash is $0.30 in and $1.20 out, half on Spot.",
+   "catch": "Spot can refuse a request when it is busy. Flex is slower.",
    "source": "https://fireworks.ai/pricing"
   },
   {
