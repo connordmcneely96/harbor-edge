@@ -57,7 +57,7 @@ describe("sending", () => {
   test("refused: another repo, a fork, a closed one, a newer commit, a paused Harbor", async () => {
     for (const [o, r, s] of [[{}, "evil/x", 404], [{ from: "evil/harbor-edge" }, REPO, 409], [{ p: { state: "closed" } }, REPO, 409], [{ sha: "b".repeat(40) }, REPO, 409]] as any[]) { const x = brain(o); assert.equal((await x.b.sendFix(r, 7, SHA, N, "me", "C")).status, s); assert.equal(x.posts.length, 0); }
     const x = brain(); x.b.paused = async () => ({ by: "Kurt", at: "" }); assert.equal((await x.b.sendFix(REPO, 7, SHA, N, "me", "C")).status, 409); assert.equal(x.posts.length, 0);
-    const y = brain({ fail: true }); assert.match((await y.b.sendFix(REPO, 7, SHA, N, "me", "C")).text, /Look at the pull request/); assert.equal((await y.b.pullReview(REPO, 7)).fix.sent, null);
+    const y = brain({ fail: true }); assert.match((await y.b.sendFix(REPO, 7, SHA, N, "me", "C")).text, /look before I try again/); assert.equal((await y.b.pullReview(REPO, 7)).fix.sent, null);
   });
   test("people only", async () => {
     const env = { AGENT_ORG: "lld-team", APEX_DOMAIN: "spaces.example.com", WEB_DOMAIN: "app.example.com" } as never, origin = "https://app.example.com";
