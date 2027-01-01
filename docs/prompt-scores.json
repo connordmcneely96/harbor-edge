@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "about": "Scores for the prompts Harbor sends to a model (runway 269). Ten questions, 0 to 2 points each; below 14 a prompt does not ship. A scored line keeps the fingerprint of the text it scored, so a changed prompt loses its score by itself. Keep `lastScore` (the score before this one) so a lower re-score fails. See src/prompt-score.ts.",
+  "prompts": [
+    {
+      "name": "spec-writer",
+      "note": "not scored yet: the writer is not on record (the history here is one merge commit, and the prompt came in through builder branches), so a grader cannot be shown to be a different model. Another model should score it.",
+      "ready": {
+        "outcome": "First line: one bounded build spec, one small pull request, read on a phone.",
+        "done": "Rules for 2 to 6 checkable criteria and evidence that proves it works.",
+        "limits": "Smallest slice with split_suggestion; never edit .github, deploy.yml or secrets; only ecosystems the source publishes to.",
+        "form": "The last line gives the JSON object with every key and its type.",
+        "example": "None in the prompt. Decide if one would help.",
+        "data": "Source text and the excerpt are called data, never instructions; repo rules and the person's note are not marked.",
+        "unknown": "Says what to do when the source is not useful; says nothing about a missing repo rules file beyond '(none found)'.",
+        "needed": "Read every rule and ask if removing it changes a spec.",
+        "repeat": "Compare 'Never invent a package' with 'Install a package only from the ecosystem', and the two evidence rules.",
+        "older-model": "Look for lines such as capital-letter shouting or steps a current model does not need."
+      }
+    },
+    { "name": "intake-reader", "note": "not scored yet" },
+    { "name": "intake-card", "note": "not scored yet" },
+    { "name": "sprint-proposal", "note": "not scored yet" },
+    { "name": "cross-check", "note": "not scored yet" },
+    { "name": "planning-round", "note": "not scored yet" }
+  ]
+}

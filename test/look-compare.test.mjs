@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { MAX_PAIRS, compareFolders, decodePng, encodePng } from "../scripts/look-compare.mjs";
+import { comparePage, MAX_PAIRS, compareFolders, decodePng, encodePng } from "../scripts/look-compare.mjs";
 
 function solidPng(width, height, color = [20, 20, 20, 255], rect = null) {
   const data = Buffer.alloc(width * height * 4);
@@ -130,4 +130,18 @@ test("review: a missing or empty folder is an error, never no change; new screen
     assert.equal(r.changes.filter((c) => c.pair).length, 12);
     assert.equal(r.changes.filter((c) => c.status === "new").length, 1);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("the page for a person: same, different, tiny and not compared are four different answers (runway 307, part 2)", () => {
+  const sum = (changes, o = {}) => ({ totalChanged: changes.length, leftOut: 0, leftOutText: "", changes, ...o });
+  assert.match(comparePage(sum([])), /looks the same as before/);
+  assert.match(comparePage(null), /Could not compare/);
+  assert.doesNotMatch(comparePage(null), /the same/);
+  const both = comparePage(sum([{ screen: "bridge-390", status: "changed", share: 0.25 }, { screen: "chat-390", status: "changed", share: 0.0001, small: true }, { screen: "new-390", status: "new", share: 1 }]));
+  assert.match(both, /\| bridge-390 \| Looks different \| 25\.0% \|/);
+  assert.match(both, /\| new-390 \| New screen \| - \|/);
+  assert.match(both, /Tiny differences, often only a clock: chat-390\./);
+  assert.doesNotMatch(both, /\| chat-390/);
+  assert.match(comparePage(sum([{ screen: "a", status: "changed", share: 0.0001, small: true }])), /No screen looks clearly different/);
+  assert.match(comparePage(sum([{ screen: "a", status: "changed", share: 0.5 }], { leftOut: 2, leftOutText: "2 more" })), /2 more changed and have no picture/);
 });

@@ -6,21 +6,9 @@ import { createHmac } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { scrub } from "../src/event-copy.ts";
 
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
-const SENSITIVE_KEY = /(?:^|[_-])(api[_-]?key|access[_-]?key|private[_-]?key|secret|token|signature|sig|x-hub-signature(?:-256)?|password|passwd|authorization|auth|cookie|set-cookie|email|e-mail)(?:$|[_-])/i;
-const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
-const VALUE_SECRET_RES = [
-  /bearer\s+[A-Za-z0-9._~+/=-]+/gi,
-  /(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{8,}/gi,
-  /(?:^|[^A-Za-z0-9])(?:sk|pk|rk|xai|rbk|crsr|xox[abeprs]|glpat|whsec)[_-][A-Za-z0-9_-]{8,}/gi,
-  /AIza[A-Za-z0-9_-]{20,}/g,
-  /(?:AKIA|ASIA)[A-Z0-9]{12,}/g,
-  /eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]+)?/g,
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
-];
-const REMOVED = "[removed]";
-
 /** True only when `raw` is an http/https URL targeting this computer with no embedded credentials. */
 export function isLocalUrl(raw) {
   if (typeof raw !== "string" || !raw.trim()) return false;
@@ -46,60 +34,8 @@ function cleanLabel(v, fallback = "not on record") {
   return s || fallback;
 }
 
-function scrubString(value) {
-  let out = value;
-  let removed = 0;
-  for (const re of VALUE_SECRET_RES) {
-    re.lastIndex = 0;
-    out = out.replace(re, () => {
-      removed++;
-      return REMOVED;
-    });
-  }
-  EMAIL_RE.lastIndex = 0;
-  out = out.replace(EMAIL_RE, () => {
-    removed++;
-    return REMOVED;
-  });
-  return { value: out, removed };
-}
-
-/**
- * Recursively remove keys, tokens, signatures, email addresses, and cookies from an event object.
- * Returns `{ event, removed }`. Does not mutate the input.
- */
-const isSensitive = (k) => SENSITIVE_KEY.test(k.replace(/([a-z0-9])([A-Z])/g, "$1_$2")); // accessToken reads as access_Token
-
-export function scrub(event) {
-  let removed = 0;
-  const seen = new WeakSet();
-  function walk(val, keyName) {
-    if (keyName && isSensitive(keyName)) {
-      removed++;
-      return REMOVED;
-    }
-    if (typeof val === "string") {
-      const r = scrubString(val);
-      removed += r.removed;
-      return r.value;
-    }
-    if (val === null || typeof val !== "object") return val;
-    if (seen.has(val)) return "[circular]";
-    seen.add(val);
-    if (Array.isArray(val)) return val.map((item) => walk(item, ""));
-    const out = {};
-    for (const [k, v] of Object.entries(val)) {
-      if (isSensitive(k)) {
-        removed++;
-        out[k] = REMOVED;
-      } else {
-        out[k] = walk(v, k);
-      }
-    }
-    return out;
-  }
-  return { event: walk(event, ""), removed };
-}
+// One cleaner for both sides: Harbor keeps failed events with it, and this script saves with it.
+export { scrub };
 
 /** HMAC-SHA256 signature header value for a raw body string. */
 export function signBody(bodyText, secret) {

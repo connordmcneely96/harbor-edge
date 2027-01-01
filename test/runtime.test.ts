@@ -780,6 +780,22 @@ export class T extends DurableObject { constructor(state, env) { super(state, en
     return "ok";
   } }
 export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
+test("a failed event is kept clean, counted and limited, in a real Durable Object's SQL and Cloudflare's own runtime (runway 164, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { keepEvent, listCopies, fetchCopy, countCopies, MAX_COPIES } from "./src/event-copy.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.sql = state.storage.sql; }
+  async run() {
+    const t0 = Date.UTC(2027, 0, 1), tok = "ghp_" + "abcdefghijklmnop1234567890", ev = (o = {}) => ({ repository: { private: false }, n: { access_token: tok }, ...o });
+    assert.equal(keepEvent(this.sql, { kind: "push", payload: ev(), fault: "boom", now: t0 }), "kept");
+    assert.equal(keepEvent(this.sql, { kind: "push", payload: ev(), fault: "boom", now: t0 + 1 }), "counted");
+    assert.equal(fetchCopy(this.sql, 1, t0 + 2).includes(tok), false);
+    assert.equal(keepEvent(this.sql, { kind: "push", payload: { repository: { private: true }, w: "PRIVATEWORDS" }, fault: "f", now: t0 }), "kept");
+    assert.equal((listCopies(this.sql, t0) + fetchCopy(this.sql, 2, t0)).includes("PRIVATEWORDS"), false);
+    for (let i = 0; i < MAX_COPIES + 1; i++) keepEvent(this.sql, { kind: "k", payload: ev({ i }), fault: "f", now: t0 + 10 + i });
+    assert.equal(countCopies(this.sql, t0 + 100), MAX_COPIES);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
 test("the box check reads a workflow and compares weeks in Cloudflare's own runtime (runway 151, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
 import { readBox, boxText, weeklyBox } from "./src/box-report.ts";
 export default { async test() {
@@ -887,3 +903,24 @@ export class T extends DurableObject {
     return "ok";
   } }
 export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
+
+// ── runway 250, part 2: payment rules where a run starts and where a set changes ──
+import { propose as proposeSet, makeMenu as makeLoadMenu } from "../src/loadout.ts";
+test("runway 250 p2: a hosted Google runtime on 'my plan' is refused with the reason and source; a plan key never moves by itself", () => {
+  const m = makeLoadMenu([
+    { kind: "harness", id: "gemini", name: "Gemini", payer: "plan", tested: true },
+    { kind: "harness", id: "grok", name: "Grok", payer: "api-key", tested: true },
+    { kind: "harness", id: "claude", name: "Claude", payer: "plan", tested: true },
+  ]);
+  assert.ok(m.ok);
+  const cur = { model: null, harness: null, skills: [], tools: [] };
+  const person = { kind: "person", id: "p" };
+  const g = proposeSet(cur, { agent: "a", by: person, harness: "gemini" }, m.menu);
+  assert.equal(g.status, "needs-person");
+  assert.match((g as { reasons: string[] }).reasons.join(" "), /google paid by own-runtime\. A person decides: .* Source: Google AI developer forum staff replies, read 2026-12-24/);
+  assert.equal(proposeSet(cur, { agent: "a", by: person, harness: "claude" }, m.menu).status, "yes");
+  const byAgent = proposeSet(cur, { agent: "a", by: { kind: "agent", id: "b" }, harness: "grok" }, m.menu);
+  assert.equal(byAgent.status, "refused");
+  assert.match((byAgent as { reason: string }).reason, /Only a person/);
+  assert.equal(proposeSet(cur, { agent: "a", by: person, harness: "grok" }, m.menu).status, "needs-person");
+});

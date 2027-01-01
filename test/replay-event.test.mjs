@@ -138,3 +138,9 @@ test("review: names written in one word are scrubbed too, and an install id is k
   assert.doesNotMatch(JSON.stringify(r.event), /abc123|zzz|"c"/);
   assert.deepEqual([r.event.installation.id, r.event.author], [1, "Kurt"]);
 });
+
+test("part 2: the script cleans with the same code Harbor keeps copies with", async () => {
+  const { scrub: worker } = await import("../src/event-copy.ts");
+  const input = { a: { refreshToken: "x", n: "mail me@example.com" } };
+  assert.deepEqual(scrub(input), worker(input));
+});

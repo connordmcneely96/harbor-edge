@@ -168,11 +168,15 @@ export async function tick(sql: ResendSql, now: number, random: number, deps: De
 }
 
 /** "set aside" lists, "try again <n>" and "drop <n>". Only digits count as an id, so a card's tracker ID is never mistaken for one. */
-export function deadLetterCommand(body: string, selfName = ""): { op: "list" } | { op: "again" | "drop"; id: number | null } | null {
+export type DeadLetterCmd = { op: "list" } | { op: "again" | "drop"; id: number | null } | { op: "events" } | { op: "event"; id: number };
+export function deadLetterCommand(body: string, selfName = ""): DeadLetterCmd | null {
   let t = body.replace(/^\s*\[@[^\]]+\]\(#member:[^)]+\)[ \t]*/, "");
   if (selfName && t.toLowerCase().startsWith(("@" + selfName).toLowerCase())) t = t.slice(selfName.length + 1);
   t = t.replace(/`/g, " ").trim().replace(/\s+/g, " ").replace(/[.!?]$/, "");
   if (/^set aside$/i.test(t)) return { op: "list" };
+  if (/^failed events$/i.test(t)) return { op: "events" }; // runway 164, part 2: cleaned copies of events Harbor failed on
+  const fe = /^failed event #?(\d{1,6})$/i.exec(t);
+  if (fe) return Number(fe[1]) < 100_000 ? { op: "event", id: Number(fe[1]) } : null;
   const m = /^(try again|drop) #?(\d{1,6})$/i.exec(t);
   if (m) return Number(m[2]) < 100_000 ? { op: m[1]!.toLowerCase() === "drop" ? "drop" : "again", id: Number(m[2]) } : null; // six digits might be a card's ID
   return null;
