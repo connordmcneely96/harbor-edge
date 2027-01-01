@@ -924,3 +924,33 @@ test("runway 250 p2: a hosted Google runtime on 'my plan' is refused with the re
   assert.match((byAgent as { reason: string }).reason, /Only a person/);
   assert.equal(proposeSet(cur, { agent: "a", by: person, harness: "grok" }, m.menu).status, "needs-person");
 });
+
+test("an example is signed and stored once in Cloudflare's own runtime (runway 317)", () => inWorkerd(`import assert from "node:assert/strict";
+import { exampleStore } from "./src/build-example.ts";
+export default { async test() {
+  const seen = [];
+  const st = exampleStore({ BLOBS_S3_BUCKET: "b", BLOBS_S3_ENDPOINT: "https://x.example", BLOBS_S3_ACCESS_KEY_ID: "k", BLOBS_S3_SECRET_ACCESS_KEY: "s" }, async (r) => { seen.push(r); return new Response("", { status: seen.length === 1 ? 200 : 412 }); });
+  assert.equal(await st.put("a.json", "{}"), "stored");
+  assert.equal(await st.put("a.json", "{}"), "exists");
+  assert.equal(seen[0].headers.get("if-none-match"), "*");
+  assert.match(seen[0].headers.get("authorization"), /^AWS4-HMAC-SHA256 .*SignedHeaders=host;if-none-match;x-amz-content-sha256;x-amz-date/);
+} };`));
+
+test("hold to talk: the daily count stops recording 61 in a real Durable Object, and large audio turns into base64", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { takeSlot, toBase64, dayOf, heard } from "./src/voice-text.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.sql = state.storage.sql; }
+  run() {
+    const day = dayOf(Date.UTC(2027, 0, 1, 23, 59, 59, 999));
+    for (let i = 1; i <= 60; i++) assert.equal(takeSlot(this.sql, "m-1", day), i);
+    assert.equal(takeSlot(this.sql, "m-1", day), null); // recording 61
+    assert.equal(takeSlot(this.sql, "m-2", day), 1); // someone else is not counted against them
+    assert.equal(takeSlot(this.sql, "m-1", dayOf(Date.UTC(2027, 0, 2))), 1); // the next day starts again
+    return "ok";
+  } }
+export default { async test(ctrl, env) {
+  assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok");
+  const big = new Uint8Array(2 * 1024 * 1024).map((_, i) => i % 251);
+  assert.equal(atob(toBase64(big)).length, big.length);
+  assert.equal(heard({ text: "approve H-123" }).kind, "words");
+} };`, true));
