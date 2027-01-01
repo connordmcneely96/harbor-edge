@@ -1,0 +1,194 @@
+# Open builders (runway 41, part 1): a free open model builds one small order and it comes back as a pull request.
+# Add the label open:auto (or open:deepseek, open:hy4) to an order. Free: GitHub's machines and OpenCode's free models.
+#
+# Four jobs, so that no job has both a model's work running and the right to write:
+#   plan   reads the issue. Plain code decides whether it may be built (scripts/open-builder.mjs).
+#   build  the model works in a container: no secret, no key, no write access. Only this public repo's code is in it.
+#   check  typecheck and the new tests, in a container with no network. The result is a note, not a verdict.
+#   open   plain code checks the files against the order again, then opens the pull request. It runs nothing that came back.
+# It never merges, deploys, approves or touches a file that exists. Claude reviews; a person merges.
+# No job here may use a shared npm cache: the other workflows read that cache, and one of them holds keys.
+name: Open builder
+
+on:
+  issues:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: open-builder-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: startsWith(github.event.label.name, 'open:')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      ok: ${{ steps.plan.outputs.ok }}
+      models: ${{ steps.plan.outputs.models }}
+      why: ${{ steps.plan.outputs.why }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Read the order
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUM: ${{ github.event.issue.number }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/issues/$NUM" > "$RUNNER_TEMP/issue.json"
+          jq -r '.body // ""' "$RUNNER_TEMP/issue.json" > "$RUNNER_TEMP/order.md"
+          node scripts/open-builder.mjs plan "$RUNNER_TEMP/issue.json" > "$RUNNER_TEMP/plan.json" && ok=yes || ok=no
+          {
+            echo "ok=$ok"
+            echo "models=$(jq -r '.models // ""' "$RUNNER_TEMP/plan.json")"
+            echo "why=$(jq -r '(.errors // []) | join("; ")' "$RUNNER_TEMP/plan.json" | tr -d '\r\n' | cut -c1-900)"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with: { name: order, path: "${{ runner.temp }}/order.md", retention-days: 7 }
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.ok == 'yes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      model: ${{ steps.model.outputs.model }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/download-artifact@v4
+        with: { name: order, path: "${{ runner.temp }}/order" }
+      # The checking code is set aside before the model starts, so what reads the result is this repo's own.
+      - name: Set the checks aside
+        run: |
+          mkdir -p "$RUNNER_TEMP/trusted" "$RUNNER_TEMP/out" && cp scripts/open-builder.mjs scripts/protected-paths.mjs "$RUNNER_TEMP/trusted/"
+          npm ci --ignore-scripts --no-audit --no-fund
+          # The model gets a copy. GitHub's own clean-up runs git in this folder later, and git obeys settings a model could have written.
+          cp -a . "$RUNNER_TEMP/work"
+          cp "$RUNNER_TEMP/order/order.md" "$RUNNER_TEMP/work/ORDER.md" && cp docs/open-builder-prompt.md "$RUNNER_TEMP/work/PROMPT.md"
+      - name: The model builds, in a closed container
+        env:
+          MODELS: ${{ needs.plan.outputs.models }}
+        run: |
+          chmod -R a+rwX "$RUNNER_TEMP/work" "$RUNNER_TEMP/out"
+          docker run --rm --user node --cap-drop ALL --security-opt no-new-privileges --memory 6g --pids-limit 512 \
+            -v "$RUNNER_TEMP/work:/work" -v "$RUNNER_TEMP/out:/out" -w /work -e MODELS -e HOME=/home/node \
+            -e OPENCODE_CONFIG_CONTENT='{"share":"disabled","autoupdate":false,"permission":{"webfetch":"deny","websearch":"deny","external_directory":"deny","edit":"allow","bash":"allow"}}' \
+            node:22-bookworm bash -c '
+              git config --global --add safe.directory /work
+              npm install --prefix /tmp/oc --no-audit --no-fund opencode-ai@1.19.6 > /dev/null 2>&1 || { echo "OpenCode did not install"; exit 0; }
+              for m in $MODELS; do
+                echo "--- $m"; timeout 1500 /tmp/oc/node_modules/.bin/opencode run --model "$m" --title "open builder" "$(cat PROMPT.md)" < /dev/null 2>&1 | tail -c 20000
+                if [ -n "$(git status --porcelain -- src test scripts docs)" ]; then echo "$m" > /out/model; break; fi
+              done; exit 0'
+      - name: Take the listed files, and nothing else
+        run: node "$RUNNER_TEMP/trusted/open-builder.mjs" collect "$RUNNER_TEMP/order/order.md" "$RUNNER_TEMP/work" "$RUNNER_TEMP/returned.json"
+      - name: Which model
+        id: model
+        env:
+          MODELS: ${{ needs.plan.outputs.models }}
+        run: |
+          # The container wrote this, so it is matched against the list, never copied.
+          for m in $MODELS; do if [ -f "$RUNNER_TEMP/out/model" ] && [ "$(head -c 200 "$RUNNER_TEMP/out/model" | tr -d '\n')" = "$m" ]; then echo "model=$m" >> "$GITHUB_OUTPUT"; fi; done
+      - uses: actions/upload-artifact@v4
+        with: { name: returned, path: "${{ runner.temp }}/returned.json", retention-days: 7 }
+
+  check:
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      type: ${{ steps.run.outputs.type }}
+      tests: ${{ steps.run.outputs.tests }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/download-artifact@v4
+        with: { path: "${{ runner.temp }}/in" }
+      - name: Typecheck and the new tests, with no network
+        id: run
+        run: |
+          node scripts/open-builder.mjs take "$RUNNER_TEMP/in/order/order.md" "$RUNNER_TEMP/in/returned/returned.json" .
+          npm ci --ignore-scripts --no-audit --no-fund
+          box() { docker run --rm --network none --user node --cap-drop ALL --security-opt no-new-privileges --memory 4g --pids-limit 512 -v "$PWD:/work:ro" -w /work node:22-bookworm "$@"; }
+          if timeout 300 bash -c "$(declare -f box); box npx tsc --noEmit -p ." > "$RUNNER_TEMP/type.txt" 2>&1; then echo "type=passed" >> "$GITHUB_OUTPUT"; else echo "type=failed" >> "$GITHUB_OUTPUT"; tail -40 "$RUNNER_TEMP/type.txt"; fi
+          mapfile -t t < <(git ls-files --others --exclude-standard -- test | grep -E '\.test\.(ts|mjs)$' || true)
+          if [ "${#t[@]}" = 0 ]; then echo "tests=none came back" >> "$GITHUB_OUTPUT"; exit 0; fi
+          if timeout 300 bash -c "$(declare -f box); box node --import ./test/hooks.mjs --test ${t[*]}" > "$RUNNER_TEMP/test.txt" 2>&1; then echo "tests=passed" >> "$GITHUB_OUTPUT"; else echo "tests=failed" >> "$GITHUB_OUTPUT"; fi
+          tail -40 "$RUNNER_TEMP/test.txt"
+
+  open:
+    needs: [plan, build, check]
+    if: always() && needs.plan.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      NUM: ${{ github.event.issue.number }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/download-artifact@v4
+        if: needs.build.result == 'success'
+        with: { path: "${{ runner.temp }}/in" }
+      - name: Open the pull request, or say why not
+        env:
+          WHY: ${{ needs.plan.outputs.why }}
+          PLAN: ${{ needs.plan.outputs.ok }}
+          MODEL: ${{ needs.build.outputs.model }}
+          BUILT: ${{ needs.build.result }}
+          TYPE: ${{ needs.check.outputs.type }}
+          TESTS: ${{ needs.check.outputs.tests }}
+          TITLE: ${{ github.event.issue.title }}
+        run: |
+          say() { gh issue comment "$NUM" --repo "$GITHUB_REPOSITORY" --body "$1"; }
+          stop() { say "🔴 The open builder made no pull request: $1. Nothing changed. The run: $RUN_URL"; echo "::warning::$1"; exit 0; }
+          [ "$PLAN" = yes ] || stop "${WHY:-the order could not be read}"
+          [ "$BUILT" = success ] || stop "the build didn't finish"
+          node scripts/open-builder.mjs take "$RUNNER_TEMP/in/order/order.md" "$RUNNER_TEMP/in/returned/returned.json" . > "$RUNNER_TEMP/take.json" \
+            || stop "$(jq -r '(.errors // ["what came back could not be read"]) | join("; ")' "$RUNNER_TEMP/take.json" | tr '`\r\n' "'  " | sed 's/@/(at)/g' | cut -c1-900)"
+          b="open/issue-$NUM-$GITHUB_RUN_ID"
+          git config user.name "github-actions[bot]" && git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -q -b "$b" && jq -r '.wrote[]' "$RUNNER_TEMP/take.json" | xargs -d '\n' git add --
+          git commit -qm "Open builder: order #$NUM" && git push -q origin "$b"
+          cat > "$RUNNER_TEMP/body.md" <<EOF
+          Built by a free open model (\`${MODEL:-not known}\`) from order #$NUM. **Not reviewed yet.** Claude reviews it, then a person decides.
+
+          | Check | Result |
+          |---|---|
+          | Only new files the order lists, none protected | passed (plain code) |
+          | Typecheck | ${TYPE:-did not run} |
+          | Its own tests | ${TESTS:-did not run} |
+
+          Its own tests passing is not proof. Before the merge: read the code against the order, then copy any new \`src/\` file into \`setup.sh\`. That push also starts the full checks here.
+
+          The run: $RUN_URL
+
+          Closes #$NUM
+          EOF
+          sed -i 's/^          //' "$RUNNER_TEMP/body.md"
+          url="$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$b" --title "$(printf '%s' "$TITLE" | tr -d '@\r\n' | cut -c1-200)" --body-file "$RUNNER_TEMP/body.md")" || stop "the branch $b is there, but the pull request could not be opened"
+          say "✅ The open builder (${MODEL:-not known}) opened $url. Typecheck: ${TYPE:-did not run}. Its own tests: ${TESTS:-did not run}. It waits for a review."
