@@ -30,7 +30,31 @@ export function outcomeOf(err: unknown): "refused" | "unknown" {
  */
 export const keyRefused = (err: unknown): boolean => / → 403\b/.test(String(err)) && !/rate limit|abuse|secondary/i.test(String(err));
 export const KEY_FIX = "On GitHub: Settings, Developer settings, Fine-grained tokens, open Harbor's token, set Pull requests to Read and write, then Update. No deploy is needed.";
-export class EffectUnknown extends Error {}
+export class EffectUnknown extends Error { readonly key: string; constructor(message: string, key = "") { super(message); this.key = key; } }
+/** What the person reads the first time Harbor can't look, and after that. */
+export const LOOK_FIRST = "GitHub did not answer; I will look before I try again.";
+export const LOOK_AGAIN = "Harbor is still waiting for GitHub. Nothing is sent until it can look.";
+/** True the first time it is asked for this effect since the last try, false after: "told once". */
+export function tellOnce(sql: OutboxSql, key: string): boolean {
+  const r = sql.exec("SELECT told FROM effects WHERE key = ?", key).toArray()[0];
+  if (!r || Number(r.told)) return false;
+  sql.exec("UPDATE effects SET told = 1 WHERE key = ?", key);
+  return true;
+}
+/** Same act, same key: a stable hash of any text, so odd characters and length never reach a key or a mark. */
+export function hashText(s: string): string {
+  let a = 5381, b = 52711;
+  for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); a = ((a * 33) ^ c) >>> 0; b = ((b * 31) + c + (b >>> 13)) >>> 0; }
+  return a.toString(36) + b.toString(36) + s.length.toString(36);
+}
+/** The hidden mark a comment carries so it can be found again. */
+export const markOf = (key: string): string => `<!-- harbor-once:${hashText(key)} -->`;
+/** A comment is Harbor's own only when Harbor's account wrote it: a stranger can copy the mark, and it doesn't count. */
+export function findOwnMarked<T extends { body?: string | null; user?: { login?: string | null } | null }>(list: T[], mark: string, me: string): T | null {
+  const who = me.trim().toLowerCase();
+  if (!who) throw new Error("Harbor's own account name could not be read");
+  return list.find((c) => String(c.user?.login ?? "").toLowerCase() === who && (c.body ?? "").includes(mark)) ?? null;
+}
 
 /**
  * Do something once. `send` does it; `find` asks whether it is already there and answers null when it isn't, or throws when it
@@ -41,11 +65,11 @@ export async function once<T>(sql: OutboxSql, e: Effect, send: () => Promise<T>,
   const set = (state: EffectState, ref = "") => sql.exec("UPDATE effects SET state = ?, ref = CASE WHEN ? = '' THEN ref ELSE ? END WHERE key = ?", state, ref, ref, e.key);
   if (row && row.state !== "refused") {
     let there: T | null;
-    try { there = await find(); } catch (err) { throw new EffectUnknown(`${e.kind} on ${e.target}: can't tell yet whether it was done, so it is not sent again (${String(err).slice(0, 80)})`); }
+    try { there = await find(); } catch (err) { throw new EffectUnknown(`${e.kind} on ${e.target}: can't tell yet whether it was done, so it is not sent again (${String(err).slice(0, 80)})`, e.key); }
     if (there) { set("confirmed", refOf(there)); return { value: there, repeated: true }; }
     if (row.state === "confirmed") throw new EffectUnknown(`${e.kind} on ${e.target}: it was made${row.ref ? ` (${row.ref})` : ""} but GitHub doesn't list it, so it is not made again`);
-    if (now() - Number(row.at) < SETTLE_MS) throw new EffectUnknown(`${e.kind} on ${e.target}: the last try has no answer yet; Harbor looks again in a few minutes`);
-    if (Number(row.tries) >= TRIES_MAX) throw new EffectUnknown(`${e.kind} on ${e.target}: tried ${row.tries} times without an answer. A person needs to look`);
+    if (now() - Number(row.at) < SETTLE_MS) throw new EffectUnknown(`${e.kind} on ${e.target}: the last try has no answer yet; Harbor looks again in a few minutes`, e.key);
+    if (Number(row.tries) >= TRIES_MAX) throw new EffectUnknown(`${e.kind} on ${e.target}: tried ${row.tries} times without an answer. A person needs to look`, e.key);
   }
   // Written before it is sent: if Harbor stops here, the next run asks first.
   sql.exec("INSERT INTO effects (key, kind, target, who, state, ref, tries, at) VALUES (?, ?, ?, ?, 'submitted', '', 1, ?) ON CONFLICT(key) DO UPDATE SET state = 'submitted', tries = tries + 1, at = excluded.at, told = 0", e.key, e.kind, e.target, (e.who ?? "").slice(0, 60), now());
@@ -58,7 +82,7 @@ export async function once<T>(sql: OutboxSql, e: Effect, send: () => Promise<T>,
     const there = await find().catch(() => null); // often it did happen and only the answer was lost
     if (there) { set("confirmed", refOf(there)); return { value: there, repeated: true }; }
     set("unknown");
-    throw new EffectUnknown(`${e.kind} on ${e.target}: GitHub's answer was lost; Harbor asks before it tries again`);
+    throw new EffectUnknown(`${e.kind} on ${e.target}: GitHub's answer was lost; Harbor asks before it tries again`, e.key);
   }
 }
 

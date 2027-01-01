@@ -10466,7 +10466,7 @@ import { dropOne, ensureResends, keep, keepFailed, listSetAside, noticeTick, sen
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet, ROUNDUP_HOUR, roundup } from "./later";
 import { costsOf, qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
 import { watchHook, writeWatchLine, watchWrite } from "./write-gate";
-import { KEY_FIX, ensureOutbox, keyRefused, logWrite, once, outboxLine, outcomeOf, unsettled } from "./outbox";
+import { EffectUnknown, KEY_FIX, LOOK_AGAIN, LOOK_FIRST, ensureOutbox, findOwnMarked, hashText, keyRefused, logWrite, markOf, once, outboxLine, outcomeOf, tellOnce, unsettled } from "./outbox";
 import { claimLine, forJudging } from "./claims";
 import { cardLine, compact, scan, weekLine } from "./manual-work";
 import { redText, whyRed, type Job, type Why } from "./red";
@@ -12415,6 +12415,29 @@ export class IntakeBrain extends DurableObject<Env> {
     ].join("\n");
   }
 
+  /**
+   * One comment, made once (runway 39, part 2). The key is the act; the body carries a hidden mark for it. To look, Harbor reads
+   * every comment on the issue and believes the mark only in one written by its own account. Throws EffectUnknown when it can't tell.
+   */
+  private async onceComment(repo: string, issue: number, key: string, kind: string, body: string, who = ""): Promise<{ html_url?: string; id?: number; repeated: boolean }> {
+    const mark = markOf(key);
+    const find = async () => {
+      const me = String(((await this.gh("GET", "/user")) as { login?: string } | null)?.login ?? "");
+      for (let page = 1; page <= 30; page++) {
+        const got = await this.gh("GET", `/repos/${repo}/issues/${issue}/comments?per_page=100&page=${page}`);
+        if (!Array.isArray(got)) throw new Error("GitHub's list of comments could not be read");
+        const hit = findOwnMarked(got as { id?: number; html_url?: string; body?: string | null; user?: { login?: string | null } | null }[], mark, me);
+        if (hit) return hit;
+        if (got.length < 100) return null;
+      }
+      throw new Error("too many comments to read them all");
+    };
+    const r = await once<{ id?: number; html_url?: string }>(this.ctx.storage.sql, { key, kind, target: `${repo}#${issue}`, who }, () => this.gh("POST", `/repos/${repo}/issues/${issue}/comments`, { body: `${body}\n\n${mark}` }) as Promise<{ id?: number; html_url?: string }>, find, (c) => `comment ${c.id ?? ""}`.trim());
+    return { ...r.value, repeated: r.repeated };
+  }
+  /** Words for a person when Harbor can't tell whether a write happened: the first time in full, then short. */
+  private lookText(err: EffectUnknown): string { return tellOnce(this.ctx.storage.sql, err.key) ? LOOK_FIRST : LOOK_AGAIN; }
+
   /** The issue that carries a marker, among the newest hundred, or null. Throws when GitHub can't be read: "can't tell" is not "not there". */
   private async findIssue(repo: string, mark: string): Promise<FiledIssue | null> {
     const recent = (await this.gh("GET", `/repos/${repo}/issues?state=all&per_page=100&sort=created&direction=desc`)) as (FiledIssue & { body?: string | null })[];
@@ -12864,13 +12887,14 @@ export class IntakeBrain extends DurableObject<Env> {
           const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; displayName: string }[] };
           const who = members.find((m) => m.id === inv.trigger.authorId)?.displayName ?? "someone";
           const at = Date.now();
-          await this.gh("POST", `/repos/${String(asked.repo)}/issues/${Number(asked.issue)}/comments`, { body: answerComment(inv.trigger.body, who, Number(asked.issue)) });
+          await this.onceComment(String(asked.repo), Number(asked.issue), `answer:${inv.id}`, "answer", answerComment(inv.trigger.body, who, Number(asked.issue)), who);
           await this.ctx.storage.put(`hub:answered:${inv.answers}`, at);
           this.ctx.storage.sql.exec("UPDATE hub SET state = 'working', reported_at = ? WHERE id = ?", at, inv.answers);
           await call("POST", `/v1/agent/invocations/${inv.answers}/update`, { state: "working", activity: "Building again with your answer" });
           await call("POST", `/v1/agent/invocations/${inv.id}/update`, { state: "done" });
         } catch (err) {
-          await call("POST", `/v1/agent/invocations/${inv.id}/update`, { state: "failed", error: `I couldn't pass your answer on: ${String(err).slice(0, 160)}` }).catch(() => {});
+          const words = err instanceof EffectUnknown ? this.lookText(err) : `I couldn't pass your answer on: ${String(err).slice(0, 160)}`;
+          await call("POST", `/v1/agent/invocations/${inv.id}/update`, { state: "failed", error: words }).catch(() => {});
         }
         continue;
       }
@@ -13294,10 +13318,15 @@ export class IntakeBrain extends DurableObject<Env> {
     if (Array.isArray(comments) && comments.some((c) => String(c.created_at) > v.at && (c.body ?? "").includes("@claude"))) return false;
     const key = `build-retry:${item.id}`;
     if ((await this.paused()) || (await this.ctx.storage.get(key))) return false;
-    await this.ctx.storage.put(key, new Date().toISOString()); // before the comment: a crash costs the retry, never a loop
     try {
-      await this.gh("POST", `/repos/${repo}/issues/${item.issue}/comments`, { body: "@claude The last run stopped with an error. Try this issue once more, from the start. Follow AGENTS.md. (Harbor's one automatic retry.)" });
+      await this.onceComment(repo, Number(item.issue), key, "retry comment", "@claude The last run stopped with an error. Try this issue once more, from the start. Follow AGENTS.md. (Harbor's one automatic retry.)");
+      await this.ctx.storage.put(key, new Date().toISOString()); // after the comment is on record: one retry, ever
     } catch (err) {
+      if (err instanceof EffectUnknown) { // nobody knows yet: the next pass looks before it sends
+        if (tellOnce(this.ctx.storage.sql, err.key)) await this.alert({ level: "normal", fyi: true, title: "Build retry not confirmed", body: LOOK_FIRST, url: this.webUrl() }).catch(() => {});
+        return false;
+      }
+      if (outcomeOf(err) === "refused") await this.ctx.storage.put(key, new Date().toISOString()); // a no: the one retry is spent
       console.error(JSON.stringify({ msg: "build retry failed", error: String(err).slice(0, 200) }));
       return false;
     }
@@ -14230,10 +14259,11 @@ export class IntakeBrain extends DurableObject<Env> {
       const issue = (await this.gh("GET", `/repos/${repo}/issues/${number}`)) as GhIssue;
       if (issue.state !== "open") { this.saidLast.delete(key); return { status: 409, ok: false, text: "That one is closed. Start something new instead." }; }
       const pull = issue.pull_request ? number : pullFor(number, (await this.gh("GET", `/repos/${repo}/pulls?state=open&per_page=100`)) as { number: number; body?: string | null; head?: { ref?: string } }[]);
-      const c = (await this.gh("POST", `/repos/${repo}/issues/${pull ?? number}/comments`, { body: sayComment(text, who, pull !== null) })) as { html_url?: string };
+      const c = await this.onceComment(repo, pull ?? number, `say:${repo.toLowerCase()}#${pull ?? number}:${hashText(text.trim())}`, "follow-up", sayComment(text, who, pull !== null), who);
       this.liveCache = null;
       return { status: 200, ok: true, text: pull ? `Sent. It goes on with pull request #${pull}.` : "Sent. The builder takes it up as soon as it is free.", ...(c.html_url ? { link: c.html_url } : {}) };
     } catch (err) {
+      if (err instanceof EffectUnknown) return { status: 502, ok: false, text: this.lookText(err) }; // the tap stays counted: a second one waits for the look
       this.saidLast.delete(key);
       if (keyRefused(err)) return { status: 502, ok: false, text: `GitHub refused it, so nothing was sent. ${KEY_FIX}` };
       console.error(JSON.stringify({ msg: "follow-up not sent", repo, number, error: String(err).slice(0, 200) }));
@@ -14322,12 +14352,13 @@ export class IntakeBrain extends DurableObject<Env> {
       const bad = notesProblem(notes, files);
       if (bad) return { status: 400, ok: false, text: bad };
       sent = true;
-      await this.gh("POST", `/repos/${repo}/issues/${pr}/comments`, { body: fixComment(notes, files, who, sha) });
+      await this.onceComment(repo, pr, `fix:${repo.toLowerCase()}#${pr}:${sha}:${hashText(JSON.stringify(notes) + "\n" + who)}`, "fix comment", fixComment(notes, files, who, sha), who);
       this.ctx.storage.sql.exec("INSERT OR REPLACE INTO fixes (repo, pr, sha, at, who, member, n, told, paths) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)", repo.toLowerCase(), pr, sha, Date.now(), who.slice(0, 60), memberId, notes.length, JSON.stringify([...new Set(notes.map((x) => x.path))]));
       this.liveCache = null;
       return { status: 200, ok: true, text: "Sent. The builder works on this same pull request, and Harbor tells you when a new commit is in." };
     } catch (err) {
       console.error(JSON.stringify({ msg: "fix not sent", repo, pr, error: String(err).slice(0, 200) }));
+      if (err instanceof EffectUnknown) return { status: 502, ok: false, text: `${this.lookText(err)} Your notes are kept.` };
       if (sent && keyRefused(err)) return { status: 502, ok: false, text: `GitHub refused it: Harbor's key can't write on pull requests. Nothing was sent, and your notes are kept. ${KEY_FIX}` };
       return { status: 502, ok: false, text: sent ? "Harbor lost GitHub's answer. Look at the pull request on GitHub before you send it again." : "GitHub didn't answer. Nothing was sent, and your notes are kept." };
     } finally { this.fixing.delete(key); }
@@ -14383,14 +14414,13 @@ export class IntakeBrain extends DurableObject<Env> {
       if (no) return { status: 409, ok: false, text: no };
       const name = who.replace(/[^\p{L}\p{N} .'-]/gu, "").trim().slice(0, 60) || "a teammate";
       sent = true;
-      await this.gh("PUT", `/repos/${repo}/pulls/${pr}/merge`, { sha, merge_method: "merge", commit_message: `Merged from Harbor by ${name} (member ${memberId}).` });
-      return { status: 200, ok: true, text: "Merged." };
+      // The pull request's own state is the look: merged means it happened, whoever's answer was lost. Pinned to the commit shown.
+      const r = await once<{ merged?: boolean }>(this.ctx.storage.sql, { key: `merge:${repo.toLowerCase()}#${pr}:${sha}`, kind: "merge", target: `${repo}#${pr}`, who: name }, () => this.gh("PUT", `/repos/${repo}/pulls/${pr}/merge`, { sha, merge_method: "merge", commit_message: `Merged from Harbor by ${name} (member ${memberId}).` }) as Promise<{ merged?: boolean }>, async () => ((await read()).merged ? { merged: true } : null), () => "merged");
+      return { status: 200, ok: true, text: r.repeated ? "It was already merged." : "Merged." };
     } catch (err) {
       console.error(JSON.stringify({ msg: "merge from Harbor failed", repo, pr, error: String(err).slice(0, 200) }));
+      if (err instanceof EffectUnknown) return { status: 502, ok: false, text: this.lookText(err) };
       if (!sent) return { status: 502, ok: false, text: "GitHub didn't answer. Nothing was merged." };
-      const now = await read().catch(() => null);
-      if (now?.merged) return { status: 200, ok: true, text: "Merged." };
-      if (!now) return { status: 502, ok: false, text: "Harbor lost GitHub's answer. Look on GitHub before you try again." };
       return / → 403 /.test(String(err)) ? { status: 403, ok: false, text: "Harbor's GitHub key isn't allowed to merge. Merge it on GitHub." } : { status: 409, ok: false, text: "GitHub refused the merge. Nothing was merged." };
     }
   }
@@ -17010,7 +17040,16 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const next = update(prev);
     if (prev !== null && next === prev) return; // nothing changed: no empty commit (the main guard would flag it)
     const kept = receipt && prev !== null ? await this.keepReceipt(`${repo}:${path}`, prev, next, receipt) : 0; // runway 194: no receipt, no change
-    try { await this.gh("PUT", `/repos/${repo}/contents/${path}`, { message, content: b64(next), ...(sha ? { sha } : {}) }); } catch (err) { if (kept) dropReceipt(this.ctx.storage.sql, kept); throw err; }
+    // The key is the file, the version it replaces and the words that replace it; the look is the content at that path.
+    const find = async () => {
+      try { const f = (await this.gh("GET", `/repos/${repo}/contents/${path}`)) as { content?: string; sha?: string }; return typeof f.content === "string" && fromB64(f.content) === next ? { content: { sha: f.sha } } : null; }
+      catch (err) { if (/→ 404\b/.test(String(err))) return null; throw err; }
+    };
+    try { await once<{ content?: { sha?: string } }>(this.ctx.storage.sql, { key: `file:${repo.toLowerCase()}:${path}:${sha ?? "new"}:${hashText(next)}`, kind: "file", target: repo }, () => this.gh("PUT", `/repos/${repo}/contents/${path}`, { message, content: b64(next), ...(sha ? { sha } : {}) }) as Promise<{ content?: { sha?: string } }>, find, (r) => r?.content?.sha ?? "file"); }
+    catch (err) { // the receipt goes unless the file may have been written: only a look that finds it, or can't look, keeps it
+      if (kept && (!(err instanceof EffectUnknown) || (await find().then((t) => t === null, () => false)))) dropReceipt(this.ctx.storage.sql, kept);
+      throw err;
+    }
   }
 
   /** Runway 209: who routes a kind the table does not know. One call, inside the spend cap and the breaker; a failure is "a person decides". */
@@ -20353,7 +20392,31 @@ export function outcomeOf(err: unknown): "refused" | "unknown" {
  */
 export const keyRefused = (err: unknown): boolean => / → 403\b/.test(String(err)) && !/rate limit|abuse|secondary/i.test(String(err));
 export const KEY_FIX = "On GitHub: Settings, Developer settings, Fine-grained tokens, open Harbor's token, set Pull requests to Read and write, then Update. No deploy is needed.";
-export class EffectUnknown extends Error {}
+export class EffectUnknown extends Error { readonly key: string; constructor(message: string, key = "") { super(message); this.key = key; } }
+/** What the person reads the first time Harbor can't look, and after that. */
+export const LOOK_FIRST = "GitHub did not answer; I will look before I try again.";
+export const LOOK_AGAIN = "Harbor is still waiting for GitHub. Nothing is sent until it can look.";
+/** True the first time it is asked for this effect since the last try, false after: "told once". */
+export function tellOnce(sql: OutboxSql, key: string): boolean {
+  const r = sql.exec("SELECT told FROM effects WHERE key = ?", key).toArray()[0];
+  if (!r || Number(r.told)) return false;
+  sql.exec("UPDATE effects SET told = 1 WHERE key = ?", key);
+  return true;
+}
+/** Same act, same key: a stable hash of any text, so odd characters and length never reach a key or a mark. */
+export function hashText(s: string): string {
+  let a = 5381, b = 52711;
+  for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); a = ((a * 33) ^ c) >>> 0; b = ((b * 31) + c + (b >>> 13)) >>> 0; }
+  return a.toString(36) + b.toString(36) + s.length.toString(36);
+}
+/** The hidden mark a comment carries so it can be found again. */
+export const markOf = (key: string): string => `<!-- harbor-once:${hashText(key)} -->`;
+/** A comment is Harbor's own only when Harbor's account wrote it: a stranger can copy the mark, and it doesn't count. */
+export function findOwnMarked<T extends { body?: string | null; user?: { login?: string | null } | null }>(list: T[], mark: string, me: string): T | null {
+  const who = me.trim().toLowerCase();
+  if (!who) throw new Error("Harbor's own account name could not be read");
+  return list.find((c) => String(c.user?.login ?? "").toLowerCase() === who && (c.body ?? "").includes(mark)) ?? null;
+}
 
 /**
  * Do something once. `send` does it; `find` asks whether it is already there and answers null when it isn't, or throws when it
@@ -20364,11 +20427,11 @@ export async function once<T>(sql: OutboxSql, e: Effect, send: () => Promise<T>,
   const set = (state: EffectState, ref = "") => sql.exec("UPDATE effects SET state = ?, ref = CASE WHEN ? = '' THEN ref ELSE ? END WHERE key = ?", state, ref, ref, e.key);
   if (row && row.state !== "refused") {
     let there: T | null;
-    try { there = await find(); } catch (err) { throw new EffectUnknown(`${e.kind} on ${e.target}: can't tell yet whether it was done, so it is not sent again (${String(err).slice(0, 80)})`); }
+    try { there = await find(); } catch (err) { throw new EffectUnknown(`${e.kind} on ${e.target}: can't tell yet whether it was done, so it is not sent again (${String(err).slice(0, 80)})`, e.key); }
     if (there) { set("confirmed", refOf(there)); return { value: there, repeated: true }; }
     if (row.state === "confirmed") throw new EffectUnknown(`${e.kind} on ${e.target}: it was made${row.ref ? ` (${row.ref})` : ""} but GitHub doesn't list it, so it is not made again`);
-    if (now() - Number(row.at) < SETTLE_MS) throw new EffectUnknown(`${e.kind} on ${e.target}: the last try has no answer yet; Harbor looks again in a few minutes`);
-    if (Number(row.tries) >= TRIES_MAX) throw new EffectUnknown(`${e.kind} on ${e.target}: tried ${row.tries} times without an answer. A person needs to look`);
+    if (now() - Number(row.at) < SETTLE_MS) throw new EffectUnknown(`${e.kind} on ${e.target}: the last try has no answer yet; Harbor looks again in a few minutes`, e.key);
+    if (Number(row.tries) >= TRIES_MAX) throw new EffectUnknown(`${e.kind} on ${e.target}: tried ${row.tries} times without an answer. A person needs to look`, e.key);
   }
   // Written before it is sent: if Harbor stops here, the next run asks first.
   sql.exec("INSERT INTO effects (key, kind, target, who, state, ref, tries, at) VALUES (?, ?, ?, ?, 'submitted', '', 1, ?) ON CONFLICT(key) DO UPDATE SET state = 'submitted', tries = tries + 1, at = excluded.at, told = 0", e.key, e.kind, e.target, (e.who ?? "").slice(0, 60), now());
@@ -20381,7 +20444,7 @@ export async function once<T>(sql: OutboxSql, e: Effect, send: () => Promise<T>,
     const there = await find().catch(() => null); // often it did happen and only the answer was lost
     if (there) { set("confirmed", refOf(there)); return { value: there, repeated: true }; }
     set("unknown");
-    throw new EffectUnknown(`${e.kind} on ${e.target}: GitHub's answer was lost; Harbor asks before it tries again`);
+    throw new EffectUnknown(`${e.kind} on ${e.target}: GitHub's answer was lost; Harbor asks before it tries again`, e.key);
   }
 }
 
