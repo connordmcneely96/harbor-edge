@@ -8,7 +8,6 @@ export type CaptionState =
   | "no captions"
   | "video private or gone"
   | "could not read";
-export type LookupState = "could not read" | "not on record" | "nothing found";
 
 export type VideoLinkResult =
   | { ok: true; videoId: string; startSeconds: number | null; url: string }
@@ -158,7 +157,6 @@ function parseTimestamp(raw: string): number | null {
 
 function decodeXmlEntities(text: string): string {
   return text
-    .replace(/&amp;/g, "&")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
     .replace(/&quot;/g, '"')
@@ -166,7 +164,8 @@ function decodeXmlEntities(text: string): string {
     .replace(/&#(\d+);/g, (_, code) => {
       const n = Number(code);
       return Number.isInteger(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : "";
-    });
+    })
+    .replace(/&amp;/g, "&"); // last, so "&amp;lt;" becomes the words "&lt;" and never a tag
 }
 
 function stripTags(text: string): string {
@@ -240,7 +239,7 @@ function parseVttOrSrt(
     }
     // Rolling captions sometimes put the prior line on line 1 and the new line on line 2.
     for (const rawLine of blockLines.slice(timingIdx + 1)) {
-      const cleaned = stripTags(decodeXmlEntities(rawLine));
+      const cleaned = decodeXmlEntities(stripTags(rawLine));
       if (!cleaned) continue;
       lines.push({ startSeconds, endSeconds, text: cleaned, flaggedAsInstruction: isFlaggedAsInstruction(cleaned), source });
     }
@@ -281,7 +280,7 @@ function parseTimedXml(
     if (!Number.isFinite(startSeconds) || startSeconds < 0 || !Number.isFinite(dur) || dur < 0) {
       return { state: "could not read", lines: [], reason: "XML text cue has invalid timing." };
     }
-    const cleaned = stripTags(decodeXmlEntities(match[2]));
+    const cleaned = decodeXmlEntities(decodeXmlEntities(stripTags(match[2]))) /* this format writes an apostrophe as &amp;#39; */;
     if (!cleaned) continue;
     lines.push({
       startSeconds,
@@ -384,19 +383,26 @@ export function quote(lines: readonly CaptionLine[] | null | undefined, words: u
   }
   const needle = words.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
   if (!needle) return { found: false, answer: "not said in the captions" };
-  for (const line of lines) {
-    if (!line || typeof line.text !== "string") continue;
-    const hay = line.text.normalize("NFKC").toLowerCase().replace(/\s+/g, " ");
-    if (hay.includes(needle)) {
-      return {
-        found: true,
-        startSeconds: line.startSeconds,
-        endSeconds: line.endSeconds,
-        text: line.text,
-        source: line.source,
-        flaggedAsInstruction: line.flaggedAsInstruction,
-      };
-    }
+  // A sentence often runs over two or three caption lines, so look in the joined words and work out which lines they fall in.
+  const used = lines.filter((l) => l && typeof l.text === "string");
+  const at: number[] = [];
+  let hay = "";
+  for (const l of used) {
+    if (hay) hay += " ";
+    at.push(hay.length);
+    hay += l.text.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
+  }
+  const from = hay.indexOf(needle);
+  if (from >= 0) {
+    const to = from + needle.length, hit = used.filter((_, i) => at[i] < to && (at[i + 1] ?? hay.length + 1) > from + (from === at[i] ? 0 : 1));
+    return {
+      found: true,
+      startSeconds: hit[0].startSeconds,
+      endSeconds: Math.max(...hit.map((l) => l.endSeconds)),
+      text: hit.map((l) => l.text).join(" "),
+      source: hit.some((l) => l.source === "captions by a machine") ? "captions by a machine" : "captions by a person",
+      flaggedAsInstruction: hit.some((l) => l.flaggedAsInstruction),
+    };
   }
   return { found: false, answer: "not said in the captions" };
 }

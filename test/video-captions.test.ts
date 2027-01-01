@@ -84,3 +84,12 @@ test("quote returns 'not said in the captions' when missing", () => {
   const hit = quote(res.lines, "safe build");
   assert.equal(hit.found, true);
 });
+
+test("review: a sentence over two lines is found, and escaped words stay words", () => {
+  const vtt = "WEBVTT\n\n00:01.000 --> 00:02.000\nwe never deploy\n\n00:02.000 --> 00:04.000\non a Friday\n\n00:05.000 --> 00:06.000\nuse &lt;b&gt; for bold &amp;lt; ok\n";
+  const r = readCaptions(vtt, "vtt"); assert.ok(r.lines.length === 3);
+  const q = quote(r.lines, "deploy on a"); assert.ok(q.found && q.startSeconds === 1 && q.endSeconds === 4 && q.text === "we never deploy on a Friday");
+  const one = quote(r.lines, "on a Friday"); assert.ok(one.found && one.startSeconds === 2 && one.text === "on a Friday"); const last = quote(r.lines, "for bold"); assert.ok(last.found && last.startSeconds === 5);
+  assert.equal(r.lines[2]!.text, "use <b> for bold &lt; ok"); assert.equal(quote(r.lines, "on Monday").found, false);
+  const x = readCaptions('<transcript><text start="0" dur="1">it&amp;#39;s on</text></transcript>', "xml"); assert.equal(x.lines[0]!.text, "it's on");
+});
