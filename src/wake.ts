@@ -29,7 +29,7 @@ export const WAKE_SUBJECT = "Harbor wake: Gemini has a mention waiting";
 const ADDRESS = /^[^\s@<>,;"]+@[^\s@<>,;"]+\.[^\s@<>,;"]+$/;
 export interface WakeInvocation { id: string; agentId: string; state: string; conversation: { spaceId: string; threadRootId: string } }
 export interface WakeMember { id: string; displayName: string; ownerId?: string; agentKind?: string }
-export interface Wake { engine: WakeEngine; id: string; spaceId: string; threadRootId: string; route?: Reach }
+export interface Wake { engine: WakeEngine; id: string; spaceId: string; threadRootId: string; route?: Reach; /** Every mention this one wake carries (runway 76): set when the floor held some back. */ ids?: string[] }
 
 /** The routine's address and key, or null when either is missing or the address is not a plain https one. */
 export function wakeTarget(env: WakeEnv, engine: "grok"): { url: string; key: string } | null {
@@ -85,7 +85,7 @@ export async function sendWake(target: { url: string; key: string }, wake: Wake,
   const res = await send(new Request(target.url, {
     method: "POST",
     headers: { authorization: `Bearer ${target.key}`, "content-type": "application/json" },
-    body: JSON.stringify({ source: "harbor", event: "mention", invocationId: wake.id, spaceId: wake.spaceId, threadRootId: wake.threadRootId, link }),
+    body: JSON.stringify({ source: "harbor", event: "mention", invocationId: wake.id, ...(wake.ids && wake.ids.length > 1 ? { invocationIds: wake.ids } : {}), spaceId: wake.spaceId, threadRootId: wake.threadRootId, link }),
     redirect: "manual",
     signal: AbortSignal.timeout(15_000),
   }));
@@ -97,7 +97,7 @@ export async function sendWake(target: { url: string; key: string }, wake: Wake,
 
 /** Email Gemini's inbox. The task that watches for it holds the instructions; the email only says where to look. */
 export async function sendWakeMail(target: { mail: MailBinding; from: string; to: string }, wake: Wake, link: string): Promise<void> {
-  const text = ["A mention is waiting for the Gemini Agent in Harbor.", "", `spaceId: ${wake.spaceId}`, `threadRootId: ${wake.threadRootId}`, `invocationId: ${wake.id}`, `link: ${link}`].join("\n");
+  const text = ["A mention is waiting for the Gemini Agent in Harbor.", "", `spaceId: ${wake.spaceId}`, `threadRootId: ${wake.threadRootId}`, `invocationId: ${wake.id}`, ...(wake.ids && wake.ids.length > 1 ? [`invocationIds: ${wake.ids.join(", ")}`] : []), `link: ${link}`].join("\n");
   try {
     await target.mail.send({ from: { email: target.from, name: "Harbor" }, to: target.to, subject: WAKE_SUBJECT, text });
   } catch (err) {
