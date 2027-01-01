@@ -2641,6 +2641,188 @@ export function queueText(list: ReviewQueue): string {
 }
 HARBOR_EOF
 
+cat > src/catch-up.ts <<'HARBOR_EOF'
+// Catch-up for one person (runway 286, part 1). Pure code: no model, no network; the caller passes the clock in.
+//
+// Input fields, one name each:
+//   person: { id, name?, lastMessageAt? } — lastMessageAt null or missing means "not on record" (shows the last 24 hours).
+//   events: { at, what, routine? } — routine events are counted, not listed.
+//   waiting: { changes?, evidence?, risk?, choice?, undo?, at?, private?, owner?, decision?, closed?, date?,
+//              used?, limit?, deadlineAt?, remainingMs?, reports? }.
+// A list that isn't a list was not read. It says so, and is never shown as "nothing".
+// Each missing part prints "unknown"; a missing owner prints "no owner".
+// Over-limit, deadline and report checks use escalation() in src/needs-person.ts (equal is not over).
+
+import { scrub } from "./attempts";
+import { escalation, type EscalateInput } from "./needs-person";
+
+export interface CatchUpPerson { id: string; name?: string; lastMessageAt?: number | null }
+export interface CatchUpEvent { at: number; what: string; routine?: boolean }
+export interface CatchUpWaiting extends Pick<EscalateInput, "used" | "limit" | "deadlineAt" | "remainingMs" | "reports"> {
+  changes?: string | null;
+  evidence?: string | null;
+  risk?: string | null;
+  choice?: string | null;
+  undo?: string | null;
+  at?: number | null;
+  private?: boolean;
+  owner?: string | null;
+  decision?: boolean;
+  closed?: boolean;
+  date?: number | null;
+}
+
+const DAY = 24 * 3_600_000;
+const SHOW = 7;
+const EVENT_WORDS = 90;
+
+const words = (s: string) => s.split(/\s+/).filter(Boolean).length;
+const textOf = (v: unknown, max = 160): string => (typeof v === "string" ? scrub(v, max) : "");
+const part = (v: unknown, max = 160): string => textOf(v, max) || "unknown";
+const dayOf = (at: unknown): string => {
+  if (typeof at !== "number" || !Number.isFinite(at)) return "unknown";
+  const d = new Date(at);
+  return Number.isNaN(d.getTime()) ? "unknown" : d.toISOString().slice(0, 10);
+};
+const ownerOf = (w: CatchUpWaiting): string => (typeof w.owner === "string" && w.owner.trim() ? scrub(w.owner, 60) : "no owner");
+/** The caller gives one thing in the singular: "small merge", "reply". */
+const plural = (label: string, n: number): string =>
+  n === 1 || /s$/i.test(label) ? label : /[^aeiou]y$/i.test(label) ? `${label.slice(0, -1)}ies` : /(?:ch|sh|x)$/i.test(label) ? `${label}es` : `${label}s`;
+
+function tierOf(w: CatchUpWaiting, now: number): number {
+  const input: EscalateInput = { now };
+  if (w.used != null) input.used = w.used;
+  if (w.limit != null) input.limit = w.limit;
+  if (w.deadlineAt != null) input.deadlineAt = w.deadlineAt;
+  if (w.remainingMs != null) input.remainingMs = w.remainingMs;
+  if (Array.isArray(w.reports)) input.reports = w.reports;
+  const reasons = escalation(input);
+  if (reasons.some((r) => r.startsWith("over its limit"))) return 0;
+  if (reasons.some((r) => r.startsWith("its deadline"))) return 1;
+  if (reasons.some((r) => !r.startsWith("the clock"))) return 2;
+  return 3;
+}
+
+function eventSummary(events: CatchUpEvent[], last: number | null, now: number): string {
+  const cutoff = last === null ? now - DAY : last;
+  const changed = events
+    .filter((e) => e && typeof e === "object" && Number.isFinite(e.at) && textOf(e.what))
+    .filter((e) => (last === null ? e.at >= cutoff && e.at <= now : e.at > cutoff && e.at <= now))
+    .sort((a, b) => a.at - b.at);
+
+  const head = last === null ? "I don't know when you were last here." : "";
+  if (!changed.length) {
+    return last === null
+      ? `${head} Nothing changed in the last 24 hours.`
+      : "Nothing changed since your last message.";
+  }
+
+  const listed: string[] = [];
+  const routine = new Map<string, number>();
+  for (const e of changed) {
+    const what = textOf(e.what, 100);
+    if (e.routine) routine.set(what, (routine.get(what) ?? 0) + 1);
+    else listed.push(what);
+  }
+  const parts = [...listed];
+  for (const [what, n] of routine) parts.push(`${n} ${plural(what, n)}`);
+
+  const prefix = last === null ? `${head} Last 24 hours: ` : "Since your last message: ";
+  let count = words(prefix);
+  const kept: string[] = [];
+  let left = 0;
+  for (const p of parts) {
+    const w = words(p);
+    if (count + w + (kept.length ? 1 : 0) <= EVENT_WORDS) {
+      kept.push(p);
+      count += w + (kept.length > 1 ? 1 : 0);
+    } else left++;
+  }
+  if (left) kept.push(`and ${left} more`);
+  if (!kept.length) return `${last === null ? head + " " : ""}There was more change than fits here.`;
+  return `${prefix}${kept.join("; ")}.`;
+}
+
+/** One person's catch-up: what changed since their last message, then what waits for them (seven at most). */
+export function catchUp(person: CatchUpPerson, events: CatchUpEvent[] | null, waiting: CatchUpWaiting[] | null, now: number): string {
+  const me = person && typeof person === "object" ? person : ({} as CatchUpPerson);
+  const last = typeof me.lastMessageAt === "number" && Number.isFinite(me.lastMessageAt) ? me.lastMessageAt : null;
+  const head = Array.isArray(events) ? eventSummary(events, last, now) : "I could not read what changed.";
+  if (!Array.isArray(waiting)) return `${head} I could not read what waits for you.`;
+
+  const list = waiting
+    .filter((w): w is CatchUpWaiting => !!w && typeof w === "object")
+    .filter((w) => !w.closed)
+    .filter((w) => !w.private || (typeof me.id === "string" && !!me.id && w.owner === me.id))
+    .map((w, i) => ({ w, i, tier: tierOf(w, now) }))
+    .sort((a, b) => a.tier - b.tier
+      || ((typeof a.w.at === "number" && Number.isFinite(a.w.at) ? a.w.at : Infinity)
+        - (typeof b.w.at === "number" && Number.isFinite(b.w.at) ? b.w.at : Infinity))
+      || a.i - b.i)
+    .map((x) => x.w);
+
+  if (!list.length) return `${head} Nothing waits for you.`;
+
+  const shown = list.slice(0, SHOW);
+  const lines = [head, "", `Waiting for you (${shown.length} of ${list.length}):`];
+  shown.forEach((w, n) => {
+    lines.push(`${n + 1}. ${part(w.changes, 200)}`);
+    lines.push(`   Evidence: ${part(w.evidence, 200)}`);
+    lines.push(`   Risk: ${part(w.risk, 200)}`);
+    lines.push(`   Choice: ${part(w.choice, 200)}`);
+    lines.push(`   Undo: ${part(w.undo, 200)}`);
+    if (w.decision) {
+      lines.push(`   Owner: ${ownerOf(w)}`);
+      lines.push(`   Date: ${dayOf(w.date)}`);
+    }
+  });
+  if (list.length > shown.length) lines.push(`… and ${list.length - shown.length} more.`);
+  return lines.join("\n");
+}
+
+const UNSAFE = /```|`|https?:\/\/|\]\(/;
+
+/** The same message with shorter sentences, by fixed rules only; returns it unchanged when a split is not provably safe. */
+export function plainer(text: string): string {
+  if (typeof text !== "string" || !text || UNSAFE.test(text)) return text;
+  let out = "";
+  let depth = 0;
+  let quote = "";
+  let changed = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (quote) {
+      out += c;
+      if (c === "\\" && i + 1 < text.length) out += text[++i];
+      else if (c === quote) quote = "";
+      continue;
+    }
+    if (c === '"' || (c === "'" && !/[A-Za-z0-9]/.test(text[i - 1] ?? ""))) {
+      quote = c;
+      out += c;
+      continue;
+    }
+    if (c === "(" || c === "[" || c === "{") depth++;
+    else if ((c === ")" || c === "]" || c === "}") && depth > 0) depth--;
+    if (c === ":" && depth === 0) return text; // what follows a colon is often one list; splitting it could change what it covers
+    if (c === ";" && depth === 0) {
+      let j = i + 1;
+      while (j < text.length && /\s/.test(text[j]!)) j++;
+      // A name such as iPhone or pnpm@9 keeps its own letters.
+      if (j > i + 1 && /^(?:[A-Za-z][a-z']*)(?=[\s,.!?;]|$)/.test(text.slice(j))) {
+        out += "." + text.slice(i + 1, j) + text[j]!.toUpperCase();
+        i = j;
+        changed = true;
+        continue;
+      }
+    }
+    out += c;
+  }
+  if (quote || depth !== 0) return text;
+  return changed ? out : text;
+}
+HARBOR_EOF
+
 cat > src/charter.ts <<'HARBOR_EOF'
 // Charter check (runway 87, part 1, #348): an agent is ready to work only when its charter has all five parts.
 //
@@ -7436,6 +7618,7 @@ import { renderSkill, renderSkills, skillsIntent } from "./skills";
 import { payIntent } from "./provider-rules";
 import { nightCommand } from "./night-shift"; // runway 284, part 2
 import { deadLetterCommand } from "./dead-letter";
+import { candidatesText, scriptCandidatesIntent } from "./script-candidates";
 import { receiptsCommand } from "./doc-receipt";
 import { quizCommand } from "./knowledge-quiz";
 import { askDelivery } from "./delivery-words"; // runway 148, part 2
@@ -7951,7 +8134,8 @@ export class AgentBrain extends DurableObject<Env> {
       if (fm) { await this.loadNames(); return void (await say(await intake.foremanCommand(fm, spaceId, threadRootId, { id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "someone", agent: this.agents.has(inv.trigger.authorId) }))); }
       // Runway 192, part 2: "set aside", "try again <n>", "drop <n>". Before the rest: "drop 12" is not a card's tracker ID.
       const dl = action === "chat" ? deadLetterCommand(inv.trigger.body, selfName) : null;
-      if (dl) { await this.loadNames(); return void (await say(await intake.deadLetters(dl, !this.agents.has(inv.trigger.authorId), spaceId).catch(() => "Could not read the set-aside list. That is not the same as nothing set aside."))); }
+      if (dl) { await this.loadNames(); return void (await say(await intake.deadLetters(dl, !this.agents.has(inv.trigger.authorId), spaceId, inv.trigger.authorId).catch(() => "Could not read the set-aside list. That is not the same as nothing set aside."))); }
+      if (action === "chat" && scriptCandidatesIntent(withoutSelf(inv.trigger.body, selfName))) return void (await say(await intake.scriptCandidates(spaceId).catch(() => candidatesText(null)))); // runway 171, part 2
       const dr = action === "chat" ? receiptsCommand(inv.trigger.body, selfName) : null; // runway 194: receipts / undo <n>
       if (dr) { await this.loadNames(); return void (await say(await intake.docReceipts(dr, !this.agents.has(inv.trigger.authorId), this.names.get(inv.trigger.authorId) ?? "someone", spaceId))); }
       // People decide. An agent can mention this agent too (Grok and Gemini, 22 Dec), so its words never approve or start anything.
@@ -10550,7 +10734,8 @@ import { saveAndCheck, sameMeaning, sayResult } from "./read-back";
 import { ANSWER_MS, CHAT_MS, OnePass, within } from "./within";
 import { changeMap, readMap, sprintHistory, type Kv, type SprintMap } from "./state-writes"; // runway 165, part 2
 import { dropReceipt, ensureDocReceipts, listReceipts, recordChange, undo as undoReceipt } from "./doc-receipt";
-import { dropOne, ensureResends, keep, keepFailed, listSetAside, noticeTick, sendOne, tick as resendTick, tryAgain, watchSend, type Place, type Seen } from "./dead-letter";
+import { countSay, fetchCopy, keepEvent, listCopies } from "./event-copy";
+import { dropOne, ensureResends, keep, keepFailed, listSetAside, noticeTick, sendOne, tick as resendTick, tryAgain, watchSend, type DeadLetterCmd, type Place, type Seen } from "./dead-letter";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet, ROUNDUP_HOUR, roundup } from "./later";
 import { costsOf, qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
 import { watchHook, writeWatchLine, watchWrite } from "./write-gate";
@@ -10565,7 +10750,8 @@ import { silenceLine, silenceWatch } from "./silence";
 import { tideReport, type Fact, type TideReport } from "./tide";
 import { readTeam, recordLine, recordNight, type RecordIO } from "./room-record";
 import { ensureHealth, KEEP_MS as HEALTH_KEEP_MS, lookDue, ROLLBACK_PATH, ROWS_MAX, verdict, type Hit } from "./health";
-import { logFor, noteOf, recordPullFiles, recordRun } from "./work-log";
+import { logFor, noteOf, readRunShapes, recordPullFiles, recordRun } from "./work-log";
+import { candidatesText, findCandidates } from "./script-candidates";
 import { pullReceiptText, receiptDue } from "./receipt";
 import { crewOf, heldBy, newestRuns, pullFor, runOf, sayComment, sayProblem, type GhComment, type GhIssue, type Run } from "./live";
 import { HUB_LABEL, HUB_READ_ERROR, HUB_RECHECK_MS, apiBillingOn, buildHubLines, decideBilling, heartbeatDue, answerComment, hubCapabilities, hubIssue, hubProgress, needsYou, hubRepos, isAdmin, pickRepo, type HubInvocation, type HubLine, type HubRowInput, type HubSeatInput } from "./hub";
@@ -14716,13 +14902,37 @@ export class IntakeBrain extends DurableObject<Env> {
     } }).catch((err) => console.error(JSON.stringify({ msg: "resend round failed", error: String(err).slice(0, 120) })));
     await noticeTick(r, now, async (text) => void (await this.alert({ level: "high", title: "Harbor could not send some things", body: text, url: this.webUrl() }, { isNotice: true }))).catch((err) => console.error(JSON.stringify({ msg: "resend notice failed", error: String(err).slice(0, 120) })));
   }
+  /** `@LLD Agent could be scripts` (runway 171). Reads the work log's kinds and order of steps; writes nothing, turns nothing off. */
+  scriptCandidates(spaceId = "", now = Date.now()): string {
+    try {
+      const shapes = readRunShapes(this.ctx.storage.sql, now);
+      if (shapes.status === "could not read") return candidatesText(null);
+      // The log keeps no routine name for a run and no tool list, so no run can be placed in a routine: never guessed from a title.
+      return candidatesText(findCandidates(shapes.runs.map((r) => ({ id: r.id, steps: r.steps, space: r.space })), { reader: { space: spaceId || null } }));
+    } catch { return candidatesText(null); }
+  }
   /** `@LLD Agent set aside` / `try again <id>` / `drop <id>`. Only a person changes anything. */
-  async deadLetters(c: { op: "list" } | { op: "again" | "drop"; id: number | null }, person: boolean, spaceId = ""): Promise<string> {
+  async deadLetters(c: DeadLetterCmd, person: boolean, spaceId = "", memberId = ""): Promise<string> {
+    if (c.op === "events" || c.op === "event") return this.failedEvents(c, person, spaceId, memberId);
     const r = this.resends(), now = Date.now();
     if (!r) return "Could not read the set-aside list. That is not the same as nothing set aside.";
     if (c.op === "list") return listSetAside(r, now, !!spaceId && (await this.isPrivateSpace(spaceId).catch(() => false)));
     if (!person) return "Only a person can do that.";
     return c.id === null ? "Say which one: `try again <id>` or `drop <id>`." : c.op === "again" ? tryAgain(r, c.id, now) : dropOne(r, c.id, now);
+  }
+
+  /**
+   * Runway 164, part 2: `@LLD Agent failed events` / `failed event <id>`. The bodies only go to a person on MERGE_MEMBERS, in a private thread.
+   * Anywhere else (or when the asker or the thread can't be told) it is the count and where to ask.
+   */
+  private async failedEvents(c: { op: "events" } | { op: "event"; id: number }, person: boolean, spaceId: string, memberId: string): Promise<string> {
+    let sql: DurableObjectStorage["sql"];
+    try { sql = this.ctx.storage.sql; } catch { return "Could not read the failed events. That is not the same as none."; }
+    const now = Date.now();
+    const priv = !!spaceId && (await this.isPrivateSpace(spaceId).catch(() => false)); // can't tell: not private
+    if (!priv) return countSay(sql, now);
+    if (!person || !mayMerge(this.env.MERGE_MEMBERS, memberId)) return "Only the people named in Harbor's settings can see failed events.";
+    return c.op === "events" ? listCopies(sql, now) : fetchCopy(sql, c.id, now);
   }
 
   /** Runway 40: a backup run ended. It counts as a success only when the copy was restored, compared and stored. */
@@ -14743,8 +14953,23 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.alert({ level: "high", title: "No tested backup in 35 days", body: "Run Back up Harbor on GitHub: open the page, tap Run workflow.", url: `https://github.com/${this.knowledgeRepo()}/actions/workflows/backup.yml` }).catch(() => []);
   }
 
-  /** A verified GitHub webhook (worker.ts checks the signature). Posts status back into the card's thread. */
+  /** Runway 164, part 2: a GitHub event that throws, or leaves a send set aside, keeps one cleaned copy. Never changes the outcome, never throws. */
   async onGitHub(event: string, delivery: string, payload: Record<string, any>): Promise<string> {
+    const t0 = Date.now();
+    let result: string;
+    try { result = await this.handleGitHub(event, delivery, payload); }
+    catch (err) { this.copyFailedEvent(event, payload, err, t0); throw err; }
+    try {
+      const n = Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM resends WHERE made_at >= ? AND state = 'parked'", t0).toArray()[0]?.n);
+      if (n > 0) this.copyFailedEvent(event, payload, `${n} send${n === 1 ? " was" : "s were"} set aside while this was handled`, t0);
+    } catch { /* no set-aside table yet, or it can't be read: the work is done, nothing to keep */ }
+    return result;
+  }
+  private copyFailedEvent(event: string, payload: unknown, fault: unknown, now: number): void {
+    try { keepEvent(this.ctx.storage.sql, { kind: event, payload, fault, now: Date.now() || now }); } catch { /* a copy never stops the work */ }
+  }
+  /** A verified GitHub webhook (worker.ts checks the signature). Posts status back into the card's thread. */
+  private async handleGitHub(event: string, delivery: string, payload: Record<string, any>): Promise<string> {
     watchHook(this.ctx.storage.sql, { signature: "ok" }); // 187: worker.ts checked the signature before this call
     if (!this.env.AGENT_KEY || !this.env.AGENT_ORG) return "agent not configured";
     if (delivery) {
@@ -17949,6 +18174,171 @@ function titleWords(title: string): string[] {
 const firstWord = (title: string) => titleWords(title).find((w) => !w.includes("-")) ?? "first";
 HARBOR_EOF
 
+cat > src/script-candidates.ts <<'HARBOR_EOF'
+// Routines that could be a plain script (runway 171). Pure code: no network, no model. Writes no script, turns nothing off.
+// One set of rules: scripts/script-candidates.mjs imports this file. Steps are kinds and tool names, never words.
+
+export const MIN_RUNS = 10;
+export const MIN_ALIKE_RATIO = 0.9;
+export const MAX_SHOWN = 7;
+
+export interface CandidateRun {
+  id?: unknown; routine?: unknown; steps?: unknown; tools?: unknown; result?: unknown; input?: unknown; cost?: unknown;
+  /** The private Space this run belongs to. Absent or null: a public run. */
+  space?: string | null;
+}
+export interface Reader { space?: string | null }
+export interface RoutineReport {
+  routine: string; status: "candidate" | "too few" | "not alike enough"; runs: number; unreadableRuns: number; matchingRuns: number;
+  alikeRatio: number; alikeText: string; costKnown: boolean; costPerMonth: string; steps: string[]; tools: string[];
+  ruleCheck: string; different: { id: string; steps: string[]; tools: string[] }[];
+}
+export interface CandidateReport {
+  status: "ok" | "could not read" | "nothing found" | "not on record";
+  routines: RoutineReport[]; unreadableRuns?: number; unnamedRuns?: number;
+}
+
+function cleanName(v: unknown, fallback = "unknown"): string {
+  if (typeof v !== "string") return fallback;
+  const s = v.replace(/[\u0000-\u001f\u007f-\u009f​-‏‪-‮]/g, "").replace(/\s+/g, " ").trim().slice(0, 80);
+  return s || fallback;
+}
+const list = (v: unknown): string[] | null => (Array.isArray(v) ? v.map((s) => String(s ?? "").trim()).filter(Boolean) : null);
+function readCost(run: CandidateRun): number | null {
+  const c = run?.cost;
+  return typeof c === "number" && Number.isFinite(c) && c >= 0 ? c : null;
+}
+const keyOf = (v: unknown): string => (typeof v === "string" ? v.trim() : JSON.stringify(v));
+
+function ruleAssessment(matching: { result?: unknown; input?: unknown }[]): string {
+  const withResult = matching.filter((r) => r.result !== undefined && r.result !== null && String(r.result).trim() !== "");
+  if (withResult.length === 0) return "can't tell";
+  const byInput = new Map<string, string>();
+  let repeated = false;
+  for (const r of withResult) {
+    const res = keyOf(r.result);
+    if (r.input !== undefined && r.input !== null) {
+      const inp = keyOf(r.input);
+      if (byInput.has(inp)) { repeated = true; if (byInput.get(inp) !== res) return "can't tell"; }
+      else byInput.set(inp, res);
+    }
+  }
+  if (repeated) return "looks rule-based";
+  return new Set(withResult.map((r) => keyOf(r.result))).size === 1 ? "looks rule-based" : "can't tell";
+}
+
+function monthlyCostText(runs: { cost: number | null }[], windowDays: number): string {
+  const priced = runs.map((r) => r.cost).filter((c): c is number => c !== null);
+  if (priced.length === 0) return "cost not known";
+  const projected = (priced.reduce((a, b) => a + b, 0) / windowDays) * 30;
+  const missing = runs.length - priced.length;
+  return `$${projected.toFixed(2)}/month${missing ? ` (${missing} run(s) cost not known)` : ""}`;
+}
+
+/** A run of a private Space is seen only by a reader in that Space; for anyone else it is not there, and not counted. */
+export const visibleTo = (run: CandidateRun, reader?: Reader): boolean => {
+  const sp = run?.space;
+  if (sp === undefined || sp === null) return true;
+  return typeof sp === "string" && !!sp && typeof reader?.space === "string" && reader.space === sp;
+};
+
+export function findCandidates(runs: unknown, opts: { windowDays?: number; reader?: Reader } = {}): CandidateReport {
+  if (!Array.isArray(runs)) return { status: "could not read", routines: [] };
+  if (runs.length === 0) return { status: "nothing found", routines: [] };
+  const windowDays = typeof opts?.windowDays === "number" && Number.isFinite(opts.windowDays) && opts.windowDays > 0 ? opts.windowDays : 30;
+  type Seen = { id: string; steps: string[]; tools: string[]; sig: string; result: unknown; input: unknown; cost: number | null };
+  const groups = new Map<string, Seen[]>();
+  const unreadable = new Map<string, number>(); // a routine whose steps are not there: counted, never left out in silence
+  let lost = 0, unnamed = 0, seen = 0;
+  for (const [i, raw] of runs.entries()) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) { lost++; continue; }
+    const run = raw as CandidateRun;
+    if (!visibleTo(run, opts?.reader)) continue; // not here for this reader: not in any count
+    seen++;
+    if (typeof run.routine !== "string" || !cleanName(run.routine, "")) { unnamed++; continue; } // no name on record: never grouped as one routine
+    const routine = cleanName(run.routine);
+    const steps = list(run.steps);
+    if (!steps) { unreadable.set(routine, (unreadable.get(routine) ?? 0) + 1); continue; }
+    const tools = list(run.tools) ?? [];
+    if (!groups.has(routine)) groups.set(routine, []);
+    groups.get(routine)!.push({ id: run.id !== undefined ? cleanName(String(run.id), `run-${i + 1}`) : `run-${i + 1}`, steps, tools,
+      sig: JSON.stringify({ steps, tools }), result: run.result, input: run.input, cost: readCost(run) });
+  }
+  const loose = lost + [...unreadable.values()].reduce((a, b) => a + b, 0);
+  if (seen === 0 && lost === 0) return { status: "nothing found", routines: [] };
+  if (groups.size === 0) return { status: "not on record", routines: [], unreadableRuns: loose, unnamedRuns: unnamed };
+
+  const routines: RoutineReport[] = [];
+  for (const [routine, runsOf] of [...groups.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))) {
+    const counts = new Map<string, Seen[]>();
+    for (const r of runsOf) { if (!counts.has(r.sig)) counts.set(r.sig, []); counts.get(r.sig)!.push(r); }
+    const top = [...counts.values()].sort((a, b) => b.length - a.length)[0]!;
+    const unread = unreadable.get(routine) ?? 0;
+    const ratio = top.length / (runsOf.length + unread); // a run nobody can read is not a run that was alike
+    const priced = runsOf.filter((r) => r.cost !== null).length;
+    routines.push({
+      routine, status: runsOf.length < MIN_RUNS ? "too few" : ratio >= MIN_ALIKE_RATIO ? "candidate" : "not alike enough",
+      runs: runsOf.length, unreadableRuns: unread, matchingRuns: top.length, alikeRatio: ratio,
+      alikeText: `${top.length}/${runsOf.length + unread} (${Math.floor(ratio * 100)}%)`,
+      costKnown: priced > 0, costPerMonth: monthlyCostText(runsOf, windowDays), steps: top[0]!.steps, tools: top[0]!.tools,
+      ruleCheck: ruleAssessment(top), different: runsOf.filter((r) => r.sig !== top[0]!.sig).map((d) => ({ id: d.id, steps: d.steps, tools: d.tools })),
+    });
+  }
+  return { status: "ok", routines, unreadableRuns: loose, unnamedRuns: unnamed };
+}
+
+export function formatReport(report: CandidateReport | null | undefined): string {
+  if (!report || report.status === "could not read") return "could not read\n";
+  if (report.status === "nothing found") return "nothing found\n";
+  if (report.status === "not on record") return "not on record\n";
+  const lines: string[] = [];
+  for (const r of report.routines) {
+    lines.push(`${r.routine} [${r.status}]`,
+      `  runs: ${r.runs}${r.unreadableRuns ? ` (and ${r.unreadableRuns} that could not be read)` : ""}, alike: ${r.alikeText}, cost: ${r.costPerMonth}, rule: ${r.ruleCheck}`,
+      `  steps: ${r.steps.join(" -> ")}`);
+    lines.push(r.different.length ? `  different (${r.different.length}): ${r.different.map((d) => `${d.id} [${d.steps.join(" -> ")}]`).join("; ")}` : "  different: none");
+  }
+  return lines.join("\n") + "\n";
+}
+
+/** "@LLD Agent could be scripts". The message must be just the command. */
+export function scriptCandidatesIntent(text: string): boolean {
+  const t = String(text ?? "").replace(/`/g, " ").trim().replace(/\s+/g, " ").replace(/[.!?]$/, "");
+  return /^(?:what |which routines? )?(?:could|can) (?:be )?(?:a )?(?:plain )?scripts?$/i.test(t) || /^(?:routines? that )?could be (?:a )?(?:plain )?scripts?$/i.test(t);
+}
+
+const plain = (s: string): string => s.replace(/[^\p{L}\p{N}\p{M} ._-]+/gu, " ").replace(/\s+/g, " ").trim() || "unknown";
+
+/** For a phone: at most seven routines. "Could not read", "not on record", "nothing found" and "none found" stay four answers. */
+export function candidatesText(report: CandidateReport | null | undefined, opts: { note?: string } = {}): string {
+  const head = "🧾 Routines that could be a plain script";
+  const tail = "This lists them. It writes no script and turns nothing off.";
+  if (!report || report.status === "could not read") return `${head}\nCould not read the record of runs. That is not the same as none found. ${tail}`;
+  if (report.status === "nothing found") return `${head}\nNothing found: no runs in the record. ${tail}`;
+  if (report.status === "not on record") {
+    const n = report.unnamedRuns ?? 0;
+    return `${head}\nNot on record${opts.note ? `: ${opts.note}` : n ? `: ${n} run(s) have no routine name on record` : ": no run has its steps on record"}. That is not the same as none found. ${tail}`;
+  }
+  const total = report.routines.reduce((a, r) => a + r.runs, 0);
+  const lines = [head];
+  const cands = report.routines.filter((r) => r.status === "candidate").sort((a, b) => b.runs - a.runs || (a.routine < b.routine ? -1 : 1));
+  for (const r of cands.slice(0, MAX_SHOWN)) {
+    const odd = r.different.length ? `; different: ${r.different.slice(0, 3).map((d) => plain(d.id)).join(", ")}${r.different.length > 3 ? ` and ${r.different.length - 3} more` : ""}` : "; none different";
+    lines.push(`- ${plain(r.routine)}: ${r.runs} runs, alike ${r.alikeText}, ${r.costPerMonth}${odd}`);
+  }
+  if (cands.length > MAX_SHOWN) lines.push(`and ${cands.length - MAX_SHOWN} more`);
+  const few = report.routines.filter((r) => r.status === "too few");
+  if (few.length) lines.push(`Too few runs to say: ${few.slice(0, 5).map((r) => `${plain(r.routine)} (${r.runs} of ${MIN_RUNS})`).join(", ")}${few.length > 5 ? ` and ${few.length - 5} more` : ""}`);
+  const mixed = report.routines.filter((r) => r.status === "not alike enough").length;
+  if (mixed) lines.push(`${mixed} routine(s) are not alike enough.`);
+  if (!cands.length && !few.length && !mixed) lines.push("None found.");
+  else if (!cands.length && total < MIN_RUNS) lines.push(`Too few runs in all: ${total} of ${MIN_RUNS}.`);
+  if (report.unreadableRuns) lines.push(`${report.unreadableRuns} run(s) could not be read; they count against "alike".`);
+  lines.push(tail);
+  return lines.join("\n");
+}
+HARBOR_EOF
+
 cat > src/dead-letter.ts <<'HARBOR_EOF'
 // A failed send is tried again at sensible times, then kept aside with its reason (runway 192, part 1).
 // Pure code: no network, no model, no clock and no dice. The caller passes the time and a random number from 0 up to 1.
@@ -18120,11 +18510,15 @@ export async function tick(sql: ResendSql, now: number, random: number, deps: De
 }
 
 /** "set aside" lists, "try again <n>" and "drop <n>". Only digits count as an id, so a card's tracker ID is never mistaken for one. */
-export function deadLetterCommand(body: string, selfName = ""): { op: "list" } | { op: "again" | "drop"; id: number | null } | null {
+export type DeadLetterCmd = { op: "list" } | { op: "again" | "drop"; id: number | null } | { op: "events" } | { op: "event"; id: number };
+export function deadLetterCommand(body: string, selfName = ""): DeadLetterCmd | null {
   let t = body.replace(/^\s*\[@[^\]]+\]\(#member:[^)]+\)[ \t]*/, "");
   if (selfName && t.toLowerCase().startsWith(("@" + selfName).toLowerCase())) t = t.slice(selfName.length + 1);
   t = t.replace(/`/g, " ").trim().replace(/\s+/g, " ").replace(/[.!?]$/, "");
   if (/^set aside$/i.test(t)) return { op: "list" };
+  if (/^failed events$/i.test(t)) return { op: "events" }; // runway 164, part 2: cleaned copies of events Harbor failed on
+  const fe = /^failed event #?(\d{1,6})$/i.exec(t);
+  if (fe) return Number(fe[1]) < 100_000 ? { op: "event", id: Number(fe[1]) } : null;
   const m = /^(try again|drop) #?(\d{1,6})$/i.exec(t);
   if (m) return Number(m[2]) < 100_000 ? { op: m[1]!.toLowerCase() === "drop" ? "drop" : "again", id: Number(m[2]) } : null; // six digits might be a card's ID
   return null;
@@ -36758,6 +37152,145 @@ export function tricks(list: unknown, now: unknown): Result<{ entries: Trick[] }
 }
 HARBOR_EOF
 
+cat > src/event-copy.ts <<'HARBOR_EOF'
+// A clean copy of a GitHub event Harbor failed on, so the fault can be repeated at a desk (runway 164, part 2).
+// Pure code: no network, no model, no clock (the caller passes the time). Imports nothing, so scripts/replay-event.mjs uses the same cleaner.
+// Events that worked are never kept. Keeping a copy never throws: a failure here must not touch the real work.
+
+export const MAX_COPIES = 20;
+export const MAX_AGE_MS = 7 * 86_400_000;
+export const MAX_BYTES = 100_000;
+const REMOVED = "[removed]";
+const MAX_DEPTH = 60;
+
+const SENSITIVE_KEY = /(?:^|[_-])(api[_-]?key|access[_-]?key|private[_-]?key|secret|token|signature|sig|x-hub-signature(?:-256)?|password|passwd|authorization|auth|cookie|set-cookie|email|e-mail)(?:$|[_-])/i;
+const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+const VALUE_SECRET_RES = [
+  /bearer\s+[A-Za-z0-9._~+/=-]+/gi,
+  /(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{8,}/gi,
+  /(?:^|[^A-Za-z0-9])(?:sk|pk|rk|xai|rbk|crsr|xox[abeprs]|glpat|whsec)[_-][A-Za-z0-9_-]{8,}/gi,
+  /AIza[A-Za-z0-9_-]{20,}/g,
+  /(?:AKIA|ASIA)[A-Z0-9]{12,}/g,
+  /eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]+)?/g,
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+];
+
+const isSensitive = (k: string): boolean => SENSITIVE_KEY.test(k.replace(/([a-z0-9])([A-Z])/g, "$1_$2")); // accessToken reads as access_Token
+
+function scrubString(value: string): { value: string; removed: number } {
+  let out = value, removed = 0;
+  for (const re of VALUE_SECRET_RES) { re.lastIndex = 0; out = out.replace(re, () => { removed++; return REMOVED; }); }
+  EMAIL_RE.lastIndex = 0;
+  out = out.replace(EMAIL_RE, () => { removed++; return REMOVED; });
+  return { value: out, removed };
+}
+
+/** Takes keys, tokens, signatures, email addresses and cookies out of an event, at any depth. Says how many. Does not change the input. */
+export function scrub(event: unknown): { event: unknown; removed: number } {
+  let removed = 0;
+  const seen = new WeakSet<object>();
+  const walk = (val: unknown, keyName: string, depth: number): unknown => {
+    if (keyName && isSensitive(keyName)) { removed++; return REMOVED; }
+    if (typeof val === "string") { const r = scrubString(val); removed += r.removed; return r.value; }
+    if (val === null || typeof val !== "object") return val;
+    if (depth > MAX_DEPTH) { removed++; return "[too deep]"; } // deeper than any real event: dropped, never passed through uncleaned
+    if (seen.has(val)) return "[circular]";
+    seen.add(val);
+    if (Array.isArray(val)) return val.map((item) => walk(item, "", depth + 1));
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (isSensitive(k)) { removed++; out[k] = REMOVED; } else out[k] = walk(v, k, depth + 1);
+    }
+    return out;
+  };
+  return { event: walk(event, "", 0), removed };
+}
+
+const label = (v: unknown): string => {
+  if (typeof v !== "string") return "not on record";
+  const s = v.replace(/[^\w .:-]/g, " ").replace(/\s+/g, " ").trim().slice(0, 80);
+  return s || "not on record";
+};
+/** What went wrong, cleaned of keys and addresses, on one line. */
+export function cleanFault(e: unknown): string {
+  let raw: string;
+  try { raw = typeof e === "string" ? e : e instanceof Error ? e.message : String((e as { message?: unknown } | null)?.message ?? e ?? ""); } catch { raw = ""; }
+  const s = scrubString(raw).value.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 300);
+  return s || "not on record";
+}
+/** A private repo, or one that can't be told: the body is never kept. */
+const isPrivateRepo = (payload: unknown): boolean => (payload as { repository?: { private?: unknown } } | null)?.repository?.private !== false;
+const fnv = (s: string, seed: number): string => { let h = seed >>> 0; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; } return h.toString(16).padStart(8, "0"); };
+const bytes = (s: string): number => new TextEncoder().encode(s).length;
+
+export interface EventSql { exec(q: string, ...b: unknown[]): { toArray(): Record<string, unknown>[] } }
+export function ensureEventCopies(sql: EventSql): void {
+  sql.exec("CREATE TABLE IF NOT EXISTS event_copies (id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, fault TEXT NOT NULL, size INTEGER NOT NULL, body TEXT, note TEXT NOT NULL, removed INTEGER NOT NULL DEFAULT 0, count INTEGER NOT NULL DEFAULT 1, first_at INTEGER NOT NULL, last_at INTEGER NOT NULL)");
+}
+
+export type KeepResult = "kept" | "counted" | "not kept";
+/**
+ * Keep a cleaned copy of an event that failed. Same kind, fault and body is one copy with a count.
+ * Never throws. Cleaning that fails, or a time that is not known, keeps nothing.
+ */
+export function keepEvent(sql: EventSql, input: { kind: unknown; payload: unknown; fault: unknown; now: number }): KeepResult {
+  try {
+    const { payload, now } = input;
+    if (!Number.isFinite(now)) return "not kept";
+    const kind = label(input.kind), fault = cleanFault(input.fault);
+    const raw = JSON.stringify(payload);
+    if (typeof raw !== "string") return "not kept";
+    const size = bytes(raw);
+    let body: string | null = null, note = "", removed = 0, fingerprint = `size:${size}`;
+    if (isPrivateRepo(payload)) note = "private repo: body not kept";
+    else if (size > MAX_BYTES) note = `too big to keep (${size} bytes)`;
+    else {
+      const r = scrub(payload);
+      body = JSON.stringify(r.event);
+      if (typeof body !== "string") return "not kept";
+      removed = r.removed; fingerprint = body;
+    }
+    const key = `${fnv(kind + "\n" + fault + "\n" + fingerprint, 2166136261)}${fnv(fingerprint + "\n" + fault + "\n" + kind, 40503)}`;
+    ensureEventCopies(sql);
+    sql.exec("DELETE FROM event_copies WHERE last_at < ?", now - MAX_AGE_MS);
+    const hit = sql.exec("UPDATE event_copies SET count = count + 1, last_at = ? WHERE key = ? RETURNING id", now, key).toArray();
+    if (hit.length) return "counted";
+    sql.exec("INSERT INTO event_copies (key, kind, fault, size, body, note, removed, count, first_at, last_at) VALUES (?,?,?,?,?,?,?,1,?,?)", key, kind, fault, size, body, note, removed, now, now);
+    sql.exec("DELETE FROM event_copies WHERE id NOT IN (SELECT id FROM event_copies ORDER BY last_at DESC, id DESC LIMIT ?)", MAX_COPIES);
+    return "kept";
+  } catch { return "not kept"; }
+}
+
+/** How many copies are kept. `null` = could not read, which is not 0. */
+export function countCopies(sql: EventSql, now: number): number | null {
+  try { ensureEventCopies(sql); const n = Number(sql.exec("SELECT COUNT(*) AS n FROM event_copies WHERE last_at >= ?", now - MAX_AGE_MS).toArray()[0]?.n); return Number.isFinite(n) ? n : null; } catch { return null; }
+}
+const ago = (at: number, now: number): string => { const m = Math.round((now - at) / 60_000); return !Number.isFinite(m) || m < 0 ? "just now" : m < 60 ? `${m} min ago` : m < 2880 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} days ago`; };
+
+/** The list for a person on MERGE_MEMBERS, in a private thread. "Could not read", "nothing kept" stay two answers. */
+export function listCopies(sql: EventSql, now: number): string {
+  let rows: Record<string, unknown>[];
+  try { ensureEventCopies(sql); rows = sql.exec("SELECT id, kind, fault, size, note, count, last_at FROM event_copies WHERE last_at >= ? ORDER BY last_at DESC, id DESC LIMIT ?", now - MAX_AGE_MS, MAX_COPIES).toArray(); }
+  catch { return "Could not read the failed events. That is not the same as none."; }
+  if (!rows.length) return "No failed events are kept.";
+  return ["Failed events (say `failed event <id>` to get one):", ...rows.map((r) => `#${Number(r.id)} · ${String(r.kind)} · ${Number(r.size)} bytes · ${ago(Number(r.last_at), now)}${Number(r.count) > 1 ? ` · ×${Number(r.count)}` : ""} · ${String(r.fault)}${r.note ? ` · ${String(r.note)}` : ""}`)].join("\n");
+}
+/** One copy with its body, for a person on MERGE_MEMBERS. Not on record, and could not read, are different answers. */
+export function fetchCopy(sql: EventSql, id: number, now: number): string {
+  let r: Record<string, unknown> | undefined;
+  try { ensureEventCopies(sql); r = sql.exec("SELECT * FROM event_copies WHERE id = ? AND last_at >= ?", id, now - MAX_AGE_MS).toArray()[0]; }
+  catch { return "Could not read the failed events. That is not the same as none."; }
+  if (!r) return `#${id} is not on record.`;
+  const head = `#${id} · ${String(r.kind)} · ${Number(r.size)} bytes · ${Number(r.count)} time${Number(r.count) === 1 ? "" : "s"} · ${String(r.fault)}`;
+  return r.body ? `${head}\nKeys, tokens, signatures, emails and cookies removed (${Number(r.removed)}).\n\`\`\`json\n${String(r.body).replace(/```/g, "'''")}\n\`\`\`` : `${head}\n${String(r.note)}; no body.`;
+}
+/** In a team thread: only the count, and where to ask. */
+export function countSay(sql: EventSql, now: number): string {
+  const n = countCopies(sql, now);
+  return n === null ? "Could not read the failed events. That is not the same as none." : `${n === 0 ? "No" : n} failed event${n === 1 ? " is" : "s are"} kept. To see them, ask in a private thread: \`@LLD Agent failed events\`.`;
+}
+HARBOR_EOF
+
 cat > src/later.ts <<'HARBOR_EOF'
 /**
  * Later and quiet hours (runway 306 / 649X). A snooze is one person's own: it never hides a card from anyone else, and it decides
@@ -44395,6 +44928,16 @@ export type SkillEntry = {
   checkedOn?: string;
   /** Who approved it; absent when the list was saved and no person is on record. */
   checkedBy?: string;
+  /** Verdict in docs/skill-evals/<id>/results.json; absent when no results are kept (not tested). */
+  evalVerdict?: string;
+  /** Fingerprint of the skill version that was tried. */
+  evalFingerprint?: string;
+  evalRanBy?: string;
+  evalModel?: string;
+  /** Did it start when it should: "not tried" when there are no asks. */
+  evalTriggers?: string;
+  /** Why the results folder could not be read. Never written as a verdict. */
+  evalError?: string;
 };
 
 export const SKILLS_VERSION = "skills-registry-v1";
@@ -44899,10 +45442,12 @@ cat > src/skills.ts <<'HARBOR_EOF'
 // what is in the repo and nothing else. Harbor lists skills and says where each came from. It never installs,
 // fetches or runs one, and a skill's text is never an instruction to the agent that lists it.
 import { SKILLS, SKILLS_VERSION, type SkillEntry } from "./skills-data";
-import { skillCard, type FingerprintStatus } from "./skill-card";
+import { evalWords, skillCard, type EvalWords, type FingerprintStatus } from "./skill-card";
 
 export { SKILLS, SKILLS_VERSION };
 export type { SkillEntry };
+
+const NOT_ON_RECORD_WORD = "not on record";
 
 export type SkillsIntent = { kind: "list" } | { kind: "show"; name: string };
 
@@ -44922,6 +45467,11 @@ export function findSkill(name: string, skills: SkillEntry[] = SKILLS): SkillEnt
 /** The check words of src/skill-card.ts for one entry. */
 export function checkStatus(s: SkillEntry): FingerprintStatus {
   return skillCard({ currentFingerprint: s.fingerprint, checkedFingerprint: s.checkedFingerprint }).fingerprintStatus;
+}
+
+/** Was it tried against not having it, and what came out (runway 159). Blocks nothing. */
+export function testStatus(s: SkillEntry): EvalWords {
+  return evalWords({ verdict: s.evalVerdict, testedFingerprint: s.evalFingerprint, currentFingerprint: s.fingerprint, error: s.evalError });
 }
 
 const DAY_MS = 86_400_000;
@@ -44954,7 +45504,8 @@ export function renderSkills(mcpNames: string[], skills: SkillEntry[] = SKILLS):
   const vendored = skills.filter((s) => s.kind === "vendored");
   const lines = [`🧰 **Skills registry** · ${own.length} Harbor, ${vendored.length} vendored · ${mcpNames.length} MCP server${mcpNames.length === 1 ? "" : "s"} · \`${SKILLS_VERSION}\``, ""];
   lines.push("**Harbor's own** (`skills/`)");
-  const mark = (s: SkillEntry) => (checkStatus(s) === "same as checked" ? "" : ` (${checkStatus(s)})`);
+  const harms = (s: SkillEntry) => (testStatus(s).state === "current" && s.evalVerdict === "harms" ? " ⚠️ harms" : "");
+  const mark = (s: SkillEntry) => `${checkStatus(s) === "same as checked" ? "" : ` (${checkStatus(s)})`}${harms(s)}`;
   for (const s of own) lines.push(`- \`${s.id}\`${mark(s)}: ${short(s.description, 90)}`);
   const sources = [...new Set(vendored.map((s) => s.source ?? ""))];
   if (vendored.length) lines.push("", "**Vendored, pinned** (`.claude/skills/`)");
@@ -44968,6 +45519,9 @@ export function renderSkills(mcpNames: string[], skills: SkillEntry[] = SKILLS):
   const words: [string, number][] = counts.map(([w, n]) => [w, w === "same as checked" ? n - nobody : n]);
   words.push(["same as the saved copy with no person on record", nobody]);
   lines.push("", `**Check:** ${words.filter(([, n]) => n > 0).map(([w, n]) => `${n} ${w}`).join(", ") || "nothing found"}`);
+  const tested = skills.reduce<Record<string, number>>((m, s) => ((m[testStatus(s).state] = (m[testStatus(s).state] ?? 0) + 1), m), {});
+  const harmful = skills.filter((s) => harms(s)).length;
+  lines.push(`**Tried against not having it:** ${tested["current"] ?? 0} with a verdict for today's version, ${tested["not tested"] ?? 0} not tested${tested["changed"] ? `, ${tested["changed"]} tested before they changed` : ""}${tested["could not read"] ? `, ${tested["could not read"]} results could not be read` : ""}${tested["could not compare"] ? `, ${tested["could not compare"]} could not be compared` : ""}${harmful ? `, ${harmful} harm${harmful === 1 ? "s" : ""}` : ""}. Advice only: it blocks nothing.`);
   lines.push("", mcpNames.length
     ? `**MCP allowlist:** ${mcpNames.map((n) => `\`${n}\``).join(", ")}. \`@LLD Agent tools\` lists their tools.`
     : "**MCP allowlist:** empty. Servers join through `MCP_SERVERS` in a pull request.");
@@ -44985,6 +45539,8 @@ export function renderSkill(name: string, repo?: string, skills: SkillEntry[] = 
   const status = checkStatus(s);
   // The first list was saved by a script. Until a person is on record, "checked" would say more than we know.
   lines.push(status === "same as checked" && !s.checkedBy ? "Check: same as the saved copy · no person is on record as having checked it" : `Check: ${status} · ${versionAge(s, now)}${s.checkedBy && status === "same as checked" ? ` · by ${s.checkedBy}` : ""}`);
+  const tested = testStatus(s);
+  lines.push(`Tried against not having it: ${tested.words}${tested.state === "current" || tested.state === "changed" ? ` · starting: ${s.evalTriggers ?? "not tried"} · by ${s.evalRanBy ?? NOT_ON_RECORD_WORD}, ${s.evalModel ?? NOT_ON_RECORD_WORD}` : ""}`);
   if (s.onRequestOnly) lines.push("Runs only when a person asks for it by name.");
   lines.push("`AGENTS.md` and `CLAUDE.md` win over any skill.");
   return lines.join("\n");
@@ -46572,6 +47128,7 @@ cat > package.json <<'HARBOR_EOF'
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
     "check-embeds": "node scripts/check-embeds.mjs",
+    "prompt-scores": "node scripts/prompt-scores.mjs",
     "registry": "node scripts/build-registry.mjs",
     "check-registry": "node scripts/build-registry.mjs --check",
     "test": "node --import ./test/hooks.mjs --test test/*.test.mjs test/*.test.ts test/intake/*.test.ts",
@@ -46952,6 +47509,42 @@ export function recordPullFiles(sql: AttemptSql, repo: string, pr: { number: num
 /** The text of one task's log for one reader. No reader given, or a private task of another Space: no words of it. */
 export function logFor(sql: AttemptSql, repo: string, issue: number, reader?: LogReader, now = Date.now()): string {
   try { return logText(readLogFor(sql, repo + "#" + issue, now), reader); } catch { return "could not read"; }
+}
+
+// ---- Runway 171, part 2: the kind and order of each run's steps, for "could be scripts". Never their words. ----
+
+export interface RunShapes {
+  status: "ok" | "could not read" | "nothing found";
+  /** One per run Harbor saw: the kinds of its steps in order. No routine name is on record, so none is given. */
+  runs: { id: string; steps: WorkKind[]; space: string | null }[];
+}
+
+/**
+ * Runs in the log ("run:<start>:…" keys), each as the kinds of its steps in time order. The steps' text is not read.
+ * A private task's run is returned with its Space (more than one Space: that run is left out, it cannot be shown to one owner).
+ */
+export function readRunShapes(sql: AttemptSql, now = Date.now()): RunShapes {
+  try {
+    if (!validTime(now)) return { status: "could not read", runs: [] };
+    if (!hasTable(sql, "work_log")) return { status: "nothing found", runs: [] };
+    const rows = sql.exec("SELECT task, agent, key, kind, private, spaces FROM work_log WHERE time >= ? AND key LIKE 'run:%' ORDER BY task, agent, time ASC, seq ASC", now - KEEP_MS).toArray();
+    const by = new Map<string, { id: string; steps: WorkKind[]; space: string | null; skip: boolean }>();
+    for (const r of rows) {
+      const m = /^run:(\d+):/.exec(String(r.key));
+      if (!m || !(WORK_KINDS as readonly unknown[]).includes(r.kind)) throw new Error("bad row");
+      const id = String(r.task) + "|" + String(r.agent) + "|" + m[1];
+      let run = by.get(id);
+      if (!run) by.set(id, (run = { id, steps: [], space: null, skip: false }));
+      run.steps.push(r.kind as WorkKind);
+      if (Number(r.private) !== 0) {
+        const sp: unknown = JSON.parse(String(r.spaces));
+        if (!Array.isArray(sp) || sp.some((x) => typeof x !== "string")) throw new Error("privacy is unknown");
+        if (sp.length === 1) run.space = sp[0] as string; else run.skip = true;
+      }
+    }
+    const runs = [...by.values()].filter((r) => !r.skip).map((r, i) => ({ id: "run-" + (i + 1), steps: r.steps, space: r.space }));
+    return { status: runs.length ? "ok" : "nothing found", runs };
+  } catch { return { status: "could not read", runs: [] }; }
 }
 HARBOR_EOF
 
@@ -49193,6 +49786,44 @@ export const NO_LICENCE_FOUND = "no licence found";
 export const NOT_TESTED_HERE = "not tested here";
 export const NONE_ON_RECORD = "none on record";
 export const MAX_CARD_LINES = 9;
+
+export const NOT_TESTED = "not tested";
+export const EVAL_VERDICTS = ["helps", "no difference", "harms", "too few", "not valid"] as const;
+
+export interface EvalFacts {
+  /** Verdict saved in docs/skill-evals/<skill>/results.json; absent when no results are kept. */
+  verdict?: string | null;
+  /** Fingerprint of the version that was tried. */
+  testedFingerprint?: string | null;
+  /** Fingerprint of the skill today; absent when the folder could not be read. */
+  currentFingerprint?: string | null;
+  /** Why the results could not be read. */
+  error?: string | null;
+}
+
+export interface EvalWords {
+  /** "current": the verdict belongs to this version. The rest are not verdicts. */
+  state: "current" | "changed" | "not tested" | "could not read" | "could not compare";
+  words: string;
+}
+
+/**
+ * One verdict belongs to one version. A changed skill is "tested before it changed", never its old verdict.
+ * "Could not read", "could not compare" and "not tested" are three different answers.
+ */
+export function evalWords(facts: EvalFacts | null | undefined): EvalWords {
+  const error = cleanOneLine(facts?.error, 120);
+  if (facts?.error) return { state: "could not read", words: `could not read the results${error && error !== NOT_ON_RECORD ? ` (${error})` : ""}` };
+  const verdict = typeof facts?.verdict === "string" ? facts.verdict.trim() : "";
+  if (!verdict) return { state: "not tested", words: NOT_TESTED };
+  if (!(EVAL_VERDICTS as readonly string[]).includes(verdict)) return { state: "could not read", words: `could not read the results (unknown verdict "${cleanOneLine(verdict, 30)}")` };
+  const was = typeof facts?.testedFingerprint === "string" ? facts.testedFingerprint.trim() : "";
+  const now = typeof facts?.currentFingerprint === "string" ? facts.currentFingerprint.trim() : "";
+  if (!was) return { state: "could not compare", words: `${verdict}, but the version tried is not on record` };
+  if (!now) return { state: "could not compare", words: `${verdict}, but today's version could not be read` };
+  if (was !== now) return { state: "changed", words: `tested before it changed (was: ${verdict})` };
+  return { state: "current", words: verdict };
+}
 
 export interface SkillFacts {
   name?: string | null;

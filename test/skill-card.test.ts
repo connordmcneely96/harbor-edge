@@ -70,3 +70,13 @@ test("review: a missing fingerprint today is not a change, and lines don't run t
   const c = skillCard({ name: "a", checkedFingerprint: "abc", currentFingerprint: null }); assert.equal(c.fingerprintStatus, "could not compare"); assert.doesNotMatch(cardWords(c)[0]!, /CHANGED/);
   assert.equal(cleanOneLine("Reads files\nand writes"), "Reads files and writes"); assert.match(skillCard({ realRunsCount: 1 }).timesUsed, /^1 real run$/);
 });
+
+test("evalWords: each answer is its own words (runway 159)", async () => {
+  const { evalWords } = await import("../src/skill-card.ts");
+  assert.deepEqual(evalWords(null), { state: "not tested", words: "not tested" });
+  assert.equal(evalWords({ verdict: "harms", testedFingerprint: "a", currentFingerprint: "a" }).words, "harms");
+  assert.equal(evalWords({ verdict: "harms", testedFingerprint: "a", currentFingerprint: "b" }).state, "changed");
+  assert.equal(evalWords({ verdict: "helps", testedFingerprint: "a" }).state, "could not compare");
+  assert.equal(evalWords({ error: "x\nhidden" }).state, "could not read");
+  assert.equal(evalWords({ verdict: "" }).state, "not tested");
+});

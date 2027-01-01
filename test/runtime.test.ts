@@ -780,6 +780,22 @@ export class T extends DurableObject { constructor(state, env) { super(state, en
     return "ok";
   } }
 export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
+test("a failed event is kept clean, counted and limited, in a real Durable Object's SQL and Cloudflare's own runtime (runway 164, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { keepEvent, listCopies, fetchCopy, countCopies, MAX_COPIES } from "./src/event-copy.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.sql = state.storage.sql; }
+  async run() {
+    const t0 = Date.UTC(2027, 0, 1), tok = "ghp_" + "abcdefghijklmnop1234567890", ev = (o = {}) => ({ repository: { private: false }, n: { access_token: tok }, ...o });
+    assert.equal(keepEvent(this.sql, { kind: "push", payload: ev(), fault: "boom", now: t0 }), "kept");
+    assert.equal(keepEvent(this.sql, { kind: "push", payload: ev(), fault: "boom", now: t0 + 1 }), "counted");
+    assert.equal(fetchCopy(this.sql, 1, t0 + 2).includes(tok), false);
+    assert.equal(keepEvent(this.sql, { kind: "push", payload: { repository: { private: true }, w: "PRIVATEWORDS" }, fault: "f", now: t0 }), "kept");
+    assert.equal((listCopies(this.sql, t0) + fetchCopy(this.sql, 2, t0)).includes("PRIVATEWORDS"), false);
+    for (let i = 0; i < MAX_COPIES + 1; i++) keepEvent(this.sql, { kind: "k", payload: ev({ i }), fault: "f", now: t0 + 10 + i });
+    assert.equal(countCopies(this.sql, t0 + 100), MAX_COPIES);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
 test("the box check reads a workflow and compares weeks in Cloudflare's own runtime (runway 151, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
 import { readBox, boxText, weeklyBox } from "./src/box-report.ts";
 export default { async test() {
