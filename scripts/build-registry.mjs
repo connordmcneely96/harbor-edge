@@ -9,6 +9,7 @@
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { NOT_APPROVED_FOR_VERSION, NOT_ON_RECORD, fingerprintOf } from "./skill-pins.mjs";
 
 export const REGISTRY_VERSION = "skills-registry-v1";
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -54,8 +55,25 @@ export function buildRegistry() {
       if (!pack) throw new Error(`${path}: not listed in skills/packs.json. Record its source, pin and license there.`);
       Object.assign(entry, { source: pack.source, pin: pack.pin, license: pack.license });
     }
+    // Today's fingerprint and the saved one (skills-pins.json, runway 178). A folder that cannot be read has no
+    // current fingerprint at all: it is never written as equal to anything.
+    try {
+      entry.fingerprint = fingerprintOf(join(ROOT, base, id));
+    } catch {
+      // left out on purpose
+    }
+    const pin = pinned.get(id);
+    if (pin?.fingerprint && pin.approvedBy !== NOT_APPROVED_FOR_VERSION) {
+      entry.checkedFingerprint = pin.fingerprint;
+      if (typeof pin.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(pin.date)) entry.checkedOn = pin.date;
+      if (pin.approvedBy && pin.approvedBy !== NOT_ON_RECORD) entry.checkedBy = pin.approvedBy; // absent: saved, but no person looked
+    }
     skills.push(entry);
   };
+  const pinned = new Map();
+  if (existsSync(join(ROOT, "skills-pins.json"))) {
+    for (const p of JSON.parse(readFileSync(join(ROOT, "skills-pins.json"), "utf8")).skills ?? []) pinned.set(p.name, p);
+  }
   for (const id of dirs("skills")) add("skills", id, "harbor");
   const vendored = dirs(".claude/skills");
   for (const id of vendored) add(".claude/skills", id, "vendored");
@@ -81,6 +99,14 @@ export type SkillEntry = {
   source?: string;
   pin?: string;
   license?: string;
+  /** Fingerprint of the folder today; absent when it could not be read. */
+  fingerprint?: string;
+  /** Fingerprint saved in skills-pins.json; absent when never checked. */
+  checkedFingerprint?: string;
+  /** Date (YYYY-MM-DD) the saved fingerprint was approved; absent when not on record. */
+  checkedOn?: string;
+  /** Who approved it; absent when the list was saved and no person is on record. */
+  checkedBy?: string;
 };
 
 export const SKILLS_VERSION = ${JSON.stringify(reg.version)};

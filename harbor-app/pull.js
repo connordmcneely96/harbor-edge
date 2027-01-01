@@ -36,10 +36,29 @@ function mergeBox(d, merge, tag) {
   box.append(go, said); return box;
 }
 
+const RISK_WORD = { low: "Low risk", medium: "Medium risk", high: "High risk", "could not compare": "Risk: could not compare", "nothing found": "Risk: nothing found" };
+/** The risk card (runway 282). It only sorts: no button here decides anything. Missing notes say "not on record", never a guess. */
+export function riskCard(r) {
+  const box = el("section", "risk-card"), word = typeof r?.word === "string" ? r.word : "could not compare";
+  box.dataset.risk = RISK_WORD[word] ? word : "could not compare"; box.setAttribute("aria-label", "Change risk card");
+  box.append(el("p", "risk-word", RISK_WORD[word] ?? "Risk: could not compare"));
+  const rows = el("dl", "facts flat"), row = (k, v, bad) => { const x = el("div"), dd = el("dd", bad ? "bad" : "", v); x.append(el("dt", "", k), dd); rows.append(x); };
+  const said = (v) => (typeof v === "string" && v.trim() ? v : "not on record");
+  row("Why", said(r?.why)); row("Before", said(r?.before)); row("After", said(r?.after));
+  row("Reviewed by", !Array.isArray(r?.reviewers) ? "could not read the reviews" : r.reviewers.length ? r.reviewers.join(", ") : "no review yet");
+  row("How to undo", typeof r?.undo === "string" && r.undo.trim() ? r.undo : "Not ready: no way to undo it is on record", !(typeof r?.undo === "string" && r.undo.trim()));
+  row("Size", Number.isFinite(r?.size) ? `${r.size} lines` : "could not be counted");
+  box.append(rows);
+  if (Array.isArray(r?.reasons) && r.reasons.length) { const ul = el("ul", "risk-why"); for (const t of r.reasons) ul.append(el("li", "", t)); box.append(ul); }
+  box.append(el("p", "hint", "It only sorts. It approves nothing."));
+  return box;
+}
+
 export function pullBody(d, merge, send) {
   const box = el("div", "pull"), top = el("div", "sp-top"), tag = el("span", "sp-state", STATE[d.state]?.[0] ?? d.state);
   tag.style.setProperty("--t", `var(--${STATE[d.state]?.[1] ?? "line-strong"})`);
   top.append(el("p", "sp-name", d.title), tag); box.append(top);
+  try { box.append(riskCard(d.risk)); } catch { /* the card is a help, never a gate */ }
   const facts = el("dl", "facts flat");
   const fact = (k, v, bad) => { const r = el("div"), dd = el("dd", bad ? "bad" : "", v); r.append(el("dt", "", k), dd); facts.append(r); };
   const failed = d.checks.runs.filter((r) => r.state !== "success" && r.state !== "running" && r.state !== "skipped" && r.state !== "neutral").map((r) => r.name);

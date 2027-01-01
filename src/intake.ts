@@ -52,6 +52,7 @@ import { AGENT_RECORDS, SEATED_RECORDS, answersTo } from "./agent-records";
 import { dailyUnplanned, noteAgentSeen, scanUnplanned } from "./roster-guard"; // runway 135, part 2
 import { check as seatCheck, SEAT_GATE, watchCall, watchLine } from "./seat-rights";
 import { BACKUP_RUN, backupLine, isLate, type BackupDrill } from "./backups";
+import { MARK as RISK_MARK, RISK_LABELS, card as riskCard, classify as riskClassify, isRiskLabel, notesOf as riskNotes, type Reviewers } from "./risk"; // runway 282, part 2
 import { LABEL as GUARD_LABEL, comment as guardComment, findings as guardFindings, type PullFile as GuardFile } from "./guard";
 import * as followupsApi from "./followups";
 import { askLine, askSweep, askVote, bigAsk, ensureAsks, waitingAsks, type AskHost, type AskText } from "./big-ask"; // runway 21, part 2
@@ -99,6 +100,7 @@ import { BREAKER_KEY, SPRINTS, alertFor, ask as breakerAskOne, breakerStatusLine
 import type { Breakers } from "./breaker";
 import { promptHasNote, reuseKey, sqlReuseStore, withReuse, type ReuseStore } from "./answer-reuse";
 import { checkPull as checkRules, ruleStatusLine, KEY as RULES_KEY } from "./loop-rules";
+import { nameOf as briefName, threadNotes, writeBrief, type BriefMsg } from "./handoff-brief";
 import { failureSignature, judge, loadThread, loopStatusLine, noteDone, noteFailure, stopLine, type LoopEvent, type LoopRole, type ThreadLoop } from "./loop-guard";
 import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
 import { craftRoute, scrapeRoute } from "./craft-anything";
@@ -2007,6 +2009,8 @@ export class IntakeBrain extends DurableObject<Env> {
     const limits = { S: ["4", "20 min", "$1.00"], M: ["8", "45 min", "$3.00"], L: ["12", "90 min", "$6.00"] }[spec.effort] ?? ["8", "45 min", "$3.00"];
     return [
       `# GOAL — ${spec.title}`,
+      "",
+      writeBrief({ briefFor: mention ? "the Claude builder" : undefined, role: "builder", goal: spec.title, context: `session ${spec.session}, lane ${spec.lane}; the task, data contracts and source are below`, doneWhen: spec.acceptance.length ? `every acceptance criterion below has its evidence (${spec.acceptance.length})` : undefined, doNot: "see Out of scope below; never merge or deploy", return: "the handoff note in the pull request: Changed, Passed, Remains, Next action" }),
       "",
       `> Bounded run dispatched from Rowboat (harbor-edge intake). Session **${spec.session}** · lane **${spec.lane}** · ${spec.priority}${spec.wsjf !== undefined ? ` · WSJF ${spec.wsjf} (${spec.scoreVersion}, advisory)` : ""}${itemId ? ` · Tracker ID **${trackerId(itemId)}** · Harbor ID \`${itemId}\`` : ""}.`,
       "",
@@ -3932,6 +3936,7 @@ export class IntakeBrain extends DurableObject<Env> {
       state: p.merged ? "merged" : p.state === "closed" ? "closed" : p.draft ? "draft" : "open", conflicts: p.mergeable === false && !p.merged,
       add: p.additions, del: p.deletions, files: p.changed_files, more: Math.max(0, p.changed_files - files.length), secret,
       checks: { word: checks ? checksWord(runs) : "unknown", runs: runs.map((r) => ({ name: r.name, state: r.status !== "completed" ? "running" : r.conclusion, url: r.html_url })) },
+      risk: this.riskView(p.body, files, files.length < p.changed_files, await this.reviewersOf(repo, pr), secret),
       chapters: layOut(files, { secret }), first: lookFirst(files), needs: needsOf(files, Math.max(0, p.changed_files - files.length)), sha: p.head.sha,
       // Notes go to the builder on this pull request's own branch, so it must be open and come from this repo.
       fix: { open: p.state === "open" && p.head.repo?.full_name?.toLowerCase() === repo.toLowerCase(), ...this.lastFix(repo, pr, p.head.sha) },
@@ -4522,7 +4527,7 @@ export class IntakeBrain extends DurableObject<Env> {
     this.guarding.add(at);
     try {
       const was = await this.ctx.storage.get<{ head: string; comment?: number; body?: string; hit?: boolean; refused?: number }>(at);
-      if (was?.head === head && (!was.refused || Date.now() - was.refused < REFUSED_WAIT_MS)) return;
+      if (was?.head === head && (!was.refused || Date.now() - was.refused < REFUSED_WAIT_MS)) { await this.riskPull(repo, pr, head, null); return; } // the card still follows new notes, and a write that failed
       const files: GuardFile[] = [];
       for (let page = 1; page <= 30; page++) {
         const got = (await this.gh("GET", `/repos/${repo}/pulls/${pr.number}/files?per_page=100&page=${page}`)) as GuardFile[];
@@ -4531,6 +4536,7 @@ export class IntakeBrain extends DurableObject<Env> {
       }
       recordPullFiles(this.ctx.storage.sql, repo, pr, files, Date.now()); // runway 63: never throws
       await checkRules({ gh: (m, p, b) => this.gh(m, p, b), get: (k) => this.ctx.storage.get(k), put: (k, v) => this.ctx.storage.put(k, v), priorTries: (r, n, p) => { try { return Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM attempts WHERE repo = ? AND issue = ? AND key != ?", r.toLowerCase(), n, `pr:${r.toLowerCase()}#${p}`).toArray()[0]?.n ?? 0); } catch { return 0; } } }, repo, pr, files).catch((err) => console.error(JSON.stringify({ msg: "loop rules failed", error: String(err).slice(0, 200) }))); // runway 130: report only
+      await this.riskPull(repo, pr, head, files);
       const cut = files.length >= 3000, list = guardFindings(files), hit = list.length > 0 || cut; // GitHub lists at most 3000 files
       if (hit) await this.gh("POST", `/repos/${repo}/issues/${pr.number}/labels`, { labels: [GUARD_LABEL] });
       else if (was?.hit) await this.gh("DELETE", `/repos/${repo}/issues/${pr.number}/labels/${GUARD_LABEL}`).catch((err) => { if (!String(err).includes("404")) throw err; });
@@ -4549,6 +4555,69 @@ export class IntakeBrain extends DurableObject<Env> {
         await this.keyAlert(repo, pr.number);
       }
     } finally { this.guarding.delete(at); }
+  }
+  /** The card for the reader (runway 282): the same rules and notes as the comment on GitHub. A private repo's file names stay out. */
+  private riskView(body: string | null | undefined, files: GuardFile[], cut: boolean, reviewers: Reviewers, secret = false): Record<string, unknown> {
+    const r = riskClassify(files, cut), n = riskNotes(body);
+    return { word: r.status === "ok" ? r.label : r.status, reasons: r.reasons.slice(0, 6).map((x) => (secret ? x.reason : `${x.file}: ${x.reason}`)), size: r.status === "ok" ? r.countedLines : null, ...n, reviewers };
+  }
+  /** Who reviewed it: logins, [] when nobody has, null when the reviews could not be read. */
+  private async reviewersOf(repo: string, pr: number): Promise<Reviewers> {
+    try { const rv = (await this.gh("GET", `/repos/${repo}/pulls/${pr}/reviews?per_page=100`)) as { user?: { login?: string }; state?: string }[]; return [...new Set(rv.filter((r) => r.state !== "PENDING" && r.user?.login).map((r) => String(r.user!.login)))]; } catch { return null; }
+  }
+  /**
+   * Runway 282, part 2: one `risk: …` label and one card comment per pull request, from the deployed rules (src/risk.ts).
+   * A new commit swaps the label and edits the same comment; it never posts a second one. It only sorts. Never throws.
+   * `files` is null when the guard has nothing new: then the saved answer is used again, so notes added later ("Undo: …") reach the
+   * card and a write that failed is tried again. A pull request from before this was live is read once.
+   */
+  private async riskPull(repo: string, pr: { number: number; body?: string | null }, head: string, files: GuardFile[] | null): Promise<void> {
+    const at = `riskcard:${repo.toLowerCase()}#${pr.number}`, notes = riskNotes(pr.body), said = JSON.stringify(notes);
+    type Kept = { head: string; comment?: number; body?: string; said?: string; done?: boolean; refused?: number; result?: ReturnType<typeof riskClassify> };
+    let was: Kept | undefined, result: ReturnType<typeof riskClassify> | undefined, id: number | undefined;
+    try {
+      was = await this.ctx.storage.get<Kept>(at); id = was?.comment;
+      if (was?.head === head) {
+        if (was.done && was.said === said) return;
+        if (was.refused && Date.now() - was.refused < REFUSED_WAIT_MS) return;
+        result = was.result;
+      }
+      if (!result) {
+        if (!files) {
+          files = [];
+          for (let page = 1; page <= 30; page++) {
+            const got = (await this.gh("GET", `/repos/${repo}/pulls/${pr.number}/files?per_page=100&page=${page}`)) as GuardFile[];
+            files.push(...got); if (got.length < 100) break;
+          }
+        }
+        result = riskClassify(files.map((f) => ({ filename: f.filename, previous_filename: f.previous_filename, additions: f.additions, deletions: f.deletions })), files.length >= 3000);
+        result = { ...result, reasons: result.reasons.slice(0, 40) }; // enough for the card, small enough to keep
+      }
+      this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS pull_risk (repo TEXT, pr INTEGER, head TEXT, label TEXT, PRIMARY KEY (repo, pr))`);
+      this.ctx.storage.sql.exec(`INSERT OR REPLACE INTO pull_risk VALUES (?, ?, ?, ?)`, repo.toLowerCase(), pr.number, head, result.label ?? "unknown");
+      // Labels: only a wrong one is taken off, and the right one is added once. No answer for this commit means no label: an old "low" must not stay.
+      const want = result.label ? RISK_LABELS[result.label] : null;
+      const have = ((await this.gh("GET", `/repos/${repo}/issues/${pr.number}/labels?per_page=100`)) as { name?: string }[]).map((l) => String(l.name));
+      for (const n of have.filter((n) => isRiskLabel(n) && n !== want)) await this.gh("DELETE", `/repos/${repo}/issues/${pr.number}/labels/${encodeURIComponent(n)}`).catch((err) => { if (!String(err).includes("404")) throw err; });
+      if (want && !have.includes(want)) await this.gh("POST", `/repos/${repo}/issues/${pr.number}/labels`, { labels: [want] });
+      const body = riskCard(notes, result, await this.reviewersOf(repo, pr.number), head);
+      if (!id) { // look before sending: a restart between the post and the save must not leave a second card
+        const me = String(((await this.gh("GET", "/user")) as { login?: string } | null)?.login ?? "").toLowerCase(); // anyone can copy the mark: only Harbor's own comment is edited
+        for (let page = 1; page <= 5 && !id && me; page++) {
+          const got = (await this.gh("GET", `/repos/${repo}/issues/${pr.number}/comments?per_page=100&page=${page}`)) as { id: number; body?: string; user?: { login?: string } }[];
+          id = got.find((c) => String(c.body ?? "").startsWith(RISK_MARK) && String(c.user?.login ?? "").toLowerCase() === me)?.id;
+          if (got.length < 100) break;
+        }
+      }
+      if (!id || was?.body !== body) {
+        const c = (await this.gh(id ? "PATCH" : "POST", id ? `/repos/${repo}/issues/comments/${id}` : `/repos/${repo}/issues/${pr.number}/comments`, { body })) as { id?: number };
+        id = c.id ?? id;
+      }
+      await this.ctx.storage.put(at, { head, body, said, done: true, result, ...(id ? { comment: id } : {}) });
+    } catch (err) {
+      console.error(JSON.stringify({ msg: "risk card failed", error: String(err).slice(0, 200) }));
+      await this.ctx.storage.put(at, { head, ...(was?.body ? { body: was.body } : {}), ...(id ? { comment: id } : {}), ...(result ? { result } : {}), done: false, ...(keyRefused(err) ? { refused: Date.now() } : {}) }).catch(() => {});
+    }
   }
   /** Harbor's key can read a pull request but not write on it: one alert a week, with the way to fix it. */
   private async keyAlert(repo: string, pr: number): Promise<void> {
@@ -4615,7 +4684,7 @@ export class IntakeBrain extends DurableObject<Env> {
       }
       await this.rereadStages(repo, all);
       for (const p of all.filter((x) => x.state === "open").slice(0, 20)) await this.guardPull(repo, p as { number: number; head?: { sha?: string } });
-      for (const p of all.filter((x) => x.state === "closed")) { await this.ctx.storage.delete(`guard:${repo.toLowerCase()}#${p.number}`); await this.ctx.storage.delete(`${RULES_KEY}${repo.toLowerCase()}#${p.number}`); }
+      for (const p of all.filter((x) => x.state === "closed")) { await this.ctx.storage.delete(`guard:${repo.toLowerCase()}#${p.number}`); await this.ctx.storage.delete(`riskcard:${repo.toLowerCase()}#${p.number}`); await this.ctx.storage.delete(`${RULES_KEY}${repo.toLowerCase()}#${p.number}`); }
       await this.creditPulls(repo, all);
       const withPull = issuesWithPull(all);
       for (const n of withPull) closeNoRecord(sql, repo, n, "its pull request exists");
@@ -4741,7 +4810,7 @@ export class IntakeBrain extends DurableObject<Env> {
         throw new Error(block);
       }
       const space = await this.digestSpace();
-      const sent = (await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: trainPost(member, hit.issue), actingMode: "direct" })) as { message?: { id: string }; invocations?: WakeInvocation[] };
+      const sent = (await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: `${writeBrief({ briefFor: briefName(member.displayName), role: "builder", goal: hit.issue.title, context: `train issue #${hit.issue.number}: ${hit.issue.url}`, doNot: "push, merge or deploy; touch .github/, secrets or deploy settings", return: `one patch back in this thread; the pull request says Closes #${hit.issue.number}` })}\n\n${trainPost(member, hit.issue)}`, actingMode: "direct" })) as { message?: { id: string }; invocations?: WakeInvocation[] };
       await this.wakeFor(sent.invocations ?? []).catch(() => {}); // Harbor's own posts don't pass the gateway
       const asked = { at: Date.now(), issue: hit.issue.number, member: member.id, space, root: sent.message?.id };
       await this.ctx.storage.put(`seat:${hit.engine}:mention`, nextMention(await this.seatRecord(hit.engine), asked)); // T12: what Harbor asked, and when
@@ -4883,14 +4952,14 @@ export class IntakeBrain extends DurableObject<Env> {
   private loopKey(spaceId: string, rootId: string): string { return "loop:" + spaceId + ":" + rootId; }
 
   /** Who is who: Harbor itself, agents, people. Null when the members can't be read. */
-  private async loopRoles(): Promise<{ me: string | null; agents: Set<string> } | null> {
+  private async loopRoles(): Promise<{ me: string | null; agents: Set<string>; names?: Map<string, string> } | null> {
     try {
-      const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; kind?: string; ownerId?: string; agentKind?: string }[] };
+      const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; displayName?: string; kind?: string; ownerId?: string; agentKind?: string }[] };
       if (!Array.isArray(members)) return null;
       const me = await this.me().catch(() => null);
       const agents = new Set(members.filter((m) => m.kind === "agent" || m.ownerId || m.agentKind).map((m) => m.id));
       if (me) agents.add(me);
-      return { me, agents };
+      return { me, agents, names: new Map(members.map((m) => [m.id, String(m.displayName ?? "")] as [string, string])) };
     } catch { return null; }
   }
 
@@ -4927,7 +4996,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const key = this.loopKey(spaceId, rootId);
     let t = loadThread(await this.ctx.storage.get(key).catch(() => undefined));
     const held = new Set<string>();
-    type Msg = { id: string; offset?: number; postedAt?: string; author?: { memberId?: string }; mentions?: string[]; deletedAt?: string };
+    type Msg = { id: string; body?: string; offset?: number; postedAt?: string; author?: { memberId?: string }; mentions?: string[]; deletedAt?: string };
     const page = (await this.harbor("GET", "/v1/spaces/" + encodeURIComponent(spaceId) + "/threads/" + encodeURIComponent(rootId) + "?limit=200")) as { root?: Msg; messages?: Msg[] };
     if (!page || (!page.root && !Array.isArray(page.messages))) throw new Error("thread unreadable");
     const msgs = [page.root, ...(page.messages ?? [])].filter((m): m is Msg => !!m && typeof m.id === "string" && !m.deletedAt);
@@ -4968,6 +5037,10 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     // Posted only for where the thread stands now, so reading an old thread never posts about a stop a person already cleared.
     if (t.stopped && !t.stopped.posted) await this.loopPost(spaceId, rootId, t);
+    // Runway 155: the brief. Counted from the thread itself (no second counter); silent once the loop guard has stopped it.
+    // Without its own member id Harbor can't tell its earlier line from an agent's and would say it again: then it says nothing.
+    // A word to Harbor itself ("@LLD Agent status") is not a hand-off.
+    if (roles?.me) await this.briefNotes(spaceId, rootId, msgs.map((m): BriefMsg => ({ id: m.id, authorId: m.author?.memberId ?? null, role: roleOf(m), mentions: agentsIn(m).filter((id) => id !== roles.me), body: typeof m.body === "string" ? m.body : undefined })), !!t.stopped, (roles as { names?: Map<string, string> } | null)?.names).catch((err) => console.error(JSON.stringify({ msg: "brief note failed", error: String(err).slice(0, 120) })));
     // A stopped thread holds every invocation its stopped message made, and any later agent hand-off.
     if (t.stopped) for (const i of here) {
       const at = i.trigger?.messageId ? order.get(i.trigger.messageId) : undefined;
@@ -4976,6 +5049,14 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     await this.loopSave(key, t);
     return { t, held };
+  }
+
+  /** Runway 155: say once that a hand-off lacked "done when" or "do not", and ask a person at the fourth hand-off. Blocks nothing. */
+  private async briefNotes(spaceId: string, rootId: string, msgs: BriefMsg[], stopped: boolean, names?: Map<string, string>): Promise<void> {
+    const n = threadNotes(msgs, stopped, names ?? {});
+    for (const body of [n.missing, n.ask]) {
+      if (body) await this.harbor("POST", "/v1/spaces/" + encodeURIComponent(spaceId) + "/messages", { threadRoot: rootId, body, actingMode: "direct" });
+    }
   }
 
   /** Invocation ids among these that a stopped loop holds back. Paused: nothing is judged or posted. */
@@ -7103,7 +7184,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       "pull requests": () => {
         const blind = gh.filter(([, a]) => a && !a.ok).map(([repo]) => repo.split("/")[1]);
         if (blind.length) throw new Error(`GitHub unreadable: ${blind.join(", ")}`);
-        return pullItems(q("SELECT repo, pr, url, state, checks, updated_at FROM pulls WHERE state = 'open'"));
+        const risk = new Map(q("SELECT 1 AS n FROM sqlite_master WHERE name = 'pull_risk'").length ? q("SELECT repo, pr, label FROM pull_risk").map((r) => [`${String(r.repo)}#${Number(r.pr)}`, String(r.label)] as const) : []);
+        return pullItems(q("SELECT repo, pr, url, state, checks, updated_at FROM pulls WHERE state = 'open'").map((r) => ({ ...r, risk: risk.get(`${String(r.repo).toLowerCase()}#${Number(r.pr)}`) })));
       },
       "held messages": () => (q("SELECT 1 AS n FROM sqlite_master WHERE name = 'held_messages'").length ? holdItems(listHolds(sql)) : null),
       "questions from agents": () => questionItems(q("SELECT id, title, issue, issue_repo, origin_space, build FROM items WHERE status = 'promoted' AND build LIKE '%blocked%'").flatMap((r) => {

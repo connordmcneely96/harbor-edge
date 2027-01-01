@@ -23,6 +23,7 @@ const HIGH_PATH_PATTERNS = [
   { re: /^\.github\//i, reason: "Touches .github workflows or config" },
   { re: /^\.claude\//i, reason: "Touches .claude settings or hooks" },
   { re: /^scripts\/risk-label\.mjs$/i, reason: "Touches risk-label.mjs itself" },
+  { re: /^src\/risk\.ts$/i, reason: "Touches the risk rules" },
 ];
 
 const LOW_EXT_RE = /\.(?:md|markdown|txt|rst|css|scss|less|svg|png|jpg|jpeg|gif|webp|ico)$/i;
