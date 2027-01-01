@@ -153,6 +153,7 @@ import {
   type EngineId, type Lane as AutopilotLane, type MergedPlan, type PlanningRound,
 } from "./sprint-autopilot";
 import { NotebookDesk, pickNotes } from "./notebook-fallback";
+import { onPullClosed as shadowClosed, shadowReport, spendCall } from "./shadow-mode";
 import { onGreen as crossCheckGreen, sweep as crossCheckSweep, type CrossIO } from "./cross-check";
 import { spaceStep, type SpaceReply, type SpaceRequest } from "./space-context";
 import { runQuiz, sundayPost, type QuizOp } from "./knowledge-quiz";
@@ -3078,6 +3079,9 @@ export class IntakeBrain extends DurableObject<Env> {
       (said) => this.alert({ level: "high", title: "The builder's box got worse", body: said.slice(0, 8).map((l) => `- ${l.slice(0, 160)}`).join("\n") }), // a person should look: high, not news
     ).catch(() => undefined);
   }
+  /** Runway 157: the shadow report and the per-card tool-call count (src/shadow-mode.ts). Never throw. */
+  shadowReportText(): string { return shadowReport(this.ctx.storage.sql as never); }
+  toolCall(card: string): ReturnType<typeof spendCall> { return spendCall(this.ctx.storage.sql as never, card); }
   /** "@LLD Agent scoreboard" (runway 57, part 2): merged, reworked and dropped per engine, from stored records only. */
   async scoreboard(): Promise<string> {
     const { scoreboardText } = await import("./scoreboard");
@@ -4339,6 +4343,7 @@ export class IntakeBrain extends DurableObject<Env> {
         // the next build and the rest run from that row, so a restart finishes them once. The answer to GitHub stays quick.
         if (pr.merged) await this.queueMerge(repo, pr, String(item.id), by, true);
         this.ctx.storage.sql.exec("INSERT OR REPLACE INTO pulls (repo, pr, item_id, url, state, checks, head, updated_at) VALUES (?,?,?,?,?,COALESCE((SELECT checks FROM pulls WHERE repo = ? AND pr = ?), ''),?,?)", repo, pr.number, item.id, pr.html_url, state, repo, pr.number, pr.head?.sha ?? "", Date.now());
+        try { shadowClosed(this.ctx.storage.sql as never, { repo, pr: pr.number, merged: !!pr.merged, now: Date.now(), head: pr.head?.sha }); } catch { /* runway 157: watching never stops the lines below */ }
         if (pr.merged) { recordStageMerged(this.ctx.storage.sql, repo, pr.number, by, Date.now()); return "ok"; } // 90: Done carries the person's name
         this.traceEvent(String(item.id), "closed", `${repo}#${pr.number}`);
         if (!pr.merged) await this.droppedMiss(item, repo, pr, payload.pull_request as { closed_at?: string }); // runway 77

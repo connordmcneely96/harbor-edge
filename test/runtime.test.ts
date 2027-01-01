@@ -815,3 +815,18 @@ export class T extends DurableObject { constructor(state, env) { super(state, en
     return "ok";
   } }
 export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
+test("shadow records and the tool-call count are stored in a real Durable Object's SQL (runway 157)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { onPullClosed, shadowReport, spendCall } from "./src/shadow-mode.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.sql = state.storage.sql; }
+  run() {
+    this.sql.exec("CREATE TABLE cross_checks (repo TEXT NOT NULL, pr INTEGER NOT NULL, round INTEGER NOT NULL, state TEXT NOT NULL, note TEXT, PRIMARY KEY (repo, pr, round))");
+    this.sql.exec("INSERT INTO cross_checks VALUES ('o/p', 3, 1, 'answered', 'none')");
+    assert.equal(onPullClosed(this.sql, { repo: "o/p", pr: 3, merged: false, now: Date.UTC(2026, 11, 30) }), "stored");
+    assert.equal(onPullClosed(this.sql, { repo: "o/p", pr: 3, merged: false, now: Date.UTC(2026, 11, 30) }), "stored");
+    assert.match(shadowReport(this.sql), /Serious miss o\\/p#3/);
+    assert.equal(spendCall(this.sql, "c", 1).allowed, true);
+    assert.equal(spendCall(this.sql, "c", 1).allowed, false);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
