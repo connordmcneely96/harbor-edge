@@ -41,6 +41,7 @@ import { callTool, checkPlan, listGated, mcpIntent, mcpServers, tokenVar, type M
 import { LISTING_START, approveTool, checkTool, gateFor, gateStates, gateStatus, switchTool, toolGateIntent, turnOff, type SwitchAnswer, type SwitchRequest } from "./tool-gate";
 import { connectionsText, cutServer, openConnection, parseScopeCommand, scopeRefusal, spaceRefs, type ScopeCommand } from "./connection-scope";
 import { renderSkill, renderSkills, skillsIntent } from "./skills";
+import { nightCommand } from "./night-shift"; // runway 284, part 2
 import { deadLetterCommand } from "./dead-letter";
 import { receiptsCommand } from "./doc-receipt";
 import { quizCommand } from "./knowledge-quiz";
@@ -494,6 +495,8 @@ export class AgentBrain extends DurableObject<Env> {
       const pickedRepo = typeof inv.options?.repo === "string" && inv.options.repo !== "default" ? inv.options.repo : undefined;
       const sc = action === "chat" ? spaceCommand(inv.trigger.body, selfName) : null;
       if (sc) { await this.loadNames(); return void (await say(await intake.spaceNotes({ op: "command", cmd: sc, spaceId, authorId: inv.trigger.authorId, agent: this.agents.has(inv.trigger.authorId) }).then((r) => ("text" in r ? r.text : "I could not use notes here."), () => "The notes store could not be reached. Nothing was kept or changed."))); }
+      const nc = action === "chat" ? nightCommand(withoutSelf(inv.trigger.body, selfName)) : null; // runway 284
+      if (nc) return void (await say(await intake.nightSay(nc, inv.trigger.authorId).then((r) => r.text, () => "I could not reach the night shift. Nothing changed.")));
       // Saving links (🔖 composer pick, "save this") and the personal share-button link.
       const cap = captureIntent(inv.trigger.body, selfName);
       if (action === "save" || cap) {

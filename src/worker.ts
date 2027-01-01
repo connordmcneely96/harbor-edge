@@ -403,6 +403,7 @@ const worker = {
     if (event.cron === WATCH_CRON) return intakeOf(env).watch();
     if (event.cron === ROOM_CRON) {
       await (async () => intakeOf(env).dueTick())().catch((err) => console.error(JSON.stringify({ msg: "later tick failed", error: String(err).slice(0, 200) }))); // 306: the room's copy never waits on it
+      await (async () => intakeOf(env).nightTick())().catch((err) => console.error(JSON.stringify({ msg: "night tick failed", error: String(err).slice(0, 200) }))); // 284
       await (async () => intakeOf(env).healthTick())().catch((err) => console.error(JSON.stringify({ msg: "health tick failed", error: String(err).slice(0, 200) }))); // 40a
       return void (await intakeOf(env).roomRead());
     }
@@ -588,6 +589,12 @@ async function sprintApproveRoute(request: Request, env: Env, url: URL): Promise
     const rule = body.rule;
     if (rule !== "live" && rule !== "person") return say(400, { error: "send {action: rule, rule: live|person}" });
     const r = await (async (): Promise<{ status: number; ok: boolean; text: string }> => intakeOf(env).setDoneRule(rule, member.id!, member.displayName ?? ""))().catch(() => null);
+    return r ? say(r.status, { ok: r.ok, text: r.text }) : say(502, { error: "Harbor couldn't save that. Nothing changed. Try again in a moment." });
+  }
+  if (body?.action === "night") { // runway 284: the night shift's hours, or its stop switch
+    const from = body.from, to = body.to, mins = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0 && v < 1440;
+    if (body.on !== false && !(body.on === true && mins(from) && mins(to) && from !== to)) return say(400, { error: "send {action: night, on: false} or {action: night, on: true, from, to} in minutes" });
+    const r = await (async (): Promise<{ status: number; ok: boolean; text: string }> => intakeOf(env).nightSay(body.on === true ? { kind: "on", startMinutes: from as number, stopMinutes: to as number } : { kind: "off" }, member.id!))().catch(() => null);
     return r ? say(r.status, { ok: r.ok, text: r.text }) : say(502, { error: "Harbor couldn't save that. Nothing changed. Try again in a moment." });
   }
   if (!body || typeof body.id !== "string" || !body.id || body.id.length > 40 || !SPRINT_ACTIONS.includes(body.action as string)) return say(400, { error: "send {id, action: approve|undo|seen|unseen|broken}" });
