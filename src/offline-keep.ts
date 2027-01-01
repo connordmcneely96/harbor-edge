@@ -15,8 +15,10 @@
  * Private items only for their owner; secret items never; older than seven days
  * never unless marked keepOffline.
  *
- * onSignOut(copies, person) returns the copies to delete (owner === person or no
- * owner at all).
+ * onSignOut(copies, person) returns the copies to delete. A copy says for whom it was
+ * kept (keptFor), which is not the owner of the card: a teammate's card kept for me goes
+ * when I sign out. No keptFor: deleted too. A list that can't be read gives null, and
+ * then the caller deletes everything.
  *
  * ageWords(copiedAt, now, tz) gives "now", "12 minutes ago", "yesterday at
  * 14:05", "3 days ago"; future or missing time is "time not known".
@@ -56,7 +58,8 @@ export interface OfflinePlan {
 
 export interface OfflineCopy {
   id: string;
-  owner?: string | null;
+  /** The person who was signed in when it was kept. Not the owner of the card. */
+  keptFor?: string | null;
 }
 
 export type OfflineAct =
@@ -164,6 +167,11 @@ export function plan(
   let used = 0;
   let full = false;
   for (const r of rows) {
+    // One item bigger than the whole limit must not empty the phone.
+    if (r.item.size > limits.maxBytes) {
+      drop.push({ id: r.item.id, reason: "bigger than the whole limit" });
+      continue;
+    }
     if (full || r.item.size > limits.maxBytes - used) {
       full = true;
       drop.push({ id: r.item.id, reason: "over the size limit" });
@@ -178,13 +186,12 @@ export function plan(
   return { keep, drop };
 }
 
-export function onSignOut<T extends OfflineCopy>(copies: readonly T[], person: string): T[] {
-  if (!Array.isArray(copies)) return [];
+export function onSignOut<T extends OfflineCopy>(copies: readonly T[], person: string): T[] | null {
+  if (!Array.isArray(copies)) return null;
   const out: T[] = [];
   for (const copy of copies) {
     if (!copy || typeof copy !== "object") continue;
-    const owner = copy.owner;
-    if (owner === undefined || owner === null || owner === "" || owner === person) out.push(copy);
+    if (!copy.keptFor || copy.keptFor === person) out.push(copy);
   }
   return out;
 }

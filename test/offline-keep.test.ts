@@ -123,25 +123,35 @@ describe("plan", () => {
   });
 });
 
+test("one huge card never empties the phone", () => {
+  const p = plan("me", [item({ id: "huge", kind: "waiting", size: 5_000 }), item({ id: "small", kind: "waiting", size: 50, copiedAt: T0 - 90_000, lastReadAt: null })], limits(100), T0);
+  assert.deepEqual(p.keep.map((d) => d.id), ["small"]);
+  assert.deepEqual(p.drop, [{ id: "huge", reason: "bigger than the whole limit" }]);
+});
+
+test("a teammate's card kept for me goes when I sign out", () => {
+  assert.deepEqual(onSignOut([{ id: "kurts-card", owner: "kurt", keptFor: "me" }], "me")!.map((c) => c.id), ["kurts-card"]);
+});
+
 describe("onSignOut", () => {
   test("proof: sign-out leaves nothing of that person and deletes copies with no person", () => {
     const copies = [
-      { id: "a", owner: "me" },
-      { id: "b", owner: "kurt" },
+      { id: "a", keptFor: "me" },
+      { id: "b", keptFor: "kurt" },
       { id: "c" },
-      { id: "d", owner: null },
-      { id: "e", owner: "" },
-      { id: "f", owner: "zoe", extra: true },
+      { id: "d", keptFor: null },
+      { id: "e", keptFor: "" },
+      { id: "f", keptFor: "zoe", extra: true },
     ];
-    assert.deepEqual(onSignOut(copies, "me").map((c) => c.id), ["a", "c", "d", "e"]);
-    assert.deepEqual(onSignOut(copies, "zoë").map((c) => c.id), ["c", "d", "e"]);
+    assert.deepEqual(onSignOut(copies, "me")!.map((c) => c.id), ["a", "c", "d", "e"]);
+    assert.deepEqual(onSignOut(copies, "zoë")!.map((c) => c.id), ["c", "d", "e"]);
     assert.deepEqual(onSignOut([], "me"), []);
-    assert.deepEqual(onSignOut(null as unknown as never[], "me"), []);
+    assert.equal(onSignOut(null as unknown as never[], "me"), null, "not read is not nothing to delete");
   });
 
   test("an odd-character name only deletes that exact name", () => {
-    const copies = [{ id: "1", owner: "a\nb" }, { id: "2", owner: "a b" }, { id: "3", owner: "a\nb" }];
-    assert.deepEqual(onSignOut(copies, "a\nb").map((c) => c.id), ["1", "3"]);
+    const copies = [{ id: "1", keptFor: "a\nb" }, { id: "2", keptFor: "a b" }, { id: "3", keptFor: "a\nb" }];
+    assert.deepEqual(onSignOut(copies, "a\nb")!.map((c) => c.id), ["1", "3"]);
   });
 });
 
