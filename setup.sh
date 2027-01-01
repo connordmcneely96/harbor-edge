@@ -7864,7 +7864,7 @@ export class AgentBrain extends DurableObject<Env> {
       if (fm) { await this.loadNames(); return void (await say(await intake.foremanCommand(fm, spaceId, threadRootId, { id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "someone", agent: this.agents.has(inv.trigger.authorId) }))); }
       // Runway 192, part 2: "set aside", "try again <n>", "drop <n>". Before the rest: "drop 12" is not a card's tracker ID.
       const dl = action === "chat" ? deadLetterCommand(inv.trigger.body, selfName) : null;
-      if (dl) { await this.loadNames(); return void (await say(await intake.deadLetters(dl, !this.agents.has(inv.trigger.authorId), spaceId).catch(() => "Could not read the set-aside list. That is not the same as nothing set aside."))); }
+      if (dl) { await this.loadNames(); return void (await say(await intake.deadLetters(dl, !this.agents.has(inv.trigger.authorId), spaceId, inv.trigger.authorId).catch(() => "Could not read the set-aside list. That is not the same as nothing set aside."))); }
       const dr = action === "chat" ? receiptsCommand(inv.trigger.body, selfName) : null; // runway 194: receipts / undo <n>
       if (dr) { await this.loadNames(); return void (await say(await intake.docReceipts(dr, !this.agents.has(inv.trigger.authorId), this.names.get(inv.trigger.authorId) ?? "someone", spaceId))); }
       // People decide. An agent can mention this agent too (Grok and Gemini, 22 Dec), so its words never approve or start anything.
@@ -14671,7 +14671,6 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.alert({ level: "high", title: "No tested backup in 35 days", body: "Run Back up Harbor on GitHub: open the page, tap Run workflow.", url: `https://github.com/${this.knowledgeRepo()}/actions/workflows/backup.yml` }).catch(() => []);
   }
 
-  /** A verified GitHub webhook (worker.ts checks the signature). Posts status back into the card's thread. */
   /** Runway 164, part 2: a GitHub event that throws, or leaves a send set aside, keeps one cleaned copy. Never changes the outcome, never throws. */
   async onGitHub(event: string, delivery: string, payload: Record<string, any>): Promise<string> {
     const t0 = Date.now();
@@ -14687,6 +14686,7 @@ export class IntakeBrain extends DurableObject<Env> {
   private copyFailedEvent(event: string, payload: unknown, fault: unknown, now: number): void {
     try { keepEvent(this.ctx.storage.sql, { kind: event, payload, fault, now: Date.now() || now }); } catch { /* a copy never stops the work */ }
   }
+  /** A verified GitHub webhook (worker.ts checks the signature). Posts status back into the card's thread. */
   private async handleGitHub(event: string, delivery: string, payload: Record<string, any>): Promise<string> {
     watchHook(this.ctx.storage.sql, { signature: "ok" }); // 187: worker.ts checked the signature before this call
     if (!this.env.AGENT_KEY || !this.env.AGENT_ORG) return "agent not configured";

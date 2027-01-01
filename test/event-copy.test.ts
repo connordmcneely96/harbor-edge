@@ -91,3 +91,9 @@ test("the command words", () => {
   assert.equal(deadLetterCommand("failed event 1234567"), null);
   assert.deepEqual(deadLetterCommand("set aside"), { op: "list" });
 });
+
+test("the agent passes on who asked, or nobody could ever see the list (review)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("../src/agent.ts", import.meta.url), "utf8");
+  assert.match(src, /intake\.deadLetters\(dl, [^\n]*, spaceId, inv\.trigger\.authorId\)/);
+});
