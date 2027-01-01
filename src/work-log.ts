@@ -355,10 +355,59 @@ export function logFor(sql: AttemptSql, repo: string, issue: number, reader?: Lo
 
 // ---- Runway 171, part 2: the kind and order of each run's steps, for "could be scripts". Never their words. ----
 
+// ---- Runway 171, part 3: the routine behind a run, from a fixed list. Never a title, never a model's words. ----
+
+/** Every routine that starts by itself. A name outside this list is never kept. */
+export const ROUTINES = ["daily-intake", "weekly-posts", "night-check", "nightly-record", "bot-scheduled-message"] as const;
+export type Routine = (typeof ROUTINES)[number];
+/** Tools Harbor itself can name for a run. Anything else is dropped, so tool names never carry someone's words. */
+export const TOOL_NAMES = ["github", "rowboat", "workers-ai", "gemini", "mcp"] as const;
+
+export interface RoutineRunInput {
+  /** A name from ROUTINES. Null (a run a person asked for) or anything else: the run stays without a name. */
+  routine: unknown;
+  startedAt: number;
+  /** The kinds of its steps in order. */
+  steps: WorkKind[];
+  /** Tool names Harbor itself knows it used. Null or missing: not on record (which is not the same as none). */
+  tools?: readonly string[] | null;
+  /** The private Space the run belongs to. Null: public. */
+  space?: string | null;
+}
+const isRoutine = (v: unknown): v is Routine => typeof v === "string" && (ROUTINES as readonly string[]).includes(v);
+
+export function ensureRoutineRuns(sql: AttemptSql): void {
+  sql.exec("CREATE TABLE IF NOT EXISTS routine_runs (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, routine TEXT, started INTEGER NOT NULL, steps TEXT NOT NULL, tools TEXT, space TEXT)");
+  sql.exec("CREATE INDEX IF NOT EXISTS routine_runs_started ON routine_runs (started)");
+}
+
+/** One row per run (same routine and start time: the first stays). Returns true only when this call added a row. Never throws. */
+export function recordRoutineRun(sql: AttemptSql, r: RoutineRunInput, now = Date.now()): boolean {
+  try {
+    if (!r || typeof r !== "object" || !validTime(now) || !validTime(r.startedAt) || r.startedAt > now) return false;
+    if (!Array.isArray(r.steps) || r.steps.length > LOG_MAX || !r.steps.every((k) => (WORK_KINDS as readonly unknown[]).includes(k))) return false;
+    const routine = isRoutine(r.routine) ? r.routine : null;
+    let tools: string | null = null;
+    if (Array.isArray(r.tools)) {
+      const kept = [...new Set(r.tools.filter((t): t is (typeof TOOL_NAMES)[number] => (TOOL_NAMES as readonly unknown[]).includes(t)))];
+      tools = JSON.stringify(kept);
+    }
+    const space = typeof r.space === "string" && r.space ? r.space : null;
+    ensureRoutineRuns(sql);
+    sql.exec("DELETE FROM routine_runs WHERE started < ?", now - KEEP_MS);
+    if (r.startedAt < now - KEEP_MS) return false;
+    const id = (routine ?? "ask") + ":" + r.startedAt + ":" + (space ?? "");
+    // Storage runs one call at a time, so looking first and then writing cannot double-count.
+    if (sql.exec("SELECT 1 AS n FROM routine_runs WHERE id = ?", id).toArray().length) return false;
+    sql.exec("INSERT INTO routine_runs (id, routine, started, steps, tools, space) VALUES (?,?,?,?,?,?)", id, routine, r.startedAt, JSON.stringify(r.steps), tools, space);
+    return true;
+  } catch { return false; }
+}
+
 export interface RunShapes {
   status: "ok" | "could not read" | "nothing found";
-  /** One per run Harbor saw: the kinds of its steps in order. No routine name is on record, so none is given. */
-  runs: { id: string; steps: WorkKind[]; space: string | null }[];
+  /** One per run Harbor saw: the kinds of its steps in order. `routine` null: no name on record (a person's ask, or a row from before names were kept). `tools` null: not on record. */
+  runs: { id: string; steps: WorkKind[]; space: string | null; routine: string | null; tools: string[] | null }[];
 }
 
 /**
@@ -368,23 +417,37 @@ export interface RunShapes {
 export function readRunShapes(sql: AttemptSql, now = Date.now()): RunShapes {
   try {
     if (!validTime(now)) return { status: "could not read", runs: [] };
-    if (!hasTable(sql, "work_log")) return { status: "nothing found", runs: [] };
-    const rows = sql.exec("SELECT task, agent, key, kind, private, spaces FROM work_log WHERE time >= ? AND key LIKE 'run:%' ORDER BY task, agent, time ASC, seq ASC", now - KEEP_MS).toArray();
-    const by = new Map<string, { id: string; steps: WorkKind[]; space: string | null; skip: boolean }>();
-    for (const r of rows) {
-      const m = /^run:(\d+):/.exec(String(r.key));
-      if (!m || !(WORK_KINDS as readonly unknown[]).includes(r.kind)) throw new Error("bad row");
-      const id = String(r.task) + "|" + String(r.agent) + "|" + m[1];
-      let run = by.get(id);
-      if (!run) by.set(id, (run = { id, steps: [], space: null, skip: false }));
-      run.steps.push(r.kind as WorkKind);
-      if (Number(r.private) !== 0) {
-        const sp: unknown = JSON.parse(String(r.spaces));
-        if (!Array.isArray(sp) || sp.some((x) => typeof x !== "string")) throw new Error("privacy is unknown");
-        if (sp.length === 1) run.space = sp[0] as string; else run.skip = true;
+    const out: RunShapes["runs"] = [];
+    if (hasTable(sql, "work_log")) {
+      const rows = sql.exec("SELECT task, agent, key, kind, private, spaces FROM work_log WHERE time >= ? AND key LIKE 'run:%' ORDER BY task, agent, time ASC, seq ASC", now - KEEP_MS).toArray();
+      const by = new Map<string, { steps: WorkKind[]; space: string | null; skip: boolean }>();
+      for (const r of rows) {
+        const m = /^run:(\d+):/.exec(String(r.key));
+        if (!m || !(WORK_KINDS as readonly unknown[]).includes(r.kind)) throw new Error("bad row");
+        const id = String(r.task) + "|" + String(r.agent) + "|" + m[1];
+        let run = by.get(id);
+        if (!run) by.set(id, (run = { steps: [], space: null, skip: false }));
+        run.steps.push(r.kind as WorkKind);
+        if (Number(r.private) !== 0) {
+          const sp: unknown = JSON.parse(String(r.spaces));
+          if (!Array.isArray(sp) || sp.some((x) => typeof x !== "string")) throw new Error("privacy is unknown");
+          if (sp.length === 1) run.space = sp[0] as string; else run.skip = true;
+        }
+      }
+      // These rows come from before names were kept, or from a person's ask: no name, and none is guessed.
+      for (const r of by.values()) if (!r.skip) out.push({ id: "", steps: r.steps, space: r.space, routine: null, tools: null });
+    }
+    if (hasTable(sql, "routine_runs")) {
+      for (const r of sql.exec("SELECT routine, started, steps, tools, space FROM routine_runs WHERE started >= ? ORDER BY started ASC, seq ASC", now - KEEP_MS).toArray()) {
+        const steps: unknown = JSON.parse(String(r.steps));
+        const tools: unknown = r.tools === null || r.tools === undefined ? null : JSON.parse(String(r.tools));
+        if (!Array.isArray(steps) || !steps.every((k) => (WORK_KINDS as readonly unknown[]).includes(k))) throw new Error("bad row");
+        if (tools !== null && (!Array.isArray(tools) || tools.some((t) => typeof t !== "string"))) throw new Error("bad row");
+        if (r.routine !== null && !isRoutine(r.routine)) throw new Error("bad row");
+        out.push({ id: "", steps: steps as WorkKind[], space: typeof r.space === "string" && r.space ? r.space : null, routine: (r.routine as string | null) ?? null, tools: tools as string[] | null });
       }
     }
-    const runs = [...by.values()].filter((r) => !r.skip).map((r, i) => ({ id: "run-" + (i + 1), steps: r.steps, space: r.space }));
+    const runs = out.map((r, i) => ({ ...r, id: "run-" + (i + 1) }));
     return { status: runs.length ? "ok" : "nothing found", runs };
   } catch { return { status: "could not read", runs: [] }; }
 }

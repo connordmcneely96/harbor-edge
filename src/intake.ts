@@ -145,7 +145,7 @@ import { silenceLine, silenceWatch } from "./silence";
 import { tideReport, type Fact, type TideReport } from "./tide";
 import { readTeam, recordLine, recordNight, type RecordIO } from "./room-record";
 import { ensureHealth, KEEP_MS as HEALTH_KEEP_MS, lookDue, ROLLBACK_PATH, ROWS_MAX, verdict, type Hit } from "./health";
-import { logFor, noteOf, readRunShapes, recordPullFiles, recordRun } from "./work-log";
+import { logFor, noteOf, readRunShapes, recordPullFiles, recordRoutineRun, recordRun, type Routine } from "./work-log";
 import { candidatesText, findCandidates } from "./script-candidates";
 import { pullReceiptText, receiptDue } from "./receipt";
 import { crewOf, heldBy, newestRuns, pullFor, runOf, sayComment, sayProblem, type GhComment, type GhIssue, type Run } from "./live";
@@ -717,15 +717,17 @@ export class IntakeBrain extends DurableObject<Env> {
     const paused = await this.paused();
     if (paused) return `Harbor is paused (by ${paused.by}), so intake won't run. Say resume first.`;
     if (spaceId && rootId) await this.ctx.storage.put("runReply", { spaceId, rootId });
-    await this.schedule("daily");
+    await this.schedule("daily", "person");
     const inbox = this.env.INBOX_SPACE || "inbox";
     return `▶️ Intake run started by ${who}: reading #${inbox} and connected sources now. I'll post what it found right here when it finishes, usually within a minute. New cards go to #${this.env.DIGEST_SPACE || "team"}.`;
   }
 
-  async schedule(job: "daily" | "weekly" = "daily"): Promise<void> {
+  /** `by`: "routine" (the default, the cron) or "person" (someone asked). A run a person asked for is never a named routine (runway 171, part 3). */
+  async schedule(job: "daily" | "weekly" = "daily", by: "routine" | "person" = "routine"): Promise<void> {
     const jobs = new Set((await this.ctx.storage.get<string[]>("jobs")) ?? []);
     jobs.add(job);
     await this.ctx.storage.put("jobs", [...jobs]);
+    if (by === "person") await this.ctx.storage.put("jobsAsked", [...new Set([...((await this.ctx.storage.get<string[]>("jobsAsked")) ?? []), job])]);
     await this.ctx.storage.setAlarm(Date.now() + 1_000);
   }
 
@@ -734,6 +736,9 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.drainInbox().catch((err) => console.error(JSON.stringify({ msg: "inbox drain failed", error: String(err).slice(0, 200) })));
     const queued = (await this.ctx.storage.get<string[]>("jobs")) ?? ["daily"];
     await this.ctx.storage.put("jobs", []);
+    // Two events at once make one run: when a person asked for it, it is not a routine's run.
+    const asked = new Set((await this.ctx.storage.get<string[]>("jobsAsked")) ?? []);
+    await this.ctx.storage.put("jobsAsked", []);
     // 640B: a hub recheck runs on its own and never starts an intake run.
     if (queued.includes("hub")) await this.hubSweep().catch((err) => console.error(JSON.stringify({ msg: "hub sweep failed", error: String(err).slice(0, 200) })));
     if (queued.includes("room")) await this.roomCopy().catch((err) => this.roomFailed(err));
@@ -753,6 +758,7 @@ export class IntakeBrain extends DurableObject<Env> {
     for (const job of jobs) {
       const started = Date.now();
       const log: string[] = [];
+      let finished = true;
       try {
         await this.checkApprovals(log);
         await this.syncBuilds(log, true).catch((err) => log.push(`build sync failed: ${String(err).slice(0, 120)}`));
@@ -764,9 +770,11 @@ export class IntakeBrain extends DurableObject<Env> {
         // 640T: after intake or the weekly proposal, hand a free slot to the next ready sprint.
         await this.autopilotSweep(log).catch((err) => log.push(`autopilot failed: ${String(err).slice(0, 120)}`));
       } catch (err) {
+        finished = false;
         log.push(`${job} failed: ${String(err)}`);
         console.error(JSON.stringify({ msg: `intake ${job} failed`, error: String(err) }));
       }
+      this.routineRan(asked.has(job) ? null : job === "weekly" ? "weekly-posts" : "daily-intake", started, finished); // runway 171, part 3
       // 630T: a job that failed, or ran with errors, buzzes the phone once.
       const errors = log.filter((l) => /\bfailed\b/i.test(l) && !/^approvals?:/i.test(l));
       if (errors.length) await this.alert({ level: "high", title: `Harbor ${job} job had ${errors.length} error(s)`, body: errors.slice(0, 4).map((l) => `- ${l.slice(0, 200)}`).join("\n") });
@@ -906,7 +914,7 @@ export class IntakeBrain extends DurableObject<Env> {
       // ?url=… is a dry check of link normalization: it answers and does not start a run.
       const link = url.searchParams.get("url");
       if (link !== null) return Response.json({ url: link, normalized_url: normalizeUrl(link) });
-      await this.schedule("daily");
+      await this.schedule("daily", "person");
       return page("Intake started", "<p>It's running. The digest shows up in Rowboat in a few minutes.</p>");
     }
     if (url.pathname === "/_intake/notebook" && request.method === "POST") {
@@ -916,7 +924,7 @@ export class IntakeBrain extends DurableObject<Env> {
       return Response.json({ ok: true });
     }
     if (url.pathname === "/_intake/sprint") {
-      await this.schedule("weekly");
+      await this.schedule("weekly", "person");
       return page("Sprint proposal started", "<p>The proposal for the current MVP session shows up in Rowboat in a few minutes.</p>");
     }
     if (url.pathname === "/_intake/autopilot") {
@@ -4327,13 +4335,17 @@ export class IntakeBrain extends DurableObject<Env> {
     } }).catch((err) => console.error(JSON.stringify({ msg: "resend round failed", error: String(err).slice(0, 120) })));
     await noticeTick(r, now, async (text) => void (await this.alert({ level: "high", title: "Harbor could not send some things", body: text, url: this.webUrl() }, { isNotice: true }))).catch((err) => console.error(JSON.stringify({ msg: "resend notice failed", error: String(err).slice(0, 120) })));
   }
+  /** Runway 171, part 3: keep which routine a run was, from the fixed list (null: a person asked, so no name). Tools are not known here: not on record. Never throws. */
+  private routineRan(routine: Routine | null, startedAt: number, finished: boolean): void {
+    try { recordRoutineRun(this.ctx.storage.sql, { routine, startedAt, steps: finished ? ["command", "result"] : ["command"], tools: null }, Date.now()); } catch { /* the record never stops the job */ }
+  }
   /** `@LLD Agent could be scripts` (runway 171). Reads the work log's kinds and order of steps; writes nothing, turns nothing off. */
   scriptCandidates(spaceId = "", now = Date.now()): string {
     try {
       const shapes = readRunShapes(this.ctx.storage.sql, now);
       if (shapes.status === "could not read") return candidatesText(null);
-      // The log keeps no routine name for a run and no tool list, so no run can be placed in a routine: never guessed from a title.
-      return candidatesText(findCandidates(shapes.runs.map((r) => ({ id: r.id, steps: r.steps, space: r.space })), { reader: { space: spaceId || null } }));
+      // A run has a routine name only when Harbor kept one from its fixed list; an old row or a person's ask has none, and none is guessed from a title.
+      return candidatesText(findCandidates(shapes.runs.map((r) => ({ id: r.id, routine: r.routine, steps: r.steps, tools: r.tools, space: r.space })), { reader: { space: spaceId || null } }));
     } catch { return candidatesText(null); }
   }
   /** `@LLD Agent set aside` / `try again <id>` / `drop <id>`. Only a person changes anything. */
@@ -4546,8 +4558,14 @@ export class IntakeBrain extends DurableObject<Env> {
   async watch(): Promise<void> {
     await this.silenceCheck().catch(() => {}); // runway 185: it never stops the rest of the watch
     await this.complaintsWeekly().catch((err) => console.error(JSON.stringify({ msg: "complaints weekly failed", error: String(err).slice(0, 200) }))); // runway 79: never stops the watch
+    const nightAt = Date.now();
     await recordNight(this.roomRecordIO(), Date.now()).catch(() => {}); // runway 68: the nightly copy; never throws, never stops the watch
+    try { // runway 171, part 3: a copy that ran just now (its record carries this start time) is one run of "nightly-record"; "did not run" is not a run
+      const last = await this.ctx.storage.get<{ at?: string; status?: string }>("roomrec:last");
+      if (last?.at && Date.parse(last.at) >= nightAt) this.routineRan("nightly-record", Date.parse(last.at), last.status !== "failed");
+    } catch { /* never stops the watch */ }
     if (!this.env.INTAKE_GH_TOKEN || (await this.paused())) return;
+    const watchAt = Date.now();
     for (const u of unsettled(this.ctx.storage.sql).filter((x) => !x.told)) { // 39: said once, by a person settled
       this.ctx.storage.sql.exec("UPDATE effects SET told = 1 WHERE key = ?", u.key);
       await this.alert({ level: "high", title: "Harbor lost an answer from GitHub", body: `It can't tell whether the ${u.kind} on ${u.target} was made. It won't make a second one before it has looked. Approve the card again to have it look now.`, url: `https://github.com/${u.target}/issues` }).catch(() => []);
@@ -4567,6 +4585,7 @@ export class IntakeBrain extends DurableObject<Env> {
       if (!last?.outcome.startsWith("failed")) await this.alert({ level: "high", title: "Night watch failed", body: "Harbor could not start the sprint dispatcher. Ask @LLD Agent status for the reason.", url: `https://github.com/${repo}/actions/workflows/dispatch.yml` }).catch(() => []);
     }
     await this.ctx.storage.put("watch:last", { at: new Date().toISOString(), outcome });
+    this.routineRan("night-check", watchAt, !outcome.startsWith("failed"));
   }
   private nightBusy: Promise<unknown> = Promise.resolve();
   /** One at a time: a tick and a person's "off" never work on the record together. */
@@ -6875,7 +6894,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
         const v = ok.results.get(id);
         if (!v?.counts) { if (v) await this.tellOnce(spaceId, root, `hold:${hp.holdId}:${id}:${answerId}`, notCounted(v)); continue; }
         const d = decideByVote(this.ctx.storage.sql, hp.holdId, answerId, { id, name: await this.nameOf(id), agent: agents.has(id) }, this.holdAdmins());
-        if (d.changed && answerId === 1) await this.schedule("daily");
+        if (d.changed && answerId === 1) await this.schedule("daily", "person");
         if (d.changed || d.refused) await this.say(spaceId, message.threadRoot ?? messageId, d.message);
       }
     } catch { /* nothing is released on an error */ }
