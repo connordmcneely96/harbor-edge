@@ -1,6 +1,6 @@
 ---
 name: mcp-allowlist
-description: Harbor MCP allowlist (632E). Use when listing or calling MCP tools for agents — only MCP_SERVERS entries, https only, read-only tools, no secrets in config or chat.
+description: Harbor MCP allowlist (632E). Use when listing or calling MCP tools for agents — only MCP_SERVERS entries, https only, read-only tools, no secrets in config or chat. Do not use it for adding a server: a person does that.
 ---
 
 # MCP allowlist
