@@ -166,7 +166,7 @@ import { noteOnPull, pointsFromIssue, scoreOf, sealOnApproval } from "./rubric";
 import { spaceStep, type SpaceReply, type SpaceRequest } from "./space-context";
 import { runQuiz, sundayPost, type QuizOp } from "./knowledge-quiz";
 import { countCall, callsSince, emptyUsed, freeModelsText, freePool, freeWeekLine, limitReached, record as recordFree } from "./free-pool";
-import { MARK as LOOK_MARK, chooseModel, commentFor as lookComment, look as secondLook, mayLook, takeSlot, type LookCommand, type Outcome as LookOutcome } from "./second-look"; // runway 42
+import { MARK as LOOK_MARK, chooseModel, commentFor as lookComment, look as secondLook, lookPool as lookPoolOf, mayLook, takeSlot, type LookCommand, type Outcome as LookOutcome } from "./second-look"; // runway 42
 import { answerComplaints, runWeekly, type ComplaintsRequest, type WeeklyIO } from "./complaint-read";
 import { readWaiting, ringOnce, waitingReply, type WaitRead } from "./ticket-graph";
 import { blastRadius, countsAsYes, replay, type PersonRecord, type ReplayEvent, type YesVerdict } from "./self-approval";
@@ -4791,6 +4791,7 @@ export class IntakeBrain extends DurableObject<Env> {
           if (out.state === "limit") { const lr = limitReached(spent, pickd.provider, Date.now(), pool); if (lr.ok) await this.ctx.storage.put("secondlook:used", lr.used); }
         }
       }
+      if (out.state === "no model" && !id) { await this.ctx.storage.put(at, { head, retry: Date.now() + 3_600_000 }); return; } // nothing to say yet: no comment that only says so
       const body = lookComment(out, head);
       if (!id) { // look before sending: a restart between the post and the save must not leave a second comment
         const me = String(((await this.gh("GET", "/user")) as { login?: string } | null)?.login ?? "").toLowerCase();
@@ -4812,11 +4813,11 @@ export class IntakeBrain extends DurableObject<Env> {
     } finally { this.looking.delete(at); }
   }
   private looking = new Set<string>();
-  private lookPool = freePool; // a test puts its own pool here
+  private lookPool = lookPoolOf; // a test puts its own pool here
   /** `second look`, `second look on`, `second look off`. Switching: only people on MERGE_MEMBERS. Seeing: anyone. */
   async lookSay(cmd: LookCommand, memberId: string): Promise<{ status: number; ok: boolean; text: string }> {
     const off = (await this.ctx.storage.get("secondlook:off")) === true;
-    if (cmd.kind === "show") return { status: 200, ok: true, text: `Second look is ${off ? "off" : "on"}. One free model comments once on each public pull request, at most 40 a day. It approves nothing and blocks nothing.` };
+    if (cmd.kind === "show") return { status: 200, ok: true, text: `Second look is ${off ? "off" : "on"}. One open model on Cloudflare comments once on each public pull request, at most 40 a day. It approves nothing and blocks nothing.` };
     try { if (!memberId || (await this.agentIds()).has(memberId) || !mayMerge(this.env.MERGE_MEMBERS, memberId)) return { status: 403, ok: false, text: "Only the people named in Harbor's settings can switch the second look." }; } catch { return { status: 502, ok: false, text: "I can't tell who asked. Please try again." }; }
     await this.ctx.storage.put("secondlook:off", cmd.kind === "off");
     return { status: 200, ok: true, text: cmd.kind === "off" ? "Second look is off. No new comments; the ones already there stay." : "Second look is on." };

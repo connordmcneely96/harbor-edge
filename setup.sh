@@ -11114,7 +11114,7 @@ import { noteOnPull, pointsFromIssue, scoreOf, sealOnApproval } from "./rubric";
 import { spaceStep, type SpaceReply, type SpaceRequest } from "./space-context";
 import { runQuiz, sundayPost, type QuizOp } from "./knowledge-quiz";
 import { countCall, callsSince, emptyUsed, freeModelsText, freePool, freeWeekLine, limitReached, record as recordFree } from "./free-pool";
-import { MARK as LOOK_MARK, chooseModel, commentFor as lookComment, look as secondLook, mayLook, takeSlot, type LookCommand, type Outcome as LookOutcome } from "./second-look"; // runway 42
+import { MARK as LOOK_MARK, chooseModel, commentFor as lookComment, look as secondLook, lookPool as lookPoolOf, mayLook, takeSlot, type LookCommand, type Outcome as LookOutcome } from "./second-look"; // runway 42
 import { answerComplaints, runWeekly, type ComplaintsRequest, type WeeklyIO } from "./complaint-read";
 import { readWaiting, ringOnce, waitingReply, type WaitRead } from "./ticket-graph";
 import { blastRadius, countsAsYes, replay, type PersonRecord, type ReplayEvent, type YesVerdict } from "./self-approval";
@@ -15739,6 +15739,7 @@ export class IntakeBrain extends DurableObject<Env> {
           if (out.state === "limit") { const lr = limitReached(spent, pickd.provider, Date.now(), pool); if (lr.ok) await this.ctx.storage.put("secondlook:used", lr.used); }
         }
       }
+      if (out.state === "no model" && !id) { await this.ctx.storage.put(at, { head, retry: Date.now() + 3_600_000 }); return; } // nothing to say yet: no comment that only says so
       const body = lookComment(out, head);
       if (!id) { // look before sending: a restart between the post and the save must not leave a second comment
         const me = String(((await this.gh("GET", "/user")) as { login?: string } | null)?.login ?? "").toLowerCase();
@@ -15760,11 +15761,11 @@ export class IntakeBrain extends DurableObject<Env> {
     } finally { this.looking.delete(at); }
   }
   private looking = new Set<string>();
-  private lookPool = freePool; // a test puts its own pool here
+  private lookPool = lookPoolOf; // a test puts its own pool here
   /** `second look`, `second look on`, `second look off`. Switching: only people on MERGE_MEMBERS. Seeing: anyone. */
   async lookSay(cmd: LookCommand, memberId: string): Promise<{ status: number; ok: boolean; text: string }> {
     const off = (await this.ctx.storage.get("secondlook:off")) === true;
-    if (cmd.kind === "show") return { status: 200, ok: true, text: `Second look is ${off ? "off" : "on"}. One free model comments once on each public pull request, at most 40 a day. It approves nothing and blocks nothing.` };
+    if (cmd.kind === "show") return { status: 200, ok: true, text: `Second look is ${off ? "off" : "on"}. One open model on Cloudflare comments once on each public pull request, at most 40 a day. It approves nothing and blocks nothing.` };
     try { if (!memberId || (await this.agentIds()).has(memberId) || !mayMerge(this.env.MERGE_MEMBERS, memberId)) return { status: 403, ok: false, text: "Only the people named in Harbor's settings can switch the second look." }; } catch { return { status: 502, ok: false, text: "I can't tell who asked. Please try again." }; }
     await this.ctx.storage.put("secondlook:off", cmd.kind === "off");
     return { status: 200, ok: true, text: cmd.kind === "off" ? "Second look is off. No new comments; the ones already there stay." : "Second look is on." };
@@ -32861,7 +32862,8 @@ cat > src/second-look.ts <<'HARBOR_EOF'
 // Different answers, never turned into one another: "could not read" (state failed / empty), "not on record" (no model,
 // order not given), "nothing found" (state nothing). Each state has its own words in the comment.
 
-import { dayKey, emptyUsed, pick, type Pool } from "./free-pool";
+import { dayKey, emptyUsed, makePool, pick, type Pool } from "./free-pool";
+import { PRICES, QWEN } from "./models";
 
 export const MARK = "<!-- harbor-second-look -->";
 export const DAILY_MAX = 40;
@@ -33034,6 +33036,13 @@ export function readVerdict(text: unknown): { real: boolean; matters: boolean } 
 
 // ---- the free model -----------------------------------------------------------
 
+/** Our own daily cap for these looks. Cloudflare gives 10,000 neurons a day at no charge, about $0.11 at its list price of $0.011 per 1,000. */
+export const TOKENS_PER_DAY = 600_000;
+/** The most a day of looks could cost if the rest of Harbor had used the free allowance up: one part in ten is the answer. */
+export const worstDayUsd = (): number => { const [i, o] = PRICES[QWEN]!; return (TOKENS_PER_DAY * (0.9 * i + 0.1 * o)) / 1_000_000; };
+/** The open model Harbor already runs on Cloudflare. The numbers are our cap, not a maker's promise, so they don't grow old: read as of now. */
+export const lookPool = (): Pool => makePool([{ model: QWEN, provider: "Cloudflare Workers AI", requestsPerDay: DAILY_MAX * (MAX_FINDINGS + 1), tokensPerDay: TOKENS_PER_DAY, trainsOnPrompts: false, source: "https://developers.cloudflare.com/workers-ai/platform/pricing/", readAt: Date.now(), timeZone: "UTC" }]);
+
 /** One model from the free pool for a public job, or why none. Pool and record are passed in. */
 export function chooseModel(pool: Pool, used: unknown, now: number): { model: string; provider: string } | { model: null; why: string } {
   const p = pick(pool, { text: "public", tokens: TOKENS_GUESS }, used ?? emptyUsed(), now);
@@ -33091,7 +33100,7 @@ export async function look(inp: LookInput): Promise<Outcome> {
 
 /** The one comment. Its first line is fixed. The mark is the last line, so the first line stays the first. */
 export function commentFor(o: Outcome, head?: string): string {
-  const first = `Second look by ${o.model ? plain(o.model, 80) : "no model"}, free. It can be wrong. It approves nothing.`;
+  const first = `Second look by ${o.model ? plain(o.model, 80) : "no model"}. It can be wrong. It approves nothing.`;
   const body: string[] = [];
   const drops = Object.entries(o.dropped).map(([k, n]) => `${n} ${plain(k, 60)}`);
   switch (o.state) {
@@ -42131,7 +42140,7 @@ export type Task = "intake.read" | "intake.score" | "sprint.plan" | "spec.write"
 export type Agent = "intake" | "sprint" | "spec" | "lld";
 export type Route = { provider: "workers-ai" | "gemini"; model: string; tier: 0 | 1 | 2; data: "public" | "private"; agent: Agent; task: Task };
 
-const QWEN = "@cf/qwen/qwen3-30b-a3b-fp8";
+export const QWEN = "@cf/qwen/qwen3-30b-a3b-fp8";
 const GEMMA = "@cf/google/gemma-4-26b-a4b-it";
 const GEMINI = "gemini-3.8-flash";
 

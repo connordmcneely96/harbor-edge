@@ -6,7 +6,8 @@
 // Different answers, never turned into one another: "could not read" (state failed / empty), "not on record" (no model,
 // order not given), "nothing found" (state nothing). Each state has its own words in the comment.
 
-import { dayKey, emptyUsed, pick, type Pool } from "./free-pool";
+import { dayKey, emptyUsed, makePool, pick, type Pool } from "./free-pool";
+import { PRICES, QWEN } from "./models";
 
 export const MARK = "<!-- harbor-second-look -->";
 export const DAILY_MAX = 40;
@@ -179,6 +180,13 @@ export function readVerdict(text: unknown): { real: boolean; matters: boolean } 
 
 // ---- the free model -----------------------------------------------------------
 
+/** Our own daily cap for these looks. Cloudflare gives 10,000 neurons a day at no charge, about $0.11 at its list price of $0.011 per 1,000. */
+export const TOKENS_PER_DAY = 600_000;
+/** The most a day of looks could cost if the rest of Harbor had used the free allowance up: one part in ten is the answer. */
+export const worstDayUsd = (): number => { const [i, o] = PRICES[QWEN]!; return (TOKENS_PER_DAY * (0.9 * i + 0.1 * o)) / 1_000_000; };
+/** The open model Harbor already runs on Cloudflare. The numbers are our cap, not a maker's promise, so they don't grow old: read as of now. */
+export const lookPool = (): Pool => makePool([{ model: QWEN, provider: "Cloudflare Workers AI", requestsPerDay: DAILY_MAX * (MAX_FINDINGS + 1), tokensPerDay: TOKENS_PER_DAY, trainsOnPrompts: false, source: "https://developers.cloudflare.com/workers-ai/platform/pricing/", readAt: Date.now(), timeZone: "UTC" }]);
+
 /** One model from the free pool for a public job, or why none. Pool and record are passed in. */
 export function chooseModel(pool: Pool, used: unknown, now: number): { model: string; provider: string } | { model: null; why: string } {
   const p = pick(pool, { text: "public", tokens: TOKENS_GUESS }, used ?? emptyUsed(), now);
@@ -236,7 +244,7 @@ export async function look(inp: LookInput): Promise<Outcome> {
 
 /** The one comment. Its first line is fixed. The mark is the last line, so the first line stays the first. */
 export function commentFor(o: Outcome, head?: string): string {
-  const first = `Second look by ${o.model ? plain(o.model, 80) : "no model"}, free. It can be wrong. It approves nothing.`;
+  const first = `Second look by ${o.model ? plain(o.model, 80) : "no model"}. It can be wrong. It approves nothing.`;
   const body: string[] = [];
   const drops = Object.entries(o.dropped).map(([k, n]) => `${n} ${plain(k, 60)}`);
   switch (o.state) {

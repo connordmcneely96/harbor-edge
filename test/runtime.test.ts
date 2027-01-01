@@ -934,6 +934,6 @@ export default { async test() {
   const answers = [JSON.stringify([finding]), JSON.stringify({ real: true, matters: true })];
   const o = await look({ order: { text: "goal", read: true }, files, model: "m", io: { ask: async () => ({ text: answers.shift() }) } });
   assert.equal(o.state, "found"); assert.equal(o.findings.length, 2);
-  assert.equal(commentFor(o).split("\\n")[0], "Second look by m, free. It can be wrong. It approves nothing.");
+  assert.equal(commentFor(o).split("\\n")[0], "Second look by m. It can be wrong. It approves nothing.");
   assert.equal(takeSlot({ day: "2027-01-01", n: 40 }, Date.UTC(2027, 0, 1, 12)).ok, false);
 } };`));

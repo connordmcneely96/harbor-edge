@@ -13,7 +13,7 @@ const ORDER = { text: "Goal: read the first name.", read: true };
 const finding = { file: "src/a.ts", line: 2, wrong: "items can be empty, so items[0] is undefined and this throws", steps: "Call it with an empty list.", changed: "b now reads a name", same: "a and d are untouched" };
 const yes = JSON.stringify({ real: true, matters: true });
 const io = (answers: string[]) => { const asked: string[] = []; return { asked, io: { ask: async (p: string) => { asked.push(p); const a = answers.shift(); if (a === undefined) throw new Error("no more answers"); return { text: a, tokens: 10 }; } } }; };
-const FIRST = "Second look by m, free. It can be wrong. It approves nothing.";
+const FIRST = "Second look by m. It can be wrong. It approves nothing.";
 
 test("the command: show, on, off; other words are not ours", () => {
   assert.deepEqual(lookCommand("second look"), { kind: "show" }); assert.deepEqual(lookCommand("Second Look OFF."), { kind: "off" }); assert.deepEqual(lookCommand(" second  look on "), { kind: "on" });
@@ -101,7 +101,7 @@ test("every way it can not run says which, in the same comment, and is not 'noth
     ["failed", await look({ order: ORDER, files: null, model: "m", io: boom("x") })],
   ];
   for (const [state, o] of cases) { assert.equal(o.state, state); assert.equal(o.findings.length, 0); const c = commentFor(o); assert.doesNotMatch(c, /It found nothing/); assert.match(c, /That is not an approval\./); assert.equal(c.split("\n")[0]!.startsWith("Second look by "), true); }
-  assert.match(commentFor(cases[5]![1]), /Over the limit/); assert.match(commentFor(cases[4]![1]), /No model/); assert.match(commentFor(cases[4]![1]), /^Second look by no model, free/);
+  assert.match(commentFor(cases[5]![1]), /Over the limit/); assert.match(commentFor(cases[4]![1]), /No model/); assert.match(commentFor(cases[4]![1]), /^Second look by no model\./);
 });
 test("a name with odd characters can't break out of the comment", () => {
   assert.equal(plain("a`b|c<d>\n@bob](x)"), "a'bcd @ bob] (x)");
@@ -179,8 +179,18 @@ test("in Harbor: a restart in the middle finds its own comment and edits it", as
   await b.lookPull("o/r", PR, "a", null);
   assert.equal(g.comments.length, 2); assert.match(g.comments[0]!.body, /^Second look by /); assert.match(g.comments[1]!.body, /^fake/); assert.ok(kv.get("secondlook:o/r#5"));
 });
-test("in Harbor: the free pool as shipped has no pickable model, so the comment says no model and never made-up findings", async () => {
+test("in Harbor: with no model there is no comment at all; the pool Harbor ships does pick one (review)", async () => {
   const { b, calls } = brain(answerer), g = gitHub(b, { private: false }); b.lookPool = freePool;
   await b.lookPull("o/r", PR, "a", null);
-  assert.equal(calls.length, 0); assert.match(g.comments[0]!.body, /No model, not looked at/); assert.match(g.comments[0]!.body, /^Second look by no model, free\./);
+  assert.equal(calls.length, 0); assert.deepEqual(g.writes, []);
+  const two = brain(answerer), h = gitHub(two.b, { private: false }); two.b.lookPool = (await import("../src/second-look.ts")).lookPool;
+  await two.b.lookPull("o/r", PR, "a", null);
+  assert.equal(two.calls.length, 2); assert.match(h.comments[0]!.body, /^Second look by @? ?cf\/qwen/);
+});
+
+test("a model is really picked, and a full day of looks stays inside the free allowance (review)", async () => {
+  const { lookPool, worstDayUsd, chooseModel: choose } = await import("../src/second-look.ts");
+  const c = choose(lookPool(), undefined, Date.now());
+  assert.match(String(c.model), /^@cf\//);
+  assert.ok(worstDayUsd() < 0.11, String(worstDayUsd()));
 });
