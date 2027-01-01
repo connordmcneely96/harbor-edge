@@ -388,22 +388,40 @@ export function compareFolders(beforeDir, afterDir, outDir, tolerance = CHANNEL_
   return summary;
 }
 
+const SAYS = { changed: "Looks different", new: "New screen", removed: "Screen is gone", "could not compare": "Could not compare" };
+/** The page a person reads on the run's Summary. "small" is usually a clock or a made-up time that moved on. */
+export function comparePage(s) {
+  if (!s) return "### Before and after\n\nCould not compare, so nobody knows yet whether a screen looks different.\n";
+  const big = s.changes.filter((c) => !c.small), small = s.changes.filter((c) => c.small);
+  const lines = ["### Before and after", ""];
+  if (!s.totalChanged) return [...lines, "Every picture looks the same as before this change.", ""].join("\n");
+  if (big.length) {
+    lines.push("| Screen | What | How much of it |", "|---|---|---|");
+    for (const c of big) lines.push(`| ${c.screen} | ${SAYS[c.status] ?? c.status} | ${c.status === "changed" ? `${Math.max(0.1, c.share * 100).toFixed(1)}%` : "-"} |`);
+  } else lines.push("No screen looks clearly different.");
+  if (small.length) lines.push("", `Tiny differences, often only a clock: ${small.map((c) => c.screen).join(", ")}.`);
+  if (s.leftOut) lines.push("", `${s.leftOutText} changed and have no picture side by side.`);
+  lines.push("", "The pictures are in the download named look, folder compare: before on the left, after on the right. A difference is not a fault. Look, then decide.", "");
+  return lines.join("\n");
+}
+
 function parseArgs(argv) {
   const positional = [];
-  let out = null;
+  let out = null, page = null;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--out") out = argv[++i] ?? null;
+    else if (a === "--page") page = argv[++i] ?? null;
     else positional.push(a);
   }
-  return { before: positional[0] ?? null, after: positional[1] ?? null, out };
+  return { before: positional[0] ?? null, after: positional[1] ?? null, out, page };
 }
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
 if (isMain) {
   const args = parseArgs(process.argv.slice(2));
   if (!args.before || !args.after || !args.out) {
-    process.stderr.write("Usage: node scripts/look-compare.mjs <before folder> <after folder> --out <folder>\n");
+    process.stderr.write("Usage: node scripts/look-compare.mjs <before folder> <after folder> --out <folder> [--page <file>]\n");
     process.exit(1);
   }
   let summary;
@@ -411,8 +429,10 @@ if (isMain) {
     summary = compareFolders(resolve(args.before), resolve(args.after), resolve(args.out));
   } catch (err) {
     process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+    if (args.page) writeAtomic(resolve(args.page), comparePage(null));
     process.exit(2);
   }
+  if (args.page) writeAtomic(resolve(args.page), comparePage(summary));
   if (summary.leftOut > 0) {
     process.stdout.write(`Wrote ${summary.changes.length} change(s) (${summary.leftOutText}).\n`);
   } else {
