@@ -336,7 +336,7 @@ export function explainCheck(result, dirs = DEFAULT_DIRS) {
   const need = [...result.changedSkills.map((s) => s.name), ...result.newSkills.map((s) => s.name), ...(result.notApproved ?? [])];
   const dirFlags = dirs.map((d) => `--dir ${d}`).join(" ");
   lines.push(need.length
-    ? `To approve: a person reads each file above, then runs: node scripts/skill-pins.mjs --write ${dirFlags} ${need.map((n) => `--approve ${n}=<their name>`).join(" ")}`
+    ? `To approve: a person reads each file above, then runs: node scripts/skill-pins.mjs --write ${dirFlags} ${need.map((n) => `--approve ${n}=<their name>`).join(" ")} && npm run registry`
     : `To accept the removal: a person runs: node scripts/skill-pins.mjs --write ${dirFlags}`);
   return lines.join("\n");
 }

@@ -9,7 +9,7 @@
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { NOT_APPROVED_FOR_VERSION, fingerprintOf } from "./skill-pins.mjs";
+import { NOT_APPROVED_FOR_VERSION, NOT_ON_RECORD, fingerprintOf } from "./skill-pins.mjs";
 
 export const REGISTRY_VERSION = "skills-registry-v1";
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -66,6 +66,7 @@ export function buildRegistry() {
     if (pin?.fingerprint && pin.approvedBy !== NOT_APPROVED_FOR_VERSION) {
       entry.checkedFingerprint = pin.fingerprint;
       if (typeof pin.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(pin.date)) entry.checkedOn = pin.date;
+      if (pin.approvedBy && pin.approvedBy !== NOT_ON_RECORD) entry.checkedBy = pin.approvedBy; // absent: saved, but no person looked
     }
     skills.push(entry);
   };
@@ -104,6 +105,8 @@ export type SkillEntry = {
   checkedFingerprint?: string;
   /** Date (YYYY-MM-DD) the saved fingerprint was approved; absent when not on record. */
   checkedOn?: string;
+  /** Who approved it; absent when the list was saved and no person is on record. */
+  checkedBy?: string;
 };
 
 export const SKILLS_VERSION = ${JSON.stringify(reg.version)};

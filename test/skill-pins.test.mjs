@@ -145,7 +145,7 @@ test("the real skill folders match skills-pins.json (a changed, added or removed
   assert.equal(saved.skills.length, Object.keys(reg).length, "every registry skill has a pin");
   for (const p of saved.skills) {
     assert.equal(p.licence, reg[p.name].license || "not on record", p.name);
-    assert.equal(p.approvedBy, "not on record", `${p.name}: no person is on record, so none may be written`);
+    assert.ok(typeof p.approvedBy === "string" && p.approvedBy.trim(), `${p.name}: says who approved it, or "not on record"`); // a person's approval must not turn this red
   }
 });
 

@@ -97,10 +97,13 @@ describe("check words and version age (runway 178, part 2)", () => {
   const base = { id: "x", name: "x", kind: "harbor", path: "skills/x/SKILL.md", description: "d", onRequestOnly: false } as const;
   const day = (d: string) => new Date(`${d}T12:00:00Z`);
 
-  test("every real skill says same as checked, and the list and one skill show it", () => {
+  test("every real skill matches its saved copy, and nobody is named who is not on record", () => {
     assert.ok(SKILLS.every((s) => s.fingerprint && s.checkedFingerprint === s.fingerprint), "run `npm run registry` after re-pinning");
-    assert.match(renderSkills([]), /\*\*Check:\*\* 39 same as checked|\*\*Check:\*\* \d+ same as checked/);
-    assert.match(renderSkill("tdd"), /Check: same as checked/);
+    const none = SKILLS.filter((x) => !x.checkedBy).length;
+    if (none) assert.match(renderSkills([]), new RegExp(`${none} same as the saved copy with no person on record`));
+    const tdd = findSkill("tdd")!;
+    assert.match(renderSkill("tdd", undefined, [{ ...tdd, checkedBy: undefined }]), /Check: same as the saved copy · no person is on record/);
+    assert.match(renderSkill("tdd", undefined, [{ ...tdd, checkedBy: "Connor", checkedOn: "2026-12-01" }]), /Check: same as checked .*by Connor/);
   });
 
   test("changed, never checked and could not compare keep the words of skill-card", () => {

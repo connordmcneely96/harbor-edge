@@ -43044,6 +43044,8 @@ export type SkillEntry = {
   checkedFingerprint?: string;
   /** Date (YYYY-MM-DD) the saved fingerprint was approved; absent when not on record. */
   checkedOn?: string;
+  /** Who approved it; absent when the list was saved and no person is on record. */
+  checkedBy?: string;
 };
 
 export const SKILLS_VERSION = "skills-registry-v1";
@@ -43613,7 +43615,10 @@ export function renderSkills(mcpNames: string[], skills: SkillEntry[] = SKILLS):
     lines.push(`- ${repo} · ${pack[0]!.license ?? "license not recorded"} · \`${(pack[0]!.pin ?? "").slice(0, 7)}\`: ${pack.map((s) => `\`${s.id}\`${mark(s)}`).join(", ")}`);
   }
   const counts = (["same as checked", "changed since checked", "never checked", "could not compare"] as const).map((w) => [w, skills.filter((s) => checkStatus(s) === w).length] as const);
-  lines.push("", `**Check:** ${counts.filter(([, n]) => n > 0).map(([w, n]) => `${n} ${w}`).join(", ") || "nothing found"}`);
+  const nobody = skills.filter((s) => checkStatus(s) === "same as checked" && !s.checkedBy).length;
+  const words: [string, number][] = counts.map(([w, n]) => [w, w === "same as checked" ? n - nobody : n]);
+  words.push(["same as the saved copy with no person on record", nobody]);
+  lines.push("", `**Check:** ${words.filter(([, n]) => n > 0).map(([w, n]) => `${n} ${w}`).join(", ") || "nothing found"}`);
   lines.push("", mcpNames.length
     ? `**MCP allowlist:** ${mcpNames.map((n) => `\`${n}\``).join(", ")}. \`@LLD Agent tools\` lists their tools.`
     : "**MCP allowlist:** empty. Servers join through `MCP_SERVERS` in a pull request.");
@@ -43628,7 +43633,9 @@ export function renderSkill(name: string, repo?: string, skills: SkillEntry[] = 
   const where = repo && /^[\w.-]+\/[\w.-]+$/.test(repo) ? `[${s.path}](https://github.com/${repo}/blob/main/${s.path})` : `\`${s.path}\``;
   const lines = [`🧰 **${s.id}**${s.name !== s.id ? ` (upstream name \`${s.name}\`)` : ""} · ${s.kind === "harbor" ? "Harbor's own" : "vendored"}`, "", s.description, "", `File: ${where}`];
   if (s.kind === "vendored") lines.push(`Source: ${s.source} · pin \`${(s.pin ?? "").slice(0, 12)}\` · ${s.license}. Copied unchanged; do not edit the folder.`);
-  lines.push(`Check: ${checkStatus(s)} · ${versionAge(s, now)}`);
+  const status = checkStatus(s);
+  // The first list was saved by a script. Until a person is on record, "checked" would say more than we know.
+  lines.push(status === "same as checked" && !s.checkedBy ? "Check: same as the saved copy · no person is on record as having checked it" : `Check: ${status} · ${versionAge(s, now)}${s.checkedBy && status === "same as checked" ? ` · by ${s.checkedBy}` : ""}`);
   if (s.onRequestOnly) lines.push("Runs only when a person asks for it by name.");
   lines.push("`AGENTS.md` and `CLAUDE.md` win over any skill.");
   return lines.join("\n");

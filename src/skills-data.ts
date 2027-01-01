@@ -16,6 +16,8 @@ export type SkillEntry = {
   checkedFingerprint?: string;
   /** Date (YYYY-MM-DD) the saved fingerprint was approved; absent when not on record. */
   checkedOn?: string;
+  /** Who approved it; absent when the list was saved and no person is on record. */
+  checkedBy?: string;
 };
 
 export const SKILLS_VERSION = "skills-registry-v1";
