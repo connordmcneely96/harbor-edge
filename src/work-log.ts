@@ -352,3 +352,39 @@ export function recordPullFiles(sql: AttemptSql, repo: string, pr: { number: num
 export function logFor(sql: AttemptSql, repo: string, issue: number, reader?: LogReader, now = Date.now()): string {
   try { return logText(readLogFor(sql, repo + "#" + issue, now), reader); } catch { return "could not read"; }
 }
+
+// ---- Runway 171, part 2: the kind and order of each run's steps, for "could be scripts". Never their words. ----
+
+export interface RunShapes {
+  status: "ok" | "could not read" | "nothing found";
+  /** One per run Harbor saw: the kinds of its steps in order. No routine name is on record, so none is given. */
+  runs: { id: string; steps: WorkKind[]; space: string | null }[];
+}
+
+/**
+ * Runs in the log ("run:<start>:…" keys), each as the kinds of its steps in time order. The steps' text is not read.
+ * A private task's run is returned with its Space (more than one Space: that run is left out, it cannot be shown to one owner).
+ */
+export function readRunShapes(sql: AttemptSql, now = Date.now()): RunShapes {
+  try {
+    if (!validTime(now)) return { status: "could not read", runs: [] };
+    if (!hasTable(sql, "work_log")) return { status: "nothing found", runs: [] };
+    const rows = sql.exec("SELECT task, agent, key, kind, private, spaces FROM work_log WHERE time >= ? AND key LIKE 'run:%' ORDER BY task, agent, time ASC, seq ASC", now - KEEP_MS).toArray();
+    const by = new Map<string, { id: string; steps: WorkKind[]; space: string | null; skip: boolean }>();
+    for (const r of rows) {
+      const m = /^run:(\d+):/.exec(String(r.key));
+      if (!m || !(WORK_KINDS as readonly unknown[]).includes(r.kind)) throw new Error("bad row");
+      const id = String(r.task) + "|" + String(r.agent) + "|" + m[1];
+      let run = by.get(id);
+      if (!run) by.set(id, (run = { id, steps: [], space: null, skip: false }));
+      run.steps.push(r.kind as WorkKind);
+      if (Number(r.private) !== 0) {
+        const sp: unknown = JSON.parse(String(r.spaces));
+        if (!Array.isArray(sp) || sp.some((x) => typeof x !== "string")) throw new Error("privacy is unknown");
+        if (sp.length === 1) run.space = sp[0] as string; else run.skip = true;
+      }
+    }
+    const runs = [...by.values()].filter((r) => !r.skip).map((r, i) => ({ id: "run-" + (i + 1), steps: r.steps, space: r.space }));
+    return { status: runs.length ? "ok" : "nothing found", runs };
+  } catch { return { status: "could not read", runs: [] }; }
+}
