@@ -40,6 +40,8 @@
   <section class="list" id="decide" aria-labelledby="h-decide">
     <h2 id="h-decide">Decide</h2>
     <p class="hint">Most urgent first. Open one to read it and decide.</p>
+    <div class="catchup" id="catchup"><button class="btn-ghost" id="catchup-go" type="button">Catch me up</button>
+      <div id="catchup-out" aria-live="polite" hidden><pre class="catchup-text" id="catchup-text"></pre><button class="more" id="catchup-plain" type="button">Say it simpler</button></div></div>
     <ol class="rows" id="decide-rows"></ol>
     <button class="more" id="decide-more" type="button" hidden></button>
     <details class="later" id="later-wrap" hidden><summary>Later <span class="count" id="later-n">0</span></summary><ol class="rows" id="later-rows"></ol></details>

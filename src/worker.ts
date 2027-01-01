@@ -306,6 +306,7 @@ const worker = {
     if (url.pathname === LATER_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return laterRoute(request, env, url);
     }
+    if (url.pathname === CATCHUP_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) return catchUpRoute(request, env, url);
     if (url.pathname === IDEA_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) return ideaRoute(request, env, url);
     if (url.pathname === BUTTONS_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return buttonsRoute(request, env, url);
@@ -628,6 +629,22 @@ async function ideaRoute(request: Request, env: Env, url: URL): Promise<Response
   if (typeof text !== "string" || !text.trim() || typeof repo !== "string") return p.say(400, { error: "send {text, repo}. A text is at most 5,000 letters." });
   const r = await (async () => (await intakeOf(env).saveIdea(text, repo, p.member.displayName ?? "someone")) as { status: number; ok: boolean; text: string; link?: string })().catch(() => null);
   return r ? p.say(r.status, r) : p.say(502, { error: "Harbor couldn't save that. Your text is still here." });
+}
+
+const CATCHUP_PATH = "/api/v1/catchup";
+/** GET: catch me up, for the signed-in person only. POST {text}: the same words, simpler. Neither marks anything read. */
+async function catchUpRoute(request: Request, env: Env, url: URL): Promise<Response> {
+  if (request.method === "POST" || (request.method === "OPTIONS" && request.headers.get("Access-Control-Request-Method") === "POST")) {
+    const p = await personPost(request, env, url);
+    if (p instanceof Response) return p;
+    const text = p.body?.text;
+    if (typeof text !== "string" || !text.trim() || text.length > 6000) return p.say(400, { error: "send {text}" });
+    return p.say(200, intakeOf(env).simplerText(text));
+  }
+  const p = await personGet(request, env, url);
+  if (p instanceof Response) return p;
+  const text = await (async () => (await intakeOf(env).catchMeUp({ id: p.member.id ?? "", name: p.member.displayName ?? "someone", agent: false }, "app")) as string)().catch(() => null);
+  return text === null ? p.say(502, { error: "Harbor couldn't read it. That is not the same as nothing changed." }) : p.say(200, { text });
 }
 
 const LATER_PATH = "/api/v1/decide/later";
