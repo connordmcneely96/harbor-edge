@@ -26,14 +26,14 @@ One job: check the pull request in a new conversation.
 
 - Gets: the pull request and the done check.
 - Hands over: the report.
-- Hands to: person or back to Builder.
+- Hands to: Manager, or back to Builder.
 - Never: builds.
 
 ## Seat 4: Manager
 
 One job: route work and check reports.
 
-- Gets: reports from seats.
+- Gets: the checker's report.
 - Hands over: the daily summary.
 - Hands to: person.
 - Never: does the work itself.
@@ -44,7 +44,7 @@ One job: approve money, sending, publishing, merging and deploying.
 
 - Gets: the summary and the yes/no questions.
 - Hands over: the decision.
-- Hands to: the next seat.
+- Hands to: Spec writer, or back to the seat that asked.
 - Never: does the agent work.
 
 ## Hand-over rule
@@ -67,4 +67,4 @@ Every seat's output is some other seat's input. The example shows the source tha
 - https://x.com/elonmusk/status/2090078663312347334 - make an instant one-person company with Grok Bot.
 - https://x.com/slash1sol/status/2126651556418277483 - one job per bot, manager on top, approvals stay with you.
 
-Source status: the first is full (post and replies); the second is part (post and thread full; video and article not fully opened). Income claims and "zero employees" claims are left out.
+Source status: the first is full (post and replies); the second is part (post and thread full; video and article not fully opened). The five seats and the send-back rule are ours, built on "one job each, a manager on top, a person approves". Income claims and "zero employees" claims are left out.
