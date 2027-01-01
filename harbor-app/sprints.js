@@ -218,7 +218,7 @@ export function createSprints({ api, apex, $, sheet, offline = null, off = () =>
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       data = await res.json(); savedAge = "";
       const y = scrollY; draw(); refresh(); scrollTo(0, y);
-      if (offline?.working && offline.person) offline.keep([{ id: "map:sprints", kind: "map", owner: offline.person, private: false, data }]); // the plan is the team's, not one person's
+      if (offline?.working) offline.keep([{ id: "map:sprints", kind: "map", owner: offline.person, private: false, data }]); // the plan is the team's, not one person's
     } catch {
       if (!data) await fromCopy();
       else if (savedAge) $("sprints-status").textContent = `Saved ${savedAge}. No signal.`;

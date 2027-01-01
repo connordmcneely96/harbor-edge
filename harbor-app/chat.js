@@ -157,7 +157,7 @@ export function createChat({ api: host, apex, org, $, sheet, decide = async () =
   const keepBtn = () => $("chat-keep");
   let keptKey = "", keptAt = 0; // the open thread is read every few seconds: it is written again only when it changed, or to freshen its time
   async function keepThread(marked) {
-    if (!offline?.working || !cur || !offline.person) return null;
+    if (!offline?.working || !cur) return null;
     const key = `${threadId()}|${msgs.length}|${msgs.reduce((t, m) => Math.max(t, m.offset || 0), 0)}|${JSON.stringify(msgs).length}`;
     if (!marked && key === keptKey && Date.now() - keptAt < 300_000) return null;
     keptKey = key; keptAt = Date.now();
