@@ -41,6 +41,7 @@ import { callTool, checkPlan, listGated, mcpIntent, mcpServers, tokenVar, type M
 import { LISTING_START, approveTool, checkTool, gateFor, gateStates, gateStatus, switchTool, toolGateIntent, turnOff, type SwitchAnswer, type SwitchRequest } from "./tool-gate";
 import { connectionsText, cutServer, openConnection, parseScopeCommand, scopeRefusal, spaceRefs, type ScopeCommand } from "./connection-scope";
 import { renderSkill, renderSkills, skillsIntent } from "./skills";
+import { nightCommand } from "./night-shift"; // runway 284, part 2
 import { deadLetterCommand } from "./dead-letter";
 import { receiptsCommand } from "./doc-receipt";
 import { quizCommand } from "./knowledge-quiz";
@@ -167,7 +168,7 @@ async function eachId(ids: string[], run: (id: string) => Promise<string>): Prom
   return out.join("\n");
 }
 
-export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "decisions" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | { kind: "reassign"; taskId: string; engine: "gemini" | "claude" | "grok" } | { kind: "miss"; text: string } | { kind: "misses" } | { kind: "lessons" } | { kind: "fleet" } | { kind: "clockin" } | { kind: "followup"; op: "check" | "list" | "cancel"; text: string } | { kind: "scoreboard" } | { kind: "explain"; id: string } | null {
+export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "decisions" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | { kind: "reassign"; taskId: string; engine: "gemini" | "claude" | "grok" } | { kind: "miss"; text: string } | { kind: "misses" } | { kind: "lessons" } | { kind: "fleet" } | { kind: "clockin" } | { kind: "followup"; op: "check" | "list" | "cancel"; text: string } | { kind: "scoreboard" } | { kind: "explain"; id: string } | { kind: "replay"; id: string } | null {
   let text = withoutSelf(body, selfName);
   // Drop "harbor"/"please" only as whole words, so a repo named "harbor-edge" survives.
   text = text.replace(/`/g, " ").trim().replace(/^(?:(?:harbor|please)\s+)+/i, "").replace(/\s+please$/i, "").trim().replace(/\s+/g, " ");
@@ -188,6 +189,8 @@ export function repoCommand(body: string, selfName = ""): { kind: "target"; id: 
   if (/^(?:check fleet|fleet check)[.!?]?$/i.test(text)) return { kind: "fleet" }; // runway 173, part 2
   const ex = text.match(/^explain\s+(H-[A-Z0-9]{6}|(?:[\w.-]+\/[\w.-]+)?#\d+|(?:url|idea|yt|x):\S+?)[.!?]?$/i); // an ID, never "explain this"
   if (ex) return { kind: "explain", id: ex[1]! }; // runway 103
+  const rp = text.match(/^replay\s+(H-[A-Z0-9]{6})[.!?]?$/i); // runway 161, part 2: an ID, never "replay this"
+  if (rp) return { kind: "replay", id: rp[1]! };
   const ms = text.match(/^miss\s*:\s*(.+)$/i);
   if (ms) return { kind: "miss", text: ms[1]! };
   if (/^connect (?:nexus )?sprints[.!?]?$/i.test(text)) return { kind: "connect" };
@@ -492,6 +495,8 @@ export class AgentBrain extends DurableObject<Env> {
       const pickedRepo = typeof inv.options?.repo === "string" && inv.options.repo !== "default" ? inv.options.repo : undefined;
       const sc = action === "chat" ? spaceCommand(inv.trigger.body, selfName) : null;
       if (sc) { await this.loadNames(); return void (await say(await intake.spaceNotes({ op: "command", cmd: sc, spaceId, authorId: inv.trigger.authorId, agent: this.agents.has(inv.trigger.authorId) }).then((r) => ("text" in r ? r.text : "I could not use notes here."), () => "The notes store could not be reached. Nothing was kept or changed."))); }
+      const nc = action === "chat" ? nightCommand(withoutSelf(inv.trigger.body, selfName)) : null; // runway 284
+      if (nc) return void (await say(await intake.nightSay(nc, inv.trigger.authorId).then((r) => r.text, () => "I could not reach the night shift. Nothing changed.")));
       // Saving links (🔖 composer pick, "save this") and the personal share-button link.
       const cap = captureIntent(inv.trigger.body, selfName);
       if (action === "save" || cap) {
@@ -623,6 +628,7 @@ export class AgentBrain extends DurableObject<Env> {
           : rc.kind === "scoreboard" ? await intake.scoreboard()
           : rc.kind === "fleet" ? await this.fleetReply(intake.fleetCheck.bind(intake))
           : rc.kind === "explain" ? await intake.explain(rc.id, inv.conversation?.spaceId ?? null, true)
+          : rc.kind === "replay" ? await intake.replayById(rc.id, inv.conversation?.spaceId ?? null)
           : rc.kind === "miss" || rc.kind === "misses" ? await intake.missCommand(rc.kind, rc.kind === "miss" ? rc.text : "", spaceId, threadRootId)
           : rc.kind === "decisions" ? renderDecisions(await intake.decisions(spaceId))
           : rc.kind === "trace" ? await intake.trace(rc.id)

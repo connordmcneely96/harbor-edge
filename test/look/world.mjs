@@ -15,7 +15,7 @@ const list = {
 };
 const byId = Object.fromEntries(list.sprints.map((s, i) => [s.id, states[i % states.length]]));
 const merged = Array.from({ length: 40 }, (_, i) => ({ number: i + 1, title: "x", merged_at: new Date(now - i * 50 * H).toISOString() }));
-const at = new Date(now).toISOString(), progress = { rule: "live", at, github: true, ...progressOf(list, byId, mergesByWeek(merged, now)), asksPerMerge: 0.4, quality: { days: 28, settled: 40, merged: 36, unused: 4, undone: 1, hours: 3.5, tasks: 20, reworked: 3 }, qualityBefore: { days: 28, settled: 30, merged: 24, unused: 6, undone: 2, hours: 9, tasks: 14, reworked: 5 } };
+const at = new Date(now).toISOString(), progress = { rule: "live", night: { on: true, from: 1350, to: 390 }, at, github: true, ...progressOf(list, byId, mergesByWeek(merged, now)), asksPerMerge: 0.4, quality: { days: 28, settled: 40, merged: 36, unused: 4, undone: 1, hours: 3.5, tasks: 20, reworked: 3 }, qualityBefore: { days: 28, settled: 30, merged: 24, unused: 6, undone: 2, hours: 9, tasks: 14, reworked: 5 } };
 const pull = { repo, pr: 12, state: "open", url: `https://github.com/${repo}/pull/12`, at: now - 2 * H };
 const run = (number, title, state, done, x = {}) => ({ repo, number, title, state, steps: ["Read the rules", "Write it", "Tests", "Open the pull request"].map((text, i) => ({ done: i < done, text })), run: "7", startedAt: now - H, updatedAt: now - H / 6, took: null, pull: null, open: true, link: `https://github.com/${repo}/issues/${number}`, ...x });
 

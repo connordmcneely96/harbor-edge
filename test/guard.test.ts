@@ -26,7 +26,7 @@ test("in Harbor: one label and one comment per pull request, a new push updates 
   const db = new DatabaseSync(":memory:"), kv = new Map<string, unknown>();
   const sql = { exec: (q: string, ...a: unknown[]) => { const st = db.prepare(q); if (/^\s*SELECT/i.test(q)) return { toArray: () => st.all(...(a as never[])) }; st.run(...(a as never[])); return { toArray: () => [] }; } };
   const ctx = { blockConcurrencyWhile: (fn: () => unknown) => fn(), storage: { sql, get: async (k: string) => kv.get(k), put: async (k: string, v: unknown) => void kv.set(k, v), delete: async (k: string) => void kv.delete(k), list: async () => new Map(), setAlarm: async () => {}, getAlarm: async () => null } };
-  const b = new IntakeBrain(ctx as never, { AGENT_KEY: "k", AGENT_ORG: "o", INTAKE_GH_TOKEN: "t", INTAKE_GH_REPO: "o/r", BUILD_REPOS: "o/r", APEX_DOMAIN: "s.e.com" } as never) as any;
+  const b = new IntakeBrain(ctx as never, { AGENT_KEY: "k", AGENT_ORG: "o", INTAKE_GH_TOKEN: "t", INTAKE_GH_REPO: "o/r", BUILD_REPOS: "o/r", APEX_DOMAIN: "s.e.com" } as never) as any; b.riskPull = async () => {}; // the risk card has its own test (test/risk.test.ts)
   let files: object[] = [f(".github/workflows/ci.yml")], down = false; const sent: string[] = [];
   b.ghCall = async (m: string, p: string, x?: { body?: string }) => { if (m === "GET") { if (down) throw new Error("GitHub GET → 502"); return p.includes("/files") ? files : []; } sent.push(`${m} ${p.replace("/repos/o/r/issues", "")}${x?.body ? ` ${x.body.includes("no longer") ? "cleared" : "listed"}` : ""}`); return { id: 77 }; };
   const hook = (sha: string, action = "synchronize") => b.onGitHub("pull_request", "", { action, repository: { full_name: "o/r" }, pull_request: { number: 5, title: "T", html_url: "u", body: "", state: "open", head: { sha, ref: "x" } } });
@@ -47,7 +47,7 @@ test("a key that can only read is told once, waited on, and tried again later; a
   const db = new DatabaseSync(":memory:"), kv = new Map<string, any>();
   const sql = { exec: (q: string, ...a: unknown[]) => { const st = db.prepare(q); if (/^\s*SELECT/i.test(q)) return { toArray: () => st.all(...(a as never[])) }; st.run(...(a as never[])); return { toArray: () => [] }; } };
   const ctx = { blockConcurrencyWhile: (fn: () => unknown) => fn(), storage: { sql, get: async (k: string) => kv.get(k), put: async (k: string, v: unknown) => void kv.set(k, v), delete: async (k: string) => void kv.delete(k), list: async () => new Map(), setAlarm: async () => {}, getAlarm: async () => null } };
-  const b = new IntakeBrain(ctx as never, { AGENT_KEY: "k", AGENT_ORG: "o", INTAKE_GH_TOKEN: "t", INTAKE_GH_REPO: "o/r", BUILD_REPOS: "o/r", APEX_DOMAIN: "s.e.com" } as never) as any;
+  const b = new IntakeBrain(ctx as never, { AGENT_KEY: "k", AGENT_ORG: "o", INTAKE_GH_TOKEN: "t", INTAKE_GH_REPO: "o/r", BUILD_REPOS: "o/r", APEX_DOMAIN: "s.e.com" } as never) as any; b.riskPull = async () => {}; // the risk card has its own test (test/risk.test.ts)
   let tries = 0, why = "GitHub POST /x → 403 Resource not accessible by personal access token"; const told: any[] = []; b.alert = async (a: any) => { told.push(a); return []; };
   b.ghCall = async (m: string) => { if (m === "GET") return [f("src/merge.ts")]; tries++; throw new Error(why); };
   const pr = { number: 5, head: { sha: "a" } };
