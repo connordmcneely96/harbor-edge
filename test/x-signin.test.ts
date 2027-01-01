@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import {
   OLD_SIGNIN_END_DATE,
   STATE_MAX_AGE_MS,
-  TOKEN_LIFETIME,
+  TOKEN_LIFETIME_MS,
   checkConfig,
   checkReturn,
   safeToShow,
@@ -80,8 +80,9 @@ test("bad-code error never contains the code and safeToShow redacts secrets", ()
 });
 
 test("tokenState and undocumented constants never guess lifetimes", () => {
-  assert.equal(TOKEN_LIFETIME, "not on record");
-  assert.equal(OLD_SIGNIN_END_DATE, "not on record");
+  assert.equal(TOKEN_LIFETIME_MS, 7_200_000);
+  assert.equal(OLD_SIGNIN_END_DATE, "2027-03-31");
+  assert.equal(safeToShow("sent Authorization: Bearer abcdef123456789"), "sent Authorization: Bearer [redacted]");
   assert.equal(tokenState({}, 1000), "no date on record");
   assert.equal(tokenState({ expiresAt: 1000 }, 1000), "ended");
   assert.equal(tokenState({ expiresAt: 2000 }, 1000, 1500), "about to end");

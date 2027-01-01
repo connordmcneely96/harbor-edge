@@ -3,9 +3,12 @@
 export const STATE_MAX_AGE_MS = 10 * 60_000;
 export const ABOUT_TO_END_WINDOW_MS = 5 * 60_000;
 export const MAX_REDIRECT_URIS = 10;
-export const TOKEN_LIFETIME = "not on record" as const;
-export const OLD_SIGNIN_END_DATE = "not on record" as const;
-export const X_AUTH_ENDPOINT = "https://twitter.com/i/oauth2/authorize";
+/** Two hours unless offline.access is asked for. docs.x.com, authorization-code page, read 31 Dec 2026. */
+export const TOKEN_LIFETIME_MS = 2 * 60 * 60_000;
+/** The day X retires the old sign-in (OAuth 1.0a). docs.x.com, developer apps page, read 31 Dec 2026. */
+export const OLD_SIGNIN_END_DATE = "2027-03-31";
+/** docs.x.com, MCP page, read 31 Dec 2026. */
+export const X_AUTH_ENDPOINT = "https://x.com/i/oauth2/authorize";
 
 export type TokenStatus = "good" | "about to end" | "ended" | "no date on record";
 
@@ -396,7 +399,7 @@ export function safeToShow(value: unknown, secrets: readonly string[] = []): unk
         out = out.split(s).join("[redacted]");
       }
     }
-    return out.replace(SENSITIVE_PARAM_RE, "$1[redacted]");
+    return out.replace(SENSITIVE_PARAM_RE, "$1[redacted]").replace(/\b(Bearer|Basic)\s+[\w.~+/=-]{8,}/gi, "$1 [redacted]");
   }
   if (Array.isArray(value)) {
     return value.map((item) => safeToShow(item, secrets));
