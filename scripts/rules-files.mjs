@@ -104,7 +104,9 @@ export function extractRules(content) {
       const action = normalizeAction((forbid ?? ask)?.[1] ?? '');
       if (!action) continue;
       const polarity = forbid ? 'forbid' : 'allow_or_require';
-      rules.push({ line: i + 1, polarity, action, key: `${polarity}:${action}`, text });
+      // `whole` is the full sentence this piece was cut from, so a rule can be read alone. The id still comes from `text`.
+      const sentence = whole.split(/(?<=[.!?])\s+/).find((x) => x.includes(text)) ?? text;
+      rules.push({ line: i + 1, polarity, action, key: `${polarity}:${action}`, text, whole: sentence.replace(/^\|\s*/, '').replace(/\s*\|$/, '').trim() });
     }
   }
   return rules;

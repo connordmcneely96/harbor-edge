@@ -20,6 +20,7 @@ test("four words, and the worst one wins; a machine that couldn't look has passe
   assert.equal(verdict([]), "not tested"); assert.equal(verdict([r("passed"), r("blocked")]), "blocked"); assert.equal(verdict([r("blocked"), r("failed")]), "failed"); assert.equal(verdict([r("passed")]), "passed");
   const t = report([r("failed"), r("passed", "B")], ["sw.js"]); assert.match(t, /\| A \| 🔴 Failed: cut {3}off {2}x {3}b {2}\| ◻️ Not tested \|/); assert.match(t, /Not tested here: sw\.js/);
 });
+// enforces: r-93d7529c (AGENTS.md: "Never put a real name, message or plan there")
 test("the made-up world holds nothing real, and the job reads only", () => {
   const w = readFileSync("test/look/world.mjs", "utf8"); assert.doesNotMatch(w, /connor|kurt|leadershiplegacy|nexus-prime|rbk_|@[a-z]+\.com/i);
   const y = readFileSync(".github/workflows/ci.yml", "utf8"); assert.match(y, /look\.mjs/); assert.doesNotMatch(y, /secrets\.|contents: write|pull_request_target/);

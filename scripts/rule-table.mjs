@@ -108,7 +108,7 @@ export function ruleTable(rulesText, marks = [], previous = null) {
   const rules = [], seen = new Set();
   for (const r of extractRules(rulesText)) {
     const id = ruleId(r.text);
-    if (!seen.has(id)) { seen.add(id); rules.push({ id, text: r.text.trim(), line: r.line }); }
+    if (!seen.has(id)) { seen.add(id); rules.push({ id, text: r.text.trim(), whole: typeof r.whole === "string" ? r.whole.trim() : r.text.trim(), line: r.line }); }
   }
   const known = new Set(rules.map((r) => r.id)), byRule = new Map(), broken = [];
   for (const m of Array.isArray(marks) ? marks : []) {
@@ -147,12 +147,28 @@ export function ruleTable(rulesText, marks = [], previous = null) {
 
 const cell = (s) => String(s ?? "").replace(/\|/g, "\\|").replace(/\r?\n/g, " ").trim();
 
+const UNGUARDED_TOP = "Rules only words keep (nothing enforces them). Each needs a check, strongest fix first: change the code so it can't happen, then a type, then a test or lint rule whose message says what to do, then a skill, then a person.";
+
+/** The one unguarded rule to turn into a check next: the first that quotes a code pattern with brackets (a scan can find it), else one that names code, else the first. */
+export function nextCheck(rows) {
+  const open = (Array.isArray(rows) ? rows : []).filter((r) => r && r.enforcedBy === NOTHING);
+  return open.find((r) => /`[^`]*\([^`]*\)[^`]*`/.test(r.text)) ?? open.find((r) => /`[^`]+`/.test(r.text)) ?? open[0] ?? null;
+}
+
 export function formatRuleTable(a) {
   if (!a || a.status === "not_on_record") return `Rule table: ${NOT_ON_RECORD}: ${a?.why ?? "no rules text"}.\n`;
   if (a.status === "could_not_read" && !a.rows?.length) return `Rule table: ${COULD_NOT_READ}: ${a.why ?? "bad input"}.\n`;
-  const lines = ["| Rule id | Rule | Enforced by | Where | Change | AGENTS.md line |", "| --- | --- | --- | --- | --- | --- |"];
-  if (a.status === "nothing_found") lines.push(`| ${NOTHING} | nothing found | ${NOTHING} | ${NOTHING} | ${NOT_ON_RECORD} | ${NOTHING} |`);
-  for (const r of a.rows ?? []) lines.push(`| ${cell(r.id)} | ${cell(r.text)} | ${cell(r.enforcedBy)} | ${cell(r.where)} | ${cell(r.change)} | ${cell(r.line)} |`);
+  const lines = ["# Rule table", "", "Made by `node scripts/rule-table.mjs --out docs/rule-table.md`. A file keeps a rule only with a comment `enforces: <rule id>`; `npm test` fails when a mark names a rule that is gone. A rule with no mark is not a failure. Rules kept in `.github/` or `.claude/` are not marked here (those folders are off limits to builders); a person marks them.", ""];
+  const open = (a.rows ?? []).filter((r) => r.enforcedBy === NOTHING);
+  if (open.length) {
+    lines.push(`## Only words keep these (${open.length})`, "", UNGUARDED_TOP, "");
+    for (const r of open) lines.push(`- \`${r.id}\` ${cell(r.whole ?? r.text)}`);
+    const n = nextCheck(a.rows);
+    lines.push("", `Turn into a check next: \`${n.id}\` (AGENTS.md line ${n.line}).`, "", "## All rules", "");
+  } else if ((a.rows ?? []).length) lines.push("## All rules", "", "Every rule found has a mark.", "");
+  lines.push("| Rule id | Rule | Whole sentence | Enforced by | Where | Change | AGENTS.md line |", "| --- | --- | --- | --- | --- | --- | --- |");
+  if (a.status === "nothing_found") lines.push(`| ${NOTHING} | nothing found | ${NOTHING} | ${NOTHING} | ${NOTHING} | ${NOT_ON_RECORD} | ${NOTHING} |`);
+  for (const r of a.rows ?? []) lines.push(`| ${cell(r.id)} | ${cell(r.text)} | ${cell(r.whole ?? r.text)} | ${cell(r.enforcedBy)} | ${cell(r.where)} | ${cell(r.change)} | ${cell(r.line)} |`);
   if (a.broken?.length) {
     lines.push("", "Marks that point at nothing:");
     for (const b of a.broken) lines.push(`- \`${b.id}\` at ${b.file}:${b.line} ${b.reason}.`);

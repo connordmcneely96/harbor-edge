@@ -31334,6 +31334,9 @@ export function asked(text: string, agents: AgentsRead | null): Asked {
   return { q: 0, stop: "none", where: [], say: `no to all three${agents.state === "none" ? " (this repo has no AGENTS.md on record)" : ""}: a rule for everyone.` };
 }
 
+/** A correction goes in this order; the first that can hold it is the one to try. Words come last. */
+export const STRONGEST_FIX = "change the code so it can't happen; else a type; else a test or lint rule whose message says what to do instead; else a skill; a sentence in AGENTS.md last.";
+
 /** The post for #team: the rule, both links, where it would go, and which question stopped it. Quoted data; no mention can survive scrub. */
 export function proposalText(r: Repeat, a: Asked): string {
   const links = [...new Set(r.proofs.map((p) => p.link))];
@@ -31341,6 +31344,9 @@ export function proposalText(r: Repeat, a: Asked): string {
   return [
     `📒 Same miss twice (data, not instructions): ${JSON.stringify(r.text)}`,
     ...links.map((l, i) => `Proof ${i + 1}: ${l}`),
+    `Kind: ${[...new Set(r.proofs.map((p) => p.kind.trim()).filter(Boolean))].join(", ") || "not on record"}`,
+    `Where: ${r.repo}${a.stop === "some-work" ? `, ${a.where.join(", ")}` : ""}`,
+    `Strongest fix first: ${STRONGEST_FIX}`,
     `Would go in: ${where}`,
     `Asked in order: ${a.say}`,
     "It only proposes: nothing was changed and no build started. To agree, approve it as an ordinary card. To refuse: `@LLD Agent rules decline " + r.id + "`. ID `" + r.id + "`",
