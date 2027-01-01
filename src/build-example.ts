@@ -1,6 +1,6 @@
 // Examples for training our own model (runway 317).
 // One record per order: its words, files before and after review, faults review found, the verdict and who wrote
-// each part. Pure code: no network, no model, no clock. Closed makers may never train; open models and people may.
+// each part. Pure code: no network, no model, no clock. Closed models may never train; people and models known to be open may.
 
 import { scrub } from "./attempts";
 import { looksLikeKey } from "./agent-records";
@@ -26,8 +26,10 @@ export interface ExampleRecord {
 export type Made = { ok: true; record: ExampleRecord } | { ok: false; why: string };
 export type Trainable = { yes: boolean; reasons: string[] };
 
-// Fixed list of closed makers: matched as whole words, any case or spacing.
-const CLOSED_MAKERS = ["Claude", "Grok", "GPT", "Gemini"] as const;
+// Nobody's words train our model unless we know who they are. A writer is "person: <name>" or "model: <name>".
+// A model must be on the open list: a new or oddly spelled name is "not known to be open", never a yes.
+const CLOSED = /^(?:claude|opus|sonnet|haiku|fable|mythos|grok|gpt|chatgpt|codex|copilot|gemini|bard)\d*$/;
+const OPEN = /^(?:deepseek|hy|hunyuan|qwen|glm|kimi|gemma|llama|mistral|mimo|minimax|nemotron|gptoss)\d*$/;
 const NOT_ON_RECORD = "not on record";
 
 const oneLine = (s: string): string => scrub(s, s.length);
@@ -94,11 +96,15 @@ export function example(order: unknown, patch: unknown, review: unknown, verdict
   return { ok: true, record: { order: text, patch: p.files, review: r.files, faults, verdict, by: writers, repoPublic } };
 }
 
-const wordsOf = (s: string): Set<string> => new Set(s.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean));
-const closedIn = (writer: string): string[] => {
-  const words = wordsOf(writer);
-  return CLOSED_MAKERS.filter((m) => words.has(m.toLowerCase()));
-};
+const wordsOf = (s: string): string[] => s.normalize("NFKC").toLowerCase().replace(/\bgpt[-_ ]?oss\b/g, "gptoss").split(/[^a-z0-9]+/).filter(Boolean);
+/** Why this writer's words may not train. Null = they may. A closed model anywhere in the line is a no, also beside a person. */
+function whyNot(writer: string): string | null {
+  const words = wordsOf(writer), closed = words.filter((w) => CLOSED.test(w));
+  if (closed.length) return `was written by a closed model: ${shown(writer)}`;
+  if (/^\s*person:\s*\S/i.test(writer)) return null;
+  if (!/^\s*model:\s*\S/i.test(writer)) return `doesn't say if a person or a model wrote it: ${shown(writer)}`;
+  return words.slice(1).some((w) => OPEN.test(w)) ? null : `was written by a model not known to be open: ${shown(writer)}`;
+}
 const shown = (s: string): string => s.replace(/\s+/g, " ").trim();
 
 export function mayTrain(record: unknown): Trainable {
@@ -115,8 +121,8 @@ export function mayTrain(record: unknown): Trainable {
       if (w === undefined || w === null || (typeof w === "string" && !w.trim())) { reasons.push(`${part}: writer is not on record`); continue; }
       if (typeof w !== "string") { reasons.push(`${part}: writer could not be read`); continue; }
       if (w.trim().toLowerCase() === NOT_ON_RECORD) { reasons.push(`${part}: writer is not on record`); continue; }
-      const closed = closedIn(w);
-      if (closed.length) reasons.push(`${part} was written by ${closed.join(" and ")} (a closed model): ${shown(w)}`);
+      const why = whyNot(w);
+      if (why) reasons.push(`${part} ${why}`);
     }
   }
   if (rec.repoPublic === false) reasons.push("the repo is not public");

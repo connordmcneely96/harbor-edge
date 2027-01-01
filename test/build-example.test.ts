@@ -7,7 +7,7 @@ const safe = "const s = `<b>[x]</b>`;\n";
 const patch = { "src/a.ts": "export const a = 1;\n" };
 const reviewed = { "src/a.ts": "export const a = 2;\n" };
 const review = (over: object = {}) => ({ files: reviewed, faults: ["a fault"], ...over });
-const by = (over: object = {}) => ({ order: "Connor", patch: "DeepSeek", review: "Connor", repoPublic: true, ...over });
+const by = (over: object = {}) => ({ order: "person: Connor", patch: "model: DeepSeek V4.1 Flash", review: "person: Connor", repoPublic: true, ...over });
 const make = (o: { patch?: unknown; review?: unknown; verdict?: unknown; by?: unknown } = {}) => {
   const r = example("**Goal:** x", o.patch ?? patch, o.review ?? review(), o.verdict ?? "used", o.by ?? by());
   assert.equal(r.ok, true);
@@ -25,7 +25,7 @@ describe("one example record", () => {
     assert.deepEqual(r.record.review, reviewed);
     assert.deepEqual(r.record.faults, ["wrong name", "missed test"]);
     assert.equal(r.record.verdict, "fixed");
-    assert.deepEqual(r.record.by, { order: "Connor", patch: "DeepSeek", review: "Connor" });
+    assert.deepEqual(r.record.by, { order: "person: Connor", patch: "model: DeepSeek V4.1 Flash", review: "person: Connor" });
     assert.equal(r.record.repoPublic, true);
   });
 
@@ -36,7 +36,7 @@ describe("one example record", () => {
   });
 
   test("a missing writer is kept as not on record, never guessed", () => {
-    const rec = make({ by: { order: "Connor", patch: "DeepSeek", repoPublic: true } });
+    const rec = make({ by: { order: "person: Connor", patch: "model: DeepSeek V4.1 Flash", repoPublic: true } });
     assert.equal(rec.by.review, "not on record");
     const m = mayTrain(rec);
     assert.equal(m.yes, false);
@@ -46,17 +46,17 @@ describe("one example record", () => {
 
 describe("mayTrain", () => {
   test("a Claude review may not train and says why", () => {
-    for (const name of ["Claude Opus 5.6", "claude-opus-5-6", " CLAUDE "]) {
+    for (const name of ["Claude Opus 5.6", "model: claude-opus-5-6", " CLAUDE ", "person: Connor, with Claude"]) {
       const m = mayTrain(make({ by: by({ review: name }) }));
       assert.equal(m.yes, false, name);
-      assert.match(m.reasons.join(" | "), /review was written by Claude \(a closed model\)/);
+      assert.match(m.reasons.join(" | "), /review was written by a closed model/);
     }
   });
 
   test("DeepSeek and a person may train; an open model such as Gemma may too", () => {
     const a = mayTrain(make());
     assert.deepEqual(a, { yes: true, reasons: [] });
-    const b = mayTrain(make({ by: by({ order: "Gemma 3", patch: "Gemma", review: "Connor" }) }));
+    const b = mayTrain(make({ by: by({ order: "model: Gemma 3", patch: "model: gpt-oss-120b", review: "person: Connor" }) }));
     assert.deepEqual(b, { yes: true, reasons: [] });
   });
 
@@ -64,25 +64,27 @@ describe("mayTrain", () => {
     const m = mayTrain(make({ by: { order: "GPT-5", patch: "Grok Bot", review: "Gemini", repoPublic: false } }));
     assert.equal(m.yes, false);
     const all = m.reasons.join(" | ");
-    assert.match(all, /order was written by GPT/);
-    assert.match(all, /patch was written by Grok/);
-    assert.match(all, /review was written by Gemini/);
+    assert.match(all, /order was written by a closed model: GPT-5/);
+    assert.match(all, /patch was written by a closed model: Grok Bot/);
+    assert.match(all, /review was written by a closed model: Gemini/);
     assert.match(all, /repo is not public/);
   });
 
   test("not on record is no; a record that could not be read is a different answer", () => {
     assert.match(mayTrain(null).reasons.join(" "), /record could not be read/);
-    const noRepo = make({ by: { order: "Connor", patch: "DeepSeek", review: "Connor" } });
+    const noRepo = make({ by: { order: "person: Connor", patch: "model: DeepSeek V4.1 Flash", review: "person: Connor" } });
     assert.match(mayTrain(noRepo).reasons.join(" "), /whether the repo is public is not on record/);
     const missing = make({ by: by({ order: "" }) });
     assert.match(mayTrain(missing).reasons.join(" "), /order: writer is not on record/);
   });
 
-  test("names match whole words only, whatever their case or spacing", () => {
-    assert.equal(mayTrain(make({ by: by({ review: "Grammy" }) })).yes, true);
-    assert.equal(mayTrain(make({ by: by({ review: "ChatGPT" }) })).yes, true);
-    assert.equal(mayTrain(make({ by: by({ review: "CLAUDE-OPUS-5-6" }) })).yes, false);
-    assert.equal(mayTrain(make({ by: by({ review: "gpt_4" }) })).yes, false);
+  test("closed names in any spelling are a no, and a name nobody knows is never a yes", () => {
+    for (const review of ["ChatGPT", "gpt5", "gpt_4", "model: Opus 5.6", "GROK4", "CLAUDE-OPUS-5-6", "model: ＣＬＡＵＤＥ"]) {
+      assert.match(mayTrain(make({ by: by({ review }) })).reasons.join(" "), /closed model/, review);
+    }
+    assert.match(mayTrain(make({ by: by({ review: "model: Zebra 9" }) })).reasons.join(" "), /not known to be open/);
+    assert.match(mayTrain(make({ by: by({ review: "Grammy" }) })).reasons.join(" "), /doesn't say if a person or a model/);
+    assert.equal(mayTrain(make({ by: by({ review: "person: Grammy" }) })).yes, true);
   });
 });
 
@@ -122,7 +124,7 @@ describe("lines", () => {
     assert.deepEqual(JSON.parse(out[0]!), good);
     assert.deepEqual(JSON.parse(out[1]!), bad);
     assert.match(out[2]!, /2 examples · 1 may train · 1 may not/);
-    assert.match(out[2]!, /#2 review was written by Claude/);
+    assert.match(out[2]!, /#2 review was written by a closed model: Claude/);
   });
 });
 
@@ -148,6 +150,6 @@ describe("bad input never becomes a guess", () => {
     assert.equal(mayTrain([]).yes, false);
     assert.match(mayTrain({ by: "Claude", repoPublic: true }).reasons.join(" "), /could not be read/);
     assert.match(mayTrain({ by: { order: 5, patch: "DeepSeek", review: "Connor" }, repoPublic: true }).reasons.join(" "), /order: writer could not be read/);
-    assert.match(mayTrain({ by: { order: "Connor", patch: "DeepSeek", review: "Connor" }, repoPublic: "yes" }).reasons.join(" "), /could not be read/);
+    assert.match(mayTrain({ by: { order: "person: Connor", patch: "model: DeepSeek V4.1 Flash", review: "person: Connor" }, repoPublic: "yes" }).reasons.join(" "), /could not be read/);
   });
 });
