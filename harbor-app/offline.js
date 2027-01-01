@@ -266,7 +266,7 @@ export function openDb(idb = globalThis.indexedDB) {
  */
 export function createOffline({ idb = globalThis.indexedDB, storage = globalThis.localStorage, now = () => Date.now(), tz = () => Intl.DateTimeFormat().resolvedOptions().timeZone, persist = () => globalThis.navigator?.storage?.persist?.() } = {}) {
   let db = null; try { db = openDb(idb); } catch { db = null; }
-  let person = null, locked = false, queue = Promise.resolve();
+  let person = null, locked = false, waiting = new Map(), queue = Promise.resolve();
   const mem = (k) => { try { return storage?.getItem(k) ?? null; } catch { return null; } };
   const setMem = (k, v) => { try { if (v == null) storage?.removeItem(k); else storage?.setItem(k, v); } catch { /* storage off */ } };
   const serial = (f) => (queue = queue.then(f, f)); // two events at once run one after the other
@@ -284,9 +284,9 @@ export function createOffline({ idb = globalThis.indexedDB, storage = globalThis
     } catch { return false; }
   }
 
-  return {
+  const self = {
     get person() { return person; },
-    get working() { return !!db && !locked; },
+    get working() { return !!db; }, // a lock is waited for inside: everything here runs one after the other, so a read during sign-in isn't lost
     /** The person is known. A different person from last time: the last person's copies go first. False = not safe to use. */
     enter: (who) => serial(async () => {
       if (typeof who !== "string" || !who) return false;
@@ -296,7 +296,9 @@ export function createOffline({ idb = globalThis.indexedDB, storage = globalThis
         // Someone else, or nobody on record: everything goes, so none of it can be shown to the wrong person.
         if (!(await purge(null))) return false;
       }
-      setMem(WHO_KEY, who); person = who; locked = false; return !!db;
+      setMem(WHO_KEY, who); person = who; locked = false;
+      if (waiting.size) { const held = [...waiting.values()]; waiting = new Map(); self.keep(held); } // read before we knew who is signed in: theirs, so kept now
+      return !!db;
     }),
     /** The app opened with no signal: the person is whoever the last good read was for, while a sign-in is still stored. */
     resume: () => serial(async () => {
@@ -305,7 +307,7 @@ export function createOffline({ idb = globalThis.indexedDB, storage = globalThis
     }),
     /** Sign-out, an ended sign-in or a wipe by hand: all of this person's copies, and then no person. */
     leave: () => serial(async () => {
-      locked = true;
+      locked = true; waiting = new Map();
       const ok = await purge(null); // every copy: nothing of the person, and nothing of unknown owner, stays
       setMem(WHO_KEY, null); person = null;
       return ok;
@@ -314,6 +316,8 @@ export function createOffline({ idb = globalThis.indexedDB, storage = globalThis
     wipe: () => serial(async () => purge(null)),
     /** After a good read: ask plan what to keep, write those, drop the rest. Returns { kept, dropped } or null when nothing could be done. */
     keep: (entries) => serial(async () => {
+      // Opened straight on a thread or the map: the person is not known yet. Held in memory only, until enter() says who it is.
+      if (db && !locked && !person) { for (const e of Array.isArray(entries) ? entries : []) if (e && typeof e.id === "string" && e.id && waiting.size < 20) waiting.set(e.id, e); return null; }
       if (!db || locked || !person) return null;
       try {
         const t = now(), have = new Map((await db.all()).map((r) => [r.id, r]));
@@ -321,7 +325,7 @@ export function createOffline({ idb = globalThis.indexedDB, storage = globalThis
         for (const e of Array.isArray(entries) ? entries : []) {
           if (!e || typeof e.id !== "string" || !e.id) continue;
           const old = have.get(e.id), size = sizeOf(e.data);
-          incoming.set(e.id, { ...e, size: size ?? -1, copiedAt: t, lastReadAt: t, keepOffline: e.keepOffline ?? old?.keepOffline === true, keptFor: person, secret: e.secret === true || holdsSecret(JSON.stringify(e.data ?? "")) });
+          incoming.set(e.id, { ...e, owner: e.owner ?? person, size: size ?? -1, copiedAt: t, lastReadAt: t, keepOffline: e.keepOffline ?? old?.keepOffline === true, keptFor: person, secret: e.secret === true || holdsSecret(JSON.stringify(e.data ?? "")) });
         }
         const pool = new Map([...have].map(([id, r]) => [id, r])); for (const [id, r] of incoming) pool.set(id, r);
         const p = plan(person, [...pool.values()].map((r) => ({ id: r.id, kind: r.kind, owner: r.owner, private: r.private, size: r.size, lastReadAt: r.lastReadAt, copiedAt: r.copiedAt, secret: r.secret, keepOffline: r.keepOffline })), { maxBytes: MAX_BYTES }, t);
@@ -367,6 +371,7 @@ export function createOffline({ idb = globalThis.indexedDB, storage = globalThis
       try { const rows = await db.all(); return { state: "saved", count: rows.length, bytes: rows.reduce((t, r) => t + (isNum(r.size) && r.size > 0 ? r.size : 0), 0) }; } catch { return { state: "unreadable" }; }
     }),
   };
+  return self;
 }
 
 /** "3.4 MB", "120 KB": what the Settings line says. */
