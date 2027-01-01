@@ -6138,7 +6138,7 @@ cat > src/room.ts <<'HARBOR_EOF'
 export const ROOM_TITLE = "Harbor room: Claude's view of #team (written by Harbor)";
 /** GitHub takes 65,536 characters in an issue body. */
 export const ROOM_MAX = 58_000;
-/** The newest messages are kept whole up to this; older ones are shortened, so one long answer can be read and the room still goes back days. */
+/** The newest long messages are kept whole up to this (short ones don't use up a place); older ones are shortened, so one long answer can be read and the room still goes back days. */
 const MESSAGE_MAX = 1_800, RECENT = 12, RECENT_MAX = 14_000;
 
 export interface RoomMessage { id: string; threadRoot?: string; author?: { memberId?: string }; body: string; postedAt: string; offset: number; deletedAt?: string }
@@ -6194,16 +6194,24 @@ export function renderRoom(o: { messages: RoomMessage[]; members: RoomMember[]; 
   ].join("\n");
   const blocks: string[] = [];
   let size = head.length;
-  let left = 0;
-  const live = o.messages.filter((m) => !m.deletedAt && m.body).sort((a, b) => b.offset - a.offset);
+  let left = 0, seen = 0, long = 0;
+  const all = o.messages.filter((m) => !m.deletedAt && m.body).sort((a, b) => b.offset - a.offset);
+  // The same words from the same author again and again are one message with a count, so a repeat never pushes out an answer.
+  const same = new Map<string, number>(), id = (m: RoomMessage) => `${m.author?.memberId ?? ""}\n${m.body}`;
+  for (const m of all) same.set(id(m), (same.get(id(m)) ?? 0) + 1);
+  const shown = new Set<string>();
+  const live = all.filter((m) => (shown.has(id(m)) ? false : !!shown.add(id(m))));
   for (const m of live) {
     // Mask first: a cut could split a key into a shape the masks don't know. A patch is only named: it is on GitHub.
     const text = scrub(m.body).replace(/^(`{3,})diff\n[\s\S]*?^\1\s*$/gm, (p) => `[patch, ${p.length} characters]`);
-    const max = blocks.length < RECENT ? RECENT_MAX : MESSAGE_MAX;
+    const max = text.length <= MESSAGE_MAX || long < RECENT ? RECENT_MAX : MESSAGE_MAX;
+    if (text.length > MESSAGE_MAX) long++;
+    const times = same.get(id(m))!;
     const cut = text.length > max ? `${text.slice(0, max)}\n… (${text.length - max} more characters in Harbor)` : text;
-    const block = `\n**${scrub(name.get(m.author?.memberId ?? "") ?? "someone")}** · ${m.postedAt.slice(0, 16).replace("T", " ")}Z · ${m.threadRoot ? "reply in" : "thread"} \`${m.threadRoot ?? m.id}\`\n${quote(cut)}\n`;
-    if (size + block.length > ROOM_MAX) { left = live.length - blocks.length; break; }
+    const block = `\n**${scrub(name.get(m.author?.memberId ?? "") ?? "someone")}** · ${m.postedAt.slice(0, 16).replace("T", " ")}Z · ${m.threadRoot ? "reply in" : "thread"} \`${m.threadRoot ?? m.id}\`${times > 1 ? ` · said ${times} times, shown once` : ""}\n${quote(cut)}\n`;
+    if (size + block.length > ROOM_MAX) { left = all.length - seen; break; }
     blocks.push(block);
+    seen += times;
     size += block.length;
   }
   return `${head}\n${left ? `\n_${left} older messages are left out._\n` : ""}${blocks.reverse().join("")}`;
@@ -8434,6 +8442,7 @@ export class AgentBrain extends DurableObject<Env> {
       // Read from the generated list only: nothing is fetched, installed or run.
       const si = action === "chat" ? skillsIntent(withoutSelf(inv.trigger.body, selfName)) : null;
       if (si) return void (await say(si.kind === "list" ? renderSkills(servers.map((x) => x.name)) : renderSkill(si.name, this.env.KNOWLEDGE_GH_REPO)));
+      if (action === "chat" && /^examples[.!?]?$/i.test(withoutSelf(inv.trigger.body, selfName).replace(/`/g, " ").trim())) return void (await say(await intake.examplesReply())); // 317
       const pi = action === "chat" ? payIntent(withoutSelf(inv.trigger.body, selfName)) : null; // 250: how an agent pays, no model
       if (pi) return void (await say(await intake.payAnswer(pi.agent)));
       const mi = action === "chat" && servers.length ? mcpIntent(withoutSelf(inv.trigger.body, selfName), servers.map((x) => x.name)) : null;
@@ -9841,6 +9850,8 @@ export const COULD_NOT_READ = "could not read";
 export const NOTHING_FOUND = "nothing found";
 /** Hand-offs between agents, since a person last spoke, at which a person is asked. */
 export const HANDOFF_ASK_AT = 4;
+/** Only a hand-off this fresh gets a note. Harbor reads old threads again after a restart; on 1 Jan 2027 that put the same note on 60 of them. */
+export const FRESH_MS = 30 * 60_000;
 export const ASK_PREFIX = "🤝 Agents keep passing this on.";
 export const MISSING_PREFIX = "📝 Hand-off brief:";
 export const PERMISSION_NOTE = "_This brief is text. It gives no permission: it approves, merges and deploys nothing._";
@@ -9941,6 +9952,8 @@ export interface BriefMsg {
   body?: string;
   /** Shown name of the author, if known. */
   name?: string;
+  /** When it was posted, in ms. */
+  at?: number;
 }
 
 export interface Hop { id: string; from: string; to: string; fromName: string; toName: string }
@@ -9990,8 +10003,11 @@ export interface ThreadNotes {
  * restart in the middle does not say it twice.
  * `stopped`: the loop guard has stopped this thread. Then nothing more is said.
  */
-export function threadNotes(msgs: readonly BriefMsg[], stopped: boolean, names: ReadonlyMap<string, string> | Record<string, string> = {}): ThreadNotes {
+export function threadNotes(msgs: readonly BriefMsg[], stopped: boolean, names: ReadonlyMap<string, string> | Record<string, string> = {}, now?: number): ThreadNotes {
   const list = Array.isArray(msgs) ? msgs : [];
+  // With a time given, a hand-off that is old, or whose time can't be read, gets no note.
+  const fresh = (m: BriefMsg) => now === undefined || (typeof m.at === "number" && now - m.at < FRESH_MS);
+  const handsOn = (m: BriefMsg) => m?.role === "agent" && !!m.authorId && (Array.isArray(m.mentions) ? m.mentions : []).some((x: unknown) => !!x && x !== m.authorId);
   const hops = handoffsSincePerson(list, names);
   const out: ThreadNotes = { count: hops.length, hops, ask: null, missing: null };
   if (stopped) return out;
@@ -9999,7 +10015,7 @@ export function threadNotes(msgs: readonly BriefMsg[], stopped: boolean, names: 
   let lastPerson = -1;
   list.forEach((m, i) => { if (m && (m.role === "person" || m.role === "unknown")) lastPerson = i; });
   const said = (from: number, prefix: string) => list.slice(from).some((m) => m && m.role === "harbor" && typeof m.body === "string" && m.body.startsWith(prefix));
-  if (hops.length >= HANDOFF_ASK_AT && !said(lastPerson + 1, ASK_PREFIX)) out.ask = askLine(hops);
+  if (hops.length >= HANDOFF_ASK_AT && list.slice(lastPerson + 1).some((m) => handsOn(m) && fresh(m)) && !said(lastPerson + 1, ASK_PREFIX)) out.ask = askLine(hops);
   if (!said(0, MISSING_PREFIX)) {
     const seen = new Set<string>();
     // Only since a person last wrote: an old hand-off a person has answered is never brought up again.
@@ -10007,6 +10023,7 @@ export function threadNotes(msgs: readonly BriefMsg[], stopped: boolean, names: 
       if (!m || m.role !== "agent" || !m.authorId || seen.has(m.id)) continue;
       seen.add(m.id);
       if (!(Array.isArray(m.mentions) ? m.mentions : []).some((x: unknown) => !!x && x !== m.authorId)) continue;
+      if (!fresh(m)) continue;
       if (typeof m.body !== "string") continue; // unread is not "missing"
       if (extractPatch(m.body)) continue; // finished work coming back, not a task going out
       const r = readBrief(m.body);
@@ -11089,6 +11106,7 @@ import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
 import { silenceLine, silenceWatch } from "./silence";
 import { tideReport, type Fact, type TideReport } from "./tide";
 import { readTeam, recordLine, recordNight, type RecordIO } from "./room-record";
+import { examplesAnswer, exampleStore, keepExample, type KeepInput } from "./build-example";
 import { ensureHealth, KEEP_MS as HEALTH_KEEP_MS, lookDue, ROLLBACK_PATH, ROWS_MAX, verdict, type Hit } from "./health";
 import { logFor, noteOf, readRunShapes, recordPullFiles, recordRoutineRun, recordRun, type Routine } from "./work-log";
 import { candidatesText, findCandidates } from "./script-candidates";
@@ -15380,6 +15398,9 @@ export class IntakeBrain extends DurableObject<Env> {
       const known = this.ctx.storage.sql.exec("SELECT item_id FROM pulls WHERE repo = ? AND pr = ?", repo, pr.number).toArray()[0];
       const issueNo = Number((pr.body ?? "").match(PR_CLOSES)?.[1] ?? (pr.head?.ref ?? "").match(/issue-(\d+)/)?.[1] ?? 0);
       const item = known ? this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ?", known.item_id).toArray()[0] : issueNo ? byIssue(issueNo) : undefined;
+      if (payload.action === "closed") { // 317: a train order has no card, so this runs before "no matching card"
+        await this.keepExampleOf({ repo, pr: pr.number, merged: !!pr.merged, repoPublic: typeof payload.repository?.private === "boolean" ? !payload.repository.private : null, issue: issueNo, prBody: pr.body ?? null, headSha: pr.head?.sha ?? null, mergeSha: pr.merged ? pr.merge_commit_sha ?? null : null });
+      }
       if (!item) return "no matching card";
       const link = `[PR #${pr.number}](${pr.html_url})`;
       if (payload.action === "opened" || payload.action === "reopened" || payload.action === "ready_for_review") {
@@ -15505,6 +15526,7 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.complaintsWeekly().catch((err) => console.error(JSON.stringify({ msg: "complaints weekly failed", error: String(err).slice(0, 200) }))); // runway 79: never stops the watch
     const nightAt = Date.now();
     await recordNight(this.roomRecordIO(), Date.now()).catch(() => {}); // runway 68: the nightly copy; never throws, never stops the watch
+    if (this.env.INTAKE_GH_TOKEN) await this.examplesRetry().catch(() => {}); // runway 317: a lost answer is tried again, never half an example
     try { // runway 171, part 3: a copy that ran just now (its record carries this start time) is one run of "nightly-record"; "did not run" is not a run
       const last = await this.ctx.storage.get<{ at?: string; status?: string }>("roomrec:last");
       if (last?.at && Date.parse(last.at) >= nightAt) this.routineRan("nightly-record", Date.parse(last.at), last.status !== "failed");
@@ -16035,6 +16057,31 @@ export class IntakeBrain extends DurableObject<Env> {
     return false;
   }
 
+  /** Runway 317, part 2: keep one example of a closed train build. Never throws. A lost answer waits in `exq:` and is tried again by the watch. */
+  async keepExampleOf(i: KeepInput, tries = 0): Promise<void> {
+    const key = `exq:${i.repo}#${i.pr}`;
+    try {
+      const k = await keepExample(i, (p) => this.ghCall("GET", p), exampleStore(this.env));
+      if (k.kind !== "retry") return void (await this.ctx.storage.delete(key));
+      throw new Error(k.why);
+    } catch (err) {
+      try {
+        if (tries >= 50) { await this.ctx.storage.delete(key); await this.ctx.storage.put(`exqgave:${i.repo}#${i.pr}`, Date.now()); return; }
+        await this.ctx.storage.put(key, { input: i, tries: tries + 1 });
+        console.error(JSON.stringify({ msg: "example kept for later", pr: i.pr, error: String(err).slice(0, 120) }));
+      } catch { /* the next closed event or watch tries again */ }
+    }
+  }
+  private async examplesRetry(): Promise<void> {
+    const waiting = await this.ctx.storage.list<{ input: KeepInput; tries: number }>({ prefix: "exq:", limit: 10 });
+    for (const v of waiting.values()) if (v?.input) await this.keepExampleOf(v.input, v.tries);
+  }
+  /** `@LLD Agent examples`: how many are kept, how many may train, and why not. Counts only. */
+  async examplesReply(): Promise<string> {
+    const waiting = (await this.ctx.storage.list({ prefix: "exq:" })).size, gave = (await this.ctx.storage.list({ prefix: "exqgave:" })).size;
+    return examplesAnswer(() => exampleStore(this.env), waiting, gave);
+  }
+
   /** `@LLD Agent pay <agent>`: how it pays, whether that is allowed, and the source. Never a key, a balance or an account name. */
   async payAnswer(asked: string): Promise<string> {
     const n = asked.trim().toLowerCase();
@@ -16169,7 +16216,7 @@ export class IntakeBrain extends DurableObject<Env> {
     // Runway 155: the brief. Counted from the thread itself (no second counter); silent once the loop guard has stopped it.
     // Without its own member id Harbor can't tell its earlier line from an agent's and would say it again: then it says nothing.
     // A word to Harbor itself ("@LLD Agent status") is not a hand-off.
-    if (roles?.me) await this.briefNotes(spaceId, rootId, msgs.map((m): BriefMsg => ({ id: m.id, authorId: m.author?.memberId ?? null, role: roleOf(m), mentions: agentsIn(m).filter((id) => id !== roles.me), body: typeof m.body === "string" ? m.body : undefined })), !!t.stopped, (roles as { names?: Map<string, string> } | null)?.names).catch((err) => console.error(JSON.stringify({ msg: "brief note failed", error: String(err).slice(0, 120) })));
+    if (roles?.me) await this.briefNotes(spaceId, rootId, msgs.map((m): BriefMsg => ({ id: m.id, authorId: m.author?.memberId ?? null, role: roleOf(m), mentions: agentsIn(m).filter((id) => id !== roles.me), body: typeof m.body === "string" ? m.body : undefined, at: Date.parse(m.postedAt ?? "") || undefined })), !!t.stopped, (roles as { names?: Map<string, string> } | null)?.names).catch((err) => console.error(JSON.stringify({ msg: "brief note failed", error: String(err).slice(0, 120) })));
     // A stopped thread holds every invocation its stopped message made, and any later agent hand-off.
     if (t.stopped) for (const i of here) {
       const at = i.trigger?.messageId ? order.get(i.trigger.messageId) : undefined;
@@ -16182,7 +16229,7 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /** Runway 155: say once that a hand-off lacked "done when" or "do not", and ask a person at the fourth hand-off. Blocks nothing. */
   private async briefNotes(spaceId: string, rootId: string, msgs: BriefMsg[], stopped: boolean, names?: Map<string, string>): Promise<void> {
-    const n = threadNotes(msgs, stopped, names ?? {});
+    const n = threadNotes(msgs, stopped, names ?? {}, Date.now());
     for (const body of [n.missing, n.ask]) {
       if (body) await this.harbor("POST", "/v1/spaces/" + encodeURIComponent(spaceId) + "/messages", { threadRoot: rootId, body, actingMode: "direct" });
     }
@@ -25046,6 +25093,7 @@ cat > src/build-example.ts <<'HARBOR_EOF'
 
 import { scrub } from "./attempts";
 import { looksLikeKey } from "./agent-records";
+import { missingSettings, sha256, signRequest, StoreError, type S3Env } from "./room-record";
 
 export type Verdict = "used" | "fixed" | "refused";
 export type Files = Record<string, string>;
@@ -25188,6 +25236,198 @@ export function lines(records: unknown): string {
   const n = records.length;
   const head = `${n} example${n === 1 ? "" : "s"} · ${train} may train`;
   out.push(no.length ? `${head} · ${no.length} may not: ${no.join(" | ")}` : head);
+  return out.join("\n");
+}
+
+// ── Part 2: keeping them (runway 317, part 2) ──────────────────────────────────────────────────────────────────────────
+// A closed pull request from a train order becomes one file in the private bucket. Nothing is trained and nothing leaves.
+
+export const MAX_BYTES = 400 * 1024;
+export const EXAMPLES_PREFIX = "build-examples/";
+export type Send = (r: Request) => Promise<Response>;
+/** `put` says whether the file was new. It never overwrites: a second event for the same pull request is "exists". */
+export interface ExampleStore {
+  put(name: string, text: string): Promise<"stored" | "exists">;
+  get(name: string): Promise<string | null>;
+  list(): Promise<string[]>;
+}
+/** One file per pull request. The hash keeps two odd repo names that read alike from sharing a file. */
+export function exampleName(repo: string, pr: number): string | null {
+  if (typeof repo !== "string" || !/^[^/\s]+\/[^/\s]+$/.test(repo) || !Number.isInteger(pr) || pr < 1) return null;
+  const slug = repo.normalize("NFKC").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "repo";
+  return `${slug}-${sha256(repo).slice(0, 8)}-pr${pr}.json`;
+}
+
+export function exampleStore(env: S3Env, send: Send = (r) => fetch(r), now: () => number = Date.now): ExampleStore {
+  const missing = missingSettings(env);
+  if (missing.length) throw new StoreError("not set up", `${missing.join(", ")} not set`);
+  let base: URL;
+  try { base = new URL(env.BLOBS_S3_ENDPOINT!.trim()); } catch { throw new StoreError("not set up", "BLOBS_S3_ENDPOINT is not an address"); }
+  if (base.protocol !== "https:") throw new StoreError("not set up", "BLOBS_S3_ENDPOINT is not an https address");
+  const root = `${base.origin}/${encodeURIComponent(env.BLOBS_S3_BUCKET!.trim())}`;
+  async function call(method: "GET" | "PUT", key: string, query: Record<string, string> = {}, body?: string, extra?: Record<string, string>) {
+    const url = new URL(key ? `${root}/${key.split("/").map(encodeURIComponent).join("/")}` : root);
+    for (const [k, v] of Object.entries(query)) url.searchParams.set(k, v);
+    const headers = await signRequest({ method, url, accessKey: env.BLOBS_S3_ACCESS_KEY_ID!.trim(), secretKey: env.BLOBS_S3_SECRET_ACCESS_KEY!.trim(), region: "auto", payloadHash: sha256(body ?? ""), at: new Date(now()), extra });
+    let res: Response;
+    try { res = await send(new Request(url.toString(), { method, headers, redirect: "manual", ...(body === undefined ? {} : { body: new TextEncoder().encode(body) }) })); }
+    catch { throw new StoreError("no answer", "could not connect"); }
+    const text = await res.text().catch(() => "");
+    if (res.status === 401 || res.status === 403) throw new StoreError("refused", `HTTP ${res.status}`);
+    if (res.status === 404 && /NoSuchBucket/.test(text)) throw new StoreError("not set up", "the bucket does not exist");
+    return { status: res.status, text };
+  }
+  const bad = (status: number) => new StoreError("no answer", `HTTP ${status}`);
+  return {
+    async put(name, text) {
+      const r = await call("PUT", EXAMPLES_PREFIX + name, {}, text, { "if-none-match": "*" });
+      if (r.status === 412) return "exists";
+      if (r.status < 200 || r.status > 299) throw bad(r.status);
+      return "stored";
+    },
+    async get(name) {
+      const r = await call("GET", EXAMPLES_PREFIX + name);
+      if (r.status === 404) return null;
+      if (r.status !== 200) throw bad(r.status);
+      return r.text;
+    },
+    async list() {
+      const names: string[] = [];
+      let token = "";
+      for (let page = 0; page < 20; page++) {
+        const r = await call("GET", "", { "list-type": "2", prefix: EXAMPLES_PREFIX, ...(token ? { "continuation-token": token } : {}) });
+        if (r.status !== 200) throw bad(r.status);
+        for (const m of r.text.matchAll(/<Key>([^<]*)<\/Key>/g)) if (m[1]!.startsWith(EXAMPLES_PREFIX)) names.push(m[1]!.slice(EXAMPLES_PREFIX.length));
+        const next = /<NextContinuationToken>([^<]*)<\/NextContinuationToken>/.exec(r.text)?.[1];
+        if (!/<IsTruncated>true<\/IsTruncated>/.test(r.text)) return names;
+        if (!next) throw new StoreError("no answer", "the list did not say where it goes on");
+        token = next.replace(/&amp;/g, "&");
+      }
+      throw new StoreError("no answer", "the list is longer than 20 pages");
+    },
+  };
+}
+
+/** A writer the text itself names: a line "Review by: person: Ada" or "Patch by: model: DeepSeek". Anything else is not on record. */
+function marked(text: unknown, part: "order" | "patch" | "review"): string | null {
+  if (typeof text !== "string") return null;
+  const m = new RegExp(`^\\s*${part} by:\\s*((?:person|model):\\s*\\S.*)$`, "im").exec(text);
+  return m ? m[1]!.trim() : null;
+}
+/** Our free builder's pull requests say so in one fixed line. */
+function freeBuilder(text: unknown): string | null {
+  const m = typeof text === "string" ? /^Built by the free builder \(([^,()\n]{2,60})[,)]/m.exec(text) : null;
+  return m ? `model: ${m[1]!.trim()}` : null;
+}
+/** What review changed, from the pull request's own text: the bullets under a heading that says review. Null = no such part. */
+export function faultsOf(body: unknown): string[] | null {
+  if (typeof body !== "string") return null;
+  let inside = false, found = false;
+  const out: string[] = [];
+  for (const line of body.split(/\r?\n/)) {
+    if (/^\s{0,3}#{1,6}\s/.test(line)) { inside = /review/i.test(line); found ||= inside; continue; }
+    const b = inside ? /^\s*[-*]\s+(.+)$/.exec(line) : null;
+    if (b) out.push(b[1]!.trim());
+  }
+  return found ? out : null;
+}
+
+export interface KeepInput { repo: string; pr: number; merged: boolean; repoPublic: boolean | null; issue: number; prBody: string | null; headSha: string | null; mergeSha: string | null }
+export type Kept = { kind: "kept" | "exists"; may: boolean } | { kind: "skipped"; why: string } | { kind: "retry"; why: string };
+type Read = (path: string) => Promise<unknown>;
+const obj = (v: unknown): Record<string, unknown> | null => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null);
+/** A lost answer, a limit or a server error is tried again later. A plain no is a reason. */
+export function shouldRetry(err: unknown): boolean {
+  if (err instanceof StoreError) return err.kind === "no answer";
+  const s = String(err), code = Number(/ → (\d{3})\b/.exec(s)?.[1]);
+  return !(code >= 400 && code < 500) || code === 408 || code === 429 || (code === 403 && /rate limit|abuse|secondary/i.test(s));
+}
+function patchesOf(list: unknown, what: string): Files | string {
+  if (!Array.isArray(list)) return `could not read the ${what} files`;
+  const out: Files = {};
+  for (const f of list) {
+    const o = obj(f);
+    if (!o || typeof o.filename !== "string") return `could not read a file in the ${what}`;
+    if (o.filename === "setup.sh") continue; // only copies of the src files
+    out[o.filename] = typeof o.patch === "string" ? o.patch : "(no text change on record)";
+  }
+  return out;
+}
+
+/** Everything for one closed pull request. Throws only when something should be tried again; the caller then keeps it in the queue. */
+export async function keepExample(i: KeepInput, read: Read, store: ExampleStore): Promise<Kept> {
+  try {
+    if (i.repoPublic !== true) return { kind: "skipped", why: i.repoPublic === false ? "the repo is not public" : "whether the repo is public is not on record" };
+    const name = exampleName(i.repo, i.pr);
+    if (!name) return { kind: "skipped", why: "could not read the repo or pull request number" };
+    if (!Number.isInteger(i.issue) || i.issue < 1) return { kind: "skipped", why: "no order is linked to this pull request" };
+    const issue = obj(await read(`/repos/${i.repo}/issues/${i.issue}`));
+    if (!issue) return { kind: "skipped", why: "could not read the order" };
+    const labels = Array.isArray(issue.labels) ? issue.labels.map((l) => String(obj(l)?.name ?? l).toLowerCase()) : [];
+    if (!labels.includes("train")) return { kind: "skipped", why: "not a train order" };
+    const engine = labels.find((l) => l.startsWith("engine:"))?.slice(7).trim();
+    // Our batches stack: a branch also holds the pull requests before it. What is this one's own is read from the merge itself:
+    // its change against main as it was just before, and the commits main did not have yet.
+    const merged = i.merged && i.mergeSha ? obj(await read(`/repos/${i.repo}/commits/${i.mergeSha}`)) : null;
+    const parents = Array.isArray(merged?.parents) ? merged.parents.map((p) => obj(p)?.sha) : [];
+    const before = parents.length === 2 && typeof parents[0] === "string" ? parents[0] : null;
+    const commits = before && i.headSha ? obj(await read(`/repos/${i.repo}/compare/${before}...${i.headSha}`))?.commits : await read(`/repos/${i.repo}/pulls/${i.pr}/commits?per_page=100`);
+    const own = (c: unknown) => { const p = obj(c)?.parents; return !Array.isArray(p) || p.length < 2; };
+    const first = Array.isArray(commits) ? obj(commits.find(own)) : null;
+    if (!first || typeof first.sha !== "string") return { kind: "skipped", why: Array.isArray(commits) ? "no commit on record" : "could not read the commits" };
+    const one = obj(await read(`/repos/${i.repo}/commits/${first.sha}`));
+    const patch = patchesOf(one?.files, "first commit");
+    if (typeof patch === "string") return { kind: "skipped", why: patch };
+    let all: unknown[] = before && Array.isArray(merged?.files) ? merged.files : [];
+    if (all.length >= 300) return { kind: "skipped", why: "300 files or more changed" };
+    for (let page = 1; !before && page <= 5; page++) {
+      const part = await read(`/repos/${i.repo}/pulls/${i.pr}/files?per_page=100&page=${page}`);
+      if (!Array.isArray(part)) return { kind: "skipped", why: "could not read the files at the merge" };
+      all = all.concat(part);
+      if (part.length < 100) break;
+      if (page === 5) return { kind: "skipped", why: "more than 500 files changed" };
+    }
+    const merge = patchesOf(all, "merge");
+    if (typeof merge === "string") return { kind: "skipped", why: merge };
+    const faults = faultsOf(i.prBody) ?? [];
+    const made = example(typeof issue.body === "string" ? issue.body : null, patch, { files: merge, faults }, i.merged ? (faults.length ? "fixed" : "used") : "refused", {
+      order: marked(issue.body, "order"),
+      patch: marked(i.prBody, "patch") ?? freeBuilder(i.prBody) ?? (engine ? `model: ${engine}` : null),
+      review: marked(i.prBody, "review"), // who tapped merge is not who reviewed: an AI's review must never be kept as a person's
+      repoPublic: i.repoPublic,
+    });
+    if (!made.ok) return { kind: "skipped", why: made.why };
+    const text = JSON.stringify(made.record), size = new TextEncoder().encode(text).length;
+    if (size > MAX_BYTES) return { kind: "skipped", why: `larger than 400 KB (${Math.ceil(size / 1024)} KB)` };
+    const done = await store.put(name, text);
+    return { kind: done === "stored" ? "kept" : "exists", may: mayTrain(made.record).yes };
+  } catch (err) {
+    if (shouldRetry(err)) return { kind: "retry", why: String(err instanceof StoreError ? err.message : err).slice(0, 160) };
+    return { kind: "skipped", why: err instanceof StoreError ? `the bucket said ${err.message}` : `GitHub said no: ${String(err).slice(0, 120)}` };
+  }
+}
+
+/** `@LLD Agent examples`: counts and reasons only, never a word of an example. */
+export async function examplesAnswer(open: () => ExampleStore, waiting: number, gaveUp: number): Promise<string> {
+  let names: string[];
+  const store = (() => { try { return open(); } catch (e) { return e as Error; } })();
+  if (store instanceof Error) return `Could not read the examples: ${store.message}.`;
+  try { names = await store.list(); } catch (e) { return `Could not read the examples: ${(e as Error).message}.`; }
+  const tail = `${waiting ? ` · ${waiting} waiting to be tried again` : ""}${gaveUp ? ` · ${gaveUp} gave up after many tries` : ""}`;
+  if (!names.length) return `Nothing found: no examples are kept yet${tail}.`;
+  const cap = 300, reasons = new Map<string, number>();
+  let train = 0, unreadable = 0, read = 0;
+  for (const n of names.slice(0, cap)) {
+    let rec: unknown;
+    try { const t = await store.get(n); rec = t === null ? undefined : JSON.parse(t); } catch { unreadable++; continue; }
+    if (rec === undefined) { unreadable++; continue; }
+    read++;
+    const m = mayTrain(rec);
+    if (m.yes) train++;
+    else for (const r of m.reasons) reasons.set(r, (reasons.get(r) ?? 0) + 1);
+  }
+  const out = [`${names.length} kept · ${train} may train · ${read - train} may not${unreadable ? ` · ${unreadable} could not be read` : ""}${names.length > cap ? ` · only the first ${cap} were checked` : ""}${tail}`];
+  for (const [r, n] of [...reasons].sort((a, b) => b[1] - a[1]).slice(0, 12)) out.push(`- ${n}× ${r}`);
   return out.join("\n");
 }
 HARBOR_EOF

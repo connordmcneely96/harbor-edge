@@ -924,3 +924,14 @@ test("runway 250 p2: a hosted Google runtime on 'my plan' is refused with the re
   assert.match((byAgent as { reason: string }).reason, /Only a person/);
   assert.equal(proposeSet(cur, { agent: "a", by: person, harness: "grok" }, m.menu).status, "needs-person");
 });
+
+test("an example is signed and stored once in Cloudflare's own runtime (runway 317)", () => inWorkerd(`import assert from "node:assert/strict";
+import { exampleStore } from "./src/build-example.ts";
+export default { async test() {
+  const seen = [];
+  const st = exampleStore({ BLOBS_S3_BUCKET: "b", BLOBS_S3_ENDPOINT: "https://x.example", BLOBS_S3_ACCESS_KEY_ID: "k", BLOBS_S3_SECRET_ACCESS_KEY: "s" }, async (r) => { seen.push(r); return new Response("", { status: seen.length === 1 ? 200 : 412 }); });
+  assert.equal(await st.put("a.json", "{}"), "stored");
+  assert.equal(await st.put("a.json", "{}"), "exists");
+  assert.equal(seen[0].headers.get("if-none-match"), "*");
+  assert.match(seen[0].headers.get("authorization"), /^AWS4-HMAC-SHA256 .*SignedHeaders=host;if-none-match;x-amz-content-sha256;x-amz-date/);
+} };`));

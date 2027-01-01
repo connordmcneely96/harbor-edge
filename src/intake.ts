@@ -144,6 +144,7 @@ import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
 import { silenceLine, silenceWatch } from "./silence";
 import { tideReport, type Fact, type TideReport } from "./tide";
 import { readTeam, recordLine, recordNight, type RecordIO } from "./room-record";
+import { examplesAnswer, exampleStore, keepExample, type KeepInput } from "./build-example";
 import { ensureHealth, KEEP_MS as HEALTH_KEEP_MS, lookDue, ROLLBACK_PATH, ROWS_MAX, verdict, type Hit } from "./health";
 import { logFor, noteOf, readRunShapes, recordPullFiles, recordRoutineRun, recordRun, type Routine } from "./work-log";
 import { candidatesText, findCandidates } from "./script-candidates";
@@ -4435,6 +4436,9 @@ export class IntakeBrain extends DurableObject<Env> {
       const known = this.ctx.storage.sql.exec("SELECT item_id FROM pulls WHERE repo = ? AND pr = ?", repo, pr.number).toArray()[0];
       const issueNo = Number((pr.body ?? "").match(PR_CLOSES)?.[1] ?? (pr.head?.ref ?? "").match(/issue-(\d+)/)?.[1] ?? 0);
       const item = known ? this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ?", known.item_id).toArray()[0] : issueNo ? byIssue(issueNo) : undefined;
+      if (payload.action === "closed") { // 317: a train order has no card, so this runs before "no matching card"
+        await this.keepExampleOf({ repo, pr: pr.number, merged: !!pr.merged, repoPublic: typeof payload.repository?.private === "boolean" ? !payload.repository.private : null, issue: issueNo, prBody: pr.body ?? null, headSha: pr.head?.sha ?? null, mergeSha: pr.merged ? pr.merge_commit_sha ?? null : null });
+      }
       if (!item) return "no matching card";
       const link = `[PR #${pr.number}](${pr.html_url})`;
       if (payload.action === "opened" || payload.action === "reopened" || payload.action === "ready_for_review") {
@@ -4560,6 +4564,7 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.complaintsWeekly().catch((err) => console.error(JSON.stringify({ msg: "complaints weekly failed", error: String(err).slice(0, 200) }))); // runway 79: never stops the watch
     const nightAt = Date.now();
     await recordNight(this.roomRecordIO(), Date.now()).catch(() => {}); // runway 68: the nightly copy; never throws, never stops the watch
+    if (this.env.INTAKE_GH_TOKEN) await this.examplesRetry().catch(() => {}); // runway 317: a lost answer is tried again, never half an example
     try { // runway 171, part 3: a copy that ran just now (its record carries this start time) is one run of "nightly-record"; "did not run" is not a run
       const last = await this.ctx.storage.get<{ at?: string; status?: string }>("roomrec:last");
       if (last?.at && Date.parse(last.at) >= nightAt) this.routineRan("nightly-record", Date.parse(last.at), last.status !== "failed");
@@ -5090,6 +5095,31 @@ export class IntakeBrain extends DurableObject<Env> {
     return false;
   }
 
+  /** Runway 317, part 2: keep one example of a closed train build. Never throws. A lost answer waits in `exq:` and is tried again by the watch. */
+  async keepExampleOf(i: KeepInput, tries = 0): Promise<void> {
+    const key = `exq:${i.repo}#${i.pr}`;
+    try {
+      const k = await keepExample(i, (p) => this.ghCall("GET", p), exampleStore(this.env));
+      if (k.kind !== "retry") return void (await this.ctx.storage.delete(key));
+      throw new Error(k.why);
+    } catch (err) {
+      try {
+        if (tries >= 50) { await this.ctx.storage.delete(key); await this.ctx.storage.put(`exqgave:${i.repo}#${i.pr}`, Date.now()); return; }
+        await this.ctx.storage.put(key, { input: i, tries: tries + 1 });
+        console.error(JSON.stringify({ msg: "example kept for later", pr: i.pr, error: String(err).slice(0, 120) }));
+      } catch { /* the next closed event or watch tries again */ }
+    }
+  }
+  private async examplesRetry(): Promise<void> {
+    const waiting = await this.ctx.storage.list<{ input: KeepInput; tries: number }>({ prefix: "exq:", limit: 10 });
+    for (const v of waiting.values()) if (v?.input) await this.keepExampleOf(v.input, v.tries);
+  }
+  /** `@LLD Agent examples`: how many are kept, how many may train, and why not. Counts only. */
+  async examplesReply(): Promise<string> {
+    const waiting = (await this.ctx.storage.list({ prefix: "exq:" })).size, gave = (await this.ctx.storage.list({ prefix: "exqgave:" })).size;
+    return examplesAnswer(() => exampleStore(this.env), waiting, gave);
+  }
+
   /** `@LLD Agent pay <agent>`: how it pays, whether that is allowed, and the source. Never a key, a balance or an account name. */
   async payAnswer(asked: string): Promise<string> {
     const n = asked.trim().toLowerCase();
@@ -5224,7 +5254,7 @@ export class IntakeBrain extends DurableObject<Env> {
     // Runway 155: the brief. Counted from the thread itself (no second counter); silent once the loop guard has stopped it.
     // Without its own member id Harbor can't tell its earlier line from an agent's and would say it again: then it says nothing.
     // A word to Harbor itself ("@LLD Agent status") is not a hand-off.
-    if (roles?.me) await this.briefNotes(spaceId, rootId, msgs.map((m): BriefMsg => ({ id: m.id, authorId: m.author?.memberId ?? null, role: roleOf(m), mentions: agentsIn(m).filter((id) => id !== roles.me), body: typeof m.body === "string" ? m.body : undefined })), !!t.stopped, (roles as { names?: Map<string, string> } | null)?.names).catch((err) => console.error(JSON.stringify({ msg: "brief note failed", error: String(err).slice(0, 120) })));
+    if (roles?.me) await this.briefNotes(spaceId, rootId, msgs.map((m): BriefMsg => ({ id: m.id, authorId: m.author?.memberId ?? null, role: roleOf(m), mentions: agentsIn(m).filter((id) => id !== roles.me), body: typeof m.body === "string" ? m.body : undefined, at: Date.parse(m.postedAt ?? "") || undefined })), !!t.stopped, (roles as { names?: Map<string, string> } | null)?.names).catch((err) => console.error(JSON.stringify({ msg: "brief note failed", error: String(err).slice(0, 120) })));
     // A stopped thread holds every invocation its stopped message made, and any later agent hand-off.
     if (t.stopped) for (const i of here) {
       const at = i.trigger?.messageId ? order.get(i.trigger.messageId) : undefined;
@@ -5237,7 +5267,7 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /** Runway 155: say once that a hand-off lacked "done when" or "do not", and ask a person at the fourth hand-off. Blocks nothing. */
   private async briefNotes(spaceId: string, rootId: string, msgs: BriefMsg[], stopped: boolean, names?: Map<string, string>): Promise<void> {
-    const n = threadNotes(msgs, stopped, names ?? {});
+    const n = threadNotes(msgs, stopped, names ?? {}, Date.now());
     for (const body of [n.missing, n.ask]) {
       if (body) await this.harbor("POST", "/v1/spaces/" + encodeURIComponent(spaceId) + "/messages", { threadRoot: rootId, body, actingMode: "direct" });
     }
