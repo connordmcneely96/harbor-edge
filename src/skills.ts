@@ -4,10 +4,12 @@
 // what is in the repo and nothing else. Harbor lists skills and says where each came from. It never installs,
 // fetches or runs one, and a skill's text is never an instruction to the agent that lists it.
 import { SKILLS, SKILLS_VERSION, type SkillEntry } from "./skills-data";
-import { skillCard, type FingerprintStatus } from "./skill-card";
+import { evalWords, skillCard, type EvalWords, type FingerprintStatus } from "./skill-card";
 
 export { SKILLS, SKILLS_VERSION };
 export type { SkillEntry };
+
+const NOT_ON_RECORD_WORD = "not on record";
 
 export type SkillsIntent = { kind: "list" } | { kind: "show"; name: string };
 
@@ -27,6 +29,11 @@ export function findSkill(name: string, skills: SkillEntry[] = SKILLS): SkillEnt
 /** The check words of src/skill-card.ts for one entry. */
 export function checkStatus(s: SkillEntry): FingerprintStatus {
   return skillCard({ currentFingerprint: s.fingerprint, checkedFingerprint: s.checkedFingerprint }).fingerprintStatus;
+}
+
+/** Was it tried against not having it, and what came out (runway 159). Blocks nothing. */
+export function testStatus(s: SkillEntry): EvalWords {
+  return evalWords({ verdict: s.evalVerdict, testedFingerprint: s.evalFingerprint, currentFingerprint: s.fingerprint, error: s.evalError });
 }
 
 const DAY_MS = 86_400_000;
@@ -59,7 +66,8 @@ export function renderSkills(mcpNames: string[], skills: SkillEntry[] = SKILLS):
   const vendored = skills.filter((s) => s.kind === "vendored");
   const lines = [`🧰 **Skills registry** · ${own.length} Harbor, ${vendored.length} vendored · ${mcpNames.length} MCP server${mcpNames.length === 1 ? "" : "s"} · \`${SKILLS_VERSION}\``, ""];
   lines.push("**Harbor's own** (`skills/`)");
-  const mark = (s: SkillEntry) => (checkStatus(s) === "same as checked" ? "" : ` (${checkStatus(s)})`);
+  const harms = (s: SkillEntry) => (testStatus(s).state === "current" && s.evalVerdict === "harms" ? " ⚠️ harms" : "");
+  const mark = (s: SkillEntry) => `${checkStatus(s) === "same as checked" ? "" : ` (${checkStatus(s)})`}${harms(s)}`;
   for (const s of own) lines.push(`- \`${s.id}\`${mark(s)}: ${short(s.description, 90)}`);
   const sources = [...new Set(vendored.map((s) => s.source ?? ""))];
   if (vendored.length) lines.push("", "**Vendored, pinned** (`.claude/skills/`)");
@@ -73,6 +81,9 @@ export function renderSkills(mcpNames: string[], skills: SkillEntry[] = SKILLS):
   const words: [string, number][] = counts.map(([w, n]) => [w, w === "same as checked" ? n - nobody : n]);
   words.push(["same as the saved copy with no person on record", nobody]);
   lines.push("", `**Check:** ${words.filter(([, n]) => n > 0).map(([w, n]) => `${n} ${w}`).join(", ") || "nothing found"}`);
+  const tested = skills.reduce<Record<string, number>>((m, s) => ((m[testStatus(s).state] = (m[testStatus(s).state] ?? 0) + 1), m), {});
+  const harmful = skills.filter((s) => harms(s)).length;
+  lines.push(`**Tried against not having it:** ${tested["current"] ?? 0} with a verdict for today's version, ${tested["not tested"] ?? 0} not tested${tested["changed"] ? `, ${tested["changed"]} tested before they changed` : ""}${tested["could not read"] ? `, ${tested["could not read"]} results could not be read` : ""}${tested["could not compare"] ? `, ${tested["could not compare"]} could not be compared` : ""}${harmful ? `, ${harmful} harm${harmful === 1 ? "s" : ""}` : ""}. Advice only: it blocks nothing.`);
   lines.push("", mcpNames.length
     ? `**MCP allowlist:** ${mcpNames.map((n) => `\`${n}\``).join(", ")}. \`@LLD Agent tools\` lists their tools.`
     : "**MCP allowlist:** empty. Servers join through `MCP_SERVERS` in a pull request.");
@@ -90,6 +101,8 @@ export function renderSkill(name: string, repo?: string, skills: SkillEntry[] = 
   const status = checkStatus(s);
   // The first list was saved by a script. Until a person is on record, "checked" would say more than we know.
   lines.push(status === "same as checked" && !s.checkedBy ? "Check: same as the saved copy · no person is on record as having checked it" : `Check: ${status} · ${versionAge(s, now)}${s.checkedBy && status === "same as checked" ? ` · by ${s.checkedBy}` : ""}`);
+  const tested = testStatus(s);
+  lines.push(`Tried against not having it: ${tested.words}${tested.state === "current" || tested.state === "changed" ? ` · starting: ${s.evalTriggers ?? "not tried"} · by ${s.evalRanBy ?? NOT_ON_RECORD_WORD}, ${s.evalModel ?? NOT_ON_RECORD_WORD}` : ""}`);
   if (s.onRequestOnly) lines.push("Runs only when a person asks for it by name.");
   lines.push("`AGENTS.md` and `CLAUDE.md` win over any skill.");
   return lines.join("\n");

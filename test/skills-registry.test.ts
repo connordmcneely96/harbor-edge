@@ -5,13 +5,14 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 // @ts-expect-error plain .mjs script, no types
 import { buildRegistry, frontmatter, registryJson, registryTs } from "../scripts/build-registry.mjs";
-import { SKILLS, SKILLS_VERSION, findSkill, renderSkill, renderSkills, skillsIntent, versionAge } from "../src/skills.ts";
+import { SKILLS, SKILLS_VERSION, findSkill, renderSkill, renderSkills, skillsIntent, testStatus, versionAge } from "../src/skills.ts";
 
 const ROOT = new URL("..", import.meta.url).pathname;
 const read = (f: string) => readFileSync(join(ROOT, f), "utf8");
 
+const reg = await buildRegistry();
+
 describe("skills registry is generated, not hand-written", () => {
-  const reg = buildRegistry();
 
   test("skills/registry.json and src/skills-data.ts match a fresh scan of the folders", () => {
     assert.equal(read("skills/registry.json"), registryJson(reg), "run `npm run registry`");
@@ -131,5 +132,39 @@ describe("check words and version age (runway 178, part 2)", () => {
     assert.equal(age("2027-13-45", day("2027-01-05")), "age not on record");
     assert.match(age("2027-01-01", new Date("nope")), /age not on record/);
     assert.match(versionAge({ ...e, checkedFingerprint: "other", checkedOn: "2027-01-01" }, day("2027-01-02")), /not on record/);
+  });
+});
+
+describe("tried against not having it (runway 159)", () => {
+  const e = { id: "t", name: "t", kind: "harbor" as const, path: "skills/t/SKILL.md", description: "A test skill.", onRequestOnly: false, fingerprint: "f" };
+
+  test("today every real skill says 'not tested'", () => {
+    assert.ok(SKILLS.length > 3);
+    for (const s of SKILLS) assert.equal(testStatus(s).words, "not tested", s.id);
+    assert.match(renderSkill(SKILLS[0]!.id), /Tried against not having it: not tested/);
+    assert.match(renderSkills([]), new RegExp(`0 with a verdict for today's version, ${SKILLS.length} not tested`));
+  });
+
+  test("a verdict belongs to one version: a changed skill loses it", () => {
+    const tried = { ...e, evalVerdict: "helps", evalFingerprint: "f", evalRanBy: "Ann", evalModel: "m1", evalTriggers: "not tried" };
+    assert.equal(testStatus(tried).words, "helps");
+    assert.match(renderSkill("t", undefined, [tried]), /Tried against not having it: helps · starting: not tried · by Ann, m1/);
+    const changed = { ...tried, fingerprint: "g" };
+    assert.equal(testStatus(changed).words, "tested before it changed (was: helps)");
+    assert.doesNotMatch(renderSkills([], [changed]), /harms/);
+  });
+
+  test("harms shows in the list, only for the version that was tried", () => {
+    const harms = { ...e, evalVerdict: "harms", evalFingerprint: "f" };
+    assert.match(renderSkills([], [harms]), /`t`.* ⚠️ harms:/);
+    assert.doesNotMatch(renderSkills([], [{ ...harms, fingerprint: "g" }]), /⚠️ harms/);
+  });
+
+  test("could not read, could not compare and not tested are three answers", () => {
+    assert.match(testStatus({ ...e, evalError: "bad json" }).words, /could not read the results \(bad json\)/);
+    assert.match(testStatus({ ...e, evalVerdict: "helps", evalFingerprint: "f", fingerprint: undefined }).words, /could not be read/);
+    assert.match(testStatus({ ...e, evalVerdict: "helps" }).words, /not on record/);
+    assert.match(testStatus({ ...e, evalVerdict: "great", evalFingerprint: "f" }).words, /unknown verdict/);
+    assert.equal(testStatus(e).words, "not tested");
   });
 });

@@ -9,6 +9,44 @@ export const NOT_TESTED_HERE = "not tested here";
 export const NONE_ON_RECORD = "none on record";
 export const MAX_CARD_LINES = 9;
 
+export const NOT_TESTED = "not tested";
+export const EVAL_VERDICTS = ["helps", "no difference", "harms", "too few", "not valid"] as const;
+
+export interface EvalFacts {
+  /** Verdict saved in docs/skill-evals/<skill>/results.json; absent when no results are kept. */
+  verdict?: string | null;
+  /** Fingerprint of the version that was tried. */
+  testedFingerprint?: string | null;
+  /** Fingerprint of the skill today; absent when the folder could not be read. */
+  currentFingerprint?: string | null;
+  /** Why the results could not be read. */
+  error?: string | null;
+}
+
+export interface EvalWords {
+  /** "current": the verdict belongs to this version. The rest are not verdicts. */
+  state: "current" | "changed" | "not tested" | "could not read" | "could not compare";
+  words: string;
+}
+
+/**
+ * One verdict belongs to one version. A changed skill is "tested before it changed", never its old verdict.
+ * "Could not read", "could not compare" and "not tested" are three different answers.
+ */
+export function evalWords(facts: EvalFacts | null | undefined): EvalWords {
+  const error = cleanOneLine(facts?.error, 120);
+  if (facts?.error) return { state: "could not read", words: `could not read the results${error && error !== NOT_ON_RECORD ? ` (${error})` : ""}` };
+  const verdict = typeof facts?.verdict === "string" ? facts.verdict.trim() : "";
+  if (!verdict) return { state: "not tested", words: NOT_TESTED };
+  if (!(EVAL_VERDICTS as readonly string[]).includes(verdict)) return { state: "could not read", words: `could not read the results (unknown verdict "${cleanOneLine(verdict, 30)}")` };
+  const was = typeof facts?.testedFingerprint === "string" ? facts.testedFingerprint.trim() : "";
+  const now = typeof facts?.currentFingerprint === "string" ? facts.currentFingerprint.trim() : "";
+  if (!was) return { state: "could not compare", words: `${verdict}, but the version tried is not on record` };
+  if (!now) return { state: "could not compare", words: `${verdict}, but today's version could not be read` };
+  if (was !== now) return { state: "changed", words: `tested before it changed (was: ${verdict})` };
+  return { state: "current", words: verdict };
+}
+
 export interface SkillFacts {
   name?: string | null;
   maker?: string | null;
