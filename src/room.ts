@@ -18,7 +18,7 @@
 export const ROOM_TITLE = "Harbor room: Claude's view of #team (written by Harbor)";
 /** GitHub takes 65,536 characters in an issue body. */
 export const ROOM_MAX = 58_000;
-/** The newest messages are kept whole up to this; older ones are shortened, so one long answer can be read and the room still goes back days. */
+/** The newest long messages are kept whole up to this (short ones don't use up a place); older ones are shortened, so one long answer can be read and the room still goes back days. */
 const MESSAGE_MAX = 1_800, RECENT = 12, RECENT_MAX = 14_000;
 
 export interface RoomMessage { id: string; threadRoot?: string; author?: { memberId?: string }; body: string; postedAt: string; offset: number; deletedAt?: string }
@@ -74,16 +74,24 @@ export function renderRoom(o: { messages: RoomMessage[]; members: RoomMember[]; 
   ].join("\n");
   const blocks: string[] = [];
   let size = head.length;
-  let left = 0;
-  const live = o.messages.filter((m) => !m.deletedAt && m.body).sort((a, b) => b.offset - a.offset);
+  let left = 0, seen = 0, long = 0;
+  const all = o.messages.filter((m) => !m.deletedAt && m.body).sort((a, b) => b.offset - a.offset);
+  // The same words from the same author again and again are one message with a count, so a repeat never pushes out an answer.
+  const same = new Map<string, number>(), id = (m: RoomMessage) => `${m.author?.memberId ?? ""}\n${m.body}`;
+  for (const m of all) same.set(id(m), (same.get(id(m)) ?? 0) + 1);
+  const shown = new Set<string>();
+  const live = all.filter((m) => (shown.has(id(m)) ? false : !!shown.add(id(m))));
   for (const m of live) {
     // Mask first: a cut could split a key into a shape the masks don't know. A patch is only named: it is on GitHub.
     const text = scrub(m.body).replace(/^(`{3,})diff\n[\s\S]*?^\1\s*$/gm, (p) => `[patch, ${p.length} characters]`);
-    const max = blocks.length < RECENT ? RECENT_MAX : MESSAGE_MAX;
+    const max = text.length <= MESSAGE_MAX || long < RECENT ? RECENT_MAX : MESSAGE_MAX;
+    if (text.length > MESSAGE_MAX) long++;
+    const times = same.get(id(m))!;
     const cut = text.length > max ? `${text.slice(0, max)}\n… (${text.length - max} more characters in Harbor)` : text;
-    const block = `\n**${scrub(name.get(m.author?.memberId ?? "") ?? "someone")}** · ${m.postedAt.slice(0, 16).replace("T", " ")}Z · ${m.threadRoot ? "reply in" : "thread"} \`${m.threadRoot ?? m.id}\`\n${quote(cut)}\n`;
-    if (size + block.length > ROOM_MAX) { left = live.length - blocks.length; break; }
+    const block = `\n**${scrub(name.get(m.author?.memberId ?? "") ?? "someone")}** · ${m.postedAt.slice(0, 16).replace("T", " ")}Z · ${m.threadRoot ? "reply in" : "thread"} \`${m.threadRoot ?? m.id}\`${times > 1 ? ` · said ${times} times, shown once` : ""}\n${quote(cut)}\n`;
+    if (size + block.length > ROOM_MAX) { left = all.length - seen; break; }
     blocks.push(block);
+    seen += times;
     size += block.length;
   }
   return `${head}\n${left ? `\n_${left} older messages are left out._\n` : ""}${blocks.reverse().join("")}`;

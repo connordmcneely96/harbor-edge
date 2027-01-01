@@ -16,7 +16,7 @@ export const SCREENS = [
   { id: "Bridge", go: "#/bridge", see: "#decide .row", files: ["app.js", "scene.js", "progress.js", "backups.js"] },
   { id: "Decide deck", go: "#/bridge", tap: "#hero-go", see: ".deck-card", files: ["deck.js", "later.js"] },
   { id: "Catch me up", go: "#/bridge", tap: "#catchup-go", see: "#catchup-out:not([hidden]) .catchup-text", files: ["app.js"] },
-  { id: "New", go: "#/bridge", tap: "[data-new]", see: ".compose textarea", files: ["compose.js"] },
+  { id: "New", go: "#/bridge", tap: "[data-new]", see: ".compose textarea, .compose .talk", files: ["compose.js", "talk.js"] },
   { id: "Pull request", go: "#/bridge", tap: "#pull-rows a", see: ".pull-part", files: ["pull.js", "notes.js"] },
   { id: "Settings", go: "#/bridge", tap: "#settings-open", see: ".seg button", files: ["settings.js"] },
   { id: "Find", go: "#/bridge", tap: "[data-find]", see: "dialog[open] input", files: ["find.js"] },
@@ -27,7 +27,11 @@ export const SCREENS = [
   { id: "Agents", go: "#/agents", see: "#agents-crew li", files: ["agents.js"] },
   { id: "Tool catalog", go: "#/catalog", see: "#catalog-list > *", files: ["catalog.js"] },
   { id: "AI models", go: "#/catalog", tap: "#catalog-tabs [data-show=models]", see: "#catalog-list .catalog-source", files: ["catalog.js", "ai-models.json"] },
-  { id: "Chat", go: "#/chat/sp1/r1", see: ".msgs", files: ["chat.js", "rich.js", "chips.js"] },
+  { id: "Chat", go: "#/chat/sp1/r1", see: ".msgs", files: ["chat.js", "rich.js", "chips.js", "offline.js", "talk.js"] },
+  // Runway 310: read once, cut the connection, open the app again. The copy must show with its time.
+  { id: "Thread with no signal", go: "#/chat/sp1/r1", see: ".msgs li", cut: true, seeCut: "#chat-status:has-text(Saved)", files: ["chat.js", "offline.js"] },
+  { id: "Sprint map with no signal", go: "#/sprints", see: ".sp-row, .sp-sec", cut: true, seeCut: "#sprints-status:has-text(Saved)", files: ["sprints.js", "offline.js"] },
+  { id: "Merge with no signal", go: "#/bridge", see: "#pull-rows a", cut: true, tapCut: "#pull-rows a", seeCut: "dialog[open] button[disabled]:has-text(Merge)", files: ["app.js", "offline.js"] },
 ];
 /** Drawn by no screen above, or behind a sign-in or a real phone. Named, so "not tested" is said out loud. */
 export const NOT_HERE = { "sw.js": "offline copy", "pwa.js": "install and alerts", "session.js": "signing in", "files.js": "files in a Space", "theme.js": "day and night follow the phone", "sheet.js": "", "manifest.webmanifest": "install", "config.js": "" };
@@ -112,9 +116,11 @@ async function main(args) {
   } catch (err) { server.close(); return blocked(`no browser here (${String(err.message ?? err).split("\n")[0]})`); }
   const cors = { "access-control-allow-origin": origin, "access-control-allow-credentials": "true", "access-control-allow-headers": "content-type", "access-control-allow-methods": "GET,POST" };
   for (const [at, big] of [["390", false], ["320", true]]) for (const s of SCREENS.filter((x) => screens.includes(x.id))) {
+    let cut = false; // the made-up team stops answering: no signal
     const why = [], ctx = await browser.newContext({ viewport: { width: Number(at), height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true, serviceWorkers: "block", colorScheme: big ? "light" : "dark" });
     await ctx.route((u) => u.origin !== origin, (r) => {
       const q = r.request(), u = new URL(q.url());
+      if (cut && u.hostname === "acme.spaces.example.com") return r.abort("internetdisconnected");
       if (u.hostname !== "acme.spaces.example.com") { why.push(`it calls ${u.hostname}`); return r.abort(); }
       if (q.method() === "OPTIONS") return r.fulfill({ status: 204, headers: cors });
       const a = q.method() === "GET" ? answer(u.pathname) : { ok: true };
@@ -123,10 +129,16 @@ async function main(args) {
     });
     const page = await ctx.newPage(); page.on("pageerror", (e) => why.push(`error: ${e.message}`));
     if (big) await page.addInitScript(() => { localStorage.setItem("rowboat-theme", "light"); localStorage.setItem("harbor-text", "200"); addEventListener("DOMContentLoaded", () => { const c = document.createElement("style"); c.textContent = "html{font-size:200%!important}"; document.head.append(c); }); });
+    if (s.cut) await page.addInitScript(() => { localStorage.setItem("rowboat.spaces.web.session.v1", JSON.stringify({ issuer: "https://auth.example.com", clientId: "look", tokens: { access: "a", refresh: "r", expiresAt: Date.now() + 36e5 } })); }); // a stored sign-in, as on a real phone
     try {
       await page.goto(`${origin}/harbor/${s.go}`); await page.waitForLoadState("networkidle").catch(() => {});
       if (s.tap) await page.locator(`${s.tap}:visible`).first().click({ timeout: 6000 });
       await page.locator(`${s.see.split(",").map((x) => `${x.trim()}:visible`).join(", ")}`).first().waitFor({ timeout: 8000 });
+      if (s.cut) { // it was read and kept: now cut the connection, open the app again, and look for the copy with its time
+        await page.waitForTimeout(1500); cut = true; await page.reload(); await page.waitForLoadState("networkidle").catch(() => {});
+        if (s.tapCut) await page.locator(`${s.tapCut}:visible`).first().click({ timeout: 6000 });
+        const [sel, word] = s.seeCut.split(":has-text("); await page.locator(`${sel}:visible`, { hasText: word.slice(0, -1) }).first().waitFor({ timeout: 8000 });
+      }
       await page.waitForTimeout(700); why.push(...(await page.evaluate(faults)));
     } catch (err) { why.push(`it didn't open: ${String(err.message).split("\n")[0]}`); }
     await page.screenshot({ path: join(out, `${s.id.toLowerCase().replace(/\W+/g, "-")}-${at}.png`) }).catch(() => {});
