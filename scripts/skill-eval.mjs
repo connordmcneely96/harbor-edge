@@ -29,7 +29,60 @@ function normalizeForMatch(s) {
     .trim();
 }
 
-function readSkillFiles(skillDir) {
+export const TRIGGERS_NOT_TRIED = "not tried";
+export const TRIGGERS_TOO_FEW = "too few asks";
+export const TRIGGERS_RIGHT = "starts when it should, quiet when it should not";
+export const TRIGGERS_MISFIRES = "starts wrong";
+export const MIN_TRIGGER_ASKS = 3;
+
+/**
+ * Did the skill start when it should and stay quiet when it should not?
+ * `raw` is { shouldStart: [{id, started}], shouldNotStart: [{id, started}] }, saved by a person.
+ * No asks at all is "not tried"; a list that cannot be read throws (it is never turned into "not tried" or "fine").
+ */
+export function evaluateTriggers(raw) {
+  if (raw === undefined || raw === null) return { status: TRIGGERS_NOT_TRIED, shouldStart: 0, shouldNotStart: 0, missed: [], wrongStart: [] };
+  if (typeof raw !== "object" || Array.isArray(raw)) throw new Error("triggers must be an object with shouldStart and shouldNotStart");
+  const lists = {};
+  const seen = new Set();
+  for (const key of ["shouldStart", "shouldNotStart"]) {
+    const list = raw[key] ?? [];
+    if (!Array.isArray(list)) throw new Error(`triggers.${key} must be a list`);
+    lists[key] = list.map((a) => {
+      const id = clean(a?.id);
+      if (!id) throw new Error(`triggers.${key}: an ask has no id`);
+      if (seen.has(id)) throw new Error(`triggers: ask ${id} is listed twice`);
+      seen.add(id);
+      if (typeof a.started !== "boolean") throw new Error(`triggers: ask ${id} needs started true or false`);
+      return { id, started: a.started };
+    });
+  }
+  const a = lists.shouldStart;
+  const b = lists.shouldNotStart;
+  const missed = a.filter((x) => !x.started).map((x) => x.id);
+  const wrongStart = b.filter((x) => x.started).map((x) => x.id);
+  let status;
+  if (a.length === 0 && b.length === 0) status = TRIGGERS_NOT_TRIED;
+  else if (a.length < MIN_TRIGGER_ASKS || b.length < MIN_TRIGGER_ASKS) status = TRIGGERS_TOO_FEW;
+  else if (missed.length || wrongStart.length) status = TRIGGERS_MISFIRES;
+  else status = TRIGGERS_RIGHT;
+  return { status, shouldStart: a.length, shouldNotStart: b.length, missed, wrongStart };
+}
+
+const FINGERPRINT_RE = /^[0-9a-f]{64}$/;
+
+/** Who ran it, with which model, and for which version of the skill. Throws when any of the three is not on record. */
+export function readRecord(data) {
+  const fingerprint = String(data?.fingerprint ?? "").trim().toLowerCase();
+  if (!FINGERPRINT_RE.test(fingerprint)) throw new Error("fingerprint must be the skill's 64-character fingerprint (scripts/skill-pins.mjs)");
+  const ranBy = clean(data?.ranBy);
+  const model = clean(data?.model);
+  if (!ranBy) throw new Error("ranBy is not on record");
+  if (!model) throw new Error("model is not on record");
+  return { fingerprint, ranBy, model };
+}
+
+export function readSkillFiles(skillDir) {
   if (!skillDir || !existsSync(skillDir)) return [];
   const out = [];
   const walk = (dir) => {
@@ -122,6 +175,7 @@ export async function evaluateSkill(data, skillFiles = []) {
   const k = longest;
 
   const leaks = findHeldOutLeaks(allHeldOut, skillFiles);
+  const triggers = evaluateTriggers(data?.triggers);
 
   const cases = heldOut.map((t) => ({ id: t.id, input: t }));
   const report = await passK({
@@ -170,6 +224,7 @@ export async function evaluateSkill(data, skillFiles = []) {
     noBaseline: noBaseline.map((t) => clean(t.id)),
     leakChecked: Array.isArray(skillFiles) && skillFiles.length > 0,
     leaks,
+    triggers,
     report,
   };
 }
@@ -181,6 +236,10 @@ export function formatEvalSummary(res) {
     `Pass^${res.k} without skill: ${res.withoutPassed}/${res.heldOutTotal}`,
     `Pass^${res.k} with skill: ${res.withPassed}/${res.heldOutTotal}`,
   ];
+  const t = res.triggers;
+  lines.push(`Starts when it should: ${t.status} (${t.shouldStart} asks that should start it, ${t.shouldNotStart} that should not)`);
+  if (t.missed.length) lines.push(`Did not start when it should: ${t.missed.join(", ")}`);
+  if (t.wrongStart.length) lines.push(`Started when it should not: ${t.wrongStart.join(", ")}`);
   if (res.harmed.length > 0) {
     lines.push(`Harmed (passed without skill, failed with skill): ${res.harmed.join(", ")}`);
   }
@@ -194,7 +253,7 @@ export function formatEvalSummary(res) {
 }
 
 /** Load results.json and optional skill files from a results folder. */
-export function loadResultsFolder(folder) {
+export function loadResultsFolder(folder, options = {}) {
   const dir = resolve(folder);
   const resultsPath = join(dir, "results.json");
   if (!existsSync(resultsPath)) throw new Error(`results.json not found in ${folder}`);
@@ -206,7 +265,7 @@ export function loadResultsFolder(folder) {
       : existsSync(join(dir, "SKILL.md"))
         ? dir
         : null;
-  const skillFiles = skillDir ? readSkillFiles(skillDir) : [];
+  const skillFiles = options.skillFiles ?? (skillDir ? readSkillFiles(skillDir) : []);
   return { data, skillFiles };
 }
 
