@@ -49,6 +49,7 @@ test("a finished run is kept once and told; late is told once per gap", async ()
   const later = Date.now() + LATE_MS + 1000; await b.backupLate(); await b.backupLate(later); await b.backupLate(later);
   assert.equal(told.filter((t) => /No tested backup/.test(t)).length, 1);
 });
+// enforces: r-a649c2e9 (AGENTS.md: "Never upload a copy as an artifact.")
 test("the workflow keeps the copy private: no artifact, and only the store step holds the bucket's keys", () => {
   const y = readFileSync(new URL("../.github/workflows/backup.yml", import.meta.url), "utf8"), sh = readFileSync(new URL("../scripts/backup.sh", import.meta.url), "utf8");
   assert.doesNotMatch(y, /upload-artifact|actions\/cache|pull_request/); assert.match(y, /^name: Back up Harbor$/m); assert.match(y, /contents: read/);

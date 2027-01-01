@@ -38,6 +38,7 @@ describe("routing and the guard", () => {
     for (const t of ["intake.score", "sprint.plan", "spec.write", "lld.answer"] as const) assert.ok(NO_TRAINING.includes(route(t, withGemini).provider), t);
   });
   test("the guard refuses team data to Gemini and allows it to Workers AI", () => {
+    // enforces: r-ea42ac08 (AGENTS.md: "never go around it", the data rule)
     assert.throws(() => assertDataRule(route("intake.read", withGemini), "team"), /data rule: intake\.read would send team data to gemini/);
     assert.doesNotThrow(() => assertDataRule(route("intake.read", withGemini, "team"), "team"));
     assert.doesNotThrow(() => assertDataRule(route("intake.read", withGemini), "public"));
