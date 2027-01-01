@@ -1,6 +1,6 @@
 ---
 name: clock-in
-description: How every agent starts, hands over and stops work in Harbor. Use at the start of a session, when stuck, when handing work to another agent, and at the end. The same page for Claude, Grok, Gemini and Antigravity.
+description: How every agent starts, hands over and stops work in Harbor. Use at the start of a session, when stuck, when handing work to another agent, and at the end. The same page for Claude, Grok, Gemini and Antigravity. Do not use it for a quick question that changes nothing.
 ---
 
 # Clock in, clock out
