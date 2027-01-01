@@ -190,7 +190,7 @@ test("in Harbor: with no model there is no comment at all; the pool Harbor ships
 
 test("a model is really picked, and a full day of looks stays inside the free allowance (review)", async () => {
   const { lookPool, worstDayUsd, chooseModel: choose } = await import("../src/second-look.ts");
-  const c = choose(lookPool(), undefined, Date.now());
+  const before = Date.now() - 20, c = choose(lookPool(), undefined, before); // the pool is made a moment after the clock was read, as in Harbor
   assert.match(String(c.model), /^@cf\//);
   assert.ok(worstDayUsd() < 0.11, String(worstDayUsd()));
 });

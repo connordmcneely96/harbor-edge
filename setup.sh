@@ -33355,8 +33355,8 @@ export function readVerdict(text: unknown): { real: boolean; matters: boolean } 
 export const TOKENS_PER_DAY = 600_000;
 /** The most a day of looks could cost if the rest of Harbor had used the free allowance up: one part in ten is the answer. */
 export const worstDayUsd = (): number => { const [i, o] = PRICES[QWEN]!; return (TOKENS_PER_DAY * (0.9 * i + 0.1 * o)) / 1_000_000; };
-/** The open model Harbor already runs on Cloudflare. The numbers are our cap, not a maker's promise, so they don't grow old: read as of now. */
-export const lookPool = (): Pool => makePool([{ model: QWEN, provider: "Cloudflare Workers AI", requestsPerDay: DAILY_MAX * (MAX_FINDINGS + 1), tokensPerDay: TOKENS_PER_DAY, trainsOnPrompts: false, source: "https://developers.cloudflare.com/workers-ai/platform/pricing/", readAt: Date.now(), timeZone: "UTC" }]);
+/** The open model Harbor already runs on Cloudflare. The numbers are our cap, not a maker's promise, so they don't grow old. Dated a minute back: a date even a millisecond ahead of the question counts as unreadable. */
+export const lookPool = (): Pool => makePool([{ model: QWEN, provider: "Cloudflare Workers AI", requestsPerDay: DAILY_MAX * (MAX_FINDINGS + 1), tokensPerDay: TOKENS_PER_DAY, trainsOnPrompts: false, source: "https://developers.cloudflare.com/workers-ai/platform/pricing/", readAt: Date.now() - 60_000, timeZone: "UTC" }]);
 
 /** One model from the free pool for a public job, or why none. Pool and record are passed in. */
 export function chooseModel(pool: Pool, used: unknown, now: number): { model: string; provider: string } | { model: null; why: string } {
