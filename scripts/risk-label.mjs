@@ -7,6 +7,7 @@ import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { onlyCopies } from "./evidence-more.mjs";
 import { isGrader } from "./grader-lock.mjs";
 import { matchProtected } from "./protected-paths.mjs";
 
@@ -15,8 +16,8 @@ export const EXIT_CANT_COMPARE = 2;
 export const HIGH_LINE_THRESHOLD = 400;
 
 const HIGH_PATH_PATTERNS = [
-  { re: /(?:^|\/)(?:auth|signin|sign-in|oauth|login|session|token)(?:[-_.\/]|$)/i, reason: "Touches sign-in code" },
-  { re: /(?:^|\/)(?:pay|payment|payments|spend|billing|stripe|wallet|checkout)(?:[-_.\/]|$)/i, reason: "Touches payments or spend code" },
+  { code: true, re: /(?:^|[-_\/])(?:auth|signin|sign-in|oauth|login|session|token)(?:[-_.\/]|$)/i, reason: "Touches sign-in code" },
+  { code: true, re: /(?:^|[-_\/])(?:pay|payment|payments|spend|billing|stripe|wallet|checkout)(?:[-_.\/]|$)/i, reason: "Touches payments or spend code" },
   { re: /(?:^|\/)(?:migrations?|schema|db|database)(?:[-_.\/]|$)|\.sql$/i, reason: "Touches database shape" },
   { re: /(?:^|\/)(?:\.env(?:\.|$)|secrets?(?:\/|$)|[^/]*\.(?:pem|key|p12|pfx)$|credentials\.json$)/i, reason: "Touches secrets or credentials" },
   { re: /^\.github\//i, reason: "Touches .github workflows or config" },
@@ -56,6 +57,7 @@ export function classifyChanges(files) {
   if (files.length === 0) {
     return { status: "nothing found", label: null, reasons: [], countedLines: 0, setupShLinesLeftOut: 0 };
   }
+  const copies = onlyCopies(files.map((f) => normalizePath(f?.path))); // setup.sh beside src/ only repeats it
   const reasons = [];
   let hasHigh = false;
   let allLow = true;
@@ -76,7 +78,7 @@ export function classifyChanges(files) {
     const namesToCheck = prev && prev !== curr ? [prev, curr] : [curr];
     for (const name of namesToCheck) {
       if (!name) continue;
-      const prot = matchProtected(name);
+      const prot = name === "setup.sh" && copies ? null : matchProtected(name);
       if (prot) {
         hasHigh = true;
         reasons.push({ file: name, reason: typeof prot === "string" ? prot : prot.why || "Protected file or gate" });
@@ -86,7 +88,7 @@ export function classifyChanges(files) {
         reasons.push({ file: name, reason: "Touches a gate, check, or workflow" });
       }
       for (const pat of HIGH_PATH_PATTERNS) {
-        if (pat.re.test(name)) {
+        if (pat.re.test(name) && !(pat.code && isWordsOrLooksOnly(name))) {
           hasHigh = true;
           reasons.push({ file: name, reason: pat.reason });
         }
@@ -95,9 +97,10 @@ export function classifyChanges(files) {
     }
     const testFile =
       entry.isTestFile === true || namesToCheck.some((n) => TEST_PATH_RE.test(n) || TEST_FILE_RE.test(n));
-    if (testFile && removed > 0) {
+    // Editing a line shows as one removed and one added. Only a test file that got shorter lost something.
+    if (testFile && removed > added) {
       hasHigh = true;
-      reasons.push({ file: curr || prev || ".", reason: `Removed ${removed} test line(s)` });
+      reasons.push({ file: curr || prev || ".", reason: `Lost ${removed - added} test line(s)` });
     }
   }
 
@@ -150,9 +153,9 @@ function git(args) {
 
 // --no-renames: a rename shows as a delete plus an add, so both names are checked.
 function parseGitDiff(base, head) {
-  const raw = git(["diff", "--numstat", "--no-renames", `${base}...${head}`]);
+  const raw = git(["diff", "--no-ext-diff", "--numstat", "-z", "--no-renames", `${base}...${head}`]);
   const files = [];
-  for (const line of raw.split(/\r?\n/)) {
+  for (const line of raw.split("\0")) {
     if (!line.trim()) continue;
     const parts = line.split("\t");
     if (parts.length < 3) continue;

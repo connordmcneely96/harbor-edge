@@ -43,7 +43,7 @@ test("401 lines of plain text is high and says why; setup.sh lines are left out"
 test("removed test lines are high and missing undo marks card 'not ready'", () => {
   const res = classifyChanges([{ path: "test/foo.test.ts", added: 0, removed: 3 }]);
   assert.equal(res.label, "high");
-  assert.ok(res.reasons.some((r) => /Removed 3 test line/.test(r.reason)));
+  assert.ok(res.reasons.some((r) => /Lost 3 test line/.test(r.reason)));
   const card = buildCard({ why: "cleanup" }, res);
   assert.match(card, /Status: not ready/);
   assert.match(buildCard({ undo: "revert the PR" }, res), /Status: ready to sort/);
@@ -54,4 +54,11 @@ test("could not compare is never 'low'", () => {
   assert.equal(res.status, "could not compare");
   assert.equal(res.label, null);
   assert.notEqual(res.label, "low");
+});
+
+test("review: a copied setup.sh, an edited test line and a page about sign-in are not high", () => {
+  const label = (...f) => classifyChanges(f.map(([path, added, removed]) => ({ path, added, removed }))).label;
+  assert.equal(label(["src/map.ts", 9, 2], ["setup.sh", 9, 2], ["test/map.test.ts", 4, 1]), "medium");
+  assert.equal(label(["setup.sh", 9, 2]), "high"); assert.equal(label(["docs/sign-in.md", 9, 2]), "low");
+  assert.equal(label(["src/x-signin.ts", 9, 2]), "high"); assert.equal(label(["src/map.ts", 1, 1], ["test/map.test.ts", 1, 4]), "high");
 });
