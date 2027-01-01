@@ -117,15 +117,20 @@ export function buildPinList(skillsDir, options = {}) {
     if (HIDDEN_NAME_RE.test(name)) {
       warnings.unshift({ kind: "hidden-char-name", path: name, detail: "Hidden character in skill folder name" });
     }
+    // An approval and a test belong to the version they were given for. Changed content loses both until a person looks again.
+    const same = prev?.fingerprint === report.fingerprint;
+    const before = same ? prev?.previousApproval : prev?.approvedBy && prev.approvedBy !== NOT_APPROVED_FOR_VERSION && prev.approvedBy !== "not on record" ? { date: prev.date ?? "not on record", approvedBy: prev.approvedBy, fingerprint: prev.fingerprint } : prev?.previousApproval;
+    const approvedBy = options.approvedBy ?? (same ? prev?.approvedBy : before ? NOT_APPROVED_FOR_VERSION : null) ?? "not on record";
     skills.push({
       name,
       fingerprint: report.fingerprint,
       fileCount: files.length,
       source: options.source ?? prev?.source ?? "local",
       licence: report.licence,
-      date: options.date ?? prev?.date ?? "not on record",
-      approvedBy: options.approvedBy ?? prev?.approvedBy ?? "not on record",
-      proof: normalizeProof(options.proofBySkill?.[name] ?? prev?.proof),
+      date: options.date ?? (same ? prev?.date : null) ?? "not on record",
+      approvedBy,
+      ...(approvedBy === NOT_APPROVED_FOR_VERSION && before ? { previousApproval: before } : {}),
+      proof: normalizeProof(options.proofBySkill?.[name] ?? (same ? prev?.proof : null)),
       warnings,
       files,
     });
@@ -219,7 +224,9 @@ export function checkPins(skillsDir, pinsPath) {
     }
   }
 
-  const differs = newSkills.length > 0 || removedSkills.length > 0 || changedSkills.length > 0;
+  // Writing the list again does not approve anything: a pinned version nobody looked at still counts as a difference.
+  const waiting = unchangedSkills.filter((n) => prevMap.get(n)?.approvedBy === NOT_APPROVED_FOR_VERSION);
+  const differs = newSkills.length > 0 || removedSkills.length > 0 || changedSkills.length > 0 || waiting.length > 0;
   return {
     exitCode: differs ? 3 : 0,
     status: differs ? "differs" : "same",
@@ -227,6 +234,7 @@ export function checkPins(skillsDir, pinsPath) {
     removedSkills,
     changedSkills,
     unchangedSkills,
+    notApproved: waiting,
   };
 }
 
@@ -268,11 +276,7 @@ if (isMain) {
       const pinsPath = resolve(args.pinsFile);
       let existing = null;
       if (existsSync(pinsPath)) {
-        try {
-          existing = JSON.parse(readFileSync(pinsPath, "utf8"));
-        } catch {
-          existing = null;
-        }
+        existing = JSON.parse(readFileSync(pinsPath, "utf8")); // unreadable stops here: writing over it would lose every approval
       }
       const list = buildPinList(args.skillsDir, {
         existing,

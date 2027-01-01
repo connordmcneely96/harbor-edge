@@ -104,3 +104,15 @@ test("symlink leaving folder and hidden characters in names are flagged", () => 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("review: writing the list again never approves a changed skill, and a broken list is not overwritten", async () => {
+  const { mkdtempSync, mkdirSync, writeFileSync, readFileSync } = await import("node:fs"), { tmpdir } = await import("node:os"), { join } = await import("node:path"), { spawnSync } = await import("node:child_process");
+  const d = mkdtempSync(join(tmpdir(), "pins-")), s = join(d, "skills", "a"), list = join(d, "pins.json"), run = (...x) => spawnSync(process.execPath, ["scripts/skill-pins.mjs", ...x, "--dir", join(d, "skills"), "--file", list], { encoding: "utf8" });
+  mkdirSync(s, { recursive: true }); writeFileSync(join(s, "SKILL.md"), "---\nname: a\ndescription: x\n---\none\n");
+  assert.equal(run("--write", "--approved-by", "Connor", "--date", "2026-12-31").status, 0); assert.equal(run("--check").status, 0);
+  writeFileSync(join(s, "SKILL.md"), "---\nname: a\ndescription: x\n---\ntwo\n"); assert.equal(run("--check").status, 3);
+  run("--write"); const again = run("--check"); assert.equal(again.status, 3); assert.deepEqual(JSON.parse(again.stdout).notApproved, ["a"]);
+  run("--write"); const e = JSON.parse(readFileSync(list, "utf8")).skills[0]; assert.equal(e.approvedBy, "not approved for this version"); assert.equal(e.previousApproval.approvedBy, "Connor");
+  run("--write", "--approved-by", "Kurt"); assert.equal(run("--check").status, 0);
+  writeFileSync(list, "{ broken"); assert.equal(run("--write").status, 2); assert.equal(readFileSync(list, "utf8"), "{ broken");
+});
