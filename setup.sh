@@ -46397,6 +46397,7 @@ cat > package.json <<'HARBOR_EOF'
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
     "check-embeds": "node scripts/check-embeds.mjs",
+    "prompt-scores": "node scripts/prompt-scores.mjs",
     "registry": "node scripts/build-registry.mjs",
     "check-registry": "node scripts/build-registry.mjs --check",
     "test": "node --import ./test/hooks.mjs --test test/*.test.mjs test/*.test.ts test/intake/*.test.ts",
