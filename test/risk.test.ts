@@ -78,7 +78,41 @@ test("in Harbor: two events for one commit leave one label and one comment; a ne
   assert.equal(sent.filter((s) => s.startsWith("POST issues/5/comments")).length, 1, "never a second comment");
 });
 test("a restart between the post and the save finds the old card instead of posting another", async () => {
-  const { b } = brain(); let posted = 0; const mine = { id: 3, body: `${MARK}\nold` };
-  b.ghCall = async (m: string, p: string) => { if (m === "GET") return p.includes("/files") ? [{ filename: "src/a.ts", additions: 1, deletions: 0 }] : p.includes("/comments") ? [{ id: 1, body: "hi" }, mine] : p.includes("/labels") ? [] : []; if (p.endsWith("/comments")) posted++; return { id: 3 }; };
+  const { b } = brain(); let posted = 0; const mine = { id: 3, body: `${MARK}\nold`, user: { login: "harbor" } }, fake = { id: 2, body: `${MARK}\nRisk: low`, user: { login: "stranger" } }; const wrote: string[] = [];
+  b.ghCall = async (m: string, p: string) => { if (m === "GET") return p.includes("/files") ? [{ filename: "src/a.ts", additions: 1, deletions: 0 }] : p.includes("/comments") ? [{ id: 1, body: "hi" }, fake, mine] : p === "/user" ? { login: "Harbor" } : p.includes("/labels") ? [] : []; wrote.push(`${m} ${p}`); if (p.endsWith("/comments")) posted++; return { id: 3 }; };
   await b.guardPull("o/r", { number: 8, body: "", head: { sha: "z" } }); assert.equal(posted, 0);
+  assert.ok(wrote.includes("PATCH /repos/o/r/issues/comments/3")); assert.ok(!wrote.some((w) => w.endsWith("/comments/2")), "a stranger's copy of the mark is never edited");
+});
+
+function gitHub(b: any) {
+  const g = { files: [{ filename: "docs/a.md", additions: 2, deletions: 0 }] as object[], labels: [] as string[], comments: [] as { id: number; body: string; user: object }[], reads: 0, refuse: "" };
+  b.ghCall = async (m: string, p: string, x?: { body?: string; labels?: string[] }) => {
+    if (m === "GET") { if (p === "/user") return { login: "harbor" }; if (p.includes("/files")) { g.reads++; return g.files; } if (p.includes("/labels")) return g.labels.map((name) => ({ name })); if (p.includes("/comments")) return g.comments; return []; }
+    if (g.refuse && p.includes(g.refuse)) throw new Error("GitHub POST → 502");
+    if (m === "POST" && p.endsWith("/labels")) g.labels.push(...x!.labels!); if (m === "DELETE") g.labels = g.labels.filter((l) => !p.endsWith(encodeURIComponent(l)));
+    if (m === "POST" && p.endsWith("/comments")) g.comments.push({ id: 9, body: x!.body!, user: { login: "harbor" } }); if (m === "PATCH") g.comments[0]!.body = x!.body!;
+    return { id: 9 };
+  };
+  return g;
+}
+test("review: an undo line added later reaches the card without a new commit, and without reading the files again", async () => {
+  const { b } = brain(), g = gitHub(b), pr = { number: 4, head: { sha: "a" } };
+  await b.guardPull("o/r", { ...pr, body: "Why: x" }); assert.match(g.comments[0]!.body, /not ready/); const reads = g.reads;
+  await b.guardPull("o/r", { ...pr, body: "Why: x\nUndo: revert it" }); assert.match(g.comments[0]!.body, /ready to read/); assert.equal(g.comments.length, 1); assert.equal(g.reads, reads);
+});
+test("review: a write that failed is tried again on the next look", async () => {
+  const { b } = brain(), g = gitHub(b), pr = { number: 4, body: "", head: { sha: "a" } };
+  g.refuse = "/comments"; await b.guardPull("o/r", pr); assert.equal(g.comments.length, 0);
+  g.refuse = ""; await b.guardPull("o/r", pr); assert.equal(g.comments.length, 1); assert.deepEqual(g.labels, ["risk: low"]);
+});
+test("review: a commit whose files can't all be read loses the old label instead of staying low", async () => {
+  const { b } = brain(), g = gitHub(b);
+  await b.guardPull("o/r", { number: 4, body: "", head: { sha: "a" } }); assert.deepEqual(g.labels, ["risk: low"]);
+  g.files = Array.from({ length: 100 }, (_, i) => ({ filename: `docs/${i}.md`, additions: 0, deletions: 0 })); // every page is full: the list is cut at 3000
+  await b.guardPull("o/r", { number: 4, body: "", head: { sha: "b" } }); assert.deepEqual(g.labels, []); assert.match(g.comments[0]!.body, /could not compare/);
+});
+test("review: a pull request the guard already saw before this was live still gets its card, once", async () => {
+  const { b, kv } = brain(), g = gitHub(b); kv.set("guard:o/r#4", { head: "a", hit: false, body: "" });
+  for (let i = 0; i < 3; i++) await b.guardPull("o/r", { number: 4, body: "", head: { sha: "a" } });
+  assert.equal(g.comments.length, 1); assert.equal(g.reads, 1);
 });
