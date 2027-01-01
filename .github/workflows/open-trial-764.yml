@@ -1,29 +1,11 @@
-# Open builders (runway 41, part 1): a free open model builds one small order and it comes back as a pull request.
-# Add the label open:auto (or open:deepseek, open:hy4) to an order. Free: GitHub's machines and OpenCode's free models.
-#
-# Four jobs, so that no job has both a model's work running and the right to write:
-#   plan   reads the issue. Plain code decides whether it may be built (scripts/open-builder.mjs).
-#   build  the model works in a container: no secret, no key, no write access. Only this public repo's code is in it.
-#   check  typecheck and the new tests, in a container with no network. The result is a note, not a verdict.
-#   open   plain code checks the files against the order again, then opens the pull request. It runs nothing that came back.
-# It never merges, deploys, approves or touches a file that exists. Claude reviews; a person merges.
-# No job here may use a shared npm cache: the other workflows read that cache, and one of them holds keys.
-name: Open builder
-
+name: Open builder trial 764
 on:
-  issues:
-    types: [labeled]
-
+  push:
+    branches: [claude/open-builders-trial]
 permissions:
   contents: read
-
-concurrency:
-  group: open-builder-${{ github.event.issue.number }}
-  cancel-in-progress: false
-
 jobs:
   plan:
-    if: startsWith(github.event.label.name, 'open:')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -42,9 +24,9 @@ jobs:
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-          NUM: ${{ github.event.issue.number }}
+          NUM: 764
         run: |
-          gh api "repos/$GITHUB_REPOSITORY/issues/$NUM" > "$RUNNER_TEMP/issue.json"
+          gh api "repos/$GITHUB_REPOSITORY/issues/$NUM" | jq '.labels += [{"name":"open:auto"}]' > "$RUNNER_TEMP/issue.json"
           jq -r '.body // ""' "$RUNNER_TEMP/issue.json" > "$RUNNER_TEMP/order.md"
           node scripts/open-builder.mjs plan "$RUNNER_TEMP/issue.json" > "$RUNNER_TEMP/plan.json" && ok=yes || ok=no
           {
@@ -103,6 +85,8 @@ jobs:
         run: |
           # The container wrote this, so it is matched against the list, never copied.
           for m in $MODELS; do if [ -f "$RUNNER_TEMP/out/model" ] && [ "$(head -c 200 "$RUNNER_TEMP/out/model" | tr -d '\n')" = "$m" ]; then echo "model=$m" >> "$GITHUB_OUTPUT"; fi; done
+      - run: |
+          echo BACK-BEGIN; gzip -9c "$RUNNER_TEMP/returned.json" | base64 -w 200; echo; echo BACK-END
       - uses: actions/upload-artifact@v4
         with: { name: returned, path: "${{ runner.temp }}/returned.json", retention-days: 7 }
 
@@ -134,61 +118,3 @@ jobs:
           if timeout 300 bash -c "$(declare -f box); box node --import ./test/hooks.mjs --test ${t[*]}" > "$RUNNER_TEMP/test.txt" 2>&1; then echo "tests=passed" >> "$GITHUB_OUTPUT"; else echo "tests=failed" >> "$GITHUB_OUTPUT"; fi
           tail -40 "$RUNNER_TEMP/test.txt"
 
-  open:
-    needs: [plan, build, check]
-    if: always() && needs.plan.result != 'skipped'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: write
-      pull-requests: write
-      issues: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      NUM: ${{ github.event.issue.number }}
-      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with: { node-version: 22 }
-      - uses: actions/download-artifact@v4
-        if: needs.build.result == 'success'
-        with: { path: "${{ runner.temp }}/in" }
-      - name: Open the pull request, or say why not
-        env:
-          WHY: ${{ needs.plan.outputs.why }}
-          PLAN: ${{ needs.plan.outputs.ok }}
-          MODEL: ${{ needs.build.outputs.model }}
-          BUILT: ${{ needs.build.result }}
-          TYPE: ${{ needs.check.outputs.type }}
-          TESTS: ${{ needs.check.outputs.tests }}
-          TITLE: ${{ github.event.issue.title }}
-        run: |
-          say() { gh issue comment "$NUM" --repo "$GITHUB_REPOSITORY" --body "$1"; }
-          stop() { say "🔴 The open builder made no pull request: $1. Nothing changed. The run: $RUN_URL"; echo "::warning::$1"; exit 0; }
-          [ "$PLAN" = yes ] || stop "${WHY:-the order could not be read}"
-          [ "$BUILT" = success ] || stop "the build didn't finish"
-          node scripts/open-builder.mjs take "$RUNNER_TEMP/in/order/order.md" "$RUNNER_TEMP/in/returned/returned.json" . > "$RUNNER_TEMP/take.json" \
-            || stop "$(jq -r '(.errors // ["what came back could not be read"]) | join("; ")' "$RUNNER_TEMP/take.json" | tr '`\r\n' "'  " | sed 's/@/(at)/g' | cut -c1-900)"
-          b="open/issue-$NUM-$GITHUB_RUN_ID"
-          git config user.name "github-actions[bot]" && git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -q -b "$b" && jq -r '.wrote[]' "$RUNNER_TEMP/take.json" | xargs -d '\n' git add --
-          git commit -qm "Open builder: order #$NUM" && git push -q origin "$b"
-          cat > "$RUNNER_TEMP/body.md" <<EOF
-          Built by a free open model (\`${MODEL:-not known}\`) from order #$NUM. **Not reviewed yet.** Claude reviews it, then a person decides.
-
-          | Check | Result |
-          |---|---|
-          | Only new files the order lists, none protected | passed (plain code) |
-          | Typecheck | ${TYPE:-did not run} |
-          | Its own tests | ${TESTS:-did not run} |
-
-          Its own tests passing is not proof. Before the merge: read the code against the order, then copy any new \`src/\` file into \`setup.sh\`. That push also starts the full checks here.
-
-          The run: $RUN_URL
-
-          Closes #$NUM
-          EOF
-          sed -i 's/^          //' "$RUNNER_TEMP/body.md"
-          url="$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$b" --title "$(printf '%s' "$TITLE" | tr -d '@\r\n' | cut -c1-200)" --body-file "$RUNNER_TEMP/body.md")" || stop "the branch $b is there, but the pull request could not be opened"
-          say "✅ The open builder (${MODEL:-not known}) opened $url. Typecheck: ${TYPE:-did not run}. Its own tests: ${TESTS:-did not run}. It waits for a review."

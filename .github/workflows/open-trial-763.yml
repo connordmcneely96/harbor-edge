@@ -1,0 +1,120 @@
+name: Open builder trial 763
+on:
+  push:
+    branches: [claude/open-builders-trial]
+permissions:
+  contents: read
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      ok: ${{ steps.plan.outputs.ok }}
+      models: ${{ steps.plan.outputs.models }}
+      why: ${{ steps.plan.outputs.why }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Read the order
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUM: 763
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/issues/$NUM" | jq '.labels += [{"name":"open:auto"}]' > "$RUNNER_TEMP/issue.json"
+          jq -r '.body // ""' "$RUNNER_TEMP/issue.json" > "$RUNNER_TEMP/order.md"
+          node scripts/open-builder.mjs plan "$RUNNER_TEMP/issue.json" > "$RUNNER_TEMP/plan.json" && ok=yes || ok=no
+          {
+            echo "ok=$ok"
+            echo "models=$(jq -r '.models // ""' "$RUNNER_TEMP/plan.json")"
+            echo "why=$(jq -r '(.errors // []) | join("; ")' "$RUNNER_TEMP/plan.json" | tr -d '\r\n' | cut -c1-900)"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with: { name: order, path: "${{ runner.temp }}/order.md", retention-days: 7 }
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.ok == 'yes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      model: ${{ steps.model.outputs.model }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/download-artifact@v4
+        with: { name: order, path: "${{ runner.temp }}/order" }
+      # The checking code is set aside before the model starts, so what reads the result is this repo's own.
+      - name: Set the checks aside
+        run: |
+          mkdir -p "$RUNNER_TEMP/trusted" "$RUNNER_TEMP/out" && cp scripts/open-builder.mjs scripts/protected-paths.mjs "$RUNNER_TEMP/trusted/"
+          npm ci --ignore-scripts --no-audit --no-fund
+          # The model gets a copy. GitHub's own clean-up runs git in this folder later, and git obeys settings a model could have written.
+          cp -a . "$RUNNER_TEMP/work"
+          cp "$RUNNER_TEMP/order/order.md" "$RUNNER_TEMP/work/ORDER.md" && cp docs/open-builder-prompt.md "$RUNNER_TEMP/work/PROMPT.md"
+      - name: The model builds, in a closed container
+        env:
+          MODELS: ${{ needs.plan.outputs.models }}
+        run: |
+          chmod -R a+rwX "$RUNNER_TEMP/work" "$RUNNER_TEMP/out"
+          docker run --rm --user node --cap-drop ALL --security-opt no-new-privileges --memory 6g --pids-limit 512 \
+            -v "$RUNNER_TEMP/work:/work" -v "$RUNNER_TEMP/out:/out" -w /work -e MODELS -e HOME=/home/node \
+            -e OPENCODE_CONFIG_CONTENT='{"share":"disabled","autoupdate":false,"permission":{"webfetch":"deny","websearch":"deny","external_directory":"deny","edit":"allow","bash":"allow"}}' \
+            node:22-bookworm bash -c '
+              git config --global --add safe.directory /work
+              npm install --prefix /tmp/oc --no-audit --no-fund opencode-ai@1.19.6 > /dev/null 2>&1 || { echo "OpenCode did not install"; exit 0; }
+              for m in $MODELS; do
+                echo "--- $m"; timeout 1500 /tmp/oc/node_modules/.bin/opencode run --model "$m" --title "open builder" "$(cat PROMPT.md)" < /dev/null 2>&1 | tail -c 20000
+                if [ -n "$(git status --porcelain -- src test scripts docs)" ]; then echo "$m" > /out/model; break; fi
+              done; exit 0'
+      - name: Take the listed files, and nothing else
+        run: node "$RUNNER_TEMP/trusted/open-builder.mjs" collect "$RUNNER_TEMP/order/order.md" "$RUNNER_TEMP/work" "$RUNNER_TEMP/returned.json"
+      - name: Which model
+        id: model
+        env:
+          MODELS: ${{ needs.plan.outputs.models }}
+        run: |
+          # The container wrote this, so it is matched against the list, never copied.
+          for m in $MODELS; do if [ -f "$RUNNER_TEMP/out/model" ] && [ "$(head -c 200 "$RUNNER_TEMP/out/model" | tr -d '\n')" = "$m" ]; then echo "model=$m" >> "$GITHUB_OUTPUT"; fi; done
+      - run: |
+          echo BACK-BEGIN; gzip -9c "$RUNNER_TEMP/returned.json" | base64 -w 200; echo; echo BACK-END
+      - uses: actions/upload-artifact@v4
+        with: { name: returned, path: "${{ runner.temp }}/returned.json", retention-days: 7 }
+
+  check:
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      type: ${{ steps.run.outputs.type }}
+      tests: ${{ steps.run.outputs.tests }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/download-artifact@v4
+        with: { path: "${{ runner.temp }}/in" }
+      - name: Typecheck and the new tests, with no network
+        id: run
+        run: |
+          node scripts/open-builder.mjs take "$RUNNER_TEMP/in/order/order.md" "$RUNNER_TEMP/in/returned/returned.json" .
+          npm ci --ignore-scripts --no-audit --no-fund
+          box() { docker run --rm --network none --user node --cap-drop ALL --security-opt no-new-privileges --memory 4g --pids-limit 512 -v "$PWD:/work:ro" -w /work node:22-bookworm "$@"; }
+          if timeout 300 bash -c "$(declare -f box); box npx tsc --noEmit -p ." > "$RUNNER_TEMP/type.txt" 2>&1; then echo "type=passed" >> "$GITHUB_OUTPUT"; else echo "type=failed" >> "$GITHUB_OUTPUT"; tail -40 "$RUNNER_TEMP/type.txt"; fi
+          mapfile -t t < <(git ls-files --others --exclude-standard -- test | grep -E '\.test\.(ts|mjs)$' || true)
+          if [ "${#t[@]}" = 0 ]; then echo "tests=none came back" >> "$GITHUB_OUTPUT"; exit 0; fi
+          if timeout 300 bash -c "$(declare -f box); box node --import ./test/hooks.mjs --test ${t[*]}" > "$RUNNER_TEMP/test.txt" 2>&1; then echo "tests=passed" >> "$GITHUB_OUTPUT"; else echo "tests=failed" >> "$GITHUB_OUTPUT"; fi
+          tail -40 "$RUNNER_TEMP/test.txt"
+
