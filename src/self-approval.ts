@@ -217,6 +217,17 @@ export function countsAsYes(
 
 const KNOWN_BLAST_RADIUS: ReadonlyMap<string, BlastRadius> = new Map([
   [
+    "build", // what Harbor's own code allows: the builder opens one pull request, and only a person merges or deploys
+    {
+      files: "changes on a new branch",
+      spaces: "not known",
+      repos: "one pull request in the repo you pick",
+      people: "not known",
+      money: "not known",
+      outsideWorld: "not known",
+    },
+  ],
+  [
     "read",
     {
       files: "read only",

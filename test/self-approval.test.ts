@@ -223,3 +223,18 @@ test("the command is matched only with an ID", () => {
   assert.deepEqual(repoCommand("replay H-7K2Q9F"), { kind: "replay", id: "H-7K2Q9F" });
   assert.equal(repoCommand("replay this"), null);
 });
+
+test("review: a tap on Skip is on record as skip, never as a yes, and does not clear a later action", async () => {
+  const { b } = brain();
+  assert.equal(await b.personVoter(msg(["u1"]), 1, "url:x", "skip"), "u1");
+  let r = await b.replayById("url:x"); assert.match(r, /skip, counted by Connor/); assert.doesNotMatch(r, /yes, counted/);
+  await b.recordEvent("url:x", { kind: "action", label: "build requested" });
+  r = await b.replayById("url:x"); assert.match(r, /NO YES ON RECORD/);
+});
+test("review: an approve with no member behind it is refused", async () => {
+  const { b } = brain();
+  assert.match(await b.approveById("url:x", "Connor"), /can't tell who answered/);
+});
+test("review: a build's reach says what Harbor allows, and what is not known", () => {
+  const r = blastRadius("build"); assert.match(r.repos, /one pull request/); assert.equal(r.money, "not known");
+});

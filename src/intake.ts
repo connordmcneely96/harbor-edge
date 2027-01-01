@@ -233,11 +233,12 @@ type CardPoll = { itemId: string; answers: (string | "skip" | "all")[] };
 const BUTTON_HOURS = 768;
 /** Runway 161, part 2: what Harbor says when a yes does not count. */
 const CANT_TELL = "I can't tell who answered. Please try again.";
-const notCounted = (v: YesVerdict) => `That yes did not count: ${v.reason.replace(/\.$/, "")}. Only a person's yes opens this. Nothing changed.`;
+const notCounted = (v: YesVerdict) => `That answer did not count: ${v.reason.replace(/\.$/, "")}. Only a person's answer counts here. Nothing changed.`;
 /** One line before a yes: what it can reach. "Not known" stays "not known". */
 function reachLine(action = "build"): string {
-  const r = blastRadius(action), known = (Object.entries(r) as [string, string][]).filter(([, v]) => v !== "not known");
-  return known.length ? `Reach: ${known.map(([k, v]) => `${k} ${v}`).join("; ")}.` : "Reach: not known.";
+  const r = blastRadius(action), all = Object.entries(r) as [string, string][], known = all.filter(([, v]) => v !== "not known"), rest = all.filter(([, v]) => v === "not known").map(([k]) => (k === "outsideWorld" ? "the outside world" : k));
+  if (!known.length) return "Reach: not known.";
+  return `Reach: ${known.map(([, v]) => v).join(", ")}.${action === "build" ? " A person still merges and deploys." : ""}${rest.length ? ` Not known: ${rest.join(", ")}.` : ""}`;
 }
 /** A spec draft's buttons (635A): approve (only when the gate allows), revise, drop. */
 type SpecPoll = { itemId: string; answers: ("approve" | "revise" | "drop")[] };
@@ -5623,18 +5624,18 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
    * Runway 161: the first voter on this answer whose yes counts. Both rules must pass: the old "not an agent" rule and countsAsYes.
    * A vote that doesn't count changes nothing and is answered once in the thread. A member list that can't be read counts nobody.
    */
-  private async personVoter(m: Msg, answerId: number, itemId?: string, where?: { space: string; root: string }): Promise<string | undefined> {
+  private async personVoter(m: Msg, answerId: number, itemId?: string, tapped = "yes"): Promise<string | undefined> {
     const voters = (m.poll?.votes ?? []).find((v) => v.answerId === answerId)?.memberIds ?? [];
     if (!voters.length) return undefined;
     const row = itemId ? this.ctx.storage.sql.exec("SELECT created_at, space_id, root_id FROM items WHERE id = ?", itemId).toArray()[0] : undefined;
-    const sp = where ?? (row?.space_id && row.root_id ? { space: String(row.space_id), root: String(row.root_id) } : undefined);
+    const sp = row?.space_id && row.root_id ? { space: String(row.space_id), root: String(row.root_id) } : undefined;
     const ok = await this.yesVerdicts(itemId ?? `poll:${m.id}`, Number(row?.created_at) || 1, voters, "tap");
     if (!ok.readable && sp) await this.tellOnce(sp.space, sp.root, `${m.id}:unreadable`, CANT_TELL);
     let found: string | undefined;
     for (const id of voters) {
       const v = ok.results.get(id);
-      if (v?.counts) { found ??= id; if (itemId) await this.recordAnswer(itemId, id, v, "tap"); }
-      else if (v && sp) { await this.tellOnce(sp.space, sp.root, `${m.id}:${id}:${answerId}`, notCounted(v)); if (itemId) await this.recordAnswer(itemId, id, v, "tap"); }
+      if (v?.counts) { found ??= id; if (itemId) await this.recordAnswer(itemId, id, v, "tap", tapped); }
+      else if (v && sp) { await this.tellOnce(sp.space, sp.root, `${m.id}:${id}:${answerId}`, notCounted(v)); if (itemId) await this.recordAnswer(itemId, id, v, "tap", tapped); }
     }
     return found;
   }
@@ -5671,8 +5672,9 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   }
 
   /** Runway 161: one answer on record (who, how, counted or not). Kept per card, capped, repeats of the same answer not added. Never throws. */
-  private async recordAnswer(itemId: string, memberId: string, v: YesVerdict, how: string): Promise<void> {
-    await this.recordEvent(itemId, { kind: "answer", label: `${how}: ${v.counts ? "yes, counted" : `yes, not counted (${v.reason.replace(/\.$/, "")})`}`, actor: await this.nameOf(memberId).catch(() => "") || "unknown member", yes: true, person: v.counts });
+  private async recordAnswer(itemId: string, memberId: string, v: YesVerdict, how: string, tapped = "yes"): Promise<void> {
+    const no = /^(?:skip|drop|revise)$/.test(tapped), word = no ? tapped : "yes"; // a tap on Skip is an answer, never a yes
+    await this.recordEvent(itemId, { kind: "answer", label: `${how}: ${word}, ${v.counts ? "counted" : `not counted (${v.reason.replace(/\.$/, "")})`}`, actor: await this.nameOf(memberId).catch(() => "") || "unknown member", yes: !no, person: v.counts });
   }
 
   private async recordEvent(itemId: string, e: Omit<ReplayEvent, "at" | "requestId">): Promise<void> {
@@ -6015,19 +6017,19 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const sp = await this.ctx.storage.get<SpecPoll>(`specpoll:${messageId}`);
     if (sp) {
       const { message } = (await this.harbor("GET", `/v1/spaces/${spaceId}/messages/${messageId}`)) as { message: Msg };
-      const voter = await this.personVoter(message, answerId, sp.itemId);
+      const voter = await this.personVoter(message, answerId, sp.itemId, sp.answers[answerId - 1]);
       if (voter) await this.actOnSpecVote(sp, answerId, voter, []);
       return;
     }
     const poll = await this.ctx.storage.get<CardPoll>(`poll:${messageId}`);
     if (!poll) return;
     const { message } = (await this.harbor("GET", `/v1/spaces/${spaceId}/messages/${messageId}`)) as { message: Msg };
-    if (!(await this.votedByPerson(message, answerId, poll.itemId))) return;
+    if (!(await this.votedByPerson(message, answerId, poll.itemId, poll.answers[answerId - 1]))) return;
     await this.actOnVote(poll, answerId, []);
   }
 
-  private async votedByPerson(m: Msg, answerId: number, itemId?: string): Promise<boolean> {
-    return (await this.personVoter(m, answerId, itemId)) !== undefined;
+  private async votedByPerson(m: Msg, answerId: number, itemId?: string, tapped?: string): Promise<boolean> {
+    return (await this.personVoter(m, answerId, itemId, tapped)) !== undefined;
   }
 
   private async actOnVote(poll: CardPoll, answerId: number, log: string[]): Promise<void> {
@@ -6060,7 +6062,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const sp = await this.ctx.storage.get<SpecPoll>(`specpoll:${m.id}`);
     if (sp) {
       for (const v of m.poll?.votes ?? []) {
-        const voter = await this.personVoter(m, v.answerId, sp.itemId);
+        const voter = await this.personVoter(m, v.answerId, sp.itemId, sp.answers[v.answerId - 1]);
         if (voter) return void (await this.actOnSpecVote(sp, v.answerId, voter, log));
       }
       return;
@@ -6068,7 +6070,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const poll = await this.ctx.storage.get<CardPoll>(`poll:${m.id}`);
     if (!poll || !m.poll?.votes?.length) return;
     for (const v of m.poll.votes) {
-      if (await this.votedByPerson(m, v.answerId, poll.itemId)) return void (await this.actOnVote(poll, v.answerId, log));
+      if (await this.votedByPerson(m, v.answerId, poll.itemId, poll.answers[v.answerId - 1])) return void (await this.actOnVote(poll, v.answerId, log));
     }
   }
 
@@ -6328,7 +6330,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     if (item.status === "spec") {
       // T17: a waiting spec approves from the one decision list too: same gate, same lane-owner check as the ✅.
       const log: string[] = [];
-      const noYes = await this.typedYes(String(item.id), memberId ?? "");
+      const noYes = memberId ? await this.typedYes(String(item.id), memberId) : CANT_TELL;
       if (noYes) return `⏸ ${noYes} It's still waiting.`;
       const r = await this.approveSpec(String(item.id), memberId ?? who, log, who);
       if (r === "gate-fail") return "🔴 The spec gate refused this spec, so it wasn't filed. Say `revise <ID>: <what to change>` or `skip <ID>`.";
@@ -6340,7 +6342,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const log: string[] = [];
     const no = item.status === "queued" ? await this.secondYes(String(item.id), who, memberId) : "";
     if (no) return `⏸ ${no} **${cell(String(item.title))}** keeps waiting.`;
-    const noYes = await this.typedYes(String(item.id), memberId ?? "");
+    const noYes = memberId ? await this.typedYes(String(item.id), memberId) : CANT_TELL;
     if (noYes) return `⏸ ${noYes} **${cell(String(item.title))}** keeps waiting.`;
     this.ctx.storage.sql.exec("UPDATE items SET approved_by = ? WHERE id = ?", who, item.id);
     await this.requestBuild(String(item.id), log);
