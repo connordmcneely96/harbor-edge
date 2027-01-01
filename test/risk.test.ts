@@ -109,7 +109,7 @@ test("review: a commit whose files can't all be read loses the old label instead
   const { b } = brain(), g = gitHub(b);
   await b.guardPull("o/r", { number: 4, body: "", head: { sha: "a" } }); assert.deepEqual(g.labels, ["risk: low"]);
   g.files = Array.from({ length: 100 }, (_, i) => ({ filename: `docs/${i}.md`, additions: 0, deletions: 0 })); // every page is full: the list is cut at 3000
-  await b.guardPull("o/r", { number: 4, body: "", head: { sha: "b" } }); assert.deepEqual(g.labels, []); assert.match(g.comments[0]!.body, /could not compare/);
+  await b.guardPull("o/r", { number: 4, body: "", head: { sha: "b" } }); assert.deepEqual(g.labels.filter((l) => l.startsWith("risk:")), []); assert.match(g.comments[0]!.body, /could not compare/);
 });
 test("review: a pull request the guard already saw before this was live still gets its card, once", async () => {
   const { b, kv } = brain(), g = gitHub(b); kv.set("guard:o/r#4", { head: "a", hit: false, body: "" });

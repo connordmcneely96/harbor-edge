@@ -4559,7 +4559,7 @@ export class IntakeBrain extends DurableObject<Env> {
    * card and a write that failed is tried again. A pull request from before this was live is read once.
    */
   private async riskPull(repo: string, pr: { number: number; body?: string | null }, head: string, files: GuardFile[] | null): Promise<void> {
-    const at = `risk:${repo.toLowerCase()}#${pr.number}`, notes = riskNotes(pr.body), said = JSON.stringify(notes);
+    const at = `riskcard:${repo.toLowerCase()}#${pr.number}`, notes = riskNotes(pr.body), said = JSON.stringify(notes);
     type Kept = { head: string; comment?: number; body?: string; said?: string; done?: boolean; refused?: number; result?: ReturnType<typeof riskClassify> };
     let was: Kept | undefined, result: ReturnType<typeof riskClassify> | undefined, id: number | undefined;
     try {
@@ -4671,7 +4671,7 @@ export class IntakeBrain extends DurableObject<Env> {
       }
       await this.rereadStages(repo, all);
       for (const p of all.filter((x) => x.state === "open").slice(0, 20)) await this.guardPull(repo, p as { number: number; head?: { sha?: string } });
-      for (const p of all.filter((x) => x.state === "closed")) { await this.ctx.storage.delete(`guard:${repo.toLowerCase()}#${p.number}`); await this.ctx.storage.delete(`risk:${repo.toLowerCase()}#${p.number}`); await this.ctx.storage.delete(`${RULES_KEY}${repo.toLowerCase()}#${p.number}`); }
+      for (const p of all.filter((x) => x.state === "closed")) { await this.ctx.storage.delete(`guard:${repo.toLowerCase()}#${p.number}`); await this.ctx.storage.delete(`riskcard:${repo.toLowerCase()}#${p.number}`); await this.ctx.storage.delete(`${RULES_KEY}${repo.toLowerCase()}#${p.number}`); }
       await this.creditPulls(repo, all);
       const withPull = issuesWithPull(all);
       for (const n of withPull) closeNoRecord(sql, repo, n, "its pull request exists");
