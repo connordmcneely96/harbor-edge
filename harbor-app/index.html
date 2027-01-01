@@ -223,7 +223,7 @@
   <section class="list" id="agents-budget-wrap" aria-labelledby="h-budget" hidden><h2 id="h-budget">Budget this week</h2><ol class="rows" id="agents-budget"></ol></section>
   <section class="list" id="agents-tries-wrap" aria-labelledby="h-tries" hidden><h2 id="h-tries">Last tries</h2><ol class="rows" id="agents-tries"></ol></section>
   <nav class="rows agents-more" aria-label="More about agents">
-    <a class="app-link" href="#/catalog"><b>Tool catalog</b><span class="app-what">What each agent can use</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg></a>
+    <a class="app-link" href="#/catalog"><b>Tools and AI models</b><span class="app-what">What your agents can use, and what it costs</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg></a>
     <a class="app-link" id="agents-manage" href="#/agents"><b>Add or change an agent</b><span class="app-what">Keys and members, in Rowboat</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg></a>
   </nav>
 </main>
@@ -231,10 +231,11 @@
 <main class="screen" id="catalog" hidden aria-labelledby="h-catalog">
   <header class="glass chat-head">
     <a class="icon-btn" href="#/agents" aria-label="Back to Agents"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></a>
-    <h1 id="h-catalog">Tool catalog</h1>
+    <h1 id="h-catalog">Tools and AI</h1>
   </header>
-  <p class="hint">Every tool Harbor has today. Tool servers can be checked, turned on (admins only) and turned off here.</p>
-  <label class="sr" for="catalog-search">Search tools</label>
+  <div class="seg" id="catalog-tabs" role="group" aria-label="What to show"><button type="button" data-show="tools" aria-pressed="true">Tools</button><button type="button" data-show="models" aria-pressed="false">AI models</button></div>
+  <p class="hint" id="catalog-hint">Every tool Harbor has today. Tool servers can be checked, turned on (admins only) and turned off here.</p>
+  <label class="sr" for="catalog-search">Search tools and AI models</label>
   <input class="catalog-search" id="catalog-search" type="search" placeholder="Search by name, maker or what it does" autocomplete="off">
   <p class="hint" id="catalog-status" role="status"></p>
   <div id="catalog-list"></div>

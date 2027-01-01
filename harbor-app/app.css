@@ -314,6 +314,8 @@ a.station-detail{min-height:44px;color:var(--ink)}
 /* Tool catalog (255 / 647Y): opens from the Agents tab. Harbor colors, 44px touch targets. */
 .catalog-search{width:100%;min-height:44px;background:var(--surface);border:1px solid var(--line-strong);border-radius:10px;color:var(--ink);font:inherit;font-size:1rem;padding:10px 12px}
 .catalog-search::placeholder{color:var(--muted)}
+#catalog-tabs{align-self:flex-start;margin:4px 0 8px}
+.catalog-source{display:inline-flex;align-items:center;min-height:44px;margin-top:4px;color:var(--brand);font:600 .875rem var(--sans)}
 .catalog-group h2{font:600 1.125rem var(--sans);margin:18px 0 8px}
 .catalog-card{padding:14px;margin:0 0 8px;overflow-wrap:anywhere}
 .catalog-card h3{margin:0 0 4px;font:600 1rem var(--sans)}

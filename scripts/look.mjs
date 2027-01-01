@@ -25,6 +25,7 @@ export const SCREENS = [
   { id: "Activity", go: "#/activity", see: "#activity .rows li", files: ["spaces.js"] },
   { id: "Agents", go: "#/agents", see: "#agents-crew li", files: ["agents.js"] },
   { id: "Tool catalog", go: "#/catalog", see: "#catalog-list > *", files: ["catalog.js"] },
+  { id: "AI models", go: "#/catalog", tap: "#catalog-tabs [data-show=models]", see: "#catalog-list .catalog-source", files: ["catalog.js", "ai-models.json"] },
   { id: "Chat", go: "#/chat/sp1/r1", see: ".msgs", files: ["chat.js", "rich.js", "chips.js"] },
 ];
 /** Drawn by no screen above, or behind a sign-in or a real phone. Named, so "not tested" is said out loud. */
@@ -95,7 +96,7 @@ async function main(args) {
   writeFileSync(join(dist, "web.html"), "<!doctype html><html><head><title>Rowboat Spaces</title><script src=\"/theme.js\"></script></head><body><h1>Rowboat</h1></body></html>");
   const built = spawnSync(process.execPath, ["web-theme/apply.mjs", dist], { env: { ...process.env, APEX_DOMAIN: "spaces.example.com", AGENT_ORG: "acme" }, encoding: "utf8" });
   if (built.status !== 0) { for (const id of screens) rows.push({ id, at: "390", word: "failed", why: [`the app didn't build: ${plain(built.stderr.trim().split("\n").pop())}`] }); return finish(); }
-  const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".webmanifest": "application/json", ".png": "image/png", ".woff2": "font/woff2", ".svg": "image/svg+xml" };
+  const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".webmanifest": "application/json", ".json": "application/json", ".png": "image/png", ".woff2": "font/woff2", ".svg": "image/svg+xml" };
   const server = createServer((q, r) => {
     let f = normalize(decodeURIComponent(new URL(q.url, "http://x").pathname)); if (f.endsWith("/")) f += "index.html";
     const p = join(dist, f); if (!p.startsWith(dist) || !existsSync(p)) { r.statusCode = 404; return r.end(); }
