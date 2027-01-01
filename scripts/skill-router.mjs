@@ -69,6 +69,9 @@ function extractClause(text, re) {
   return m ? m[1].trim() : "";
 }
 
+/** "Do not use it for …": these words say when a skill does not fit, so they never help to pick it. */
+const DO_NOT_RE = /\bdo\s+not\s+use\s+(?:it\s+)?(?:when|for)\s+([^.]+)\.?/i;
+
 /** Parse one SKILL.md using front matter and headings only. */
 export function parseSkillMd(content, fallbackName, sizeBytes = 0) {
   const text = String(content || "");
@@ -79,7 +82,7 @@ export function parseSkillMd(content, fallbackName, sizeBytes = 0) {
 
   let useWhen = meta.use_when || meta["use-when"] || "";
   if (!useWhen && description) {
-    useWhen = extractClause(description, /\buse\s+(?:it\s+)?when\s+([^.]+)/i) || description;
+    useWhen = extractClause(description, /(?<!\bnot\s)\buse\s+(?:it\s+)?when\s+([^.]+)/i) || description.replace(DO_NOT_RE, " ").trim();
   }
   if (!useWhen) {
     useWhen = headings.find((h) => /^use\b/i.test(h)) || "";
@@ -87,7 +90,7 @@ export function parseSkillMd(content, fallbackName, sizeBytes = 0) {
 
   let doNotUseWhen = meta.do_not_use_when || meta["do-not-use-when"] || "";
   if (!doNotUseWhen && description) {
-    doNotUseWhen = extractClause(description, /\bdo\s+not\s+use\s+(?:it\s+)?(?:when|for)\s+([^.]+)/i);
+    doNotUseWhen = extractClause(description, DO_NOT_RE);
   }
   if (!doNotUseWhen) {
     const heading = headings.find((h) => /\bdo\s+not\s+use\b|\bdon't\s+use\b|\bnot\s+for\b/i.test(h));
