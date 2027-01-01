@@ -7351,6 +7351,7 @@ import { connectionsText, cutServer, openConnection, parseScopeCommand, scopeRef
 import { renderSkill, renderSkills, skillsIntent } from "./skills";
 import { nightCommand } from "./night-shift"; // runway 284, part 2
 import { deadLetterCommand } from "./dead-letter";
+import { candidatesText, scriptCandidatesIntent } from "./script-candidates";
 import { receiptsCommand } from "./doc-receipt";
 import { quizCommand } from "./knowledge-quiz";
 import { askDelivery } from "./delivery-words"; // runway 148, part 2
@@ -7865,6 +7866,7 @@ export class AgentBrain extends DurableObject<Env> {
       // Runway 192, part 2: "set aside", "try again <n>", "drop <n>". Before the rest: "drop 12" is not a card's tracker ID.
       const dl = action === "chat" ? deadLetterCommand(inv.trigger.body, selfName) : null;
       if (dl) { await this.loadNames(); return void (await say(await intake.deadLetters(dl, !this.agents.has(inv.trigger.authorId), spaceId).catch(() => "Could not read the set-aside list. That is not the same as nothing set aside."))); }
+      if (action === "chat" && scriptCandidatesIntent(withoutSelf(inv.trigger.body, selfName))) return void (await say(await intake.scriptCandidates(spaceId).catch(() => candidatesText(null)))); // runway 171, part 2
       const dr = action === "chat" ? receiptsCommand(inv.trigger.body, selfName) : null; // runway 194: receipts / undo <n>
       if (dr) { await this.loadNames(); return void (await say(await intake.docReceipts(dr, !this.agents.has(inv.trigger.authorId), this.names.get(inv.trigger.authorId) ?? "someone", spaceId))); }
       // People decide. An agent can mention this agent too (Grok and Gemini, 22 Dec), so its words never approve or start anything.
@@ -10477,7 +10479,8 @@ import { silenceLine, silenceWatch } from "./silence";
 import { tideReport, type Fact, type TideReport } from "./tide";
 import { readTeam, recordLine, recordNight, type RecordIO } from "./room-record";
 import { ensureHealth, KEEP_MS as HEALTH_KEEP_MS, lookDue, ROLLBACK_PATH, ROWS_MAX, verdict, type Hit } from "./health";
-import { logFor, noteOf, recordPullFiles, recordRun } from "./work-log";
+import { logFor, noteOf, readRunShapes, recordPullFiles, recordRun } from "./work-log";
+import { candidatesText, findCandidates } from "./script-candidates";
 import { pullReceiptText, receiptDue } from "./receipt";
 import { crewOf, heldBy, newestRuns, pullFor, runOf, sayComment, sayProblem, type GhComment, type GhIssue, type Run } from "./live";
 import { HUB_LABEL, HUB_READ_ERROR, HUB_RECHECK_MS, apiBillingOn, buildHubLines, decideBilling, heartbeatDue, answerComment, hubCapabilities, hubIssue, hubProgress, needsYou, hubRepos, isAdmin, pickRepo, type HubInvocation, type HubLine, type HubRowInput, type HubSeatInput } from "./hub";
@@ -14628,6 +14631,15 @@ export class IntakeBrain extends DurableObject<Env> {
     } }).catch((err) => console.error(JSON.stringify({ msg: "resend round failed", error: String(err).slice(0, 120) })));
     await noticeTick(r, now, async (text) => void (await this.alert({ level: "high", title: "Harbor could not send some things", body: text, url: this.webUrl() }, { isNotice: true }))).catch((err) => console.error(JSON.stringify({ msg: "resend notice failed", error: String(err).slice(0, 120) })));
   }
+  /** `@LLD Agent could be scripts` (runway 171). Reads the work log's kinds and order of steps; writes nothing, turns nothing off. */
+  scriptCandidates(spaceId = "", now = Date.now()): string {
+    try {
+      const shapes = readRunShapes(this.ctx.storage.sql, now);
+      if (shapes.status === "could not read") return candidatesText(null);
+      // The log keeps no routine name for a run and no tool list, so no run can be placed in a routine: never guessed from a title.
+      return candidatesText(findCandidates(shapes.runs.map((r) => ({ id: r.id, steps: r.steps, space: r.space })), { reader: { space: spaceId || null } }));
+    } catch { return candidatesText(null); }
+  }
   /** `@LLD Agent set aside` / `try again <id>` / `drop <id>`. Only a person changes anything. */
   async deadLetters(c: { op: "list" } | { op: "again" | "drop"; id: number | null }, person: boolean, spaceId = ""): Promise<string> {
     const r = this.resends(), now = Date.now();
@@ -17811,6 +17823,171 @@ function titleWords(title: string): string[] {
   return [...out];
 }
 const firstWord = (title: string) => titleWords(title).find((w) => !w.includes("-")) ?? "first";
+HARBOR_EOF
+
+cat > src/script-candidates.ts <<'HARBOR_EOF'
+// Routines that could be a plain script (runway 171). Pure code: no network, no model. Writes no script, turns nothing off.
+// One set of rules: scripts/script-candidates.mjs imports this file. Steps are kinds and tool names, never words.
+
+export const MIN_RUNS = 10;
+export const MIN_ALIKE_RATIO = 0.9;
+export const MAX_SHOWN = 7;
+
+export interface CandidateRun {
+  id?: unknown; routine?: unknown; steps?: unknown; tools?: unknown; result?: unknown; input?: unknown; cost?: unknown;
+  /** The private Space this run belongs to. Absent or null: a public run. */
+  space?: string | null;
+}
+export interface Reader { space?: string | null }
+export interface RoutineReport {
+  routine: string; status: "candidate" | "too few" | "not alike enough"; runs: number; unreadableRuns: number; matchingRuns: number;
+  alikeRatio: number; alikeText: string; costKnown: boolean; costPerMonth: string; steps: string[]; tools: string[];
+  ruleCheck: string; different: { id: string; steps: string[]; tools: string[] }[];
+}
+export interface CandidateReport {
+  status: "ok" | "could not read" | "nothing found" | "not on record";
+  routines: RoutineReport[]; unreadableRuns?: number; unnamedRuns?: number;
+}
+
+function cleanName(v: unknown, fallback = "unknown"): string {
+  if (typeof v !== "string") return fallback;
+  const s = v.replace(/[\u0000-\u001f\u007f-\u009f​-‏‪-‮]/g, "").replace(/\s+/g, " ").trim().slice(0, 80);
+  return s || fallback;
+}
+const list = (v: unknown): string[] | null => (Array.isArray(v) ? v.map((s) => String(s ?? "").trim()).filter(Boolean) : null);
+function readCost(run: CandidateRun): number | null {
+  const c = run?.cost;
+  return typeof c === "number" && Number.isFinite(c) && c >= 0 ? c : null;
+}
+const keyOf = (v: unknown): string => (typeof v === "string" ? v.trim() : JSON.stringify(v));
+
+function ruleAssessment(matching: { result?: unknown; input?: unknown }[]): string {
+  const withResult = matching.filter((r) => r.result !== undefined && r.result !== null && String(r.result).trim() !== "");
+  if (withResult.length === 0) return "can't tell";
+  const byInput = new Map<string, string>();
+  let repeated = false;
+  for (const r of withResult) {
+    const res = keyOf(r.result);
+    if (r.input !== undefined && r.input !== null) {
+      const inp = keyOf(r.input);
+      if (byInput.has(inp)) { repeated = true; if (byInput.get(inp) !== res) return "can't tell"; }
+      else byInput.set(inp, res);
+    }
+  }
+  if (repeated) return "looks rule-based";
+  return new Set(withResult.map((r) => keyOf(r.result))).size === 1 ? "looks rule-based" : "can't tell";
+}
+
+function monthlyCostText(runs: { cost: number | null }[], windowDays: number): string {
+  const priced = runs.map((r) => r.cost).filter((c): c is number => c !== null);
+  if (priced.length === 0) return "cost not known";
+  const projected = (priced.reduce((a, b) => a + b, 0) / windowDays) * 30;
+  const missing = runs.length - priced.length;
+  return `$${projected.toFixed(2)}/month${missing ? ` (${missing} run(s) cost not known)` : ""}`;
+}
+
+/** A run of a private Space is seen only by a reader in that Space; for anyone else it is not there, and not counted. */
+export const visibleTo = (run: CandidateRun, reader?: Reader): boolean => {
+  const sp = run?.space;
+  if (sp === undefined || sp === null) return true;
+  return typeof sp === "string" && !!sp && typeof reader?.space === "string" && reader.space === sp;
+};
+
+export function findCandidates(runs: unknown, opts: { windowDays?: number; reader?: Reader } = {}): CandidateReport {
+  if (!Array.isArray(runs)) return { status: "could not read", routines: [] };
+  if (runs.length === 0) return { status: "nothing found", routines: [] };
+  const windowDays = typeof opts?.windowDays === "number" && Number.isFinite(opts.windowDays) && opts.windowDays > 0 ? opts.windowDays : 30;
+  type Seen = { id: string; steps: string[]; tools: string[]; sig: string; result: unknown; input: unknown; cost: number | null };
+  const groups = new Map<string, Seen[]>();
+  const unreadable = new Map<string, number>(); // a routine whose steps are not there: counted, never left out in silence
+  let lost = 0, unnamed = 0, seen = 0;
+  for (const [i, raw] of runs.entries()) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) { lost++; continue; }
+    const run = raw as CandidateRun;
+    if (!visibleTo(run, opts?.reader)) continue; // not here for this reader: not in any count
+    seen++;
+    if (typeof run.routine !== "string" || !cleanName(run.routine, "")) { unnamed++; continue; } // no name on record: never grouped as one routine
+    const routine = cleanName(run.routine);
+    const steps = list(run.steps);
+    if (!steps) { unreadable.set(routine, (unreadable.get(routine) ?? 0) + 1); continue; }
+    const tools = list(run.tools) ?? [];
+    if (!groups.has(routine)) groups.set(routine, []);
+    groups.get(routine)!.push({ id: run.id !== undefined ? cleanName(String(run.id), `run-${i + 1}`) : `run-${i + 1}`, steps, tools,
+      sig: JSON.stringify({ steps, tools }), result: run.result, input: run.input, cost: readCost(run) });
+  }
+  const loose = lost + [...unreadable.values()].reduce((a, b) => a + b, 0);
+  if (seen === 0 && lost === 0) return { status: "nothing found", routines: [] };
+  if (groups.size === 0) return { status: "not on record", routines: [], unreadableRuns: loose, unnamedRuns: unnamed };
+
+  const routines: RoutineReport[] = [];
+  for (const [routine, runsOf] of [...groups.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))) {
+    const counts = new Map<string, Seen[]>();
+    for (const r of runsOf) { if (!counts.has(r.sig)) counts.set(r.sig, []); counts.get(r.sig)!.push(r); }
+    const top = [...counts.values()].sort((a, b) => b.length - a.length)[0]!;
+    const unread = unreadable.get(routine) ?? 0;
+    const ratio = top.length / (runsOf.length + unread); // a run nobody can read is not a run that was alike
+    const priced = runsOf.filter((r) => r.cost !== null).length;
+    routines.push({
+      routine, status: runsOf.length < MIN_RUNS ? "too few" : ratio >= MIN_ALIKE_RATIO ? "candidate" : "not alike enough",
+      runs: runsOf.length, unreadableRuns: unread, matchingRuns: top.length, alikeRatio: ratio,
+      alikeText: `${top.length}/${runsOf.length + unread} (${Math.floor(ratio * 100)}%)`,
+      costKnown: priced > 0, costPerMonth: monthlyCostText(runsOf, windowDays), steps: top[0]!.steps, tools: top[0]!.tools,
+      ruleCheck: ruleAssessment(top), different: runsOf.filter((r) => r.sig !== top[0]!.sig).map((d) => ({ id: d.id, steps: d.steps, tools: d.tools })),
+    });
+  }
+  return { status: "ok", routines, unreadableRuns: loose, unnamedRuns: unnamed };
+}
+
+export function formatReport(report: CandidateReport | null | undefined): string {
+  if (!report || report.status === "could not read") return "could not read\n";
+  if (report.status === "nothing found") return "nothing found\n";
+  if (report.status === "not on record") return "not on record\n";
+  const lines: string[] = [];
+  for (const r of report.routines) {
+    lines.push(`${r.routine} [${r.status}]`,
+      `  runs: ${r.runs}${r.unreadableRuns ? ` (and ${r.unreadableRuns} that could not be read)` : ""}, alike: ${r.alikeText}, cost: ${r.costPerMonth}, rule: ${r.ruleCheck}`,
+      `  steps: ${r.steps.join(" -> ")}`);
+    lines.push(r.different.length ? `  different (${r.different.length}): ${r.different.map((d) => `${d.id} [${d.steps.join(" -> ")}]`).join("; ")}` : "  different: none");
+  }
+  return lines.join("\n") + "\n";
+}
+
+/** "@LLD Agent could be scripts". The message must be just the command. */
+export function scriptCandidatesIntent(text: string): boolean {
+  const t = String(text ?? "").replace(/`/g, " ").trim().replace(/\s+/g, " ").replace(/[.!?]$/, "");
+  return /^(?:what |which routines? )?(?:could|can) (?:be )?(?:a )?(?:plain )?scripts?$/i.test(t) || /^(?:routines? that )?could be (?:a )?(?:plain )?scripts?$/i.test(t);
+}
+
+const plain = (s: string): string => s.replace(/[^\p{L}\p{N}\p{M} ._-]+/gu, " ").replace(/\s+/g, " ").trim() || "unknown";
+
+/** For a phone: at most seven routines. "Could not read", "not on record", "nothing found" and "none found" stay four answers. */
+export function candidatesText(report: CandidateReport | null | undefined, opts: { note?: string } = {}): string {
+  const head = "🧾 Routines that could be a plain script";
+  const tail = "This lists them. It writes no script and turns nothing off.";
+  if (!report || report.status === "could not read") return `${head}\nCould not read the record of runs. That is not the same as none found. ${tail}`;
+  if (report.status === "nothing found") return `${head}\nNothing found: no runs in the record. ${tail}`;
+  if (report.status === "not on record") {
+    const n = report.unnamedRuns ?? 0;
+    return `${head}\nNot on record${opts.note ? `: ${opts.note}` : n ? `: ${n} run(s) have no routine name on record` : ": no run has its steps on record"}. That is not the same as none found. ${tail}`;
+  }
+  const total = report.routines.reduce((a, r) => a + r.runs, 0);
+  const lines = [head];
+  const cands = report.routines.filter((r) => r.status === "candidate").sort((a, b) => b.runs - a.runs || (a.routine < b.routine ? -1 : 1));
+  for (const r of cands.slice(0, MAX_SHOWN)) {
+    const odd = r.different.length ? `; different: ${r.different.slice(0, 3).map((d) => plain(d.id)).join(", ")}${r.different.length > 3 ? ` and ${r.different.length - 3} more` : ""}` : "; none different";
+    lines.push(`- ${plain(r.routine)}: ${r.runs} runs, alike ${r.alikeText}, ${r.costPerMonth}${odd}`);
+  }
+  if (cands.length > MAX_SHOWN) lines.push(`and ${cands.length - MAX_SHOWN} more`);
+  const few = report.routines.filter((r) => r.status === "too few");
+  if (few.length) lines.push(`Too few runs to say: ${few.slice(0, 5).map((r) => `${plain(r.routine)} (${r.runs} of ${MIN_RUNS})`).join(", ")}${few.length > 5 ? ` and ${few.length - 5} more` : ""}`);
+  const mixed = report.routines.filter((r) => r.status === "not alike enough").length;
+  if (mixed) lines.push(`${mixed} routine(s) are not alike enough.`);
+  if (!cands.length && !few.length && !mixed) lines.push("None found.");
+  else if (!cands.length && total < MIN_RUNS) lines.push(`Too few runs in all: ${total} of ${MIN_RUNS}.`);
+  if (report.unreadableRuns) lines.push(`${report.unreadableRuns} run(s) could not be read; they count against "alike".`);
+  lines.push(tail);
+  return lines.join("\n");
+}
 HARBOR_EOF
 
 cat > src/dead-letter.ts <<'HARBOR_EOF'
@@ -46777,6 +46954,42 @@ export function recordPullFiles(sql: AttemptSql, repo: string, pr: { number: num
 /** The text of one task's log for one reader. No reader given, or a private task of another Space: no words of it. */
 export function logFor(sql: AttemptSql, repo: string, issue: number, reader?: LogReader, now = Date.now()): string {
   try { return logText(readLogFor(sql, repo + "#" + issue, now), reader); } catch { return "could not read"; }
+}
+
+// ---- Runway 171, part 2: the kind and order of each run's steps, for "could be scripts". Never their words. ----
+
+export interface RunShapes {
+  status: "ok" | "could not read" | "nothing found";
+  /** One per run Harbor saw: the kinds of its steps in order. No routine name is on record, so none is given. */
+  runs: { id: string; steps: WorkKind[]; space: string | null }[];
+}
+
+/**
+ * Runs in the log ("run:<start>:…" keys), each as the kinds of its steps in time order. The steps' text is not read.
+ * A private task's run is returned with its Space (more than one Space: that run is left out, it cannot be shown to one owner).
+ */
+export function readRunShapes(sql: AttemptSql, now = Date.now()): RunShapes {
+  try {
+    if (!validTime(now)) return { status: "could not read", runs: [] };
+    if (!hasTable(sql, "work_log")) return { status: "nothing found", runs: [] };
+    const rows = sql.exec("SELECT task, agent, key, kind, private, spaces FROM work_log WHERE time >= ? AND key LIKE 'run:%' ORDER BY task, agent, time ASC, seq ASC", now - KEEP_MS).toArray();
+    const by = new Map<string, { id: string; steps: WorkKind[]; space: string | null; skip: boolean }>();
+    for (const r of rows) {
+      const m = /^run:(\d+):/.exec(String(r.key));
+      if (!m || !(WORK_KINDS as readonly unknown[]).includes(r.kind)) throw new Error("bad row");
+      const id = String(r.task) + "|" + String(r.agent) + "|" + m[1];
+      let run = by.get(id);
+      if (!run) by.set(id, (run = { id, steps: [], space: null, skip: false }));
+      run.steps.push(r.kind as WorkKind);
+      if (Number(r.private) !== 0) {
+        const sp: unknown = JSON.parse(String(r.spaces));
+        if (!Array.isArray(sp) || sp.some((x) => typeof x !== "string")) throw new Error("privacy is unknown");
+        if (sp.length === 1) run.space = sp[0] as string; else run.skip = true;
+      }
+    }
+    const runs = [...by.values()].filter((r) => !r.skip).map((r, i) => ({ id: "run-" + (i + 1), steps: r.steps, space: r.space }));
+    return { status: runs.length ? "ok" : "nothing found", runs };
+  } catch { return { status: "could not read", runs: [] }; }
 }
 HARBOR_EOF
 
