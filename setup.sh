@@ -2539,7 +2539,7 @@ export function pullItems(rows: unknown): RawQueueItem[] {
   return rows.filter((r): r is Record<string, unknown> => !!r && typeof r === "object" && r.state === "open" && /^(success|passed|green)$/i.test(String(r.checks ?? ""))).map((r) => ({
     id: `pr:${String(r.repo)}#${Number(r.pr)}`, kind: "pull request", what: `Pull request #${Number(r.pr)} in ${String(r.repo).split("/").pop()}`, link: typeof r.url === "string" ? r.url : null,
     yesDoes: "Merges it into main. Nothing is deployed.", howToUndo: "Revert the merge on GitHub; a deploy is a separate step.",
-    proof: "checks passed", createdAt: waited(r.updated_at), risk: "medium",
+    proof: "checks passed", createdAt: waited(r.updated_at), risk: r.risk === "high" || r.risk === "low" ? r.risk : "medium", // unknown or could not compare is never "low"
   }));
 }
 /** Held messages: what is held and where from. The sender, the words and the address never go in the line. */
@@ -10363,6 +10363,7 @@ import { AGENT_RECORDS, SEATED_RECORDS, answersTo } from "./agent-records";
 import { dailyUnplanned, noteAgentSeen, scanUnplanned } from "./roster-guard"; // runway 135, part 2
 import { check as seatCheck, SEAT_GATE, watchCall, watchLine } from "./seat-rights";
 import { BACKUP_RUN, backupLine, isLate, type BackupDrill } from "./backups";
+import { MARK as RISK_MARK, RISK_LABELS, card as riskCard, classify as riskClassify, isRiskLabel, notesOf as riskNotes, type Reviewers } from "./risk"; // runway 282, part 2
 import { LABEL as GUARD_LABEL, comment as guardComment, findings as guardFindings, type PullFile as GuardFile } from "./guard";
 import * as followupsApi from "./followups";
 import { askLine, askSweep, askVote, bigAsk, ensureAsks, waitingAsks, type AskHost, type AskText } from "./big-ask"; // runway 21, part 2
@@ -14236,6 +14237,7 @@ export class IntakeBrain extends DurableObject<Env> {
       state: p.merged ? "merged" : p.state === "closed" ? "closed" : p.draft ? "draft" : "open", conflicts: p.mergeable === false && !p.merged,
       add: p.additions, del: p.deletions, files: p.changed_files, more: Math.max(0, p.changed_files - files.length), secret,
       checks: { word: checks ? checksWord(runs) : "unknown", runs: runs.map((r) => ({ name: r.name, state: r.status !== "completed" ? "running" : r.conclusion, url: r.html_url })) },
+      risk: this.riskView(p.body, files, files.length < p.changed_files, await this.reviewersOf(repo, pr), secret),
       chapters: layOut(files, { secret }), first: lookFirst(files), needs: needsOf(files, Math.max(0, p.changed_files - files.length)), sha: p.head.sha,
       // Notes go to the builder on this pull request's own branch, so it must be open and come from this repo.
       fix: { open: p.state === "open" && p.head.repo?.full_name?.toLowerCase() === repo.toLowerCase(), ...this.lastFix(repo, pr, p.head.sha) },
@@ -14826,7 +14828,7 @@ export class IntakeBrain extends DurableObject<Env> {
     this.guarding.add(at);
     try {
       const was = await this.ctx.storage.get<{ head: string; comment?: number; body?: string; hit?: boolean; refused?: number }>(at);
-      if (was?.head === head && (!was.refused || Date.now() - was.refused < REFUSED_WAIT_MS)) return;
+      if (was?.head === head && (!was.refused || Date.now() - was.refused < REFUSED_WAIT_MS)) { await this.riskPull(repo, pr, head, null); return; } // the card still follows new notes, and a write that failed
       const files: GuardFile[] = [];
       for (let page = 1; page <= 30; page++) {
         const got = (await this.gh("GET", `/repos/${repo}/pulls/${pr.number}/files?per_page=100&page=${page}`)) as GuardFile[];
@@ -14835,6 +14837,7 @@ export class IntakeBrain extends DurableObject<Env> {
       }
       recordPullFiles(this.ctx.storage.sql, repo, pr, files, Date.now()); // runway 63: never throws
       await checkRules({ gh: (m, p, b) => this.gh(m, p, b), get: (k) => this.ctx.storage.get(k), put: (k, v) => this.ctx.storage.put(k, v), priorTries: (r, n, p) => { try { return Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM attempts WHERE repo = ? AND issue = ? AND key != ?", r.toLowerCase(), n, `pr:${r.toLowerCase()}#${p}`).toArray()[0]?.n ?? 0); } catch { return 0; } } }, repo, pr, files).catch((err) => console.error(JSON.stringify({ msg: "loop rules failed", error: String(err).slice(0, 200) }))); // runway 130: report only
+      await this.riskPull(repo, pr, head, files);
       const cut = files.length >= 3000, list = guardFindings(files), hit = list.length > 0 || cut; // GitHub lists at most 3000 files
       if (hit) await this.gh("POST", `/repos/${repo}/issues/${pr.number}/labels`, { labels: [GUARD_LABEL] });
       else if (was?.hit) await this.gh("DELETE", `/repos/${repo}/issues/${pr.number}/labels/${GUARD_LABEL}`).catch((err) => { if (!String(err).includes("404")) throw err; });
@@ -14853,6 +14856,69 @@ export class IntakeBrain extends DurableObject<Env> {
         await this.keyAlert(repo, pr.number);
       }
     } finally { this.guarding.delete(at); }
+  }
+  /** The card for the reader (runway 282): the same rules and notes as the comment on GitHub. A private repo's file names stay out. */
+  private riskView(body: string | null | undefined, files: GuardFile[], cut: boolean, reviewers: Reviewers, secret = false): Record<string, unknown> {
+    const r = riskClassify(files, cut), n = riskNotes(body);
+    return { word: r.status === "ok" ? r.label : r.status, reasons: r.reasons.slice(0, 6).map((x) => (secret ? x.reason : `${x.file}: ${x.reason}`)), size: r.status === "ok" ? r.countedLines : null, ...n, reviewers };
+  }
+  /** Who reviewed it: logins, [] when nobody has, null when the reviews could not be read. */
+  private async reviewersOf(repo: string, pr: number): Promise<Reviewers> {
+    try { const rv = (await this.gh("GET", `/repos/${repo}/pulls/${pr}/reviews?per_page=100`)) as { user?: { login?: string }; state?: string }[]; return [...new Set(rv.filter((r) => r.state !== "PENDING" && r.user?.login).map((r) => String(r.user!.login)))]; } catch { return null; }
+  }
+  /**
+   * Runway 282, part 2: one `risk: …` label and one card comment per pull request, from the deployed rules (src/risk.ts).
+   * A new commit swaps the label and edits the same comment; it never posts a second one. It only sorts. Never throws.
+   * `files` is null when the guard has nothing new: then the saved answer is used again, so notes added later ("Undo: …") reach the
+   * card and a write that failed is tried again. A pull request from before this was live is read once.
+   */
+  private async riskPull(repo: string, pr: { number: number; body?: string | null }, head: string, files: GuardFile[] | null): Promise<void> {
+    const at = `riskcard:${repo.toLowerCase()}#${pr.number}`, notes = riskNotes(pr.body), said = JSON.stringify(notes);
+    type Kept = { head: string; comment?: number; body?: string; said?: string; done?: boolean; refused?: number; result?: ReturnType<typeof riskClassify> };
+    let was: Kept | undefined, result: ReturnType<typeof riskClassify> | undefined, id: number | undefined;
+    try {
+      was = await this.ctx.storage.get<Kept>(at); id = was?.comment;
+      if (was?.head === head) {
+        if (was.done && was.said === said) return;
+        if (was.refused && Date.now() - was.refused < REFUSED_WAIT_MS) return;
+        result = was.result;
+      }
+      if (!result) {
+        if (!files) {
+          files = [];
+          for (let page = 1; page <= 30; page++) {
+            const got = (await this.gh("GET", `/repos/${repo}/pulls/${pr.number}/files?per_page=100&page=${page}`)) as GuardFile[];
+            files.push(...got); if (got.length < 100) break;
+          }
+        }
+        result = riskClassify(files.map((f) => ({ filename: f.filename, previous_filename: f.previous_filename, additions: f.additions, deletions: f.deletions })), files.length >= 3000);
+        result = { ...result, reasons: result.reasons.slice(0, 40) }; // enough for the card, small enough to keep
+      }
+      this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS pull_risk (repo TEXT, pr INTEGER, head TEXT, label TEXT, PRIMARY KEY (repo, pr))`);
+      this.ctx.storage.sql.exec(`INSERT OR REPLACE INTO pull_risk VALUES (?, ?, ?, ?)`, repo.toLowerCase(), pr.number, head, result.label ?? "unknown");
+      // Labels: only a wrong one is taken off, and the right one is added once. No answer for this commit means no label: an old "low" must not stay.
+      const want = result.label ? RISK_LABELS[result.label] : null;
+      const have = ((await this.gh("GET", `/repos/${repo}/issues/${pr.number}/labels?per_page=100`)) as { name?: string }[]).map((l) => String(l.name));
+      for (const n of have.filter((n) => isRiskLabel(n) && n !== want)) await this.gh("DELETE", `/repos/${repo}/issues/${pr.number}/labels/${encodeURIComponent(n)}`).catch((err) => { if (!String(err).includes("404")) throw err; });
+      if (want && !have.includes(want)) await this.gh("POST", `/repos/${repo}/issues/${pr.number}/labels`, { labels: [want] });
+      const body = riskCard(notes, result, await this.reviewersOf(repo, pr.number), head);
+      if (!id) { // look before sending: a restart between the post and the save must not leave a second card
+        const me = String(((await this.gh("GET", "/user")) as { login?: string } | null)?.login ?? "").toLowerCase(); // anyone can copy the mark: only Harbor's own comment is edited
+        for (let page = 1; page <= 5 && !id && me; page++) {
+          const got = (await this.gh("GET", `/repos/${repo}/issues/${pr.number}/comments?per_page=100&page=${page}`)) as { id: number; body?: string; user?: { login?: string } }[];
+          id = got.find((c) => String(c.body ?? "").startsWith(RISK_MARK) && String(c.user?.login ?? "").toLowerCase() === me)?.id;
+          if (got.length < 100) break;
+        }
+      }
+      if (!id || was?.body !== body) {
+        const c = (await this.gh(id ? "PATCH" : "POST", id ? `/repos/${repo}/issues/comments/${id}` : `/repos/${repo}/issues/${pr.number}/comments`, { body })) as { id?: number };
+        id = c.id ?? id;
+      }
+      await this.ctx.storage.put(at, { head, body, said, done: true, result, ...(id ? { comment: id } : {}) });
+    } catch (err) {
+      console.error(JSON.stringify({ msg: "risk card failed", error: String(err).slice(0, 200) }));
+      await this.ctx.storage.put(at, { head, ...(was?.body ? { body: was.body } : {}), ...(id ? { comment: id } : {}), ...(result ? { result } : {}), done: false, ...(keyRefused(err) ? { refused: Date.now() } : {}) }).catch(() => {});
+    }
   }
   /** Harbor's key can read a pull request but not write on it: one alert a week, with the way to fix it. */
   private async keyAlert(repo: string, pr: number): Promise<void> {
@@ -14919,7 +14985,7 @@ export class IntakeBrain extends DurableObject<Env> {
       }
       await this.rereadStages(repo, all);
       for (const p of all.filter((x) => x.state === "open").slice(0, 20)) await this.guardPull(repo, p as { number: number; head?: { sha?: string } });
-      for (const p of all.filter((x) => x.state === "closed")) { await this.ctx.storage.delete(`guard:${repo.toLowerCase()}#${p.number}`); await this.ctx.storage.delete(`${RULES_KEY}${repo.toLowerCase()}#${p.number}`); }
+      for (const p of all.filter((x) => x.state === "closed")) { await this.ctx.storage.delete(`guard:${repo.toLowerCase()}#${p.number}`); await this.ctx.storage.delete(`riskcard:${repo.toLowerCase()}#${p.number}`); await this.ctx.storage.delete(`${RULES_KEY}${repo.toLowerCase()}#${p.number}`); }
       await this.creditPulls(repo, all);
       const withPull = issuesWithPull(all);
       for (const n of withPull) closeNoRecord(sql, repo, n, "its pull request exists");
@@ -17309,7 +17375,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       "pull requests": () => {
         const blind = gh.filter(([, a]) => a && !a.ok).map(([repo]) => repo.split("/")[1]);
         if (blind.length) throw new Error(`GitHub unreadable: ${blind.join(", ")}`);
-        return pullItems(q("SELECT repo, pr, url, state, checks, updated_at FROM pulls WHERE state = 'open'"));
+        const risk = new Map(q("SELECT 1 AS n FROM sqlite_master WHERE name = 'pull_risk'").length ? q("SELECT repo, pr, label FROM pull_risk").map((r) => [`${String(r.repo)}#${Number(r.pr)}`, String(r.label)] as const) : []);
+        return pullItems(q("SELECT repo, pr, url, state, checks, updated_at FROM pulls WHERE state = 'open'").map((r) => ({ ...r, risk: risk.get(`${String(r.repo).toLowerCase()}#${Number(r.pr)}`) })));
       },
       "held messages": () => (q("SELECT 1 AS n FROM sqlite_master WHERE name = 'held_messages'").length ? holdItems(listHolds(sql)) : null),
       "questions from agents": () => questionItems(q("SELECT id, title, issue, issue_repo, origin_space, build FROM items WHERE status = 'promoted' AND build LIKE '%blocked%'").flatMap((r) => {
@@ -21091,7 +21158,7 @@ cat > src/guard.ts <<'HARBOR_EOF'
 // the list of changed files and runs none of the code. It adds the label `touches-checks` and one comment. It blocks nothing
 // and approves nothing: a person reads those files first and merges.
 
-export interface PullFile { filename: string; previous_filename?: string; status?: string; changes?: number; patch?: string }
+export interface PullFile { filename: string; previous_filename?: string; status?: string; changes?: number; additions?: number; deletions?: number; patch?: string }
 export interface Finding { file: string; why: string }
 
 export const LABEL = "touches-checks";
@@ -21102,7 +21169,7 @@ export const GUARDED: [RegExp, string][] = [
   [/^\.github\//, "workflows: they check, merge and deploy"],
   [/^scripts\/(check-embeds|dispatch|risk-label)\.mjs$/, "scripts that judge a change"],
   [/(^|\/)command-gate[\w.-]*\.(mjs|js|json)$|(^|\/)\.claude\/(settings[\w.-]*\.json$|hooks\/)/, "the command gate"],
-  [/^src\/(guard|admission|merge|spec|tool-gate|provider-rules|door|tenant|loop-guard|contract)\.ts$/, "rules in code for approving, merging and reaching tools"],
+  [/^src\/(guard|admission|merge|spec|tool-gate|provider-rules|door|tenant|loop-guard|contract|risk)\.ts$/, "rules in code for approving, merging and reaching tools"],
   [/^harbor\.config\.env$/, "who may merge, approve and resume"],
   [/(^|\/)(package\.json|tsconfig\.json)$/, "what `npm test` and the typecheck run"],
 ];
@@ -21136,6 +21203,148 @@ export function comment(list: Finding[], cut = false): string {
   if (!list.length && !cut) return `${MARK}\n✅ This pull request no longer changes any check, gate or existing test.`;
   const rows = list.slice(0, 20).map((x) => `- \`${safe(x.file)}\`: ${x.why}`);
   return [MARK, "🧭 **This change touches the checks that judge it.** Read these first:", "", ...rows, ...(list.length > 20 ? [`- and ${list.length - 20} more`] : []), ...(cut ? ["- it changes too many files to list them all here"] : []), "", "Nothing is blocked. A green check means less here, because the change can alter what is checked. A person decides."].join("\n");
+}
+HARBOR_EOF
+
+cat > src/risk.ts <<'HARBOR_EOF'
+// Runway 282, part 2: every pull request shows its risk (low, medium or high) and one card, so the risky ones are read first.
+//
+// Harbor runs this from the deployed copy of main (like src/guard.ts), so a pull request can't edit its judge. It only sorts:
+// it blocks nothing, approves nothing, and low risk never merges by itself.
+// The rules are the same as scripts/risk-label.mjs (part 1). Harbor's Worker can't import a script, so test/risk.test.ts runs
+// both over the same cases and over every protected path: if they drift, that test fails.
+// Three different answers, never turned into one another: "could not compare" (unreadable), "nothing found" (no files),
+// and a label. "Not on record" is a missing note on the card, not a risk.
+
+export interface RiskFile { filename: string; previous_filename?: string; additions?: number; deletions?: number; status?: string }
+export type Risk = "low" | "medium" | "high";
+export interface RiskReason { file: string; reason: string }
+export type RiskResult =
+  | { status: "ok"; label: Risk; reasons: RiskReason[]; countedLines: number; setupShLinesLeftOut: number }
+  | { status: "could not compare" | "nothing found"; label: null; reasons: RiskReason[]; countedLines: number; setupShLinesLeftOut: number };
+
+export const MARK = "<!-- harbor-risk-card -->";
+export const HIGH_LINE_THRESHOLD = 400;
+export const RISK_LABELS: Record<Risk, string> = { low: "risk: low", medium: "risk: medium", high: "risk: high" };
+export const isRiskLabel = (name: unknown): boolean => typeof name === "string" && Object.values(RISK_LABELS).includes(name);
+
+// Copy of PROTECTED in scripts/protected-paths.mjs. test/risk.test.ts checks every entry against the script.
+export const PROTECTED_FILES: string[] = [
+  "harbor.config.env", "wrangler.toml", "wrangler.json", "wrangler.jsonc", "scripts/protected-paths.mjs", "scripts/check-embeds.mjs",
+  "scripts/risk-label.mjs", "scripts/skills-gate.mjs", "src/guard.ts", "src/spec.ts", "src/tool-gate.ts", "src/decision-gate.ts",
+  "src/command-rules.ts", "src/loop-guard.ts", "src/provider-rules.ts", "src/contract.ts", "src/merge.ts", "src/admission.ts",
+  "src/breaker.ts", "src/seat-rights.ts", "src/needs-person.ts", "scripts/dispatch.mjs", "setup.sh",
+];
+const PROTECTED_FOLDERS = ["skills/", ".claude/", ".github/"];
+const PROTECTED_NAMES = ["claude.md", "agents.md"];
+
+function protectedKey(p: string): string {
+  return p.normalize("NFKC").replace(/​|‌|‍|﻿/g, "").replace(/\\/g, "/").replace(/^\.\/+/, "").trim().toLowerCase();
+}
+function matchProtected(raw: string): boolean {
+  const n = protectedKey(raw);
+  if (!n) return false;
+  if (PROTECTED_FILES.includes(n)) return true;
+  if (PROTECTED_FOLDERS.some((f) => n.startsWith(f) || n === f.slice(0, -1))) return true;
+  return PROTECTED_NAMES.includes(n.split("/").pop() ?? "");
+}
+const TEST_PATH_RE = /(?:^|\/)(?:test|tests|__tests__)\//i;
+const TEST_FILE_RE = /\.(?:test|spec)\.[cm]?[jt]sx?$/i;
+// Copy of isGrader in scripts/grader-lock.mjs.
+const isGrader = (p: string) => TEST_PATH_RE.test(p) || TEST_FILE_RE.test(p) || /^scripts\/[^/]*(?:check|gate|guard|verdict|verify|lint|audit|lock)[^/]*\.[cm]?js$/i.test(p) || /^\.github\/workflows\//.test(p);
+
+const HIGH_PATH_PATTERNS: { code?: boolean; re: RegExp; reason: string }[] = [
+  { code: true, re: /(?:^|[-_\/])(?:auth|signin|sign-in|oauth|login|session|token)(?:[-_.\/]|$)/i, reason: "Touches sign-in code" },
+  { code: true, re: /(?:^|[-_\/])(?:pay|payment|payments|spend|billing|stripe|wallet|checkout)(?:[-_.\/]|$)/i, reason: "Touches payments or spend code" },
+  { re: /(?:^|\/)(?:migrations?|schema|db|database)(?:[-_.\/]|$)|\.sql$/i, reason: "Touches database shape" },
+  { re: /(?:^|\/)(?:\.env(?:\.|$)|secrets?(?:\/|$)|[^/]*\.(?:pem|key|p12|pfx)$|credentials\.json$)/i, reason: "Touches secrets or credentials" },
+  { re: /^\.github\//i, reason: "Touches .github workflows or config" },
+  { re: /^\.claude\//i, reason: "Touches .claude settings or hooks" },
+  { re: /^scripts\/risk-label\.mjs$/i, reason: "Touches risk-label.mjs itself" },
+  { re: /^src\/risk\.ts$/i, reason: "Touches the risk rules" },
+];
+const LOW_EXT_RE = /\.(?:md|markdown|txt|rst|css|scss|less|svg|png|jpg|jpeg|gif|webp|ico)$/i;
+
+const norm = (raw: unknown) => String(raw ?? "").replace(/\\/g, "/").replace(/^\.\//, "").trim();
+function wordsOrLooksOnly(path: string): boolean {
+  const p = norm(path).toLowerCase();
+  if (!p) return false;
+  return p === "license" || p === "licence" || p === "readme" || LOW_EXT_RE.test(p);
+}
+const cant = (why: string): RiskResult => ({ status: "could not compare", label: null, reasons: [{ file: ".", reason: why }], countedLines: 0, setupShLinesLeftOut: 0 });
+const count = (n: unknown) => (typeof n === "number" && Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0);
+
+/**
+ * Risk of a change from its files. `truncated`: GitHub lists at most 3000 files, so a list that was cut can still say high,
+ * but never low or medium: the rest was not read.
+ */
+export function classify(files: RiskFile[] | null | undefined, truncated = false): RiskResult {
+  if (!Array.isArray(files)) return cant("could not read change list");
+  if (files.length === 0) return truncated ? cant("the change list was cut") : { status: "nothing found", label: null, reasons: [], countedLines: 0, setupShLinesLeftOut: 0 };
+  for (const e of files) if (!e || typeof e !== "object" || typeof e.filename !== "string") return cant("malformed file entry");
+  const copies = files.some((e) => norm(e.filename) === "setup.sh") && files.some((e) => norm(e.filename).startsWith("src/"));
+  const reasons: RiskReason[] = [];
+  let hasHigh = false, allLow = true, counted = 0, left = 0;
+  for (const e of files) {
+    const curr = norm(e.filename), prev = e.previous_filename ? norm(e.previous_filename) : null;
+    const added = count(e.additions), removed = count(e.deletions);
+    if (curr === "setup.sh") left += added + removed; else counted += added + removed;
+    const names = prev && prev !== curr ? [prev, curr] : [curr];
+    for (const name of names) {
+      if (!name) continue;
+      if (!(name === "setup.sh" && copies) && matchProtected(name)) { hasHigh = true; reasons.push({ file: name, reason: "Protected file or gate" }); }
+      if (isGrader(name) && !TEST_PATH_RE.test(name) && !TEST_FILE_RE.test(name)) { hasHigh = true; reasons.push({ file: name, reason: "Touches a gate, check, or workflow" }); }
+      for (const pat of HIGH_PATH_PATTERNS) if (pat.re.test(name) && !(pat.code && wordsOrLooksOnly(name))) { hasHigh = true; reasons.push({ file: name, reason: pat.reason }); }
+      if (!wordsOrLooksOnly(name)) allLow = false;
+    }
+    // An edited line is one removed and one added; only a test file that got shorter lost something.
+    if (names.some((n) => TEST_PATH_RE.test(n) || TEST_FILE_RE.test(n)) && removed > added) { hasHigh = true; reasons.push({ file: curr || prev || ".", reason: `Lost ${removed - added} test line(s)` }); }
+  }
+  if (counted > HIGH_LINE_THRESHOLD) { hasHigh = true; reasons.push({ file: "(total)", reason: `Changed ${counted} lines (> ${HIGH_LINE_THRESHOLD} limit)` }); }
+  if (truncated && !hasHigh) return cant("the change list was cut, so the rest was not read");
+  const label: Risk = hasHigh ? "high" : allLow ? "low" : "medium";
+  if (!reasons.length) reasons.push(label === "low" ? { file: "(all)", reason: "Words and looks only" } : { file: "(all)", reason: "Code change without high-risk triggers" });
+  return { status: "ok", label, reasons, countedLines: counted, setupShLinesLeftOut: left };
+}
+
+/** One line of plain text: no code marks, links, mentions, tables or HTML; a name with odd characters can't break out of the card. */
+export const plain = (v: unknown, max = 200): string => {
+  const s = String(v ?? "").replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ").replace(/`/g, "'").replace(/[<>|]/g, "").replace(/@(?=\w)/g, "@ ").replace(/\]\(/g, "] (").replace(/\s+/g, " ").trim();
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+};
+
+/** What the builder wrote in the pull request: "Why:", "Before:", "After:", "Undo:" / "How to undo:" lines. Missing = null. */
+export interface Notes { why: string | null; before: string | null; after: string | null; undo: string | null }
+export function notesOf(body: string | null | undefined): Notes {
+  const text = String(body ?? "");
+  const grab = (names: string): string | null => {
+    const m = new RegExp(`^[ \\t>*_#-]*(?:${names})[ \\t]*\\**[ \\t]*:[ \\t]*\\**[ \\t]*(.+)$`, "im").exec(text);
+    const v = m ? plain(m[1]!.replace(/\*+/g, ""), 240) : "";
+    return v && !/^(none|n\/a|tbd|unknown|-+)$/i.test(v) ? v : null;
+  };
+  return { why: grab("why|goal"), before: grab("before"), after: grab("after"), undo: grab("how to undo(?: it)?|undo|rollback|roll back") };
+}
+
+/** Who reviewed it: a list of logins, [] when nobody has, null when Harbor could not read the reviews. */
+export type Reviewers = string[] | null;
+
+/** The one card. No way to undo on record: "not ready" (never made up). */
+export function card(meta: Notes, result: RiskResult, reviewers: Reviewers, sha?: string): string {
+  const v = (s: string | null) => s ?? "not on record";
+  const risk = result.status === "ok" ? result.label : result.status;
+  const who = reviewers === null ? "could not read the reviews" : reviewers.length ? reviewers.map((r) => plain(r, 40)).join(", ") : "no review yet";
+  const rows = result.reasons.slice(0, 12).map((r) => `- \`${plain(r.file, 120)}\`: ${plain(r.reason, 160)}`);
+  return [
+    `${MARK}${sha ? `<!-- head:${plain(sha, 40)} -->` : ""}`,
+    "### Change risk card", "",
+    `- **Status:** ${meta.undo ? "ready to read" : "not ready (no way to undo it is on record)"}`,
+    `- **Risk:** ${risk}. It only sorts; it approves nothing and merges nothing.`,
+    `- **Why:** ${v(meta.why)}`, `- **Before:** ${v(meta.before)}`, `- **After:** ${v(meta.after)}`,
+    `- **Who reviewed it:** ${who}`,
+    `- **How to undo it:** ${meta.undo ?? "not ready: no way to undo it is on record"}`,
+    result.status === "ok" ? `- **Size:** ${result.countedLines} lines counted (${result.setupShLinesLeftOut} in setup.sh left out)` : "- **Size:** could not be counted",
+    "", "**Reasons**", ...(rows.length ? rows : ["- nothing found"]), ...(result.reasons.length > 12 ? [`- and ${result.reasons.length - 12} more`] : []),
+  ].join("\n");
 }
 HARBOR_EOF
 

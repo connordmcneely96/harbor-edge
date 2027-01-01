@@ -52,6 +52,7 @@ import { AGENT_RECORDS, SEATED_RECORDS, answersTo } from "./agent-records";
 import { dailyUnplanned, noteAgentSeen, scanUnplanned } from "./roster-guard"; // runway 135, part 2
 import { check as seatCheck, SEAT_GATE, watchCall, watchLine } from "./seat-rights";
 import { BACKUP_RUN, backupLine, isLate, type BackupDrill } from "./backups";
+import { MARK as RISK_MARK, RISK_LABELS, card as riskCard, classify as riskClassify, isRiskLabel, notesOf as riskNotes, type Reviewers } from "./risk"; // runway 282, part 2
 import { LABEL as GUARD_LABEL, comment as guardComment, findings as guardFindings, type PullFile as GuardFile } from "./guard";
 import * as followupsApi from "./followups";
 import { askLine, askSweep, askVote, bigAsk, ensureAsks, waitingAsks, type AskHost, type AskText } from "./big-ask"; // runway 21, part 2
@@ -3925,6 +3926,7 @@ export class IntakeBrain extends DurableObject<Env> {
       state: p.merged ? "merged" : p.state === "closed" ? "closed" : p.draft ? "draft" : "open", conflicts: p.mergeable === false && !p.merged,
       add: p.additions, del: p.deletions, files: p.changed_files, more: Math.max(0, p.changed_files - files.length), secret,
       checks: { word: checks ? checksWord(runs) : "unknown", runs: runs.map((r) => ({ name: r.name, state: r.status !== "completed" ? "running" : r.conclusion, url: r.html_url })) },
+      risk: this.riskView(p.body, files, files.length < p.changed_files, await this.reviewersOf(repo, pr), secret),
       chapters: layOut(files, { secret }), first: lookFirst(files), needs: needsOf(files, Math.max(0, p.changed_files - files.length)), sha: p.head.sha,
       // Notes go to the builder on this pull request's own branch, so it must be open and come from this repo.
       fix: { open: p.state === "open" && p.head.repo?.full_name?.toLowerCase() === repo.toLowerCase(), ...this.lastFix(repo, pr, p.head.sha) },
@@ -4515,7 +4517,7 @@ export class IntakeBrain extends DurableObject<Env> {
     this.guarding.add(at);
     try {
       const was = await this.ctx.storage.get<{ head: string; comment?: number; body?: string; hit?: boolean; refused?: number }>(at);
-      if (was?.head === head && (!was.refused || Date.now() - was.refused < REFUSED_WAIT_MS)) return;
+      if (was?.head === head && (!was.refused || Date.now() - was.refused < REFUSED_WAIT_MS)) { await this.riskPull(repo, pr, head, null); return; } // the card still follows new notes, and a write that failed
       const files: GuardFile[] = [];
       for (let page = 1; page <= 30; page++) {
         const got = (await this.gh("GET", `/repos/${repo}/pulls/${pr.number}/files?per_page=100&page=${page}`)) as GuardFile[];
@@ -4524,6 +4526,7 @@ export class IntakeBrain extends DurableObject<Env> {
       }
       recordPullFiles(this.ctx.storage.sql, repo, pr, files, Date.now()); // runway 63: never throws
       await checkRules({ gh: (m, p, b) => this.gh(m, p, b), get: (k) => this.ctx.storage.get(k), put: (k, v) => this.ctx.storage.put(k, v), priorTries: (r, n, p) => { try { return Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM attempts WHERE repo = ? AND issue = ? AND key != ?", r.toLowerCase(), n, `pr:${r.toLowerCase()}#${p}`).toArray()[0]?.n ?? 0); } catch { return 0; } } }, repo, pr, files).catch((err) => console.error(JSON.stringify({ msg: "loop rules failed", error: String(err).slice(0, 200) }))); // runway 130: report only
+      await this.riskPull(repo, pr, head, files);
       const cut = files.length >= 3000, list = guardFindings(files), hit = list.length > 0 || cut; // GitHub lists at most 3000 files
       if (hit) await this.gh("POST", `/repos/${repo}/issues/${pr.number}/labels`, { labels: [GUARD_LABEL] });
       else if (was?.hit) await this.gh("DELETE", `/repos/${repo}/issues/${pr.number}/labels/${GUARD_LABEL}`).catch((err) => { if (!String(err).includes("404")) throw err; });
@@ -4542,6 +4545,69 @@ export class IntakeBrain extends DurableObject<Env> {
         await this.keyAlert(repo, pr.number);
       }
     } finally { this.guarding.delete(at); }
+  }
+  /** The card for the reader (runway 282): the same rules and notes as the comment on GitHub. A private repo's file names stay out. */
+  private riskView(body: string | null | undefined, files: GuardFile[], cut: boolean, reviewers: Reviewers, secret = false): Record<string, unknown> {
+    const r = riskClassify(files, cut), n = riskNotes(body);
+    return { word: r.status === "ok" ? r.label : r.status, reasons: r.reasons.slice(0, 6).map((x) => (secret ? x.reason : `${x.file}: ${x.reason}`)), size: r.status === "ok" ? r.countedLines : null, ...n, reviewers };
+  }
+  /** Who reviewed it: logins, [] when nobody has, null when the reviews could not be read. */
+  private async reviewersOf(repo: string, pr: number): Promise<Reviewers> {
+    try { const rv = (await this.gh("GET", `/repos/${repo}/pulls/${pr}/reviews?per_page=100`)) as { user?: { login?: string }; state?: string }[]; return [...new Set(rv.filter((r) => r.state !== "PENDING" && r.user?.login).map((r) => String(r.user!.login)))]; } catch { return null; }
+  }
+  /**
+   * Runway 282, part 2: one `risk: …` label and one card comment per pull request, from the deployed rules (src/risk.ts).
+   * A new commit swaps the label and edits the same comment; it never posts a second one. It only sorts. Never throws.
+   * `files` is null when the guard has nothing new: then the saved answer is used again, so notes added later ("Undo: …") reach the
+   * card and a write that failed is tried again. A pull request from before this was live is read once.
+   */
+  private async riskPull(repo: string, pr: { number: number; body?: string | null }, head: string, files: GuardFile[] | null): Promise<void> {
+    const at = `riskcard:${repo.toLowerCase()}#${pr.number}`, notes = riskNotes(pr.body), said = JSON.stringify(notes);
+    type Kept = { head: string; comment?: number; body?: string; said?: string; done?: boolean; refused?: number; result?: ReturnType<typeof riskClassify> };
+    let was: Kept | undefined, result: ReturnType<typeof riskClassify> | undefined, id: number | undefined;
+    try {
+      was = await this.ctx.storage.get<Kept>(at); id = was?.comment;
+      if (was?.head === head) {
+        if (was.done && was.said === said) return;
+        if (was.refused && Date.now() - was.refused < REFUSED_WAIT_MS) return;
+        result = was.result;
+      }
+      if (!result) {
+        if (!files) {
+          files = [];
+          for (let page = 1; page <= 30; page++) {
+            const got = (await this.gh("GET", `/repos/${repo}/pulls/${pr.number}/files?per_page=100&page=${page}`)) as GuardFile[];
+            files.push(...got); if (got.length < 100) break;
+          }
+        }
+        result = riskClassify(files.map((f) => ({ filename: f.filename, previous_filename: f.previous_filename, additions: f.additions, deletions: f.deletions })), files.length >= 3000);
+        result = { ...result, reasons: result.reasons.slice(0, 40) }; // enough for the card, small enough to keep
+      }
+      this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS pull_risk (repo TEXT, pr INTEGER, head TEXT, label TEXT, PRIMARY KEY (repo, pr))`);
+      this.ctx.storage.sql.exec(`INSERT OR REPLACE INTO pull_risk VALUES (?, ?, ?, ?)`, repo.toLowerCase(), pr.number, head, result.label ?? "unknown");
+      // Labels: only a wrong one is taken off, and the right one is added once. No answer for this commit means no label: an old "low" must not stay.
+      const want = result.label ? RISK_LABELS[result.label] : null;
+      const have = ((await this.gh("GET", `/repos/${repo}/issues/${pr.number}/labels?per_page=100`)) as { name?: string }[]).map((l) => String(l.name));
+      for (const n of have.filter((n) => isRiskLabel(n) && n !== want)) await this.gh("DELETE", `/repos/${repo}/issues/${pr.number}/labels/${encodeURIComponent(n)}`).catch((err) => { if (!String(err).includes("404")) throw err; });
+      if (want && !have.includes(want)) await this.gh("POST", `/repos/${repo}/issues/${pr.number}/labels`, { labels: [want] });
+      const body = riskCard(notes, result, await this.reviewersOf(repo, pr.number), head);
+      if (!id) { // look before sending: a restart between the post and the save must not leave a second card
+        const me = String(((await this.gh("GET", "/user")) as { login?: string } | null)?.login ?? "").toLowerCase(); // anyone can copy the mark: only Harbor's own comment is edited
+        for (let page = 1; page <= 5 && !id && me; page++) {
+          const got = (await this.gh("GET", `/repos/${repo}/issues/${pr.number}/comments?per_page=100&page=${page}`)) as { id: number; body?: string; user?: { login?: string } }[];
+          id = got.find((c) => String(c.body ?? "").startsWith(RISK_MARK) && String(c.user?.login ?? "").toLowerCase() === me)?.id;
+          if (got.length < 100) break;
+        }
+      }
+      if (!id || was?.body !== body) {
+        const c = (await this.gh(id ? "PATCH" : "POST", id ? `/repos/${repo}/issues/comments/${id}` : `/repos/${repo}/issues/${pr.number}/comments`, { body })) as { id?: number };
+        id = c.id ?? id;
+      }
+      await this.ctx.storage.put(at, { head, body, said, done: true, result, ...(id ? { comment: id } : {}) });
+    } catch (err) {
+      console.error(JSON.stringify({ msg: "risk card failed", error: String(err).slice(0, 200) }));
+      await this.ctx.storage.put(at, { head, ...(was?.body ? { body: was.body } : {}), ...(id ? { comment: id } : {}), ...(result ? { result } : {}), done: false, ...(keyRefused(err) ? { refused: Date.now() } : {}) }).catch(() => {});
+    }
   }
   /** Harbor's key can read a pull request but not write on it: one alert a week, with the way to fix it. */
   private async keyAlert(repo: string, pr: number): Promise<void> {
@@ -4608,7 +4674,7 @@ export class IntakeBrain extends DurableObject<Env> {
       }
       await this.rereadStages(repo, all);
       for (const p of all.filter((x) => x.state === "open").slice(0, 20)) await this.guardPull(repo, p as { number: number; head?: { sha?: string } });
-      for (const p of all.filter((x) => x.state === "closed")) { await this.ctx.storage.delete(`guard:${repo.toLowerCase()}#${p.number}`); await this.ctx.storage.delete(`${RULES_KEY}${repo.toLowerCase()}#${p.number}`); }
+      for (const p of all.filter((x) => x.state === "closed")) { await this.ctx.storage.delete(`guard:${repo.toLowerCase()}#${p.number}`); await this.ctx.storage.delete(`riskcard:${repo.toLowerCase()}#${p.number}`); await this.ctx.storage.delete(`${RULES_KEY}${repo.toLowerCase()}#${p.number}`); }
       await this.creditPulls(repo, all);
       const withPull = issuesWithPull(all);
       for (const n of withPull) closeNoRecord(sql, repo, n, "its pull request exists");
@@ -6998,7 +7064,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       "pull requests": () => {
         const blind = gh.filter(([, a]) => a && !a.ok).map(([repo]) => repo.split("/")[1]);
         if (blind.length) throw new Error(`GitHub unreadable: ${blind.join(", ")}`);
-        return pullItems(q("SELECT repo, pr, url, state, checks, updated_at FROM pulls WHERE state = 'open'"));
+        const risk = new Map(q("SELECT 1 AS n FROM sqlite_master WHERE name = 'pull_risk'").length ? q("SELECT repo, pr, label FROM pull_risk").map((r) => [`${String(r.repo)}#${Number(r.pr)}`, String(r.label)] as const) : []);
+        return pullItems(q("SELECT repo, pr, url, state, checks, updated_at FROM pulls WHERE state = 'open'").map((r) => ({ ...r, risk: risk.get(`${String(r.repo).toLowerCase()}#${Number(r.pr)}`) })));
       },
       "held messages": () => (q("SELECT 1 AS n FROM sqlite_master WHERE name = 'held_messages'").length ? holdItems(listHolds(sql)) : null),
       "questions from agents": () => questionItems(q("SELECT id, title, issue, issue_repo, origin_space, build FROM items WHERE status = 'promoted' AND build LIKE '%blocked%'").flatMap((r) => {

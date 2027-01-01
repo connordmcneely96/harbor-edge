@@ -62,3 +62,8 @@ test("review: a copied setup.sh, an edited test line and a page about sign-in ar
   assert.equal(label(["setup.sh", 9, 2]), "high"); assert.equal(label(["docs/sign-in.md", 9, 2]), "low");
   assert.equal(label(["src/x-signin.ts", 9, 2]), "high"); assert.equal(label(["src/map.ts", 1, 1], ["test/map.test.ts", 1, 4]), "high");
 });
+
+test("a change to the risk rules in src/risk.ts is high (runway 282, part 2)", () => {
+  const res = classifyChanges([{ path: "src/risk.ts", added: 1, removed: 0 }]);
+  assert.equal(res.label, "high");
+});
