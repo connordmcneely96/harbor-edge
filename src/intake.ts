@@ -162,6 +162,8 @@ import { runQuiz, sundayPost, type QuizOp } from "./knowledge-quiz";
 import { countCall, callsSince, freeModelsText, freePool, freeWeekLine } from "./free-pool";
 import { answerComplaints, runWeekly, type ComplaintsRequest, type WeeklyIO } from "./complaint-read";
 import { readWaiting, ringOnce, waitingReply, type WaitRead } from "./ticket-graph";
+import { NIGHT_TZ, emptyRecord, hoursText, morningText, nightStatus, nightStep, type NightCommand, type NightRecord } from "./night-shift"; // runway 284, part 2
+import type { NightSettings } from "./night-window";
 import { firstAnswers, planningAskStep, seatsFrom, type AskIO, type AskState } from "./planning-ask";
 import { NO_QUESTION, PRIVATE_BLOCKED_LABEL, claimBlockedAlert, clipQuestion, extractBlockedQuestion, questionKey, readBoardStage, readStageRow, recordStageBlock, recordStageCheck, recordStageMerged, recordStageUnblock } from "./stage-store";
 
@@ -3343,7 +3345,7 @@ export class IntakeBrain extends DurableObject<Env> {
   /** For the progress card on the Bridge (294): counts only, no sprint text. */
   async sprintProgress(): Promise<Record<string, unknown>> {
     const { states, src, rule } = await this.sprintStates();
-    return { rule, at: new Date(src.at).toISOString(), github: src.builds !== null && src.pulls !== null, ...progressOf(src.list, states, src.weeks), quality: this.quality(src.rows, 28), asksPerMerge: askRate(this.ctx.storage.sql, this.quality(src.rows, 28)?.merged ?? null, Date.now()), qualityBefore: this.quality(src.rows, 28, 28), costs: this.costs(), backups: await this.backups() };
+    return { rule, night: await this.nightView(), at: new Date(src.at).toISOString(), github: src.builds !== null && src.pulls !== null, ...progressOf(src.list, states, src.weeks), quality: this.quality(src.rows, 28), asksPerMerge: askRate(this.ctx.storage.sql, this.quality(src.rows, 28)?.merged ?? null, Date.now()), qualityBefore: this.quality(src.rows, 28, 28), costs: this.costs(), backups: await this.backups() };
   }
   /** The last `days`, ending `ago` days back. Null when GitHub could not be read: unknown is not zero. */
   private quality(rows: PullRow[] | null | undefined, days: number, ago = 0): Quality | null {
@@ -4209,6 +4211,8 @@ export class IntakeBrain extends DurableObject<Env> {
     if (!result.empty && prev?.fingerprint && prev.fingerprint === result.fingerprint)
       text = "🧭 **Morning standup — " + label + "**: nothing changed since yesterday." + (result.waiting ? " Still waiting for Connor: " + result.waiting + " · [board](" + this.webUrl().replace(/\/$/, "") + "/harbor/)" : "");
 
+    const shift = await this.nightState().then((n) => morningText(n.settings, n.rec, now)).catch(() => "🌙 **Night shift:** could not read the record."); // runway 284: parked work first
+    if (shift) text = `${shift}\n\n${text}`;
     const use = this.usageNow(now, false); // runway 76: one line per agent; never stops the standup
     if (use.length) text += "\n" + use.join("\n");
     text += "\n" + (await this.nightText("standup", now).catch(() => "🌙 Night check: could not read the night's record.")); // runway 141: never stops the standup
@@ -4475,6 +4479,48 @@ export class IntakeBrain extends DurableObject<Env> {
       if (!last?.outcome.startsWith("failed")) await this.alert({ level: "high", title: "Night watch failed", body: "Harbor could not start the sprint dispatcher. Ask @LLD Agent status for the reason.", url: `https://github.com/${repo}/actions/workflows/dispatch.yml` }).catch(() => []);
     }
     await this.ctx.storage.put("watch:last", { at: new Date().toISOString(), outcome });
+  }
+  private nightBusy: Promise<unknown> = Promise.resolve();
+  /** One at a time: a tick and a person's "off" never work on the record together. */
+  private nightTurn<T>(fn: () => Promise<T>): Promise<T> { const run = this.nightBusy.then(fn, fn); this.nightBusy = run.catch(() => {}); return run; }
+  private async nightState(): Promise<{ settings: NightSettings | null; rec: NightRecord }> {
+    return { settings: (await this.ctx.storage.get<NightSettings>("night:settings")) ?? null, rec: (await this.ctx.storage.get<NightRecord>("night:record")) ?? emptyRecord() };
+  }
+  private async nightLook(now: number): Promise<void> {
+    const { settings, rec } = await this.nightState(), repo = this.knowledgeRepo();
+    await nightStep({ gh: (m, p, b) => this.gh(m, p, b), save: (r) => this.ctx.storage.put("night:record", r), stopRun: (run) => this.stopRun(repo, run) }, repo, settings, rec, now);
+    if (rec.trouble && settings?.enabled && !Object.keys(rec.added).length) { delete rec.trouble; await this.ctx.storage.put("night:record", rec); }
+  }
+  /** Runway 284: every five minutes. Off until a person sets the hours. Never throws; a night GitHub can't be read changes nothing. */
+  async nightTick(now = Date.now()): Promise<void> {
+    if (!this.env.INTAKE_GH_TOKEN || (await this.paused())) return;
+    await this.nightTurn(() => this.nightLook(now)).catch((err) => console.error(JSON.stringify({ msg: "night shift failed", error: String(err).slice(0, 200) })));
+  }
+  /** `night`, `night off`, `night 22:30-06:30`. Hours: only people on MERGE_MEMBERS. Off: any person, at once. */
+  async nightSay(cmd: NightCommand, memberId: string, now = Date.now()): Promise<{ status: number; ok: boolean; text: string }> {
+    const no = (status: number, text: string) => ({ status, ok: false, text });
+    if (cmd.kind === "unclear") return no(400, "I can't read those hours. Say it like `night 22:30-06:30`.");
+    if (cmd.kind === "show") { const { settings, rec } = await this.nightState(); return { status: 200, ok: true, text: nightStatus(settings, rec, now) }; }
+    try { if (!memberId || (await this.agentIds()).has(memberId)) return no(403, "Only a person can change the night shift."); } catch { return no(502, "I can't tell who asked. Please try again."); }
+    if (cmd.kind === "on") {
+      if (!mayMerge(this.env.MERGE_MEMBERS, memberId)) return no(403, "Only the people named in Harbor's settings can set the night's hours. Anyone can say `night off`.");
+      const s: NightSettings & { by: string; at: number } = { enabled: true, startMinutes: cmd.startMinutes, stopMinutes: cmd.stopMinutes, tz: NIGHT_TZ, by: memberId, at: now };
+      await this.nightTurn(() => this.ctx.storage.put("night:settings", s));
+      return { status: 200, ok: true, text: `🌙 On. Night work runs from ${hoursText(s)}. Only issues with the label \`night\` start, and only with a goal, limits, a check command and a budget.` };
+    }
+    return this.nightTurn(async () => {
+      const { settings, rec } = await this.nightState(), mine = Object.keys(rec.added);
+      if (!settings) return { status: 200, ok: true, text: "It was already off." };
+      await this.ctx.storage.put("night:settings", { ...settings, enabled: false }); // off first: if GitHub fails, nothing new starts anyway
+      if (!mine.length) return { status: 200, ok: true, text: "🌙 Off. No night work was waiting or running." };
+      try { await this.nightLook(now); } catch { /* said below: what is left is still on the record */ }
+      const after = await this.nightState(), left = Object.keys(after.rec.added), stopped = mine.filter((n) => !left.includes(n)).map((n) => `#${n}`);
+      return { status: 200, ok: true, text: [`🌙 Off.`, ...(stopped.length ? [`Stopped: ${stopped.join(", ")}.`] : []), ...(left.length ? [`Could not stop yet: ${left.map((n) => `#${n}`).join(", ")}. I try again every five minutes.`] : []), ...(after.rec.trouble ? [`${after.rec.trouble}`] : [])].join(" ") };
+    });
+  }
+  /** For Settings: null when it can't be read, never a made-up "off". */
+  private async nightView(): Promise<{ on: boolean; from: number; to: number } | { on: false } | null> {
+    try { const { settings: s } = await this.nightState(); return s ? { on: s.enabled, from: s.startMinutes, to: s.stopMinutes } : { on: false }; } catch { return null; }
   }
   private watchOnce = watcher();
   /** Runway 193: start the dispatcher only when what it looks at changed (src/wake-on-change.ts), and once every six hours. */

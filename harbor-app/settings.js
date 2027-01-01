@@ -104,6 +104,27 @@ export function createSettings({ api, apex, sheet, info }) {
       });
       box.append(row("Mark sprints done by themselves", doneWhy, done));
 
+      // Night shift (runway 284): work marked `night` runs inside these hours. One setting for the whole team; off stops it at once.
+      const night = el("button", "switch"), nightWhy = el("span", "", "Reading…"), nightTimes = el("div", "quiet-times"), nFrom = el("input"), nTo = el("input");
+      night.type = "button"; night.disabled = true; night.setAttribute("role", "switch"); night.setAttribute("aria-label", "Night shift"); night.setAttribute("aria-checked", "false"); nightWhy.setAttribute("role", "status"); nightTimes.hidden = true;
+      for (const [i, name, v] of [[nFrom, "From", "22:30"], [nTo, "Until", "06:30"]]) { i.type = "time"; i.value = v; const l = el("label", "", name); l.append(i); i.setAttribute("aria-label", `Night shift ${name.toLowerCase()}, Texas time`); nightTimes.append(l); }
+      const nightText = (on) => (on ? "On for the whole team, Texas time. Turn it off to stop night work at once." : "Off. Work marked night waits.");
+      doneRule().then((p) => { if (!p.night) throw new Error("Not read"); if (Number.isInteger(p.night.from)) { nFrom.value = hm(p.night.from); nTo.value = hm(p.night.to); } night.setAttribute("aria-checked", String(p.night.on)); night.disabled = false; nightTimes.hidden = !p.night.on; nightWhy.textContent = nightText(p.night.on); }).catch(() => { nightWhy.textContent = "Couldn't read this setting. Open Settings again to retry."; });
+      const nightSave = async (on) => {
+        const was = night.getAttribute("aria-checked"); if (night.getAttribute("aria-busy") === "true") return;
+        const from = mins(nFrom.value), to = mins(nTo.value); if (on && (Number.isNaN(from) || Number.isNaN(to) || from === to)) { nightWhy.textContent = "Fill in two different times."; return; }
+        night.setAttribute("aria-busy", "true"); night.setAttribute("aria-checked", String(on)); nightWhy.textContent = on ? "Saving…" : "Stopping…";
+        try {
+          const r = await fetch(`${api}/api/v1/sprints/approve`, { method: "POST", credentials: "include", headers: { accept: "application/json", "content-type": "application/json" }, body: JSON.stringify(on ? { action: "night", on, from, to } : { action: "night", on }) });
+          const j = await r.json().catch(() => ({})); if (!r.ok || j.ok !== true) throw new Error(j.text || j.error || `Refused (HTTP ${r.status}).`);
+          nightWhy.textContent = typeof j.text === "string" ? j.text.replace(/[*`]/g, "") : nightText(on); nightTimes.hidden = !on;
+        } catch (e) { night.setAttribute("aria-checked", was); nightWhy.textContent = e instanceof TypeError ? "No connection. Nothing changed." : e.message; }
+        night.setAttribute("aria-busy", "false");
+      };
+      night.addEventListener("click", () => { buzz(10); nightSave(night.getAttribute("aria-checked") !== "true"); });
+      for (const i of [nFrom, nTo]) i.addEventListener("change", () => nightSave(true));
+      box.append(row("Night shift", nightWhy, night), nightTimes);
+
       const links = el("div", "rows"), go = (text, href) => { const a = el("a", "find-row", text); a.href = href; a.addEventListener("click", () => sheet.close()); links.append(a); };
       go("Tool catalog", "#/catalog"); go("Rowboat's own settings and members", `#/r/${info.org}`); go("Rowboat classic", `/${info.org}?classic`);
       box.append(links);
