@@ -29,7 +29,7 @@ From Arindam Majumder's article (link at the end), read in full in review on 31 
 - What it is: the agent may reach the code host, the package registry, the model and a few documentation sites.
 - Without it: a leaked key has somewhere to go.
 - Test: ask it to open a site that is not on the list. It should be refused.
-- In this repo: not found. Outside tools are limited by `MCP_SERVERS`, but the build machine's own network is open.
+- In this repo: not found. Outside tools are limited by `MCP_SERVERS`, but the build machine's own network is open. Since runway 146, part 2, each Claude build writes down which sites it reaches (Harden-Runner, watch only, in `.github/workflows/claude.yml`). Nothing is refused yet, so the test above still fails.
 
 ## Layer 5: Read the change, not the chat
 
@@ -44,7 +44,7 @@ From Arindam Majumder's article (link at the end), read in full in review on 31 
 
 ## What we lack
 
-Layer 4 for builds. Turning it on would change a workflow, so it needs Connor's yes.
+Layer 4 for builds. We watch first: read the lists of about ten builds, write the allowed list, then change `audit` to `block`. That last step changes a workflow, so it needs Connor's yes. The record of each build goes to StepSecurity, an outside company; in `block` mode that can be switched off (`disable-telemetry`).
 
 ## Taken from
 
