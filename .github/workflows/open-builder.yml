@@ -18,7 +18,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: open-builder-${{ github.event.issue.number }}
+  # Only the open: labels wait for each other. Any other label gets a group of its own, or it could push a waiting order out of the line.
+  group: open-builder-${{ github.event.issue.number }}-${{ startsWith(github.event.label.name, 'open:') && 'build' || github.run_id }}
   cancel-in-progress: false
 
 jobs:
