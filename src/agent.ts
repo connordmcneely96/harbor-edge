@@ -49,6 +49,7 @@ import { parseComplaints } from "./complaint-read";
 import { guarded, isBreakerOpen, mcpName, modelName } from "./breaker-use";
 import { parseSpaceCommand, type SpaceCmd } from "./space-context";
 import { nightCheckIntent } from "./night-audit";
+import { scoreIntent } from "./rubric";
 
 const INSTANCE = "harbor-primary";
 const THREAD_WINDOW = 40;
@@ -595,6 +596,8 @@ export class AgentBrain extends DurableObject<Env> {
         await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, { threadRoot: threadRootId, body: await intake.mustLook(lk.pr, lk.repo), actingMode: "direct" });
         return void (await this.report(inv.id, { state: "done" }));
       }
+      const score191 = scoreIntent(withoutSelf(inv.trigger.body, selfName)); // runway 191
+      if (score191) return void (await say(await intake.rubricScore(score191.n, score191.repo, spaceId).catch(() => "Could not read that. That is not a 0.")));
       const dv = deliveryCommand(inv.trigger.body, selfName);
       if (dv) return void (await say(await intake.delivery({ kind: "ask", ask: dv, spaceId }).catch(() => "Could not read that. That is not the same as nothing found.")));
       if (/^drafts[.!?]?$/i.test(withoutSelf(inv.trigger.body, selfName).replace(/`/g, "").trim())) return void (await say(await intake.draftsLine())); // runway 207

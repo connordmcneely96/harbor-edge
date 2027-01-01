@@ -155,6 +155,7 @@ import {
 import { NotebookDesk, pickNotes } from "./notebook-fallback";
 import { onPullClosed as shadowClosed, shadowReport, spendCall } from "./shadow-mode";
 import { onGreen as crossCheckGreen, sweep as crossCheckSweep, type CrossIO } from "./cross-check";
+import { noteOnPull, pointsFromIssue, scoreOf, sealOnApproval } from "./rubric";
 import { spaceStep, type SpaceReply, type SpaceRequest } from "./space-context";
 import { runQuiz, sundayPost, type QuizOp } from "./knowledge-quiz";
 import { countCall, callsSince, freeModelsText, freePool, freeWeekLine } from "./free-pool";
@@ -4336,6 +4337,7 @@ export class IntakeBrain extends DurableObject<Env> {
         await this.alert({ level: "normal", fyi: true, title: `PR #${pr.number} opened in ${repo.split("/")[1]}`, body: `${pr.title}. Waiting for checks.`, url: pr.html_url });
         // 640T: autopilot stops at the pull request (never merges).
         await this.autopilotOnPull(String(item.id), pr.html_url).catch(() => {});
+        await this.rubricOnPull(item, repo); // runway 191: never throws
       } else if (payload.action === "closed") {
         const state = pr.merged ? "merged" : "closed";
         const by = (payload.pull_request as { merged_by?: { login?: string } }).merged_by?.login ?? "";
@@ -5600,6 +5602,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const notePath = row.note_path && !row.origin_space ? String(row.note_path) : "";
     if (notePath) approved.source = `${approved.source}\n\nLibrary note: \`${notePath}\` (the research garden).`;
     this.ctx.storage.sql.exec("UPDATE items SET spec = ?, status = 'approved', target_repo = ?, approved_by = ? WHERE id = ?", JSON.stringify(approved), saved.repo, approvedBy, itemId);
+    await this.rubricSeal(row, d.acceptance); // runway 191: never throws, never stops the approval
     if (notePath && this.env.INTAKE_GH_TOKEN) {
       const sourceSlug = notePath.split("/").pop()!.replace(/\.md$/, "");
       const specSlug = `spec-${sourceSlug}`;
@@ -6626,6 +6629,31 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
         post: async (text) => { const space = await this.digestSpace(); await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: text, actingMode: "direct" }); },
       });
     } catch (err) { console.error(JSON.stringify({ msg: "unplanned check failed", error: String(err).slice(0, 200) })); }
+  }
+
+  /** Runway 191: seal the scoring sheet when a spec is approved. Says what it did in the card's thread. Never throws. */
+  private async rubricSeal(row: Record<string, unknown>, points: string[]): Promise<void> {
+    try {
+      const line = sealOnApproval(this.ctx.storage.sql, String(row.id), points, "builder", Date.now());
+      if (line && row.space_id && row.root_id) await this.say(String(row.space_id), String(row.root_id), line);
+    } catch { /* the approval goes on */ }
+  }
+
+  /** Runway 191: a pull request opened; are the issue's points the sealed ones? Never throws. */
+  private async rubricOnPull(item: Record<string, unknown>, repo: string): Promise<void> {
+    try {
+      if (!item.issue) return;
+      const issue = (await this.gh("GET", `/repos/${String(item.issue_repo || repo)}/issues/${item.issue}`)) as { body?: unknown };
+      const line = noteOnPull(this.ctx.storage.sql, String(item.id), pointsFromIssue(issue?.body));
+      if (line && item.space_id && item.root_id) await this.say(String(item.space_id), String(item.root_id), line);
+    } catch { /* could not read the goal: nothing said, the build goes on */ }
+  }
+
+  /** Runway 191: "score of [repo]#12". */
+  async rubricScore(n: number, named: string | undefined, spaceId: string): Promise<string> {
+    const repo = named ? this.matchRepo(named) : null;
+    if (named && !repo) return "Harbor only scores builds in its own build repos. `@LLD Agent repos` lists them.";
+    return scoreOf({ sql: this.ctx.storage.sql, gh: (path) => this.gh("GET", path), thread: this.crossIO().thread }, n, repo, spaceId);
   }
 
   // ── runway 127, part 2: a mistake seen twice becomes one proposal (src/rule-from-mistake.ts). It only proposes. ──
