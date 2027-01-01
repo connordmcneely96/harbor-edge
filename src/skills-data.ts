@@ -18,6 +18,16 @@ export type SkillEntry = {
   checkedOn?: string;
   /** Who approved it; absent when the list was saved and no person is on record. */
   checkedBy?: string;
+  /** Verdict in docs/skill-evals/<id>/results.json; absent when no results are kept (not tested). */
+  evalVerdict?: string;
+  /** Fingerprint of the skill version that was tried. */
+  evalFingerprint?: string;
+  evalRanBy?: string;
+  evalModel?: string;
+  /** Did it start when it should: "not tried" when there are no asks. */
+  evalTriggers?: string;
+  /** Why the results folder could not be read. Never written as a verdict. */
+  evalError?: string;
 };
 
 export const SKILLS_VERSION = "skills-registry-v1";
