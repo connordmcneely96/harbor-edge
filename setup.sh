@@ -7063,6 +7063,7 @@ import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
 import type { Env } from "./worker";
 import { BudgetError, extractJson, route, workersAI } from "./models";
+import { copyDraftCommand } from "./auto-label";
 import type { IntakeBrain } from "./intake";
 import { callTool, checkPlan, listGated, mcpIntent, mcpServers, tokenVar, type McpServer, toolErrorWords } from "./mcp";
 import { LISTING_START, approveTool, checkTool, gateFor, gateStates, gateStatus, switchTool, toolGateIntent, turnOff, type SwitchAnswer, type SwitchRequest } from "./tool-gate";
@@ -7625,6 +7626,9 @@ export class AgentBrain extends DurableObject<Env> {
       }
       const dv = deliveryCommand(inv.trigger.body, selfName);
       if (dv) return void (await say(await intake.delivery({ kind: "ask", ask: dv, spaceId }).catch(() => "Could not read that. That is not the same as nothing found.")));
+      if (/^drafts[.!?]?$/i.test(withoutSelf(inv.trigger.body, selfName).replace(/`/g, "").trim())) return void (await say(await intake.draftsLine())); // runway 207
+      const cd = copyDraftCommand(withoutSelf(inv.trigger.body, selfName));
+      if (cd) return void (await say(await intake.copyDraft(cd)));
       if (nightCheckIntent(withoutSelf(inv.trigger.body, selfName))) return void (await say(await intake.nightText("page"))); // runway 141
       const rc = repoCommand(inv.trigger.body, selfName);
       if (rc) {
@@ -9545,6 +9549,7 @@ import { failureSignature, judge, loadThread, loopStatusLine, noteDone, noteFail
 import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
 import { craftRoute, scrapeRoute } from "./craft-anything";
 import { keepApproved, lessonsText, noteFirstDraft } from "./draft-pairs";
+import * as autoLabel from "./auto-label";
 import { buildTask, isTaskRecord, type TaskOrigin, type TaskRecord } from "./task-shape";
 import { proposalMessage, proposalOf, proposalUnread } from "./proposal";
 import { DEPLOYS, SPRINT_LIST_PATH, SPRINT_LIST_TTL, approvedLine, buildsByRunway, confirmedLine, liveUpTo, mergesByWeek, parseSprintList, progressOf, pullsByRunway, settle, stateNow, stillWaiting, whyNotApprovable, type DoneRule, type LiveUpTo, type SprintApproval, type SprintBuild, type SprintList, type SprintProgress, type SprintSource, type SprintState } from "./sprint-list";
@@ -15044,6 +15049,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       await this.gardenUpdate(itemId, "approved", { spec: `specs/${specSlug}`, repo: saved.repo });
     }
     this.draftPairNote(itemId, "approved", approvedBy, d);
+    await this.outgoingDraft(itemId, voter, d); // 207: noted, nothing said
     await this.promote(itemId, log);
     if (!row.origin_space) await this.notebook("add", { items: [{ title: `Approved spec — ${d.title}`.slice(0, 200), content: renderSpec(d, saved.gate, saved.repo, { url: String(row.url), title: String(row.title) }, cell) }] }).catch(() => {});
     return "approved";
@@ -15249,6 +15255,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   private async redraft(itemId: string, notes: string): Promise<void> {
     await this.reviseMiss(itemId, notes); // runway 77: a person's revise note is the miss
     this.draftPairNote(itemId, "first");
+    autoLabel.unlabelDraft(this.ctx.storage.sql, itemId); // new words: the label comes off
     // An approved spec waits for a lane as 'approved', or as 'queued' once a lane was full (promote()).
     this.ctx.storage.sql.exec("UPDATE items SET status = 'spec' WHERE id = ? AND status IN ('approved','queued') AND issue IS NULL", itemId);
     this.bridgeCache = null;
@@ -15567,6 +15574,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const waiting = ["posted", "queued", "spec"].includes(String(item.status)) || (item.status === "approved" && item.issue == null); // queued = approved, waiting for a lane
     if (!waiting) return item.status === "promoted" ? `Already filed as issue #${item.issue}. Close the issue on GitHub to drop it.` : `That card is ${String(item.status)} already.`;
     this.ctx.storage.sql.exec("UPDATE items SET status = 'skipped' WHERE id = ?", item.id);
+    autoLabel.rejectDraft(this.ctx.storage.sql, String(item.id)); // 207: a rejected draft keeps no label
     this.bridgeCache = null;
     await this.gardenUpdate(String(item.id), "skipped");
     if (item.space_id && item.root_id) await this.say(String(item.space_id), String(item.root_id), `⏭️ Skipped **${cell(String(item.title))}** (by ${who}). · ID \`${shortId(String(item.id))}\``).catch(() => {});
@@ -16238,6 +16246,23 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   /** `@LLD Agent lessons`. */
   lessonsLine(): string {
     return lessonsText(this.ctx.storage.sql);
+  }
+  /** 207 part 2: keeps the approved words and who approved them, for "copy draft <card>". Never throws and says nothing. */
+  private async outgoingDraft(itemId: string, voter: string, d: unknown): Promise<void> {
+    try {
+      const sql = this.ctx.storage.sql, row = sql.exec("SELECT origin_space FROM items WHERE id = ?", itemId).toArray()[0];
+      if (!row || row.origin_space) return; // private: nothing is kept or shown
+      autoLabel.offerDraft(sql, itemId, d, trackerId(itemId), false);
+      const person = await this.agentIds().then((a) => !a.has(voter), () => false); // can't tell: not a person
+      const names = await this.cached("members", () => this.harbor("GET", "/v1/members")).catch(() => null) as { members: { id: string; displayName?: string }[] } | null;
+      const name = names?.members.find((m) => m.id === voter)?.displayName ?? ""; // no name on record: not checked, never an id in its place
+      autoLabel.checkedDraft(sql, itemId, { name, person });
+    } catch { /* the approval goes on */ }
+  }
+  copyDraft(card: string): string { return autoLabel.copyDraft(this.ctx.storage.sql, card, Date.now()); }
+  /** `@LLD Agent drafts`. */
+  draftsLine(): string {
+    return autoLabel.draftsText(this.ctx.storage.sql, Date.now());
   }
   /** 210 part 2: hand-work line for a card, from the text already read. Never throws; "" when none, private or unread. Kept per item, so a repeat or a restart counts once. */
   private async manualLine(c: Candidate): Promise<string> {
@@ -25486,6 +25511,152 @@ export function mayPost(history: unknown, now: unknown, caps: unknown): MayPost 
   if (cap === 0) return { status: "refused", used, cap, opensAt: null, opensAtMs: null };
   const opens = firstInstantOnDay(thisWeek + 7, nowMs, f);
   return { status: "refused", used, cap, opensAt: new Date(opens).toISOString(), opensAtMs: opens };
+}
+
+// ---------- keeping them (runway 207, part 2) ----------
+// A spec draft is the one draft Harbor writes itself (src/draft-pairs.ts). A person's approval is noted on it.
+// Nothing is said then: most specs stay inside. "copy draft <card>" gives the same text with the "Automated by" line,
+// and that is what the weekly limit counts. Harbor posts nothing by itself.
+// Harbor's own table, made on first use inside the guarded calls below, so a failure here can never
+// stop an approval, a revise or the start of the Durable Object. Nothing in this section throws.
+import { specText, looksLikeKey } from "./draft-pairs";
+
+export const HELPER = "Spec writer";
+export const KIND = "draft";
+export const PER_WEEK = 5;
+export const TIME_ZONE = "America/Chicago";
+
+/** The part of a SQL handle used here (a Durable Object's `ctx.storage.sql`). */
+export type Sql = { exec(query: string, ...bindings: any[]): { toArray(): Record<string, unknown>[] } };
+
+const tables = (sql: Sql): void => {
+  sql.exec("CREATE TABLE IF NOT EXISTS outgoing_drafts (draft_id TEXT PRIMARY KEY, card TEXT NOT NULL DEFAULT '', helper TEXT NOT NULL, text TEXT NOT NULL, state TEXT NOT NULL, approver TEXT, approved_at INTEGER, labelled TEXT)");
+};
+
+export type Offered = "kept" | "unchanged" | "edited" | "private" | "unreadable" | "failed";
+/** The draft's words as they stand. Changed words after approval take the label off and ask again. */
+export function offerDraft(sql: Sql, id: string, draft: unknown, card: string, privateSpace: boolean): Offered {
+  try {
+    if (privateSpace) return "private"; // a private Space is never kept here
+    const text = specText(draft);
+    if (text === null || looksLikeKey(text) || typeof id !== "string" || !id) return "unreadable";
+    tables(sql);
+    const row = sql.exec("SELECT text, state FROM outgoing_drafts WHERE draft_id = ?", id).toArray()[0];
+    if (!row) {
+      sql.exec("INSERT OR IGNORE INTO outgoing_drafts (draft_id, card, helper, text, state) VALUES (?, ?, ?, ?, 'waiting')", id, card, HELPER, text);
+      return "kept";
+    }
+    if (String(row.text) === text) return "unchanged";
+    sql.exec("UPDATE outgoing_drafts SET text = ?, state = 'waiting', approver = NULL, approved_at = NULL, labelled = NULL WHERE draft_id = ?", text, id);
+    return "edited";
+  } catch { return "failed"; }
+}
+
+/** The words are about to change (a revise): the label comes off and a person is asked again. */
+export function unlabelDraft(sql: Sql, id: string): "unlabelled" | "none" | "failed" {
+  try {
+    tables(sql);
+    const row = sql.exec("SELECT state FROM outgoing_drafts WHERE draft_id = ?", id).toArray()[0];
+    if (!row) return "none";
+    if (row.state === "waiting") { sql.exec("UPDATE outgoing_drafts SET approver = NULL WHERE draft_id = ?", id); return "none"; } // no label yet, but the approval was for the old words
+    if (row.state !== "approved") return "none";
+    sql.exec("UPDATE outgoing_drafts SET state = 'waiting', approver = NULL, approved_at = NULL, labelled = NULL WHERE draft_id = ?", id);
+    return "unlabelled";
+  } catch { return "failed"; }
+}
+
+export type Approved =
+  | { result: "approved"; text: string; line: string; left: number }
+  | { result: "already"; text: string }
+  | { result: "waits"; opensAt: string | null; used: number; cap: number }
+  | { result: "not-checked"; reason: string }
+  | { result: "none" | "failed"; reason?: string };
+
+/** Approving. `person: true` only for someone known to be a person: an agent, or "can't tell", never labels. */
+export function approveDraft(sql: Sql, id: string, who: { name: string; person: boolean }, now: number): Approved {
+  try {
+    if (who.person !== true) return { result: "not-checked", reason: "only a person's tap adds the label" };
+    tables(sql);
+    const row = sql.exec("SELECT text, state, labelled FROM outgoing_drafts WHERE draft_id = ?", id).toArray()[0];
+    if (!row) return { result: "none" };
+    if (row.state === "approved") return { result: "already", text: String(row.labelled) }; // a second tap counts once
+    const hist = sql.exec("SELECT draft_id, helper, approved_at FROM outgoing_drafts WHERE state = 'approved'").toArray()
+      .map((r) => ({ account: String(r.helper), kind: KIND, draft: String(r.draft_id), status: "posted", postedAt: Number(r.approved_at) }));
+    const may = mayPost(hist, now, { timeZone: TIME_ZONE, account: HELPER, kind: KIND, perWeek: PER_WEEK });
+    if (may.status === "unreadable") return { result: "failed", reason: may.reason }; // could not read: not "room", not "full"
+    if (may.status === "refused") return { result: "waits", opensAt: may.opensAt, used: may.used, cap: may.cap };
+    const l = label(String(row.text), { helper: HELPER, person: who.name });
+    if (l.status !== "labelled" && l.status !== "already") return { result: "not-checked", reason: l.status === "refused" ? l.reason : l.reason };
+    sql.exec("UPDATE outgoing_drafts SET state = 'approved', approver = ?, approved_at = ?, labelled = ? WHERE draft_id = ? AND state = 'waiting'", who.name, now, l.text, id);
+    return { result: "approved", text: l.text, line: l.status === "labelled" ? l.line : "", left: may.left - 1 };
+  } catch { return { result: "failed" }; }
+}
+
+/** A person approved these words. Noted only: no label yet, and nothing counts against the week. */
+export function checkedDraft(sql: Sql, id: string, who: { name: string; person: boolean }): "checked" | "not a person" | "none" | "failed" {
+  try {
+    if (who.person !== true || !who.name.trim()) return "not a person";
+    tables(sql);
+    if (!sql.exec("SELECT 1 AS n FROM outgoing_drafts WHERE draft_id = ? AND state = 'waiting'", id).toArray().length) return "none";
+    sql.exec("UPDATE outgoing_drafts SET approver = ? WHERE draft_id = ? AND state = 'waiting'", who.name, id);
+    return "checked";
+  } catch { return "failed"; }
+}
+
+/** "copy draft <card>": the text to copy, with the name of the person who approved it. */
+export function copyDraft(sql: Sql, card: string, now: number): string {
+  try {
+    tables(sql);
+    const row = sql.exec("SELECT draft_id, state, approver FROM outgoing_drafts WHERE upper(card) = ?", card.toUpperCase()).toArray()[0];
+    if (!row || row.state === "rejected") return `📋 No draft on record for ${NAME(card)}. A private Space's drafts are not kept.`;
+    if (!row.approver) return approvedWords({ result: "not-checked", reason: "" });
+    return approvedWords(approveDraft(sql, String(row.draft_id), { name: String(row.approver), person: true }, now));
+  } catch { return approvedWords({ result: "failed" }); }
+}
+export const copyDraftCommand = (text: string): string | null => /^copy draft `?\[?([A-Za-z]-[A-Za-z0-9]{4,12})\]?`?[.!?]?$/i.exec(String(text ?? "").trim())?.[1]?.toUpperCase() ?? null;
+
+export function rejectDraft(sql: Sql, id: string): "rejected" | "none" | "failed" {
+  try {
+    tables(sql);
+    if (!sql.exec("SELECT 1 AS n FROM outgoing_drafts WHERE draft_id = ?", id).toArray().length) return "none";
+    sql.exec("UPDATE outgoing_drafts SET state = 'rejected', approver = NULL, approved_at = NULL, labelled = NULL WHERE draft_id = ?", id);
+    return "rejected";
+  } catch { return "failed"; }
+}
+
+/** The line people see after a tap. Never says "approved" for a draft that waits. */
+export function approvedWords(a: Approved): string {
+  switch (a.result) {
+    case "approved": return `📋 Ready to copy (nothing is posted for you; ${a.left} of ${PER_WEEK} left this week):\n${a.text}`;
+    case "already": return `📋 Copied before. The same words:\n${a.text}`;
+    case "waits": return a.opensAt ? `⏳ The ${HELPER} has used ${a.used} of ${a.cap} this week, so this draft waits: room again on ${a.opensAt.slice(0, 10)} (Monday, Central time).` : `⏳ This draft waits: the weekly limit is ${a.cap}.`;
+    case "not-checked": return "📋 Not checked yet: a person has to approve the card first.";
+    case "none": return "";
+    default: return "📋 Could not read the drafts just now, so the label was not added. Try again in a minute.";
+  }
+}
+
+const NAME = (s: string): string => s.replace(/[`@\n]/g, (c) => (c === "@" ? "@​" : " ")).slice(0, 60);
+/** `@LLD Agent drafts`: what waits, what was approved this week, how much room is left. At most 10 lines. */
+export function draftsText(sql: Sql, now: number): string {
+  let rows: Record<string, unknown>[];
+  try {
+    tables(sql);
+    rows = sql.exec("SELECT draft_id, card, state, approver, approved_at FROM outgoing_drafts ORDER BY rowid DESC").toArray();
+  } catch { return "📋 Could not read the drafts just now. That is not the same as none."; }
+  const hist = rows.filter((r) => r.state === "approved").map((r) => ({ account: HELPER, kind: KIND, draft: String(r.draft_id), status: "posted", postedAt: Number(r.approved_at) }));
+  const may = mayPost(hist, now, { timeZone: TIME_ZONE, account: HELPER, kind: KIND, perWeek: PER_WEEK });
+  const room = may.status === "allowed" ? `${may.left} of ${may.cap} left this week`
+    : may.status === "refused" ? `limit reached (${may.used} of ${may.cap})${may.opensAt ? `, room again ${may.opensAt.slice(0, 10)}` : ""}`
+    : "room: could not be worked out";
+  const used = may.status === "unreadable" ? "?" : String(may.used);
+  const waiting = rows.filter((r) => r.state === "waiting");
+  const out = [`📋 Drafts: ${waiting.length} waiting, ${used} copied this week, ${room}.`];
+  if (!rows.length) return "📋 No drafts on record yet. Nothing is posted by Harbor; approved text is given to copy.";
+  for (const r of waiting.slice(0, 5)) out.push(`- ${NAME(String(r.card || r.draft_id))}: ${r.approver ? `checked by ${NAME(String(r.approver))}. Say "copy draft ${NAME(String(r.card))}"` : "not checked yet"}`);
+  if (waiting.length > 5) out.push(`- …and ${waiting.length - 5} more waiting`);
+  for (const r of rows.filter((x) => x.state === "approved").slice(0, 10 - out.length)) out.push(`- copied: ${NAME(String(r.card || r.draft_id))} by ${NAME(String(r.approver ?? ""))}`);
+  return out.slice(0, 10).join("\n");
 }
 HARBOR_EOF
 

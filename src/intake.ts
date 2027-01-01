@@ -103,6 +103,7 @@ import { failureSignature, judge, loadThread, loopStatusLine, noteDone, noteFail
 import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
 import { craftRoute, scrapeRoute } from "./craft-anything";
 import { keepApproved, lessonsText, noteFirstDraft } from "./draft-pairs";
+import * as autoLabel from "./auto-label";
 import { buildTask, isTaskRecord, type TaskOrigin, type TaskRecord } from "./task-shape";
 import { proposalMessage, proposalOf, proposalUnread } from "./proposal";
 import { DEPLOYS, SPRINT_LIST_PATH, SPRINT_LIST_TTL, approvedLine, buildsByRunway, confirmedLine, liveUpTo, mergesByWeek, parseSprintList, progressOf, pullsByRunway, settle, stateNow, stillWaiting, whyNotApprovable, type DoneRule, type LiveUpTo, type SprintApproval, type SprintBuild, type SprintList, type SprintProgress, type SprintSource, type SprintState } from "./sprint-list";
@@ -5602,6 +5603,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       await this.gardenUpdate(itemId, "approved", { spec: `specs/${specSlug}`, repo: saved.repo });
     }
     this.draftPairNote(itemId, "approved", approvedBy, d);
+    await this.outgoingDraft(itemId, voter, d); // 207: noted, nothing said
     await this.promote(itemId, log);
     if (!row.origin_space) await this.notebook("add", { items: [{ title: `Approved spec — ${d.title}`.slice(0, 200), content: renderSpec(d, saved.gate, saved.repo, { url: String(row.url), title: String(row.title) }, cell) }] }).catch(() => {});
     return "approved";
@@ -5807,6 +5809,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   private async redraft(itemId: string, notes: string): Promise<void> {
     await this.reviseMiss(itemId, notes); // runway 77: a person's revise note is the miss
     this.draftPairNote(itemId, "first");
+    autoLabel.unlabelDraft(this.ctx.storage.sql, itemId); // new words: the label comes off
     // An approved spec waits for a lane as 'approved', or as 'queued' once a lane was full (promote()).
     this.ctx.storage.sql.exec("UPDATE items SET status = 'spec' WHERE id = ? AND status IN ('approved','queued') AND issue IS NULL", itemId);
     this.bridgeCache = null;
@@ -6125,6 +6128,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const waiting = ["posted", "queued", "spec"].includes(String(item.status)) || (item.status === "approved" && item.issue == null); // queued = approved, waiting for a lane
     if (!waiting) return item.status === "promoted" ? `Already filed as issue #${item.issue}. Close the issue on GitHub to drop it.` : `That card is ${String(item.status)} already.`;
     this.ctx.storage.sql.exec("UPDATE items SET status = 'skipped' WHERE id = ?", item.id);
+    autoLabel.rejectDraft(this.ctx.storage.sql, String(item.id)); // 207: a rejected draft keeps no label
     this.bridgeCache = null;
     await this.gardenUpdate(String(item.id), "skipped");
     if (item.space_id && item.root_id) await this.say(String(item.space_id), String(item.root_id), `⏭️ Skipped **${cell(String(item.title))}** (by ${who}). · ID \`${shortId(String(item.id))}\``).catch(() => {});
@@ -6796,6 +6800,23 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   /** `@LLD Agent lessons`. */
   lessonsLine(): string {
     return lessonsText(this.ctx.storage.sql);
+  }
+  /** 207 part 2: keeps the approved words and who approved them, for "copy draft <card>". Never throws and says nothing. */
+  private async outgoingDraft(itemId: string, voter: string, d: unknown): Promise<void> {
+    try {
+      const sql = this.ctx.storage.sql, row = sql.exec("SELECT origin_space FROM items WHERE id = ?", itemId).toArray()[0];
+      if (!row || row.origin_space) return; // private: nothing is kept or shown
+      autoLabel.offerDraft(sql, itemId, d, trackerId(itemId), false);
+      const person = await this.agentIds().then((a) => !a.has(voter), () => false); // can't tell: not a person
+      const names = await this.cached("members", () => this.harbor("GET", "/v1/members")).catch(() => null) as { members: { id: string; displayName?: string }[] } | null;
+      const name = names?.members.find((m) => m.id === voter)?.displayName ?? ""; // no name on record: not checked, never an id in its place
+      autoLabel.checkedDraft(sql, itemId, { name, person });
+    } catch { /* the approval goes on */ }
+  }
+  copyDraft(card: string): string { return autoLabel.copyDraft(this.ctx.storage.sql, card, Date.now()); }
+  /** `@LLD Agent drafts`. */
+  draftsLine(): string {
+    return autoLabel.draftsText(this.ctx.storage.sql, Date.now());
   }
   /** 210 part 2: hand-work line for a card, from the text already read. Never throws; "" when none, private or unread. Kept per item, so a repeat or a restart counts once. */
   private async manualLine(c: Candidate): Promise<string> {
