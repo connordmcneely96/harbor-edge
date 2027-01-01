@@ -789,6 +789,7 @@ const worker = {
     if (event.cron === WATCH_CRON) return intakeOf(env).watch();
     if (event.cron === ROOM_CRON) {
       await (async () => intakeOf(env).dueTick())().catch((err) => console.error(JSON.stringify({ msg: "later tick failed", error: String(err).slice(0, 200) }))); // 306: the room's copy never waits on it
+      await (async () => intakeOf(env).nightTick())().catch((err) => console.error(JSON.stringify({ msg: "night tick failed", error: String(err).slice(0, 200) }))); // 284
       await (async () => intakeOf(env).healthTick())().catch((err) => console.error(JSON.stringify({ msg: "health tick failed", error: String(err).slice(0, 200) }))); // 40a
       return void (await intakeOf(env).roomRead());
     }
@@ -974,6 +975,12 @@ async function sprintApproveRoute(request: Request, env: Env, url: URL): Promise
     const rule = body.rule;
     if (rule !== "live" && rule !== "person") return say(400, { error: "send {action: rule, rule: live|person}" });
     const r = await (async (): Promise<{ status: number; ok: boolean; text: string }> => intakeOf(env).setDoneRule(rule, member.id!, member.displayName ?? ""))().catch(() => null);
+    return r ? say(r.status, { ok: r.ok, text: r.text }) : say(502, { error: "Harbor couldn't save that. Nothing changed. Try again in a moment." });
+  }
+  if (body?.action === "night") { // runway 284: the night shift's hours, or its stop switch
+    const from = body.from, to = body.to, mins = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0 && v < 1440;
+    if (body.on !== false && !(body.on === true && mins(from) && mins(to) && from !== to)) return say(400, { error: "send {action: night, on: false} or {action: night, on: true, from, to} in minutes" });
+    const r = await (async (): Promise<{ status: number; ok: boolean; text: string }> => intakeOf(env).nightSay(body.on === true ? { kind: "on", startMinutes: from as number, stopMinutes: to as number } : { kind: "off" }, member.id!))().catch(() => null);
     return r ? say(r.status, { ok: r.ok, text: r.text }) : say(502, { error: "Harbor couldn't save that. Nothing changed. Try again in a moment." });
   }
   if (!body || typeof body.id !== "string" || !body.id || body.id.length > 40 || !SPRINT_ACTIONS.includes(body.action as string)) return say(400, { error: "send {id, action: approve|undo|seen|unseen|broken}" });
@@ -2539,7 +2546,7 @@ export function pullItems(rows: unknown): RawQueueItem[] {
   return rows.filter((r): r is Record<string, unknown> => !!r && typeof r === "object" && r.state === "open" && /^(success|passed|green)$/i.test(String(r.checks ?? ""))).map((r) => ({
     id: `pr:${String(r.repo)}#${Number(r.pr)}`, kind: "pull request", what: `Pull request #${Number(r.pr)} in ${String(r.repo).split("/").pop()}`, link: typeof r.url === "string" ? r.url : null,
     yesDoes: "Merges it into main. Nothing is deployed.", howToUndo: "Revert the merge on GitHub; a deploy is a separate step.",
-    proof: "checks passed", createdAt: waited(r.updated_at), risk: "medium",
+    proof: "checks passed", createdAt: waited(r.updated_at), risk: r.risk === "high" || r.risk === "low" ? r.risk : "medium", // unknown or could not compare is never "low"
   }));
 }
 /** Held messages: what is held and where from. The sender, the words and the address never go in the line. */
@@ -7342,6 +7349,7 @@ import { callTool, checkPlan, listGated, mcpIntent, mcpServers, tokenVar, type M
 import { LISTING_START, approveTool, checkTool, gateFor, gateStates, gateStatus, switchTool, toolGateIntent, turnOff, type SwitchAnswer, type SwitchRequest } from "./tool-gate";
 import { connectionsText, cutServer, openConnection, parseScopeCommand, scopeRefusal, spaceRefs, type ScopeCommand } from "./connection-scope";
 import { renderSkill, renderSkills, skillsIntent } from "./skills";
+import { nightCommand } from "./night-shift"; // runway 284, part 2
 import { deadLetterCommand } from "./dead-letter";
 import { receiptsCommand } from "./doc-receipt";
 import { quizCommand } from "./knowledge-quiz";
@@ -7468,7 +7476,7 @@ async function eachId(ids: string[], run: (id: string) => Promise<string>): Prom
   return out.join("\n");
 }
 
-export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "decisions" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | { kind: "reassign"; taskId: string; engine: "gemini" | "claude" | "grok" } | { kind: "miss"; text: string } | { kind: "misses" } | { kind: "lessons" } | { kind: "fleet" } | { kind: "clockin" } | { kind: "followup"; op: "check" | "list" | "cancel"; text: string } | { kind: "scoreboard" } | { kind: "explain"; id: string } | null {
+export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "decisions" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | { kind: "reassign"; taskId: string; engine: "gemini" | "claude" | "grok" } | { kind: "miss"; text: string } | { kind: "misses" } | { kind: "lessons" } | { kind: "fleet" } | { kind: "clockin" } | { kind: "followup"; op: "check" | "list" | "cancel"; text: string } | { kind: "scoreboard" } | { kind: "explain"; id: string } | { kind: "replay"; id: string } | null {
   let text = withoutSelf(body, selfName);
   // Drop "harbor"/"please" only as whole words, so a repo named "harbor-edge" survives.
   text = text.replace(/`/g, " ").trim().replace(/^(?:(?:harbor|please)\s+)+/i, "").replace(/\s+please$/i, "").trim().replace(/\s+/g, " ");
@@ -7489,6 +7497,8 @@ export function repoCommand(body: string, selfName = ""): { kind: "target"; id: 
   if (/^(?:check fleet|fleet check)[.!?]?$/i.test(text)) return { kind: "fleet" }; // runway 173, part 2
   const ex = text.match(/^explain\s+(H-[A-Z0-9]{6}|(?:[\w.-]+\/[\w.-]+)?#\d+|(?:url|idea|yt|x):\S+?)[.!?]?$/i); // an ID, never "explain this"
   if (ex) return { kind: "explain", id: ex[1]! }; // runway 103
+  const rp = text.match(/^replay\s+(H-[A-Z0-9]{6})[.!?]?$/i); // runway 161, part 2: an ID, never "replay this"
+  if (rp) return { kind: "replay", id: rp[1]! };
   const ms = text.match(/^miss\s*:\s*(.+)$/i);
   if (ms) return { kind: "miss", text: ms[1]! };
   if (/^connect (?:nexus )?sprints[.!?]?$/i.test(text)) return { kind: "connect" };
@@ -7793,6 +7803,8 @@ export class AgentBrain extends DurableObject<Env> {
       const pickedRepo = typeof inv.options?.repo === "string" && inv.options.repo !== "default" ? inv.options.repo : undefined;
       const sc = action === "chat" ? spaceCommand(inv.trigger.body, selfName) : null;
       if (sc) { await this.loadNames(); return void (await say(await intake.spaceNotes({ op: "command", cmd: sc, spaceId, authorId: inv.trigger.authorId, agent: this.agents.has(inv.trigger.authorId) }).then((r) => ("text" in r ? r.text : "I could not use notes here."), () => "The notes store could not be reached. Nothing was kept or changed."))); }
+      const nc = action === "chat" ? nightCommand(withoutSelf(inv.trigger.body, selfName)) : null; // runway 284
+      if (nc) return void (await say(await intake.nightSay(nc, inv.trigger.authorId).then((r) => r.text, () => "I could not reach the night shift. Nothing changed.")));
       // Saving links (🔖 composer pick, "save this") and the personal share-button link.
       const cap = captureIntent(inv.trigger.body, selfName);
       if (action === "save" || cap) {
@@ -7924,6 +7936,7 @@ export class AgentBrain extends DurableObject<Env> {
           : rc.kind === "scoreboard" ? await intake.scoreboard()
           : rc.kind === "fleet" ? await this.fleetReply(intake.fleetCheck.bind(intake))
           : rc.kind === "explain" ? await intake.explain(rc.id, inv.conversation?.spaceId ?? null, true)
+          : rc.kind === "replay" ? await intake.replayById(rc.id, inv.conversation?.spaceId ?? null)
           : rc.kind === "miss" || rc.kind === "misses" ? await intake.missCommand(rc.kind, rc.kind === "miss" ? rc.text : "", spaceId, threadRootId)
           : rc.kind === "decisions" ? renderDecisions(await intake.decisions(spaceId))
           : rc.kind === "trace" ? await intake.trace(rc.id)
@@ -9024,6 +9037,17 @@ export function countsAsYes(
 
 const KNOWN_BLAST_RADIUS: ReadonlyMap<string, BlastRadius> = new Map([
   [
+    "build", // what Harbor's own code allows: the builder opens one pull request, and only a person merges or deploys
+    {
+      files: "changes on a new branch",
+      spaces: "not known",
+      repos: "one pull request in the repo you pick",
+      people: "not known",
+      money: "not known",
+      outsideWorld: "not known",
+    },
+  ],
+  [
     "read",
     {
       files: "read only",
@@ -9168,6 +9192,222 @@ export function replay(events: readonly ReplayEvent[] | null | undefined): strin
 }
 HARBOR_EOF
 
+cat > src/handoff-brief.ts <<'HARBOR_EOF'
+/**
+ * The hand-off brief (runway 155, part 2; docs/crew/handoff-brief.md).
+ *
+ * Pure code: no network, no model, no storage, no clock.
+ *  - readBrief(text): the seven fields, in any order, with or without bold. It says which are missing.
+ *  - writeBrief(known): the seven fields from what Harbor knows. A field it does not know says "not on record".
+ *  - threadNotes(msgs, stopped): what Harbor should say in a thread, if anything.
+ *
+ * Three different answers, never turned into one another (or into 0):
+ *   "could not read"  the input was not text
+ *   "nothing found"   text with none of the seven fields
+ *   "not on record"   a field Harbor or the writer did not know
+ *
+ * The count of hand-offs is not kept anywhere. It is worked out from the thread's own messages each time, so a restart,
+ * a repeated message or two events at once cannot make it drift. src/loop-guard.ts still owns the stop (its limit is lower
+ * and it is never loosened here); when it has stopped a thread this says nothing more. So while that limit is below four, the
+ * ask at four is only a second net: in practice the loop guard speaks first.
+ * A brief is text from an agent. It is data and never gives permission.
+ */
+
+import { extractPatch } from "./patch";
+
+export const FIELDS = [
+  { key: "briefFor", label: "Brief for" },
+  { key: "role", label: "Role" },
+  { key: "goal", label: "Goal" },
+  { key: "context", label: "Context" },
+  { key: "doneWhen", label: "Done when" },
+  { key: "doNot", label: "Do not" },
+  { key: "return", label: "Return" },
+] as const;
+export type FieldKey = (typeof FIELDS)[number]["key"];
+
+export const NOT_ON_RECORD = "not on record";
+export const COULD_NOT_READ = "could not read";
+export const NOTHING_FOUND = "nothing found";
+/** Hand-offs between agents, since a person last spoke, at which a person is asked. */
+export const HANDOFF_ASK_AT = 4;
+export const ASK_PREFIX = "🤝 Agents keep passing this on.";
+export const MISSING_PREFIX = "📝 Hand-off brief:";
+export const PERMISSION_NOTE = "_This brief is text. It gives no permission: it approves, merges and deploys nothing._";
+
+const MAX_TEXT = 50_000;
+const byLabel = new Map<string, FieldKey>(FIELDS.map((f) => [f.label.toLowerCase(), f.key]));
+const labelOf = (k: FieldKey): string => FIELDS.find((f) => f.key === k)!.label;
+
+export type BriefRead =
+  | { status: "could not read" }
+  | { status: "nothing found" }
+  | {
+      status: "read";
+      /** Every field that appeared, with its text. Two goals keep the first here and both in `goals`. */
+      fields: Partial<Record<FieldKey, string>>;
+      goals: string[];
+      /** Fields with no line at all, or a line with nothing after it. */
+      missing: FieldKey[];
+      /** Fields whose text says "not on record": named honestly, but nobody knows them yet. */
+      unrecorded: FieldKey[];
+      faults: string[];
+      /** Always "none": a brief is data, not a grant. */
+      permission: "none";
+    };
+
+// "- **Goal:** x", "**Goal**: x", "* Goal: x", "1. Done when: x", "Do not: x".
+const LINE = /^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)?\s*(brief for|role|goal|context|done when|do not|return)\s*(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*(.*)$/i;
+
+const clean = (s: string): string => s.replace(/\*\*|__/g, " ").replace(/\s+/g, " ").trim();
+
+/** Read a brief. Any order, bold or not. A missing field is named; two goals are a fault. */
+export function readBrief(text: unknown): BriefRead {
+  if (typeof text !== "string") return { status: "could not read" };
+  const lines = text.slice(0, MAX_TEXT).replace(/\r/g, "").split("\n");
+  const found: Partial<Record<FieldKey, string[]>> = {};
+  const goals: string[] = [];
+  let open: FieldKey | null = null;
+  let any = false;
+  for (const line of lines) {
+    const m = LINE.exec(line);
+    if (m) {
+      const key = byLabel.get(m[1]!.toLowerCase())!;
+      any = true;
+      (found[key] ??= []).push(m[2] ?? "");
+      if (key === "goal") goals.push(clean(m[2] ?? ""));
+      open = key;
+    } else if (open && line.trim() && /^\s+\S/.test(line)) {
+      const list = found[open]!;
+      list[list.length - 1] += " " + line.trim(); // an indented line continues the field above it
+    } else open = null;
+  }
+  if (!any) return { status: "nothing found" };
+  const fields: Partial<Record<FieldKey, string>> = {};
+  const missing: FieldKey[] = [];
+  const unrecorded: FieldKey[] = [];
+  for (const { key } of FIELDS) {
+    const v = found[key]?.[0] !== undefined ? clean(found[key]![0]!) : "";
+    if (!v) { missing.push(key); continue; }
+    fields[key] = v;
+    if (v.toLowerCase().replace(/[.\s]+$/, "") === NOT_ON_RECORD) unrecorded.push(key);
+  }
+  const faults = goals.length > 1 ? ["two goals"] : [];
+  return { status: "read", fields, goals, missing, unrecorded, faults, permission: "none" };
+}
+
+/** One line, no markup that could start a new field or a mention, and short. */
+const oneLine = (v: unknown): string => String(v ?? "").replace(/[\u0000-\u001f\u007f​-‏‪-‮⁦-⁩]/g, " ").replace(/\s+/g, " ").trim().slice(0, 600);
+
+/**
+ * The seven fields, filled from what Harbor knows. A field it can't fill says "not on record". It never invents one.
+ * `known` may hold text, or nothing (undefined, null, empty): all of those are "not on record".
+ */
+export function writeBrief(known: Partial<Record<FieldKey, string | null | undefined>> | null | undefined): string {
+  const k = known && typeof known === "object" ? known : {};
+  return [
+    ...FIELDS.map(({ key, label }) => `- **${label}:** ${oneLine(k[key]) || NOT_ON_RECORD}`),
+    PERMISSION_NOTE,
+  ].join("\n");
+}
+
+/** A name safe to show: no markup, no mention, no line break, no direction marks, short. Empty is "name not on record". */
+export function nameOf(s: unknown): string {
+  const t = oneLine(s).replace(/[`<>@|\[\]()*_~#]/g, "").trim();
+  if (!t) return `(name ${NOT_ON_RECORD})`;
+  return t.length > 40 ? t.slice(0, 39) + "…" : t;
+}
+
+/** The two fields an agent should not hand work over without. */
+const REQUIRED_ON_HANDOFF: FieldKey[] = ["doneWhen", "doNot"];
+
+export interface BriefMsg {
+  id: string;
+  authorId: string | null;
+  role: "person" | "agent" | "harbor" | "unknown";
+  /** Agent ids this message mentions. */
+  mentions: string[];
+  /** The words, or undefined when Harbor could not read them: that is not the same as empty. */
+  body?: string;
+  /** Shown name of the author, if known. */
+  name?: string;
+}
+
+export interface Hop { id: string; from: string; to: string; fromName: string; toName: string }
+
+/**
+ * Hand-offs between agents since a person last spoke, oldest first. A message counts once however many times it is given.
+ * Only an agent's message that mentions a different agent counts. A person's (or unknown author's) message starts over.
+ * `names` maps an agent id to its shown name.
+ */
+export function handoffsSincePerson(msgs: readonly BriefMsg[], names: ReadonlyMap<string, string> | Record<string, string> = {}): Hop[] {
+  const nm = (id: string): string => nameOf(names instanceof Map ? names.get(id) : (names as Record<string, string>)[id]);
+  let hops: Hop[] = [];
+  const seen = new Set<string>();
+  for (const m of Array.isArray(msgs) ? msgs : []) {
+    if (!m || typeof m.id !== "string" || !m.id) continue;
+    if (m.role === "person" || m.role === "unknown") { hops = []; seen.add(m.id); continue; }
+    if (seen.has(m.id)) continue;
+    seen.add(m.id);
+    if (m.role !== "agent" || !m.authorId) continue;
+    const to = (Array.isArray(m.mentions) ? m.mentions : []).find((x: unknown) => typeof x === "string" && x !== "" && x !== m.authorId);
+    if (to) hops.push({ id: m.id, from: m.authorId, to, fromName: nm(m.authorId), toName: nm(to) });
+  }
+  return hops;
+}
+
+/** The chain, names only. */
+export const chainText = (hops: readonly Hop[]): string => hops.map((h) => `${h.fromName} → ${h.toName}`).join(", ");
+
+export const askLine = (hops: readonly Hop[]): string => `${ASK_PREFIX} ${hops.length} hand-offs since a person last wrote here. Should it go on, and with whom? Chain: ${chainText(hops)}.`;
+
+export const missingLine = (missing: readonly FieldKey[], faults: readonly string[] = []): string => {
+  const parts = [...(missing.length ? [`it has no ${missing.map((k) => `"${labelOf(k).toLowerCase()}"`).join(" and no ")}`] : []), ...faults.map((f) => `it has ${f}`)];
+  return `${MISSING_PREFIX} ${parts.join("; ")}. Nothing is blocked. Next time, name these so the next agent knows when it is finished and what to leave alone.`;
+};
+
+export interface ThreadNotes {
+  /** Hand-offs since a person last spoke. */
+  count: number;
+  hops: Hop[];
+  /** Posted text, or null. */
+  ask: string | null;
+  missing: string | null;
+}
+
+/**
+ * What Harbor should say in a thread now. Looks at its own earlier lines in the thread, so it says each thing once and a
+ * restart in the middle does not say it twice.
+ * `stopped`: the loop guard has stopped this thread. Then nothing more is said.
+ */
+export function threadNotes(msgs: readonly BriefMsg[], stopped: boolean, names: ReadonlyMap<string, string> | Record<string, string> = {}): ThreadNotes {
+  const list = Array.isArray(msgs) ? msgs : [];
+  const hops = handoffsSincePerson(list, names);
+  const out: ThreadNotes = { count: hops.length, hops, ask: null, missing: null };
+  if (stopped) return out;
+  // Harbor's own lines since the last person spoke (for the ask), and in the whole thread (for the missing fields).
+  let lastPerson = -1;
+  list.forEach((m, i) => { if (m && (m.role === "person" || m.role === "unknown")) lastPerson = i; });
+  const said = (from: number, prefix: string) => list.slice(from).some((m) => m && m.role === "harbor" && typeof m.body === "string" && m.body.startsWith(prefix));
+  if (hops.length >= HANDOFF_ASK_AT && !said(lastPerson + 1, ASK_PREFIX)) out.ask = askLine(hops);
+  if (!said(0, MISSING_PREFIX)) {
+    const seen = new Set<string>();
+    // Only since a person last wrote: an old hand-off a person has answered is never brought up again.
+    for (const m of list.slice(lastPerson + 1)) {
+      if (!m || m.role !== "agent" || !m.authorId || seen.has(m.id)) continue;
+      seen.add(m.id);
+      if (!(Array.isArray(m.mentions) ? m.mentions : []).some((x: unknown) => !!x && x !== m.authorId)) continue;
+      if (typeof m.body !== "string") continue; // unread is not "missing"
+      if (extractPatch(m.body)) continue; // finished work coming back, not a task going out
+      const r = readBrief(m.body);
+      const miss = r.status === "read" ? r.missing.filter((k) => REQUIRED_ON_HANDOFF.includes(k)).concat(r.unrecorded.filter((k) => REQUIRED_ON_HANDOFF.includes(k))) : REQUIRED_ON_HANDOFF;
+      const faults = r.status === "read" ? r.faults : [];
+      if (miss.length || faults.length) { out.missing = missingLine(REQUIRED_ON_HANDOFF.filter((k) => miss.includes(k)), faults); break; }
+    }
+  }
+  return out;
+}
+HARBOR_EOF
 cat > src/loop-guard.ts <<'HARBOR_EOF'
 /**
  * Loop limit (runway 268, part 1): two agents can't keep waking each other.
@@ -10147,6 +10387,7 @@ import { AGENT_RECORDS, SEATED_RECORDS, answersTo } from "./agent-records";
 import { dailyUnplanned, noteAgentSeen, scanUnplanned } from "./roster-guard"; // runway 135, part 2
 import { check as seatCheck, SEAT_GATE, watchCall, watchLine } from "./seat-rights";
 import { BACKUP_RUN, backupLine, isLate, type BackupDrill } from "./backups";
+import { MARK as RISK_MARK, RISK_LABELS, card as riskCard, classify as riskClassify, isRiskLabel, notesOf as riskNotes, type Reviewers } from "./risk"; // runway 282, part 2
 import { LABEL as GUARD_LABEL, comment as guardComment, findings as guardFindings, type PullFile as GuardFile } from "./guard";
 import * as followupsApi from "./followups";
 import { askLine, askSweep, askVote, bigAsk, ensureAsks, waitingAsks, type AskHost, type AskText } from "./big-ask"; // runway 21, part 2
@@ -10194,6 +10435,7 @@ import { BREAKER_KEY, SPRINTS, alertFor, ask as breakerAskOne, breakerStatusLine
 import type { Breakers } from "./breaker";
 import { promptHasNote, reuseKey, sqlReuseStore, withReuse, type ReuseStore } from "./answer-reuse";
 import { checkPull as checkRules, ruleStatusLine, KEY as RULES_KEY } from "./loop-rules";
+import { nameOf as briefName, threadNotes, writeBrief, type BriefMsg } from "./handoff-brief";
 import { failureSignature, judge, loadThread, loopStatusLine, noteDone, noteFailure, stopLine, type LoopEvent, type LoopRole, type ThreadLoop } from "./loop-guard";
 import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
 import { craftRoute, scrapeRoute } from "./craft-anything";
@@ -10257,6 +10499,9 @@ import { runQuiz, sundayPost, type QuizOp } from "./knowledge-quiz";
 import { countCall, callsSince, freeModelsText, freePool, freeWeekLine } from "./free-pool";
 import { answerComplaints, runWeekly, type ComplaintsRequest, type WeeklyIO } from "./complaint-read";
 import { readWaiting, ringOnce, waitingReply, type WaitRead } from "./ticket-graph";
+import { blastRadius, countsAsYes, replay, type PersonRecord, type ReplayEvent, type YesVerdict } from "./self-approval";
+import { NIGHT_TZ, emptyRecord, hoursText, morningText, nightStatus, nightStep, type NightCommand, type NightRecord } from "./night-shift"; // runway 284, part 2
+import type { NightSettings } from "./night-window";
 import { firstAnswers, planningAskStep, seatsFrom, type AskIO, type AskState } from "./planning-ask";
 import { NO_QUESTION, PRIVATE_BLOCKED_LABEL, claimBlockedAlert, clipQuestion, extractBlockedQuestion, questionKey, readBoardStage, readStageRow, recordStageBlock, recordStageCheck, recordStageMerged, recordStageUnblock } from "./stage-store";
 
@@ -10325,6 +10570,15 @@ type Msg = { id: string; author: { memberId: string }; body: string; offset: num
 type CardPoll = { itemId: string; answers: (string | "skip" | "all")[] };
 /** How long buttons stay open: the most Rowboat allows, 32 days. After that the Decide deck asks for fresh ones (reopenButtons). */
 const BUTTON_HOURS = 768;
+/** Runway 161, part 2: what Harbor says when a yes does not count. */
+const CANT_TELL = "I can't tell who answered. Please try again.";
+const notCounted = (v: YesVerdict) => `That answer did not count: ${v.reason.replace(/\.$/, "")}. Only a person's answer counts here. Nothing changed.`;
+/** One line before a yes: what it can reach. "Not known" stays "not known". */
+function reachLine(action = "build"): string {
+  const r = blastRadius(action), all = Object.entries(r) as [string, string][], known = all.filter(([, v]) => v !== "not known"), rest = all.filter(([, v]) => v === "not known").map(([k]) => (k === "outsideWorld" ? "the outside world" : k));
+  if (!known.length) return "Reach: not known.";
+  return `Reach: ${known.map(([, v]) => v).join(", ")}.${action === "build" ? " A person still merges and deploys." : ""}${rest.length ? ` Not known: ${rest.join(", ")}.` : ""}`;
+}
 /** A spec draft's buttons (635A): approve (only when the gate allows), revise, drop. */
 type SpecPoll = { itemId: string; answers: ("approve" | "revise" | "drop")[] };
 type SpecDraft = { draft: Draft; gate: GateResult; repo: string; at: number };
@@ -12093,6 +12347,8 @@ export class IntakeBrain extends DurableObject<Env> {
     return [
       `# GOAL — ${spec.title}`,
       "",
+      writeBrief({ briefFor: mention ? "the Claude builder" : undefined, role: "builder", goal: spec.title, context: `session ${spec.session}, lane ${spec.lane}; the task, data contracts and source are below`, doneWhen: spec.acceptance.length ? `every acceptance criterion below has its evidence (${spec.acceptance.length})` : undefined, doNot: "see Out of scope below; never merge or deploy", return: "the handoff note in the pull request: Changed, Passed, Remains, Next action" }),
+      "",
       `> Bounded run dispatched from Rowboat (harbor-edge intake). Session **${spec.session}** · lane **${spec.lane}** · ${spec.priority}${spec.wsjf !== undefined ? ` · WSJF ${spec.wsjf} (${spec.scoreVersion}, advisory)` : ""}${itemId ? ` · Tracker ID **${trackerId(itemId)}** · Harbor ID \`${itemId}\`` : ""}.`,
       "",
       "> When you open the PR, put `Closes #<this issue>` in its description so Harbor can post its status back to the team.",
@@ -13438,7 +13694,7 @@ export class IntakeBrain extends DurableObject<Env> {
   /** For the progress card on the Bridge (294): counts only, no sprint text. */
   async sprintProgress(): Promise<Record<string, unknown>> {
     const { states, src, rule } = await this.sprintStates();
-    return { rule, at: new Date(src.at).toISOString(), github: src.builds !== null && src.pulls !== null, ...progressOf(src.list, states, src.weeks), quality: this.quality(src.rows, 28), asksPerMerge: askRate(this.ctx.storage.sql, this.quality(src.rows, 28)?.merged ?? null, Date.now()), qualityBefore: this.quality(src.rows, 28, 28), costs: this.costs(), backups: await this.backups() };
+    return { rule, night: await this.nightView(), at: new Date(src.at).toISOString(), github: src.builds !== null && src.pulls !== null, ...progressOf(src.list, states, src.weeks), quality: this.quality(src.rows, 28), asksPerMerge: askRate(this.ctx.storage.sql, this.quality(src.rows, 28)?.merged ?? null, Date.now()), qualityBefore: this.quality(src.rows, 28, 28), costs: this.costs(), backups: await this.backups() };
   }
   /** The last `days`, ending `ago` days back. Null when GitHub could not be read: unknown is not zero. */
   private quality(rows: PullRow[] | null | undefined, days: number, ago = 0): Quality | null {
@@ -14017,6 +14273,7 @@ export class IntakeBrain extends DurableObject<Env> {
       state: p.merged ? "merged" : p.state === "closed" ? "closed" : p.draft ? "draft" : "open", conflicts: p.mergeable === false && !p.merged,
       add: p.additions, del: p.deletions, files: p.changed_files, more: Math.max(0, p.changed_files - files.length), secret,
       checks: { word: checks ? checksWord(runs) : "unknown", runs: runs.map((r) => ({ name: r.name, state: r.status !== "completed" ? "running" : r.conclusion, url: r.html_url })) },
+      risk: this.riskView(p.body, files, files.length < p.changed_files, await this.reviewersOf(repo, pr), secret),
       chapters: layOut(files, { secret }), first: lookFirst(files), needs: needsOf(files, Math.max(0, p.changed_files - files.length)), sha: p.head.sha,
       // Notes go to the builder on this pull request's own branch, so it must be open and come from this repo.
       fix: { open: p.state === "open" && p.head.repo?.full_name?.toLowerCase() === repo.toLowerCase(), ...this.lastFix(repo, pr, p.head.sha) },
@@ -14304,6 +14561,8 @@ export class IntakeBrain extends DurableObject<Env> {
     if (!result.empty && prev?.fingerprint && prev.fingerprint === result.fingerprint)
       text = "🧭 **Morning standup — " + label + "**: nothing changed since yesterday." + (result.waiting ? " Still waiting for Connor: " + result.waiting + " · [board](" + this.webUrl().replace(/\/$/, "") + "/harbor/)" : "");
 
+    const shift = await this.nightState().then((n) => morningText(n.settings, n.rec, now)).catch(() => "🌙 **Night shift:** could not read the record."); // runway 284: parked work first
+    if (shift) text = `${shift}\n\n${text}`;
     const use = this.usageNow(now, false); // runway 76: one line per agent; never stops the standup
     if (use.length) text += "\n" + use.join("\n");
     text += "\n" + (await this.nightText("standup", now).catch(() => "🌙 Night check: could not read the night's record.")); // runway 141: never stops the standup
@@ -14571,6 +14830,48 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     await this.ctx.storage.put("watch:last", { at: new Date().toISOString(), outcome });
   }
+  private nightBusy: Promise<unknown> = Promise.resolve();
+  /** One at a time: a tick and a person's "off" never work on the record together. */
+  private nightTurn<T>(fn: () => Promise<T>): Promise<T> { const run = this.nightBusy.then(fn, fn); this.nightBusy = run.catch(() => {}); return run; }
+  private async nightState(): Promise<{ settings: NightSettings | null; rec: NightRecord }> {
+    return { settings: (await this.ctx.storage.get<NightSettings>("night:settings")) ?? null, rec: (await this.ctx.storage.get<NightRecord>("night:record")) ?? emptyRecord() };
+  }
+  private async nightLook(now: number): Promise<void> {
+    const { settings, rec } = await this.nightState(), repo = this.knowledgeRepo();
+    await nightStep({ gh: (m, p, b) => this.gh(m, p, b), save: (r) => this.ctx.storage.put("night:record", r), stopRun: (run) => this.stopRun(repo, run) }, repo, settings, rec, now);
+    if (rec.trouble && settings?.enabled && !Object.keys(rec.added).length) { delete rec.trouble; await this.ctx.storage.put("night:record", rec); }
+  }
+  /** Runway 284: every five minutes. Off until a person sets the hours. Never throws; a night GitHub can't be read changes nothing. */
+  async nightTick(now = Date.now()): Promise<void> {
+    if (!this.env.INTAKE_GH_TOKEN || (await this.paused())) return;
+    await this.nightTurn(() => this.nightLook(now)).catch((err) => console.error(JSON.stringify({ msg: "night shift failed", error: String(err).slice(0, 200) })));
+  }
+  /** `night`, `night off`, `night 22:30-06:30`. Hours: only people on MERGE_MEMBERS. Off: any person, at once. */
+  async nightSay(cmd: NightCommand, memberId: string, now = Date.now()): Promise<{ status: number; ok: boolean; text: string }> {
+    const no = (status: number, text: string) => ({ status, ok: false, text });
+    if (cmd.kind === "unclear") return no(400, "I can't read those hours. Say it like `night 22:30-06:30`.");
+    if (cmd.kind === "show") { const { settings, rec } = await this.nightState(); return { status: 200, ok: true, text: nightStatus(settings, rec, now) }; }
+    try { if (!memberId || (await this.agentIds()).has(memberId)) return no(403, "Only a person can change the night shift."); } catch { return no(502, "I can't tell who asked. Please try again."); }
+    if (cmd.kind === "on") {
+      if (!mayMerge(this.env.MERGE_MEMBERS, memberId)) return no(403, "Only the people named in Harbor's settings can set the night's hours. Anyone can say `night off`.");
+      const s: NightSettings & { by: string; at: number } = { enabled: true, startMinutes: cmd.startMinutes, stopMinutes: cmd.stopMinutes, tz: NIGHT_TZ, by: memberId, at: now };
+      await this.nightTurn(() => this.ctx.storage.put("night:settings", s));
+      return { status: 200, ok: true, text: `🌙 On. Night work runs from ${hoursText(s)}. Only issues with the label \`night\` start, and only with a goal, limits, a check command and a budget.` };
+    }
+    return this.nightTurn(async () => {
+      const { settings, rec } = await this.nightState(), mine = Object.keys(rec.added);
+      if (!settings) return { status: 200, ok: true, text: "It was already off." };
+      await this.ctx.storage.put("night:settings", { ...settings, enabled: false }); // off first: if GitHub fails, nothing new starts anyway
+      if (!mine.length) return { status: 200, ok: true, text: "🌙 Off. No night work was waiting or running." };
+      try { await this.nightLook(now); } catch { /* said below: what is left is still on the record */ }
+      const after = await this.nightState(), left = Object.keys(after.rec.added), stopped = mine.filter((n) => !left.includes(n)).map((n) => `#${n}`);
+      return { status: 200, ok: true, text: [`🌙 Off.`, ...(stopped.length ? [`Stopped: ${stopped.join(", ")}.`] : []), ...(left.length ? [`Could not stop yet: ${left.map((n) => `#${n}`).join(", ")}. I try again every five minutes.`] : []), ...(after.rec.trouble ? [`${after.rec.trouble}`] : [])].join(" ") };
+    });
+  }
+  /** For Settings: null when it can't be read, never a made-up "off". */
+  private async nightView(): Promise<{ on: boolean; from: number; to: number } | { on: false } | null> {
+    try { const { settings: s } = await this.nightState(); return s ? { on: s.enabled, from: s.startMinutes, to: s.stopMinutes } : { on: false }; } catch { return null; }
+  }
   private watchOnce = watcher();
   /** Runway 193: start the dispatcher only when what it looks at changed (src/wake-on-change.ts), and once every six hours. */
   private watchDispatcher(repo: string): Promise<string> {
@@ -14607,7 +14908,7 @@ export class IntakeBrain extends DurableObject<Env> {
     this.guarding.add(at);
     try {
       const was = await this.ctx.storage.get<{ head: string; comment?: number; body?: string; hit?: boolean; refused?: number }>(at);
-      if (was?.head === head && (!was.refused || Date.now() - was.refused < REFUSED_WAIT_MS)) return;
+      if (was?.head === head && (!was.refused || Date.now() - was.refused < REFUSED_WAIT_MS)) { await this.riskPull(repo, pr, head, null); return; } // the card still follows new notes, and a write that failed
       const files: GuardFile[] = [];
       for (let page = 1; page <= 30; page++) {
         const got = (await this.gh("GET", `/repos/${repo}/pulls/${pr.number}/files?per_page=100&page=${page}`)) as GuardFile[];
@@ -14616,6 +14917,7 @@ export class IntakeBrain extends DurableObject<Env> {
       }
       recordPullFiles(this.ctx.storage.sql, repo, pr, files, Date.now()); // runway 63: never throws
       await checkRules({ gh: (m, p, b) => this.gh(m, p, b), get: (k) => this.ctx.storage.get(k), put: (k, v) => this.ctx.storage.put(k, v), priorTries: (r, n, p) => { try { return Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM attempts WHERE repo = ? AND issue = ? AND key != ?", r.toLowerCase(), n, `pr:${r.toLowerCase()}#${p}`).toArray()[0]?.n ?? 0); } catch { return 0; } } }, repo, pr, files).catch((err) => console.error(JSON.stringify({ msg: "loop rules failed", error: String(err).slice(0, 200) }))); // runway 130: report only
+      await this.riskPull(repo, pr, head, files);
       const cut = files.length >= 3000, list = guardFindings(files), hit = list.length > 0 || cut; // GitHub lists at most 3000 files
       if (hit) await this.gh("POST", `/repos/${repo}/issues/${pr.number}/labels`, { labels: [GUARD_LABEL] });
       else if (was?.hit) await this.gh("DELETE", `/repos/${repo}/issues/${pr.number}/labels/${GUARD_LABEL}`).catch((err) => { if (!String(err).includes("404")) throw err; });
@@ -14634,6 +14936,69 @@ export class IntakeBrain extends DurableObject<Env> {
         await this.keyAlert(repo, pr.number);
       }
     } finally { this.guarding.delete(at); }
+  }
+  /** The card for the reader (runway 282): the same rules and notes as the comment on GitHub. A private repo's file names stay out. */
+  private riskView(body: string | null | undefined, files: GuardFile[], cut: boolean, reviewers: Reviewers, secret = false): Record<string, unknown> {
+    const r = riskClassify(files, cut), n = riskNotes(body);
+    return { word: r.status === "ok" ? r.label : r.status, reasons: r.reasons.slice(0, 6).map((x) => (secret ? x.reason : `${x.file}: ${x.reason}`)), size: r.status === "ok" ? r.countedLines : null, ...n, reviewers };
+  }
+  /** Who reviewed it: logins, [] when nobody has, null when the reviews could not be read. */
+  private async reviewersOf(repo: string, pr: number): Promise<Reviewers> {
+    try { const rv = (await this.gh("GET", `/repos/${repo}/pulls/${pr}/reviews?per_page=100`)) as { user?: { login?: string }; state?: string }[]; return [...new Set(rv.filter((r) => r.state !== "PENDING" && r.user?.login).map((r) => String(r.user!.login)))]; } catch { return null; }
+  }
+  /**
+   * Runway 282, part 2: one `risk: …` label and one card comment per pull request, from the deployed rules (src/risk.ts).
+   * A new commit swaps the label and edits the same comment; it never posts a second one. It only sorts. Never throws.
+   * `files` is null when the guard has nothing new: then the saved answer is used again, so notes added later ("Undo: …") reach the
+   * card and a write that failed is tried again. A pull request from before this was live is read once.
+   */
+  private async riskPull(repo: string, pr: { number: number; body?: string | null }, head: string, files: GuardFile[] | null): Promise<void> {
+    const at = `riskcard:${repo.toLowerCase()}#${pr.number}`, notes = riskNotes(pr.body), said = JSON.stringify(notes);
+    type Kept = { head: string; comment?: number; body?: string; said?: string; done?: boolean; refused?: number; result?: ReturnType<typeof riskClassify> };
+    let was: Kept | undefined, result: ReturnType<typeof riskClassify> | undefined, id: number | undefined;
+    try {
+      was = await this.ctx.storage.get<Kept>(at); id = was?.comment;
+      if (was?.head === head) {
+        if (was.done && was.said === said) return;
+        if (was.refused && Date.now() - was.refused < REFUSED_WAIT_MS) return;
+        result = was.result;
+      }
+      if (!result) {
+        if (!files) {
+          files = [];
+          for (let page = 1; page <= 30; page++) {
+            const got = (await this.gh("GET", `/repos/${repo}/pulls/${pr.number}/files?per_page=100&page=${page}`)) as GuardFile[];
+            files.push(...got); if (got.length < 100) break;
+          }
+        }
+        result = riskClassify(files.map((f) => ({ filename: f.filename, previous_filename: f.previous_filename, additions: f.additions, deletions: f.deletions })), files.length >= 3000);
+        result = { ...result, reasons: result.reasons.slice(0, 40) }; // enough for the card, small enough to keep
+      }
+      this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS pull_risk (repo TEXT, pr INTEGER, head TEXT, label TEXT, PRIMARY KEY (repo, pr))`);
+      this.ctx.storage.sql.exec(`INSERT OR REPLACE INTO pull_risk VALUES (?, ?, ?, ?)`, repo.toLowerCase(), pr.number, head, result.label ?? "unknown");
+      // Labels: only a wrong one is taken off, and the right one is added once. No answer for this commit means no label: an old "low" must not stay.
+      const want = result.label ? RISK_LABELS[result.label] : null;
+      const have = ((await this.gh("GET", `/repos/${repo}/issues/${pr.number}/labels?per_page=100`)) as { name?: string }[]).map((l) => String(l.name));
+      for (const n of have.filter((n) => isRiskLabel(n) && n !== want)) await this.gh("DELETE", `/repos/${repo}/issues/${pr.number}/labels/${encodeURIComponent(n)}`).catch((err) => { if (!String(err).includes("404")) throw err; });
+      if (want && !have.includes(want)) await this.gh("POST", `/repos/${repo}/issues/${pr.number}/labels`, { labels: [want] });
+      const body = riskCard(notes, result, await this.reviewersOf(repo, pr.number), head);
+      if (!id) { // look before sending: a restart between the post and the save must not leave a second card
+        const me = String(((await this.gh("GET", "/user")) as { login?: string } | null)?.login ?? "").toLowerCase(); // anyone can copy the mark: only Harbor's own comment is edited
+        for (let page = 1; page <= 5 && !id && me; page++) {
+          const got = (await this.gh("GET", `/repos/${repo}/issues/${pr.number}/comments?per_page=100&page=${page}`)) as { id: number; body?: string; user?: { login?: string } }[];
+          id = got.find((c) => String(c.body ?? "").startsWith(RISK_MARK) && String(c.user?.login ?? "").toLowerCase() === me)?.id;
+          if (got.length < 100) break;
+        }
+      }
+      if (!id || was?.body !== body) {
+        const c = (await this.gh(id ? "PATCH" : "POST", id ? `/repos/${repo}/issues/comments/${id}` : `/repos/${repo}/issues/${pr.number}/comments`, { body })) as { id?: number };
+        id = c.id ?? id;
+      }
+      await this.ctx.storage.put(at, { head, body, said, done: true, result, ...(id ? { comment: id } : {}) });
+    } catch (err) {
+      console.error(JSON.stringify({ msg: "risk card failed", error: String(err).slice(0, 200) }));
+      await this.ctx.storage.put(at, { head, ...(was?.body ? { body: was.body } : {}), ...(id ? { comment: id } : {}), ...(result ? { result } : {}), done: false, ...(keyRefused(err) ? { refused: Date.now() } : {}) }).catch(() => {});
+    }
   }
   /** Harbor's key can read a pull request but not write on it: one alert a week, with the way to fix it. */
   private async keyAlert(repo: string, pr: number): Promise<void> {
@@ -14700,7 +15065,7 @@ export class IntakeBrain extends DurableObject<Env> {
       }
       await this.rereadStages(repo, all);
       for (const p of all.filter((x) => x.state === "open").slice(0, 20)) await this.guardPull(repo, p as { number: number; head?: { sha?: string } });
-      for (const p of all.filter((x) => x.state === "closed")) { await this.ctx.storage.delete(`guard:${repo.toLowerCase()}#${p.number}`); await this.ctx.storage.delete(`${RULES_KEY}${repo.toLowerCase()}#${p.number}`); }
+      for (const p of all.filter((x) => x.state === "closed")) { await this.ctx.storage.delete(`guard:${repo.toLowerCase()}#${p.number}`); await this.ctx.storage.delete(`riskcard:${repo.toLowerCase()}#${p.number}`); await this.ctx.storage.delete(`${RULES_KEY}${repo.toLowerCase()}#${p.number}`); }
       await this.creditPulls(repo, all);
       const withPull = issuesWithPull(all);
       for (const n of withPull) closeNoRecord(sql, repo, n, "its pull request exists");
@@ -14826,7 +15191,7 @@ export class IntakeBrain extends DurableObject<Env> {
         throw new Error(block);
       }
       const space = await this.digestSpace();
-      const sent = (await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: trainPost(member, hit.issue), actingMode: "direct" })) as { message?: { id: string }; invocations?: WakeInvocation[] };
+      const sent = (await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: `${writeBrief({ briefFor: briefName(member.displayName), role: "builder", goal: hit.issue.title, context: `train issue #${hit.issue.number}: ${hit.issue.url}`, doNot: "push, merge or deploy; touch .github/, secrets or deploy settings", return: `one patch back in this thread; the pull request says Closes #${hit.issue.number}` })}\n\n${trainPost(member, hit.issue)}`, actingMode: "direct" })) as { message?: { id: string }; invocations?: WakeInvocation[] };
       await this.wakeFor(sent.invocations ?? []).catch(() => {}); // Harbor's own posts don't pass the gateway
       const asked = { at: Date.now(), issue: hit.issue.number, member: member.id, space, root: sent.message?.id };
       await this.ctx.storage.put(`seat:${hit.engine}:mention`, nextMention(await this.seatRecord(hit.engine), asked)); // T12: what Harbor asked, and when
@@ -14968,14 +15333,14 @@ export class IntakeBrain extends DurableObject<Env> {
   private loopKey(spaceId: string, rootId: string): string { return "loop:" + spaceId + ":" + rootId; }
 
   /** Who is who: Harbor itself, agents, people. Null when the members can't be read. */
-  private async loopRoles(): Promise<{ me: string | null; agents: Set<string> } | null> {
+  private async loopRoles(): Promise<{ me: string | null; agents: Set<string>; names?: Map<string, string> } | null> {
     try {
-      const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; kind?: string; ownerId?: string; agentKind?: string }[] };
+      const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; displayName?: string; kind?: string; ownerId?: string; agentKind?: string }[] };
       if (!Array.isArray(members)) return null;
       const me = await this.me().catch(() => null);
       const agents = new Set(members.filter((m) => m.kind === "agent" || m.ownerId || m.agentKind).map((m) => m.id));
       if (me) agents.add(me);
-      return { me, agents };
+      return { me, agents, names: new Map(members.map((m) => [m.id, String(m.displayName ?? "")] as [string, string])) };
     } catch { return null; }
   }
 
@@ -15012,7 +15377,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const key = this.loopKey(spaceId, rootId);
     let t = loadThread(await this.ctx.storage.get(key).catch(() => undefined));
     const held = new Set<string>();
-    type Msg = { id: string; offset?: number; postedAt?: string; author?: { memberId?: string }; mentions?: string[]; deletedAt?: string };
+    type Msg = { id: string; body?: string; offset?: number; postedAt?: string; author?: { memberId?: string }; mentions?: string[]; deletedAt?: string };
     const page = (await this.harbor("GET", "/v1/spaces/" + encodeURIComponent(spaceId) + "/threads/" + encodeURIComponent(rootId) + "?limit=200")) as { root?: Msg; messages?: Msg[] };
     if (!page || (!page.root && !Array.isArray(page.messages))) throw new Error("thread unreadable");
     const msgs = [page.root, ...(page.messages ?? [])].filter((m): m is Msg => !!m && typeof m.id === "string" && !m.deletedAt);
@@ -15053,6 +15418,10 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     // Posted only for where the thread stands now, so reading an old thread never posts about a stop a person already cleared.
     if (t.stopped && !t.stopped.posted) await this.loopPost(spaceId, rootId, t);
+    // Runway 155: the brief. Counted from the thread itself (no second counter); silent once the loop guard has stopped it.
+    // Without its own member id Harbor can't tell its earlier line from an agent's and would say it again: then it says nothing.
+    // A word to Harbor itself ("@LLD Agent status") is not a hand-off.
+    if (roles?.me) await this.briefNotes(spaceId, rootId, msgs.map((m): BriefMsg => ({ id: m.id, authorId: m.author?.memberId ?? null, role: roleOf(m), mentions: agentsIn(m).filter((id) => id !== roles.me), body: typeof m.body === "string" ? m.body : undefined })), !!t.stopped, (roles as { names?: Map<string, string> } | null)?.names).catch((err) => console.error(JSON.stringify({ msg: "brief note failed", error: String(err).slice(0, 120) })));
     // A stopped thread holds every invocation its stopped message made, and any later agent hand-off.
     if (t.stopped) for (const i of here) {
       const at = i.trigger?.messageId ? order.get(i.trigger.messageId) : undefined;
@@ -15061,6 +15430,14 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     await this.loopSave(key, t);
     return { t, held };
+  }
+
+  /** Runway 155: say once that a hand-off lacked "done when" or "do not", and ask a person at the fourth hand-off. Blocks nothing. */
+  private async briefNotes(spaceId: string, rootId: string, msgs: BriefMsg[], stopped: boolean, names?: Map<string, string>): Promise<void> {
+    const n = threadNotes(msgs, stopped, names ?? {});
+    for (const body of [n.missing, n.ask]) {
+      if (body) await this.harbor("POST", "/v1/spaces/" + encodeURIComponent(spaceId) + "/messages", { threadRoot: rootId, body, actingMode: "direct" });
+    }
   }
 
   /** Invocation ids among these that a stopped loop holds back. Paused: nothing is judged or posted. */
@@ -15516,8 +15893,14 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const row = this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ?", itemId).toArray()[0];
     if (!row) return;
     const gateOn = (this.env.SPEC_GATE ?? "on").toLowerCase() !== "off";
-    if (row.status === "queued" || row.status === "approved" || (row.status === "posted" && (!gateOn || row.source === "sprint"))) return this.promote(itemId, log);
-    if (row.status === "posted") await this.draftSpec(itemId, undefined, log);
+    if (row.status === "queued" || row.status === "approved" || (row.status === "posted" && (!gateOn || row.source === "sprint"))) {
+      await this.promote(itemId, log);
+      return void (await this.recordEvent(itemId, { kind: "action", label: "build requested (issue filing tried)" })); // runway 161: on record for replay
+    }
+    if (row.status === "posted") {
+      await this.draftSpec(itemId, undefined, log);
+      await this.recordEvent(itemId, { kind: "action", label: "spec drafting started" });
+    }
   }
 
   /** The Spec writer (Workers AI, private) → the pinned gate → the spec and its buttons in the card's thread. */
@@ -15579,7 +15962,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const labels = answers.map((a) => (a === "approve" ? (verdict === "pass" ? `Approve spec → build in ${repo.split("/")[1]}` : "Approve (accept the notes)") : a === "revise" ? "Revise (re-draft)" : "Drop it").slice(0, 55));
     const { message } = (await this.harbor("POST", `/v1/spaces/${row.space_id}/messages`, {
       threadRoot: row.root_id,
-      body: `Spec for "${title.slice(0, 120)}"?\n${labels.map((l, i) => `${i + 1}. ${l}`).join("\n")}`,
+      body: `Spec for "${title.slice(0, 120)}"?\n${labels.map((l, i) => `${i + 1}. ${l}`).join("\n")}\n${reachLine()}`,
       poll: { question: `Spec for "${title.slice(0, 200)}"?`, answers: labels.map((text, i) => ({ text, emoji: answers[i] === "approve" ? "✅" : answers[i] === "revise" ? "✏️" : "🗑️" })), durationHours: BUTTON_HOURS },
       actingMode: "direct",
     })) as { message: Msg };
@@ -15689,6 +16072,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
 
   /** Who may approve a spec: LANE_OWNERS ("engine:Connor,ui:Kurt", names or member ids); unset = anyone on the team. */
   private async mayApproveSpec(lane: string, memberId: string): Promise<boolean> {
+    // Runway 161: an agent member, or a member list that can't be read, approves nothing. The lane rule below still applies on top.
+    try { if ((await this.agentIds()).has(memberId)) return false; } catch { return false; }
     const owners = list(this.env.LANE_OWNERS).map((x) => x.split(":")).filter((x) => x[0]?.trim().toLowerCase() === lane).map((x) => (x[1] ?? "").trim().toLowerCase());
     if (!owners.length) return true;
     if (owners.includes(memberId.toLowerCase())) return true;
@@ -15697,9 +16082,97 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     return owners.some((o) => o && name.includes(o));
   }
 
-  private async personVoter(m: Msg, answerId: number): Promise<string | undefined> {
-    const agents = await this.agentIds();
-    return (m.poll?.votes ?? []).find((v) => v.answerId === answerId)?.memberIds.find((id) => !agents.has(id));
+  /**
+   * Runway 161: the first voter on this answer whose yes counts. Both rules must pass: the old "not an agent" rule and countsAsYes.
+   * A vote that doesn't count changes nothing and is answered once in the thread. A member list that can't be read counts nobody.
+   */
+  private async personVoter(m: Msg, answerId: number, itemId?: string, tapped = "yes"): Promise<string | undefined> {
+    const voters = (m.poll?.votes ?? []).find((v) => v.answerId === answerId)?.memberIds ?? [];
+    if (!voters.length) return undefined;
+    const row = itemId ? this.ctx.storage.sql.exec("SELECT created_at, space_id, root_id FROM items WHERE id = ?", itemId).toArray()[0] : undefined;
+    const sp = row?.space_id && row.root_id ? { space: String(row.space_id), root: String(row.root_id) } : undefined;
+    const ok = await this.yesVerdicts(itemId ?? `poll:${m.id}`, Number(row?.created_at) || 1, voters, "tap");
+    if (!ok.readable && sp) await this.tellOnce(sp.space, sp.root, `${m.id}:unreadable`, CANT_TELL);
+    let found: string | undefined;
+    for (const id of voters) {
+      const v = ok.results.get(id);
+      if (v?.counts) { found ??= id; if (itemId) await this.recordAnswer(itemId, id, v, "tap", tapped); }
+      else if (v && sp) { await this.tellOnce(sp.space, sp.root, `${m.id}:${id}:${answerId}`, notCounted(v)); if (itemId) await this.recordAnswer(itemId, id, v, "tap", tapped); }
+    }
+    return found;
+  }
+
+  /** Runway 161: who is a person and who is an agent, from one read of the member list. readable:false = nobody counts. */
+  private async yesVerdicts(askId: string, askedAt: number, voters: string[], channel: "tap" | "message"): Promise<{ readable: boolean; results: Map<string, YesVerdict> }> {
+    const results = new Map<string, YesVerdict>();
+    try {
+      const agents = await this.agentIds(); // the one place the member list is read: it throws when it can't be, and then nobody counts
+      const me = await this.me().catch(() => "harbor"); // agentIds() already read it; this only names the asker
+      const people: PersonRecord[] = [...agents].map((id) => ({ id, isAgent: true }));
+      if (!agents.has(me)) people.push({ id: me, isAgent: true });
+      // Kept from the old rule: a sender the (cached) list doesn't show yet is not an agent, so it is a person as before. Only a list that can't be read counts nobody.
+      for (const id of voters) if (!people.some((x) => x.id === id)) people.push({ id, isAgent: false });
+      const request = { id: askId, asker: me, askedAt, what: "", expiresAt: Number.MAX_SAFE_INTEGER }; // polls have their own end; this rule adds no new expiry
+      const now = Math.max(Date.now(), askedAt + 1);
+      for (const id of voters) results.set(id, countsAsYes(request, { id: `${askId}:${id}`, requestId: askId, sender: id, channel, answeredAt: now, yes: true }, people));
+      return { readable: true, results };
+    } catch {
+      return { readable: false, results };
+    }
+  }
+
+  private toldNo = new Set<string>();
+  /** Say a refusal in the thread once: set before the first await (two events at once), kept across a restart. Never throws. */
+  private async tellOnce(space: string, root: string, key: string, text: string): Promise<void> {
+    if (this.toldNo.has(key)) return;
+    this.toldNo.add(key);
+    try {
+      if (await this.ctx.storage.get(`noyes:${key}`)) return;
+      await this.ctx.storage.put(`noyes:${key}`, Date.now());
+      await this.say(space, root, text);
+    } catch { /* the refusal stands even if it could not be told */ }
+  }
+
+  /** Runway 161: one answer on record (who, how, counted or not). Kept per card, capped, repeats of the same answer not added. Never throws. */
+  private async recordAnswer(itemId: string, memberId: string, v: YesVerdict, how: string, tapped = "yes"): Promise<void> {
+    const no = /^(?:skip|drop|revise)$/.test(tapped), word = no ? tapped : "yes"; // a tap on Skip is an answer, never a yes
+    await this.recordEvent(itemId, { kind: "answer", label: `${how}: ${word}, ${v.counts ? "counted" : `not counted (${v.reason.replace(/\.$/, "")})`}`, actor: await this.nameOf(memberId).catch(() => "") || "unknown member", yes: !no, person: v.counts });
+  }
+
+  private async recordEvent(itemId: string, e: Omit<ReplayEvent, "at" | "requestId">): Promise<void> {
+    try {
+      const key = `yes:${itemId}`;
+      const all = (await this.ctx.storage.get<ReplayEvent[]>(key)) ?? [];
+      if (all.some((x) => x.kind === e.kind && x.label === e.label && x.actor === e.actor)) return;
+      all.push({ ...e, at: Date.now(), requestId: itemId });
+      await this.ctx.storage.put(key, all.slice(-60));
+    } catch { /* the record is a help, never a gate */ }
+  }
+
+  /** Runway 161: a typed build or approve only counts from a person. "" = go on; otherwise the reason, to say. */
+  private async typedYes(itemId: string, memberId: string): Promise<string> {
+    if (!memberId) return ""; // Harbor's own call (a card tap already checked), not a typed answer
+    const row = this.ctx.storage.sql.exec("SELECT created_at FROM items WHERE id = ?", itemId).toArray()[0];
+    const ok = await this.yesVerdicts(itemId, Number(row?.created_at) || 1, [memberId], "message");
+    if (!ok.readable) return CANT_TELL;
+    const v = ok.results.get(memberId)!;
+    await this.recordAnswer(itemId, memberId, v, "typed");
+    return v.counts ? "" : notCounted(v);
+  }
+
+  /** `@LLD Agent replay H-XXXXXX`: at most 12 lines from the record. Names only. A private card shows only in its own Space. */
+  async replayById(id: string, spaceId?: string | null): Promise<string> {
+    const item = this.findItem(id.trim());
+    if (!item || (item.origin_space && item.origin_space !== spaceId)) return `I can't find a card with ID \`${id}\` here. Copy the ID from the card's last line.`;
+    const itemId = String(item.id);
+    let kept: ReplayEvent[];
+    try { kept = (await this.ctx.storage.get<ReplayEvent[]>(`yes:${itemId}`)) ?? []; } catch { return "Could not read the record for this card. That is not the same as nothing on record."; }
+    const events: ReplayEvent[] = [{ at: Number(item.created_at) || 0, kind: "request", label: `asked: build "${String(item.title).slice(0, 80)}"?`, requestId: itemId }, ...kept];
+    const lines = replay(events).map((l) => l.replace(/(^|\] )(\d{12,14}) /, (_m, p: string, ms: string) => `${p}${new Date(Number(ms)).toISOString().slice(0, 16)}Z `));
+    const missing: string[] = [];
+    if (!kept.some((e) => e.kind === "answer")) missing.push(`Not on record: who answered${item.approved_by ? ` (only "${cell(String(item.approved_by)).slice(0, 60)}")` : ""}, or how.`);
+    if (!kept.some((e) => e.kind === "action") && ["approved", "queued", "promoted"].includes(String(item.status))) missing.push("Not on record: what was done.");
+    return [...lines.slice(0, 12 - missing.length), ...missing].join("\n");
   }
 
   private async actOnSpecVote(sp: SpecPoll, answerId: number, voter: string, log: string[]): Promise<void> {
@@ -15757,6 +16230,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     this.draftPairNote(itemId, "approved", approvedBy, d);
     await this.outgoingDraft(itemId, voter, d); // 207: noted, nothing said
     await this.promote(itemId, log);
+    await this.recordEvent(itemId, { kind: "action", label: "spec approved, filing tried" }); // runway 161
     if (!row.origin_space) await this.notebook("add", { items: [{ title: `Approved spec — ${d.title}`.slice(0, 200), content: renderSpec(d, saved.gate, saved.repo, { url: String(row.url), title: String(row.title) }, cell) }] }).catch(() => {});
     return "approved";
   }
@@ -15810,6 +16284,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     if (unknown) return `\`${unknown}\` isn't a build repo. Choose: ${this.buildRepos().map((r) => r.split("/")[1]).join(", ")}.`;
     const base = this.pickCard(rows, ins.text, ins.cardId);
     if (typeof base === "string") return base;
+    const no = await this.typedYes(String(base.id), memberId);
+    if (no) return `⏸ ${no}`;
     const named = ins.all ? this.buildRepos() : this.reposIn(ins.text);
     const footer = /\b(deploy|merge)\b/i.test(ins.text) ? "\nMerging and deploying stay with a person: tap Merge on the PR, then Deploy Harbor." : "";
     return (await this.actOnCard(String(base.id), named, ins, who, memberId)) + footer;
@@ -15988,7 +16464,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const question = `Build "${title.slice(0, 200)}"?`;
     const { message } = (await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, {
       threadRoot: rootId,
-      body: `${question}\n${labels.map((l, i) => `${i + 1}. ${l}`).join("\n")}`,
+      body: `${question}\n${labels.map((l, i) => `${i + 1}. ${l}`).join("\n")}\n${reachLine()}`,
       poll: { question, answers: labels.map((text, i) => ({ text, emoji: answers[i] === "skip" ? "⏭️" : answers[i] === "all" ? "🛠️" : "🔨" })), durationHours: BUTTON_HOURS },
       actingMode: "direct",
     })) as { message: Msg };
@@ -16003,19 +16479,19 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const sp = await this.ctx.storage.get<SpecPoll>(`specpoll:${messageId}`);
     if (sp) {
       const { message } = (await this.harbor("GET", `/v1/spaces/${spaceId}/messages/${messageId}`)) as { message: Msg };
-      const voter = await this.personVoter(message, answerId);
+      const voter = await this.personVoter(message, answerId, sp.itemId, sp.answers[answerId - 1]);
       if (voter) await this.actOnSpecVote(sp, answerId, voter, []);
       return;
     }
     const poll = await this.ctx.storage.get<CardPoll>(`poll:${messageId}`);
     if (!poll) return;
     const { message } = (await this.harbor("GET", `/v1/spaces/${spaceId}/messages/${messageId}`)) as { message: Msg };
-    if (!(await this.votedByPerson(message, answerId))) return;
+    if (!(await this.votedByPerson(message, answerId, poll.itemId, poll.answers[answerId - 1]))) return;
     await this.actOnVote(poll, answerId, []);
   }
 
-  private async votedByPerson(m: Msg, answerId: number): Promise<boolean> {
-    return (await this.personVoter(m, answerId)) !== undefined;
+  private async votedByPerson(m: Msg, answerId: number, itemId?: string, tapped?: string): Promise<boolean> {
+    return (await this.personVoter(m, answerId, itemId, tapped)) !== undefined;
   }
 
   private async actOnVote(poll: CardPoll, answerId: number, log: string[]): Promise<void> {
@@ -16047,16 +16523,17 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   private async checkVotes(m: Msg, log: string[]): Promise<void> {
     const sp = await this.ctx.storage.get<SpecPoll>(`specpoll:${m.id}`);
     if (sp) {
-      const agents = await this.agentIds();
-      const v = (m.poll?.votes ?? []).find((x) => x.memberIds.some((id) => !agents.has(id)));
-      if (v) await this.actOnSpecVote(sp, v.answerId, v.memberIds.find((id) => !agents.has(id))!, log);
+      for (const v of m.poll?.votes ?? []) {
+        const voter = await this.personVoter(m, v.answerId, sp.itemId, sp.answers[v.answerId - 1]);
+        if (voter) return void (await this.actOnSpecVote(sp, v.answerId, voter, log));
+      }
       return;
     }
     const poll = await this.ctx.storage.get<CardPoll>(`poll:${m.id}`);
     if (!poll || !m.poll?.votes?.length) return;
-    const agents = await this.agentIds();
-    const picked = m.poll.votes.find((v) => v.memberIds.some((id) => !agents.has(id)));
-    if (picked) await this.actOnVote(poll, picked.answerId, log);
+    for (const v of m.poll.votes) {
+      if (await this.votedByPerson(m, v.answerId, poll.itemId, poll.answers[v.answerId - 1])) return void (await this.actOnVote(poll, v.answerId, log));
+    }
   }
 
   /** "@LLD Agent build this in harbor-edge" (or the Build option) inside a digest thread: no ID needed. */
@@ -16315,6 +16792,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     if (item.status === "spec") {
       // T17: a waiting spec approves from the one decision list too: same gate, same lane-owner check as the ✅.
       const log: string[] = [];
+      const noYes = memberId ? await this.typedYes(String(item.id), memberId) : CANT_TELL;
+      if (noYes) return `⏸ ${noYes} It's still waiting.`;
       const r = await this.approveSpec(String(item.id), memberId ?? who, log, who);
       if (r === "gate-fail") return "🔴 The spec gate refused this spec, so it wasn't filed. Say `revise <ID>: <what to change>` or `skip <ID>`.";
       if (r === "not-owner") return "⏸ Only the lane owner can approve this spec (LANE_OWNERS). It's still waiting.";
@@ -16325,6 +16804,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const log: string[] = [];
     const no = item.status === "queued" ? await this.secondYes(String(item.id), who, memberId) : "";
     if (no) return `⏸ ${no} **${cell(String(item.title))}** keeps waiting.`;
+    const noYes = memberId ? await this.typedYes(String(item.id), memberId) : CANT_TELL;
+    if (noYes) return `⏸ ${noYes} **${cell(String(item.title))}** keeps waiting.`;
     this.ctx.storage.sql.exec("UPDATE items SET approved_by = ? WHERE id = ?", who, item.id);
     await this.requestBuild(String(item.id), log);
     const now = this.ctx.storage.sql.exec("SELECT status, issue, issue_repo FROM items WHERE id = ?", item.id).toArray()[0] as Record<string, unknown>;
@@ -16574,7 +17055,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       if (row && !noAdmins(this.holdAdmins()) && !(await this.ctx.storage.get(`holdbtn:${key}`))) {
         const question = "Release or drop this held item?";
         const poll = ((await this.harbor("POST", `/v1/spaces/${space}/messages`, { threadRoot: line, body: `${question}\n1. Release\n2. Drop`, poll: { question, answers: HOLD_BUTTONS.map((text, i) => ({ text, emoji: i ? "🗑️" : "✅" })), durationHours: BUTTON_HOURS }, actingMode: "direct" })) as { message: { id: string } }).message.id;
-        await this.ctx.storage.put(`holdpoll:${poll}`, { holdId: row.id });
+        await this.ctx.storage.put(`holdpoll:${poll}`, { holdId: row.id, askedAt: Date.now() });
         await this.ctx.storage.put(`holdbtn:${key}`, poll);
       }
     } catch (err) {
@@ -16585,12 +17066,18 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
 
   /** A tap on Release or Drop. True when the message is a held-item poll. */
   private async onHoldVote(spaceId: string, messageId: string, answerId: number): Promise<boolean> {
-    const hp = await this.ctx.storage.get<{ holdId: number }>(`holdpoll:${messageId}`);
+    const hp = await this.ctx.storage.get<{ holdId: number; askedAt?: number }>(`holdpoll:${messageId}`);
     if (!hp) return false;
     try {
       const { message } = (await this.harbor("GET", `/v1/spaces/${spaceId}/messages/${messageId}`)) as { message: Msg & { threadRoot?: string } };
       const agents = await this.agentIds(); // cannot tell who is an agent: nobody is released
-      for (const id of (message.poll?.votes ?? []).find((v) => v.answerId === answerId)?.memberIds ?? []) {
+      const root = message.threadRoot ?? messageId;
+      const voters = (message.poll?.votes ?? []).find((v) => v.answerId === answerId)?.memberIds ?? [];
+      const ok = await this.yesVerdicts(`hold:${hp.holdId}`, hp.askedAt ?? 1, voters, "tap"); // runway 161: a person's tap, after the question
+      if (!ok.readable) await this.tellOnce(spaceId, root, `hold:${hp.holdId}:unreadable`, CANT_TELL);
+      for (const id of voters) {
+        const v = ok.results.get(id);
+        if (!v?.counts) { if (v) await this.tellOnce(spaceId, root, `hold:${hp.holdId}:${id}:${answerId}`, notCounted(v)); continue; }
         const d = decideByVote(this.ctx.storage.sql, hp.holdId, answerId, { id, name: await this.nameOf(id), agent: agents.has(id) }, this.holdAdmins());
         if (d.changed && answerId === 1) await this.schedule("daily");
         if (d.changed || d.refused) await this.say(spaceId, message.threadRoot ?? messageId, d.message);
@@ -17078,7 +17565,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       "pull requests": () => {
         const blind = gh.filter(([, a]) => a && !a.ok).map(([repo]) => repo.split("/")[1]);
         if (blind.length) throw new Error(`GitHub unreadable: ${blind.join(", ")}`);
-        return pullItems(q("SELECT repo, pr, url, state, checks, updated_at FROM pulls WHERE state = 'open'"));
+        const risk = new Map(q("SELECT 1 AS n FROM sqlite_master WHERE name = 'pull_risk'").length ? q("SELECT repo, pr, label FROM pull_risk").map((r) => [`${String(r.repo)}#${Number(r.pr)}`, String(r.label)] as const) : []);
+        return pullItems(q("SELECT repo, pr, url, state, checks, updated_at FROM pulls WHERE state = 'open'").map((r) => ({ ...r, risk: risk.get(`${String(r.repo).toLowerCase()}#${Number(r.pr)}`) })));
       },
       "held messages": () => (q("SELECT 1 AS n FROM sqlite_master WHERE name = 'held_messages'").length ? holdItems(listHolds(sql)) : null),
       "questions from agents": () => questionItems(q("SELECT id, title, issue, issue_repo, origin_space, build FROM items WHERE status = 'promoted' AND build LIKE '%blocked%'").flatMap((r) => {
@@ -20860,7 +21348,7 @@ cat > src/guard.ts <<'HARBOR_EOF'
 // the list of changed files and runs none of the code. It adds the label `touches-checks` and one comment. It blocks nothing
 // and approves nothing: a person reads those files first and merges.
 
-export interface PullFile { filename: string; previous_filename?: string; status?: string; changes?: number; patch?: string }
+export interface PullFile { filename: string; previous_filename?: string; status?: string; changes?: number; additions?: number; deletions?: number; patch?: string }
 export interface Finding { file: string; why: string }
 
 export const LABEL = "touches-checks";
@@ -20871,7 +21359,7 @@ export const GUARDED: [RegExp, string][] = [
   [/^\.github\//, "workflows: they check, merge and deploy"],
   [/^scripts\/(check-embeds|dispatch|risk-label)\.mjs$/, "scripts that judge a change"],
   [/(^|\/)command-gate[\w.-]*\.(mjs|js|json)$|(^|\/)\.claude\/(settings[\w.-]*\.json$|hooks\/)/, "the command gate"],
-  [/^src\/(guard|admission|merge|spec|tool-gate|provider-rules|door|tenant|loop-guard|contract)\.ts$/, "rules in code for approving, merging and reaching tools"],
+  [/^src\/(guard|admission|merge|spec|tool-gate|provider-rules|door|tenant|loop-guard|contract|risk)\.ts$/, "rules in code for approving, merging and reaching tools"],
   [/^harbor\.config\.env$/, "who may merge, approve and resume"],
   [/(^|\/)(package\.json|tsconfig\.json)$/, "what `npm test` and the typecheck run"],
 ];
@@ -20905,6 +21393,148 @@ export function comment(list: Finding[], cut = false): string {
   if (!list.length && !cut) return `${MARK}\n✅ This pull request no longer changes any check, gate or existing test.`;
   const rows = list.slice(0, 20).map((x) => `- \`${safe(x.file)}\`: ${x.why}`);
   return [MARK, "🧭 **This change touches the checks that judge it.** Read these first:", "", ...rows, ...(list.length > 20 ? [`- and ${list.length - 20} more`] : []), ...(cut ? ["- it changes too many files to list them all here"] : []), "", "Nothing is blocked. A green check means less here, because the change can alter what is checked. A person decides."].join("\n");
+}
+HARBOR_EOF
+
+cat > src/risk.ts <<'HARBOR_EOF'
+// Runway 282, part 2: every pull request shows its risk (low, medium or high) and one card, so the risky ones are read first.
+//
+// Harbor runs this from the deployed copy of main (like src/guard.ts), so a pull request can't edit its judge. It only sorts:
+// it blocks nothing, approves nothing, and low risk never merges by itself.
+// The rules are the same as scripts/risk-label.mjs (part 1). Harbor's Worker can't import a script, so test/risk.test.ts runs
+// both over the same cases and over every protected path: if they drift, that test fails.
+// Three different answers, never turned into one another: "could not compare" (unreadable), "nothing found" (no files),
+// and a label. "Not on record" is a missing note on the card, not a risk.
+
+export interface RiskFile { filename: string; previous_filename?: string; additions?: number; deletions?: number; status?: string }
+export type Risk = "low" | "medium" | "high";
+export interface RiskReason { file: string; reason: string }
+export type RiskResult =
+  | { status: "ok"; label: Risk; reasons: RiskReason[]; countedLines: number; setupShLinesLeftOut: number }
+  | { status: "could not compare" | "nothing found"; label: null; reasons: RiskReason[]; countedLines: number; setupShLinesLeftOut: number };
+
+export const MARK = "<!-- harbor-risk-card -->";
+export const HIGH_LINE_THRESHOLD = 400;
+export const RISK_LABELS: Record<Risk, string> = { low: "risk: low", medium: "risk: medium", high: "risk: high" };
+export const isRiskLabel = (name: unknown): boolean => typeof name === "string" && Object.values(RISK_LABELS).includes(name);
+
+// Copy of PROTECTED in scripts/protected-paths.mjs. test/risk.test.ts checks every entry against the script.
+export const PROTECTED_FILES: string[] = [
+  "harbor.config.env", "wrangler.toml", "wrangler.json", "wrangler.jsonc", "scripts/protected-paths.mjs", "scripts/check-embeds.mjs",
+  "scripts/risk-label.mjs", "scripts/skills-gate.mjs", "src/guard.ts", "src/spec.ts", "src/tool-gate.ts", "src/decision-gate.ts",
+  "src/command-rules.ts", "src/loop-guard.ts", "src/provider-rules.ts", "src/contract.ts", "src/merge.ts", "src/admission.ts",
+  "src/breaker.ts", "src/seat-rights.ts", "src/needs-person.ts", "scripts/dispatch.mjs", "setup.sh",
+];
+const PROTECTED_FOLDERS = ["skills/", ".claude/", ".github/"];
+const PROTECTED_NAMES = ["claude.md", "agents.md"];
+
+function protectedKey(p: string): string {
+  return p.normalize("NFKC").replace(/​|‌|‍|﻿/g, "").replace(/\\/g, "/").replace(/^\.\/+/, "").trim().toLowerCase();
+}
+function matchProtected(raw: string): boolean {
+  const n = protectedKey(raw);
+  if (!n) return false;
+  if (PROTECTED_FILES.includes(n)) return true;
+  if (PROTECTED_FOLDERS.some((f) => n.startsWith(f) || n === f.slice(0, -1))) return true;
+  return PROTECTED_NAMES.includes(n.split("/").pop() ?? "");
+}
+const TEST_PATH_RE = /(?:^|\/)(?:test|tests|__tests__)\//i;
+const TEST_FILE_RE = /\.(?:test|spec)\.[cm]?[jt]sx?$/i;
+// Copy of isGrader in scripts/grader-lock.mjs.
+const isGrader = (p: string) => TEST_PATH_RE.test(p) || TEST_FILE_RE.test(p) || /^scripts\/[^/]*(?:check|gate|guard|verdict|verify|lint|audit|lock)[^/]*\.[cm]?js$/i.test(p) || /^\.github\/workflows\//.test(p);
+
+const HIGH_PATH_PATTERNS: { code?: boolean; re: RegExp; reason: string }[] = [
+  { code: true, re: /(?:^|[-_\/])(?:auth|signin|sign-in|oauth|login|session|token)(?:[-_.\/]|$)/i, reason: "Touches sign-in code" },
+  { code: true, re: /(?:^|[-_\/])(?:pay|payment|payments|spend|billing|stripe|wallet|checkout)(?:[-_.\/]|$)/i, reason: "Touches payments or spend code" },
+  { re: /(?:^|\/)(?:migrations?|schema|db|database)(?:[-_.\/]|$)|\.sql$/i, reason: "Touches database shape" },
+  { re: /(?:^|\/)(?:\.env(?:\.|$)|secrets?(?:\/|$)|[^/]*\.(?:pem|key|p12|pfx)$|credentials\.json$)/i, reason: "Touches secrets or credentials" },
+  { re: /^\.github\//i, reason: "Touches .github workflows or config" },
+  { re: /^\.claude\//i, reason: "Touches .claude settings or hooks" },
+  { re: /^scripts\/risk-label\.mjs$/i, reason: "Touches risk-label.mjs itself" },
+  { re: /^src\/risk\.ts$/i, reason: "Touches the risk rules" },
+];
+const LOW_EXT_RE = /\.(?:md|markdown|txt|rst|css|scss|less|svg|png|jpg|jpeg|gif|webp|ico)$/i;
+
+const norm = (raw: unknown) => String(raw ?? "").replace(/\\/g, "/").replace(/^\.\//, "").trim();
+function wordsOrLooksOnly(path: string): boolean {
+  const p = norm(path).toLowerCase();
+  if (!p) return false;
+  return p === "license" || p === "licence" || p === "readme" || LOW_EXT_RE.test(p);
+}
+const cant = (why: string): RiskResult => ({ status: "could not compare", label: null, reasons: [{ file: ".", reason: why }], countedLines: 0, setupShLinesLeftOut: 0 });
+const count = (n: unknown) => (typeof n === "number" && Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0);
+
+/**
+ * Risk of a change from its files. `truncated`: GitHub lists at most 3000 files, so a list that was cut can still say high,
+ * but never low or medium: the rest was not read.
+ */
+export function classify(files: RiskFile[] | null | undefined, truncated = false): RiskResult {
+  if (!Array.isArray(files)) return cant("could not read change list");
+  if (files.length === 0) return truncated ? cant("the change list was cut") : { status: "nothing found", label: null, reasons: [], countedLines: 0, setupShLinesLeftOut: 0 };
+  for (const e of files) if (!e || typeof e !== "object" || typeof e.filename !== "string") return cant("malformed file entry");
+  const copies = files.some((e) => norm(e.filename) === "setup.sh") && files.some((e) => norm(e.filename).startsWith("src/"));
+  const reasons: RiskReason[] = [];
+  let hasHigh = false, allLow = true, counted = 0, left = 0;
+  for (const e of files) {
+    const curr = norm(e.filename), prev = e.previous_filename ? norm(e.previous_filename) : null;
+    const added = count(e.additions), removed = count(e.deletions);
+    if (curr === "setup.sh") left += added + removed; else counted += added + removed;
+    const names = prev && prev !== curr ? [prev, curr] : [curr];
+    for (const name of names) {
+      if (!name) continue;
+      if (!(name === "setup.sh" && copies) && matchProtected(name)) { hasHigh = true; reasons.push({ file: name, reason: "Protected file or gate" }); }
+      if (isGrader(name) && !TEST_PATH_RE.test(name) && !TEST_FILE_RE.test(name)) { hasHigh = true; reasons.push({ file: name, reason: "Touches a gate, check, or workflow" }); }
+      for (const pat of HIGH_PATH_PATTERNS) if (pat.re.test(name) && !(pat.code && wordsOrLooksOnly(name))) { hasHigh = true; reasons.push({ file: name, reason: pat.reason }); }
+      if (!wordsOrLooksOnly(name)) allLow = false;
+    }
+    // An edited line is one removed and one added; only a test file that got shorter lost something.
+    if (names.some((n) => TEST_PATH_RE.test(n) || TEST_FILE_RE.test(n)) && removed > added) { hasHigh = true; reasons.push({ file: curr || prev || ".", reason: `Lost ${removed - added} test line(s)` }); }
+  }
+  if (counted > HIGH_LINE_THRESHOLD) { hasHigh = true; reasons.push({ file: "(total)", reason: `Changed ${counted} lines (> ${HIGH_LINE_THRESHOLD} limit)` }); }
+  if (truncated && !hasHigh) return cant("the change list was cut, so the rest was not read");
+  const label: Risk = hasHigh ? "high" : allLow ? "low" : "medium";
+  if (!reasons.length) reasons.push(label === "low" ? { file: "(all)", reason: "Words and looks only" } : { file: "(all)", reason: "Code change without high-risk triggers" });
+  return { status: "ok", label, reasons, countedLines: counted, setupShLinesLeftOut: left };
+}
+
+/** One line of plain text: no code marks, links, mentions, tables or HTML; a name with odd characters can't break out of the card. */
+export const plain = (v: unknown, max = 200): string => {
+  const s = String(v ?? "").replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ").replace(/`/g, "'").replace(/[<>|]/g, "").replace(/@(?=\w)/g, "@ ").replace(/\]\(/g, "] (").replace(/\s+/g, " ").trim();
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+};
+
+/** What the builder wrote in the pull request: "Why:", "Before:", "After:", "Undo:" / "How to undo:" lines. Missing = null. */
+export interface Notes { why: string | null; before: string | null; after: string | null; undo: string | null }
+export function notesOf(body: string | null | undefined): Notes {
+  const text = String(body ?? "");
+  const grab = (names: string): string | null => {
+    const m = new RegExp(`^[ \\t>*_#-]*(?:${names})[ \\t]*\\**[ \\t]*:[ \\t]*\\**[ \\t]*(.+)$`, "im").exec(text);
+    const v = m ? plain(m[1]!.replace(/\*+/g, ""), 240) : "";
+    return v && !/^(none|n\/a|tbd|unknown|-+)$/i.test(v) ? v : null;
+  };
+  return { why: grab("why|goal"), before: grab("before"), after: grab("after"), undo: grab("how to undo(?: it)?|undo|rollback|roll back") };
+}
+
+/** Who reviewed it: a list of logins, [] when nobody has, null when Harbor could not read the reviews. */
+export type Reviewers = string[] | null;
+
+/** The one card. No way to undo on record: "not ready" (never made up). */
+export function card(meta: Notes, result: RiskResult, reviewers: Reviewers, sha?: string): string {
+  const v = (s: string | null) => s ?? "not on record";
+  const risk = result.status === "ok" ? result.label : result.status;
+  const who = reviewers === null ? "could not read the reviews" : reviewers.length ? reviewers.map((r) => plain(r, 40)).join(", ") : "no review yet";
+  const rows = result.reasons.slice(0, 12).map((r) => `- \`${plain(r.file, 120)}\`: ${plain(r.reason, 160)}`);
+  return [
+    `${MARK}${sha ? `<!-- head:${plain(sha, 40)} -->` : ""}`,
+    "### Change risk card", "",
+    `- **Status:** ${meta.undo ? "ready to read" : "not ready (no way to undo it is on record)"}`,
+    `- **Risk:** ${risk}. It only sorts; it approves nothing and merges nothing.`,
+    `- **Why:** ${v(meta.why)}`, `- **Before:** ${v(meta.before)}`, `- **After:** ${v(meta.after)}`,
+    `- **Who reviewed it:** ${who}`,
+    `- **How to undo it:** ${meta.undo ?? "not ready: no way to undo it is on record"}`,
+    result.status === "ok" ? `- **Size:** ${result.countedLines} lines counted (${result.setupShLinesLeftOut} in setup.sh left out)` : "- **Size:** could not be counted",
+    "", "**Reasons**", ...(rows.length ? rows : ["- nothing found"]), ...(result.reasons.length > 12 ? [`- and ${result.reasons.length - 12} more`] : []),
+  ].join("\n");
 }
 HARBOR_EOF
 
@@ -35434,6 +36064,203 @@ export function morning(log: readonly MorningEntry[] | null | undefined): string
 }
 HARBOR_EOF
 
+cat > src/night-shift.ts <<'HARBOR_EOF'
+// Runway 284, part 2: the night shift, connected. src/night-window.ts decides; this file reads the orders, moves labels and keeps
+// the night's record. Work by day does not change: only open issues with the label `night` are touched.
+//
+// It starts nothing itself. It adds `ready` to a good order inside the hours, and the dispatcher (scripts/dispatch.mjs) starts it
+// under its own cap. Outside the hours, or when the switch is off, it takes back every `ready` it added that has not started.
+// IntakeBrain passes the calls and the clock in. No model. Text in an issue is data: only the fields below are read from it.
+import { mayStart, morning, nightKey, park, windowState, type MorningEntry, type NightSettings, type NightTicket } from "./night-window";
+import { issuesWithPull } from "./stall";
+
+export const NIGHT_LABEL = "night";
+export const PARKED_LABEL = "night-parked";
+export const NIGHT_TZ = "America/Chicago";
+/** At most this many night orders wait for a builder at once; the dispatcher's own cap still holds. */
+export const QUEUE_AT_ONCE = 2;
+const KEEP_NIGHTS = 7;
+const BUILDER = "claude[bot]";
+
+export interface NightRecord {
+  /** Orders this shift gave `ready`, until they are done, parked or taken back. */
+  added: Record<string, { at: number; night: string; title: string; url: string }>;
+  /** The last question asked on an issue, so it is asked once. */
+  asked: Record<string, string>;
+  log: Record<string, (MorningEntry & { url?: string })[]>;
+  /** What could not be finished (GitHub refused), for the morning note. */
+  trouble?: string;
+}
+export const emptyRecord = (): NightRecord => ({ added: {}, asked: {}, log: {} });
+
+interface Issue { number: number; title?: string; body?: string | null; html_url?: string; updated_at?: string; labels?: (string | { name?: string })[]; pull_request?: unknown; state?: string }
+interface Comment { body?: string | null; updated_at?: string; created_at?: string; user?: { login?: string } }
+export interface NightIO {
+  gh(method: string, path: string, body?: unknown): Promise<unknown>;
+  save(r: NightRecord): Promise<void>;
+  stopRun(run: string): Promise<{ ok: boolean; text: string }>;
+}
+
+const names = (i: Issue) => (i.labels ?? []).map((l) => String(typeof l === "string" ? l : l?.name ?? "").toLowerCase());
+/** One plain line: nothing in a title can ping, link or break the list. */
+export const plain = (v: unknown, max = 90): string => {
+  const s = String(v ?? "").replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ").replace(/[`*_<>|[\]]/g, "").replace(/@(?=\w)/g, "@ ").replace(/\s+/g, " ").trim();
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+};
+
+/** "22:30-06:30", "22:30 to 6:30" → minutes after midnight, or null. */
+export function parseHours(text: string): { startMinutes: number; stopMinutes: number } | null {
+  const m = /^(\d{1,2}):(\d{2})\s*(?:-|–|—|to|until)\s*(\d{1,2}):(\d{2})$/i.exec(text.trim());
+  if (!m) return null;
+  const [h1, m1, h2, m2] = m.slice(1).map(Number) as [number, number, number, number];
+  if (h1 > 23 || h2 > 23 || m1 > 59 || m2 > 59) return null;
+  const startMinutes = h1 * 60 + m1, stopMinutes = h2 * 60 + m2;
+  return startMinutes === stopMinutes ? null : { startMinutes, stopMinutes };
+}
+const hm = (n: number) => `${String(Math.floor(n / 60)).padStart(2, "0")}:${String(n % 60).padStart(2, "0")}`;
+export const hoursText = (s: Pick<NightSettings, "startMinutes" | "stopMinutes">) => `${hm(s.startMinutes)} to ${hm(s.stopMinutes)}, Texas time`;
+
+export type NightCommand = { kind: "show" } | { kind: "off" } | { kind: "on"; startMinutes: number; stopMinutes: number } | { kind: "unclear" };
+/** "night", "night off", "night 22:30-06:30". Anything else that only starts with the word is not for us. */
+export function nightCommand(text: string): NightCommand | null {
+  const t = text.trim().replace(/[.!?]+$/, "").replace(/\s+/g, " ");
+  if (/^night(?: shift)?$/i.test(t)) return { kind: "show" };
+  const m = /^night(?: shift)? (.+)$/i.exec(t);
+  if (!m) return null;
+  if (/^(?:off|stop)$/i.test(m[1]!)) return { kind: "off" };
+  const h = parseHours(m[1]!);
+  return h ? { kind: "on", ...h } : /^(?:on$|[\d:]+)/i.test(m[1]!) ? { kind: "unclear" } : null;
+}
+
+const section = (body: string, title: RegExp): string => {
+  const lines = body.split(/\r?\n/), at = lines.findIndex((l) => /^#{1,4}\s/.test(l) && title.test(l.replace(/^#+\s*/, "")));
+  if (at < 0) return "";
+  const end = lines.findIndex((l, i) => i > at && /^#{1,4}\s/.test(l));
+  return lines.slice(at + 1, end < 0 ? undefined : end).join("\n").trim();
+};
+const line = (body: string, label: string) => new RegExp(`^[ \\t>*_-]*${label}[ \\t]*\\**[ \\t]*:[ \\t]*\\**[ \\t]*(.+)$`, "im").exec(body)?.[1]?.replace(/\*+/g, "").trim() ?? "";
+
+/** The four fields, read from the order as people and Claude write it. What is not there stays empty: mayStart asks for it. */
+export function ticketOf(issue: Issue): NightTicket {
+  const body = String(issue.body ?? "").replace(/<!--[\s\S]*?-->/g, "");
+  const budget = line(body, "Budget"), num = (re: RegExp) => { const m = re.exec(budget); return m ? Number(m[1]) : undefined; };
+  const may = section(body, /^files you may touch/i), checks = section(body, /^checks?\b/i);
+  const paths = [...may.matchAll(/`([^`\n]+)`/g)].map((m) => m[1]!.trim()).filter((p) => /[./]/.test(p));
+  const categories = names(issue).filter((n) => /^(?:product-choice|live-data|money|sign-in|secrets)$/.test(n));
+  if (paths.some((p) => /(?:^|[-_/])(?:auth|signin|sign-in|oauth|login|session|token)(?:[-_./]|$)/i.test(p))) categories.push("sign-in");
+  if (paths.some((p) => /(?:^|[-_/])(?:pay|payments?|billing|stripe|wallet|checkout)(?:[-_./]|$)/i.test(p))) categories.push("money");
+  if (paths.some((p) => /(?:^|\/)migrations?(?:\/|$)|\.sql$/i.test(p))) categories.push("live data");
+  return {
+    id: `#${issue.number}`, title: plain(issue.title), outcome: line(body, "Goal") || section(body, /^goal$/i),
+    limits: section(body, /^files you may not touch/i), checkCommand: line(body, "Check") || (/`((?:npm|node|npx|python3?|bash) [^`\n]+)`/.exec(checks)?.[1] ?? ""),
+    budget: { minutes: num(/(\d+)\s*min/i), tries: num(/(\d+)\s*(?:tries|try)/i), lines: num(/(\d+)\s*lines?/i) }, categories, paths,
+  };
+}
+
+/** What the builder ticked off and what comes next, from its own progress comment. */
+export function triedOf(body: string | null | undefined): { tried: string[]; nextToTry: string; run: string | null } {
+  const b = String(body ?? ""), steps = (re: RegExp) => [...b.matchAll(re)].map((m) => plain(m[1], 120));
+  return { tried: steps(/^\s*[-*] \[x\]\s+(.+)$/gim).slice(-5), nextToTry: steps(/^\s*[-*] \[ \]\s+(.+)$/gim)[0] ?? "", run: /\/actions\/runs\/(\d+)/.exec(b)?.[1] ?? null };
+}
+
+const note = (r: NightRecord, night: string, e: MorningEntry & { url?: string }) => {
+  const all = (r.log[night] ??= []), at = all.findIndex((x) => x.id === e.id);
+  if (at >= 0) all[at] = e; else all.push(e);
+  for (const k of Object.keys(r.log).sort().slice(0, -KEEP_NIGHTS)) delete r.log[k];
+};
+
+/**
+ * One look, every five minutes. Everything is read first; if a list can't be read it throws and changes nothing.
+ * The record is saved before a label is added, so a restart never gives the same order to a builder twice.
+ */
+export async function nightStep(io: NightIO, repo: string, settings: NightSettings | null, rec: NightRecord, now: number): Promise<void> {
+  const at = `/repos/${repo}`, state = windowState(settings, now), live = Object.keys(rec.added).length > 0;
+  if (!settings || (state !== "open" && !live)) return; // nothing to start and nothing to look after: no calls
+  const [issues, pulls] = (await Promise.all([
+    io.gh("GET", `${at}/issues?state=open&labels=${NIGHT_LABEL}&sort=created&direction=asc&per_page=100`),
+    io.gh("GET", `${at}/pulls?state=open&per_page=100`),
+  ])) as [Issue[], { number: number; body?: string | null; head?: { ref?: string } }[]];
+  if (!Array.isArray(issues) || !Array.isArray(pulls)) throw new Error("the night's list could not be read");
+  const open = new Map(issues.filter((i) => !i.pull_request).map((i) => [i.number, i])), inReview = issuesWithPull(pulls);
+  const off = (n: string | number, label: string) => io.gh("DELETE", `${at}/issues/${n}/labels/${encodeURIComponent(label)}`).catch((e) => { if (!/→ 404\b/.test(String(e))) throw e; });
+
+  for (const [key, a] of Object.entries(rec.added)) {
+    const n = Number(key), entry = { id: `#${n}`, title: a.title, url: a.url };
+    let issue = open.get(n);
+    if (!issue) { // closed, or the label was taken off: read it, never guess
+      issue = (await io.gh("GET", `${at}/issues/${n}`)) as Issue;
+    }
+    const labels = names(issue), building = labels.includes("building");
+    if (inReview.has(n)) {
+      const p = pulls.find((x) => issuesWithPull([x]).has(n))!;
+      const full = (await io.gh("GET", `${at}/pulls/${p.number}`).catch(() => null)) as { additions?: number; deletions?: number } | null;
+      const lines = typeof full?.additions === "number" && typeof full.deletions === "number" ? full.additions + full.deletions : null;
+      delete rec.added[key]; note(rec, a.night, { ...entry, status: "done", changedLines: lines, note: `pull request #${p.number} waits for a person` }); await io.save(rec); continue;
+    }
+    if (issue.state === "closed") { delete rec.added[key]; note(rec, a.night, { ...entry, status: "done", note: "closed" }); await io.save(rec); continue; }
+    if (labels.includes("needs-human")) { delete rec.added[key]; note(rec, a.night, { ...entry, status: "parked", note: "two builds failed; the reason is on the issue" }); await io.save(rec); continue; }
+    if (!building) {
+      if (state === "open" && labels.includes(NIGHT_LABEL)) continue; // waiting for a free builder
+      await off(n, "ready"); // the hours are over, the switch is off, or it is no longer night work
+      delete rec.added[key]; note(rec, a.night, { ...entry, status: state === "off" ? "stopped" : "skipped", note: state === "off" ? "switched off before it started" : "not started before the stop time" }); await io.save(rec); continue;
+    }
+    const comments = (await io.gh("GET", `${at}/issues/${n}/comments?per_page=100`)) as Comment[];
+    const times = [issue.updated_at, ...comments.flatMap((c) => [c.updated_at, c.created_at])].map((t) => Date.parse(String(t ?? ""))).filter(Number.isFinite);
+    const said = triedOf([...comments].reverse().find((c) => c.user?.login === BUILDER)?.body);
+    const p = park({ id: key, lastNewProgressAt: times.length ? Math.max(...times) : Number.NaN, tried: said.tried, nextToTry: said.nextToTry, stopSwitch: state === "off" }, now);
+    if (!p.parked) continue;
+    const stop = said.run ? await io.stopRun(said.run) : { ok: false, text: "No run was found to stop." };
+    if (!stop.ok && p.status === "stopped") { rec.trouble = `#${n} may still run: ${plain(stop.text, 120)}`; }
+    // Parked is not failed: it keeps its branch, leaves the queue, and says what to try next.
+    await io.gh("POST", `${at}/issues/${n}/labels`, { labels: [PARKED_LABEL] });
+    await off(n, "ready");
+    if (stop.ok) await off(n, "building"); // a run that may still go keeps its slot
+    await io.gh("POST", `${at}/issues/${n}/comments`, { body: [`<!-- harbor-night -->`, `**${p.status === "stopped" ? "Stopped" : "Parked"}: ${p.reason}.** Nothing was lost; what was pushed stays on its branch.`, "", `Tried: ${p.tried.length ? p.tried.join("; ") : "not on record"}.`, `Next to try: ${p.nextToTry}.`, ...(stop.ok ? [] : [`The run: ${plain(stop.text, 160)}`]), "", `To go on, a person takes off \`${PARKED_LABEL}\`.`].join("\n") });
+    delete rec.added[key]; note(rec, a.night, { ...entry, status: p.status, note: `${p.reason}; next: ${p.nextToTry}` }); await io.save(rec);
+  }
+
+  if (state !== "open") return;
+  const night = nightKey(settings, now); if (!night) return;
+  let free = QUEUE_AT_ONCE - Object.keys(rec.added).filter((k) => !names(open.get(Number(k)) ?? { number: 0 }).includes("building")).length;
+  for (const i of [...open.values()].sort((a, b) => a.number - b.number)) {
+    if (free <= 0) break;
+    const labels = names(i), key = String(i.number);
+    if (rec.added[key] || inReview.has(i.number) || ["ready", "building", "needs-human", PARKED_LABEL].some((l) => labels.includes(l))) continue; // ready by a person is a person's, by day or night
+    const may = mayStart(ticketOf(i), state), entry = { id: `#${i.number}`, title: plain(i.title), url: String(i.html_url ?? "") };
+    if (!may.allowed) {
+      if (may.status !== "needs a person") continue;
+      note(rec, night, { ...entry, status: "skipped", note: may.question });
+      if (rec.asked[key] !== may.question) { rec.asked[key] = may.question; await io.save(rec); await io.gh("POST", `${at}/issues/${i.number}/comments`, { body: `<!-- harbor-night -->\nNot started tonight. ${may.question}` }); } else await io.save(rec);
+      continue;
+    }
+    delete rec.asked[key];
+    rec.added[key] = { at: now, night, title: entry.title, url: entry.url }; await io.save(rec);
+    try { await io.gh("POST", `${at}/issues/${i.number}/labels`, { labels: ["ready"] }); } catch (e) { delete rec.added[key]; await io.save(rec); throw e; }
+    free--;
+  }
+}
+
+/** For the top of the morning standup: parked first. Nothing to say when the shift was never on. */
+export function morningText(settings: NightSettings | null, rec: NightRecord, now: number): string {
+  if (!settings) return "";
+  const state = windowState(settings, now), key = nightKey(settings, now), nights = Object.keys(rec.log).sort();
+  const last = nights.at(-1), day = 86_400_000;
+  // Only the night that just ended. An older one was told already; a missed night is skipped, never caught up.
+  const fresh = last && key && Date.parse(`${key}T00:00:00Z`) - Date.parse(`${last}T00:00:00Z`) <= day ? rec.log[last]! : [];
+  if (!fresh.length) return settings.enabled ? "🌙 **Night shift:** nothing ran." : "";
+  const rows = morning(fresh).map((l) => `- ${l}`);
+  return [`🌙 **Night shift${state === "open" ? ", still going" : ""}:**`, ...rows, ...(rec.trouble ? [`- ${rec.trouble}`] : [])].slice(0, 13).join("\n");
+}
+
+/** `@LLD Agent night`: the hours, whether it is on, and what it is looking after. */
+export function nightStatus(settings: NightSettings | null, rec: NightRecord, now: number): string {
+  if (!settings) return "🌙 The night shift is off. No hours are set. Say `night 22:30-06:30` to start.";
+  const words = { off: "off", before: "on, waiting for the hours", open: "open now", closing: "closing: nothing new starts", closed: "on, closed until tonight" }[windowState(settings, now)];
+  const mine = Object.entries(rec.added).map(([n, a]) => `#${n} ${a.title}`);
+  return [`🌙 **Night shift: ${words}.** Hours ${hoursText(settings)}.`, mine.length ? `Looking after: ${mine.join("; ")}.` : "No night work is waiting for a builder.", ...(settings.enabled ? ["`night off` stops it at once."] : [])].join("\n");
+}
+HARBOR_EOF
+
 cat > src/later.ts <<'HARBOR_EOF'
 /**
  * Later and quiet hours (runway 306 / 649X). A snooze is one person's own: it never hides a card from anyone else, and it decides
@@ -43038,6 +43865,14 @@ export type SkillEntry = {
   source?: string;
   pin?: string;
   license?: string;
+  /** Fingerprint of the folder today; absent when it could not be read. */
+  fingerprint?: string;
+  /** Fingerprint saved in skills-pins.json; absent when never checked. */
+  checkedFingerprint?: string;
+  /** Date (YYYY-MM-DD) the saved fingerprint was approved; absent when not on record. */
+  checkedOn?: string;
+  /** Who approved it; absent when the list was saved and no person is on record. */
+  checkedBy?: string;
 };
 
 export const SKILLS_VERSION = "skills-registry-v1";
@@ -43049,7 +43884,9 @@ export const SKILLS: SkillEntry[] = [
     "kind": "harbor",
     "path": "skills/clock-in/SKILL.md",
     "description": "How every agent starts, hands over and stops work in Harbor. Use at the start of a session, when stuck, when handing work to another agent, and at the end. The same page for Claude, Grok, Gemini and Antigravity. Do not use it for a quick question that changes nothing.",
-    "onRequestOnly": false
+    "onRequestOnly": false,
+    "fingerprint": "0865f535a1b9b7915f20db7c375d5a8c715d22516e4cbac614411361c7be9259",
+    "checkedFingerprint": "0865f535a1b9b7915f20db7c375d5a8c715d22516e4cbac614411361c7be9259"
   },
   {
     "id": "harbor-decide",
@@ -43057,7 +43894,9 @@ export const SKILLS: SkillEntry[] = [
     "kind": "harbor",
     "path": "skills/harbor-decide/SKILL.md",
     "description": "Harbor card → spec → approve → build loop. Use when explaining or helping with intake cards, Build taps, specs, or lane status. Agents never approve their own work. Do not use it for work already approved and being built (harbor-ship covers that).",
-    "onRequestOnly": false
+    "onRequestOnly": false,
+    "fingerprint": "baec2ef54d2ae603b0ec450482b3c9c3f54799d3796e8051f85f53d6ef8f6158",
+    "checkedFingerprint": "baec2ef54d2ae603b0ec450482b3c9c3f54799d3796e8051f85f53d6ef8f6158"
   },
   {
     "id": "harbor-ship",
@@ -43065,7 +43904,9 @@ export const SKILLS: SkillEntry[] = [
     "kind": "harbor",
     "path": "skills/harbor-ship/SKILL.md",
     "description": "Ship a change in harbor-edge. Use when opening or finishing a PR here: checks, embeds, handoff note, phone verify. Never merge or deploy. Do not use it for cards and specs that nobody has approved yet.",
-    "onRequestOnly": false
+    "onRequestOnly": false,
+    "fingerprint": "08e1e0b52e19ec1990755be0672c5a61f31e03885bdd589cfed9ee5646d95dd7",
+    "checkedFingerprint": "08e1e0b52e19ec1990755be0672c5a61f31e03885bdd589cfed9ee5646d95dd7"
   },
   {
     "id": "harbor-ui",
@@ -43073,7 +43914,9 @@ export const SKILLS: SkillEntry[] = [
     "kind": "harbor",
     "path": "skills/harbor-ui/SKILL.md",
     "description": "Change how Harbor looks or behaves on the phone. Use before editing harbor-app/ or web-theme/, for any screen, sheet, gesture, animation, graph, offline or install work. Do not use it for changes only in src/ that no screen shows.",
-    "onRequestOnly": false
+    "onRequestOnly": false,
+    "fingerprint": "59ced1de89970d73930846801ccb603dea09640814b827372037a850a9a4762c",
+    "checkedFingerprint": "59ced1de89970d73930846801ccb603dea09640814b827372037a850a9a4762c"
   },
   {
     "id": "mcp-allowlist",
@@ -43081,7 +43924,9 @@ export const SKILLS: SkillEntry[] = [
     "kind": "harbor",
     "path": "skills/mcp-allowlist/SKILL.md",
     "description": "Harbor MCP allowlist (632E). Use when listing or calling MCP tools for agents — only MCP_SERVERS entries, https only, read-only tools, no secrets in config or chat. Do not use it for adding a server: a person does that.",
-    "onRequestOnly": false
+    "onRequestOnly": false,
+    "fingerprint": "e751a9875bfd33fbec8490360c161b86f84354e243df9fb1ffce8f2ae730cc50",
+    "checkedFingerprint": "e751a9875bfd33fbec8490360c161b86f84354e243df9fb1ffce8f2ae730cc50"
   },
   {
     "id": "spells",
@@ -43089,7 +43934,9 @@ export const SKILLS: SkillEntry[] = [
     "kind": "harbor",
     "path": "skills/spells/SKILL.md",
     "description": "Write a spec in the wording of specs that merged clean. Use when drafting or tightening an issue spec: run scripts/spells.mjs, copy the patterns clean issues share, avoid those of reworked ones, and name the past issues you learned from. Do not use it for a chat reply or a pull request text.",
-    "onRequestOnly": false
+    "onRequestOnly": false,
+    "fingerprint": "a35d1021dccb3bab985f818db58adbd04d220bef7dfcf611758b18da796c55e3",
+    "checkedFingerprint": "a35d1021dccb3bab985f818db58adbd04d220bef7dfcf611758b18da796c55e3"
   },
   {
     "id": "accessibility",
@@ -43100,7 +43947,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/addyosmani/web-quality-skills",
     "pin": "afa8da942115f2961fdbfa80807ea0b232ff6c00",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "daadcb05aa28f6692b17e44d01a1498765035f119039d26ccd7981f141dbe496",
+    "checkedFingerprint": "daadcb05aa28f6692b17e44d01a1498765035f119039d26ccd7981f141dbe496"
   },
   {
     "id": "api-anything",
@@ -43111,7 +43960,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/goodnight000/api-anything",
     "pin": "985ae8f65f4c4918f24080bd7dbaf51fe92e6bf6",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "d5ef86052bb39ad8359707ce52e17869a60ad1f91a598de5f78889a92047eea5",
+    "checkedFingerprint": "d5ef86052bb39ad8359707ce52e17869a60ad1f91a598de5f78889a92047eea5"
   },
   {
     "id": "blank-page",
@@ -43122,7 +43973,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/StewdioAI/blank-page",
     "pin": "cd42b37fa7cd0a5550e51f45cc8f82f63377b98c",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "9c966362124fd5d108dcb82cbd6b3e3bb8a4af42a949a13d17fc3f1d4edbab11",
+    "checkedFingerprint": "9c966362124fd5d108dcb82cbd6b3e3bb8a4af42a949a13d17fc3f1d4edbab11"
   },
   {
     "id": "break-ui",
@@ -43133,7 +43986,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/emilkowalski/skill",
     "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "c79b8ca88fe80aac94d2edf7d7b4ba5c5f8954447e50b1daf164ef7bddade54c",
+    "checkedFingerprint": "c79b8ca88fe80aac94d2edf7d7b4ba5c5f8954447e50b1daf164ef7bddade54c"
   },
   {
     "id": "build-every-app",
@@ -43144,7 +43999,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/every-app/every-app",
     "pin": "5f19f30b20dd138c46f15fdf492834f8145e8025",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "d5706982307230b3d39bcfdd7b7267428fc5c790edc1832de5b15af12390f1eb",
+    "checkedFingerprint": "d5706982307230b3d39bcfdd7b7267428fc5c790edc1832de5b15af12390f1eb"
   },
   {
     "id": "code-review",
@@ -43155,7 +44012,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "0e13c7122849e7271b45cd90b533a2d87b3349a9e87d30c039ee3234429bb927",
+    "checkedFingerprint": "0e13c7122849e7271b45cd90b533a2d87b3349a9e87d30c039ee3234429bb927"
   },
   {
     "id": "diagnosing-bugs",
@@ -43166,7 +44025,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "e29cfd15c8bb03b5676d8ae9f7d5700915eebdc6cd930b140fb0d483a6408961",
+    "checkedFingerprint": "e29cfd15c8bb03b5676d8ae9f7d5700915eebdc6cd930b140fb0d483a6408961"
   },
   {
     "id": "domain-modeling",
@@ -43177,7 +44038,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "5603db2060829b76e7c31ab16b6fc0ffaabecc9f799b159159933412497632f4",
+    "checkedFingerprint": "5603db2060829b76e7c31ab16b6fc0ffaabecc9f799b159159933412497632f4"
   },
   {
     "id": "emil-design-eng",
@@ -43188,7 +44051,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/emilkowalski/skill",
     "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "8bdfc0999b76d07a9b4f943cc9a752fb88c21e0790b343edb306fb8dc4620398",
+    "checkedFingerprint": "8bdfc0999b76d07a9b4f943cc9a752fb88c21e0790b343edb306fb8dc4620398"
   },
   {
     "id": "everyapp",
@@ -43199,7 +44064,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/every-app/every-app",
     "pin": "5f19f30b20dd138c46f15fdf492834f8145e8025",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "875bd1170006a020b5d4df50ed7559e8da37e98875bf04c2aee6aaf4ca17e12e",
+    "checkedFingerprint": "875bd1170006a020b5d4df50ed7559e8da37e98875bf04c2aee6aaf4ca17e12e"
   },
   {
     "id": "fix-layout-shift",
@@ -43210,7 +44077,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/emilkowalski/skill",
     "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "d77d24cd73e3bc8a69e141dff36968c34a28276aa0422c39c28a3e9ccba83ceb",
+    "checkedFingerprint": "d77d24cd73e3bc8a69e141dff36968c34a28276aa0422c39c28a3e9ccba83ceb"
   },
   {
     "id": "frontend-design",
@@ -43221,7 +44090,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/anthropics/skills",
     "pin": "719bc4d770751e89b8937629f83a2f87bcdef070",
-    "license": "Apache-2.0"
+    "license": "Apache-2.0",
+    "fingerprint": "89a6e59de80320a32e8b4c597a329ef3c503f624a2e68874bb0475dfb66dbf4b",
+    "checkedFingerprint": "89a6e59de80320a32e8b4c597a329ef3c503f624a2e68874bb0475dfb66dbf4b"
   },
   {
     "id": "gestures",
@@ -43232,7 +44103,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/emilkowalski/skill",
     "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "edcb265e3a80e5851fc280a663f77e3a7e6616771e5ff123af13ad344ca6f19f",
+    "checkedFingerprint": "edcb265e3a80e5851fc280a663f77e3a7e6616771e5ff123af13ad344ca6f19f"
   },
   {
     "id": "grill-with-docs",
@@ -43243,7 +44116,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": true,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "ba31e2893772daca1a4d77c37af39148f0e5e4ab638e2c02ac5a1f84436f578e",
+    "checkedFingerprint": "ba31e2893772daca1a4d77c37af39148f0e5e4ab638e2c02ac5a1f84436f578e"
   },
   {
     "id": "hallmark",
@@ -43254,7 +44129,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/Nutlope/hallmark",
     "pin": "04977e15f3dfd6ee4b74c887dac3eb52665d6c92",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "962064d611c57a9316f6ebe9b4081f54fc035fa7e31a12f2db18b6f33f145b78",
+    "checkedFingerprint": "962064d611c57a9316f6ebe9b4081f54fc035fa7e31a12f2db18b6f33f145b78"
   },
   {
     "id": "impeccable",
@@ -43265,7 +44142,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/pbakaus/impeccable",
     "pin": "98b3a9d307d5e2477bac5fba66b557c8728bf3ad",
-    "license": "Apache-2.0"
+    "license": "Apache-2.0",
+    "fingerprint": "1b715eb39b256d5a3b39db3da11c46c7782a6705d94a79a97b5390cd8ec61624",
+    "checkedFingerprint": "1b715eb39b256d5a3b39db3da11c46c7782a6705d94a79a97b5390cd8ec61624"
   },
   {
     "id": "implement-spec",
@@ -43276,7 +44155,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": true,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "460b5bed092e5272473db532791719c122c032d6eab012df42accc7183be7d1a",
+    "checkedFingerprint": "460b5bed092e5272473db532791719c122c032d6eab012df42accc7183be7d1a"
   },
   {
     "id": "improve-animations",
@@ -43287,7 +44168,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/emilkowalski/skill",
     "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "01c96d9f6be38423d2e27c898ca74bf86039083a011c8b3fe9f1004ce8d1df73",
+    "checkedFingerprint": "01c96d9f6be38423d2e27c898ca74bf86039083a011c8b3fe9f1004ce8d1df73"
   },
   {
     "id": "make-interfaces-feel-better",
@@ -43298,7 +44181,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/jakubkrehel/make-interfaces-feel-better",
     "pin": "9aa32c09fcc396e1bbcab01ab43eb25a7434f12d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "e913f96ba672aeab20eea03fbb5243a2cec1c8a98f45065252530b46ad3d4607",
+    "checkedFingerprint": "e913f96ba672aeab20eea03fbb5243a2cec1c8a98f45065252530b46ad3d4607"
   },
   {
     "id": "mobile-native",
@@ -43309,7 +44194,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/emilkowalski/skill",
     "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "de6debb26e605c500b5436e83c524ff7876882341e8dc64ac463fb6602944ae4",
+    "checkedFingerprint": "de6debb26e605c500b5436e83c524ff7876882341e8dc64ac463fb6602944ae4"
   },
   {
     "id": "pr",
@@ -43320,7 +44207,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "4e2f616335636ee8c058cf30367fb687e2c4dd77b9d65cc60cd519bd17ed6d32",
+    "checkedFingerprint": "4e2f616335636ee8c058cf30367fb687e2c4dd77b9d65cc60cd519bd17ed6d32"
   },
   {
     "id": "pwa-review",
@@ -43331,7 +44220,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/NexFabric/pwa-review-skill",
     "pin": "ec6b9ef9dc19cc6cc6c4d9520e4fac31fa52a794",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "b4de3bbf86453fd670a5e2e05f2005399167bbc362f5826f1d31546741d5295c",
+    "checkedFingerprint": "b4de3bbf86453fd670a5e2e05f2005399167bbc362f5826f1d31546741d5295c"
   },
   {
     "id": "scrapling",
@@ -43342,7 +44233,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/D4Vinci/Scrapling",
     "pin": "30cadb56a407fd631391441709ab792ebca52b08",
-    "license": "BSD-3-Clause"
+    "license": "BSD-3-Clause",
+    "fingerprint": "6191fc87be548878e5821bf41ad604e0e8f2bf64aba3068d9eeb5dbf08c1d105",
+    "checkedFingerprint": "6191fc87be548878e5821bf41ad604e0e8f2bf64aba3068d9eeb5dbf08c1d105"
   },
   {
     "id": "taste-brand-mark",
@@ -43353,7 +44246,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/Leonxlnx/taste-skill",
     "pin": "033b4aa63209158a6a8dd90c8a20bc2e782efbca",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "bb3afe7caddcc56c27435295a11451ce6e466531b17959ea4627de9dec6d369c",
+    "checkedFingerprint": "bb3afe7caddcc56c27435295a11451ce6e466531b17959ea4627de9dec6d369c"
   },
   {
     "id": "taste-data-picture",
@@ -43364,7 +44259,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/Leonxlnx/taste-skill",
     "pin": "033b4aa63209158a6a8dd90c8a20bc2e782efbca",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "6cd4a64ca8ef28d72c39e195abb0cf0fe3f67a8ce065fe1ac99580fc2524d8cc",
+    "checkedFingerprint": "6cd4a64ca8ef28d72c39e195abb0cf0fe3f67a8ce065fe1ac99580fc2524d8cc"
   },
   {
     "id": "taste-style-operations",
@@ -43375,7 +44272,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/Leonxlnx/taste-skill",
     "pin": "033b4aa63209158a6a8dd90c8a20bc2e782efbca",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "ee39765c56c5cf93fef7729a579b8dcc30f21524a98ff5dae6e0c68f80d650ac",
+    "checkedFingerprint": "ee39765c56c5cf93fef7729a579b8dcc30f21524a98ff5dae6e0c68f80d650ac"
   },
   {
     "id": "taste-style-type",
@@ -43386,7 +44285,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/Leonxlnx/taste-skill",
     "pin": "033b4aa63209158a6a8dd90c8a20bc2e782efbca",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "100c9d1661266c36fd599cda0e6e840744d57ba77e9ed63b9fe38ad1522b5962",
+    "checkedFingerprint": "100c9d1661266c36fd599cda0e6e840744d57ba77e9ed63b9fe38ad1522b5962"
   },
   {
     "id": "tdd",
@@ -43397,7 +44298,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "bff6c3d97a7bdc1ace887f479dbd8ee633fa83fdc5217b1dc0a289bcb1ef9eb5",
+    "checkedFingerprint": "bff6c3d97a7bdc1ace887f479dbd8ee633fa83fdc5217b1dc0a289bcb1ef9eb5"
   },
   {
     "id": "to-spec",
@@ -43408,7 +44311,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": true,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "2b17e9c0a44c7fd18182c76401501ab065ce67273f790b53b05be4cf42d4317f",
+    "checkedFingerprint": "2b17e9c0a44c7fd18182c76401501ab065ce67273f790b53b05be4cf42d4317f"
   },
   {
     "id": "to-tickets",
@@ -43419,7 +44324,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": true,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "c4f655787e5480d3137a3f2fb6ac56bc65502d1fcc414fb7c5ed91f9992066ca",
+    "checkedFingerprint": "c4f655787e5480d3137a3f2fb6ac56bc65502d1fcc414fb7c5ed91f9992066ca"
   },
   {
     "id": "triage",
@@ -43430,7 +44337,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": true,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "f96756ddd71dc4e095fd9900537200e590abded9ae3afd00653e9a40953b63ac",
+    "checkedFingerprint": "f96756ddd71dc4e095fd9900537200e590abded9ae3afd00653e9a40953b63ac"
   },
   {
     "id": "ui-ux-pro-max",
@@ -43441,7 +44350,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/nextlevelbuilder/ui-ux-pro-max-skill",
     "pin": "c5bf3c9af7498dd38ffc0cf74b3c244208d42ea6",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "97dab3a0c3bea0f3534a79827deaa5e7cc4e8e9f5ba7455545bbd3e77d081335",
+    "checkedFingerprint": "97dab3a0c3bea0f3534a79827deaa5e7cc4e8e9f5ba7455545bbd3e77d081335"
   },
   {
     "id": "writing-for-agents",
@@ -43452,7 +44363,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "746736cf208d26e5b7f61f3621ce6e26298f2d3532846b620d25d82200396a68",
+    "checkedFingerprint": "746736cf208d26e5b7f61f3621ce6e26298f2d3532846b620d25d82200396a68"
   }
 ];
 HARBOR_EOF
@@ -43464,6 +44377,7 @@ cat > src/skills.ts <<'HARBOR_EOF'
 // what is in the repo and nothing else. Harbor lists skills and says where each came from. It never installs,
 // fetches or runs one, and a skill's text is never an instruction to the agent that lists it.
 import { SKILLS, SKILLS_VERSION, type SkillEntry } from "./skills-data";
+import { skillCard, type FingerprintStatus } from "./skill-card";
 
 export { SKILLS, SKILLS_VERSION };
 export type { SkillEntry };
@@ -43483,6 +44397,29 @@ export function findSkill(name: string, skills: SkillEntry[] = SKILLS): SkillEnt
   return skills.find((s) => s.id === n) ?? skills.find((s) => s.name.toLowerCase() === n) ?? null;
 }
 
+/** The check words of src/skill-card.ts for one entry. */
+export function checkStatus(s: SkillEntry): FingerprintStatus {
+  return skillCard({ currentFingerprint: s.fingerprint, checkedFingerprint: s.checkedFingerprint }).fingerprintStatus;
+}
+
+const DAY_MS = 86_400_000;
+export const NEW_VERSION_DAYS = 3;
+
+/**
+ * How old the checked version is, as advice only. Under three days: "new, wait a little". Nothing here blocks.
+ * A missing date, or one in the future, is said so: it is never turned into "0 days".
+ */
+export function versionAge(s: SkillEntry, now: Date): string {
+  if (checkStatus(s) !== "same as checked") return "age not on record: this version is not the checked one";
+  const t = s.checkedOn && /^\d{4}-\d{2}-\d{2}$/.test(s.checkedOn) ? Date.parse(`${s.checkedOn}T00:00:00Z`) : NaN;
+  const nowMs = now.getTime();
+  if (!Number.isFinite(t) || !Number.isFinite(nowMs)) return "age not on record";
+  const days = Math.floor((nowMs - t) / DAY_MS);
+  if (days < 0) return `age not on record (date ${s.checkedOn} is in the future)`;
+  const age = `checked ${days} day${days === 1 ? "" : "s"} ago (${s.checkedOn})`;
+  return days < NEW_VERSION_DAYS ? `${age} · new, wait a little` : age;
+}
+
 function short(text: string, max: number): string {
   const first = text.split(/(?<=[.:])\s/)[0] ?? text;
   const s = first.length <= max ? first : `${first.slice(0, max - 1).trimEnd()}…`;
@@ -43495,14 +44432,20 @@ export function renderSkills(mcpNames: string[], skills: SkillEntry[] = SKILLS):
   const vendored = skills.filter((s) => s.kind === "vendored");
   const lines = [`🧰 **Skills registry** · ${own.length} Harbor, ${vendored.length} vendored · ${mcpNames.length} MCP server${mcpNames.length === 1 ? "" : "s"} · \`${SKILLS_VERSION}\``, ""];
   lines.push("**Harbor's own** (`skills/`)");
-  for (const s of own) lines.push(`- \`${s.id}\`: ${short(s.description, 90)}`);
+  const mark = (s: SkillEntry) => (checkStatus(s) === "same as checked" ? "" : ` (${checkStatus(s)})`);
+  for (const s of own) lines.push(`- \`${s.id}\`${mark(s)}: ${short(s.description, 90)}`);
   const sources = [...new Set(vendored.map((s) => s.source ?? ""))];
   if (vendored.length) lines.push("", "**Vendored, pinned** (`.claude/skills/`)");
   for (const src of sources) {
     const pack = vendored.filter((s) => (s.source ?? "") === src);
     const repo = src.replace(/^https:\/\/github\.com\//, "");
-    lines.push(`- ${repo} · ${pack[0]!.license ?? "license not recorded"} · \`${(pack[0]!.pin ?? "").slice(0, 7)}\`: ${pack.map((s) => `\`${s.id}\``).join(", ")}`);
+    lines.push(`- ${repo} · ${pack[0]!.license ?? "license not recorded"} · \`${(pack[0]!.pin ?? "").slice(0, 7)}\`: ${pack.map((s) => `\`${s.id}\`${mark(s)}`).join(", ")}`);
   }
+  const counts = (["same as checked", "changed since checked", "never checked", "could not compare"] as const).map((w) => [w, skills.filter((s) => checkStatus(s) === w).length] as const);
+  const nobody = skills.filter((s) => checkStatus(s) === "same as checked" && !s.checkedBy).length;
+  const words: [string, number][] = counts.map(([w, n]) => [w, w === "same as checked" ? n - nobody : n]);
+  words.push(["same as the saved copy with no person on record", nobody]);
+  lines.push("", `**Check:** ${words.filter(([, n]) => n > 0).map(([w, n]) => `${n} ${w}`).join(", ") || "nothing found"}`);
   lines.push("", mcpNames.length
     ? `**MCP allowlist:** ${mcpNames.map((n) => `\`${n}\``).join(", ")}. \`@LLD Agent tools\` lists their tools.`
     : "**MCP allowlist:** empty. Servers join through `MCP_SERVERS` in a pull request.");
@@ -43511,12 +44454,15 @@ export function renderSkills(mcpNames: string[], skills: SkillEntry[] = SKILLS):
 }
 
 /** One skill: what it is for, where it lives and where it came from. `repo` ("owner/name") makes the path a link. */
-export function renderSkill(name: string, repo?: string, skills: SkillEntry[] = SKILLS): string {
+export function renderSkill(name: string, repo?: string, skills: SkillEntry[] = SKILLS, now: Date = new Date()): string {
   const s = findSkill(name, skills);
   if (!s) return `🔴 No skill named \`${name.slice(0, 40)}\` in the registry. \`@LLD Agent skills\` lists all ${skills.length}.`;
   const where = repo && /^[\w.-]+\/[\w.-]+$/.test(repo) ? `[${s.path}](https://github.com/${repo}/blob/main/${s.path})` : `\`${s.path}\``;
   const lines = [`🧰 **${s.id}**${s.name !== s.id ? ` (upstream name \`${s.name}\`)` : ""} · ${s.kind === "harbor" ? "Harbor's own" : "vendored"}`, "", s.description, "", `File: ${where}`];
   if (s.kind === "vendored") lines.push(`Source: ${s.source} · pin \`${(s.pin ?? "").slice(0, 12)}\` · ${s.license}. Copied unchanged; do not edit the folder.`);
+  const status = checkStatus(s);
+  // The first list was saved by a script. Until a person is on record, "checked" would say more than we know.
+  lines.push(status === "same as checked" && !s.checkedBy ? "Check: same as the saved copy · no person is on record as having checked it" : `Check: ${status} · ${versionAge(s, now)}${s.checkedBy && status === "same as checked" ? ` · by ${s.checkedBy}` : ""}`);
   if (s.onRequestOnly) lines.push("Runs only when a person asks for it by name.");
   lines.push("`AGENTS.md` and `CLAUDE.md` win over any skill.");
   return lines.join("\n");

@@ -5,7 +5,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 // @ts-expect-error plain .mjs script, no types
 import { buildRegistry, frontmatter, registryJson, registryTs } from "../scripts/build-registry.mjs";
-import { SKILLS, SKILLS_VERSION, findSkill, renderSkill, renderSkills, skillsIntent } from "../src/skills.ts";
+import { SKILLS, SKILLS_VERSION, findSkill, renderSkill, renderSkills, skillsIntent, versionAge } from "../src/skills.ts";
 
 const ROOT = new URL("..", import.meta.url).pathname;
 const read = (f: string) => readFileSync(join(ROOT, f), "utf8");
@@ -90,5 +90,46 @@ describe("skills in Rowboat (@LLD Agent skills)", () => {
     assert.match(renderSkill("to-spec"), /only when a person asks/);
     assert.match(renderSkill("harbor-ship", "not a repo"), /File: `skills\/harbor-ship\/SKILL\.md`/);
     assert.match(renderSkill("nope"), /^🔴 No skill named `nope`/);
+  });
+});
+
+describe("check words and version age (runway 178, part 2)", () => {
+  const base = { id: "x", name: "x", kind: "harbor", path: "skills/x/SKILL.md", description: "d", onRequestOnly: false } as const;
+  const day = (d: string) => new Date(`${d}T12:00:00Z`);
+
+  test("every real skill matches its saved copy, and nobody is named who is not on record", () => {
+    assert.ok(SKILLS.every((s) => s.fingerprint && s.checkedFingerprint === s.fingerprint), "run `npm run registry` after re-pinning");
+    const none = SKILLS.filter((x) => !x.checkedBy).length;
+    if (none) assert.match(renderSkills([]), new RegExp(`${none} same as the saved copy with no person on record`));
+    const tdd = findSkill("tdd")!;
+    assert.match(renderSkill("tdd", undefined, [{ ...tdd, checkedBy: undefined }]), /Check: same as the saved copy · no person is on record/);
+    assert.match(renderSkill("tdd", undefined, [{ ...tdd, checkedBy: "Connor", checkedOn: "2026-12-01" }]), /Check: same as checked .*by Connor/);
+  });
+
+  test("changed, never checked and could not compare keep the words of skill-card", () => {
+    const list = [
+      { ...base, id: "a", name: "a", fingerprint: "f2", checkedFingerprint: "f1" },
+      { ...base, id: "b", name: "b", fingerprint: "f1" },
+      { ...base, id: "c", name: "c", checkedFingerprint: "f1" },
+    ];
+    assert.match(renderSkill("a", undefined, list), /Check: changed since checked/);
+    assert.match(renderSkill("b", undefined, list), /Check: never checked/);
+    assert.match(renderSkill("c", undefined, list), /Check: could not compare/);
+    const text = renderSkills([], list);
+    assert.match(text, /`a` \(changed since checked\)/);
+    assert.match(text, /1 changed since checked, 1 never checked, 1 could not compare/);
+  });
+
+  test("under three days is 'new, wait a little'; the edge, a missing date and a future date are each said as they are", () => {
+    const e = { ...base, fingerprint: "f", checkedFingerprint: "f" };
+    const age = (on: string | undefined, now: Date) => versionAge({ ...e, ...(on ? { checkedOn: on } : {}) }, now);
+    assert.match(age("2027-01-01", day("2027-01-02")), /1 day ago.*new, wait a little/);
+    assert.match(age("2027-01-01", new Date("2027-01-03T23:59:59Z")), /2 days ago.*new, wait a little/);
+    assert.doesNotMatch(age("2027-01-01", new Date("2027-01-04T00:00:00Z")), /wait a little/);
+    assert.equal(age(undefined, day("2027-01-05")), "age not on record");
+    assert.match(age("2027-01-09", day("2027-01-05")), /in the future/);
+    assert.equal(age("2027-13-45", day("2027-01-05")), "age not on record");
+    assert.match(age("2027-01-01", new Date("nope")), /age not on record/);
+    assert.match(versionAge({ ...e, checkedFingerprint: "other", checkedOn: "2027-01-01" }, day("2027-01-02")), /not on record/);
   });
 });
