@@ -574,11 +574,12 @@ async function talkRoute(request: Request, env: Env, url: URL): Promise<Response
   const used = await (async () => intakeOf(env).talkTake(member.id!, dayOf(Date.now()), DAILY_RECORDINGS))().then((n) => ({ n }), () => null);
   if (!used) return say(503, { error: "busy", text: VOICE_LINES.busy }); // the count could not be read: that is not "none used"
   if (used.n === null) return say(429, { error: "limit", text: VOICE_LINES.limit });
+  // The gateway keeps what passes through it unless told not to: the sound and the words are kept nowhere. vad_filter drops silence, where Whisper makes words up.
   const gateway = (env.AI_GATEWAY ?? "default").trim();
-  const options = gateway && gateway !== "off" ? { gateway: { id: gateway, metadata: { agent: "harbor", task: "voice.talk", data: "private" } } } : {};
+  const options = gateway && gateway !== "off" ? { gateway: { id: gateway, collectLog: false, skipCache: true, metadata: { agent: "harbor", task: "voice.talk", data: "private" } } } : {};
   let out: unknown;
   try {
-    out = await env.AI.run(WHISPER_MODEL as Parameters<Ai["run"]>[0], { audio: toBase64(audio) } as never, options as never);
+    out = await env.AI.run(WHISPER_MODEL as Parameters<Ai["run"]>[0], { audio: toBase64(audio), vad_filter: true } as never, options as never);
   } catch {
     return say(502, { error: "busy", text: VOICE_LINES.busy }); // no detail: an error must not carry the sound or the words
   }

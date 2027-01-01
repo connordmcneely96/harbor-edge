@@ -59,7 +59,7 @@ export function createTalk({ api, area, say, label = "", env = {} }) {
   const Recorder = env.Recorder ?? globalThis.MediaRecorder, doFetch = env.fetch ?? ((u, i) => fetch(u, i)), now = env.now ?? (() => Date.now());
   const button = el("button", label ? "chip talk" : "icon-btn talk"); button.type = "button";
   button.innerHTML = MIC + (label ? `<span>${label}</span>` : ""); button.setAttribute("aria-label", "Talk: hold to speak, or tap to start and tap to stop");
-  let rec = null, stream = null, chunks = [], pressAt = 0, tapMode = false, stopOnUp = false, away = false, cancelled = false, timer = 0, busy = false, start = 0, down = false;
+  let rec = null, stream = null, chunks = [], pressAt = 0, tapMode = false, stopOnUp = false, away = false, cancelled = false, timer = 0, busy = false, start = 0, down = false, turn = 0;
 
   const off = () => { clearTimeout(timer); stream?.getTracks().forEach((t) => t.stop()); stream = null; rec = null; button.setAttribute("aria-pressed", "false"); button.classList.remove("rec", "away"); if (active === handle) active = null; };
   function finish(discard) {
@@ -70,8 +70,11 @@ export function createTalk({ api, area, say, label = "", env = {} }) {
   async function begin() {
     if (busy || rec) return false;
     active?.cancel(); say("");
+    const mine = ++turn; active = handle;
     if (!Recorder || !navigator.mediaDevices?.getUserMedia && !env.media) { say(SAYS.none); return false; }
-    try { stream = await media(); } catch (e) { say(whyNot(e)); return false; }
+    let got; try { got = await media(); } catch (e) { if (mine === turn) say(whyNot(e)); return false; }
+    if (mine !== turn) { got?.getTracks().forEach((t) => t.stop()); return false; } // the screen closed while the phone was still asking: never listen behind it
+    stream = got;
     if (!stream) { say(SAYS.none); return false; }
     chunks = []; cancelled = false; away = false;
     const type = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg"].find((t) => Recorder.isTypeSupported?.(t));
@@ -87,10 +90,11 @@ export function createTalk({ api, area, say, label = "", env = {} }) {
   async function send(blob) {
     if (!blob.size) { say(SAYS.silence); return; }
     if (blob.size > MAX_BYTES) { say(SAYS.long); return; }
-    busy = true; button.disabled = true; say(SAYS.working);
+    const mine = turn; busy = true; button.disabled = true; say(SAYS.working);
     const r = await doFetch(`${api}/api/v1/talk`, { method: "POST", credentials: "include", headers: { "content-type": blob.type.split(";")[0] || "audio/webm" }, body: blob }).catch(() => null);
     const body = r ? await r.json().catch(() => null) : null;
     busy = false; button.disabled = false;
+    if (mine !== turn) return; // another conversation is open now: these words are not for it
     if (!r) { say(SAYS.offline); return; }
     if (r.ok && body?.kind === "words" && typeof body.text === "string") {
       area.value = addWords(area.value, body.text); // after what is there; the person taps Send
@@ -127,7 +131,8 @@ export function createTalk({ api, area, say, label = "", env = {} }) {
   button.addEventListener("pointercancel", () => { down = false; stopOnUp = false; if (rec) finish(true); });
   button.addEventListener("keydown", (e) => { if ((e.key === " " || e.key === "Enter") && !e.repeat) { e.preventDefault(); if (rec) finish(false); else begin().then((ok) => ok && say(SAYS.tapping)); } });
   button.addEventListener("contextmenu", (e) => e.preventDefault());
+  globalThis.document?.addEventListener?.("visibilitychange", () => { if (document.hidden && rec) { finish(true); } }); // the app went away: stop listening
 
-  const handle = { button, cancel: () => finish(true), recording: () => !!rec };
+  const handle = { button, cancel: () => { turn++; finish(true); if (active === handle) active = null; }, recording: () => !!rec };
   return handle;
 }

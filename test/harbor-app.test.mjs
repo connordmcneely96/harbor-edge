@@ -1012,6 +1012,21 @@ test("talk: too big a recording is stopped here, before it is sent", async () =>
   await w.down(); w.clock.t = 1000; w.up(); await w.settle();
   assert.equal(w.calls.length, 0); assert.equal(w.said.at(-1), SAYS.long);
 });
+test("talk: closed while the phone was still asking, the microphone is let go and nothing listens (review)", async () => {
+  let give; const w = world({ media: () => new Promise((r) => { give = r; }) }), freed = [];
+  const d = w.down(); w.t.cancel(); give({ getTracks: () => [{ stop: () => freed.push(1) }] }); await d;
+  assert.equal(w.t.recording(), false); assert.equal(freed.length, 1); w.up(); await w.settle(); assert.equal(w.calls.length, 0);
+});
+test("talk: words that come back after the conversation was left go nowhere (review)", async () => {
+  let answer; const w = world({ reply: new Promise((r) => { answer = r; }) });
+  await w.down(); w.clock.t = 1000; w.up(); await w.settle(); w.t.cancel();
+  answer({ ok: true, status: 200, json: async () => ({ kind: "words", text: "for someone else" }) }); await w.settle();
+  assert.equal(w.area.value, "");
+});
+test("talk: the sound and the words pass the gateway without being kept there (review)", () => {
+  const src = readFileSync(new URL("../src/worker.ts", import.meta.url), "utf8"), at = src.indexOf('task: "voice.talk"');
+  assert.match(src.slice(at - 120, at), /collectLog: false/);
+});
 test("talk: helpers", () => {
   assert.equal(addTalkWords("a", "b"), "a b"); assert.equal(addTalkWords("a", " "), "a");
   assert.equal(lineFor(401, null), SAYS.signedOut); assert.equal(lineFor(413, null), SAYS.long); assert.equal(lineFor(502, null), SAYS.failed);
