@@ -44828,6 +44828,7 @@ export interface IdentityFault {
     | "person-account"
     | "no-owner"
     | "no-end-date"
+    | "ended"
     | "scope-too-wide"
     | "stale-key"
     | "real-key-refused"
@@ -44864,7 +44865,7 @@ const HIDDEN_CHARS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
 
 // Patterns that look like real secrets/tokens rather than symbolic key ids.
 const REAL_KEY_PATTERNS: readonly RegExp[] = [
-  /^(?:sk|pk|rk|ghp|gho|ghu|ghs|glpat|xoxb|xoxp|xoxa|AKIA|ASIA|AIza)[_-]?[A-Za-z0-9_-]{12,}$/i,
+  /^(?:sk|pk|rk|ghp|gho|ghu|ghs|ghr|github_pat|xai|npg|glpat|xoxb|xoxp|xoxa|AKIA|ASIA|AIza)[_-]?[A-Za-z0-9_-]{12,}$/i,
   /^bearer\s+\S+/i,
   /^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\./,
   /^[A-Za-z0-9+/=_-]{40,}$/,
@@ -44940,8 +44941,9 @@ export function narrowest(job: unknown, scopes: readonly string[] | null | undef
     if (!s || seen.has(s)) continue;
     seen.add(s);
     if (!KNOWN_ALL_SCOPES.has(s)) {
-      unknown.push({ scope: s, status: "not known" });
-      dropped.push(s);
+      const shown = looksLikeRealKey(raw) ? "[redacted]" : s; // a key pasted in the wrong box is never said back
+      unknown.push({ scope: shown, status: "not known" });
+      dropped.push(shown);
       continue;
     }
     if (isReadOnlyJob(jobKey) && WRITE_SCOPE_RE.test(s)) {
@@ -45014,6 +45016,8 @@ export function checkIdentities(
     }
     if (rec.expiresAt === null || rec.expiresAt === undefined || !Number.isFinite(rec.expiresAt)) {
       faults.push({ kind: "no-end-date", agents: [agent], message: `${agent} has no end date on its key.` });
+    } else if (now >= rec.expiresAt) {
+      faults.push({ kind: "ended", agents: [agent], message: `${agent} key has ended.` });
     }
     if (typeof rec.lastUsedAt === "number" && Number.isFinite(rec.lastUsedAt)) {
       if (now - rec.lastUsedAt >= STALE_KEY_MS) {

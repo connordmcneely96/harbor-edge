@@ -6,6 +6,7 @@ import {
   ROTATE_SOON_MS,
   STALE_KEY_MS,
   checkIdentities,
+  looksLikeRealKey,
   narrowest,
   rotateList,
   whoDidIt,
@@ -84,4 +85,9 @@ test("rotateList orders ended, soon, and no-date and caps at 10 lines", () => {
   assert.match(lines[0], /^\[ended\]/);
   assert.deepEqual(rotateList([], NOW), ["nothing found"]);
   assert.deepEqual(rotateList(null, NOW), ["could not read"]);
+});
+
+test("review: an ended key is a fault, and a key pasted as a scope is never said back", () => {
+  const now = 1_800_000_000_000, r = checkIdentities([{ agentId: "grok", keyId: "k1", owner: "Connor", job: "mail-read", scopes: ["mail.read", "github_pat_11ABCDEFG0123456789abc"], expiresAt: now - 1 }], now);
+  assert.ok(r.faults.some((f) => f.kind === "ended")); assert.doesNotMatch(JSON.stringify(r), /11abcdefg|11ABCDEFG/); assert.equal(looksLikeRealKey("xai-abcdefghijkl1234"), true); assert.equal(looksLikeRealKey("grok-mail-key"), false);
 });
