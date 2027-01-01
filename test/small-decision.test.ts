@@ -132,3 +132,11 @@ describe("score", () => {
     assert.throws(() => score("nope" as never));
   });
 });
+
+test("a big question is never decided by a model, however sure it is (review)", () => {
+  for (const kind of ["merge", "approve", "deploy", "pay", "engineering number", "something new"]) {
+    const q = question("q", "Do it?", [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }], { kind, sure: 0.7, safe: "no" });
+    const d = decide(q, { yes: 1, no: 0 });
+    assert.deepEqual([d.option, d.decidedByModel], ["no", false]); assert.match(d.reason!, /a person decides this/);
+  }
+});

@@ -158,6 +158,7 @@ export function read(question: Question, answer: unknown): ReadResult {
 /** Pick the winner when it is sure and clearly ahead; otherwise the safe option. */
 export function decide(question: Question, answer: unknown): Decision {
   const safe = question.rule.safe;
+  if (!mayUse(question)) return { option: safe, sure: false, decidedByModel: false, reason: `a person decides this: ${question.rule.kind}` }; // checked here too: a caller may forget to ask
   const result = read(question, answer);
   if (!result.valid) {
     return { option: safe, sure: false, decidedByModel: false, reason: result.reason };
