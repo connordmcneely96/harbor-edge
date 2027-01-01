@@ -29222,7 +29222,6 @@ export const MAX_PRICE_AGE_MS = 30 * DAY_MS;
 export const MAX_WORTH_A_TEST = 3;
 
 export type ClaimSource = "maker" | "someone else" | "our own test";
-export type LookupState = "could not read" | "not on record" | "nothing found";
 
 export interface FreeLimits {
   requestsPerDay?: number;
@@ -29236,11 +29235,11 @@ export interface ModelWatchRecord {
   model: string;
   maker: string;
   whatFor: string;
-  /** Caller-supplied USD per 1M tokens. Never hardcoded in this module. */
+  /** Made-up/caller-supplied USD per 1M tokens. Never hardcoded in this module. */
   priceInPerMillion: number | null;
   priceOutPerMillion: number | null;
   freeLimits?: FreeLimits | null;
-  /** True/false only when explicitly known; anything else is treated as unknown (unsafe for private text). */
+  /** True/false only when explicitly known; anything else treated as unknown (unsafe for private text). */
   trainsOnPrompts: boolean | "unknown";
   /** Timestamp (ms) when price/limits were last read. */
   readAt: number | null;
@@ -29264,7 +29263,7 @@ export interface TestPick {
 
 export type WorthATestResult =
   | { status: "ok"; picks: TestPick[] }
-  | { status: "none on record" | "could not read"; picks: [] };
+  | { status: "none on record" | "could not read" | "nothing new" | "all need checking again"; picks: [] };
 
 export interface StaleEntry {
   model: string;
@@ -29299,7 +29298,7 @@ function isFiniteNonNeg(n: unknown): n is number {
 export function isStale(model: ModelWatchRecord, now: number): boolean {
   if (!Number.isFinite(now)) return true;
   if (model.readAt === null || !Number.isFinite(model.readAt)) return true;
-  return now - model.readAt > MAX_PRICE_AGE_MS;
+  return now - model.readAt > MAX_PRICE_AGE_MS || model.readAt > now + DAY_MS; // a date that has not come yet is a mistake, not a fresh price
 }
 
 /**
@@ -29323,20 +29322,21 @@ export function isFreeNow(model: ModelWatchRecord): boolean {
  * Return entries whose price or limit is older than 30 days (or undated) as "check again".
  * Stale entries are never used in a sum.
  */
-export function stale(models: readonly ModelWatchRecord[] | null | undefined, now: number): StaleEntry[] {
-  if (!Array.isArray(models) || !Number.isFinite(now)) return [];
+export function stale(
+  models: readonly ModelWatchRecord[] | null | undefined,
+  now: number,
+): StaleEntry[] | null {
+  if (!Array.isArray(models) || !Number.isFinite(now)) return null; // could not read: not the same as "all fresh"
   const out: StaleEntry[] = [];
   for (const m of models) {
     if (!m || typeof m !== "object") continue;
     if (m.readAt === null || !Number.isFinite(m.readAt)) {
       out.push({ model: clean(m.model) || "unknown", status: "check again", reason: "no read date on record." });
+    } else if (m.readAt > now + DAY_MS) {
+      out.push({ model: clean(m.model) || "unknown", status: "check again", reason: "its read date has not come yet." });
     } else if (now - m.readAt > MAX_PRICE_AGE_MS) {
       const days = Math.floor((now - m.readAt) / DAY_MS);
-      out.push({
-        model: clean(m.model) || "unknown",
-        status: "check again",
-        reason: `price/limit is ${days} days old (> 30 days).`,
-      });
+      out.push({ model: clean(m.model) || "unknown", status: "check again", reason: `price/limit is ${days} days old (> 30 days).` });
     }
   }
   return out;
@@ -29354,15 +29354,20 @@ export function worthATest(
   if (!Array.isArray(models) || !Number.isFinite(now)) {
     return { status: "could not read", picks: [] };
   }
-  if (models.length === 0) return { status: "none on record", picks: [] };
+  if (models.length === 0) {
+    return { status: "none on record", picks: [] };
+  }
+
   const currentSet = new Set(Array.isArray(current) ? current.map((c) => clean(c).toLowerCase()) : []);
-  const candidates = models
-    .filter((m) => m && typeof m === "object" && clean(m.model))
-    .filter((m) => !currentSet.has(clean(m.model).toLowerCase()))
-    .filter((m) => !isStale(m, now));
-  if (candidates.length === 0) return { status: "none on record", picks: [] };
+  const readable = models.filter((m) => m && typeof m === "object" && clean(m.model));
+  const fresh = readable.filter((m) => !currentSet.has(clean(m.model).toLowerCase()));
+  const candidates = fresh.filter((m) => !isStale(m, now));
+
+  // Four different answers: nothing readable, nothing we don't use already, only old prices, or a list.
+  if (candidates.length === 0) return { status: !readable.length ? "could not read" : !fresh.length ? "nothing new" : "all need checking again", picks: [] };
 
   const rankSource = (s: ClaimSource): number => (s === "our own test" ? 0 : s === "someone else" ? 1 : 2);
+
   candidates.sort((a, b) => {
     const aFree = isFreeNow(a) ? 0 : 1;
     const bFree = isFreeNow(b) ? 0 : 1;
@@ -29374,15 +29379,15 @@ export function worthATest(
 
   const picks: TestPick[] = candidates.slice(0, MAX_WORTH_A_TEST).map((m) => {
     const freeAvailable = isFreeNow(m);
-    const free = freeAvailable ? "Free now; " : "";
     let reason: string;
     if (m.whoSaysSo === "maker") {
-      reason = `${free}maker's own claim only — reason to test, never to switch.`;
+      reason = `${freeAvailable ? "Free now; " : ""}maker's own claim only — reason to test, never to switch.`;
     } else if (m.whoSaysSo === "our own test") {
-      reason = `${free}backed by our own test.`;
+      reason = `${freeAvailable ? "Free now; " : ""}backed by our own test.`;
     } else {
-      reason = `${free}reported by someone else — worth a test.`;
+      reason = `${freeAvailable ? "Free now; " : ""}reported by someone else — worth a test.`;
     }
+    if (m.trainsOnPrompts !== false) reason += m.trainsOnPrompts === true ? " It may train on our text: public text only." : " Whether it trains on our text is not on record: public text only.";
     return {
       model: clean(m.model),
       maker: clean(m.maker) || "not on record",
@@ -29393,6 +29398,7 @@ export function worthATest(
       switchAllowed: false,
     };
   });
+
   return { status: "ok", picks };
 }
 
@@ -29407,15 +29413,23 @@ export function backupChain(
   if (!Array.isArray(chain) || !Array.isArray(models)) {
     return { status: "could not read", chain: [], issues: [] };
   }
-  if (chain.length === 0) return { status: "none on record", chain: [], issues: [] };
+  if (chain.length === 0) {
+    return { status: "none on record", chain: [], issues: [] };
+  }
+
   const byId = new Map<string, ModelWatchRecord>();
   for (const m of models) {
-    if (m && typeof m === "object" && clean(m.model)) byId.set(clean(m.model).toLowerCase(), m);
+    if (m && typeof m === "object" && clean(m.model)) {
+      byId.set(clean(m.model).toLowerCase(), m);
+    }
   }
+
   const original = chain.map((c) => (typeof c === "string" ? c : ""));
   const issues: Array<{ model: string; reason: string }> = [];
+
   for (const name of original) {
-    const rec = byId.get(clean(name).toLowerCase());
+    const key = clean(name).toLowerCase();
+    const rec = byId.get(key);
     if (!rec) {
       issues.push({ model: name, reason: "missing from model list." });
       continue;
@@ -29433,7 +29447,12 @@ export function backupChain(
       issues.push({ model: rec.model, reason: "training policy not on record." });
     }
   }
-  return { status: issues.length > 0 ? "issues" : "ok", chain: original, issues };
+
+  return {
+    status: issues.length > 0 ? "issues" : "ok",
+    chain: original,
+    issues,
+  };
 }
 
 /**
@@ -29459,7 +29478,12 @@ export function costOf(
   }
   const inputCost = (use.inputTokens / 1_000_000) * model.priceInPerMillion;
   const outputCost = (use.outputTokens / 1_000_000) * model.priceOutPerMillion;
-  return { status: "ok", inputCost, outputCost, totalCost: inputCost + outputCost };
+  return {
+    status: "ok",
+    inputCost,
+    outputCost,
+    totalCost: inputCost + outputCost,
+  };
 }
 HARBOR_EOF
 
