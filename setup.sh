@@ -10466,7 +10466,7 @@ import { dropOne, ensureResends, keep, keepFailed, listSetAside, noticeTick, sen
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet, ROUNDUP_HOUR, roundup } from "./later";
 import { costsOf, qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
 import { watchHook, writeWatchLine, watchWrite } from "./write-gate";
-import { EffectUnknown, KEY_FIX, LOOK_AGAIN, LOOK_FIRST, ensureOutbox, findOwnMarked, hashText, keyRefused, logWrite, markOf, once, outboxLine, outcomeOf, tellOnce, unsettled } from "./outbox";
+import { EffectUnknown, actKey, KEY_FIX, LOOK_AGAIN, LOOK_FIRST, ensureOutbox, findOwnMarked, hashText, keyRefused, logWrite, markOf, once, outboxLine, outcomeOf, tellOnce, unsettled } from "./outbox";
 import { claimLine, forJudging } from "./claims";
 import { cardLine, compact, scan, weekLine } from "./manual-work";
 import { redText, whyRed, type Job, type Why } from "./red";
@@ -14259,7 +14259,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const issue = (await this.gh("GET", `/repos/${repo}/issues/${number}`)) as GhIssue;
       if (issue.state !== "open") { this.saidLast.delete(key); return { status: 409, ok: false, text: "That one is closed. Start something new instead." }; }
       const pull = issue.pull_request ? number : pullFor(number, (await this.gh("GET", `/repos/${repo}/pulls?state=open&per_page=100`)) as { number: number; body?: string | null; head?: { ref?: string } }[]);
-      const c = await this.onceComment(repo, pull ?? number, `say:${repo.toLowerCase()}#${pull ?? number}:${hashText(text.trim())}`, "follow-up", sayComment(text, who, pull !== null), who);
+      const c = await this.onceComment(repo, pull ?? number, actKey(this.ctx.storage.sql, `say:${repo.toLowerCase()}#${pull ?? number}:${hashText(text.trim())}`), "follow-up", sayComment(text, who, pull !== null), who);
       this.liveCache = null;
       return { status: 200, ok: true, text: pull ? `Sent. It goes on with pull request #${pull}.` : "Sent. The builder takes it up as soon as it is free.", ...(c.html_url ? { link: c.html_url } : {}) };
     } catch (err) {
@@ -14352,7 +14352,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const bad = notesProblem(notes, files);
       if (bad) return { status: 400, ok: false, text: bad };
       sent = true;
-      await this.onceComment(repo, pr, `fix:${repo.toLowerCase()}#${pr}:${sha}:${hashText(JSON.stringify(notes) + "\n" + who)}`, "fix comment", fixComment(notes, files, who, sha), who);
+      await this.onceComment(repo, pr, actKey(this.ctx.storage.sql, `fix:${repo.toLowerCase()}#${pr}:${sha}:${hashText(JSON.stringify(notes) + "\n" + who)}`), "fix comment", fixComment(notes, files, who, sha), who);
       this.ctx.storage.sql.exec("INSERT OR REPLACE INTO fixes (repo, pr, sha, at, who, member, n, told, paths) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)", repo.toLowerCase(), pr, sha, Date.now(), who.slice(0, 60), memberId, notes.length, JSON.stringify([...new Set(notes.map((x) => x.path))]));
       this.liveCache = null;
       return { status: 200, ok: true, text: "Sent. The builder works on this same pull request, and Harbor tells you when a new commit is in." };
@@ -17041,11 +17041,12 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     if (prev !== null && next === prev) return; // nothing changed: no empty commit (the main guard would flag it)
     const kept = receipt && prev !== null ? await this.keepReceipt(`${repo}:${path}`, prev, next, receipt) : 0; // runway 194: no receipt, no change
     // The key is the file, the version it replaces and the words that replace it; the look is the content at that path.
+    // The file was just read and isn't `next`, so a confirmed write of these words is over: GitHub itself refuses a stale version.
     const find = async () => {
       try { const f = (await this.gh("GET", `/repos/${repo}/contents/${path}`)) as { content?: string; sha?: string }; return typeof f.content === "string" && fromB64(f.content) === next ? { content: { sha: f.sha } } : null; }
       catch (err) { if (/→ 404\b/.test(String(err))) return null; throw err; }
     };
-    try { await once<{ content?: { sha?: string } }>(this.ctx.storage.sql, { key: `file:${repo.toLowerCase()}:${path}:${sha ?? "new"}:${hashText(next)}`, kind: "file", target: repo }, () => this.gh("PUT", `/repos/${repo}/contents/${path}`, { message, content: b64(next), ...(sha ? { sha } : {}) }) as Promise<{ content?: { sha?: string } }>, find, (r) => r?.content?.sha ?? "file"); }
+    try { await once<{ content?: { sha?: string } }>(this.ctx.storage.sql, { key: actKey(this.ctx.storage.sql, `file:${repo.toLowerCase()}:${path}:${sha ?? "new"}:${hashText(next)}`, 0), kind: "file", target: repo }, () => this.gh("PUT", `/repos/${repo}/contents/${path}`, { message, content: b64(next), ...(sha ? { sha } : {}) }) as Promise<{ content?: { sha?: string } }>, find, (r) => r?.content?.sha ?? "file"); }
     catch (err) { // the receipt goes unless the file may have been written: only a look that finds it, or can't look, keeps it
       if (kept && (!(err instanceof EffectUnknown) || (await find().then((t) => t === null, () => false)))) dropReceipt(this.ctx.storage.sql, kept);
       throw err;
@@ -20393,6 +20394,19 @@ export function outcomeOf(err: unknown): "refused" | "unknown" {
 export const keyRefused = (err: unknown): boolean => / → 403\b/.test(String(err)) && !/rate limit|abuse|secondary/i.test(String(err));
 export const KEY_FIX = "On GitHub: Settings, Developer settings, Fine-grained tokens, open Harbor's token, set Pull requests to Read and write, then Update. No deploy is needed.";
 export class EffectUnknown extends Error { readonly key: string; constructor(message: string, key = "") { super(message); this.key = key; } }
+/** A confirmed act this old is over: the same words again are a new wish, not a second tap. */
+export const SAME_ACT_MS = 10 * 60_000;
+/**
+ * The key for an act a person may want again later ("please fix the conflicts", twice in a week; a file switched on, off and on).
+ * While the last one is open, or was confirmed less than `sameFor` ago, it is that one. After that it gets the next number.
+ */
+export function actKey(sql: OutboxSql, base: string, sameFor = SAME_ACT_MS, now = Date.now()): string {
+  for (let n = 1; ; n++) {
+    const key = n === 1 ? base : `${base}~${n}`;
+    const r = sql.exec("SELECT state, at FROM effects WHERE key = ?", key).toArray()[0];
+    if (!r || String(r.state) !== "confirmed" || now - Number(r.at) < sameFor) return key;
+  }
+}
 /** What the person reads the first time Harbor can't look, and after that. */
 export const LOOK_FIRST = "GitHub did not answer; I will look before I try again.";
 export const LOOK_AGAIN = "Harbor is still waiting for GitHub. Nothing is sent until it can look.";

@@ -31,6 +31,19 @@ export function outcomeOf(err: unknown): "refused" | "unknown" {
 export const keyRefused = (err: unknown): boolean => / → 403\b/.test(String(err)) && !/rate limit|abuse|secondary/i.test(String(err));
 export const KEY_FIX = "On GitHub: Settings, Developer settings, Fine-grained tokens, open Harbor's token, set Pull requests to Read and write, then Update. No deploy is needed.";
 export class EffectUnknown extends Error { readonly key: string; constructor(message: string, key = "") { super(message); this.key = key; } }
+/** A confirmed act this old is over: the same words again are a new wish, not a second tap. */
+export const SAME_ACT_MS = 10 * 60_000;
+/**
+ * The key for an act a person may want again later ("please fix the conflicts", twice in a week; a file switched on, off and on).
+ * While the last one is open, or was confirmed less than `sameFor` ago, it is that one. After that it gets the next number.
+ */
+export function actKey(sql: OutboxSql, base: string, sameFor = SAME_ACT_MS, now = Date.now()): string {
+  for (let n = 1; ; n++) {
+    const key = n === 1 ? base : `${base}~${n}`;
+    const r = sql.exec("SELECT state, at FROM effects WHERE key = ?", key).toArray()[0];
+    if (!r || String(r.state) !== "confirmed" || now - Number(r.at) < sameFor) return key;
+  }
+}
 /** What the person reads the first time Harbor can't look, and after that. */
 export const LOOK_FIRST = "GitHub did not answer; I will look before I try again.";
 export const LOOK_AGAIN = "Harbor is still waiting for GitHub. Nothing is sent until it can look.";

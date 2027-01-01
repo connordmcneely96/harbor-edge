@@ -63,7 +63,7 @@ test("a card is not filed twice when GitHub's list can't be read, and gh() recor
 });
 
 // ── runway 39, part 2: comments, merge and files are made once, in a made-up GitHub ──
-import { LOOK_AGAIN, LOOK_FIRST, findOwnMarked, hashText, markOf, tellOnce } from "../src/outbox.ts";
+import { LOOK_AGAIN, LOOK_FIRST, SAME_ACT_MS, actKey, findOwnMarked, hashText, markOf, tellOnce } from "../src/outbox.ts";
 function world() {
   const db = new DatabaseSync(":memory:"), kv = new Map<string, any>();
   const sql = { exec: (q: string, ...a: unknown[]) => { const st = db.prepare(q); if (/^\s*SELECT/i.test(q)) return { toArray: () => st.all(...(a as never[])) }; st.run(...(a as never[])); return { toArray: () => [] }; } };
@@ -140,5 +140,19 @@ describe("merge and file are made once (39, part 2)", () => {
         assert.ok(marked(w.gh).length <= 1 && w.gh.merges <= 1, `two were made · PROP_SEED=${(seed0 + i) >>> 0}`);
       }
     }
+  });
+});
+
+describe("a wish said twice is two wishes (39, part 2, review)", () => {
+  test("the same words: a second tap is one, and ten minutes later they are new", () => {
+    const s = mem(), put = (k: string, st: string, at: number) => s.exec("INSERT INTO effects (key, kind, target, state, tries, at) VALUES (?, 'k', 't', ?, 1, ?)", k, st, at), t = 1e12;
+    assert.equal(actKey(s, "say:x", SAME_ACT_MS, t), "say:x");
+    put("say:x", "confirmed", t); assert.equal(actKey(s, "say:x", SAME_ACT_MS, t + SAME_ACT_MS - 1), "say:x"); assert.equal(actKey(s, "say:x", SAME_ACT_MS, t + SAME_ACT_MS), "say:x~2");
+    put("say:x~2", "unknown", t); assert.equal(actKey(s, "say:x", SAME_ACT_MS, t + SAME_ACT_MS * 99), "say:x~2", "nobody knows yet: still that one, however old");
+  });
+  test("a file switched on, off, on and off again is written every time", async () => {
+    const w = world(), b = w.fresh();
+    for (const v of ["on!", "off", "on!", "off", "on!"]) await b.putFile("o/r", "switch.txt", () => v, "m");
+    assert.equal(w.gh.puts, 5); assert.equal(w.gh.files.get("/repos/o/r/contents/switch.txt"), "on!");
   });
 });
