@@ -1,14 +1,14 @@
 # pstack: eight skills read before anyone uses them
 
-Runway 287, part 1. Read 1 January 2027 by Claude, every line of the eight. **Nothing is installed, and none of it was run.**
+Runway 287, part 1. Read 1 January 2027 by Claude: the eight main files in full, and the one script. **Nothing is installed, and none of it was run.**
 
 Source: [pstack-claude](https://github.com/michael-denyer/pstack-claude) at `8f21b64b98fdeb0b509e38040bd6159676451b9d` (31 December 2026), folder `plugins/pstack/skills/`. MIT, (c) 2026 Lauren Tan, who wrote pstack, and (c) 2026 Michael Denyer, who moved it to other tools. Keep both names if any of it is brought in.
 
-`scripts/skills-gate.mjs` found nothing in six. In `create-verification-skill` it marked one address, which is an example on the same computer. In `show-me-your-work` it marked the script and a path in the home folder.
+`scripts/skills-gate.mjs` found nothing in six. In `create-verification-skill` it marked the word `curl` in a list of ways to drive an app. No command is run. In `show-me-your-work` it marked the script and a path in the home folder.
 
 | # | Skill | Starts by itself? | Needs other parts? | Verdict |
 |---|---|---|---|---|
-| 1 | create-verification-skill | on request | no | **Keep** |
+| 1 | create-verification-skill | mostly on request | no | **Keep** |
 | 2 | maintain-verification-skill | on request | no | **Keep** |
 | 3 | correct | on request | no | **Keep** |
 | 4 | ketchup | on request | voice only, `bro` | **Keep** |
