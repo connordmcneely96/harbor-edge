@@ -153,13 +153,13 @@ function readRelation(x: unknown): { kind?: RelationKind; answer?: "yes" | "no";
 }
 
 /**
- * How a and b relate, or null when there is none on record. A suggestion is always returned as
+ * How a and b relate, or null when there is none on record. "refused" and "could not read" are their own answers. A suggestion is always returned as
  * "suggested". A person's no refuses it for good; a person's yes keeps it (still marked suggested).
  */
-export function relation(a: RelationRecord | null | undefined, b: RelationRecord | null | undefined): RelationKind | null {
+export function relation(a: RelationRecord | null | undefined, b: RelationRecord | null | undefined): RelationKind | "refused" | "could not read" | null {
   const left = readRelation(a), right = readRelation(b);
-  if (left.bad || right.bad) return null;
-  if (left.answer === "no" || right.answer === "no") return null;
+  if (left.answer === "no" || right.answer === "no") return "refused"; // not null: the caller must not suggest it again
+  if (left.bad || right.bad) return "could not read";
   if (left.answer === "yes") return left.kind ?? right.kind ?? null;
   const kinds = [left.kind, right.kind].filter((k): k is RelationKind => k !== undefined);
   if (kinds.includes("added by a person")) return "added by a person";
@@ -187,7 +187,7 @@ export function sprintState(idea: Pick<Idea, "sprint"> | null | undefined, sprin
   if (typeof id !== "string") return "could not read";
   if (!Array.isArray(sprints)) return "could not read";
   const hits = sprints.filter((s) => s !== null && typeof s === "object" && (s as Partial<Sprint>).id === id);
-  if (!hits.length) return "no sprint";
+  if (!hits.length) return "could not read"; // the idea names a sprint that is not on this list: that is not the same as having none
   if (hits.length > 1) return "could not read";
   const status = (hits[0] as Partial<Sprint>).status;
   if (typeof status !== "string") return "could not read";
