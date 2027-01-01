@@ -36,6 +36,8 @@ export const COULD_NOT_READ = "could not read";
 export const NOTHING_FOUND = "nothing found";
 /** Hand-offs between agents, since a person last spoke, at which a person is asked. */
 export const HANDOFF_ASK_AT = 4;
+/** Only a hand-off this fresh gets a note. Harbor reads old threads again after a restart; on 1 Jan 2027 that put the same note on 60 of them. */
+export const FRESH_MS = 30 * 60_000;
 export const ASK_PREFIX = "🤝 Agents keep passing this on.";
 export const MISSING_PREFIX = "📝 Hand-off brief:";
 export const PERMISSION_NOTE = "_This brief is text. It gives no permission: it approves, merges and deploys nothing._";
@@ -136,6 +138,8 @@ export interface BriefMsg {
   body?: string;
   /** Shown name of the author, if known. */
   name?: string;
+  /** When it was posted, in ms. */
+  at?: number;
 }
 
 export interface Hop { id: string; from: string; to: string; fromName: string; toName: string }
@@ -185,8 +189,11 @@ export interface ThreadNotes {
  * restart in the middle does not say it twice.
  * `stopped`: the loop guard has stopped this thread. Then nothing more is said.
  */
-export function threadNotes(msgs: readonly BriefMsg[], stopped: boolean, names: ReadonlyMap<string, string> | Record<string, string> = {}): ThreadNotes {
+export function threadNotes(msgs: readonly BriefMsg[], stopped: boolean, names: ReadonlyMap<string, string> | Record<string, string> = {}, now?: number): ThreadNotes {
   const list = Array.isArray(msgs) ? msgs : [];
+  // With a time given, a hand-off that is old, or whose time can't be read, gets no note.
+  const fresh = (m: BriefMsg) => now === undefined || (typeof m.at === "number" && now - m.at < FRESH_MS);
+  const handsOn = (m: BriefMsg) => m?.role === "agent" && !!m.authorId && (Array.isArray(m.mentions) ? m.mentions : []).some((x: unknown) => !!x && x !== m.authorId);
   const hops = handoffsSincePerson(list, names);
   const out: ThreadNotes = { count: hops.length, hops, ask: null, missing: null };
   if (stopped) return out;
@@ -194,7 +201,7 @@ export function threadNotes(msgs: readonly BriefMsg[], stopped: boolean, names: 
   let lastPerson = -1;
   list.forEach((m, i) => { if (m && (m.role === "person" || m.role === "unknown")) lastPerson = i; });
   const said = (from: number, prefix: string) => list.slice(from).some((m) => m && m.role === "harbor" && typeof m.body === "string" && m.body.startsWith(prefix));
-  if (hops.length >= HANDOFF_ASK_AT && !said(lastPerson + 1, ASK_PREFIX)) out.ask = askLine(hops);
+  if (hops.length >= HANDOFF_ASK_AT && list.slice(lastPerson + 1).some((m) => handsOn(m) && fresh(m)) && !said(lastPerson + 1, ASK_PREFIX)) out.ask = askLine(hops);
   if (!said(0, MISSING_PREFIX)) {
     const seen = new Set<string>();
     // Only since a person last wrote: an old hand-off a person has answered is never brought up again.
@@ -202,6 +209,7 @@ export function threadNotes(msgs: readonly BriefMsg[], stopped: boolean, names: 
       if (!m || m.role !== "agent" || !m.authorId || seen.has(m.id)) continue;
       seen.add(m.id);
       if (!(Array.isArray(m.mentions) ? m.mentions : []).some((x: unknown) => !!x && x !== m.authorId)) continue;
+      if (!fresh(m)) continue;
       if (typeof m.body !== "string") continue; // unread is not "missing"
       if (extractPatch(m.body)) continue; // finished work coming back, not a task going out
       const r = readBrief(m.body);
