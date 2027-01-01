@@ -11,6 +11,7 @@
 
 import { scrub } from "./attempts";
 import { escalation, type EscalateInput } from "./needs-person";
+import { applyLater, type ReviewQueue } from "./review-queue";
 
 export interface CatchUpPerson { id: string; name?: string; lastMessageAt?: number | null }
 export interface CatchUpEvent { at: number; what: string; routine?: boolean }
@@ -176,4 +177,44 @@ export function plainer(text: string): string {
   }
   if (quote || depth !== 0) return text;
   return changed ? out : text;
+}
+
+/**
+ * Part 2: the answer for one person, from the list Harbor already keeps (src/review-queue.ts). No second list.
+ * "app" = this person's own screen: their own private items count. "team" = a reply in #team: nothing private is named or
+ * counted; when something private waits it says "Open Harbor to see all of it", without a number.
+ * A list that could not be read (or part of it) says so; it is never "nothing waits".
+ */
+export function catchUpText(person: CatchUpPerson, events: CatchUpEvent[] | null, list: ReviewQueue | null, now: number, surface: "app" | "team", later?: unknown): string {
+  const ok = !!list && Array.isArray(list.items) && !(list.status === "could not read" && list.items.length === 0);
+  const unreadable = list && Array.isArray(list.unreadableSources) ? list.unreadableSources : [];
+  const notOnRecord = list && Array.isArray(list.notOnRecord) ? list.notOnRecord : [];
+  // Nothing readable and a source failed: that is "could not read", not "nothing waits".
+  const unreadWhole = !ok || (list!.items.length === 0 && unreadable.length > 0);
+  let waiting: CatchUpWaiting[] | null = null;
+  let privateWaits = false;
+  if (!unreadWhole) {
+    const mine = surface === "app" && later ? applyLater(list!, later, now) : list!;
+    privateWaits = list!.skippedPrivateCount > 0 || mine.items.some((i) => i.private);
+    waiting = mine.items.filter((i) => surface === "app" || !i.private).map((i): CatchUpWaiting => ({
+      changes: i.what, evidence: i.proof, risk: i.risk, choice: i.yesDoes, undo: i.howToUndo, at: i.createdAt,
+      ...(i.deadlineAt != null ? { deadlineAt: i.deadlineAt } : {}),
+      ...(i.private ? { private: true, owner: person.id } : {}),
+    }));
+  }
+  let text = catchUp(person, events, waiting, now);
+  const notes: string[] = [];
+  const names = (l: string[]) => l.map((n) => textOf(n, 60)).filter(Boolean).join(", ");
+  if (unreadable.length && !unreadWhole) notes.push(`Could not read: ${names(unreadable)}. What waits for you may be more than this.`);
+  else if (unreadable.length && unreadWhole) notes.push(`Could not read: ${names(unreadable)}.`);
+  if (notOnRecord.length) notes.push(`Not on record: ${names(notOnRecord)}.`);
+  if (surface === "team" && privateWaits) notes.push("Open Harbor to see all of it.");
+  if (notes.length) text += "\n" + notes.join("\n");
+  return text;
+}
+
+/** What "Say it simpler" answers: the simpler text, or one line saying nothing could be made simpler (never the same text twice). */
+export function simpler(text: string): { text: string; same: boolean } {
+  const out = plainer(text);
+  return out === text ? { text: "I could not make this any simpler.", same: true } : { text: out, same: false };
 }

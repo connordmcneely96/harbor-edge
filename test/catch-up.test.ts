@@ -1,7 +1,9 @@
 // Catch-up for one person (runway 286, part 1).
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { catchUp, plainer, type CatchUpEvent, type CatchUpPerson, type CatchUpWaiting } from "../src/catch-up.ts";
+import { merge, cardItems } from "../src/review-queue.ts";
+import { catchUpCommand } from "../src/agent.ts";
+import { catchUp, catchUpText, plainer, simpler, type CatchUpEvent, type CatchUpPerson, type CatchUpWaiting } from "../src/catch-up.ts";
 
 const H = 3_600_000;
 const NOW = Date.parse("2027-01-01T12:00:00Z");
@@ -175,5 +177,66 @@ describe("plainer", () => {
       "",
     ]) assert.equal(plainer(s), s);
     assert.equal(plainer(null as never), null as never);
+  });
+});
+
+describe("catch-up, part 2: one list, two surfaces", () => {
+  const src = (n: number, priv = 0) => [{ name: "cards", items: [
+    ...Array.from({ length: n }, (_, i) => ({ id: `H-${i}`, kind: "card", what: `Card ${i + 1}`, createdAt: NOW - (n - i) * H })),
+    ...Array.from({ length: priv }, (_, i) => ({ id: `P-${i}`, kind: "card", what: `Secret ${i}`, private: true })),
+  ] }];
+  const list = (n: number, priv = 0, viewer: string | null = "Ada") => merge(src(n, priv), NOW, viewer);
+
+  test("proof: eight waiting show seven and 1 more", () => {
+    const t = catchUpText(me, [], list(8), NOW, "app");
+    assert.match(t, /\(7 of 8\)/);
+    assert.match(t, /… and 1 more\./);
+  });
+  test("proof: another person's private item is nowhere, not even in the count", () => {
+    const t = catchUpText(me, [], list(2, 3), NOW, "app");
+    assert.doesNotMatch(t, /Secret/);
+    assert.match(t, /\(2 of 2\)/);
+  });
+  test("team reply names nothing private and gives no number", () => {
+    const t = catchUpText(me, [], list(2, 3, null), NOW, "team");
+    assert.doesNotMatch(t, /Secret|\b3\b/);
+    assert.match(t, /Open Harbor to see all of it\./);
+    assert.doesNotMatch(catchUpText(me, [], list(2, 0, null), NOW, "team"), /Open Harbor/);
+  });
+  test("a source that could not be read is said, never 'nothing waits'", () => {
+    const bad = merge([{ name: "pull requests", status: "could not read", error: "GitHub unreadable" }], NOW, "Ada");
+    const t = catchUpText(me, [], bad, NOW, "app");
+    assert.match(t, /Could not read: pull requests/);
+    assert.doesNotMatch(t, /Nothing waits/);
+    const part = merge([...src(1), { name: "pull requests", status: "could not read", error: "x" }], NOW, "Ada");
+    assert.match(catchUpText(me, [], part, NOW, "app"), /Could not read: pull requests\. What waits for you may be more/);
+    assert.match(catchUpText(me, [], null, NOW, "app"), /could not read what waits/);
+    assert.match(catchUpText(me, null, list(1), NOW, "app"), /could not read what changed/);
+  });
+  test("not on record and nothing found stay different answers", () => {
+    const nor = merge([{ name: "held messages", status: "not on record" }, ...src(1)], NOW, "Ada");
+    assert.match(catchUpText(me, [], nor, NOW, "app"), /Not on record: held messages/);
+    assert.match(catchUpText(me, [], merge([{ name: "cards", status: "nothing found" }], NOW, "Ada"), NOW, "app"), /Nothing waits for you/);
+  });
+  test("what a person put off stays out of their own answer", () => {
+    const t = catchUpText(me, [], list(2), NOW, "app", { "H-0": NOW + H });
+    assert.doesNotMatch(t, /Card 1\b/);
+    assert.match(t, /Card 2/);
+  });
+  test("odd names and empty input do not throw", () => {
+    assert.doesNotThrow(() => catchUpText({ id: "", name: "\u202e<b>" } as CatchUpPerson, [], list(1), NOW, "team"));
+    assert.ok(catchUpText(me, [], merge([], NOW, "Ada"), NOW, "app").length > 0);
+  });
+  test("say it simpler: a change shows once, no change says so", () => {
+    const a = simpler("Done; merged the fix; deploy waits.");
+    assert.equal(a.same, false);
+    assert.notEqual(a.text, "Done; merged the fix; deploy waits.");
+    const b = simpler("Nothing changed.");
+    assert.equal(b.same, true);
+    assert.match(b.text, /could not make this any simpler/i);
+  });
+  test("the command is the whole message", () => {
+    assert.equal(catchUpCommand("@LLD Agent catch me up", "LLD Agent"), true);
+    assert.equal(catchUpCommand("@LLD Agent catch me up and deploy", "LLD Agent"), false);
   });
 });

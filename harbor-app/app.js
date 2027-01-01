@@ -573,6 +573,29 @@ function signedOut() {
   document.body.classList.add("signed-out");
 }
 
+/** Catch me up (runway 286, part 2): your own answer, on your own screen. Reading marks nothing as read. */
+export async function catchUpAsk(go, out, text, plain) {
+  const show = (t, more) => { text.textContent = t; out.hidden = false; plain.hidden = !more; };
+  go.disabled = true;
+  try {
+    const res = await fetch(`${CFG.api}/api/v1/catchup`, { credentials: "include", headers: { accept: "application/json" } });
+    const d = res.ok ? await res.json() : null;
+    show(typeof d?.text === "string" ? d.text : "Harbor could not read it. That is not the same as nothing changed.", typeof d?.text === "string");
+  } catch { show("Harbor could not be reached. That is not the same as nothing changed.", false); }
+  go.disabled = false;
+}
+export async function catchUpSimpler(out, text, plain) {
+  plain.disabled = true;
+  try {
+    const res = await fetch(`${CFG.api}/api/v1/catchup`, { method: "POST", credentials: "include", headers: { "content-type": "application/json", accept: "application/json" }, body: JSON.stringify({ text: text.textContent }) });
+    const d = res.ok ? await res.json() : null;
+    if (typeof d?.text !== "string") text.dataset.note = "Could not make it simpler.";
+    else if (d.same) plain.textContent = d.text; // nothing could be made simpler: say so; the text stays once
+    else { text.textContent = d.text; plain.hidden = true; }
+  } catch { plain.textContent = "Could not make it simpler. Try again."; }
+  plain.disabled = false;
+}
+
 async function load() {
   if (!CFG.api) { set("asof", "Harbor app isn't configured (config.js)."); return; }
   try {
@@ -600,6 +623,8 @@ if (typeof document !== "undefined" && document.getElementById("app")) {
   if (CFG.org) $("classic").href = `/${CFG.org}`;
   scene = createScene($("sea"), { still: matchMedia("(prefers-reduced-motion: reduce)").matches });
   $("hero-go").addEventListener("click", (e) => { const to = e.currentTarget.dataset.to; if (to.startsWith("#/")) location.hash = to; else if (to !== "decide" || !deck?.open(awake(bridge)?.decide)) $(to).scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" }); });
+  $("catchup-go")?.addEventListener("click", () => { $("catchup-plain").textContent = "Say it simpler"; catchUpAsk($("catchup-go"), $("catchup-out"), $("catchup-text"), $("catchup-plain")); });
+  $("catchup-plain")?.addEventListener("click", () => catchUpSimpler($("catchup-out"), $("catchup-text"), $("catchup-plain")));
   $("decide-more").addEventListener("click", () => { allDecide = !allDecide; if (bridge) render(bridge, shown); });
   tick(); setInterval(tick, 15_000);
   try { tuckRailOnPhone(innerWidth, localStorage); } catch { /* storage off: the rail just starts docked */ }

@@ -692,6 +692,7 @@ const worker = {
     if (url.pathname === LATER_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return laterRoute(request, env, url);
     }
+    if (url.pathname === CATCHUP_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) return catchUpRoute(request, env, url);
     if (url.pathname === IDEA_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) return ideaRoute(request, env, url);
     if (url.pathname === BUTTONS_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return buttonsRoute(request, env, url);
@@ -1014,6 +1015,22 @@ async function ideaRoute(request: Request, env: Env, url: URL): Promise<Response
   if (typeof text !== "string" || !text.trim() || typeof repo !== "string") return p.say(400, { error: "send {text, repo}. A text is at most 5,000 letters." });
   const r = await (async () => (await intakeOf(env).saveIdea(text, repo, p.member.displayName ?? "someone")) as { status: number; ok: boolean; text: string; link?: string })().catch(() => null);
   return r ? p.say(r.status, r) : p.say(502, { error: "Harbor couldn't save that. Your text is still here." });
+}
+
+const CATCHUP_PATH = "/api/v1/catchup";
+/** GET: catch me up, for the signed-in person only. POST {text}: the same words, simpler. Neither marks anything read. */
+async function catchUpRoute(request: Request, env: Env, url: URL): Promise<Response> {
+  if (request.method === "POST" || (request.method === "OPTIONS" && request.headers.get("Access-Control-Request-Method") === "POST")) {
+    const p = await personPost(request, env, url);
+    if (p instanceof Response) return p;
+    const text = p.body?.text;
+    if (typeof text !== "string" || !text.trim() || text.length > 6000) return p.say(400, { error: "send {text}" });
+    return p.say(200, intakeOf(env).simplerText(text));
+  }
+  const p = await personGet(request, env, url);
+  if (p instanceof Response) return p;
+  const text = await (async () => (await intakeOf(env).catchMeUp({ id: p.member.id ?? "", name: p.member.displayName ?? "someone", agent: false }, "app")) as string)().catch(() => null);
+  return text === null ? p.say(502, { error: "Harbor couldn't read it. That is not the same as nothing changed." }) : p.say(200, { text });
 }
 
 const LATER_PATH = "/api/v1/decide/later";
@@ -2655,6 +2672,7 @@ cat > src/catch-up.ts <<'HARBOR_EOF'
 
 import { scrub } from "./attempts";
 import { escalation, type EscalateInput } from "./needs-person";
+import { applyLater, type ReviewQueue } from "./review-queue";
 
 export interface CatchUpPerson { id: string; name?: string; lastMessageAt?: number | null }
 export interface CatchUpEvent { at: number; what: string; routine?: boolean }
@@ -2820,6 +2838,46 @@ export function plainer(text: string): string {
   }
   if (quote || depth !== 0) return text;
   return changed ? out : text;
+}
+
+/**
+ * Part 2: the answer for one person, from the list Harbor already keeps (src/review-queue.ts). No second list.
+ * "app" = this person's own screen: their own private items count. "team" = a reply in #team: nothing private is named or
+ * counted; when something private waits it says "Open Harbor to see all of it", without a number.
+ * A list that could not be read (or part of it) says so; it is never "nothing waits".
+ */
+export function catchUpText(person: CatchUpPerson, events: CatchUpEvent[] | null, list: ReviewQueue | null, now: number, surface: "app" | "team", later?: unknown): string {
+  const ok = !!list && Array.isArray(list.items) && !(list.status === "could not read" && list.items.length === 0);
+  const unreadable = list && Array.isArray(list.unreadableSources) ? list.unreadableSources : [];
+  const notOnRecord = list && Array.isArray(list.notOnRecord) ? list.notOnRecord : [];
+  // Nothing readable and a source failed: that is "could not read", not "nothing waits".
+  const unreadWhole = !ok || (list!.items.length === 0 && unreadable.length > 0);
+  let waiting: CatchUpWaiting[] | null = null;
+  let privateWaits = false;
+  if (!unreadWhole) {
+    const mine = surface === "app" && later ? applyLater(list!, later, now) : list!;
+    privateWaits = list!.skippedPrivateCount > 0 || mine.items.some((i) => i.private);
+    waiting = mine.items.filter((i) => surface === "app" || !i.private).map((i): CatchUpWaiting => ({
+      changes: i.what, evidence: i.proof, risk: i.risk, choice: i.yesDoes, undo: i.howToUndo, at: i.createdAt,
+      ...(i.deadlineAt != null ? { deadlineAt: i.deadlineAt } : {}),
+      ...(i.private ? { private: true, owner: person.id } : {}),
+    }));
+  }
+  let text = catchUp(person, events, waiting, now);
+  const notes: string[] = [];
+  const names = (l: string[]) => l.map((n) => textOf(n, 60)).filter(Boolean).join(", ");
+  if (unreadable.length && !unreadWhole) notes.push(`Could not read: ${names(unreadable)}. What waits for you may be more than this.`);
+  else if (unreadable.length && unreadWhole) notes.push(`Could not read: ${names(unreadable)}.`);
+  if (notOnRecord.length) notes.push(`Not on record: ${names(notOnRecord)}.`);
+  if (surface === "team" && privateWaits) notes.push("Open Harbor to see all of it.");
+  if (notes.length) text += "\n" + notes.join("\n");
+  return text;
+}
+
+/** What "Say it simpler" answers: the simpler text, or one line saying nothing could be made simpler (never the same text twice). */
+export function simpler(text: string): { text: string; same: boolean } {
+  const out = plainer(text);
+  return out === text ? { text: "I could not make this any simpler.", same: true } : { text: out, same: false };
 }
 HARBOR_EOF
 
@@ -7638,6 +7696,11 @@ export function listCommand(body: string, selfName = ""): boolean {
   return /^my (?:waiting )?list[.!?]?$/i.test(withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "));
 }
 
+/** "@LLD Agent catch me up" (runway 286, part 2): what changed and what waits. The answer is for the asker; it only reads. */
+export function catchUpCommand(body: string, selfName = ""): boolean {
+  return /^catch me up[.!?]?$/i.test(withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "));
+}
+
 /** "@LLD Agent may I <action> on <target>: <why>" (runway 21, part 2): an agent asks before it does something big. */
 export function askCommand(body: string, selfName = ""): { action: string; target: string; why: string } | null {
   const m = /^(?:may|can) i (.{1,80}?) on (.{1,600}?)\s*:\s*(.*)$/is.exec(withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "));
@@ -8139,6 +8202,7 @@ export class AgentBrain extends DurableObject<Env> {
       const cc = complaintsCommand(inv.trigger.body, selfName);
       if (cc) { await this.loadNames(); return void (await say(await intake.complaintsCommand(cc, { person: !this.agents.has(inv.trigger.authorId) && this.mayResume(inv.trigger.authorId, this.names.get(inv.trigger.authorId) ?? "someone") }, spaceId).catch(() => "Could not read the complaints. That is not the same as nothing found."))); }
       if (listCommand(inv.trigger.body, selfName)) { await this.loadNames(); return void (await say(await intake.myList({ id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "someone", agent: this.agents.has(inv.trigger.authorId) }).catch(() => "Could not read the list. That is not the same as nothing waiting."))); }
+      if (catchUpCommand(inv.trigger.body, selfName)) { await this.loadNames(); return void (await say(await intake.catchMeUp({ id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "someone", agent: this.agents.has(inv.trigger.authorId) }, "team").catch(() => "Could not read. That is not the same as nothing changed."))); }
       const ak = askCommand(inv.trigger.body, selfName); // runway 21, part 2
       if (ak) { await this.loadNames(); return void (await say(await intake.bigAsk({ id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "", agent: this.agents.has(inv.trigger.authorId) }, ak, spaceId, threadRootId).catch(() => "Could not record that request. That is not the same as a no. Ask again later."))); }
       if (waitingCommand(inv.trigger.body, selfName)) return void (await say((await intake.waitingNow()).text));
@@ -10637,6 +10701,7 @@ import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId,
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 import { engineOf, extractPatch, refusePatch } from "./patch";
 import { PLANTED_LINE, plantedLine, plantedOrders } from "./planted";
+import { catchUpText, simpler, type CatchUpEvent } from "./catch-up";
 import { askItems, bridgeView, cardItems, collect, holdItems, merge as mergeQueue, myListText, pullItems, questionItems, signInItems, type QueueSource } from "./review-queue";
 import { HOLD_BUTTONS, decideByVote, gateOutside, getHold, listHolds, heldNotice, holdStatusLine, noAdmins } from "./hold";
 import { heldLineToday, heldMailLine, mailRef, markRead as markMailRead, pendingCards, processMail, rulesFrom as mailRules, type Mail } from "./mail-gate";
@@ -17772,6 +17837,36 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       return myListText(await this.reviewSources(), Date.now(), { name: asker.name, kind: asker.agent ? "agent" : "person", later });
     } catch { return "Could not read the list. That is not the same as nothing waiting."; }
   }
+  /** Runway 286, part 2: what changed (last week, public only) for `catchUpText`. null = could not read. Private work is left out here, before the call. */
+  private catchEvents(now: number): CatchUpEvent[] | null {
+    try {
+      const sql = this.ctx.storage.sql, since = now - 7 * 86_400_000, out: CatchUpEvent[] = [];
+      const pub = "(item_id IS NULL OR item_id NOT IN (SELECT id FROM items WHERE origin_space IS NOT NULL))";
+      for (const r of sql.exec(`SELECT repo, pr, state, checks, updated_at FROM pulls WHERE updated_at > ? AND ${pub}`, since).toArray()) {
+        const at = Number(r.updated_at), n = Number(r.pr), repo = String(r.repo).split("/").pop() ?? "";
+        if (r.state === "merged") out.push({ at, what: `Pull request #${n} merged in ${repo}` });
+        else if (r.state === "open" && /^(success|passed|green)$/i.test(String(r.checks ?? ""))) out.push({ at, what: "green check", routine: true });
+        else if (r.state === "open" && /^(failure|failed|red)$/i.test(String(r.checks ?? ""))) out.push({ at, what: `Checks failed on pull request #${n} in ${repo}` });
+      }
+      for (const r of sql.exec("SELECT title, card, created_at FROM items WHERE created_at > ? AND origin_space IS NULL AND status IN ('posted','spec')", since).toArray()) {
+        const t = (JSON.parse(String(r.card ?? "{}")) as { proposal_title?: string } | null)?.proposal_title || String(r.title ?? "");
+        out.push({ at: Number(r.created_at), what: `New card: ${t || "(untitled)"}` });
+      }
+      return out;
+    } catch { return null; }
+  }
+  /** `@LLD Agent catch me up` and the Bridge button. Asking marks nothing as read and changes nothing. Never throws. */
+  async catchMeUp(asker: { id: string; name: string; agent: boolean }, surface: "app" | "team"): Promise<string> {
+    try {
+      const now = Date.now(), own = surface === "app" && !asker.agent;
+      const list = mergeQueue(await this.reviewSources(), now, own ? asker.name : null);
+      const later = own ? (await this.laterOf(asker.id).catch(() => null))?.later : undefined;
+      // Harbor keeps no "last message" per person: not on record, so the answer says so and shows 24 hours.
+      return catchUpText({ id: asker.id, name: asker.name, lastMessageAt: null }, this.catchEvents(now), list, now, own ? "app" : "team", later);
+    } catch { return "Could not read. That is not the same as nothing changed."; }
+  }
+  /** "Say it simpler" under a catch-up answer: fixed rules only. */
+  simplerText(text: string): { text: string; same: boolean } { return simpler(text); }
   /** Runway 182 (watching only): note the model a cheaper rule would have picked. Never awaited, never throws; the call goes on as it was. */
   private watchModel(r: ReturnType<typeof route>, text: string, usd: number | null, priv: boolean): void {
     try { const u = this.spendReport()[r.agent]; noteWatch(this.ctx.storage.sql, { now: Date.now(), week: isoWeek(), task: r.task, agent: r.agent, text, used: r.model, data: r.data, priv, usd, spentUsd: u?.usd, capUsd: u?.cap, highRisk: r.task === "spec.write" || r.task === "sprint.plan" }); } catch { /* watching only */ }

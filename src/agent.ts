@@ -148,6 +148,11 @@ export function listCommand(body: string, selfName = ""): boolean {
   return /^my (?:waiting )?list[.!?]?$/i.test(withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "));
 }
 
+/** "@LLD Agent catch me up" (runway 286, part 2): what changed and what waits. The answer is for the asker; it only reads. */
+export function catchUpCommand(body: string, selfName = ""): boolean {
+  return /^catch me up[.!?]?$/i.test(withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "));
+}
+
 /** "@LLD Agent may I <action> on <target>: <why>" (runway 21, part 2): an agent asks before it does something big. */
 export function askCommand(body: string, selfName = ""): { action: string; target: string; why: string } | null {
   const m = /^(?:may|can) i (.{1,80}?) on (.{1,600}?)\s*:\s*(.*)$/is.exec(withoutSelf(body, selfName).replace(/`/g, " ").trim().replace(/\s+/g, " "));
@@ -649,6 +654,7 @@ export class AgentBrain extends DurableObject<Env> {
       const cc = complaintsCommand(inv.trigger.body, selfName);
       if (cc) { await this.loadNames(); return void (await say(await intake.complaintsCommand(cc, { person: !this.agents.has(inv.trigger.authorId) && this.mayResume(inv.trigger.authorId, this.names.get(inv.trigger.authorId) ?? "someone") }, spaceId).catch(() => "Could not read the complaints. That is not the same as nothing found."))); }
       if (listCommand(inv.trigger.body, selfName)) { await this.loadNames(); return void (await say(await intake.myList({ id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "someone", agent: this.agents.has(inv.trigger.authorId) }).catch(() => "Could not read the list. That is not the same as nothing waiting."))); }
+      if (catchUpCommand(inv.trigger.body, selfName)) { await this.loadNames(); return void (await say(await intake.catchMeUp({ id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "someone", agent: this.agents.has(inv.trigger.authorId) }, "team").catch(() => "Could not read. That is not the same as nothing changed."))); }
       const ak = askCommand(inv.trigger.body, selfName); // runway 21, part 2
       if (ak) { await this.loadNames(); return void (await say(await intake.bigAsk({ id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "", agent: this.agents.has(inv.trigger.authorId) }, ak, spaceId, threadRootId).catch(() => "Could not record that request. That is not the same as a no. Ask again later."))); }
       if (waitingCommand(inv.trigger.body, selfName)) return void (await say((await intake.waitingNow()).text));
