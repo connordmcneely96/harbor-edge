@@ -1,7 +1,7 @@
 // Runway 311: ideas, messages and votes written with no signal are sent once, in order, when it returns.
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { put, next, settle, edit, remove, summary, save, read, type Item, type NewItem } from "../src/phone-outbox.ts";
+import { LOST_MS, put, next, settle, edit, remove, summary, save, read, type Item, type NewItem } from "../src/phone-outbox.ts";
 
 const t0 = 1_700_000_000_000;
 const idea = (key: string, thread: string, text: string): NewItem => ({ key, kind: "idea", thread, text });
@@ -158,10 +158,8 @@ describe("settle, edit and remove", () => {
     put(list, idea("b", "t", "one"), t0 + 3);
     next(list, t0 + 3);
     settle(list, "b", { outcome: "no answer" }, t0 + 4);
-    assert.equal(edit(list, "b", { text: "two words" }, t0 + 5).ok, true);
-    assert.equal(list[0]!.key, "b");
-    assert.equal(list[0]!.text, "two words");
-    assert.equal(list[0]!.state, "waiting");
+    assert.equal(edit(list, "b", { text: "two words" }, t0 + 5).ok, false, "it may have arrived: the same key with new words would be taken for a repeat");
+    assert.equal(list[0]!.text, "one");
     assert.equal(remove(list, "b").ok, true);
     assert.equal(list.length, 0);
   });
@@ -247,5 +245,25 @@ describe("summary, save and read", () => {
     const again = next(back, t0 + 2 + 5_000) as { item: Item };
     assert.equal(again.item.key, "a");
     assert.equal(again.item.kind, "idea");
+  });
+});
+
+describe("added in review", () => {
+  const T = 1_800_000_000_000;
+  const msg = (key: string, thread = "t") => ({ key, kind: "message" as const, thread, text: key });
+  test("a refused message waits for the person; what came after it goes on", () => {
+    const list: Item[] = []; put(list, msg("a"), T); put(list, msg("b"), T + 1);
+    next(list, T + 2); settle(list, "a", { outcome: "refused", reason: "too long" }, T + 3);
+    const n = next(list, T + 4); assert.equal(n.ok && n.item?.key, "b");
+  });
+  test("words that may already be sent can't be changed under the same key", () => {
+    const list: Item[] = []; put(list, msg("a"), T); next(list, T); settle(list, "a", { outcome: "no answer" }, T);
+    const e = edit(list, "a", { text: "other" }, T + 1); assert.equal(e.ok, false); if (!e.ok) assert.match(e.error, /may already have been sent/);
+    assert.equal(list[0]!.text, "a"); assert.equal(remove(list, "a").ok, true);
+  });
+  test("a send nobody heard back from frees its thread after two minutes, with the same key", () => {
+    const list: Item[] = []; put(list, msg("a"), T); next(list, T);
+    const early = next(list, T + LOST_MS - 1); assert.equal(early.ok && early.item, null);
+    next(list, T + LOST_MS); const again = next(list, T + LOST_MS + 5_000); assert.equal(again.ok && again.item?.key, "a");
   });
 });

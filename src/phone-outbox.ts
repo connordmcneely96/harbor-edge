@@ -59,6 +59,9 @@ const UNREADABLE = "Could not read the list.";
 const NOT_ON_RECORD = "That item is not on record.";
 const BAD_TIME = "The time is not a usable number.";
 const SENDING = "It is being sent. Wait for the answer before changing it.";
+const MAYBE_SENT = "It may already have been sent. Wait for the answer, or remove it and write a new one.";
+/** A send with no word for this long is a lost answer: the thread may not wait for it forever. */
+export const LOST_MS = 2 * 60_000;
 const RETRY_MS = [5_000, 30_000, 300_000, 1_800_000] as const;
 const CHANGED_CARD = "This card changed. Look again";
 const KINDS = new Set(["idea", "message", "vote"]);
@@ -126,7 +129,10 @@ export function next(list: Item[], now: number): NextResult {
   if (!timeOk(now)) return { ok: false, error: BAD_TIME };
   const busy = new Set<string>();
   const head = new Map<string, Item>();
-  for (const it of list) {
+  for (const [i, raw] of list.entries()) {
+    let it = raw;
+    if (it.state === "sending" && Math.abs(now - it.sendingAt!) >= LOST_MS) { it = noAnswer(it, now); list[i] = it; }
+    if (it.state === "refused") continue; // it waits for the person; what was written after it goes on
     if (it.state === "sending") busy.add(it.thread);
     const old = head.get(it.thread);
     if (!old || it.at < old.at) head.set(it.thread, it);
@@ -146,6 +152,13 @@ export function next(list: Item[], now: number): NextResult {
   return { ok: true, item: snapshot(sending) };
 }
 
+/** The same item and the same key, to be tried again later. */
+function noAnswer(it: Item, now: number): Item {
+  const failures = it.failures + 1;
+  const kept: Item = { ...it, state: "no_answer", failures, dueAt: now + waitFor(failures) };
+  delete kept.sendingAt; delete kept.reason;
+  return kept;
+}
 function find(list: Item[], key: string): number { return list.findIndex((x) => x.key === key); }
 
 /** Take an answer for an item. sent removes it; refused and a changed card wait for the person; no answer keeps the key. */
@@ -159,9 +172,7 @@ export function settle(list: Item[], key: string, answer: Answer, now: number): 
   const it = list[i]!;
   if (a.outcome === "sent") { list.splice(i, 1); return { ok: true, outcome: "sent" }; }
   if (a.outcome === "no answer") {
-    const failures = it.failures + 1;
-    const kept: Item = { ...it, state: "no_answer", failures, dueAt: now + waitFor(failures) };
-    delete kept.sendingAt; delete kept.reason;
+    const kept = noAnswer(it, now);
     list[i] = kept;
     return { ok: true, outcome: "no answer", item: snapshot(kept) };
   }
@@ -182,7 +193,7 @@ export function settle(list: Item[], key: string, answer: Answer, now: number): 
   return { ok: false, error: "That answer cannot be read." };
 }
 
-/** Change an item while it is not being sent. A refused item gets a new key; any other keeps its key. */
+/** Change an item that was not sent yet, or was refused. A refused item gets a new key. */
 export function edit(list: Item[], key: string, changes: EditChanges, now: number): EditResult {
   if (!validList(list)) return { ok: false, error: UNREADABLE };
   if (!timeOk(now)) return { ok: false, error: BAD_TIME };
@@ -190,6 +201,8 @@ export function edit(list: Item[], key: string, changes: EditChanges, now: numbe
   if (i < 0) return { ok: false, error: NOT_ON_RECORD };
   const it = list[i]!;
   if (it.state === "sending") return { ok: false, error: SENDING };
+  // The server may hold the first words under this key and would take the new ones for a repeat.
+  if (it.state === "no_answer") return { ok: false, error: MAYBE_SENT };
   const raw: unknown = changes;
   if (!isObj(raw)) return { ok: false, error: "There is nothing to change." };
   const allowed = new Set(it.kind === "vote" ? ["thread", "card", "cardVersion"] : ["thread", "text"]);
@@ -247,12 +260,6 @@ export function read(text: unknown, now: number): ReadResult {
   let parsed: unknown;
   try { parsed = JSON.parse(text); } catch { return { ok: false, error: UNREADABLE }; }
   if (!validList(parsed)) return { ok: false, error: UNREADABLE };
-  const list = parsed.map((it) => {
-    if (it.state !== "sending") return { ...it };
-    const failures = it.failures + 1;
-    const kept: Item = { ...it, state: "no_answer", failures, dueAt: now + waitFor(failures) };
-    delete kept.sendingAt;
-    return kept;
-  });
+  const list = parsed.map((it) => (it.state === "sending" ? noAnswer(it, now) : { ...it }));
   return { ok: true, list };
 }
