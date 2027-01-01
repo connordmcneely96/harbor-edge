@@ -36,7 +36,7 @@ Each bot that is on costs usage, so a lane opens only when work waits for it and
 | 1 | Engineer Supervisor | on, sole owner of `engine:grok` issues |
 | 2 | QA Check Scriptor: tests a patch the Engineer Supervisor built | next |
 | 3 | Atlas Librarian: answers from the saved links | after 2 |
-| 4 | Scout | when the daily intake misses sources |
+| 4 | Scout | as the Link Reader: see `docs/batch-rules.md`, which sets the order for batches |
 | Off | Loop Watcher | Harbor's night watch does this with plain code, at no cost |
 | Off | Harbor Builder | overlaps the Engineer Supervisor |
 | Off | Every other bot | until Connor names a use |
