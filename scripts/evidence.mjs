@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// One page of evidence for a pull request (runway 143, 179, 190 and 281, part 2)
-//   node scripts/evidence.mjs --base <commit> [--head HEAD] [--title "Fix the clock"] [--body body.md] [--out page.md] [--minutes 5]
+// One page of evidence for a pull request (runway 143, 179, 190 and 281, part 2; scripts/evidence-more.mjs adds 167, 186, 44, 203 and 88)
+//   node scripts/evidence.mjs --base <commit> [--head HEAD] [--title "Fix the clock"] [--body body.md] [--issue issue.md] [--out page.md] [--minutes 5]
 // It joins four checks that were built apart: steps a person can follow, a test made weaker, a fix whose test fails on
 // the old code, and small faults planted in the changed lines. It says what to look at. It blocks nothing and approves nothing.
 // It runs the tests of this change, so use it only where those tests run anyway. No model and no network of its own.
@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { check as brokenFirst, runOne as runCommand } from "./broken-first.mjs";
+import { moreParts, readIssue } from "./evidence-more.mjs";
 import { compare, fromGit, page as graderPage } from "./grader-lock.mjs";
 import { faults, runOne } from "./planted-faults.mjs";
 import { evaluateBody } from "./qa-steps.mjs";
@@ -83,7 +84,7 @@ export async function plant({ cwd = ".", base, head = "HEAD", until = Infinity, 
   finally { try { git(root, "worktree", "remove", "--force", copy); } catch { /* removed below */ } rmSync(home, { recursive: true, force: true }); try { git(root, "worktree", "prune"); } catch { /* nothing left */ } }
 }
 
-/** The page. r: { qa, grader, fix, planted }. A part that wasn't run says why; it is never shown as fine. */
+/** The page. r: { qa, grader, fix, planted, more }. A part that wasn't run says why; it is never shown as fine. */
 export function pageOf(r) {
   const out = [], look = [], cant = [];
   const { judgment, phone, commands } = r.qa;
@@ -106,13 +107,14 @@ export function pageOf(r) {
   if (missed.length) pl.push("Not caught:\n\n" + missed.slice(0, 8).map((x) => `- ${plain(x.fault.file)}:${x.fault.line} \`${plain(x.fault.before).slice(0, 60)}\` became \`${plain(x.fault.after).slice(0, 60) || "nothing"}\``).join("\n") + (missed.length > 8 ? `\n- and ${missed.length - 8} more` : ""));
   const short = r.planted.files.filter((f) => f.results.length < f.planned); if (short.length) pl.push(`The time was up in: ${short.map((f) => plain(f.path)).join(", ")}.`);
   if (r.planted.left.length) pl.push("Not tried: " + r.planted.left.slice(0, 8).map((x) => `${plain(x.path)} (${plain(x.why)})`).join(", ") + (r.planted.left.length > 8 ? `, and ${r.planted.left.length - 8} more` : "") + ".");
+  const more = r.more ?? []; for (const m of more) { look.push(...m.look); cant.push(...m.cant); }
   const head = look.length ? `**A person should look at: ${look.join(", ")}.**` : cant.length ? "**Nothing found in the parts that ran.**" : "**Nothing found.** That is not an approval.";
-  const text = ["# Evidence", head + (cant.length ? ` Could not be checked: ${cant.join(", ")}.` : ""), "## Steps to check it", steps, "## Was a test made weaker?", graderPage(r.grader).trim(), "## Does the fix's test fail without the fix?", fix, "## Do the tests notice a fault?", pl.join("\n\n"), "_These checks help a person decide. They block nothing._"].join("\n\n") + "\n";
+  const text = ["# Evidence", head + (cant.length ? ` Could not be checked: ${cant.join(", ")}.` : ""), "## Steps to check it", steps, "## Was a test made weaker?", graderPage(r.grader).trim(), "## Does the fix's test fail without the fix?", fix, "## Do the tests notice a fault?", pl.join("\n\n"), ...more.flatMap((m) => [`## ${m.title}`, m.text]), "_These checks help a person decide. They block nothing._"].join("\n\n") + "\n";
   return { text, exit: cant.length ? EXIT.cant : look.length ? EXIT.look : EXIT.none };
 }
 
 export async function main(argv, log = console, cwd = ".") {
-  const o = { head: "HEAD", minutes: "5" }, known = ["base", "head", "title", "body", "out", "minutes"];
+  const o = { head: "HEAD", minutes: "5" }, known = ["base", "head", "title", "body", "issue", "out", "minutes"];
   for (let i = 0; i < argv.length; i += 2) { const k = argv[i].replace(/^--/, ""); if (!known.includes(k) || argv[i + 1] === undefined) { log.error(`Don't know ${argv[i]}, or it has no value.`); return EXIT.cant; } o[k] = argv[i + 1]; }
   const min = Number(o.minutes); if (!o.base || !Number.isFinite(min) || min <= 0) { log.error("Give --base <commit>, and --minutes above zero."); return EXIT.cant; }
   const g = fromGit(o.base, o.head, cwd); if (g.error) { log.error(`Could not compare: ${g.error}.`); return EXIT.cant; }
@@ -121,6 +123,7 @@ export async function main(argv, log = console, cwd = ".") {
     qa: evaluateBody(body, { scripts }), grader: compare(g.files),
     fix: isFix(o.title) ? await brokenFirst({ cwd, base: o.base, head: o.head, test: `${NODE.join(" ")} {files}`, deps: existsSync(join(cwd, "node_modules")) ? "node_modules" : undefined, timeoutMs: 90_000 }) : null,
     planted: await plant({ cwd, base: o.base, head: o.head, until: Date.now() + min * 60_000 }),
+    more: moreParts({ cwd, base: o.base, head: o.head, issue: readIssue(o.issue), body }),
   });
   if (o.out) writeFileSync(o.out, r.text); else log.log(r.text);
   return r.exit;
