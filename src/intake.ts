@@ -144,8 +144,9 @@ import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
 import { silenceLine, silenceWatch } from "./silence";
 import { tideReport, type Fact, type TideReport } from "./tide";
 import { readTeam, recordLine, recordNight, type RecordIO } from "./room-record";
+import { examplesAnswer, exampleStore, keepExample, type KeepInput } from "./build-example";
 import { ensureHealth, KEEP_MS as HEALTH_KEEP_MS, lookDue, ROLLBACK_PATH, ROWS_MAX, verdict, type Hit } from "./health";
-import { logFor, noteOf, readRunShapes, recordPullFiles, recordRun } from "./work-log";
+import { logFor, noteOf, readRunShapes, recordPullFiles, recordRoutineRun, recordRun, type Routine } from "./work-log";
 import { candidatesText, findCandidates } from "./script-candidates";
 import { pullReceiptText, receiptDue } from "./receipt";
 import { crewOf, heldBy, newestRuns, pullFor, runOf, sayComment, sayProblem, type GhComment, type GhIssue, type Run } from "./live";
@@ -717,15 +718,17 @@ export class IntakeBrain extends DurableObject<Env> {
     const paused = await this.paused();
     if (paused) return `Harbor is paused (by ${paused.by}), so intake won't run. Say resume first.`;
     if (spaceId && rootId) await this.ctx.storage.put("runReply", { spaceId, rootId });
-    await this.schedule("daily");
+    await this.schedule("daily", "person");
     const inbox = this.env.INBOX_SPACE || "inbox";
     return `▶️ Intake run started by ${who}: reading #${inbox} and connected sources now. I'll post what it found right here when it finishes, usually within a minute. New cards go to #${this.env.DIGEST_SPACE || "team"}.`;
   }
 
-  async schedule(job: "daily" | "weekly" = "daily"): Promise<void> {
+  /** `by`: "routine" (the default, the cron) or "person" (someone asked). A run a person asked for is never a named routine (runway 171, part 3). */
+  async schedule(job: "daily" | "weekly" = "daily", by: "routine" | "person" = "routine"): Promise<void> {
     const jobs = new Set((await this.ctx.storage.get<string[]>("jobs")) ?? []);
     jobs.add(job);
     await this.ctx.storage.put("jobs", [...jobs]);
+    if (by === "person") await this.ctx.storage.put("jobsAsked", [...new Set([...((await this.ctx.storage.get<string[]>("jobsAsked")) ?? []), job])]);
     await this.ctx.storage.setAlarm(Date.now() + 1_000);
   }
 
@@ -734,6 +737,9 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.drainInbox().catch((err) => console.error(JSON.stringify({ msg: "inbox drain failed", error: String(err).slice(0, 200) })));
     const queued = (await this.ctx.storage.get<string[]>("jobs")) ?? ["daily"];
     await this.ctx.storage.put("jobs", []);
+    // Two events at once make one run: when a person asked for it, it is not a routine's run.
+    const asked = new Set((await this.ctx.storage.get<string[]>("jobsAsked")) ?? []);
+    await this.ctx.storage.put("jobsAsked", []);
     // 640B: a hub recheck runs on its own and never starts an intake run.
     if (queued.includes("hub")) await this.hubSweep().catch((err) => console.error(JSON.stringify({ msg: "hub sweep failed", error: String(err).slice(0, 200) })));
     if (queued.includes("room")) await this.roomCopy().catch((err) => this.roomFailed(err));
@@ -753,6 +759,7 @@ export class IntakeBrain extends DurableObject<Env> {
     for (const job of jobs) {
       const started = Date.now();
       const log: string[] = [];
+      let finished = true;
       try {
         await this.checkApprovals(log);
         await this.syncBuilds(log, true).catch((err) => log.push(`build sync failed: ${String(err).slice(0, 120)}`));
@@ -764,9 +771,11 @@ export class IntakeBrain extends DurableObject<Env> {
         // 640T: after intake or the weekly proposal, hand a free slot to the next ready sprint.
         await this.autopilotSweep(log).catch((err) => log.push(`autopilot failed: ${String(err).slice(0, 120)}`));
       } catch (err) {
+        finished = false;
         log.push(`${job} failed: ${String(err)}`);
         console.error(JSON.stringify({ msg: `intake ${job} failed`, error: String(err) }));
       }
+      this.routineRan(asked.has(job) ? null : job === "weekly" ? "weekly-posts" : "daily-intake", started, finished); // runway 171, part 3
       // 630T: a job that failed, or ran with errors, buzzes the phone once.
       const errors = log.filter((l) => /\bfailed\b/i.test(l) && !/^approvals?:/i.test(l));
       if (errors.length) await this.alert({ level: "high", title: `Harbor ${job} job had ${errors.length} error(s)`, body: errors.slice(0, 4).map((l) => `- ${l.slice(0, 200)}`).join("\n") });
@@ -906,7 +915,7 @@ export class IntakeBrain extends DurableObject<Env> {
       // ?url=… is a dry check of link normalization: it answers and does not start a run.
       const link = url.searchParams.get("url");
       if (link !== null) return Response.json({ url: link, normalized_url: normalizeUrl(link) });
-      await this.schedule("daily");
+      await this.schedule("daily", "person");
       return page("Intake started", "<p>It's running. The digest shows up in Rowboat in a few minutes.</p>");
     }
     if (url.pathname === "/_intake/notebook" && request.method === "POST") {
@@ -916,7 +925,7 @@ export class IntakeBrain extends DurableObject<Env> {
       return Response.json({ ok: true });
     }
     if (url.pathname === "/_intake/sprint") {
-      await this.schedule("weekly");
+      await this.schedule("weekly", "person");
       return page("Sprint proposal started", "<p>The proposal for the current MVP session shows up in Rowboat in a few minutes.</p>");
     }
     if (url.pathname === "/_intake/autopilot") {
@@ -4327,13 +4336,17 @@ export class IntakeBrain extends DurableObject<Env> {
     } }).catch((err) => console.error(JSON.stringify({ msg: "resend round failed", error: String(err).slice(0, 120) })));
     await noticeTick(r, now, async (text) => void (await this.alert({ level: "high", title: "Harbor could not send some things", body: text, url: this.webUrl() }, { isNotice: true }))).catch((err) => console.error(JSON.stringify({ msg: "resend notice failed", error: String(err).slice(0, 120) })));
   }
+  /** Runway 171, part 3: keep which routine a run was, from the fixed list (null: a person asked, so no name). Tools are not known here: not on record. Never throws. */
+  private routineRan(routine: Routine | null, startedAt: number, finished: boolean): void {
+    try { recordRoutineRun(this.ctx.storage.sql, { routine, startedAt, steps: finished ? ["command", "result"] : ["command"], tools: null }, Date.now()); } catch { /* the record never stops the job */ }
+  }
   /** `@LLD Agent could be scripts` (runway 171). Reads the work log's kinds and order of steps; writes nothing, turns nothing off. */
   scriptCandidates(spaceId = "", now = Date.now()): string {
     try {
       const shapes = readRunShapes(this.ctx.storage.sql, now);
       if (shapes.status === "could not read") return candidatesText(null);
-      // The log keeps no routine name for a run and no tool list, so no run can be placed in a routine: never guessed from a title.
-      return candidatesText(findCandidates(shapes.runs.map((r) => ({ id: r.id, steps: r.steps, space: r.space })), { reader: { space: spaceId || null } }));
+      // A run has a routine name only when Harbor kept one from its fixed list; an old row or a person's ask has none, and none is guessed from a title.
+      return candidatesText(findCandidates(shapes.runs.map((r) => ({ id: r.id, routine: r.routine, steps: r.steps, tools: r.tools, space: r.space })), { reader: { space: spaceId || null } }));
     } catch { return candidatesText(null); }
   }
   /** `@LLD Agent set aside` / `try again <id>` / `drop <id>`. Only a person changes anything. */
@@ -4423,6 +4436,9 @@ export class IntakeBrain extends DurableObject<Env> {
       const known = this.ctx.storage.sql.exec("SELECT item_id FROM pulls WHERE repo = ? AND pr = ?", repo, pr.number).toArray()[0];
       const issueNo = Number((pr.body ?? "").match(PR_CLOSES)?.[1] ?? (pr.head?.ref ?? "").match(/issue-(\d+)/)?.[1] ?? 0);
       const item = known ? this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ?", known.item_id).toArray()[0] : issueNo ? byIssue(issueNo) : undefined;
+      if (payload.action === "closed") { // 317: a train order has no card, so this runs before "no matching card"
+        await this.keepExampleOf({ repo, pr: pr.number, merged: !!pr.merged, repoPublic: typeof payload.repository?.private === "boolean" ? !payload.repository.private : null, issue: issueNo, prBody: pr.body ?? null, headSha: pr.head?.sha ?? null, mergeSha: pr.merged ? pr.merge_commit_sha ?? null : null });
+      }
       if (!item) return "no matching card";
       const link = `[PR #${pr.number}](${pr.html_url})`;
       if (payload.action === "opened" || payload.action === "reopened" || payload.action === "ready_for_review") {
@@ -4546,7 +4562,13 @@ export class IntakeBrain extends DurableObject<Env> {
   async watch(): Promise<void> {
     await this.silenceCheck().catch(() => {}); // runway 185: it never stops the rest of the watch
     await this.complaintsWeekly().catch((err) => console.error(JSON.stringify({ msg: "complaints weekly failed", error: String(err).slice(0, 200) }))); // runway 79: never stops the watch
+    const nightAt = Date.now();
     await recordNight(this.roomRecordIO(), Date.now()).catch(() => {}); // runway 68: the nightly copy; never throws, never stops the watch
+    if (this.env.INTAKE_GH_TOKEN) await this.examplesRetry().catch(() => {}); // runway 317: a lost answer is tried again, never half an example
+    try { // runway 171, part 3: a copy that ran just now (its record carries this start time) is one run of "nightly-record"; "did not run" is not a run
+      const last = await this.ctx.storage.get<{ at?: string; status?: string }>("roomrec:last");
+      if (last?.at && Date.parse(last.at) >= nightAt) this.routineRan("nightly-record", Date.parse(last.at), last.status !== "failed");
+    } catch { /* never stops the watch */ }
     if (!this.env.INTAKE_GH_TOKEN || (await this.paused())) return;
     for (const u of unsettled(this.ctx.storage.sql).filter((x) => !x.told)) { // 39: said once, by a person settled
       this.ctx.storage.sql.exec("UPDATE effects SET told = 1 WHERE key = ?", u.key);
@@ -5073,6 +5095,31 @@ export class IntakeBrain extends DurableObject<Env> {
     return false;
   }
 
+  /** Runway 317, part 2: keep one example of a closed train build. Never throws. A lost answer waits in `exq:` and is tried again by the watch. */
+  async keepExampleOf(i: KeepInput, tries = 0): Promise<void> {
+    const key = `exq:${i.repo}#${i.pr}`;
+    try {
+      const k = await keepExample(i, (p) => this.ghCall("GET", p), exampleStore(this.env));
+      if (k.kind !== "retry") return void (await this.ctx.storage.delete(key));
+      throw new Error(k.why);
+    } catch (err) {
+      try {
+        if (tries >= 50) { await this.ctx.storage.delete(key); await this.ctx.storage.put(`exqgave:${i.repo}#${i.pr}`, Date.now()); return; }
+        await this.ctx.storage.put(key, { input: i, tries: tries + 1 });
+        console.error(JSON.stringify({ msg: "example kept for later", pr: i.pr, error: String(err).slice(0, 120) }));
+      } catch { /* the next closed event or watch tries again */ }
+    }
+  }
+  private async examplesRetry(): Promise<void> {
+    const waiting = await this.ctx.storage.list<{ input: KeepInput; tries: number }>({ prefix: "exq:", limit: 10 });
+    for (const v of waiting.values()) if (v?.input) await this.keepExampleOf(v.input, v.tries);
+  }
+  /** `@LLD Agent examples`: how many are kept, how many may train, and why not. Counts only. */
+  async examplesReply(): Promise<string> {
+    const waiting = (await this.ctx.storage.list({ prefix: "exq:" })).size, gave = (await this.ctx.storage.list({ prefix: "exqgave:" })).size;
+    return examplesAnswer(() => exampleStore(this.env), waiting, gave);
+  }
+
   /** `@LLD Agent pay <agent>`: how it pays, whether that is allowed, and the source. Never a key, a balance or an account name. */
   async payAnswer(asked: string): Promise<string> {
     const n = asked.trim().toLowerCase();
@@ -5207,7 +5254,7 @@ export class IntakeBrain extends DurableObject<Env> {
     // Runway 155: the brief. Counted from the thread itself (no second counter); silent once the loop guard has stopped it.
     // Without its own member id Harbor can't tell its earlier line from an agent's and would say it again: then it says nothing.
     // A word to Harbor itself ("@LLD Agent status") is not a hand-off.
-    if (roles?.me) await this.briefNotes(spaceId, rootId, msgs.map((m): BriefMsg => ({ id: m.id, authorId: m.author?.memberId ?? null, role: roleOf(m), mentions: agentsIn(m).filter((id) => id !== roles.me), body: typeof m.body === "string" ? m.body : undefined })), !!t.stopped, (roles as { names?: Map<string, string> } | null)?.names).catch((err) => console.error(JSON.stringify({ msg: "brief note failed", error: String(err).slice(0, 120) })));
+    if (roles?.me) await this.briefNotes(spaceId, rootId, msgs.map((m): BriefMsg => ({ id: m.id, authorId: m.author?.memberId ?? null, role: roleOf(m), mentions: agentsIn(m).filter((id) => id !== roles.me), body: typeof m.body === "string" ? m.body : undefined, at: Date.parse(m.postedAt ?? "") || undefined })), !!t.stopped, (roles as { names?: Map<string, string> } | null)?.names).catch((err) => console.error(JSON.stringify({ msg: "brief note failed", error: String(err).slice(0, 120) })));
     // A stopped thread holds every invocation its stopped message made, and any later agent hand-off.
     if (t.stopped) for (const i of here) {
       const at = i.trigger?.messageId ? order.get(i.trigger.messageId) : undefined;
@@ -5220,7 +5267,7 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /** Runway 155: say once that a hand-off lacked "done when" or "do not", and ask a person at the fourth hand-off. Blocks nothing. */
   private async briefNotes(spaceId: string, rootId: string, msgs: BriefMsg[], stopped: boolean, names?: Map<string, string>): Promise<void> {
-    const n = threadNotes(msgs, stopped, names ?? {});
+    const n = threadNotes(msgs, stopped, names ?? {}, Date.now());
     for (const body of [n.missing, n.ask]) {
       if (body) await this.harbor("POST", "/v1/spaces/" + encodeURIComponent(spaceId) + "/messages", { threadRoot: rootId, body, actingMode: "direct" });
     }
@@ -6875,7 +6922,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
         const v = ok.results.get(id);
         if (!v?.counts) { if (v) await this.tellOnce(spaceId, root, `hold:${hp.holdId}:${id}:${answerId}`, notCounted(v)); continue; }
         const d = decideByVote(this.ctx.storage.sql, hp.holdId, answerId, { id, name: await this.nameOf(id), agent: agents.has(id) }, this.holdAdmins());
-        if (d.changed && answerId === 1) await this.schedule("daily");
+        if (d.changed && answerId === 1) await this.schedule("daily", "person");
         if (d.changed || d.refused) await this.say(spaceId, message.threadRoot ?? messageId, d.message);
       }
     } catch { /* nothing is released on an error */ }

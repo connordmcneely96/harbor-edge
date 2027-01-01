@@ -676,7 +676,7 @@ import { serviceWorker } from "../web-theme/apply.mjs";
 import { direction } from "../harbor-app/app.js";
 import { closesOn } from "../harbor-app/sheet.js";
 import { findAll } from "../harbor-app/find.js";
-import { mayReload } from "../harbor-app/pwa.js";
+import { mayReload, mayReloadAway } from "../harbor-app/pwa.js";
 
 describe("the installed app (runway 296)", () => {
   const read = (p) => readFileSync(new URL(`../harbor-app/${p}`, import.meta.url), "utf8");
@@ -721,6 +721,11 @@ describe("the installed app (runway 296)", () => {
     const calm = { sinceOpen: 2000, sheetOpen: false, typed: false, touched: false };
     assert.equal(mayReload(calm), true);
     for (const x of [{ sinceOpen: 9000 }, { sheetOpen: true }, { typed: true }, { touched: true }]) assert.equal(mayReload({ ...calm, ...x }), false);
+  });
+  test("put away with nothing half done, the app takes the waiting new version", () => {
+    assert.equal(mayReloadAway({ sheetOpen: false, typed: false }), true);
+    for (const x of [{ sheetOpen: true }, { typed: true }]) assert.equal(mayReloadAway({ sheetOpen: false, typed: false, ...x }), false);
+    assert.match(read("pwa.js"), /reg\.waiting && reg\.active && mayReloadAway\(/);
   });
   test("screens slide the way you go", () => {
     assert.equal(direction("#/bridge", "#/builds"), "forward");
