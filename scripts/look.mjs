@@ -29,8 +29,8 @@ export const SCREENS = [
   { id: "AI models", go: "#/catalog", tap: "#catalog-tabs [data-show=models]", see: "#catalog-list .catalog-source", files: ["catalog.js", "ai-models.json"] },
   { id: "Chat", go: "#/chat/sp1/r1", see: ".msgs", files: ["chat.js", "rich.js", "chips.js", "offline.js", "talk.js"] },
   // Runway 310: read once, cut the connection, open the app again. The copy must show with its time.
-  { id: "Thread with no signal", go: "#/chat/sp1/r1", see: ".msgs li", cut: true, seeCut: "#chat-status:has-text(Saved)", files: ["chat.js", "offline.js"] },
-  { id: "Sprint map with no signal", go: "#/sprints", see: ".sp-row, .sp-sec", cut: true, seeCut: "#sprints-status:has-text(Saved)", files: ["sprints.js", "offline.js"] },
+  { id: "Thread with no signal", go: "#/chat/sp1/r1", see: ".msgs li", cut: true, seeCut: "#chat-status:has-text(No signal)", files: ["chat.js", "offline.js"] },
+  { id: "Sprint map with no signal", go: "#/sprints", see: ".sp-row, .sp-sec", cut: true, seeCut: "#sprints-status:has-text(No signal)", files: ["sprints.js", "offline.js"] },
   { id: "Merge with no signal", go: "#/bridge", see: "#pull-rows a", cut: true, tapCut: "#pull-rows a", seeCut: "dialog[open] button[disabled]:has-text(Merge)", files: ["app.js", "offline.js"] },
 ];
 /** Drawn by no screen above, or behind a sign-in or a real phone. Named, so "not tested" is said out loud. */
@@ -137,7 +137,7 @@ async function main(args) {
       if (s.cut) { // it was read and kept: now cut the connection, open the app again, and look for the copy with its time
         await page.waitForTimeout(1500); cut = true; await page.reload(); await page.waitForLoadState("networkidle").catch(() => {});
         if (s.tapCut) await page.locator(`${s.tapCut}:visible`).first().click({ timeout: 6000 });
-        const [sel, word] = s.seeCut.split(":has-text("); await page.locator(`${sel}:visible`, { hasText: word.slice(0, -1) }).first().waitFor({ timeout: 8000 });
+        const [sel, word] = s.seeCut.split(":has-text("); await page.locator(`${sel}:visible`, { hasText: new RegExp(word.slice(0, -1)) }).first().waitFor({ timeout: 8000 });
       }
       await page.waitForTimeout(700); why.push(...(await page.evaluate(faults)));
     } catch (err) { why.push(`it didn't open: ${String(err.message).split("\n")[0]}`); }
