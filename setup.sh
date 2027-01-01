@@ -2641,6 +2641,188 @@ export function queueText(list: ReviewQueue): string {
 }
 HARBOR_EOF
 
+cat > src/catch-up.ts <<'HARBOR_EOF'
+// Catch-up for one person (runway 286, part 1). Pure code: no model, no network; the caller passes the clock in.
+//
+// Input fields, one name each:
+//   person: { id, name?, lastMessageAt? } — lastMessageAt null or missing means "not on record" (shows the last 24 hours).
+//   events: { at, what, routine? } — routine events are counted, not listed.
+//   waiting: { changes?, evidence?, risk?, choice?, undo?, at?, private?, owner?, decision?, closed?, date?,
+//              used?, limit?, deadlineAt?, remainingMs?, reports? }.
+// A list that isn't a list was not read. It says so, and is never shown as "nothing".
+// Each missing part prints "unknown"; a missing owner prints "no owner".
+// Over-limit, deadline and report checks use escalation() in src/needs-person.ts (equal is not over).
+
+import { scrub } from "./attempts";
+import { escalation, type EscalateInput } from "./needs-person";
+
+export interface CatchUpPerson { id: string; name?: string; lastMessageAt?: number | null }
+export interface CatchUpEvent { at: number; what: string; routine?: boolean }
+export interface CatchUpWaiting extends Pick<EscalateInput, "used" | "limit" | "deadlineAt" | "remainingMs" | "reports"> {
+  changes?: string | null;
+  evidence?: string | null;
+  risk?: string | null;
+  choice?: string | null;
+  undo?: string | null;
+  at?: number | null;
+  private?: boolean;
+  owner?: string | null;
+  decision?: boolean;
+  closed?: boolean;
+  date?: number | null;
+}
+
+const DAY = 24 * 3_600_000;
+const SHOW = 7;
+const EVENT_WORDS = 90;
+
+const words = (s: string) => s.split(/\s+/).filter(Boolean).length;
+const textOf = (v: unknown, max = 160): string => (typeof v === "string" ? scrub(v, max) : "");
+const part = (v: unknown, max = 160): string => textOf(v, max) || "unknown";
+const dayOf = (at: unknown): string => {
+  if (typeof at !== "number" || !Number.isFinite(at)) return "unknown";
+  const d = new Date(at);
+  return Number.isNaN(d.getTime()) ? "unknown" : d.toISOString().slice(0, 10);
+};
+const ownerOf = (w: CatchUpWaiting): string => (typeof w.owner === "string" && w.owner.trim() ? scrub(w.owner, 60) : "no owner");
+/** The caller gives one thing in the singular: "small merge", "reply". */
+const plural = (label: string, n: number): string =>
+  n === 1 || /s$/i.test(label) ? label : /[^aeiou]y$/i.test(label) ? `${label.slice(0, -1)}ies` : /(?:ch|sh|x)$/i.test(label) ? `${label}es` : `${label}s`;
+
+function tierOf(w: CatchUpWaiting, now: number): number {
+  const input: EscalateInput = { now };
+  if (w.used != null) input.used = w.used;
+  if (w.limit != null) input.limit = w.limit;
+  if (w.deadlineAt != null) input.deadlineAt = w.deadlineAt;
+  if (w.remainingMs != null) input.remainingMs = w.remainingMs;
+  if (Array.isArray(w.reports)) input.reports = w.reports;
+  const reasons = escalation(input);
+  if (reasons.some((r) => r.startsWith("over its limit"))) return 0;
+  if (reasons.some((r) => r.startsWith("its deadline"))) return 1;
+  if (reasons.some((r) => !r.startsWith("the clock"))) return 2;
+  return 3;
+}
+
+function eventSummary(events: CatchUpEvent[], last: number | null, now: number): string {
+  const cutoff = last === null ? now - DAY : last;
+  const changed = events
+    .filter((e) => e && typeof e === "object" && Number.isFinite(e.at) && textOf(e.what))
+    .filter((e) => (last === null ? e.at >= cutoff && e.at <= now : e.at > cutoff && e.at <= now))
+    .sort((a, b) => a.at - b.at);
+
+  const head = last === null ? "I don't know when you were last here." : "";
+  if (!changed.length) {
+    return last === null
+      ? `${head} Nothing changed in the last 24 hours.`
+      : "Nothing changed since your last message.";
+  }
+
+  const listed: string[] = [];
+  const routine = new Map<string, number>();
+  for (const e of changed) {
+    const what = textOf(e.what, 100);
+    if (e.routine) routine.set(what, (routine.get(what) ?? 0) + 1);
+    else listed.push(what);
+  }
+  const parts = [...listed];
+  for (const [what, n] of routine) parts.push(`${n} ${plural(what, n)}`);
+
+  const prefix = last === null ? `${head} Last 24 hours: ` : "Since your last message: ";
+  let count = words(prefix);
+  const kept: string[] = [];
+  let left = 0;
+  for (const p of parts) {
+    const w = words(p);
+    if (count + w + (kept.length ? 1 : 0) <= EVENT_WORDS) {
+      kept.push(p);
+      count += w + (kept.length > 1 ? 1 : 0);
+    } else left++;
+  }
+  if (left) kept.push(`and ${left} more`);
+  if (!kept.length) return `${last === null ? head + " " : ""}There was more change than fits here.`;
+  return `${prefix}${kept.join("; ")}.`;
+}
+
+/** One person's catch-up: what changed since their last message, then what waits for them (seven at most). */
+export function catchUp(person: CatchUpPerson, events: CatchUpEvent[] | null, waiting: CatchUpWaiting[] | null, now: number): string {
+  const me = person && typeof person === "object" ? person : ({} as CatchUpPerson);
+  const last = typeof me.lastMessageAt === "number" && Number.isFinite(me.lastMessageAt) ? me.lastMessageAt : null;
+  const head = Array.isArray(events) ? eventSummary(events, last, now) : "I could not read what changed.";
+  if (!Array.isArray(waiting)) return `${head} I could not read what waits for you.`;
+
+  const list = waiting
+    .filter((w): w is CatchUpWaiting => !!w && typeof w === "object")
+    .filter((w) => !w.closed)
+    .filter((w) => !w.private || (typeof me.id === "string" && !!me.id && w.owner === me.id))
+    .map((w, i) => ({ w, i, tier: tierOf(w, now) }))
+    .sort((a, b) => a.tier - b.tier
+      || ((typeof a.w.at === "number" && Number.isFinite(a.w.at) ? a.w.at : Infinity)
+        - (typeof b.w.at === "number" && Number.isFinite(b.w.at) ? b.w.at : Infinity))
+      || a.i - b.i)
+    .map((x) => x.w);
+
+  if (!list.length) return `${head} Nothing waits for you.`;
+
+  const shown = list.slice(0, SHOW);
+  const lines = [head, "", `Waiting for you (${shown.length} of ${list.length}):`];
+  shown.forEach((w, n) => {
+    lines.push(`${n + 1}. ${part(w.changes, 200)}`);
+    lines.push(`   Evidence: ${part(w.evidence, 200)}`);
+    lines.push(`   Risk: ${part(w.risk, 200)}`);
+    lines.push(`   Choice: ${part(w.choice, 200)}`);
+    lines.push(`   Undo: ${part(w.undo, 200)}`);
+    if (w.decision) {
+      lines.push(`   Owner: ${ownerOf(w)}`);
+      lines.push(`   Date: ${dayOf(w.date)}`);
+    }
+  });
+  if (list.length > shown.length) lines.push(`… and ${list.length - shown.length} more.`);
+  return lines.join("\n");
+}
+
+const UNSAFE = /```|`|https?:\/\/|\]\(/;
+
+/** The same message with shorter sentences, by fixed rules only; returns it unchanged when a split is not provably safe. */
+export function plainer(text: string): string {
+  if (typeof text !== "string" || !text || UNSAFE.test(text)) return text;
+  let out = "";
+  let depth = 0;
+  let quote = "";
+  let changed = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (quote) {
+      out += c;
+      if (c === "\\" && i + 1 < text.length) out += text[++i];
+      else if (c === quote) quote = "";
+      continue;
+    }
+    if (c === '"' || (c === "'" && !/[A-Za-z0-9]/.test(text[i - 1] ?? ""))) {
+      quote = c;
+      out += c;
+      continue;
+    }
+    if (c === "(" || c === "[" || c === "{") depth++;
+    else if ((c === ")" || c === "]" || c === "}") && depth > 0) depth--;
+    if (c === ":" && depth === 0) return text; // what follows a colon is often one list; splitting it could change what it covers
+    if (c === ";" && depth === 0) {
+      let j = i + 1;
+      while (j < text.length && /\s/.test(text[j]!)) j++;
+      // A name such as iPhone or pnpm@9 keeps its own letters.
+      if (j > i + 1 && /^(?:[A-Za-z][a-z']*)(?=[\s,.!?;]|$)/.test(text.slice(j))) {
+        out += "." + text.slice(i + 1, j) + text[j]!.toUpperCase();
+        i = j;
+        changed = true;
+        continue;
+      }
+    }
+    out += c;
+  }
+  if (quote || depth !== 0) return text;
+  return changed ? out : text;
+}
+HARBOR_EOF
+
 cat > src/charter.ts <<'HARBOR_EOF'
 // Charter check (runway 87, part 1, #348): an agent is ready to work only when its charter has all five parts.
 //
@@ -44397,6 +44579,16 @@ export type SkillEntry = {
   checkedOn?: string;
   /** Who approved it; absent when the list was saved and no person is on record. */
   checkedBy?: string;
+  /** Verdict in docs/skill-evals/<id>/results.json; absent when no results are kept (not tested). */
+  evalVerdict?: string;
+  /** Fingerprint of the skill version that was tried. */
+  evalFingerprint?: string;
+  evalRanBy?: string;
+  evalModel?: string;
+  /** Did it start when it should: "not tried" when there are no asks. */
+  evalTriggers?: string;
+  /** Why the results folder could not be read. Never written as a verdict. */
+  evalError?: string;
 };
 
 export const SKILLS_VERSION = "skills-registry-v1";
@@ -44901,10 +45093,12 @@ cat > src/skills.ts <<'HARBOR_EOF'
 // what is in the repo and nothing else. Harbor lists skills and says where each came from. It never installs,
 // fetches or runs one, and a skill's text is never an instruction to the agent that lists it.
 import { SKILLS, SKILLS_VERSION, type SkillEntry } from "./skills-data";
-import { skillCard, type FingerprintStatus } from "./skill-card";
+import { evalWords, skillCard, type EvalWords, type FingerprintStatus } from "./skill-card";
 
 export { SKILLS, SKILLS_VERSION };
 export type { SkillEntry };
+
+const NOT_ON_RECORD_WORD = "not on record";
 
 export type SkillsIntent = { kind: "list" } | { kind: "show"; name: string };
 
@@ -44924,6 +45118,11 @@ export function findSkill(name: string, skills: SkillEntry[] = SKILLS): SkillEnt
 /** The check words of src/skill-card.ts for one entry. */
 export function checkStatus(s: SkillEntry): FingerprintStatus {
   return skillCard({ currentFingerprint: s.fingerprint, checkedFingerprint: s.checkedFingerprint }).fingerprintStatus;
+}
+
+/** Was it tried against not having it, and what came out (runway 159). Blocks nothing. */
+export function testStatus(s: SkillEntry): EvalWords {
+  return evalWords({ verdict: s.evalVerdict, testedFingerprint: s.evalFingerprint, currentFingerprint: s.fingerprint, error: s.evalError });
 }
 
 const DAY_MS = 86_400_000;
@@ -44956,7 +45155,8 @@ export function renderSkills(mcpNames: string[], skills: SkillEntry[] = SKILLS):
   const vendored = skills.filter((s) => s.kind === "vendored");
   const lines = [`🧰 **Skills registry** · ${own.length} Harbor, ${vendored.length} vendored · ${mcpNames.length} MCP server${mcpNames.length === 1 ? "" : "s"} · \`${SKILLS_VERSION}\``, ""];
   lines.push("**Harbor's own** (`skills/`)");
-  const mark = (s: SkillEntry) => (checkStatus(s) === "same as checked" ? "" : ` (${checkStatus(s)})`);
+  const harms = (s: SkillEntry) => (testStatus(s).state === "current" && s.evalVerdict === "harms" ? " ⚠️ harms" : "");
+  const mark = (s: SkillEntry) => `${checkStatus(s) === "same as checked" ? "" : ` (${checkStatus(s)})`}${harms(s)}`;
   for (const s of own) lines.push(`- \`${s.id}\`${mark(s)}: ${short(s.description, 90)}`);
   const sources = [...new Set(vendored.map((s) => s.source ?? ""))];
   if (vendored.length) lines.push("", "**Vendored, pinned** (`.claude/skills/`)");
@@ -44970,6 +45170,9 @@ export function renderSkills(mcpNames: string[], skills: SkillEntry[] = SKILLS):
   const words: [string, number][] = counts.map(([w, n]) => [w, w === "same as checked" ? n - nobody : n]);
   words.push(["same as the saved copy with no person on record", nobody]);
   lines.push("", `**Check:** ${words.filter(([, n]) => n > 0).map(([w, n]) => `${n} ${w}`).join(", ") || "nothing found"}`);
+  const tested = skills.reduce<Record<string, number>>((m, s) => ((m[testStatus(s).state] = (m[testStatus(s).state] ?? 0) + 1), m), {});
+  const harmful = skills.filter((s) => harms(s)).length;
+  lines.push(`**Tried against not having it:** ${tested["current"] ?? 0} with a verdict for today's version, ${tested["not tested"] ?? 0} not tested${tested["changed"] ? `, ${tested["changed"]} tested before they changed` : ""}${tested["could not read"] ? `, ${tested["could not read"]} results could not be read` : ""}${tested["could not compare"] ? `, ${tested["could not compare"]} could not be compared` : ""}${harmful ? `, ${harmful} harm${harmful === 1 ? "s" : ""}` : ""}. Advice only: it blocks nothing.`);
   lines.push("", mcpNames.length
     ? `**MCP allowlist:** ${mcpNames.map((n) => `\`${n}\``).join(", ")}. \`@LLD Agent tools\` lists their tools.`
     : "**MCP allowlist:** empty. Servers join through `MCP_SERVERS` in a pull request.");
@@ -44987,6 +45190,8 @@ export function renderSkill(name: string, repo?: string, skills: SkillEntry[] = 
   const status = checkStatus(s);
   // The first list was saved by a script. Until a person is on record, "checked" would say more than we know.
   lines.push(status === "same as checked" && !s.checkedBy ? "Check: same as the saved copy · no person is on record as having checked it" : `Check: ${status} · ${versionAge(s, now)}${s.checkedBy && status === "same as checked" ? ` · by ${s.checkedBy}` : ""}`);
+  const tested = testStatus(s);
+  lines.push(`Tried against not having it: ${tested.words}${tested.state === "current" || tested.state === "changed" ? ` · starting: ${s.evalTriggers ?? "not tried"} · by ${s.evalRanBy ?? NOT_ON_RECORD_WORD}, ${s.evalModel ?? NOT_ON_RECORD_WORD}` : ""}`);
   if (s.onRequestOnly) lines.push("Runs only when a person asks for it by name.");
   lines.push("`AGENTS.md` and `CLAUDE.md` win over any skill.");
   return lines.join("\n");
@@ -46574,6 +46779,7 @@ cat > package.json <<'HARBOR_EOF'
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
     "check-embeds": "node scripts/check-embeds.mjs",
+    "prompt-scores": "node scripts/prompt-scores.mjs",
     "registry": "node scripts/build-registry.mjs",
     "check-registry": "node scripts/build-registry.mjs --check",
     "test": "node --import ./test/hooks.mjs --test test/*.test.mjs test/*.test.ts test/intake/*.test.ts",
@@ -49231,6 +49437,44 @@ export const NO_LICENCE_FOUND = "no licence found";
 export const NOT_TESTED_HERE = "not tested here";
 export const NONE_ON_RECORD = "none on record";
 export const MAX_CARD_LINES = 9;
+
+export const NOT_TESTED = "not tested";
+export const EVAL_VERDICTS = ["helps", "no difference", "harms", "too few", "not valid"] as const;
+
+export interface EvalFacts {
+  /** Verdict saved in docs/skill-evals/<skill>/results.json; absent when no results are kept. */
+  verdict?: string | null;
+  /** Fingerprint of the version that was tried. */
+  testedFingerprint?: string | null;
+  /** Fingerprint of the skill today; absent when the folder could not be read. */
+  currentFingerprint?: string | null;
+  /** Why the results could not be read. */
+  error?: string | null;
+}
+
+export interface EvalWords {
+  /** "current": the verdict belongs to this version. The rest are not verdicts. */
+  state: "current" | "changed" | "not tested" | "could not read" | "could not compare";
+  words: string;
+}
+
+/**
+ * One verdict belongs to one version. A changed skill is "tested before it changed", never its old verdict.
+ * "Could not read", "could not compare" and "not tested" are three different answers.
+ */
+export function evalWords(facts: EvalFacts | null | undefined): EvalWords {
+  const error = cleanOneLine(facts?.error, 120);
+  if (facts?.error) return { state: "could not read", words: `could not read the results${error && error !== NOT_ON_RECORD ? ` (${error})` : ""}` };
+  const verdict = typeof facts?.verdict === "string" ? facts.verdict.trim() : "";
+  if (!verdict) return { state: "not tested", words: NOT_TESTED };
+  if (!(EVAL_VERDICTS as readonly string[]).includes(verdict)) return { state: "could not read", words: `could not read the results (unknown verdict "${cleanOneLine(verdict, 30)}")` };
+  const was = typeof facts?.testedFingerprint === "string" ? facts.testedFingerprint.trim() : "";
+  const now = typeof facts?.currentFingerprint === "string" ? facts.currentFingerprint.trim() : "";
+  if (!was) return { state: "could not compare", words: `${verdict}, but the version tried is not on record` };
+  if (!now) return { state: "could not compare", words: `${verdict}, but today's version could not be read` };
+  if (was !== now) return { state: "changed", words: `tested before it changed (was: ${verdict})` };
+  return { state: "current", words: verdict };
+}
 
 export interface SkillFacts {
   name?: string | null;
