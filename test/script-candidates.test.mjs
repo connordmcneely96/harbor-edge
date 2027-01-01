@@ -169,7 +169,7 @@ test("proof: ten daily intakes are listed with their count; a person's ask and o
     if (i === 4) assert.equal(routineRun(sql, null, NOW - 5), true); // a person's own ask in between
   }
   const t = view(sql);
-  assert.match(t, /- daily-intake: 10 runs, alike 10\/10 \(100%\), tools not on record/);
+  assert.match(t, /- daily-intake: 10 runs\. Only that it started and ended is on record/);
   assert.match(t, /Routines that could be a plain script/);
   const r = readRunShapes(sql, NOW).runs;
   assert.equal(r.filter((x) => x.routine === null).length, 2); // the old row and the ask: still no name
@@ -184,9 +184,9 @@ test("a name is kept only from the fixed list; odd names, a title or a model's w
 
 test("tools: by fixed name only; not on record is not none", () => {
   const d = new DatabaseSync(":memory:"), sql = wrap(d);
-  routineRun(sql, "night-check", NOW - 3000, { tools: ["github", "github", "rm -rf", "token abc"] });
-  routineRun(sql, "night-check", NOW - 2000, { tools: [] });
-  routineRun(sql, "night-check", NOW - 1000);
+  routineRun(sql, "weekly-posts", NOW - 3000, { tools: ["github", "github", "rm -rf", "token abc"] });
+  routineRun(sql, "weekly-posts", NOW - 2000, { tools: [] });
+  routineRun(sql, "weekly-posts", NOW - 1000);
   assert.deepEqual(readRunShapes(sql, NOW).runs.map((r) => r.tools), [["github"], [], null]);
 });
 

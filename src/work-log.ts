@@ -357,8 +357,8 @@ export function logFor(sql: AttemptSql, repo: string, issue: number, reader?: Lo
 
 // ---- Runway 171, part 3: the routine behind a run, from a fixed list. Never a title, never a model's words. ----
 
-/** Every routine that starts by itself. A name outside this list is never kept. */
-export const ROUTINES = ["daily-intake", "weekly-posts", "night-check", "nightly-record", "bot-scheduled-message"] as const;
+/** Every routine that starts by itself and may use a model. A name outside this list is never kept. Harbor's own half-hour watch is plain code already, so it is not one. */
+export const ROUTINES = ["daily-intake", "weekly-posts", "nightly-record", "bot-scheduled-message"] as const;
 export type Routine = (typeof ROUTINES)[number];
 /** Tools Harbor itself can name for a run. Anything else is dropped, so tool names never carry someone's words. */
 export const TOOL_NAMES = ["github", "rowboat", "workers-ai", "gemini", "mcp"] as const;

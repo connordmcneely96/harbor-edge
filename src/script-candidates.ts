@@ -12,7 +12,7 @@ export interface CandidateRun {
 }
 export interface Reader { space?: string | null }
 export interface RoutineReport {
-  routine: string; status: "candidate" | "too few" | "not alike enough"; runs: number; unreadableRuns: number; matchingRuns: number;
+  routine: string; status: "candidate" | "too few" | "not alike enough" | "not enough on record"; runs: number; unreadableRuns: number; matchingRuns: number;
   alikeRatio: number; alikeText: string; toolsOnRecord: boolean; costKnown: boolean; costPerMonth: string; steps: string[]; tools: string[];
   ruleCheck: string; different: { id: string; steps: string[]; tools: string[] }[];
 }
@@ -69,7 +69,7 @@ export function findCandidates(runs: unknown, opts: { windowDays?: number; reade
   if (!Array.isArray(runs)) return { status: "could not read", routines: [] };
   if (runs.length === 0) return { status: "nothing found", routines: [] };
   const windowDays = typeof opts?.windowDays === "number" && Number.isFinite(opts.windowDays) && opts.windowDays > 0 ? opts.windowDays : 30;
-  type Seen = { id: string; steps: string[]; tools: string[]; toolsKnown: boolean; sig: string; result: unknown; input: unknown; cost: number | null };
+  type Seen = { id: string; steps: string[]; tools: string[]; toolsKnown: boolean; blind: boolean; sig: string; result: unknown; input: unknown; cost: number | null };
   const groups = new Map<string, Seen[]>();
   const unreadable = new Map<string, number>(); // a routine whose steps are not there: counted, never left out in silence
   let lost = 0, unnamed = 0, seen = 0;
@@ -85,7 +85,7 @@ export function findCandidates(runs: unknown, opts: { windowDays?: number; reade
     const toolList = list(run.tools); // null: not on record, which is not the same as no tools
     const tools = toolList ?? [];
     if (!groups.has(routine)) groups.set(routine, []);
-    groups.get(routine)!.push({ id: run.id !== undefined ? cleanName(String(run.id), `run-${i + 1}`) : `run-${i + 1}`, steps, tools, toolsKnown: toolList !== null,
+    groups.get(routine)!.push({ id: run.id !== undefined ? cleanName(String(run.id), `run-${i + 1}`) : `run-${i + 1}`, steps, tools, toolsKnown: toolList !== null, blind: run.tools === null,
       sig: JSON.stringify({ steps, tools: toolList }), result: run.result, input: run.input, cost: readCost(run) });
   }
   const loose = lost + [...unreadable.values()].reduce((a, b) => a + b, 0);
@@ -101,7 +101,7 @@ export function findCandidates(runs: unknown, opts: { windowDays?: number; reade
     const ratio = top.length / (runsOf.length + unread); // a run nobody can read is not a run that was alike
     const priced = runsOf.filter((r) => r.cost !== null).length;
     routines.push({
-      routine, status: runsOf.length < MIN_RUNS ? "too few" : ratio >= MIN_ALIKE_RATIO ? "candidate" : "not alike enough",
+      routine, status: runsOf.length < MIN_RUNS ? "too few" : top[0]!.blind ? "not enough on record" : ratio >= MIN_ALIKE_RATIO ? "candidate" : "not alike enough",
       runs: runsOf.length, unreadableRuns: unread, matchingRuns: top.length, alikeRatio: ratio,
       toolsOnRecord: top[0]!.toolsKnown, alikeText: `${top.length}/${runsOf.length + unread} (${Math.floor(ratio * 100)}%)`,
       costKnown: priced > 0, costPerMonth: monthlyCostText(runsOf, windowDays), steps: top[0]!.steps, tools: top[0]!.tools,
@@ -154,9 +154,11 @@ export function candidatesText(report: CandidateReport | null | undefined, opts:
   if (cands.length > MAX_SHOWN) lines.push(`and ${cands.length - MAX_SHOWN} more`);
   const few = report.routines.filter((r) => r.status === "too few");
   if (few.length) lines.push(`Too few runs to say: ${few.slice(0, 5).map((r) => `${plain(r.routine)} (${r.runs} of ${MIN_RUNS})`).join(", ")}${few.length > 5 ? ` and ${few.length - 5} more` : ""}`);
+  const blind = report.routines.filter((r) => r.status === "not enough on record");
+  for (const r of blind.slice(0, MAX_SHOWN)) lines.push(`- ${plain(r.routine)}: ${r.runs} runs. Only that it started and ended is on record, not what it did, so I can't say if a script could do it.`);
   const mixed = report.routines.filter((r) => r.status === "not alike enough").length;
   if (mixed) lines.push(`${mixed} routine(s) are not alike enough.`);
-  if (!cands.length && !few.length && !mixed) lines.push("None found.");
+  if (!cands.length && !few.length && !mixed && !blind.length) lines.push("None found.");
   else if (!cands.length && total < MIN_RUNS) lines.push(`Too few runs in all: ${total} of ${MIN_RUNS}.`);
   if (report.unreadableRuns) lines.push(`${report.unreadableRuns} run(s) could not be read; they count against "alike".`);
   lines.push(tail);

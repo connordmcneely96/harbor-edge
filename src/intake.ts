@@ -4565,7 +4565,6 @@ export class IntakeBrain extends DurableObject<Env> {
       if (last?.at && Date.parse(last.at) >= nightAt) this.routineRan("nightly-record", Date.parse(last.at), last.status !== "failed");
     } catch { /* never stops the watch */ }
     if (!this.env.INTAKE_GH_TOKEN || (await this.paused())) return;
-    const watchAt = Date.now();
     for (const u of unsettled(this.ctx.storage.sql).filter((x) => !x.told)) { // 39: said once, by a person settled
       this.ctx.storage.sql.exec("UPDATE effects SET told = 1 WHERE key = ?", u.key);
       await this.alert({ level: "high", title: "Harbor lost an answer from GitHub", body: `It can't tell whether the ${u.kind} on ${u.target} was made. It won't make a second one before it has looked. Approve the card again to have it look now.`, url: `https://github.com/${u.target}/issues` }).catch(() => []);
@@ -4585,7 +4584,6 @@ export class IntakeBrain extends DurableObject<Env> {
       if (!last?.outcome.startsWith("failed")) await this.alert({ level: "high", title: "Night watch failed", body: "Harbor could not start the sprint dispatcher. Ask @LLD Agent status for the reason.", url: `https://github.com/${repo}/actions/workflows/dispatch.yml` }).catch(() => []);
     }
     await this.ctx.storage.put("watch:last", { at: new Date().toISOString(), outcome });
-    this.routineRan("night-check", watchAt, !outcome.startsWith("failed"));
   }
   private nightBusy: Promise<unknown> = Promise.resolve();
   /** One at a time: a tick and a person's "off" never work on the record together. */
