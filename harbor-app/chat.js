@@ -8,6 +8,7 @@ import { chipsWithStatus, render as renderChips, threadFacts } from "./chips.js"
 import { rowboatFetch } from "./session.js";
 import { rich } from "./rich.js";
 import { toast } from "./pwa.js";
+import { NOT_SAVED } from "./offline.js";
 import { apiHostOf, attachmentMarkdown, blobApiUrl, filesHref, formatBytes, parseMessageParts, uploadBlob } from "./files.js";
 import { createTalk } from "./talk.js";
 
@@ -135,7 +136,7 @@ function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.
 function hhmm(iso) { const d = new Date(iso); return Number.isNaN(+d) ? "" : `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; }
 
 /** `decide(messageId)` opens the Decide deck on that poll's card and answers (as a promise) whether it did. `read()` is told when a mark moved. */
-export function createChat({ api: host, apex, org, $, sheet, decide = async () => false, read = () => {} }) {
+export function createChat({ api: host, apex, org, $, sheet, decide = async () => false, read = () => {}, offline = null }) {
   let cur = null, members = new Map(), people = [], spaces = new Map(), timer = 0, me = null, sending = false;
   let attachments = [], attachSeq = 0, viewSeq = 0, talk = null;
   let msgs = [], rootMsg = null, more = false, drawn = "", newFrom = null, marked = 0, ready = false;
@@ -148,7 +149,59 @@ export function createChat({ api: host, apex, org, $, sheet, decide = async () =
   const api = (path, init) => rowboatFetch({ api: host, apex }, path, init);
   const post = (path, body) => api(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).catch(() => null);
   const enc = encodeURIComponent, base = () => `/v1/spaces/${enc(cur.space)}`;
-  const nameOf = (id) => members.get(id)?.displayName || "Someone";
+  const savedNames = new Map(); // names from the copy kept on this phone, used only until the live member list arrives
+  const nameOf = (id) => members.get(id)?.displayName || savedNames.get(id) || "Someone";
+  // Offline copy (runway 310): the thread is kept after every good read and shown, with its time, when there is no signal.
+  const threadId = () => `thread:${cur.space}/${cur.root ?? ""}`;
+  const saved = () => $("chat-saved") ?? { textContent: "" };
+  const keepBtn = () => $("chat-keep");
+  let keptKey = "", keptAt = 0; // the open thread is read every few seconds: it is written again only when it changed, or to freshen its time
+  async function keepThread(marked) {
+    if (!offline?.working || !cur || !offline.person) return null;
+    const key = `${threadId()}|${msgs.length}|${msgs.reduce((t, m) => Math.max(t, m.offset || 0), 0)}|${JSON.stringify(msgs).length}`;
+    if (!marked && key === keptKey && Date.now() - keptAt < 300_000) return null;
+    keptKey = key; keptAt = Date.now();
+    const at = cur, kind = spaces.get(at.space)?.kind, list = msgs.slice(-100);
+    const names = {}; for (const m of [rootMsg, ...list]) { const id = m?.author?.memberId, n = id && members.get(id)?.displayName; if (n) names[id] = n; }
+    const r = await offline.keep([{ id: `thread:${at.space}/${at.root ?? ""}`, kind: "thread", owner: offline.person, private: kind !== "public", keepOffline: marked || undefined, data: { root: rootMsg, messages: list, names, where: spaceName() } }]);
+    if (!r) keptKey = ""; // not kept: try again at the next read
+    return r;
+  }
+  async function showKeep() {
+    const b = keepBtn(); if (!b) return;
+    b.hidden = !offline?.working;
+    const r = offline?.working && cur ? await offline.read(threadId()) : null;
+    const on = r?.state === "saved" && r.keepOffline;
+    b.setAttribute("aria-pressed", String(!!on)); b.textContent = on ? "Kept on this phone" : "Keep on this phone";
+  }
+  async function toggleKeep() {
+    const b = keepBtn(); if (!b || !cur || b.disabled) return;
+    b.disabled = true;
+    try {
+      const on = b.getAttribute("aria-pressed") !== "true";
+      let ok = false;
+      if (on) { ok = !!(await keepThread(true)) && (await offline.mark(threadId(), true)); }
+      else ok = await offline.mark(threadId(), false);
+      if (!ok) toast(on ? "Could not keep it on this phone. Nothing changed." : "Could not change it. Nothing changed.");
+      else toast(on ? "Kept on this phone." : "No longer kept on purpose.");
+    } finally { b.disabled = false; await showKeep(); }
+  }
+  /** No signal and nothing on screen yet: the copy, with its time, or the words that say there is none. */
+  async function showCopy(mySeq) {
+    const status = $("chat-status"), list = $("chat-msgs");
+    if (!offline) { status.textContent = "Can't reach the team. Check the connection, or sign in through Rowboat."; return; }
+    const r = offline?.working ? await offline.read(threadId()) : { state: "unreadable" };
+    if (mySeq !== viewSeq || !cur) return;
+    if (r.state === "saved" && Array.isArray(r.data?.messages)) {
+      savedNames.clear(); for (const [id, n] of Object.entries(r.data.names ?? {})) if (typeof n === "string") savedNames.set(id, n);
+      msgs = r.data.messages; rootMsg = r.data.root ?? null; more = false; drawn = ""; marked = Math.max(0, ...msgs.map((m) => m.offset || 0)); // nothing to mark read from a copy
+      status.textContent = `Saved ${r.age}. No signal.`; saved().textContent = `Saved ${r.age}`; paint();
+    } else {
+      savedNames.clear();
+      status.textContent = r.state === "none" ? `${NOT_SAVED}. Check the connection.` : "Can't read what is saved on this phone. Check the connection.";
+      if (!msgs.length) list.replaceChildren(el("li", "empty", r.state === "none" ? NOT_SAVED : "Could not read what is saved on this phone"));
+    }
+  }
   const draftKey = () => `harbor-msg:${cur.space}/${cur.root ?? ""}`;
   const keep = () => { try { const v = $("chat-input").value; if (v) sessionStorage.setItem(draftKey(), v); else sessionStorage.removeItem(draftKey()); } catch { /* storage off */ } };
 
@@ -377,15 +430,20 @@ export function createChat({ api: host, apex, org, $, sheet, decide = async () =
     drawChips();
     const mySeq = viewSeq, status = $("chat-status"), r = await page();
     if (mySeq !== viewSeq) return;
-    if (!r) { status.textContent = msgs.length ? "No connection. Showing what was here." : "Can't reach the team. Check the connection, or sign in through Rowboat."; return; }
+    if (!r) {
+      if (msgs.length) { status.textContent = saved().textContent ? status.textContent : "No connection. Showing what was here."; return; }
+      await showCopy(mySeq);
+      return;
+    }
     if (!r.ok) { status.textContent = r.status === 404 || r.status === 403 ? "This conversation isn't open to you, or it is gone." : `Can't read this (HTTP ${r.status}).`; return; }
     const j = await r.json().catch(() => null);
     if (mySeq !== viewSeq || !j) return;
-    status.textContent = "";
+    status.textContent = ""; saved().textContent = ""; savedNames.clear();
     const had = msgs; msgs = mergePage(msgs, j.messages); rootMsg = j.root ?? null;
     if (!ready) { ready = true; newFrom = j.readOffset ?? null; marked = j.readOffset ?? 0; }
     if (!had.length || msgs[0] !== had[0]) if (msgs[0]?.offset === [...(j.messages ?? [])].sort((a, b) => a.offset - b.offset)[0]?.offset) more = !!j.hasMore;
     paint();
+    keepThread(false).then((r) => { if (r) showKeep(); });
   }
   async function earlier() {
     const first = msgs[0]; if (!first) return;
@@ -430,7 +488,7 @@ export function createChat({ api: host, apex, org, $, sheet, decide = async () =
       renderAttachments();
       $("chat-back").href = back; $("chat-rowboat").href = `#/r/${org}/s/${t.space}${t.root ? `/t/${t.root}` : ""}`; $("chat-files").href = filesHref(t.space) || "#/spaces";
       const input = $("chat-input"); try { input.value = sessionStorage.getItem(draftKey()) ?? ""; } catch { input.value = ""; } input.placeholder = t.root ? "Reply" : "Message"; grow(); suggest();
-      heading(); drawChips();
+      heading(); drawChips(); saved().textContent = ""; showKeep();
       clearInterval(timer);
       timer = setInterval(() => { if (!document.hidden) refresh(); }, 8000);
       const mySeq = viewSeq;
@@ -451,6 +509,7 @@ export function createChat({ api: host, apex, org, $, sheet, decide = async () =
       // A tap on a button in the dock must not take the keyboard away: the page would move under the finger and miss it.
       document.querySelector(".chat-dock").addEventListener("mousedown", (e) => { if (e.target.closest("button")) e.preventDefault(); });
       $("chat-form").addEventListener("submit", send);
+      keepBtn()?.addEventListener("click", toggleKeep);
       talk = createTalk({ api: host, area: input, say: (t) => { $("chat-status").textContent = t; } }); $("chat-talk").replaceWith(talk.button);
       input.addEventListener("input", () => { keep(); grow(); suggest(); });
       input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing && matchMedia("(hover:hover) and (pointer:fine)").matches) send(e); });

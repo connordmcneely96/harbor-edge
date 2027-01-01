@@ -3,7 +3,7 @@ import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { IntakeBrain } from "../src/intake.ts";
-import { ASK_PREFIX, HANDOFF_ASK_AT, MISSING_PREFIX, NOT_ON_RECORD, handoffsSincePerson, nameOf, readBrief, threadNotes, writeBrief, type BriefMsg } from "../src/handoff-brief.ts";
+import { ASK_PREFIX, FRESH_MS, HANDOFF_ASK_AT, MISSING_PREFIX, NOT_ON_RECORD, handoffsSincePerson, nameOf, readBrief, threadNotes, writeBrief, type BriefMsg } from "../src/handoff-brief.ts";
 
 const FULL = [
   "- Brief for: the builder", "- Role: builder", "- Goal: refuse more than 60 files a minute", "- Context: the spec, part 2",
@@ -176,13 +176,13 @@ describe("in Harbor", () => {
     assert.ok(b.goalBody(spec, false, "item1", "o/r").includes("**Brief for:** not on record"));
   });
   test("a fourth hand-off posts one ask in the thread; a third posts nothing", async () => {
-    const { b, posts } = brain();
-    await b.briefNotes("s1", "r1", chain(3), false);
+    const { b, posts } = brain(), live = (n: number) => chain(n).map((m) => ({ ...m, at: Date.now() - 60_000 }));
+    await b.briefNotes("s1", "r1", live(3), false);
     assert.equal(posts.length, 0);
-    await b.briefNotes("s1", "r1", chain(4), false);
+    await b.briefNotes("s1", "r1", live(4), false);
     assert.equal(posts.length, 1);
     assert.match(posts[0]!, /Agents keep passing this on/);
-    await b.briefNotes("s1", "r1", chain(4), true); // stopped by the loop guard: nothing more
+    await b.briefNotes("s1", "r1", live(4), true); // stopped by the loop guard: nothing more
     assert.equal(posts.length, 1);
   });
   // The whole path, as a real thread read runs it.
@@ -195,7 +195,7 @@ describe("in Harbor", () => {
     await b.loopSync("s", "r", { me, agents: new Set(["a", "b", ...(me ? [me] : [])]), names: new Map([["a", "Grok"], ["b", "Claude"]]) });
     return posts;
   }
-  const msg = (id: string, author: string, mentions: string[], body: string, offset: number) => ({ id, author: { memberId: author }, mentions, body, offset, postedAt: "2027-01-01T00:00:00Z" });
+  const msg = (id: string, author: string, mentions: string[], body: string, offset: number) => ({ id, author: { memberId: author }, mentions, body, offset, postedAt: new Date(Date.now() - 60_000).toISOString() });
   test("a real thread read: one note for a bare hand-off, none once it was said", async () => {
     const root = msg("1", "kurt", ["a"], "do it", 1), hop = msg("2", "a", ["b"], "please finish this", 2);
     const posts = await sync("me", [root, hop]);
@@ -208,4 +208,12 @@ describe("in Harbor", () => {
   test("when Harbor can't read who it is, it says nothing rather than say it every time", async () => {
     assert.deepEqual(await sync(null, [msg("1", "kurt", ["a"], "x", 1), msg("2", "a", ["b"], "please finish this", 2)]), []);
   });
+});
+
+test("an old thread read again gets no note: 1 Jan 2027, the same note on 60 threads (review)", () => {
+  const T = 1_800_000_000_000, hop = (i: number, at?: number): BriefMsg => ({ id: "o" + i, authorId: "a" + i, role: "agent", mentions: ["a" + (i + 1)], body: "please take this", at });
+  const four = (at?: number) => [0, 1, 2, 3].map((i) => hop(i, at));
+  for (const at of [T - FRESH_MS, T - 30 * 86_400_000, undefined]) { const n = threadNotes(four(at), false, {}, T); assert.equal(n.missing, null); assert.equal(n.ask, null); }
+  const now = threadNotes(four(T - 60_000), false, {}, T); assert.ok(now.missing); assert.ok(now.ask);
+  assert.ok(threadNotes([hop(0, T - 90 * 86_400_000), hop(1, T - 1000)], false, {}, T).missing, "a fresh one in an old thread still counts");
 });

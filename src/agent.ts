@@ -527,6 +527,7 @@ export class AgentBrain extends DurableObject<Env> {
       // Read from the generated list only: nothing is fetched, installed or run.
       const si = action === "chat" ? skillsIntent(withoutSelf(inv.trigger.body, selfName)) : null;
       if (si) return void (await say(si.kind === "list" ? renderSkills(servers.map((x) => x.name)) : renderSkill(si.name, this.env.KNOWLEDGE_GH_REPO)));
+      if (action === "chat" && /^examples[.!?]?$/i.test(withoutSelf(inv.trigger.body, selfName).replace(/`/g, " ").trim())) return void (await say(await intake.examplesReply())); // 317
       const pi = action === "chat" ? payIntent(withoutSelf(inv.trigger.body, selfName)) : null; // 250: how an agent pays, no model
       if (pi) return void (await say(await intake.payAnswer(pi.agent)));
       const mi = action === "chat" && servers.length ? mcpIntent(withoutSelf(inv.trigger.body, selfName), servers.map((x) => x.name)) : null;
