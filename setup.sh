@@ -406,6 +406,7 @@ cat > src/worker.ts <<'HARBOR_EOF'
  * and X-Forwarded-Proto. Harbor trusts both (deployment.ts, origin.ts, ws.ts),
  * so org resolution and self-described URLs (MCP and OAuth metadata) stay correct.
  */
+import { DAILY_RECORDINGS, LINES as VOICE_LINES, WHISPER_MODEL, dayOf, heard, sizeCheck, toBase64 } from "./voice-text";
 import { readNotes } from "./fix";
 import { focusOk, readQuiet } from "./later";
 import { readSub } from "./push";
@@ -678,6 +679,8 @@ const worker = {
     if ((url.pathname === "/api/v1/sprints" || url.pathname === PROGRESS_PATH || url.pathname === APPROVE_PATH) && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return url.pathname === APPROVE_PATH ? sprintApproveRoute(request, env, url) : sprintsRoute(request, env, url);
     }
+    // 24: hold to talk. A short recording in, words out. Signed-in people only; nothing is kept.
+    if (url.pathname === TALK_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) return talkRoute(request, env, url);
     // 255 (647Y): the tool catalog, same sign-in and same allowed origin as the bridge. Read-only.
     if (url.pathname === "/api/v1/catalog" && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return catalogRoute(request, env, url);
@@ -924,6 +927,49 @@ async function loadoutRoute(request: Request, env: Env, url: URL): Promise<Respo
   } catch {
     return g.say(502, { error: "Harbor can't build this screen right now." });
   }
+}
+
+const TALK_PATH = "/api/v1/talk";
+/**
+ * POST /api/v1/talk (runway 24): one recording (audio/*, at most 2 MB) from a signed-in person, 60 a day each. It goes to Whisper on
+ * Workers AI and only words come back, for the text box. The sound and the words are never stored, logged or put in an error.
+ * Nothing here reads the words: saying "approve" or "merge" only returns those words.
+ */
+async function talkRoute(request: Request, env: Env, url: URL): Promise<Response> {
+  const allowed = env.WEB_DOMAIN ? `https://${env.WEB_DOMAIN}` : "";
+  const origin = request.headers.get("Origin"), originOk = !!allowed && origin === allowed;
+  const cors = originOk ? bridgeCors(env, origin) : { Vary: "Origin" };
+  const say: Say = (status, body, extra = {}) => Response.json(body, { status, headers: { ...cors, "Cache-Control": "no-store", ...extra } });
+  if (request.method === "OPTIONS") {
+    if (!originOk) return new Response(null, { status: 403, headers: { Vary: "Origin" } });
+    return new Response(null, { status: 204, headers: { ...cors, "Access-Control-Allow-Methods": "POST", "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Max-Age": "600" } });
+  }
+  if (request.method !== "POST") return say(405, { error: "POST only" }, { Allow: "POST, OPTIONS" });
+  if (!originOk) return say(403, { error: "origin not allowed" });
+  if (!/^audio\//i.test(request.headers.get("Content-Type") ?? "")) return say(415, { error: "audio only" });
+  if (request.headers.get("Authorization")) return say(403, { error: "an agent's key is refused; sign in as a person" });
+  const member = await memberOf(request, env, url);
+  if (!member) return signedOut(env, cors);
+  if (isAgent(member)) return say(403, { error: "an agent is refused; sign in as a person" });
+  const declared = request.headers.get("Content-Length");
+  if (sizeCheck(declared === null ? null : Number(declared)) === "too-big") return say(413, { error: "too-big", text: VOICE_LINES.tooBig });
+  const audio = new Uint8Array(await request.arrayBuffer().catch(() => new ArrayBuffer(0)));
+  const size = sizeCheck(audio.length);
+  if (size === "too-big") return say(413, { error: "too-big", text: VOICE_LINES.tooBig });
+  if (size !== "ok") return say(200, { kind: "silence", text: VOICE_LINES.silence });
+  const used = await (async () => intakeOf(env).talkTake(member.id!, dayOf(Date.now()), DAILY_RECORDINGS))().then((n) => ({ n }), () => null);
+  if (!used) return say(503, { error: "busy", text: VOICE_LINES.busy }); // the count could not be read: that is not "none used"
+  if (used.n === null) return say(429, { error: "limit", text: VOICE_LINES.limit });
+  const gateway = (env.AI_GATEWAY ?? "default").trim();
+  const options = gateway && gateway !== "off" ? { gateway: { id: gateway, metadata: { agent: "harbor", task: "voice.talk", data: "private" } } } : {};
+  let out: unknown;
+  try {
+    out = await env.AI.run(WHISPER_MODEL as Parameters<Ai["run"]>[0], { audio: toBase64(audio) } as never, options as never);
+  } catch {
+    return say(502, { error: "busy", text: VOICE_LINES.busy }); // no detail: an error must not carry the sound or the words
+  }
+  const h = heard(out);
+  return h.kind === "words" ? say(200, { kind: "words", text: h.text }) : h.kind === "silence" ? say(200, { kind: "silence", text: VOICE_LINES.silence }) : say(502, { error: "unreadable", text: VOICE_LINES.unreadable });
 }
 
 const BRIEFING_PATH = "/api/v1/briefing";
@@ -10991,6 +11037,7 @@ cat > src/intake.ts <<'HARBOR_EOF'
  * proposal use Workers AI through AI Gateway, so our plan never reaches a free tier
  * that trains on prompts. Each agent has a weekly spend cap (AGENT_WEEKLY_USD).
  */
+import { takeSlot } from "./voice-text";
 import { atlasLinks, atlasRoute, renderLinks, specAtlasLines } from "./atlas-store";
 import { RULES_VERSION, brief, briefText, clock, ensureBriefing, holding, notesSince, seenAt, shiftOf, waitingFor, type Agent as ClockAgent, type Answer as ClockAnswer, type Briefing, type Change, type Task as BriefTask } from "./briefing";
 import { AGENT_RECORDS, SEATED_RECORDS, answersTo, payGateOf, recordForEngine } from "./agent-records";
@@ -14713,6 +14760,12 @@ export class IntakeBrain extends DurableObject<Env> {
   // ── later and quiet hours (306) ────────────────────────────────────────────
   private waitingItems(): Map<string, string> {
     return new Map(this.ctx.storage.sql.exec("SELECT id, title, card FROM items WHERE status IN ('posted','spec')").toArray().map((r) => [trackerId(String(r.id)), String((JSON.parse(String(r.card ?? "null")) as { proposal_title?: string } | null)?.proposal_title || r.title || "")]));
+  }
+  /**
+   * Hold to talk (runway 24): count one recording for a person on a day, unless they are at the limit (null = refused). See takeSlot.
+   */
+  async talkTake(memberId: string, day: string, limit: number): Promise<number | null> {
+    return takeSlot(this.ctx.storage.sql, memberId, day, limit);
   }
   /** What one person put off, and what has come back to them. */
   async laterOf(memberId: string): Promise<{ later: Record<string, number>; back: string[] }> {
@@ -37953,6 +38006,87 @@ export function roundup(held: Held[], home: string): Alert | null {
 }
 /** Focus: how long a person's phone stays quiet from now. Whole minutes, at most eight hours; 0 ends it. */
 export const focusOk = (m: unknown): m is number => typeof m === "number" && Number.isInteger(m) && m >= 0 && m <= 480;
+HARBOR_EOF
+cat > src/voice-text.ts <<'HARBOR_EOF'
+// Hold to talk (runway 24): the rules for turning a short recording into words. Pure code; the route in worker.ts and the
+// counter in intake.ts use it. Voice only ever returns words for a text box. It never acts: nothing here reads the words.
+
+/** Whisper on Workers AI. $0.000513 per audio minute, checked 1 Jan 2027 at developers.cloudflare.com/workers-ai/models/whisper-large-v3-turbo. */
+export const WHISPER_MODEL = "@cf/openai/whisper-large-v3-turbo";
+export const MAX_SECONDS = 60;
+export const MAX_BYTES = 2 * 1024 * 1024;
+export const DAILY_RECORDINGS = 60;
+export const MAX_WORDS_CHARS = 8000;
+
+/** One plain line for each way it can stop. Each is its own answer: never turn one into another. */
+export const LINES = {
+  tooBig: "That recording is too long. Keep it under a minute.",
+  limit: "You have used today's 60 recordings. Type it, or try again tomorrow.",
+  silence: "Heard nothing. Hold the button and speak.",
+  unreadable: "Could not turn that into words. Try again, or type it.",
+  busy: "Voice is not answering right now. Type it, or try again in a minute.",
+} as const;
+
+/** The day a recording counts against, in UTC. A recording at 23:59:59.999 and one a millisecond later are on different days. */
+export const dayOf = (now: number): string => new Date(now).toISOString().slice(0, 10);
+
+/** Is this recording's size allowed? null = the size is not known (no length sent). Empty is not a recording. */
+export function sizeCheck(bytes: number | null): "ok" | "empty" | "too-big" | "unknown" {
+  if (bytes === null || !Number.isFinite(bytes)) return "unknown";
+  if (bytes <= 0) return "empty";
+  return bytes > MAX_BYTES ? "too-big" : "ok";
+}
+
+/** Whether one more recording fits today, given how many were already counted. An unreadable count is not "none": it refuses. */
+export function fits(used: number | null, limit = DAILY_RECORDINGS): boolean {
+  return typeof used === "number" && Number.isInteger(used) && used >= 0 && used < limit;
+}
+
+/** Bytes as base64, in chunks (Whisper takes the audio as a string). */
+export function toBase64(bytes: Uint8Array): string {
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+
+export type Heard = { kind: "words"; text: string } | { kind: "silence" } | { kind: "unreadable" };
+
+/**
+ * What Whisper sent back, as one of three different answers. No text field at all is "unreadable"; a text field that is
+ * empty or only spaces is "silence". Control characters go; the words are otherwise left exactly as said.
+ */
+export function heard(out: unknown): Heard {
+  const o = out && typeof out === "object" ? (out as { text?: unknown; transcription_info?: { text?: unknown } }) : null;
+  const raw = typeof o?.text === "string" ? o.text : typeof o?.transcription_info?.text === "string" ? o.transcription_info.text : null;
+  if (raw === null) return { kind: "unreadable" };
+  const text = [...raw].map((c) => { const n = c.codePointAt(0)!; return n < 32 || n === 127 || n === 0x2028 || n === 0x2029 ? " " : c; }).join("").replace(/[ \t]+/g, " ").trim().slice(0, MAX_WORDS_CHARS);
+  return text ? { kind: "words", text } : { kind: "silence" };
+}
+
+/** Put new words after the ones already in the box. Nothing already typed is touched or dropped. */
+export function addWords(have: string, words: string): string {
+  const w = words.trim();
+  if (!w) return have;
+  if (!have.trim()) return have + w;
+  return have + (/\s$/.test(have) ? "" : " ") + w;
+}
+
+/** The SQL a Durable Object gives (only what is used here). */
+type Sql = { exec(q: string, ...bind: unknown[]): { toArray(): Record<string, unknown>[] } };
+
+/**
+ * Count one recording for a person on a day, unless they are at the limit. Returns the count after this one, or null when refused.
+ * A Durable Object runs one call at a time, so two recordings at once cannot both take the last place. The table holds a count
+ * only: never the sound, never the words.
+ */
+export function takeSlot(sql: Sql, memberId: string, day: string, limit = DAILY_RECORDINGS): number | null {
+  sql.exec("CREATE TABLE IF NOT EXISTS talk (member TEXT, day TEXT, n INTEGER, PRIMARY KEY (member, day))");
+  sql.exec("DELETE FROM talk WHERE day < ?", day);
+  const n = Number(sql.exec("SELECT n FROM talk WHERE member = ? AND day = ?", memberId, day).toArray()[0]?.n ?? 0);
+  if (!Number.isInteger(n) || n >= limit) return null;
+  sql.exec("INSERT INTO talk (member, day, n) VALUES (?, ?, 1) ON CONFLICT(member, day) DO UPDATE SET n = n + 1", memberId, day);
+  return n + 1;
+}
 HARBOR_EOF
 
 cat > src/state-writes.ts <<'HARBOR_EOF'

@@ -20,6 +20,7 @@
  * and X-Forwarded-Proto. Harbor trusts both (deployment.ts, origin.ts, ws.ts),
  * so org resolution and self-described URLs (MCP and OAuth metadata) stay correct.
  */
+import { DAILY_RECORDINGS, LINES as VOICE_LINES, WHISPER_MODEL, dayOf, heard, sizeCheck, toBase64 } from "./voice-text";
 import { readNotes } from "./fix";
 import { focusOk, readQuiet } from "./later";
 import { readSub } from "./push";
@@ -292,6 +293,8 @@ const worker = {
     if ((url.pathname === "/api/v1/sprints" || url.pathname === PROGRESS_PATH || url.pathname === APPROVE_PATH) && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return url.pathname === APPROVE_PATH ? sprintApproveRoute(request, env, url) : sprintsRoute(request, env, url);
     }
+    // 24: hold to talk. A short recording in, words out. Signed-in people only; nothing is kept.
+    if (url.pathname === TALK_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) return talkRoute(request, env, url);
     // 255 (647Y): the tool catalog, same sign-in and same allowed origin as the bridge. Read-only.
     if (url.pathname === "/api/v1/catalog" && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return catalogRoute(request, env, url);
@@ -538,6 +541,49 @@ async function loadoutRoute(request: Request, env: Env, url: URL): Promise<Respo
   } catch {
     return g.say(502, { error: "Harbor can't build this screen right now." });
   }
+}
+
+const TALK_PATH = "/api/v1/talk";
+/**
+ * POST /api/v1/talk (runway 24): one recording (audio/*, at most 2 MB) from a signed-in person, 60 a day each. It goes to Whisper on
+ * Workers AI and only words come back, for the text box. The sound and the words are never stored, logged or put in an error.
+ * Nothing here reads the words: saying "approve" or "merge" only returns those words.
+ */
+async function talkRoute(request: Request, env: Env, url: URL): Promise<Response> {
+  const allowed = env.WEB_DOMAIN ? `https://${env.WEB_DOMAIN}` : "";
+  const origin = request.headers.get("Origin"), originOk = !!allowed && origin === allowed;
+  const cors = originOk ? bridgeCors(env, origin) : { Vary: "Origin" };
+  const say: Say = (status, body, extra = {}) => Response.json(body, { status, headers: { ...cors, "Cache-Control": "no-store", ...extra } });
+  if (request.method === "OPTIONS") {
+    if (!originOk) return new Response(null, { status: 403, headers: { Vary: "Origin" } });
+    return new Response(null, { status: 204, headers: { ...cors, "Access-Control-Allow-Methods": "POST", "Access-Control-Allow-Headers": "Content-Type", "Access-Control-Max-Age": "600" } });
+  }
+  if (request.method !== "POST") return say(405, { error: "POST only" }, { Allow: "POST, OPTIONS" });
+  if (!originOk) return say(403, { error: "origin not allowed" });
+  if (!/^audio\//i.test(request.headers.get("Content-Type") ?? "")) return say(415, { error: "audio only" });
+  if (request.headers.get("Authorization")) return say(403, { error: "an agent's key is refused; sign in as a person" });
+  const member = await memberOf(request, env, url);
+  if (!member) return signedOut(env, cors);
+  if (isAgent(member)) return say(403, { error: "an agent is refused; sign in as a person" });
+  const declared = request.headers.get("Content-Length");
+  if (sizeCheck(declared === null ? null : Number(declared)) === "too-big") return say(413, { error: "too-big", text: VOICE_LINES.tooBig });
+  const audio = new Uint8Array(await request.arrayBuffer().catch(() => new ArrayBuffer(0)));
+  const size = sizeCheck(audio.length);
+  if (size === "too-big") return say(413, { error: "too-big", text: VOICE_LINES.tooBig });
+  if (size !== "ok") return say(200, { kind: "silence", text: VOICE_LINES.silence });
+  const used = await (async () => intakeOf(env).talkTake(member.id!, dayOf(Date.now()), DAILY_RECORDINGS))().then((n) => ({ n }), () => null);
+  if (!used) return say(503, { error: "busy", text: VOICE_LINES.busy }); // the count could not be read: that is not "none used"
+  if (used.n === null) return say(429, { error: "limit", text: VOICE_LINES.limit });
+  const gateway = (env.AI_GATEWAY ?? "default").trim();
+  const options = gateway && gateway !== "off" ? { gateway: { id: gateway, metadata: { agent: "harbor", task: "voice.talk", data: "private" } } } : {};
+  let out: unknown;
+  try {
+    out = await env.AI.run(WHISPER_MODEL as Parameters<Ai["run"]>[0], { audio: toBase64(audio) } as never, options as never);
+  } catch {
+    return say(502, { error: "busy", text: VOICE_LINES.busy }); // no detail: an error must not carry the sound or the words
+  }
+  const h = heard(out);
+  return h.kind === "words" ? say(200, { kind: "words", text: h.text }) : h.kind === "silence" ? say(200, { kind: "silence", text: VOICE_LINES.silence }) : say(502, { error: "unreadable", text: VOICE_LINES.unreadable });
 }
 
 const BRIEFING_PATH = "/api/v1/briefing";

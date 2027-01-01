@@ -611,7 +611,7 @@ describe("Station-lite map (T14, runway 34)", () => {
     assert.match(html, /id="station-map"/);
     const css = read("../harbor-app/app.css");
     const reduced = css.slice(css.lastIndexOf("@media (prefers-reduced-motion:reduce)"));
-    assert.match(reduced, /\.station-live\{animation:none\}/);
+    assert.match(reduced, /\.station-live,\.talk\.rec svg\{animation:none\}/);
     assert.doesNotMatch(css, /#station[^{]*\{/);
   });
 });
@@ -954,4 +954,65 @@ describe("pull screen: why a person must look (runway 153, part 2)", () => {
     assert.match(src, /n === undefined \? null/); // an older server says nothing; "could not check" is its own answer
     assert.doesNotMatch(src, /needs[^\n]*innerHTML/);
   });
+});
+
+// Hold to talk (runway 24): with a made-up microphone, a made-up route and a made-up button.
+import { createTalk, addWords as addTalkWords, whyNot, lineFor, SAYS, MAX_BYTES as TALK_MAX } from "../harbor-app/talk.js";
+
+function world({ reply, size = 10, media, clock = { t: 0 } } = {}) {
+  const said = [], on = {}, calls = [], stopped = [];
+  const btn = { classList: { add() {}, remove() {}, toggle() {} }, setAttribute() {}, addEventListener(t, f) { on[t] = f; }, getBoundingClientRect: () => ({ left: 100, right: 144, top: 100, bottom: 144 }), setPointerCapture() {}, set innerHTML(_) {}, disabled: false, type: "" };
+  globalThis.document = { createElement: () => btn };
+  Object.defineProperty(globalThis, "navigator", { value: { mediaDevices: { getUserMedia() {} } }, configurable: true });
+  const area = { value: "", seen: [], focus() {}, dispatchEvent(e) { this.seen.push(e.type); } };
+  class Rec { static isTypeSupported() { return true; } constructor() { this.state = "inactive"; this.mimeType = "audio/webm"; } start() { this.state = "recording"; } stop() { this.state = "inactive"; this.ondataavailable?.({ data: new Blob([new Uint8Array(size)]) }); this.onstop?.(); } }
+  const t = createTalk({ api: "https://api.test", area, say: (s) => said.push(s), env: { media: media ?? (async () => ({ getTracks: () => [{ stop: () => stopped.push(1) }] })), Recorder: Rec, now: () => clock.t,
+    fetch: async (u, i) => { calls.push({ u, i }); if (reply === "offline") throw new TypeError("Failed to fetch"); return reply ?? { ok: true, status: 200, json: async () => ({ kind: "words", text: "approve H-123" }) }; } } });
+  const down = async () => on.pointerdown({ button: 0, preventDefault() {}, pointerId: 1 }), up = () => on.pointerup({});
+  const settle = () => new Promise((r) => setTimeout(r, 5));
+  return { t, area, said, calls, stopped, on, clock, down, up, settle };
+}
+
+test("talk: hold, speak, let go: the words stand in the box after what was there, and nothing is sent", async () => {
+  const w = world(); w.area.value = "Idea:";
+  await w.down(); w.clock.t = 1000; w.up(); await w.settle();
+  assert.equal(w.area.value, "Idea: approve H-123");
+  assert.equal(w.calls.length, 1); assert.equal(w.calls[0].u, "https://api.test/api/v1/talk"); // only the talk route; no message, no approval
+  assert.equal(w.stopped.length, 1); // the microphone is let go
+});
+test("talk: a tap starts, a second tap stops", async () => {
+  const w = world();
+  await w.down(); w.clock.t = 100; w.up(); assert.equal(w.calls.length, 0); // still listening
+  w.clock.t = 2000; await w.down(); w.up(); await w.settle();
+  assert.equal(w.calls.length, 1); assert.equal(w.area.value, "approve H-123");
+});
+test("talk: sliding away while holding cancels and sends nothing", async () => {
+  const w = world();
+  await w.down(); w.on.pointermove({ clientX: 400, clientY: 400 }); w.clock.t = 1000; w.up(); await w.settle();
+  assert.equal(w.calls.length, 0); assert.equal(w.area.value === "", true); assert.equal(w.stopped.length, 1);
+});
+test("talk: permission refused, no microphone and no recorder are three lines, and typing still works", async () => {
+  const a = world({ media: async () => { throw Object.assign(new Error("x"), { name: "NotAllowedError" }); } });
+  await a.down(); assert.equal(a.said.at(-1), SAYS.refused); assert.equal(a.calls.length, 0);
+  const b = world({ media: async () => { throw Object.assign(new Error("x"), { name: "NotFoundError" }); } });
+  await b.down(); assert.equal(b.said.at(-1), SAYS.nomic);
+  assert.equal(whyNot(new Error("other")), SAYS.none);
+  assert.equal(new Set([SAYS.refused, SAYS.nomic, SAYS.none]).size, 3);
+});
+test("talk: a lost connection, silence and a refusal each have their own line; words already typed stay", async () => {
+  const off = world({ reply: "offline" }); off.area.value = "keep"; await off.down(); off.clock.t = 1000; off.up(); await off.settle();
+  assert.equal(off.said.at(-1), SAYS.offline); assert.equal(off.area.value, "keep");
+  const quiet = world({ reply: { ok: true, status: 200, json: async () => ({ kind: "silence", text: "x" }) } });
+  await quiet.down(); quiet.clock.t = 1000; quiet.up(); await quiet.settle(); assert.equal(quiet.said.at(-1), SAYS.silence); assert.equal(quiet.area.value, "");
+  const lim = world({ reply: { ok: false, status: 429, json: async () => ({ text: "limit line" }) } });
+  await lim.down(); lim.clock.t = 1000; lim.up(); await lim.settle(); assert.equal(lim.said.at(-1), "limit line");
+});
+test("talk: too big a recording is stopped here, before it is sent", async () => {
+  const w = world({ size: TALK_MAX + 1 });
+  await w.down(); w.clock.t = 1000; w.up(); await w.settle();
+  assert.equal(w.calls.length, 0); assert.equal(w.said.at(-1), SAYS.long);
+});
+test("talk: helpers", () => {
+  assert.equal(addTalkWords("a", "b"), "a b"); assert.equal(addTalkWords("a", " "), "a");
+  assert.equal(lineFor(401, null), SAYS.signedOut); assert.equal(lineFor(413, null), SAYS.long); assert.equal(lineFor(502, null), SAYS.failed);
 });

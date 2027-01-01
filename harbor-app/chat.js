@@ -9,6 +9,7 @@ import { rowboatFetch } from "./session.js";
 import { rich } from "./rich.js";
 import { toast } from "./pwa.js";
 import { apiHostOf, attachmentMarkdown, blobApiUrl, filesHref, formatBytes, parseMessageParts, uploadBlob } from "./files.js";
+import { createTalk } from "./talk.js";
 
 const ID = /^[A-Za-z0-9_-]{1,80}$/;
 const LIMIT = 200;
@@ -136,7 +137,7 @@ function hhmm(iso) { const d = new Date(iso); return Number.isNaN(+d) ? "" : `${
 /** `decide(messageId)` opens the Decide deck on that poll's card and answers (as a promise) whether it did. `read()` is told when a mark moved. */
 export function createChat({ api: host, apex, org, $, sheet, decide = async () => false, read = () => {} }) {
   let cur = null, members = new Map(), people = [], spaces = new Map(), timer = 0, me = null, sending = false;
-  let attachments = [], attachSeq = 0, viewSeq = 0;
+  let attachments = [], attachSeq = 0, viewSeq = 0, talk = null;
   let msgs = [], rootMsg = null, more = false, drawn = "", newFrom = null, marked = 0, ready = false;
   let chipKey = "", chipsShown = false, bridgeNow = null, bridgeAsked = false;
   // The Bridge answer the app already loaded and kept. Unreadable or missing = no facts = no buttons (never "nothing").
@@ -438,6 +439,7 @@ export function createChat({ api: host, apex, org, $, sheet, decide = async () =
       if (mySeq === viewSeq && cur) { heading(); drawChips(); if (ready) paint(); }
     },
     close() {
+      talk?.cancel();
       if (!cur) return;
       clearInterval(timer);
       viewSeq++;
@@ -449,6 +451,7 @@ export function createChat({ api: host, apex, org, $, sheet, decide = async () =
       // A tap on a button in the dock must not take the keyboard away: the page would move under the finger and miss it.
       document.querySelector(".chat-dock").addEventListener("mousedown", (e) => { if (e.target.closest("button")) e.preventDefault(); });
       $("chat-form").addEventListener("submit", send);
+      talk = createTalk({ api: host, area: input, say: (t) => { $("chat-status").textContent = t; } }); $("chat-talk").replaceWith(talk.button);
       input.addEventListener("input", () => { keep(); grow(); suggest(); });
       input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing && matchMedia("(hover:hover) and (pointer:fine)").matches) send(e); });
       $("chat-plus").addEventListener("click", () => { const box = $("chat-attach"); box.hidden = !box.hidden; $("chat-plus").setAttribute("aria-expanded", String(!box.hidden)); });

@@ -46,6 +46,7 @@
  * proposal use Workers AI through AI Gateway, so our plan never reaches a free tier
  * that trains on prompts. Each agent has a weekly spend cap (AGENT_WEEKLY_USD).
  */
+import { takeSlot } from "./voice-text";
 import { atlasLinks, atlasRoute, renderLinks, specAtlasLines } from "./atlas-store";
 import { RULES_VERSION, brief, briefText, clock, ensureBriefing, holding, notesSince, seenAt, shiftOf, waitingFor, type Agent as ClockAgent, type Answer as ClockAnswer, type Briefing, type Change, type Task as BriefTask } from "./briefing";
 import { AGENT_RECORDS, SEATED_RECORDS, answersTo, payGateOf, recordForEngine } from "./agent-records";
@@ -3768,6 +3769,12 @@ export class IntakeBrain extends DurableObject<Env> {
   // ── later and quiet hours (306) ────────────────────────────────────────────
   private waitingItems(): Map<string, string> {
     return new Map(this.ctx.storage.sql.exec("SELECT id, title, card FROM items WHERE status IN ('posted','spec')").toArray().map((r) => [trackerId(String(r.id)), String((JSON.parse(String(r.card ?? "null")) as { proposal_title?: string } | null)?.proposal_title || r.title || "")]));
+  }
+  /**
+   * Hold to talk (runway 24): count one recording for a person on a day, unless they are at the limit (null = refused). See takeSlot.
+   */
+  async talkTake(memberId: string, day: string, limit: number): Promise<number | null> {
+    return takeSlot(this.ctx.storage.sql, memberId, day, limit);
   }
   /** What one person put off, and what has come back to them. */
   async laterOf(memberId: string): Promise<{ later: Record<string, number>; back: string[] }> {
