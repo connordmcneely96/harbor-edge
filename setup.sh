@@ -2641,6 +2641,188 @@ export function queueText(list: ReviewQueue): string {
 }
 HARBOR_EOF
 
+cat > src/catch-up.ts <<'HARBOR_EOF'
+// Catch-up for one person (runway 286, part 1). Pure code: no model, no network; the caller passes the clock in.
+//
+// Input fields, one name each:
+//   person: { id, name?, lastMessageAt? } — lastMessageAt null or missing means "not on record" (shows the last 24 hours).
+//   events: { at, what, routine? } — routine events are counted, not listed.
+//   waiting: { changes?, evidence?, risk?, choice?, undo?, at?, private?, owner?, decision?, closed?, date?,
+//              used?, limit?, deadlineAt?, remainingMs?, reports? }.
+// A list that isn't a list was not read. It says so, and is never shown as "nothing".
+// Each missing part prints "unknown"; a missing owner prints "no owner".
+// Over-limit, deadline and report checks use escalation() in src/needs-person.ts (equal is not over).
+
+import { scrub } from "./attempts";
+import { escalation, type EscalateInput } from "./needs-person";
+
+export interface CatchUpPerson { id: string; name?: string; lastMessageAt?: number | null }
+export interface CatchUpEvent { at: number; what: string; routine?: boolean }
+export interface CatchUpWaiting extends Pick<EscalateInput, "used" | "limit" | "deadlineAt" | "remainingMs" | "reports"> {
+  changes?: string | null;
+  evidence?: string | null;
+  risk?: string | null;
+  choice?: string | null;
+  undo?: string | null;
+  at?: number | null;
+  private?: boolean;
+  owner?: string | null;
+  decision?: boolean;
+  closed?: boolean;
+  date?: number | null;
+}
+
+const DAY = 24 * 3_600_000;
+const SHOW = 7;
+const EVENT_WORDS = 90;
+
+const words = (s: string) => s.split(/\s+/).filter(Boolean).length;
+const textOf = (v: unknown, max = 160): string => (typeof v === "string" ? scrub(v, max) : "");
+const part = (v: unknown, max = 160): string => textOf(v, max) || "unknown";
+const dayOf = (at: unknown): string => {
+  if (typeof at !== "number" || !Number.isFinite(at)) return "unknown";
+  const d = new Date(at);
+  return Number.isNaN(d.getTime()) ? "unknown" : d.toISOString().slice(0, 10);
+};
+const ownerOf = (w: CatchUpWaiting): string => (typeof w.owner === "string" && w.owner.trim() ? scrub(w.owner, 60) : "no owner");
+/** The caller gives one thing in the singular: "small merge", "reply". */
+const plural = (label: string, n: number): string =>
+  n === 1 || /s$/i.test(label) ? label : /[^aeiou]y$/i.test(label) ? `${label.slice(0, -1)}ies` : /(?:ch|sh|x)$/i.test(label) ? `${label}es` : `${label}s`;
+
+function tierOf(w: CatchUpWaiting, now: number): number {
+  const input: EscalateInput = { now };
+  if (w.used != null) input.used = w.used;
+  if (w.limit != null) input.limit = w.limit;
+  if (w.deadlineAt != null) input.deadlineAt = w.deadlineAt;
+  if (w.remainingMs != null) input.remainingMs = w.remainingMs;
+  if (Array.isArray(w.reports)) input.reports = w.reports;
+  const reasons = escalation(input);
+  if (reasons.some((r) => r.startsWith("over its limit"))) return 0;
+  if (reasons.some((r) => r.startsWith("its deadline"))) return 1;
+  if (reasons.some((r) => !r.startsWith("the clock"))) return 2;
+  return 3;
+}
+
+function eventSummary(events: CatchUpEvent[], last: number | null, now: number): string {
+  const cutoff = last === null ? now - DAY : last;
+  const changed = events
+    .filter((e) => e && typeof e === "object" && Number.isFinite(e.at) && textOf(e.what))
+    .filter((e) => (last === null ? e.at >= cutoff && e.at <= now : e.at > cutoff && e.at <= now))
+    .sort((a, b) => a.at - b.at);
+
+  const head = last === null ? "I don't know when you were last here." : "";
+  if (!changed.length) {
+    return last === null
+      ? `${head} Nothing changed in the last 24 hours.`
+      : "Nothing changed since your last message.";
+  }
+
+  const listed: string[] = [];
+  const routine = new Map<string, number>();
+  for (const e of changed) {
+    const what = textOf(e.what, 100);
+    if (e.routine) routine.set(what, (routine.get(what) ?? 0) + 1);
+    else listed.push(what);
+  }
+  const parts = [...listed];
+  for (const [what, n] of routine) parts.push(`${n} ${plural(what, n)}`);
+
+  const prefix = last === null ? `${head} Last 24 hours: ` : "Since your last message: ";
+  let count = words(prefix);
+  const kept: string[] = [];
+  let left = 0;
+  for (const p of parts) {
+    const w = words(p);
+    if (count + w + (kept.length ? 1 : 0) <= EVENT_WORDS) {
+      kept.push(p);
+      count += w + (kept.length > 1 ? 1 : 0);
+    } else left++;
+  }
+  if (left) kept.push(`and ${left} more`);
+  if (!kept.length) return `${last === null ? head + " " : ""}There was more change than fits here.`;
+  return `${prefix}${kept.join("; ")}.`;
+}
+
+/** One person's catch-up: what changed since their last message, then what waits for them (seven at most). */
+export function catchUp(person: CatchUpPerson, events: CatchUpEvent[] | null, waiting: CatchUpWaiting[] | null, now: number): string {
+  const me = person && typeof person === "object" ? person : ({} as CatchUpPerson);
+  const last = typeof me.lastMessageAt === "number" && Number.isFinite(me.lastMessageAt) ? me.lastMessageAt : null;
+  const head = Array.isArray(events) ? eventSummary(events, last, now) : "I could not read what changed.";
+  if (!Array.isArray(waiting)) return `${head} I could not read what waits for you.`;
+
+  const list = waiting
+    .filter((w): w is CatchUpWaiting => !!w && typeof w === "object")
+    .filter((w) => !w.closed)
+    .filter((w) => !w.private || (typeof me.id === "string" && !!me.id && w.owner === me.id))
+    .map((w, i) => ({ w, i, tier: tierOf(w, now) }))
+    .sort((a, b) => a.tier - b.tier
+      || ((typeof a.w.at === "number" && Number.isFinite(a.w.at) ? a.w.at : Infinity)
+        - (typeof b.w.at === "number" && Number.isFinite(b.w.at) ? b.w.at : Infinity))
+      || a.i - b.i)
+    .map((x) => x.w);
+
+  if (!list.length) return `${head} Nothing waits for you.`;
+
+  const shown = list.slice(0, SHOW);
+  const lines = [head, "", `Waiting for you (${shown.length} of ${list.length}):`];
+  shown.forEach((w, n) => {
+    lines.push(`${n + 1}. ${part(w.changes, 200)}`);
+    lines.push(`   Evidence: ${part(w.evidence, 200)}`);
+    lines.push(`   Risk: ${part(w.risk, 200)}`);
+    lines.push(`   Choice: ${part(w.choice, 200)}`);
+    lines.push(`   Undo: ${part(w.undo, 200)}`);
+    if (w.decision) {
+      lines.push(`   Owner: ${ownerOf(w)}`);
+      lines.push(`   Date: ${dayOf(w.date)}`);
+    }
+  });
+  if (list.length > shown.length) lines.push(`… and ${list.length - shown.length} more.`);
+  return lines.join("\n");
+}
+
+const UNSAFE = /```|`|https?:\/\/|\]\(/;
+
+/** The same message with shorter sentences, by fixed rules only; returns it unchanged when a split is not provably safe. */
+export function plainer(text: string): string {
+  if (typeof text !== "string" || !text || UNSAFE.test(text)) return text;
+  let out = "";
+  let depth = 0;
+  let quote = "";
+  let changed = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (quote) {
+      out += c;
+      if (c === "\\" && i + 1 < text.length) out += text[++i];
+      else if (c === quote) quote = "";
+      continue;
+    }
+    if (c === '"' || (c === "'" && !/[A-Za-z0-9]/.test(text[i - 1] ?? ""))) {
+      quote = c;
+      out += c;
+      continue;
+    }
+    if (c === "(" || c === "[" || c === "{") depth++;
+    else if ((c === ")" || c === "]" || c === "}") && depth > 0) depth--;
+    if (c === ":" && depth === 0) return text; // what follows a colon is often one list; splitting it could change what it covers
+    if (c === ";" && depth === 0) {
+      let j = i + 1;
+      while (j < text.length && /\s/.test(text[j]!)) j++;
+      // A name such as iPhone or pnpm@9 keeps its own letters.
+      if (j > i + 1 && /^(?:[A-Za-z][a-z']*)(?=[\s,.!?;]|$)/.test(text.slice(j))) {
+        out += "." + text.slice(i + 1, j) + text[j]!.toUpperCase();
+        i = j;
+        changed = true;
+        continue;
+      }
+    }
+    out += c;
+  }
+  if (quote || depth !== 0) return text;
+  return changed ? out : text;
+}
+HARBOR_EOF
+
 cat > src/charter.ts <<'HARBOR_EOF'
 // Charter check (runway 87, part 1, #348): an agent is ready to work only when its charter has all five parts.
 //
@@ -4391,6 +4573,90 @@ export function checkPayment(input: PaymentCheckInput, rules: readonly ProviderR
   }
 
   return { allowed: false, answer: "ask", reason: row.reason, row };
+}
+
+// ── Runway 250, part 2: the rules are enforced where a way of paying is set and where a run starts ──
+
+/** A rule older than this says "read a while ago" beside the answer. It never changes the answer. */
+export const STALE_DAYS = 90;
+const DAY_MS = 86_400_000;
+
+/** A short plain name, or a fixed phrase: what an unknown input is called in a line a person reads. Never a long or odd string. */
+export const plainName = (value: unknown): string => describe(value);
+
+/** True (stale), false (fresh) or null (the date or the clock could not be read: never turned into fresh or stale). */
+export function ruleAge(dateRead: string, now: number): boolean | null {
+  const read = /^\d{4}-\d{2}-\d{2}$/.test(dateRead) ? Date.parse(dateRead) : NaN;
+  if (!Number.isFinite(read) || typeof now !== "number" || !Number.isFinite(now)) return null;
+  return now - read > STALE_DAYS * DAY_MS;
+}
+
+export type PayVerdict = "go" | "stop" | "ask";
+export interface PayGate {
+  /** `go`: start it. `stop`: refused. `ask`: a person on MERGE_MEMBERS decides; not started meanwhile. */
+  verdict: PayVerdict;
+  /** A rule would have stopped it or asked, but it runs today, so it keeps running and a person decides. */
+  grandfathered: boolean;
+  /** Could not tell which provider or way (or none recorded): always `ask`. */
+  unknown: boolean;
+  stale: boolean | null;
+  /** One line: what was asked, why, the page it comes from and the date it was read. */
+  line: string;
+  decision: PaymentDecision | null;
+}
+
+export interface PayGateInput {
+  /** The agent's engine in src/agent-records.ts. */
+  engine: unknown;
+  /** How it pays now. `null`/missing = not on record. */
+  way: unknown;
+  content?: unknown;
+  now: number;
+  /** True only for an agent in RUNNING_TODAY whose way is the one it runs on today. */
+  running?: boolean;
+}
+
+const oneLine = (s: string): string => s.replace(/\s+/g, " ").trim().replace(/[.\s]+$/, "");
+const ageNote = (stale: boolean | null): string => (stale === null ? " (age not checked)" : stale ? " (read a while ago)" : "");
+
+/**
+ * Ask the rules before a way of paying is set or a run starts. Pure. Only "yes" is `go`, except for an agent that runs today:
+ * that one keeps running (`grandfathered`) and the line says what a person must decide. Unknown maker or way is `ask`.
+ */
+export function gatePayment(input: PayGateInput, rules: readonly ProviderRule[] = PROVIDER_RULES): PayGate {
+  const engine = typeof input?.engine === "string" ? input.engine : "";
+  const provider = providerOfEngine(engine.trim().toLowerCase());
+  const way = asOneOf(PAYMENT_WAYS, input?.way);
+  const now = input?.now;
+  if (!provider || !way) {
+    const asked = `${provider ?? plainName(engine)} paid by ${way ?? (normalize(input?.way) === null ? "not on record" : plainName(input?.way))}`;
+    return { verdict: "ask", grandfathered: false, unknown: true, stale: null, decision: null, line: `Asked: ${asked}. A person decides: the maker or the way is not one Harbor has a rule for. Source: none.` };
+  }
+  const decision = checkPayment({ provider, way, content: input.content }, rules);
+  const row = decision.row;
+  const stale = row ? ruleAge(row.dateRead, now) : null;
+  const what = decision.allowed ? "Allowed" : decision.answer === "no" ? "Not allowed" : "A person decides";
+  const src = row ? `${row.source}, read ${row.dateRead}${ageNote(stale)}` : "none";
+  const line = `Asked: ${provider} paid by ${way}. ${what}: ${oneLine(decision.reason)}. Source: ${src}.`;
+  if (decision.allowed) return { verdict: "go", grandfathered: false, unknown: false, stale, line, decision };
+  // Private content in the free pool is a data rule, not a payment rule: no agent is excused from it.
+  const excused = input.running === true && input.content === undefined;
+  if (excused) return { verdict: "go", grandfathered: true, unknown: false, stale, line, decision };
+  return { verdict: decision.answer === "no" ? "stop" : "ask", grandfathered: false, unknown: false, stale, line, decision };
+}
+
+/** Nothing moves from a plan (or any other way) to a paid key by itself: only a person may make that change. */
+export function paymentChangeRefusal(from: unknown, to: unknown, by: "person" | "system" | "agent"): string | null {
+  const a = asOneOf(PAYMENT_WAYS, from), b = asOneOf(PAYMENT_WAYS, to);
+  if (b === "own-key" && a !== "own-key" && by !== "person") return "Only a person may move an agent onto a paid API key; it never happens by itself.";
+  return null;
+}
+
+/** "pay <agent>" from an @LLD Agent message (the @ name already removed). Null when it is not that command. */
+export function payIntent(text: string): { agent: string } | null {
+  // Three words at most: "pay attention to the invoice" is talk, not a question about an agent.
+  const m = /^pay\s+(?!attention\b)(\S+(?:\s+\S+){0,2})$/i.exec(String(text ?? "").trim().replace(/[?.!]+$/, ""));
+  return m && m[1]!.length <= 80 ? { agent: m[1]! } : null;
 }
 HARBOR_EOF
 
@@ -7349,8 +7615,10 @@ import { callTool, checkPlan, listGated, mcpIntent, mcpServers, tokenVar, type M
 import { LISTING_START, approveTool, checkTool, gateFor, gateStates, gateStatus, switchTool, toolGateIntent, turnOff, type SwitchAnswer, type SwitchRequest } from "./tool-gate";
 import { connectionsText, cutServer, openConnection, parseScopeCommand, scopeRefusal, spaceRefs, type ScopeCommand } from "./connection-scope";
 import { renderSkill, renderSkills, skillsIntent } from "./skills";
+import { payIntent } from "./provider-rules";
 import { nightCommand } from "./night-shift"; // runway 284, part 2
 import { deadLetterCommand } from "./dead-letter";
+import { candidatesText, scriptCandidatesIntent } from "./script-candidates";
 import { receiptsCommand } from "./doc-receipt";
 import { quizCommand } from "./knowledge-quiz";
 import { askDelivery } from "./delivery-words"; // runway 148, part 2
@@ -7828,6 +8096,8 @@ export class AgentBrain extends DurableObject<Env> {
       // Read from the generated list only: nothing is fetched, installed or run.
       const si = action === "chat" ? skillsIntent(withoutSelf(inv.trigger.body, selfName)) : null;
       if (si) return void (await say(si.kind === "list" ? renderSkills(servers.map((x) => x.name)) : renderSkill(si.name, this.env.KNOWLEDGE_GH_REPO)));
+      const pi = action === "chat" ? payIntent(withoutSelf(inv.trigger.body, selfName)) : null; // 250: how an agent pays, no model
+      if (pi) return void (await say(await intake.payAnswer(pi.agent)));
       const mi = action === "chat" && servers.length ? mcpIntent(withoutSelf(inv.trigger.body, selfName), servers.map((x) => x.name)) : null;
       if (mi) {
         await this.report(inv.id, { state: "working", activity: mi.kind === "list" ? "Reading tool lists" : `Asking ${mi.server}` });
@@ -7864,7 +8134,8 @@ export class AgentBrain extends DurableObject<Env> {
       if (fm) { await this.loadNames(); return void (await say(await intake.foremanCommand(fm, spaceId, threadRootId, { id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "someone", agent: this.agents.has(inv.trigger.authorId) }))); }
       // Runway 192, part 2: "set aside", "try again <n>", "drop <n>". Before the rest: "drop 12" is not a card's tracker ID.
       const dl = action === "chat" ? deadLetterCommand(inv.trigger.body, selfName) : null;
-      if (dl) { await this.loadNames(); return void (await say(await intake.deadLetters(dl, !this.agents.has(inv.trigger.authorId), spaceId).catch(() => "Could not read the set-aside list. That is not the same as nothing set aside."))); }
+      if (dl) { await this.loadNames(); return void (await say(await intake.deadLetters(dl, !this.agents.has(inv.trigger.authorId), spaceId, inv.trigger.authorId).catch(() => "Could not read the set-aside list. That is not the same as nothing set aside."))); }
+      if (action === "chat" && scriptCandidatesIntent(withoutSelf(inv.trigger.body, selfName))) return void (await say(await intake.scriptCandidates(spaceId).catch(() => candidatesText(null)))); // runway 171, part 2
       const dr = action === "chat" ? receiptsCommand(inv.trigger.body, selfName) : null; // runway 194: receipts / undo <n>
       if (dr) { await this.loadNames(); return void (await say(await intake.docReceipts(dr, !this.agents.has(inv.trigger.authorId), this.names.get(inv.trigger.authorId) ?? "someone", spaceId))); }
       // People decide. An agent can mention this agent too (Grok and Gemini, 22 Dec), so its words never approve or start anything.
@@ -10383,7 +10654,8 @@ cat > src/intake.ts <<'HARBOR_EOF'
  */
 import { atlasLinks, atlasRoute, renderLinks, specAtlasLines } from "./atlas-store";
 import { RULES_VERSION, brief, briefText, clock, ensureBriefing, holding, notesSince, seenAt, shiftOf, waitingFor, type Agent as ClockAgent, type Answer as ClockAnswer, type Briefing, type Change, type Task as BriefTask } from "./briefing";
-import { AGENT_RECORDS, SEATED_RECORDS, answersTo } from "./agent-records";
+import { AGENT_RECORDS, SEATED_RECORDS, answersTo, payGateOf, recordForEngine } from "./agent-records";
+import { plainName as payName } from "./provider-rules";
 import { dailyUnplanned, noteAgentSeen, scanUnplanned } from "./roster-guard"; // runway 135, part 2
 import { check as seatCheck, SEAT_GATE, watchCall, watchLine } from "./seat-rights";
 import { BACKUP_RUN, backupLine, isLate, type BackupDrill } from "./backups";
@@ -10462,11 +10734,12 @@ import { saveAndCheck, sameMeaning, sayResult } from "./read-back";
 import { ANSWER_MS, CHAT_MS, OnePass, within } from "./within";
 import { changeMap, readMap, sprintHistory, type Kv, type SprintMap } from "./state-writes"; // runway 165, part 2
 import { dropReceipt, ensureDocReceipts, listReceipts, recordChange, undo as undoReceipt } from "./doc-receipt";
-import { dropOne, ensureResends, keep, keepFailed, listSetAside, noticeTick, sendOne, tick as resendTick, tryAgain, watchSend, type Place, type Seen } from "./dead-letter";
+import { countSay, fetchCopy, keepEvent, listCopies } from "./event-copy";
+import { dropOne, ensureResends, keep, keepFailed, listSetAside, noticeTick, sendOne, tick as resendTick, tryAgain, watchSend, type DeadLetterCmd, type Place, type Seen } from "./dead-letter";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet, ROUNDUP_HOUR, roundup } from "./later";
 import { costsOf, qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
 import { watchHook, writeWatchLine, watchWrite } from "./write-gate";
-import { KEY_FIX, ensureOutbox, keyRefused, logWrite, once, outboxLine, outcomeOf, unsettled } from "./outbox";
+import { EffectUnknown, actKey, KEY_FIX, LOOK_AGAIN, LOOK_FIRST, ensureOutbox, findOwnMarked, hashText, keyRefused, logWrite, markOf, once, outboxLine, outcomeOf, tellOnce, unsettled } from "./outbox";
 import { claimLine, forJudging } from "./claims";
 import { cardLine, compact, scan, weekLine } from "./manual-work";
 import { redText, whyRed, type Job, type Why } from "./red";
@@ -10477,7 +10750,8 @@ import { silenceLine, silenceWatch } from "./silence";
 import { tideReport, type Fact, type TideReport } from "./tide";
 import { readTeam, recordLine, recordNight, type RecordIO } from "./room-record";
 import { ensureHealth, KEEP_MS as HEALTH_KEEP_MS, lookDue, ROLLBACK_PATH, ROWS_MAX, verdict, type Hit } from "./health";
-import { logFor, noteOf, recordPullFiles, recordRun } from "./work-log";
+import { logFor, noteOf, readRunShapes, recordPullFiles, recordRun } from "./work-log";
+import { candidatesText, findCandidates } from "./script-candidates";
 import { pullReceiptText, receiptDue } from "./receipt";
 import { crewOf, heldBy, newestRuns, pullFor, runOf, sayComment, sayProblem, type GhComment, type GhIssue, type Run } from "./live";
 import { HUB_LABEL, HUB_READ_ERROR, HUB_RECHECK_MS, apiBillingOn, buildHubLines, decideBilling, heartbeatDue, answerComment, hubCapabilities, hubIssue, hubProgress, needsYou, hubRepos, isAdmin, pickRepo, type HubInvocation, type HubLine, type HubRowInput, type HubSeatInput } from "./hub";
@@ -12415,6 +12689,29 @@ export class IntakeBrain extends DurableObject<Env> {
     ].join("\n");
   }
 
+  /**
+   * One comment, made once (runway 39, part 2). The key is the act; the body carries a hidden mark for it. To look, Harbor reads
+   * every comment on the issue and believes the mark only in one written by its own account. Throws EffectUnknown when it can't tell.
+   */
+  private async onceComment(repo: string, issue: number, key: string, kind: string, body: string, who = ""): Promise<{ html_url?: string; id?: number; repeated: boolean }> {
+    const mark = markOf(key);
+    const find = async () => {
+      const me = String(((await this.gh("GET", "/user")) as { login?: string } | null)?.login ?? "");
+      for (let page = 1; page <= 30; page++) {
+        const got = await this.gh("GET", `/repos/${repo}/issues/${issue}/comments?per_page=100&page=${page}`);
+        if (!Array.isArray(got)) throw new Error("GitHub's list of comments could not be read");
+        const hit = findOwnMarked(got as { id?: number; html_url?: string; body?: string | null; user?: { login?: string | null } | null }[], mark, me);
+        if (hit) return hit;
+        if (got.length < 100) return null;
+      }
+      throw new Error("too many comments to read them all");
+    };
+    const r = await once<{ id?: number; html_url?: string }>(this.ctx.storage.sql, { key, kind, target: `${repo}#${issue}`, who }, () => this.gh("POST", `/repos/${repo}/issues/${issue}/comments`, { body: `${body}\n\n${mark}` }) as Promise<{ id?: number; html_url?: string }>, find, (c) => `comment ${c.id ?? ""}`.trim());
+    return { ...r.value, repeated: r.repeated };
+  }
+  /** Words for a person when Harbor can't tell whether a write happened: the first time in full, then short. */
+  private lookText(err: EffectUnknown): string { return tellOnce(this.ctx.storage.sql, err.key) ? LOOK_FIRST : LOOK_AGAIN; }
+
   /** The issue that carries a marker, among the newest hundred, or null. Throws when GitHub can't be read: "can't tell" is not "not there". */
   private async findIssue(repo: string, mark: string): Promise<FiledIssue | null> {
     const recent = (await this.gh("GET", `/repos/${repo}/issues?state=all&per_page=100&sort=created&direction=desc`)) as (FiledIssue & { body?: string | null })[];
@@ -12864,13 +13161,14 @@ export class IntakeBrain extends DurableObject<Env> {
           const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; displayName: string }[] };
           const who = members.find((m) => m.id === inv.trigger.authorId)?.displayName ?? "someone";
           const at = Date.now();
-          await this.gh("POST", `/repos/${String(asked.repo)}/issues/${Number(asked.issue)}/comments`, { body: answerComment(inv.trigger.body, who, Number(asked.issue)) });
+          await this.onceComment(String(asked.repo), Number(asked.issue), `answer:${inv.id}`, "answer", answerComment(inv.trigger.body, who, Number(asked.issue)), who);
           await this.ctx.storage.put(`hub:answered:${inv.answers}`, at);
           this.ctx.storage.sql.exec("UPDATE hub SET state = 'working', reported_at = ? WHERE id = ?", at, inv.answers);
           await call("POST", `/v1/agent/invocations/${inv.answers}/update`, { state: "working", activity: "Building again with your answer" });
           await call("POST", `/v1/agent/invocations/${inv.id}/update`, { state: "done" });
         } catch (err) {
-          await call("POST", `/v1/agent/invocations/${inv.id}/update`, { state: "failed", error: `I couldn't pass your answer on: ${String(err).slice(0, 160)}` }).catch(() => {});
+          const words = err instanceof EffectUnknown ? this.lookText(err) : `I couldn't pass your answer on: ${String(err).slice(0, 160)}`;
+          await call("POST", `/v1/agent/invocations/${inv.id}/update`, { state: "failed", error: words }).catch(() => {});
         }
         continue;
       }
@@ -13294,10 +13592,15 @@ export class IntakeBrain extends DurableObject<Env> {
     if (Array.isArray(comments) && comments.some((c) => String(c.created_at) > v.at && (c.body ?? "").includes("@claude"))) return false;
     const key = `build-retry:${item.id}`;
     if ((await this.paused()) || (await this.ctx.storage.get(key))) return false;
-    await this.ctx.storage.put(key, new Date().toISOString()); // before the comment: a crash costs the retry, never a loop
     try {
-      await this.gh("POST", `/repos/${repo}/issues/${item.issue}/comments`, { body: "@claude The last run stopped with an error. Try this issue once more, from the start. Follow AGENTS.md. (Harbor's one automatic retry.)" });
+      await this.onceComment(repo, Number(item.issue), key, "retry comment", "@claude The last run stopped with an error. Try this issue once more, from the start. Follow AGENTS.md. (Harbor's one automatic retry.)");
+      await this.ctx.storage.put(key, new Date().toISOString()); // after the comment is on record: one retry, ever
     } catch (err) {
+      if (err instanceof EffectUnknown) { // nobody knows yet: the next pass looks before it sends
+        if (tellOnce(this.ctx.storage.sql, err.key)) await this.alert({ level: "normal", fyi: true, title: "Build retry not confirmed", body: LOOK_FIRST, url: this.webUrl() }).catch(() => {});
+        return false;
+      }
+      if (outcomeOf(err) === "refused") await this.ctx.storage.put(key, new Date().toISOString()); // a no: the one retry is spent
       console.error(JSON.stringify({ msg: "build retry failed", error: String(err).slice(0, 200) }));
       return false;
     }
@@ -14230,10 +14533,11 @@ export class IntakeBrain extends DurableObject<Env> {
       const issue = (await this.gh("GET", `/repos/${repo}/issues/${number}`)) as GhIssue;
       if (issue.state !== "open") { this.saidLast.delete(key); return { status: 409, ok: false, text: "That one is closed. Start something new instead." }; }
       const pull = issue.pull_request ? number : pullFor(number, (await this.gh("GET", `/repos/${repo}/pulls?state=open&per_page=100`)) as { number: number; body?: string | null; head?: { ref?: string } }[]);
-      const c = (await this.gh("POST", `/repos/${repo}/issues/${pull ?? number}/comments`, { body: sayComment(text, who, pull !== null) })) as { html_url?: string };
+      const c = await this.onceComment(repo, pull ?? number, actKey(this.ctx.storage.sql, `say:${repo.toLowerCase()}#${pull ?? number}:${hashText(text.trim())}`), "follow-up", sayComment(text, who, pull !== null), who);
       this.liveCache = null;
       return { status: 200, ok: true, text: pull ? `Sent. It goes on with pull request #${pull}.` : "Sent. The builder takes it up as soon as it is free.", ...(c.html_url ? { link: c.html_url } : {}) };
     } catch (err) {
+      if (err instanceof EffectUnknown) return { status: 502, ok: false, text: this.lookText(err) }; // the tap stays counted: a second one waits for the look
       this.saidLast.delete(key);
       if (keyRefused(err)) return { status: 502, ok: false, text: `GitHub refused it, so nothing was sent. ${KEY_FIX}` };
       console.error(JSON.stringify({ msg: "follow-up not sent", repo, number, error: String(err).slice(0, 200) }));
@@ -14322,12 +14626,13 @@ export class IntakeBrain extends DurableObject<Env> {
       const bad = notesProblem(notes, files);
       if (bad) return { status: 400, ok: false, text: bad };
       sent = true;
-      await this.gh("POST", `/repos/${repo}/issues/${pr}/comments`, { body: fixComment(notes, files, who, sha) });
+      await this.onceComment(repo, pr, actKey(this.ctx.storage.sql, `fix:${repo.toLowerCase()}#${pr}:${sha}:${hashText(JSON.stringify(notes) + "\n" + who)}`), "fix comment", fixComment(notes, files, who, sha), who);
       this.ctx.storage.sql.exec("INSERT OR REPLACE INTO fixes (repo, pr, sha, at, who, member, n, told, paths) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)", repo.toLowerCase(), pr, sha, Date.now(), who.slice(0, 60), memberId, notes.length, JSON.stringify([...new Set(notes.map((x) => x.path))]));
       this.liveCache = null;
       return { status: 200, ok: true, text: "Sent. The builder works on this same pull request, and Harbor tells you when a new commit is in." };
     } catch (err) {
       console.error(JSON.stringify({ msg: "fix not sent", repo, pr, error: String(err).slice(0, 200) }));
+      if (err instanceof EffectUnknown) return { status: 502, ok: false, text: `${this.lookText(err)} Your notes are kept.` };
       if (sent && keyRefused(err)) return { status: 502, ok: false, text: `GitHub refused it: Harbor's key can't write on pull requests. Nothing was sent, and your notes are kept. ${KEY_FIX}` };
       return { status: 502, ok: false, text: sent ? "Harbor lost GitHub's answer. Look at the pull request on GitHub before you send it again." : "GitHub didn't answer. Nothing was sent, and your notes are kept." };
     } finally { this.fixing.delete(key); }
@@ -14383,14 +14688,13 @@ export class IntakeBrain extends DurableObject<Env> {
       if (no) return { status: 409, ok: false, text: no };
       const name = who.replace(/[^\p{L}\p{N} .'-]/gu, "").trim().slice(0, 60) || "a teammate";
       sent = true;
-      await this.gh("PUT", `/repos/${repo}/pulls/${pr}/merge`, { sha, merge_method: "merge", commit_message: `Merged from Harbor by ${name} (member ${memberId}).` });
-      return { status: 200, ok: true, text: "Merged." };
+      // The pull request's own state is the look: merged means it happened, whoever's answer was lost. Pinned to the commit shown.
+      const r = await once<{ merged?: boolean }>(this.ctx.storage.sql, { key: `merge:${repo.toLowerCase()}#${pr}:${sha}`, kind: "merge", target: `${repo}#${pr}`, who: name }, () => this.gh("PUT", `/repos/${repo}/pulls/${pr}/merge`, { sha, merge_method: "merge", commit_message: `Merged from Harbor by ${name} (member ${memberId}).` }) as Promise<{ merged?: boolean }>, async () => ((await read()).merged ? { merged: true } : null), () => "merged");
+      return { status: 200, ok: true, text: r.repeated ? "It was already merged." : "Merged." };
     } catch (err) {
       console.error(JSON.stringify({ msg: "merge from Harbor failed", repo, pr, error: String(err).slice(0, 200) }));
+      if (err instanceof EffectUnknown) return { status: 502, ok: false, text: this.lookText(err) };
       if (!sent) return { status: 502, ok: false, text: "GitHub didn't answer. Nothing was merged." };
-      const now = await read().catch(() => null);
-      if (now?.merged) return { status: 200, ok: true, text: "Merged." };
-      if (!now) return { status: 502, ok: false, text: "Harbor lost GitHub's answer. Look on GitHub before you try again." };
       return / → 403 /.test(String(err)) ? { status: 403, ok: false, text: "Harbor's GitHub key isn't allowed to merge. Merge it on GitHub." } : { status: 409, ok: false, text: "GitHub refused the merge. Nothing was merged." };
     }
   }
@@ -14628,13 +14932,37 @@ export class IntakeBrain extends DurableObject<Env> {
     } }).catch((err) => console.error(JSON.stringify({ msg: "resend round failed", error: String(err).slice(0, 120) })));
     await noticeTick(r, now, async (text) => void (await this.alert({ level: "high", title: "Harbor could not send some things", body: text, url: this.webUrl() }, { isNotice: true }))).catch((err) => console.error(JSON.stringify({ msg: "resend notice failed", error: String(err).slice(0, 120) })));
   }
+  /** `@LLD Agent could be scripts` (runway 171). Reads the work log's kinds and order of steps; writes nothing, turns nothing off. */
+  scriptCandidates(spaceId = "", now = Date.now()): string {
+    try {
+      const shapes = readRunShapes(this.ctx.storage.sql, now);
+      if (shapes.status === "could not read") return candidatesText(null);
+      // The log keeps no routine name for a run and no tool list, so no run can be placed in a routine: never guessed from a title.
+      return candidatesText(findCandidates(shapes.runs.map((r) => ({ id: r.id, steps: r.steps, space: r.space })), { reader: { space: spaceId || null } }));
+    } catch { return candidatesText(null); }
+  }
   /** `@LLD Agent set aside` / `try again <id>` / `drop <id>`. Only a person changes anything. */
-  async deadLetters(c: { op: "list" } | { op: "again" | "drop"; id: number | null }, person: boolean, spaceId = ""): Promise<string> {
+  async deadLetters(c: DeadLetterCmd, person: boolean, spaceId = "", memberId = ""): Promise<string> {
+    if (c.op === "events" || c.op === "event") return this.failedEvents(c, person, spaceId, memberId);
     const r = this.resends(), now = Date.now();
     if (!r) return "Could not read the set-aside list. That is not the same as nothing set aside.";
     if (c.op === "list") return listSetAside(r, now, !!spaceId && (await this.isPrivateSpace(spaceId).catch(() => false)));
     if (!person) return "Only a person can do that.";
     return c.id === null ? "Say which one: `try again <id>` or `drop <id>`." : c.op === "again" ? tryAgain(r, c.id, now) : dropOne(r, c.id, now);
+  }
+
+  /**
+   * Runway 164, part 2: `@LLD Agent failed events` / `failed event <id>`. The bodies only go to a person on MERGE_MEMBERS, in a private thread.
+   * Anywhere else (or when the asker or the thread can't be told) it is the count and where to ask.
+   */
+  private async failedEvents(c: { op: "events" } | { op: "event"; id: number }, person: boolean, spaceId: string, memberId: string): Promise<string> {
+    let sql: DurableObjectStorage["sql"];
+    try { sql = this.ctx.storage.sql; } catch { return "Could not read the failed events. That is not the same as none."; }
+    const now = Date.now();
+    const priv = !!spaceId && (await this.isPrivateSpace(spaceId).catch(() => false)); // can't tell: not private
+    if (!priv) return countSay(sql, now);
+    if (!person || !mayMerge(this.env.MERGE_MEMBERS, memberId)) return "Only the people named in Harbor's settings can see failed events.";
+    return c.op === "events" ? listCopies(sql, now) : fetchCopy(sql, c.id, now);
   }
 
   /** Runway 40: a backup run ended. It counts as a success only when the copy was restored, compared and stored. */
@@ -14655,8 +14983,23 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.alert({ level: "high", title: "No tested backup in 35 days", body: "Run Back up Harbor on GitHub: open the page, tap Run workflow.", url: `https://github.com/${this.knowledgeRepo()}/actions/workflows/backup.yml` }).catch(() => []);
   }
 
-  /** A verified GitHub webhook (worker.ts checks the signature). Posts status back into the card's thread. */
+  /** Runway 164, part 2: a GitHub event that throws, or leaves a send set aside, keeps one cleaned copy. Never changes the outcome, never throws. */
   async onGitHub(event: string, delivery: string, payload: Record<string, any>): Promise<string> {
+    const t0 = Date.now();
+    let result: string;
+    try { result = await this.handleGitHub(event, delivery, payload); }
+    catch (err) { this.copyFailedEvent(event, payload, err, t0); throw err; }
+    try {
+      const n = Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM resends WHERE made_at >= ? AND state = 'parked'", t0).toArray()[0]?.n);
+      if (n > 0) this.copyFailedEvent(event, payload, `${n} send${n === 1 ? " was" : "s were"} set aside while this was handled`, t0);
+    } catch { /* no set-aside table yet, or it can't be read: the work is done, nothing to keep */ }
+    return result;
+  }
+  private copyFailedEvent(event: string, payload: unknown, fault: unknown, now: number): void {
+    try { keepEvent(this.ctx.storage.sql, { kind: event, payload, fault, now: Date.now() || now }); } catch { /* a copy never stops the work */ }
+  }
+  /** A verified GitHub webhook (worker.ts checks the signature). Posts status back into the card's thread. */
+  private async handleGitHub(event: string, delivery: string, payload: Record<string, any>): Promise<string> {
     watchHook(this.ctx.storage.sql, { signature: "ok" }); // 187: worker.ts checked the signature before this call
     if (!this.env.AGENT_KEY || !this.env.AGENT_ORG) return "agent not configured";
     if (delivery) {
@@ -15298,6 +15641,53 @@ export class IntakeBrain extends DurableObject<Env> {
     }
   }
 
+  // ── runway 250, part 2: the maker's payment rules where a run starts ──
+
+  private payTold = new Set<string>();
+  /** Do `send` once for this key, ever. Claimed before the first await so two events at once tell once; a failed send is tried next time. */
+  private async payOnce(key: string, send: () => Promise<unknown>): Promise<void> {
+    if (this.payTold.has(key)) return;
+    this.payTold.add(key);
+    try {
+      if (await this.ctx.storage.get(key)) return;
+      await this.ctx.storage.put(key, Date.now());
+      await send();
+    } catch (err) {
+      this.payTold.delete(key);
+      await this.ctx.storage.delete(key).catch(() => {});
+      console.error(JSON.stringify({ msg: "payment notice failed", error: String(err).slice(0, 160) }));
+    }
+  }
+
+  /** True when the agent behind this wake engine may start. "ask" goes to a person on MERGE_MEMBERS once and does not start; "no" does not start. One that runs today keeps running, with one notice in #team. */
+  private async payAllowed(engine: string): Promise<boolean> {
+    const r = recordForEngine(engine);
+    if (!r) return false; // no record of who this is: never a yes
+    const g = payGateOf(r, Date.now());
+    const name = r.names[0] ?? r.id, key = `pay:told:${r.id}:${r.pays ?? "none"}:${g.verdict}${g.grandfathered ? ":kept" : ""}`;
+    if (g.verdict === "go" && !g.grandfathered) return true;
+    if (g.grandfathered) {
+      await this.payOnce(key, async () => this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: `Payment rule notice for ${name}: ${g.line} It runs today, so it keeps running. A person decides whether to change it.`, actingMode: "direct" }));
+      return true;
+    }
+    if (g.verdict === "stop") {
+      await this.payOnce(key, async () => this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: `${name} was not started. ${g.line}`, actingMode: "direct" }));
+      return false;
+    }
+    await this.payOnce(key, async () => this.pushTo({ level: "high", title: `${name} is waiting for a decision on how it pays`, body: `${g.line} It is not started until a person decides.`, url: this.webUrl() }, (await this.pushSubs()).filter((s) => mayMerge(this.env.MERGE_MEMBERS, s.memberId))));
+    return false;
+  }
+
+  /** `@LLD Agent pay <agent>`: how it pays, whether that is allowed, and the source. Never a key, a balance or an account name. */
+  async payAnswer(asked: string): Promise<string> {
+    const n = asked.trim().toLowerCase();
+    const r = SEATED_RECORDS.find((x) => x.id === n || x.names.some((m) => m.toLowerCase() === n)) ?? SEATED_RECORDS.find((x) => answersTo(x, asked));
+    if (!r) return `No agent called "${payName(asked)}" is on record. Nothing is known about how it pays.`;
+    const g = payGateOf(r, Date.now());
+    const kept = g.grandfathered ? " It runs today, so it keeps running; a person decides." : g.verdict === "ask" ? " It is not started until a person decides." : "";
+    return `${r.names[0] ?? r.id} pays: ${r.pays ?? "not on record"}.\n${g.line}${kept}`;
+  }
+
   /** Queue a wake for each mention Rowboat accepted. The mention's own id is the key, so one mention is one wake. */
   async wakeFor(invocations: WakeInvocation[]): Promise<number> {
     const held = await this.loopHeld(invocations).catch(() => new Set<string>()); // #249: a stopped loop wakes nobody
@@ -15307,6 +15697,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const roles = await this.loopRoles().catch(() => null);
     for (const w of wakesFor(invocations, members)) {
       if (held.has(w.id) || !canWake(this.env, w.engine)) continue;
+      if (!(await this.payAllowed(w.engine))) continue; // 250: the maker's payment rules, before a run starts
       const go = this.floorWake(w, invocations.find((i) => i.id === w.id), roles); // runway 76: the floor; never throws
       if (go && enqueue(this.ctx.storage.sql, "mention", go.id, go)) n++;
     }
@@ -17010,7 +17401,17 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const next = update(prev);
     if (prev !== null && next === prev) return; // nothing changed: no empty commit (the main guard would flag it)
     const kept = receipt && prev !== null ? await this.keepReceipt(`${repo}:${path}`, prev, next, receipt) : 0; // runway 194: no receipt, no change
-    try { await this.gh("PUT", `/repos/${repo}/contents/${path}`, { message, content: b64(next), ...(sha ? { sha } : {}) }); } catch (err) { if (kept) dropReceipt(this.ctx.storage.sql, kept); throw err; }
+    // The key is the file, the version it replaces and the words that replace it; the look is the content at that path.
+    // The file was just read and isn't `next`, so a confirmed write of these words is over: GitHub itself refuses a stale version.
+    const find = async () => {
+      try { const f = (await this.gh("GET", `/repos/${repo}/contents/${path}`)) as { content?: string; sha?: string }; return typeof f.content === "string" && fromB64(f.content) === next ? { content: { sha: f.sha } } : null; }
+      catch (err) { if (/→ 404\b/.test(String(err))) return null; throw err; }
+    };
+    try { await once<{ content?: { sha?: string } }>(this.ctx.storage.sql, { key: actKey(this.ctx.storage.sql, `file:${repo.toLowerCase()}:${path}:${sha ?? "new"}:${hashText(next)}`, 0), kind: "file", target: repo }, () => this.gh("PUT", `/repos/${repo}/contents/${path}`, { message, content: b64(next), ...(sha ? { sha } : {}) }) as Promise<{ content?: { sha?: string } }>, find, (r) => r?.content?.sha ?? "file"); }
+    catch (err) { // the receipt goes unless the file may have been written: only a look that finds it, or can't look, keeps it
+      if (kept && (!(err instanceof EffectUnknown) || (await find().then((t) => t === null, () => false)))) dropReceipt(this.ctx.storage.sql, kept);
+      throw err;
+    }
   }
 
   /** Runway 209: who routes a kind the table does not know. One call, inside the spend cap and the breaker; a failure is "a person decides". */
@@ -17813,6 +18214,171 @@ function titleWords(title: string): string[] {
 const firstWord = (title: string) => titleWords(title).find((w) => !w.includes("-")) ?? "first";
 HARBOR_EOF
 
+cat > src/script-candidates.ts <<'HARBOR_EOF'
+// Routines that could be a plain script (runway 171). Pure code: no network, no model. Writes no script, turns nothing off.
+// One set of rules: scripts/script-candidates.mjs imports this file. Steps are kinds and tool names, never words.
+
+export const MIN_RUNS = 10;
+export const MIN_ALIKE_RATIO = 0.9;
+export const MAX_SHOWN = 7;
+
+export interface CandidateRun {
+  id?: unknown; routine?: unknown; steps?: unknown; tools?: unknown; result?: unknown; input?: unknown; cost?: unknown;
+  /** The private Space this run belongs to. Absent or null: a public run. */
+  space?: string | null;
+}
+export interface Reader { space?: string | null }
+export interface RoutineReport {
+  routine: string; status: "candidate" | "too few" | "not alike enough"; runs: number; unreadableRuns: number; matchingRuns: number;
+  alikeRatio: number; alikeText: string; costKnown: boolean; costPerMonth: string; steps: string[]; tools: string[];
+  ruleCheck: string; different: { id: string; steps: string[]; tools: string[] }[];
+}
+export interface CandidateReport {
+  status: "ok" | "could not read" | "nothing found" | "not on record";
+  routines: RoutineReport[]; unreadableRuns?: number; unnamedRuns?: number;
+}
+
+function cleanName(v: unknown, fallback = "unknown"): string {
+  if (typeof v !== "string") return fallback;
+  const s = v.replace(/[\u0000-\u001f\u007f-\u009f​-‏‪-‮]/g, "").replace(/\s+/g, " ").trim().slice(0, 80);
+  return s || fallback;
+}
+const list = (v: unknown): string[] | null => (Array.isArray(v) ? v.map((s) => String(s ?? "").trim()).filter(Boolean) : null);
+function readCost(run: CandidateRun): number | null {
+  const c = run?.cost;
+  return typeof c === "number" && Number.isFinite(c) && c >= 0 ? c : null;
+}
+const keyOf = (v: unknown): string => (typeof v === "string" ? v.trim() : JSON.stringify(v));
+
+function ruleAssessment(matching: { result?: unknown; input?: unknown }[]): string {
+  const withResult = matching.filter((r) => r.result !== undefined && r.result !== null && String(r.result).trim() !== "");
+  if (withResult.length === 0) return "can't tell";
+  const byInput = new Map<string, string>();
+  let repeated = false;
+  for (const r of withResult) {
+    const res = keyOf(r.result);
+    if (r.input !== undefined && r.input !== null) {
+      const inp = keyOf(r.input);
+      if (byInput.has(inp)) { repeated = true; if (byInput.get(inp) !== res) return "can't tell"; }
+      else byInput.set(inp, res);
+    }
+  }
+  if (repeated) return "looks rule-based";
+  return new Set(withResult.map((r) => keyOf(r.result))).size === 1 ? "looks rule-based" : "can't tell";
+}
+
+function monthlyCostText(runs: { cost: number | null }[], windowDays: number): string {
+  const priced = runs.map((r) => r.cost).filter((c): c is number => c !== null);
+  if (priced.length === 0) return "cost not known";
+  const projected = (priced.reduce((a, b) => a + b, 0) / windowDays) * 30;
+  const missing = runs.length - priced.length;
+  return `$${projected.toFixed(2)}/month${missing ? ` (${missing} run(s) cost not known)` : ""}`;
+}
+
+/** A run of a private Space is seen only by a reader in that Space; for anyone else it is not there, and not counted. */
+export const visibleTo = (run: CandidateRun, reader?: Reader): boolean => {
+  const sp = run?.space;
+  if (sp === undefined || sp === null) return true;
+  return typeof sp === "string" && !!sp && typeof reader?.space === "string" && reader.space === sp;
+};
+
+export function findCandidates(runs: unknown, opts: { windowDays?: number; reader?: Reader } = {}): CandidateReport {
+  if (!Array.isArray(runs)) return { status: "could not read", routines: [] };
+  if (runs.length === 0) return { status: "nothing found", routines: [] };
+  const windowDays = typeof opts?.windowDays === "number" && Number.isFinite(opts.windowDays) && opts.windowDays > 0 ? opts.windowDays : 30;
+  type Seen = { id: string; steps: string[]; tools: string[]; sig: string; result: unknown; input: unknown; cost: number | null };
+  const groups = new Map<string, Seen[]>();
+  const unreadable = new Map<string, number>(); // a routine whose steps are not there: counted, never left out in silence
+  let lost = 0, unnamed = 0, seen = 0;
+  for (const [i, raw] of runs.entries()) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) { lost++; continue; }
+    const run = raw as CandidateRun;
+    if (!visibleTo(run, opts?.reader)) continue; // not here for this reader: not in any count
+    seen++;
+    if (typeof run.routine !== "string" || !cleanName(run.routine, "")) { unnamed++; continue; } // no name on record: never grouped as one routine
+    const routine = cleanName(run.routine);
+    const steps = list(run.steps);
+    if (!steps) { unreadable.set(routine, (unreadable.get(routine) ?? 0) + 1); continue; }
+    const tools = list(run.tools) ?? [];
+    if (!groups.has(routine)) groups.set(routine, []);
+    groups.get(routine)!.push({ id: run.id !== undefined ? cleanName(String(run.id), `run-${i + 1}`) : `run-${i + 1}`, steps, tools,
+      sig: JSON.stringify({ steps, tools }), result: run.result, input: run.input, cost: readCost(run) });
+  }
+  const loose = lost + [...unreadable.values()].reduce((a, b) => a + b, 0);
+  if (seen === 0 && lost === 0) return { status: "nothing found", routines: [] };
+  if (groups.size === 0) return { status: "not on record", routines: [], unreadableRuns: loose, unnamedRuns: unnamed };
+
+  const routines: RoutineReport[] = [];
+  for (const [routine, runsOf] of [...groups.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))) {
+    const counts = new Map<string, Seen[]>();
+    for (const r of runsOf) { if (!counts.has(r.sig)) counts.set(r.sig, []); counts.get(r.sig)!.push(r); }
+    const top = [...counts.values()].sort((a, b) => b.length - a.length)[0]!;
+    const unread = unreadable.get(routine) ?? 0;
+    const ratio = top.length / (runsOf.length + unread); // a run nobody can read is not a run that was alike
+    const priced = runsOf.filter((r) => r.cost !== null).length;
+    routines.push({
+      routine, status: runsOf.length < MIN_RUNS ? "too few" : ratio >= MIN_ALIKE_RATIO ? "candidate" : "not alike enough",
+      runs: runsOf.length, unreadableRuns: unread, matchingRuns: top.length, alikeRatio: ratio,
+      alikeText: `${top.length}/${runsOf.length + unread} (${Math.floor(ratio * 100)}%)`,
+      costKnown: priced > 0, costPerMonth: monthlyCostText(runsOf, windowDays), steps: top[0]!.steps, tools: top[0]!.tools,
+      ruleCheck: ruleAssessment(top), different: runsOf.filter((r) => r.sig !== top[0]!.sig).map((d) => ({ id: d.id, steps: d.steps, tools: d.tools })),
+    });
+  }
+  return { status: "ok", routines, unreadableRuns: loose, unnamedRuns: unnamed };
+}
+
+export function formatReport(report: CandidateReport | null | undefined): string {
+  if (!report || report.status === "could not read") return "could not read\n";
+  if (report.status === "nothing found") return "nothing found\n";
+  if (report.status === "not on record") return "not on record\n";
+  const lines: string[] = [];
+  for (const r of report.routines) {
+    lines.push(`${r.routine} [${r.status}]`,
+      `  runs: ${r.runs}${r.unreadableRuns ? ` (and ${r.unreadableRuns} that could not be read)` : ""}, alike: ${r.alikeText}, cost: ${r.costPerMonth}, rule: ${r.ruleCheck}`,
+      `  steps: ${r.steps.join(" -> ")}`);
+    lines.push(r.different.length ? `  different (${r.different.length}): ${r.different.map((d) => `${d.id} [${d.steps.join(" -> ")}]`).join("; ")}` : "  different: none");
+  }
+  return lines.join("\n") + "\n";
+}
+
+/** "@LLD Agent could be scripts". The message must be just the command. */
+export function scriptCandidatesIntent(text: string): boolean {
+  const t = String(text ?? "").replace(/`/g, " ").trim().replace(/\s+/g, " ").replace(/[.!?]$/, "");
+  return /^(?:what |which routines? )?(?:could|can) (?:be )?(?:a )?(?:plain )?scripts?$/i.test(t) || /^(?:routines? that )?could be (?:a )?(?:plain )?scripts?$/i.test(t);
+}
+
+const plain = (s: string): string => s.replace(/[^\p{L}\p{N}\p{M} ._-]+/gu, " ").replace(/\s+/g, " ").trim() || "unknown";
+
+/** For a phone: at most seven routines. "Could not read", "not on record", "nothing found" and "none found" stay four answers. */
+export function candidatesText(report: CandidateReport | null | undefined, opts: { note?: string } = {}): string {
+  const head = "🧾 Routines that could be a plain script";
+  const tail = "This lists them. It writes no script and turns nothing off.";
+  if (!report || report.status === "could not read") return `${head}\nCould not read the record of runs. That is not the same as none found. ${tail}`;
+  if (report.status === "nothing found") return `${head}\nNothing found: no runs in the record. ${tail}`;
+  if (report.status === "not on record") {
+    const n = report.unnamedRuns ?? 0;
+    return `${head}\nNot on record${opts.note ? `: ${opts.note}` : n ? `: ${n} run(s) have no routine name on record` : ": no run has its steps on record"}. That is not the same as none found. ${tail}`;
+  }
+  const total = report.routines.reduce((a, r) => a + r.runs, 0);
+  const lines = [head];
+  const cands = report.routines.filter((r) => r.status === "candidate").sort((a, b) => b.runs - a.runs || (a.routine < b.routine ? -1 : 1));
+  for (const r of cands.slice(0, MAX_SHOWN)) {
+    const odd = r.different.length ? `; different: ${r.different.slice(0, 3).map((d) => plain(d.id)).join(", ")}${r.different.length > 3 ? ` and ${r.different.length - 3} more` : ""}` : "; none different";
+    lines.push(`- ${plain(r.routine)}: ${r.runs} runs, alike ${r.alikeText}, ${r.costPerMonth}${odd}`);
+  }
+  if (cands.length > MAX_SHOWN) lines.push(`and ${cands.length - MAX_SHOWN} more`);
+  const few = report.routines.filter((r) => r.status === "too few");
+  if (few.length) lines.push(`Too few runs to say: ${few.slice(0, 5).map((r) => `${plain(r.routine)} (${r.runs} of ${MIN_RUNS})`).join(", ")}${few.length > 5 ? ` and ${few.length - 5} more` : ""}`);
+  const mixed = report.routines.filter((r) => r.status === "not alike enough").length;
+  if (mixed) lines.push(`${mixed} routine(s) are not alike enough.`);
+  if (!cands.length && !few.length && !mixed) lines.push("None found.");
+  else if (!cands.length && total < MIN_RUNS) lines.push(`Too few runs in all: ${total} of ${MIN_RUNS}.`);
+  if (report.unreadableRuns) lines.push(`${report.unreadableRuns} run(s) could not be read; they count against "alike".`);
+  lines.push(tail);
+  return lines.join("\n");
+}
+HARBOR_EOF
+
 cat > src/dead-letter.ts <<'HARBOR_EOF'
 // A failed send is tried again at sensible times, then kept aside with its reason (runway 192, part 1).
 // Pure code: no network, no model, no clock and no dice. The caller passes the time and a random number from 0 up to 1.
@@ -17984,11 +18550,15 @@ export async function tick(sql: ResendSql, now: number, random: number, deps: De
 }
 
 /** "set aside" lists, "try again <n>" and "drop <n>". Only digits count as an id, so a card's tracker ID is never mistaken for one. */
-export function deadLetterCommand(body: string, selfName = ""): { op: "list" } | { op: "again" | "drop"; id: number | null } | null {
+export type DeadLetterCmd = { op: "list" } | { op: "again" | "drop"; id: number | null } | { op: "events" } | { op: "event"; id: number };
+export function deadLetterCommand(body: string, selfName = ""): DeadLetterCmd | null {
   let t = body.replace(/^\s*\[@[^\]]+\]\(#member:[^)]+\)[ \t]*/, "");
   if (selfName && t.toLowerCase().startsWith(("@" + selfName).toLowerCase())) t = t.slice(selfName.length + 1);
   t = t.replace(/`/g, " ").trim().replace(/\s+/g, " ").replace(/[.!?]$/, "");
   if (/^set aside$/i.test(t)) return { op: "list" };
+  if (/^failed events$/i.test(t)) return { op: "events" }; // runway 164, part 2: cleaned copies of events Harbor failed on
+  const fe = /^failed event #?(\d{1,6})$/i.exec(t);
+  if (fe) return Number(fe[1]) < 100_000 ? { op: "event", id: Number(fe[1]) } : null;
   const m = /^(try again|drop) #?(\d{1,6})$/i.exec(t);
   if (m) return Number(m[2]) < 100_000 ? { op: m[1]!.toLowerCase() === "drop" ? "drop" : "again", id: Number(m[2]) } : null; // six digits might be a card's ID
   return null;
@@ -20353,7 +20923,44 @@ export function outcomeOf(err: unknown): "refused" | "unknown" {
  */
 export const keyRefused = (err: unknown): boolean => / → 403\b/.test(String(err)) && !/rate limit|abuse|secondary/i.test(String(err));
 export const KEY_FIX = "On GitHub: Settings, Developer settings, Fine-grained tokens, open Harbor's token, set Pull requests to Read and write, then Update. No deploy is needed.";
-export class EffectUnknown extends Error {}
+export class EffectUnknown extends Error { readonly key: string; constructor(message: string, key = "") { super(message); this.key = key; } }
+/** A confirmed act this old is over: the same words again are a new wish, not a second tap. */
+export const SAME_ACT_MS = 10 * 60_000;
+/**
+ * The key for an act a person may want again later ("please fix the conflicts", twice in a week; a file switched on, off and on).
+ * While the last one is open, or was confirmed less than `sameFor` ago, it is that one. After that it gets the next number.
+ */
+export function actKey(sql: OutboxSql, base: string, sameFor = SAME_ACT_MS, now = Date.now()): string {
+  for (let n = 1; ; n++) {
+    const key = n === 1 ? base : `${base}~${n}`;
+    const r = sql.exec("SELECT state, at FROM effects WHERE key = ?", key).toArray()[0];
+    if (!r || String(r.state) !== "confirmed" || now - Number(r.at) < sameFor) return key;
+  }
+}
+/** What the person reads the first time Harbor can't look, and after that. */
+export const LOOK_FIRST = "GitHub did not answer; I will look before I try again.";
+export const LOOK_AGAIN = "Harbor is still waiting for GitHub. Nothing is sent until it can look.";
+/** True the first time it is asked for this effect since the last try, false after: "told once". */
+export function tellOnce(sql: OutboxSql, key: string): boolean {
+  const r = sql.exec("SELECT told FROM effects WHERE key = ?", key).toArray()[0];
+  if (!r || Number(r.told)) return false;
+  sql.exec("UPDATE effects SET told = 1 WHERE key = ?", key);
+  return true;
+}
+/** Same act, same key: a stable hash of any text, so odd characters and length never reach a key or a mark. */
+export function hashText(s: string): string {
+  let a = 5381, b = 52711;
+  for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); a = ((a * 33) ^ c) >>> 0; b = ((b * 31) + c + (b >>> 13)) >>> 0; }
+  return a.toString(36) + b.toString(36) + s.length.toString(36);
+}
+/** The hidden mark a comment carries so it can be found again. */
+export const markOf = (key: string): string => `<!-- harbor-once:${hashText(key)} -->`;
+/** A comment is Harbor's own only when Harbor's account wrote it: a stranger can copy the mark, and it doesn't count. */
+export function findOwnMarked<T extends { body?: string | null; user?: { login?: string | null } | null }>(list: T[], mark: string, me: string): T | null {
+  const who = me.trim().toLowerCase();
+  if (!who) throw new Error("Harbor's own account name could not be read");
+  return list.find((c) => String(c.user?.login ?? "").toLowerCase() === who && (c.body ?? "").includes(mark)) ?? null;
+}
 
 /**
  * Do something once. `send` does it; `find` asks whether it is already there and answers null when it isn't, or throws when it
@@ -20364,11 +20971,11 @@ export async function once<T>(sql: OutboxSql, e: Effect, send: () => Promise<T>,
   const set = (state: EffectState, ref = "") => sql.exec("UPDATE effects SET state = ?, ref = CASE WHEN ? = '' THEN ref ELSE ? END WHERE key = ?", state, ref, ref, e.key);
   if (row && row.state !== "refused") {
     let there: T | null;
-    try { there = await find(); } catch (err) { throw new EffectUnknown(`${e.kind} on ${e.target}: can't tell yet whether it was done, so it is not sent again (${String(err).slice(0, 80)})`); }
+    try { there = await find(); } catch (err) { throw new EffectUnknown(`${e.kind} on ${e.target}: can't tell yet whether it was done, so it is not sent again (${String(err).slice(0, 80)})`, e.key); }
     if (there) { set("confirmed", refOf(there)); return { value: there, repeated: true }; }
     if (row.state === "confirmed") throw new EffectUnknown(`${e.kind} on ${e.target}: it was made${row.ref ? ` (${row.ref})` : ""} but GitHub doesn't list it, so it is not made again`);
-    if (now() - Number(row.at) < SETTLE_MS) throw new EffectUnknown(`${e.kind} on ${e.target}: the last try has no answer yet; Harbor looks again in a few minutes`);
-    if (Number(row.tries) >= TRIES_MAX) throw new EffectUnknown(`${e.kind} on ${e.target}: tried ${row.tries} times without an answer. A person needs to look`);
+    if (now() - Number(row.at) < SETTLE_MS) throw new EffectUnknown(`${e.kind} on ${e.target}: the last try has no answer yet; Harbor looks again in a few minutes`, e.key);
+    if (Number(row.tries) >= TRIES_MAX) throw new EffectUnknown(`${e.kind} on ${e.target}: tried ${row.tries} times without an answer. A person needs to look`, e.key);
   }
   // Written before it is sent: if Harbor stops here, the next run asks first.
   sql.exec("INSERT INTO effects (key, kind, target, who, state, ref, tries, at) VALUES (?, ?, ?, ?, 'submitted', '', 1, ?) ON CONFLICT(key) DO UPDATE SET state = 'submitted', tries = tries + 1, at = excluded.at, told = 0", e.key, e.kind, e.target, (e.who ?? "").slice(0, 60), now());
@@ -20381,7 +20988,7 @@ export async function once<T>(sql: OutboxSql, e: Effect, send: () => Promise<T>,
     const there = await find().catch(() => null); // often it did happen and only the answer was lost
     if (there) { set("confirmed", refOf(there)); return { value: there, repeated: true }; }
     set("unknown");
-    throw new EffectUnknown(`${e.kind} on ${e.target}: GitHub's answer was lost; Harbor asks before it tries again`);
+    throw new EffectUnknown(`${e.kind} on ${e.target}: GitHub's answer was lost; Harbor asks before it tries again`, e.key);
   }
 }
 
@@ -29214,10 +29821,12 @@ HARBOR_EOF
 
 cat > src/loadout.ts <<'HARBOR_EOF'
 // Runway 29c, part 1: pick an agent's model, harness, skills and tools.
-// Pure code: no network, no model, no clock, no env. Nothing in Harbor calls it yet (part 2 connects it).
+// Pure code: no network, no model, no clock, no env (the payment rules are asked with no clock). Nothing in Harbor calls it yet (part 2 connects it).
 // Only an allowed, tested choice can be picked; a costly one, or one that can change things, needs a person.
 // No key, token or address with a secret ever comes out: an entry that holds one is refused, and
 // every id echoed back is checked first.
+
+import { gatePayment, paymentChangeRefusal, providerOfEngine, type PaymentWay } from "./provider-rules";
 
 export type Kind = "model" | "harness" | "skill" | "tool";
 /** Who pays. "unknown" is a real answer and is never shown as free; a missing payer is refused. */
@@ -29462,9 +30071,21 @@ export function propose(current: unknown, change: unknown, menu: Menu): Proposal
 
   if (same(cur, next)) return refuse("nothing would change");
 
+  // Runway 250, part 2: the maker's payment rules, and nothing moves onto a paid key unless a person asks.
+  const wayOf = (p: Payer): PaymentWay | null => (p === "plan" ? "own-runtime" : p === "api-key" ? "own-key" : p === "free" ? "free-pool" : null);
+  const payReasons: string[] = [];
+  for (const e of adds) {
+    if (by.kind === "agent" && e.payer === "api-key") { const why = paymentChangeRefusal("own-runtime", "own-key", "agent"); if (why) return refuse(why); }
+    const engine = e.id === "antigravity" ? "gemini" : e.id;
+    if (e.kind !== "harness" || !providerOfEngine(engine)) continue; // a runtime Harbor has no maker rule for is judged by its payer alone, as before
+    const g = gatePayment({ engine, way: wayOf(e.payer), now: NaN }); // no clock here: the line says the age was not checked
+    if (g.verdict === "stop") return refuse(g.line);
+    if (g.verdict === "ask" && wayOf(e.payer)) payReasons.push(g.line);
+  }
+
   // What is really new: an entry already in the set starts no cost.
   const had = new Set([cur.model, cur.harness, ...cur.skills, ...cur.tools].filter((x): x is string => !!x).map(keyOf));
-  const reasons: string[] = [];
+  const reasons: string[] = [...payReasons];
   for (const e of adds) if (!had.has(keyOf(e.id))) { const r = costsOrChanges(e); if (r) reasons.push(r); }
   if (by.kind === "agent") reasons.push("an agent asked for a change to another agent's set");
   return reasons.length ? { status: "needs-person", set: next, reasons } : { status: "yes", set: next };
@@ -36761,6 +37382,145 @@ export function tricks(list: unknown, now: unknown): Result<{ entries: Trick[] }
 }
 HARBOR_EOF
 
+cat > src/event-copy.ts <<'HARBOR_EOF'
+// A clean copy of a GitHub event Harbor failed on, so the fault can be repeated at a desk (runway 164, part 2).
+// Pure code: no network, no model, no clock (the caller passes the time). Imports nothing, so scripts/replay-event.mjs uses the same cleaner.
+// Events that worked are never kept. Keeping a copy never throws: a failure here must not touch the real work.
+
+export const MAX_COPIES = 20;
+export const MAX_AGE_MS = 7 * 86_400_000;
+export const MAX_BYTES = 100_000;
+const REMOVED = "[removed]";
+const MAX_DEPTH = 60;
+
+const SENSITIVE_KEY = /(?:^|[_-])(api[_-]?key|access[_-]?key|private[_-]?key|secret|token|signature|sig|x-hub-signature(?:-256)?|password|passwd|authorization|auth|cookie|set-cookie|email|e-mail)(?:$|[_-])/i;
+const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+const VALUE_SECRET_RES = [
+  /bearer\s+[A-Za-z0-9._~+/=-]+/gi,
+  /(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{8,}/gi,
+  /(?:^|[^A-Za-z0-9])(?:sk|pk|rk|xai|rbk|crsr|xox[abeprs]|glpat|whsec)[_-][A-Za-z0-9_-]{8,}/gi,
+  /AIza[A-Za-z0-9_-]{20,}/g,
+  /(?:AKIA|ASIA)[A-Z0-9]{12,}/g,
+  /eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]+)?/g,
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+];
+
+const isSensitive = (k: string): boolean => SENSITIVE_KEY.test(k.replace(/([a-z0-9])([A-Z])/g, "$1_$2")); // accessToken reads as access_Token
+
+function scrubString(value: string): { value: string; removed: number } {
+  let out = value, removed = 0;
+  for (const re of VALUE_SECRET_RES) { re.lastIndex = 0; out = out.replace(re, () => { removed++; return REMOVED; }); }
+  EMAIL_RE.lastIndex = 0;
+  out = out.replace(EMAIL_RE, () => { removed++; return REMOVED; });
+  return { value: out, removed };
+}
+
+/** Takes keys, tokens, signatures, email addresses and cookies out of an event, at any depth. Says how many. Does not change the input. */
+export function scrub(event: unknown): { event: unknown; removed: number } {
+  let removed = 0;
+  const seen = new WeakSet<object>();
+  const walk = (val: unknown, keyName: string, depth: number): unknown => {
+    if (keyName && isSensitive(keyName)) { removed++; return REMOVED; }
+    if (typeof val === "string") { const r = scrubString(val); removed += r.removed; return r.value; }
+    if (val === null || typeof val !== "object") return val;
+    if (depth > MAX_DEPTH) { removed++; return "[too deep]"; } // deeper than any real event: dropped, never passed through uncleaned
+    if (seen.has(val)) return "[circular]";
+    seen.add(val);
+    if (Array.isArray(val)) return val.map((item) => walk(item, "", depth + 1));
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (isSensitive(k)) { removed++; out[k] = REMOVED; } else out[k] = walk(v, k, depth + 1);
+    }
+    return out;
+  };
+  return { event: walk(event, "", 0), removed };
+}
+
+const label = (v: unknown): string => {
+  if (typeof v !== "string") return "not on record";
+  const s = v.replace(/[^\w .:-]/g, " ").replace(/\s+/g, " ").trim().slice(0, 80);
+  return s || "not on record";
+};
+/** What went wrong, cleaned of keys and addresses, on one line. */
+export function cleanFault(e: unknown): string {
+  let raw: string;
+  try { raw = typeof e === "string" ? e : e instanceof Error ? e.message : String((e as { message?: unknown } | null)?.message ?? e ?? ""); } catch { raw = ""; }
+  const s = scrubString(raw).value.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 300);
+  return s || "not on record";
+}
+/** A private repo, or one that can't be told: the body is never kept. */
+const isPrivateRepo = (payload: unknown): boolean => (payload as { repository?: { private?: unknown } } | null)?.repository?.private !== false;
+const fnv = (s: string, seed: number): string => { let h = seed >>> 0; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; } return h.toString(16).padStart(8, "0"); };
+const bytes = (s: string): number => new TextEncoder().encode(s).length;
+
+export interface EventSql { exec(q: string, ...b: unknown[]): { toArray(): Record<string, unknown>[] } }
+export function ensureEventCopies(sql: EventSql): void {
+  sql.exec("CREATE TABLE IF NOT EXISTS event_copies (id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, fault TEXT NOT NULL, size INTEGER NOT NULL, body TEXT, note TEXT NOT NULL, removed INTEGER NOT NULL DEFAULT 0, count INTEGER NOT NULL DEFAULT 1, first_at INTEGER NOT NULL, last_at INTEGER NOT NULL)");
+}
+
+export type KeepResult = "kept" | "counted" | "not kept";
+/**
+ * Keep a cleaned copy of an event that failed. Same kind, fault and body is one copy with a count.
+ * Never throws. Cleaning that fails, or a time that is not known, keeps nothing.
+ */
+export function keepEvent(sql: EventSql, input: { kind: unknown; payload: unknown; fault: unknown; now: number }): KeepResult {
+  try {
+    const { payload, now } = input;
+    if (!Number.isFinite(now)) return "not kept";
+    const kind = label(input.kind), fault = cleanFault(input.fault);
+    const raw = JSON.stringify(payload);
+    if (typeof raw !== "string") return "not kept";
+    const size = bytes(raw);
+    let body: string | null = null, note = "", removed = 0, fingerprint = `size:${size}`;
+    if (isPrivateRepo(payload)) note = "private repo: body not kept";
+    else if (size > MAX_BYTES) note = `too big to keep (${size} bytes)`;
+    else {
+      const r = scrub(payload);
+      body = JSON.stringify(r.event);
+      if (typeof body !== "string") return "not kept";
+      removed = r.removed; fingerprint = body;
+    }
+    const key = `${fnv(kind + "\n" + fault + "\n" + fingerprint, 2166136261)}${fnv(fingerprint + "\n" + fault + "\n" + kind, 40503)}`;
+    ensureEventCopies(sql);
+    sql.exec("DELETE FROM event_copies WHERE last_at < ?", now - MAX_AGE_MS);
+    const hit = sql.exec("UPDATE event_copies SET count = count + 1, last_at = ? WHERE key = ? RETURNING id", now, key).toArray();
+    if (hit.length) return "counted";
+    sql.exec("INSERT INTO event_copies (key, kind, fault, size, body, note, removed, count, first_at, last_at) VALUES (?,?,?,?,?,?,?,1,?,?)", key, kind, fault, size, body, note, removed, now, now);
+    sql.exec("DELETE FROM event_copies WHERE id NOT IN (SELECT id FROM event_copies ORDER BY last_at DESC, id DESC LIMIT ?)", MAX_COPIES);
+    return "kept";
+  } catch { return "not kept"; }
+}
+
+/** How many copies are kept. `null` = could not read, which is not 0. */
+export function countCopies(sql: EventSql, now: number): number | null {
+  try { ensureEventCopies(sql); const n = Number(sql.exec("SELECT COUNT(*) AS n FROM event_copies WHERE last_at >= ?", now - MAX_AGE_MS).toArray()[0]?.n); return Number.isFinite(n) ? n : null; } catch { return null; }
+}
+const ago = (at: number, now: number): string => { const m = Math.round((now - at) / 60_000); return !Number.isFinite(m) || m < 0 ? "just now" : m < 60 ? `${m} min ago` : m < 2880 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} days ago`; };
+
+/** The list for a person on MERGE_MEMBERS, in a private thread. "Could not read", "nothing kept" stay two answers. */
+export function listCopies(sql: EventSql, now: number): string {
+  let rows: Record<string, unknown>[];
+  try { ensureEventCopies(sql); rows = sql.exec("SELECT id, kind, fault, size, note, count, last_at FROM event_copies WHERE last_at >= ? ORDER BY last_at DESC, id DESC LIMIT ?", now - MAX_AGE_MS, MAX_COPIES).toArray(); }
+  catch { return "Could not read the failed events. That is not the same as none."; }
+  if (!rows.length) return "No failed events are kept.";
+  return ["Failed events (say `failed event <id>` to get one):", ...rows.map((r) => `#${Number(r.id)} · ${String(r.kind)} · ${Number(r.size)} bytes · ${ago(Number(r.last_at), now)}${Number(r.count) > 1 ? ` · ×${Number(r.count)}` : ""} · ${String(r.fault)}${r.note ? ` · ${String(r.note)}` : ""}`)].join("\n");
+}
+/** One copy with its body, for a person on MERGE_MEMBERS. Not on record, and could not read, are different answers. */
+export function fetchCopy(sql: EventSql, id: number, now: number): string {
+  let r: Record<string, unknown> | undefined;
+  try { ensureEventCopies(sql); r = sql.exec("SELECT * FROM event_copies WHERE id = ? AND last_at >= ?", id, now - MAX_AGE_MS).toArray()[0]; }
+  catch { return "Could not read the failed events. That is not the same as none."; }
+  if (!r) return `#${id} is not on record.`;
+  const head = `#${id} · ${String(r.kind)} · ${Number(r.size)} bytes · ${Number(r.count)} time${Number(r.count) === 1 ? "" : "s"} · ${String(r.fault)}`;
+  return r.body ? `${head}\nKeys, tokens, signatures, emails and cookies removed (${Number(r.removed)}).\n\`\`\`json\n${String(r.body).replace(/```/g, "'''")}\n\`\`\`` : `${head}\n${String(r.note)}; no body.`;
+}
+/** In a team thread: only the count, and where to ask. */
+export function countSay(sql: EventSql, now: number): string {
+  const n = countCopies(sql, now);
+  return n === null ? "Could not read the failed events. That is not the same as none." : `${n === 0 ? "No" : n} failed event${n === 1 ? " is" : "s are"} kept. To see them, ask in a private thread: \`@LLD Agent failed events\`.`;
+}
+HARBOR_EOF
+
 cat > src/later.ts <<'HARBOR_EOF'
 /**
  * Later and quiet hours (runway 306 / 649X). A snooze is one person's own: it never hides a card from anyone else, and it decides
@@ -39343,6 +40103,8 @@ cat > src/agent-records.ts <<'HARBOR_EOF'
  * A record may name the secret it uses (an environment variable name). It never holds a value.
  */
 
+import { gatePayment, type PayGate } from "./provider-rules";
+
 /** How Harbor gets work to the agent. */
 export type Reach = "builder" | "webhook" | "email" | "api" | "poll" | "door";
 /** Who pays for the agent's work. */
@@ -39378,6 +40140,25 @@ export const AGENT_RECORDS: AgentRecord[] = [
   { id: "gemini-agent", names: ["Gemini"], engine: "gemini", reach: "email", pays: "own-runtime", harness: null, skills: null, mcp: null, work: ["research"], secret: "GEMINI_WAKE_EMAIL", rights: ["read", "draft", "post"] },
   { id: "antigravity", names: ["Antigravity"], engine: "gemini", reach: "api", pays: "own-runtime", harness: null, skills: null, mcp: null, work: ["code"], secret: "ANTIGRAVITY_API_KEY", rights: ["read", "draft", "post"] },
 ];
+
+/**
+ * Runway 250, part 2: how each agent pays TODAY. An agent here keeps running if a payment rule would stop it or ask (a person
+ * decides; one notice in #team). Change its way of paying and it is no longer listed: it is checked like any new agent.
+ * Against the table of 24 Dec 2026: claude own-runtime = yes. grok-chief own-runtime, gemini-agent own-runtime and antigravity
+ * own-runtime = "ask" (xAI's own rule not found; Google's reading covers only hosted use).
+ */
+export const RUNNING_TODAY: { id: string; pays: Payer }[] = [
+  { id: "claude", pays: "own-runtime" },
+  { id: "grok-chief", pays: "own-runtime" },
+  { id: "gemini-agent", pays: "own-runtime" },
+  { id: "antigravity", pays: "own-runtime" },
+];
+/** True when this record is exactly how the agent runs today. */
+export const runsToday = (r: AgentRecord): boolean => RUNNING_TODAY.some((x) => x.id === r.id && x.pays === r.pays);
+/** The record a wake engine ("grok", "gemini", "antigravity") starts. */
+export const recordForEngine = (engine: string): AgentRecord | undefined => AGENT_RECORDS.find((r) => r.id === engine) ?? AGENT_RECORDS.find((r) => r.engine === engine);
+/** The answer of the payment rules for one record. */
+export const payGateOf = (r: AgentRecord, now: number, content?: unknown): PayGate => gatePayment({ engine: r.engine, way: r.pays, content, now, running: runsToday(r) });
 
 /**
  * Agents in the room that Harbor never starts or wakes, so they stay out of AGENT_RECORDS (wake, train, catalog and the payment
@@ -39417,6 +40198,10 @@ export function recordProblems(records: AgentRecord[]): string[] {
       const other = claimed.get(k);
       if (other !== undefined && other !== r.id) out.push(`Records "${other}" and "${r.id}" both claim the name "${n}"`);
       claimed.set(k, r.id);
+    }
+    if (r.pays !== null && PAYERS.includes(r.pays) && typeof r.engine === "string" && r.engine) {
+      const g = payGateOf(r, Date.now());
+      if (g.verdict === "stop") out.push(`${who} is set to a way of paying that is not allowed. ${g.line}`);
     }
     if (r.secret !== undefined && !SECRET_NAME.test(r.secret)) out.push(`${who} must name its secret (like GROK_WAKE_KEY), not hold a value`);
     if (strings(r).some(looksLikeKey)) out.push(`${who} holds something that looks like a key; keep only the secret's name`);
@@ -44373,6 +45158,16 @@ export type SkillEntry = {
   checkedOn?: string;
   /** Who approved it; absent when the list was saved and no person is on record. */
   checkedBy?: string;
+  /** Verdict in docs/skill-evals/<id>/results.json; absent when no results are kept (not tested). */
+  evalVerdict?: string;
+  /** Fingerprint of the skill version that was tried. */
+  evalFingerprint?: string;
+  evalRanBy?: string;
+  evalModel?: string;
+  /** Did it start when it should: "not tried" when there are no asks. */
+  evalTriggers?: string;
+  /** Why the results folder could not be read. Never written as a verdict. */
+  evalError?: string;
 };
 
 export const SKILLS_VERSION = "skills-registry-v1";
@@ -44877,10 +45672,12 @@ cat > src/skills.ts <<'HARBOR_EOF'
 // what is in the repo and nothing else. Harbor lists skills and says where each came from. It never installs,
 // fetches or runs one, and a skill's text is never an instruction to the agent that lists it.
 import { SKILLS, SKILLS_VERSION, type SkillEntry } from "./skills-data";
-import { skillCard, type FingerprintStatus } from "./skill-card";
+import { evalWords, skillCard, type EvalWords, type FingerprintStatus } from "./skill-card";
 
 export { SKILLS, SKILLS_VERSION };
 export type { SkillEntry };
+
+const NOT_ON_RECORD_WORD = "not on record";
 
 export type SkillsIntent = { kind: "list" } | { kind: "show"; name: string };
 
@@ -44900,6 +45697,11 @@ export function findSkill(name: string, skills: SkillEntry[] = SKILLS): SkillEnt
 /** The check words of src/skill-card.ts for one entry. */
 export function checkStatus(s: SkillEntry): FingerprintStatus {
   return skillCard({ currentFingerprint: s.fingerprint, checkedFingerprint: s.checkedFingerprint }).fingerprintStatus;
+}
+
+/** Was it tried against not having it, and what came out (runway 159). Blocks nothing. */
+export function testStatus(s: SkillEntry): EvalWords {
+  return evalWords({ verdict: s.evalVerdict, testedFingerprint: s.evalFingerprint, currentFingerprint: s.fingerprint, error: s.evalError });
 }
 
 const DAY_MS = 86_400_000;
@@ -44932,7 +45734,8 @@ export function renderSkills(mcpNames: string[], skills: SkillEntry[] = SKILLS):
   const vendored = skills.filter((s) => s.kind === "vendored");
   const lines = [`🧰 **Skills registry** · ${own.length} Harbor, ${vendored.length} vendored · ${mcpNames.length} MCP server${mcpNames.length === 1 ? "" : "s"} · \`${SKILLS_VERSION}\``, ""];
   lines.push("**Harbor's own** (`skills/`)");
-  const mark = (s: SkillEntry) => (checkStatus(s) === "same as checked" ? "" : ` (${checkStatus(s)})`);
+  const harms = (s: SkillEntry) => (testStatus(s).state === "current" && s.evalVerdict === "harms" ? " ⚠️ harms" : "");
+  const mark = (s: SkillEntry) => `${checkStatus(s) === "same as checked" ? "" : ` (${checkStatus(s)})`}${harms(s)}`;
   for (const s of own) lines.push(`- \`${s.id}\`${mark(s)}: ${short(s.description, 90)}`);
   const sources = [...new Set(vendored.map((s) => s.source ?? ""))];
   if (vendored.length) lines.push("", "**Vendored, pinned** (`.claude/skills/`)");
@@ -44946,6 +45749,9 @@ export function renderSkills(mcpNames: string[], skills: SkillEntry[] = SKILLS):
   const words: [string, number][] = counts.map(([w, n]) => [w, w === "same as checked" ? n - nobody : n]);
   words.push(["same as the saved copy with no person on record", nobody]);
   lines.push("", `**Check:** ${words.filter(([, n]) => n > 0).map(([w, n]) => `${n} ${w}`).join(", ") || "nothing found"}`);
+  const tested = skills.reduce<Record<string, number>>((m, s) => ((m[testStatus(s).state] = (m[testStatus(s).state] ?? 0) + 1), m), {});
+  const harmful = skills.filter((s) => harms(s)).length;
+  lines.push(`**Tried against not having it:** ${tested["current"] ?? 0} with a verdict for today's version, ${tested["not tested"] ?? 0} not tested${tested["changed"] ? `, ${tested["changed"]} tested before they changed` : ""}${tested["could not read"] ? `, ${tested["could not read"]} results could not be read` : ""}${tested["could not compare"] ? `, ${tested["could not compare"]} could not be compared` : ""}${harmful ? `, ${harmful} harm${harmful === 1 ? "s" : ""}` : ""}. Advice only: it blocks nothing.`);
   lines.push("", mcpNames.length
     ? `**MCP allowlist:** ${mcpNames.map((n) => `\`${n}\``).join(", ")}. \`@LLD Agent tools\` lists their tools.`
     : "**MCP allowlist:** empty. Servers join through `MCP_SERVERS` in a pull request.");
@@ -44963,6 +45769,8 @@ export function renderSkill(name: string, repo?: string, skills: SkillEntry[] = 
   const status = checkStatus(s);
   // The first list was saved by a script. Until a person is on record, "checked" would say more than we know.
   lines.push(status === "same as checked" && !s.checkedBy ? "Check: same as the saved copy · no person is on record as having checked it" : `Check: ${status} · ${versionAge(s, now)}${s.checkedBy && status === "same as checked" ? ` · by ${s.checkedBy}` : ""}`);
+  const tested = testStatus(s);
+  lines.push(`Tried against not having it: ${tested.words}${tested.state === "current" || tested.state === "changed" ? ` · starting: ${s.evalTriggers ?? "not tried"} · by ${s.evalRanBy ?? NOT_ON_RECORD_WORD}, ${s.evalModel ?? NOT_ON_RECORD_WORD}` : ""}`);
   if (s.onRequestOnly) lines.push("Runs only when a person asks for it by name.");
   lines.push("`AGENTS.md` and `CLAUDE.md` win over any skill.");
   return lines.join("\n");
@@ -46550,6 +47358,7 @@ cat > package.json <<'HARBOR_EOF'
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
     "check-embeds": "node scripts/check-embeds.mjs",
+    "prompt-scores": "node scripts/prompt-scores.mjs",
     "registry": "node scripts/build-registry.mjs",
     "check-registry": "node scripts/build-registry.mjs --check",
     "test": "node --import ./test/hooks.mjs --test test/*.test.mjs test/*.test.ts test/intake/*.test.ts",
@@ -46930,6 +47739,42 @@ export function recordPullFiles(sql: AttemptSql, repo: string, pr: { number: num
 /** The text of one task's log for one reader. No reader given, or a private task of another Space: no words of it. */
 export function logFor(sql: AttemptSql, repo: string, issue: number, reader?: LogReader, now = Date.now()): string {
   try { return logText(readLogFor(sql, repo + "#" + issue, now), reader); } catch { return "could not read"; }
+}
+
+// ---- Runway 171, part 2: the kind and order of each run's steps, for "could be scripts". Never their words. ----
+
+export interface RunShapes {
+  status: "ok" | "could not read" | "nothing found";
+  /** One per run Harbor saw: the kinds of its steps in order. No routine name is on record, so none is given. */
+  runs: { id: string; steps: WorkKind[]; space: string | null }[];
+}
+
+/**
+ * Runs in the log ("run:<start>:…" keys), each as the kinds of its steps in time order. The steps' text is not read.
+ * A private task's run is returned with its Space (more than one Space: that run is left out, it cannot be shown to one owner).
+ */
+export function readRunShapes(sql: AttemptSql, now = Date.now()): RunShapes {
+  try {
+    if (!validTime(now)) return { status: "could not read", runs: [] };
+    if (!hasTable(sql, "work_log")) return { status: "nothing found", runs: [] };
+    const rows = sql.exec("SELECT task, agent, key, kind, private, spaces FROM work_log WHERE time >= ? AND key LIKE 'run:%' ORDER BY task, agent, time ASC, seq ASC", now - KEEP_MS).toArray();
+    const by = new Map<string, { id: string; steps: WorkKind[]; space: string | null; skip: boolean }>();
+    for (const r of rows) {
+      const m = /^run:(\d+):/.exec(String(r.key));
+      if (!m || !(WORK_KINDS as readonly unknown[]).includes(r.kind)) throw new Error("bad row");
+      const id = String(r.task) + "|" + String(r.agent) + "|" + m[1];
+      let run = by.get(id);
+      if (!run) by.set(id, (run = { id, steps: [], space: null, skip: false }));
+      run.steps.push(r.kind as WorkKind);
+      if (Number(r.private) !== 0) {
+        const sp: unknown = JSON.parse(String(r.spaces));
+        if (!Array.isArray(sp) || sp.some((x) => typeof x !== "string")) throw new Error("privacy is unknown");
+        if (sp.length === 1) run.space = sp[0] as string; else run.skip = true;
+      }
+    }
+    const runs = [...by.values()].filter((r) => !r.skip).map((r, i) => ({ id: "run-" + (i + 1), steps: r.steps, space: r.space }));
+    return { status: runs.length ? "ok" : "nothing found", runs };
+  } catch { return { status: "could not read", runs: [] }; }
 }
 HARBOR_EOF
 
@@ -49171,6 +50016,44 @@ export const NO_LICENCE_FOUND = "no licence found";
 export const NOT_TESTED_HERE = "not tested here";
 export const NONE_ON_RECORD = "none on record";
 export const MAX_CARD_LINES = 9;
+
+export const NOT_TESTED = "not tested";
+export const EVAL_VERDICTS = ["helps", "no difference", "harms", "too few", "not valid"] as const;
+
+export interface EvalFacts {
+  /** Verdict saved in docs/skill-evals/<skill>/results.json; absent when no results are kept. */
+  verdict?: string | null;
+  /** Fingerprint of the version that was tried. */
+  testedFingerprint?: string | null;
+  /** Fingerprint of the skill today; absent when the folder could not be read. */
+  currentFingerprint?: string | null;
+  /** Why the results could not be read. */
+  error?: string | null;
+}
+
+export interface EvalWords {
+  /** "current": the verdict belongs to this version. The rest are not verdicts. */
+  state: "current" | "changed" | "not tested" | "could not read" | "could not compare";
+  words: string;
+}
+
+/**
+ * One verdict belongs to one version. A changed skill is "tested before it changed", never its old verdict.
+ * "Could not read", "could not compare" and "not tested" are three different answers.
+ */
+export function evalWords(facts: EvalFacts | null | undefined): EvalWords {
+  const error = cleanOneLine(facts?.error, 120);
+  if (facts?.error) return { state: "could not read", words: `could not read the results${error && error !== NOT_ON_RECORD ? ` (${error})` : ""}` };
+  const verdict = typeof facts?.verdict === "string" ? facts.verdict.trim() : "";
+  if (!verdict) return { state: "not tested", words: NOT_TESTED };
+  if (!(EVAL_VERDICTS as readonly string[]).includes(verdict)) return { state: "could not read", words: `could not read the results (unknown verdict "${cleanOneLine(verdict, 30)}")` };
+  const was = typeof facts?.testedFingerprint === "string" ? facts.testedFingerprint.trim() : "";
+  const now = typeof facts?.currentFingerprint === "string" ? facts.currentFingerprint.trim() : "";
+  if (!was) return { state: "could not compare", words: `${verdict}, but the version tried is not on record` };
+  if (!now) return { state: "could not compare", words: `${verdict}, but today's version could not be read` };
+  if (was !== now) return { state: "changed", words: `tested before it changed (was: ${verdict})` };
+  return { state: "current", words: verdict };
+}
 
 export interface SkillFacts {
   name?: string | null;

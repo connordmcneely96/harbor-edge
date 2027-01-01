@@ -48,7 +48,8 @@
  */
 import { atlasLinks, atlasRoute, renderLinks, specAtlasLines } from "./atlas-store";
 import { RULES_VERSION, brief, briefText, clock, ensureBriefing, holding, notesSince, seenAt, shiftOf, waitingFor, type Agent as ClockAgent, type Answer as ClockAnswer, type Briefing, type Change, type Task as BriefTask } from "./briefing";
-import { AGENT_RECORDS, SEATED_RECORDS, answersTo } from "./agent-records";
+import { AGENT_RECORDS, SEATED_RECORDS, answersTo, payGateOf, recordForEngine } from "./agent-records";
+import { plainName as payName } from "./provider-rules";
 import { dailyUnplanned, noteAgentSeen, scanUnplanned } from "./roster-guard"; // runway 135, part 2
 import { check as seatCheck, SEAT_GATE, watchCall, watchLine } from "./seat-rights";
 import { BACKUP_RUN, backupLine, isLate, type BackupDrill } from "./backups";
@@ -127,11 +128,12 @@ import { saveAndCheck, sameMeaning, sayResult } from "./read-back";
 import { ANSWER_MS, CHAT_MS, OnePass, within } from "./within";
 import { changeMap, readMap, sprintHistory, type Kv, type SprintMap } from "./state-writes"; // runway 165, part 2
 import { dropReceipt, ensureDocReceipts, listReceipts, recordChange, undo as undoReceipt } from "./doc-receipt";
-import { dropOne, ensureResends, keep, keepFailed, listSetAside, noticeTick, sendOne, tick as resendTick, tryAgain, watchSend, type Place, type Seen } from "./dead-letter";
+import { countSay, fetchCopy, keepEvent, listCopies } from "./event-copy";
+import { dropOne, ensureResends, keep, keepFailed, listSetAside, noticeTick, sendOne, tick as resendTick, tryAgain, watchSend, type DeadLetterCmd, type Place, type Seen } from "./dead-letter";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet, ROUNDUP_HOUR, roundup } from "./later";
 import { costsOf, qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
 import { watchHook, writeWatchLine, watchWrite } from "./write-gate";
-import { KEY_FIX, ensureOutbox, keyRefused, logWrite, once, outboxLine, outcomeOf, unsettled } from "./outbox";
+import { EffectUnknown, actKey, KEY_FIX, LOOK_AGAIN, LOOK_FIRST, ensureOutbox, findOwnMarked, hashText, keyRefused, logWrite, markOf, once, outboxLine, outcomeOf, tellOnce, unsettled } from "./outbox";
 import { claimLine, forJudging } from "./claims";
 import { cardLine, compact, scan, weekLine } from "./manual-work";
 import { redText, whyRed, type Job, type Why } from "./red";
@@ -142,7 +144,8 @@ import { silenceLine, silenceWatch } from "./silence";
 import { tideReport, type Fact, type TideReport } from "./tide";
 import { readTeam, recordLine, recordNight, type RecordIO } from "./room-record";
 import { ensureHealth, KEEP_MS as HEALTH_KEEP_MS, lookDue, ROLLBACK_PATH, ROWS_MAX, verdict, type Hit } from "./health";
-import { logFor, noteOf, recordPullFiles, recordRun } from "./work-log";
+import { logFor, noteOf, readRunShapes, recordPullFiles, recordRun } from "./work-log";
+import { candidatesText, findCandidates } from "./script-candidates";
 import { pullReceiptText, receiptDue } from "./receipt";
 import { crewOf, heldBy, newestRuns, pullFor, runOf, sayComment, sayProblem, type GhComment, type GhIssue, type Run } from "./live";
 import { HUB_LABEL, HUB_READ_ERROR, HUB_RECHECK_MS, apiBillingOn, buildHubLines, decideBilling, heartbeatDue, answerComment, hubCapabilities, hubIssue, hubProgress, needsYou, hubRepos, isAdmin, pickRepo, type HubInvocation, type HubLine, type HubRowInput, type HubSeatInput } from "./hub";
@@ -2080,6 +2083,29 @@ export class IntakeBrain extends DurableObject<Env> {
     ].join("\n");
   }
 
+  /**
+   * One comment, made once (runway 39, part 2). The key is the act; the body carries a hidden mark for it. To look, Harbor reads
+   * every comment on the issue and believes the mark only in one written by its own account. Throws EffectUnknown when it can't tell.
+   */
+  private async onceComment(repo: string, issue: number, key: string, kind: string, body: string, who = ""): Promise<{ html_url?: string; id?: number; repeated: boolean }> {
+    const mark = markOf(key);
+    const find = async () => {
+      const me = String(((await this.gh("GET", "/user")) as { login?: string } | null)?.login ?? "");
+      for (let page = 1; page <= 30; page++) {
+        const got = await this.gh("GET", `/repos/${repo}/issues/${issue}/comments?per_page=100&page=${page}`);
+        if (!Array.isArray(got)) throw new Error("GitHub's list of comments could not be read");
+        const hit = findOwnMarked(got as { id?: number; html_url?: string; body?: string | null; user?: { login?: string | null } | null }[], mark, me);
+        if (hit) return hit;
+        if (got.length < 100) return null;
+      }
+      throw new Error("too many comments to read them all");
+    };
+    const r = await once<{ id?: number; html_url?: string }>(this.ctx.storage.sql, { key, kind, target: `${repo}#${issue}`, who }, () => this.gh("POST", `/repos/${repo}/issues/${issue}/comments`, { body: `${body}\n\n${mark}` }) as Promise<{ id?: number; html_url?: string }>, find, (c) => `comment ${c.id ?? ""}`.trim());
+    return { ...r.value, repeated: r.repeated };
+  }
+  /** Words for a person when Harbor can't tell whether a write happened: the first time in full, then short. */
+  private lookText(err: EffectUnknown): string { return tellOnce(this.ctx.storage.sql, err.key) ? LOOK_FIRST : LOOK_AGAIN; }
+
   /** The issue that carries a marker, among the newest hundred, or null. Throws when GitHub can't be read: "can't tell" is not "not there". */
   private async findIssue(repo: string, mark: string): Promise<FiledIssue | null> {
     const recent = (await this.gh("GET", `/repos/${repo}/issues?state=all&per_page=100&sort=created&direction=desc`)) as (FiledIssue & { body?: string | null })[];
@@ -2529,13 +2555,14 @@ export class IntakeBrain extends DurableObject<Env> {
           const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; displayName: string }[] };
           const who = members.find((m) => m.id === inv.trigger.authorId)?.displayName ?? "someone";
           const at = Date.now();
-          await this.gh("POST", `/repos/${String(asked.repo)}/issues/${Number(asked.issue)}/comments`, { body: answerComment(inv.trigger.body, who, Number(asked.issue)) });
+          await this.onceComment(String(asked.repo), Number(asked.issue), `answer:${inv.id}`, "answer", answerComment(inv.trigger.body, who, Number(asked.issue)), who);
           await this.ctx.storage.put(`hub:answered:${inv.answers}`, at);
           this.ctx.storage.sql.exec("UPDATE hub SET state = 'working', reported_at = ? WHERE id = ?", at, inv.answers);
           await call("POST", `/v1/agent/invocations/${inv.answers}/update`, { state: "working", activity: "Building again with your answer" });
           await call("POST", `/v1/agent/invocations/${inv.id}/update`, { state: "done" });
         } catch (err) {
-          await call("POST", `/v1/agent/invocations/${inv.id}/update`, { state: "failed", error: `I couldn't pass your answer on: ${String(err).slice(0, 160)}` }).catch(() => {});
+          const words = err instanceof EffectUnknown ? this.lookText(err) : `I couldn't pass your answer on: ${String(err).slice(0, 160)}`;
+          await call("POST", `/v1/agent/invocations/${inv.id}/update`, { state: "failed", error: words }).catch(() => {});
         }
         continue;
       }
@@ -2959,10 +2986,15 @@ export class IntakeBrain extends DurableObject<Env> {
     if (Array.isArray(comments) && comments.some((c) => String(c.created_at) > v.at && (c.body ?? "").includes("@claude"))) return false;
     const key = `build-retry:${item.id}`;
     if ((await this.paused()) || (await this.ctx.storage.get(key))) return false;
-    await this.ctx.storage.put(key, new Date().toISOString()); // before the comment: a crash costs the retry, never a loop
     try {
-      await this.gh("POST", `/repos/${repo}/issues/${item.issue}/comments`, { body: "@claude The last run stopped with an error. Try this issue once more, from the start. Follow AGENTS.md. (Harbor's one automatic retry.)" });
+      await this.onceComment(repo, Number(item.issue), key, "retry comment", "@claude The last run stopped with an error. Try this issue once more, from the start. Follow AGENTS.md. (Harbor's one automatic retry.)");
+      await this.ctx.storage.put(key, new Date().toISOString()); // after the comment is on record: one retry, ever
     } catch (err) {
+      if (err instanceof EffectUnknown) { // nobody knows yet: the next pass looks before it sends
+        if (tellOnce(this.ctx.storage.sql, err.key)) await this.alert({ level: "normal", fyi: true, title: "Build retry not confirmed", body: LOOK_FIRST, url: this.webUrl() }).catch(() => {});
+        return false;
+      }
+      if (outcomeOf(err) === "refused") await this.ctx.storage.put(key, new Date().toISOString()); // a no: the one retry is spent
       console.error(JSON.stringify({ msg: "build retry failed", error: String(err).slice(0, 200) }));
       return false;
     }
@@ -3895,10 +3927,11 @@ export class IntakeBrain extends DurableObject<Env> {
       const issue = (await this.gh("GET", `/repos/${repo}/issues/${number}`)) as GhIssue;
       if (issue.state !== "open") { this.saidLast.delete(key); return { status: 409, ok: false, text: "That one is closed. Start something new instead." }; }
       const pull = issue.pull_request ? number : pullFor(number, (await this.gh("GET", `/repos/${repo}/pulls?state=open&per_page=100`)) as { number: number; body?: string | null; head?: { ref?: string } }[]);
-      const c = (await this.gh("POST", `/repos/${repo}/issues/${pull ?? number}/comments`, { body: sayComment(text, who, pull !== null) })) as { html_url?: string };
+      const c = await this.onceComment(repo, pull ?? number, actKey(this.ctx.storage.sql, `say:${repo.toLowerCase()}#${pull ?? number}:${hashText(text.trim())}`), "follow-up", sayComment(text, who, pull !== null), who);
       this.liveCache = null;
       return { status: 200, ok: true, text: pull ? `Sent. It goes on with pull request #${pull}.` : "Sent. The builder takes it up as soon as it is free.", ...(c.html_url ? { link: c.html_url } : {}) };
     } catch (err) {
+      if (err instanceof EffectUnknown) return { status: 502, ok: false, text: this.lookText(err) }; // the tap stays counted: a second one waits for the look
       this.saidLast.delete(key);
       if (keyRefused(err)) return { status: 502, ok: false, text: `GitHub refused it, so nothing was sent. ${KEY_FIX}` };
       console.error(JSON.stringify({ msg: "follow-up not sent", repo, number, error: String(err).slice(0, 200) }));
@@ -3987,12 +4020,13 @@ export class IntakeBrain extends DurableObject<Env> {
       const bad = notesProblem(notes, files);
       if (bad) return { status: 400, ok: false, text: bad };
       sent = true;
-      await this.gh("POST", `/repos/${repo}/issues/${pr}/comments`, { body: fixComment(notes, files, who, sha) });
+      await this.onceComment(repo, pr, actKey(this.ctx.storage.sql, `fix:${repo.toLowerCase()}#${pr}:${sha}:${hashText(JSON.stringify(notes) + "\n" + who)}`), "fix comment", fixComment(notes, files, who, sha), who);
       this.ctx.storage.sql.exec("INSERT OR REPLACE INTO fixes (repo, pr, sha, at, who, member, n, told, paths) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)", repo.toLowerCase(), pr, sha, Date.now(), who.slice(0, 60), memberId, notes.length, JSON.stringify([...new Set(notes.map((x) => x.path))]));
       this.liveCache = null;
       return { status: 200, ok: true, text: "Sent. The builder works on this same pull request, and Harbor tells you when a new commit is in." };
     } catch (err) {
       console.error(JSON.stringify({ msg: "fix not sent", repo, pr, error: String(err).slice(0, 200) }));
+      if (err instanceof EffectUnknown) return { status: 502, ok: false, text: `${this.lookText(err)} Your notes are kept.` };
       if (sent && keyRefused(err)) return { status: 502, ok: false, text: `GitHub refused it: Harbor's key can't write on pull requests. Nothing was sent, and your notes are kept. ${KEY_FIX}` };
       return { status: 502, ok: false, text: sent ? "Harbor lost GitHub's answer. Look at the pull request on GitHub before you send it again." : "GitHub didn't answer. Nothing was sent, and your notes are kept." };
     } finally { this.fixing.delete(key); }
@@ -4048,14 +4082,13 @@ export class IntakeBrain extends DurableObject<Env> {
       if (no) return { status: 409, ok: false, text: no };
       const name = who.replace(/[^\p{L}\p{N} .'-]/gu, "").trim().slice(0, 60) || "a teammate";
       sent = true;
-      await this.gh("PUT", `/repos/${repo}/pulls/${pr}/merge`, { sha, merge_method: "merge", commit_message: `Merged from Harbor by ${name} (member ${memberId}).` });
-      return { status: 200, ok: true, text: "Merged." };
+      // The pull request's own state is the look: merged means it happened, whoever's answer was lost. Pinned to the commit shown.
+      const r = await once<{ merged?: boolean }>(this.ctx.storage.sql, { key: `merge:${repo.toLowerCase()}#${pr}:${sha}`, kind: "merge", target: `${repo}#${pr}`, who: name }, () => this.gh("PUT", `/repos/${repo}/pulls/${pr}/merge`, { sha, merge_method: "merge", commit_message: `Merged from Harbor by ${name} (member ${memberId}).` }) as Promise<{ merged?: boolean }>, async () => ((await read()).merged ? { merged: true } : null), () => "merged");
+      return { status: 200, ok: true, text: r.repeated ? "It was already merged." : "Merged." };
     } catch (err) {
       console.error(JSON.stringify({ msg: "merge from Harbor failed", repo, pr, error: String(err).slice(0, 200) }));
+      if (err instanceof EffectUnknown) return { status: 502, ok: false, text: this.lookText(err) };
       if (!sent) return { status: 502, ok: false, text: "GitHub didn't answer. Nothing was merged." };
-      const now = await read().catch(() => null);
-      if (now?.merged) return { status: 200, ok: true, text: "Merged." };
-      if (!now) return { status: 502, ok: false, text: "Harbor lost GitHub's answer. Look on GitHub before you try again." };
       return / → 403 /.test(String(err)) ? { status: 403, ok: false, text: "Harbor's GitHub key isn't allowed to merge. Merge it on GitHub." } : { status: 409, ok: false, text: "GitHub refused the merge. Nothing was merged." };
     }
   }
@@ -4293,13 +4326,37 @@ export class IntakeBrain extends DurableObject<Env> {
     } }).catch((err) => console.error(JSON.stringify({ msg: "resend round failed", error: String(err).slice(0, 120) })));
     await noticeTick(r, now, async (text) => void (await this.alert({ level: "high", title: "Harbor could not send some things", body: text, url: this.webUrl() }, { isNotice: true }))).catch((err) => console.error(JSON.stringify({ msg: "resend notice failed", error: String(err).slice(0, 120) })));
   }
+  /** `@LLD Agent could be scripts` (runway 171). Reads the work log's kinds and order of steps; writes nothing, turns nothing off. */
+  scriptCandidates(spaceId = "", now = Date.now()): string {
+    try {
+      const shapes = readRunShapes(this.ctx.storage.sql, now);
+      if (shapes.status === "could not read") return candidatesText(null);
+      // The log keeps no routine name for a run and no tool list, so no run can be placed in a routine: never guessed from a title.
+      return candidatesText(findCandidates(shapes.runs.map((r) => ({ id: r.id, steps: r.steps, space: r.space })), { reader: { space: spaceId || null } }));
+    } catch { return candidatesText(null); }
+  }
   /** `@LLD Agent set aside` / `try again <id>` / `drop <id>`. Only a person changes anything. */
-  async deadLetters(c: { op: "list" } | { op: "again" | "drop"; id: number | null }, person: boolean, spaceId = ""): Promise<string> {
+  async deadLetters(c: DeadLetterCmd, person: boolean, spaceId = "", memberId = ""): Promise<string> {
+    if (c.op === "events" || c.op === "event") return this.failedEvents(c, person, spaceId, memberId);
     const r = this.resends(), now = Date.now();
     if (!r) return "Could not read the set-aside list. That is not the same as nothing set aside.";
     if (c.op === "list") return listSetAside(r, now, !!spaceId && (await this.isPrivateSpace(spaceId).catch(() => false)));
     if (!person) return "Only a person can do that.";
     return c.id === null ? "Say which one: `try again <id>` or `drop <id>`." : c.op === "again" ? tryAgain(r, c.id, now) : dropOne(r, c.id, now);
+  }
+
+  /**
+   * Runway 164, part 2: `@LLD Agent failed events` / `failed event <id>`. The bodies only go to a person on MERGE_MEMBERS, in a private thread.
+   * Anywhere else (or when the asker or the thread can't be told) it is the count and where to ask.
+   */
+  private async failedEvents(c: { op: "events" } | { op: "event"; id: number }, person: boolean, spaceId: string, memberId: string): Promise<string> {
+    let sql: DurableObjectStorage["sql"];
+    try { sql = this.ctx.storage.sql; } catch { return "Could not read the failed events. That is not the same as none."; }
+    const now = Date.now();
+    const priv = !!spaceId && (await this.isPrivateSpace(spaceId).catch(() => false)); // can't tell: not private
+    if (!priv) return countSay(sql, now);
+    if (!person || !mayMerge(this.env.MERGE_MEMBERS, memberId)) return "Only the people named in Harbor's settings can see failed events.";
+    return c.op === "events" ? listCopies(sql, now) : fetchCopy(sql, c.id, now);
   }
 
   /** Runway 40: a backup run ended. It counts as a success only when the copy was restored, compared and stored. */
@@ -4320,8 +4377,23 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.alert({ level: "high", title: "No tested backup in 35 days", body: "Run Back up Harbor on GitHub: open the page, tap Run workflow.", url: `https://github.com/${this.knowledgeRepo()}/actions/workflows/backup.yml` }).catch(() => []);
   }
 
-  /** A verified GitHub webhook (worker.ts checks the signature). Posts status back into the card's thread. */
+  /** Runway 164, part 2: a GitHub event that throws, or leaves a send set aside, keeps one cleaned copy. Never changes the outcome, never throws. */
   async onGitHub(event: string, delivery: string, payload: Record<string, any>): Promise<string> {
+    const t0 = Date.now();
+    let result: string;
+    try { result = await this.handleGitHub(event, delivery, payload); }
+    catch (err) { this.copyFailedEvent(event, payload, err, t0); throw err; }
+    try {
+      const n = Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM resends WHERE made_at >= ? AND state = 'parked'", t0).toArray()[0]?.n);
+      if (n > 0) this.copyFailedEvent(event, payload, `${n} send${n === 1 ? " was" : "s were"} set aside while this was handled`, t0);
+    } catch { /* no set-aside table yet, or it can't be read: the work is done, nothing to keep */ }
+    return result;
+  }
+  private copyFailedEvent(event: string, payload: unknown, fault: unknown, now: number): void {
+    try { keepEvent(this.ctx.storage.sql, { kind: event, payload, fault, now: Date.now() || now }); } catch { /* a copy never stops the work */ }
+  }
+  /** A verified GitHub webhook (worker.ts checks the signature). Posts status back into the card's thread. */
+  private async handleGitHub(event: string, delivery: string, payload: Record<string, any>): Promise<string> {
     watchHook(this.ctx.storage.sql, { signature: "ok" }); // 187: worker.ts checked the signature before this call
     if (!this.env.AGENT_KEY || !this.env.AGENT_ORG) return "agent not configured";
     if (delivery) {
@@ -4963,6 +5035,53 @@ export class IntakeBrain extends DurableObject<Env> {
     }
   }
 
+  // ── runway 250, part 2: the maker's payment rules where a run starts ──
+
+  private payTold = new Set<string>();
+  /** Do `send` once for this key, ever. Claimed before the first await so two events at once tell once; a failed send is tried next time. */
+  private async payOnce(key: string, send: () => Promise<unknown>): Promise<void> {
+    if (this.payTold.has(key)) return;
+    this.payTold.add(key);
+    try {
+      if (await this.ctx.storage.get(key)) return;
+      await this.ctx.storage.put(key, Date.now());
+      await send();
+    } catch (err) {
+      this.payTold.delete(key);
+      await this.ctx.storage.delete(key).catch(() => {});
+      console.error(JSON.stringify({ msg: "payment notice failed", error: String(err).slice(0, 160) }));
+    }
+  }
+
+  /** True when the agent behind this wake engine may start. "ask" goes to a person on MERGE_MEMBERS once and does not start; "no" does not start. One that runs today keeps running, with one notice in #team. */
+  private async payAllowed(engine: string): Promise<boolean> {
+    const r = recordForEngine(engine);
+    if (!r) return false; // no record of who this is: never a yes
+    const g = payGateOf(r, Date.now());
+    const name = r.names[0] ?? r.id, key = `pay:told:${r.id}:${r.pays ?? "none"}:${g.verdict}${g.grandfathered ? ":kept" : ""}`;
+    if (g.verdict === "go" && !g.grandfathered) return true;
+    if (g.grandfathered) {
+      await this.payOnce(key, async () => this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: `Payment rule notice for ${name}: ${g.line} It runs today, so it keeps running. A person decides whether to change it.`, actingMode: "direct" }));
+      return true;
+    }
+    if (g.verdict === "stop") {
+      await this.payOnce(key, async () => this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: `${name} was not started. ${g.line}`, actingMode: "direct" }));
+      return false;
+    }
+    await this.payOnce(key, async () => this.pushTo({ level: "high", title: `${name} is waiting for a decision on how it pays`, body: `${g.line} It is not started until a person decides.`, url: this.webUrl() }, (await this.pushSubs()).filter((s) => mayMerge(this.env.MERGE_MEMBERS, s.memberId))));
+    return false;
+  }
+
+  /** `@LLD Agent pay <agent>`: how it pays, whether that is allowed, and the source. Never a key, a balance or an account name. */
+  async payAnswer(asked: string): Promise<string> {
+    const n = asked.trim().toLowerCase();
+    const r = SEATED_RECORDS.find((x) => x.id === n || x.names.some((m) => m.toLowerCase() === n)) ?? SEATED_RECORDS.find((x) => answersTo(x, asked));
+    if (!r) return `No agent called "${payName(asked)}" is on record. Nothing is known about how it pays.`;
+    const g = payGateOf(r, Date.now());
+    const kept = g.grandfathered ? " It runs today, so it keeps running; a person decides." : g.verdict === "ask" ? " It is not started until a person decides." : "";
+    return `${r.names[0] ?? r.id} pays: ${r.pays ?? "not on record"}.\n${g.line}${kept}`;
+  }
+
   /** Queue a wake for each mention Rowboat accepted. The mention's own id is the key, so one mention is one wake. */
   async wakeFor(invocations: WakeInvocation[]): Promise<number> {
     const held = await this.loopHeld(invocations).catch(() => new Set<string>()); // #249: a stopped loop wakes nobody
@@ -4972,6 +5091,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const roles = await this.loopRoles().catch(() => null);
     for (const w of wakesFor(invocations, members)) {
       if (held.has(w.id) || !canWake(this.env, w.engine)) continue;
+      if (!(await this.payAllowed(w.engine))) continue; // 250: the maker's payment rules, before a run starts
       const go = this.floorWake(w, invocations.find((i) => i.id === w.id), roles); // runway 76: the floor; never throws
       if (go && enqueue(this.ctx.storage.sql, "mention", go.id, go)) n++;
     }
@@ -6675,7 +6795,17 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const next = update(prev);
     if (prev !== null && next === prev) return; // nothing changed: no empty commit (the main guard would flag it)
     const kept = receipt && prev !== null ? await this.keepReceipt(`${repo}:${path}`, prev, next, receipt) : 0; // runway 194: no receipt, no change
-    try { await this.gh("PUT", `/repos/${repo}/contents/${path}`, { message, content: b64(next), ...(sha ? { sha } : {}) }); } catch (err) { if (kept) dropReceipt(this.ctx.storage.sql, kept); throw err; }
+    // The key is the file, the version it replaces and the words that replace it; the look is the content at that path.
+    // The file was just read and isn't `next`, so a confirmed write of these words is over: GitHub itself refuses a stale version.
+    const find = async () => {
+      try { const f = (await this.gh("GET", `/repos/${repo}/contents/${path}`)) as { content?: string; sha?: string }; return typeof f.content === "string" && fromB64(f.content) === next ? { content: { sha: f.sha } } : null; }
+      catch (err) { if (/→ 404\b/.test(String(err))) return null; throw err; }
+    };
+    try { await once<{ content?: { sha?: string } }>(this.ctx.storage.sql, { key: actKey(this.ctx.storage.sql, `file:${repo.toLowerCase()}:${path}:${sha ?? "new"}:${hashText(next)}`, 0), kind: "file", target: repo }, () => this.gh("PUT", `/repos/${repo}/contents/${path}`, { message, content: b64(next), ...(sha ? { sha } : {}) }) as Promise<{ content?: { sha?: string } }>, find, (r) => r?.content?.sha ?? "file"); }
+    catch (err) { // the receipt goes unless the file may have been written: only a look that finds it, or can't look, keeps it
+      if (kept && (!(err instanceof EffectUnknown) || (await find().then((t) => t === null, () => false)))) dropReceipt(this.ctx.storage.sql, kept);
+      throw err;
+    }
   }
 
   /** Runway 209: who routes a kind the table does not know. One call, inside the spend cap and the breaker; a failure is "a person decides". */

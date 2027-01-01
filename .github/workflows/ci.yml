@@ -36,7 +36,7 @@ jobs:
   look:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0, persist-credentials: false }
@@ -48,6 +48,22 @@ jobs:
       - run: npm install --no-save playwright-core@1.63.0
       - name: Look at the app on a phone
         run: node --import ./test/hooks.mjs scripts/look.mjs --out look --changed "$(git diff --name-only "$BASE"...HEAD | paste -sd, -)"
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+      # The same screens, from the code before this change, beside the new ones (runway 307). It blocks nothing: a difference is not a fault.
+      - name: Before and after
+        if: success()
+        continue-on-error: true
+        run: |
+          page="$RUNNER_TEMP/compare.md"
+          if compgen -G "look/*.png" > /dev/null; then
+            old="$(git merge-base "$BASE" HEAD)"
+            git worktree add -q --detach "$RUNNER_TEMP/old" "$old"
+            ln -s "$PWD/node_modules" "$RUNNER_TEMP/old/node_modules"
+            (cd "$RUNNER_TEMP/old" && node --import ./test/hooks.mjs scripts/look.mjs --out "$RUNNER_TEMP/before" --changed "$(cd "$GITHUB_WORKSPACE" && git diff --name-only "$BASE"...HEAD | paste -sd, -)") > /dev/null || echo "::notice::A screen of the old code did not pass its own check. Its picture is still compared."
+            node scripts/look-compare.mjs "$RUNNER_TEMP/before" look --out look/compare --page "$page" || true
+            if [ -f "$page" ]; then cat "$page" >> "$GITHUB_STEP_SUMMARY"; else echo "Before and after: could not compare." >> "$GITHUB_STEP_SUMMARY"; fi
+          fi
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
       - name: Keep the pictures

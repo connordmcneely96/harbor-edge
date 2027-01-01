@@ -78,3 +78,10 @@ describe("open builders (runway 41): what may come back", () => {
     for (const run of y.split(/run: \|/).slice(1)) assert.doesNotMatch(run.split(/\n {6}- |\n {2}\w+:\n/)[0]!, /\$\{\{/);
   });
 });
+
+test("another label on the same order can't push a waiting build out of the line", () => {
+  const yml = readFileSync(new URL("../.github/workflows/open-builder.yml", import.meta.url), "utf8");
+  const group = /^ {2}group: (.+)$/m.exec(yml)?.[1] ?? "";
+  assert.match(group, /issue\.number/);
+  assert.match(group, /startsWith\(github\.event\.label\.name, 'open:'\) && 'build' \|\| github\.run_id/);
+});

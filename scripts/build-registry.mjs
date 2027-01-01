@@ -9,6 +9,7 @@
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { evaluateSkill, loadResultsFolder, readRecord, readSkillFiles } from "./skill-eval.mjs";
 import { NOT_APPROVED_FOR_VERSION, NOT_ON_RECORD, fingerprintOf } from "./skill-pins.mjs";
 
 export const REGISTRY_VERSION = "skills-registry-v1";
@@ -39,11 +40,29 @@ function dirs(rel) {
   return readdirSync(p, { withFileTypes: true }).filter((d) => d.isDirectory() && existsSync(join(p, d.name, "SKILL.md"))).map((d) => d.name).sort();
 }
 
+/**
+ * What docs/skill-evals/<skill>/results.json says (runway 159). No folder: nothing is written, and the skill reads "not tested".
+ * A folder that cannot be read is written as evalError, never as "not tested" and never as a verdict.
+ */
+export async function evalFacts(base, id, root = ROOT) {
+  const folder = join(root, "docs/skill-evals", id);
+  if (!existsSync(folder)) return {};
+  try {
+    const { data, skillFiles } = loadResultsFolder(folder, { skillFiles: readSkillFiles(join(root, base, id)) });
+    if (data?.skill !== undefined && data.skill !== id) throw new Error(`results name skill "${String(data.skill).slice(0, 40)}", not ${id}`);
+    const record = readRecord(data);
+    const res = await evaluateSkill(data, skillFiles);
+    return { evalVerdict: res.verdict, evalFingerprint: record.fingerprint, evalRanBy: record.ranBy, evalModel: record.model, evalTriggers: res.triggers.status };
+  } catch (err) {
+    return { evalError: (err instanceof Error ? err.message : String(err)).replace(/\s+/g, " ").slice(0, 160) };
+  }
+}
+
 /** Scan the committed skill folders. Throws on a skill with no frontmatter, no description, or no recorded source. */
-export function buildRegistry() {
+export async function buildRegistry() {
   const packs = JSON.parse(readFileSync(join(ROOT, "skills/packs.json"), "utf8")).packs;
   const skills = [];
-  const add = (base, id, kind) => {
+  const add = async (base, id, kind) => {
     const path = `${base}/${id}/SKILL.md`;
     const fm = frontmatter(readFileSync(join(ROOT, path), "utf8"));
     if (!fm) throw new Error(`${path}: no YAML frontmatter`);
@@ -68,15 +87,16 @@ export function buildRegistry() {
       if (typeof pin.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(pin.date)) entry.checkedOn = pin.date;
       if (pin.approvedBy && pin.approvedBy !== NOT_ON_RECORD) entry.checkedBy = pin.approvedBy; // absent: saved, but no person looked
     }
+    Object.assign(entry, await evalFacts(base, id));
     skills.push(entry);
   };
   const pinned = new Map();
   if (existsSync(join(ROOT, "skills-pins.json"))) {
     for (const p of JSON.parse(readFileSync(join(ROOT, "skills-pins.json"), "utf8")).skills ?? []) pinned.set(p.name, p);
   }
-  for (const id of dirs("skills")) add("skills", id, "harbor");
+  for (const id of dirs("skills")) await add("skills", id, "harbor");
   const vendored = dirs(".claude/skills");
-  for (const id of vendored) add(".claude/skills", id, "vendored");
+  for (const id of vendored) await add(".claude/skills", id, "vendored");
   const ghosts = packs.flatMap((p) => p.skills).filter((id) => !vendored.includes(id));
   if (ghosts.length) throw new Error(`skills/packs.json lists skills that are not in .claude/skills/: ${ghosts.join(", ")}`);
   return { version: REGISTRY_VERSION, skills };
@@ -107,6 +127,16 @@ export type SkillEntry = {
   checkedOn?: string;
   /** Who approved it; absent when the list was saved and no person is on record. */
   checkedBy?: string;
+  /** Verdict in docs/skill-evals/<id>/results.json; absent when no results are kept (not tested). */
+  evalVerdict?: string;
+  /** Fingerprint of the skill version that was tried. */
+  evalFingerprint?: string;
+  evalRanBy?: string;
+  evalModel?: string;
+  /** Did it start when it should: "not tried" when there are no asks. */
+  evalTriggers?: string;
+  /** Why the results folder could not be read. Never written as a verdict. */
+  evalError?: string;
 };
 
 export const SKILLS_VERSION = ${JSON.stringify(reg.version)};
@@ -116,7 +146,7 @@ export const SKILLS: SkillEntry[] = ${JSON.stringify(reg.skills, null, 2)};
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  const reg = buildRegistry();
+  const reg = await buildRegistry();
   const files = [["skills/registry.json", registryJson(reg)], ["src/skills-data.ts", registryTs(reg)]];
   if (process.argv.includes("--check")) {
     const stale = files.filter(([f, want]) => !existsSync(join(ROOT, f)) || readFileSync(join(ROOT, f), "utf8") !== want).map(([f]) => f);

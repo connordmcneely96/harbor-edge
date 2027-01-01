@@ -47,3 +47,14 @@ describe("a fifth agent is one record", () => {
     assert.equal(engineMember([{ id: "xe", displayName: "Xena Bot" }], "xena"), null);
   });
 });
+
+describe("payment rules at the record (runway 250, part 2)", () => {
+  test("a record set to a way that is refused is not accepted", () => {
+    const bad = rec({ id: "plan", names: ["Planner"], engine: "claude", pays: "plan-in-harbor" as never });
+    assert.throws(() => assertRecords([bad]), /unknown payer "plan-in-harbor"/);
+  });
+  test("an unknown maker or a way nobody recorded is accepted here; the run asks a person", () => {
+    assert.deepEqual(recordProblems([rec({ pays: "own-key" })]), []);
+    assert.deepEqual(recordProblems([rec({ pays: null, engine: "claude" })]), []);
+  });
+});
