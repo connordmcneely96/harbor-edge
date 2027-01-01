@@ -1,6 +1,6 @@
 ---
 name: harbor-ship
-description: Ship a change in harbor-edge. Use when opening or finishing a PR here: checks, embeds, handoff note, phone verify. Never merge or deploy.
+description: Ship a change in harbor-edge. Use when opening or finishing a PR here: checks, embeds, handoff note, phone verify. Never merge or deploy. Do not use it for cards and specs that nobody has approved yet.
 ---
 
 # Ship a change in harbor-edge
