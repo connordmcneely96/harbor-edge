@@ -572,3 +572,7 @@ html[data-way="forward"]{--from:28px;--to:-28px}html[data-way="back"]{--from:-28
 .loadout{overflow-wrap:anywhere}.loadout-body{display:grid;gap:8px;margin:12px 0}.loadout-body p{margin:0}.loadout details{margin:0}.loadout summary{display:flex;align-items:center;min-height:44px}.loadout summary::before{content:"";width:8px;height:8px;margin:0 12px 0 2px;border:solid currentColor;border-width:0 2px 2px 0;transform:rotate(-45deg)}.loadout details[open]>summary::before{transform:rotate(45deg)}.loadout-ask{width:100%}
 .loadout-part{display:block;width:100%;height:auto;min-height:44px;padding:10px 12px;margin:6px 0;text-align:left;white-space:normal;overflow-wrap:anywhere;line-height:1.35}
 .loadout-part.grey{opacity:.7;border-style:dashed;cursor:not-allowed}.loadout-card{margin:12px 0;padding:0 0 4px}.loadout-card p{margin:6px 0;overflow-wrap:anywhere}
+/* Risk card (runway 282): the word carries the meaning; the border colour only adds to it. */
+.risk-card{--r:var(--line-strong);margin:10px 0 14px;padding:12px 14px;border-radius:12px;border:1px solid var(--r);background:var(--surface)}
+.risk-card[data-risk=high]{--r:var(--danger)}.risk-card[data-risk=medium]{--r:var(--lamp)}.risk-card[data-risk=low]{--r:var(--brand)}
+.risk-word{margin:0 0 6px;font:600 1rem var(--sans)}.risk-why{margin:8px 0 0;padding-left:18px;font:400 .90625rem/1.45 var(--sans);overflow-wrap:anywhere}

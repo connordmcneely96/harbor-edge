@@ -403,7 +403,7 @@ export function pullItems(rows: unknown): RawQueueItem[] {
   return rows.filter((r): r is Record<string, unknown> => !!r && typeof r === "object" && r.state === "open" && /^(success|passed|green)$/i.test(String(r.checks ?? ""))).map((r) => ({
     id: `pr:${String(r.repo)}#${Number(r.pr)}`, kind: "pull request", what: `Pull request #${Number(r.pr)} in ${String(r.repo).split("/").pop()}`, link: typeof r.url === "string" ? r.url : null,
     yesDoes: "Merges it into main. Nothing is deployed.", howToUndo: "Revert the merge on GitHub; a deploy is a separate step.",
-    proof: "checks passed", createdAt: waited(r.updated_at), risk: "medium",
+    proof: "checks passed", createdAt: waited(r.updated_at), risk: r.risk === "high" || r.risk === "low" ? r.risk : "medium", // unknown or could not compare is never "low"
   }));
 }
 /** Held messages: what is held and where from. The sender, the words and the address never go in the line. */

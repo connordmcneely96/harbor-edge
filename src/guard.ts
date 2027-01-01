@@ -5,7 +5,7 @@
 // the list of changed files and runs none of the code. It adds the label `touches-checks` and one comment. It blocks nothing
 // and approves nothing: a person reads those files first and merges.
 
-export interface PullFile { filename: string; previous_filename?: string; status?: string; changes?: number; patch?: string }
+export interface PullFile { filename: string; previous_filename?: string; status?: string; changes?: number; additions?: number; deletions?: number; patch?: string }
 export interface Finding { file: string; why: string }
 
 export const LABEL = "touches-checks";
@@ -16,7 +16,7 @@ export const GUARDED: [RegExp, string][] = [
   [/^\.github\//, "workflows: they check, merge and deploy"],
   [/^scripts\/(check-embeds|dispatch|risk-label)\.mjs$/, "scripts that judge a change"],
   [/(^|\/)command-gate[\w.-]*\.(mjs|js|json)$|(^|\/)\.claude\/(settings[\w.-]*\.json$|hooks\/)/, "the command gate"],
-  [/^src\/(guard|admission|merge|spec|tool-gate|provider-rules|door|tenant|loop-guard|contract)\.ts$/, "rules in code for approving, merging and reaching tools"],
+  [/^src\/(guard|admission|merge|spec|tool-gate|provider-rules|door|tenant|loop-guard|contract|risk)\.ts$/, "rules in code for approving, merging and reaching tools"],
   [/^harbor\.config\.env$/, "who may merge, approve and resume"],
   [/(^|\/)(package\.json|tsconfig\.json)$/, "what `npm test` and the typecheck run"],
 ];
