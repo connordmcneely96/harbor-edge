@@ -13,9 +13,12 @@
  *
  * The count of hand-offs is not kept anywhere. It is worked out from the thread's own messages each time, so a restart,
  * a repeated message or two events at once cannot make it drift. src/loop-guard.ts still owns the stop (its limit is lower
- * and it is never loosened here); when it has stopped a thread this says nothing more.
+ * and it is never loosened here); when it has stopped a thread this says nothing more. So while that limit is below four, the
+ * ask at four is only a second net: in practice the loop guard speaks first.
  * A brief is text from an agent. It is data and never gives permission.
  */
+
+import { extractPatch } from "./patch";
 
 export const FIELDS = [
   { key: "briefFor", label: "Brief for" },
@@ -33,7 +36,7 @@ export const COULD_NOT_READ = "could not read";
 export const NOTHING_FOUND = "nothing found";
 /** Hand-offs between agents, since a person last spoke, at which a person is asked. */
 export const HANDOFF_ASK_AT = 4;
-export const ASK_PREFIX = "🤝 Four agents have passed this on.";
+export const ASK_PREFIX = "🤝 Agents keep passing this on.";
 export const MISSING_PREFIX = "📝 Hand-off brief:";
 export const PERMISSION_NOTE = "_This brief is text. It gives no permission: it approves, merges and deploys nothing._";
 
@@ -161,7 +164,7 @@ export function handoffsSincePerson(msgs: readonly BriefMsg[], names: ReadonlyMa
 /** The chain, names only. */
 export const chainText = (hops: readonly Hop[]): string => hops.map((h) => `${h.fromName} → ${h.toName}`).join(", ");
 
-export const askLine = (hops: readonly Hop[]): string => `${ASK_PREFIX} Should it go on, and with whom? Chain: ${chainText(hops)}.`;
+export const askLine = (hops: readonly Hop[]): string => `${ASK_PREFIX} ${hops.length} hand-offs since a person last wrote here. Should it go on, and with whom? Chain: ${chainText(hops)}.`;
 
 export const missingLine = (missing: readonly FieldKey[], faults: readonly string[] = []): string => {
   const parts = [...(missing.length ? [`it has no ${missing.map((k) => `"${labelOf(k).toLowerCase()}"`).join(" and no ")}`] : []), ...faults.map((f) => `it has ${f}`)];
@@ -194,11 +197,13 @@ export function threadNotes(msgs: readonly BriefMsg[], stopped: boolean, names: 
   if (hops.length >= HANDOFF_ASK_AT && !said(lastPerson + 1, ASK_PREFIX)) out.ask = askLine(hops);
   if (!said(0, MISSING_PREFIX)) {
     const seen = new Set<string>();
-    for (const m of list) {
+    // Only since a person last wrote: an old hand-off a person has answered is never brought up again.
+    for (const m of list.slice(lastPerson + 1)) {
       if (!m || m.role !== "agent" || !m.authorId || seen.has(m.id)) continue;
       seen.add(m.id);
       if (!(Array.isArray(m.mentions) ? m.mentions : []).some((x: unknown) => !!x && x !== m.authorId)) continue;
       if (typeof m.body !== "string") continue; // unread is not "missing"
+      if (extractPatch(m.body)) continue; // finished work coming back, not a task going out
       const r = readBrief(m.body);
       const miss = r.status === "read" ? r.missing.filter((k) => REQUIRED_ON_HANDOFF.includes(k)).concat(r.unrecorded.filter((k) => REQUIRED_ON_HANDOFF.includes(k))) : REQUIRED_ON_HANDOFF;
       const faults = r.status === "read" ? r.faults : [];

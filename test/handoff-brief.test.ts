@@ -142,6 +142,15 @@ describe("a brief with no done-when or do-not", () => {
     assert.equal(threadNotes([{ id: "p", authorId: "p", role: "person", mentions: ["b"], body: bare }], false).missing, null);
     assert.equal(threadNotes([{ id: "x", authorId: "a", role: "agent", mentions: ["b"] }], false).missing, null);
   });
+  test("a hand-off a person has since answered is never brought up", () => {
+    const p = { id: "p9", authorId: "p", role: "person" as const, mentions: [], body: "ok" };
+    assert.equal(threadNotes([agent("a", "b", bare), p], false).missing, null);
+    assert.ok(threadNotes([p, agent("a", "b", bare)], false).missing);
+  });
+  test("a finished patch is work coming back, not a hand-off without a brief", () => {
+    const patch = "[@B](#member:b) here it is\n```diff\ndiff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -1 +1 @@\n-a\n+b\n```";
+    assert.equal(threadNotes([agent("a", "b", patch)], false).missing, null);
+  });
   test("a field that says not on record counts as missing", () => {
     assert.ok(threadNotes([agent("a", "b", writeBrief({ goal: "g" }))], false).missing);
   });
@@ -172,8 +181,31 @@ describe("in Harbor", () => {
     assert.equal(posts.length, 0);
     await b.briefNotes("s1", "r1", chain(4), false);
     assert.equal(posts.length, 1);
-    assert.match(posts[0]!, /Four agents have passed this on/);
+    assert.match(posts[0]!, /Agents keep passing this on/);
     await b.briefNotes("s1", "r1", chain(4), true); // stopped by the loop guard: nothing more
     assert.equal(posts.length, 1);
+  });
+  // The whole path, as a real thread read runs it.
+  async function sync(me: string | null, messages: unknown[]) {
+    const { b } = brain(); const posts: string[] = [];
+    b.harbor = async (method: string, path: string, body?: { body?: string }) => {
+      if (method === "POST") { posts.push(body?.body ?? ""); return {}; }
+      return path.includes("/invocations") ? { invocations: [] } : { root: messages[0], messages: messages.slice(1) };
+    };
+    await b.loopSync("s", "r", { me, agents: new Set(["a", "b", ...(me ? [me] : [])]), names: new Map([["a", "Grok"], ["b", "Claude"]]) });
+    return posts;
+  }
+  const msg = (id: string, author: string, mentions: string[], body: string, offset: number) => ({ id, author: { memberId: author }, mentions, body, offset, postedAt: "2027-01-01T00:00:00Z" });
+  test("a real thread read: one note for a bare hand-off, none once it was said", async () => {
+    const root = msg("1", "kurt", ["a"], "do it", 1), hop = msg("2", "a", ["b"], "please finish this", 2);
+    const posts = await sync("me", [root, hop]);
+    assert.equal(posts.length, 1); assert.ok(posts[0]!.startsWith(MISSING_PREFIX));
+    assert.deepEqual(await sync("me", [root, hop, msg("3", "me", [], posts[0]!, 3)]), []);
+  });
+  test("a word to Harbor itself is not a hand-off", async () => {
+    assert.deepEqual(await sync("me", [msg("1", "kurt", ["a"], "x", 1), msg("2", "a", ["me"], "@LLD Agent status", 2)]), []);
+  });
+  test("when Harbor can't read who it is, it says nothing rather than say it every time", async () => {
+    assert.deepEqual(await sync(null, [msg("1", "kurt", ["a"], "x", 1), msg("2", "a", ["b"], "please finish this", 2)]), []);
   });
 });
