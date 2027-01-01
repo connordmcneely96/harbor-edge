@@ -161,7 +161,7 @@ const memory = (): ExampleStore & { files: Map<string, string> } => {
   const files = new Map<string, string>();
   return { files, put: async (n, t) => (files.has(n) ? "exists" : (files.set(n, t), "stored")), get: async (n) => files.get(n) ?? null, list: async () => [...files.keys()] };
 };
-const input = (o: Partial<KeepInput> = {}): KeepInput => ({ repo: "o/r", pr: 7, merged: true, repoPublic: true, issue: 5, prBody: "## Review\n- renamed x\n\nReview by: person: Ada\nPatch by: model: DeepSeek V4.1 Flash", mergedBy: "ada", ...o });
+const input = (o: Partial<KeepInput> = {}): KeepInput => ({ repo: "o/r", pr: 7, merged: true, repoPublic: true, issue: 5, prBody: "## Review\n- renamed x\n\nReview by: person: Ada\nPatch by: model: DeepSeek V4.1 Flash", headSha: "head", mergeSha: null, ...o });
 const world = (o: { labels?: string[]; files?: unknown; body?: string } = {}) => async (path: string): Promise<unknown> => {
   if (path.includes("/issues/")) return { body: o.body ?? "**Goal:** x\nOrder by: person: Connor", labels: (o.labels ?? ["train"]).map((name) => ({ name })) };
   if (path.includes("/commits?")) return [{ sha: "abc" }];
@@ -203,7 +203,7 @@ describe("keeping an example", () => {
   });
   test("a refused pull request is kept as refused; unknown writers are not on record", async () => {
     const s = memory();
-    await keepExample(input({ merged: false, mergedBy: null, prBody: null }), world({ body: "plain order" }), s);
+    await keepExample(input({ merged: false, prBody: null }), world({ body: "plain order" }), s);
     const r = JSON.parse([...s.files.values()][0]!);
     assert.equal(r.verdict, "refused");
     assert.deepEqual(r.by, { order: "not on record", patch: "not on record", review: "not on record" });
@@ -235,6 +235,26 @@ describe("keeping an example", () => {
     assert.equal(exampleName("Ö/ré po", 3), null);
     assert.match(exampleName("Ö/r..é", 3)!, /^[a-z0-9-]+-pr3\.json$/);
     assert.notEqual(exampleName("a/b-c", 1), exampleName("a-b/c", 1));
+  });
+  test("in a stack only this one's own change is kept, and its own first commit (review)", async () => {
+    const s = memory(), asked: string[] = [];
+    const gh = async (p: string): Promise<unknown> => {
+      asked.push(p);
+      if (p.includes("/issues/")) return { body: "x", labels: [{ name: "train" }, { name: "engine:claude" }] };
+      if (p.endsWith("/commits/merge")) return { parents: [{ sha: "main0" }, { sha: "head" }], files: [{ filename: "src/mine.ts", patch: "+after" }, { filename: "setup.sh", patch: "+copy" }] };
+      if (p.includes("/compare/main0...head")) return { commits: [{ sha: "join", parents: [{}, {}] }, { sha: "mine", parents: [{}] }] };
+      if (p.endsWith("/commits/mine")) return { files: [{ filename: "src/mine.ts", patch: "+before" }] };
+      throw new Error("not asked for: " + p);
+    };
+    assert.equal((await keepExample(input({ mergeSha: "merge" }), gh, s)).kind, "kept");
+    const r = JSON.parse([...s.files.values()][0]!);
+    assert.deepEqual(r.patch, { "src/mine.ts": "+before" }); assert.deepEqual(r.review, { "src/mine.ts": "+after" });
+  });
+  test("who tapped merge is never written down as who reviewed; the free builder's line is read (review)", async () => {
+    const s = memory();
+    await keepExample(input({ prBody: "Built by the free builder (DeepSeek V4.1 Flash, run 5). Reviewed and fixed by hand." }), world(), s);
+    const r = JSON.parse([...s.files.values()][0]!);
+    assert.equal(r.by.review, "not on record"); assert.equal(r.by.patch, "model: DeepSeek V4.1 Flash"); assert.equal(mayTrain(r).yes, false);
   });
   test("the limit is the edge: the largest that fits is kept, one more space is not", async () => {
     const run = async (len: number) => {

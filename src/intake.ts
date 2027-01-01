@@ -4425,8 +4425,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const issueNo = Number((pr.body ?? "").match(PR_CLOSES)?.[1] ?? (pr.head?.ref ?? "").match(/issue-(\d+)/)?.[1] ?? 0);
       const item = known ? this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ?", known.item_id).toArray()[0] : issueNo ? byIssue(issueNo) : undefined;
       if (payload.action === "closed") { // 317: a train order has no card, so this runs before "no matching card"
-        const merger = (payload.pull_request as { merged_by?: { login?: string } | null }).merged_by?.login;
-        await this.keepExampleOf({ repo, pr: pr.number, merged: !!pr.merged, repoPublic: typeof payload.repository?.private === "boolean" ? !payload.repository.private : null, issue: issueNo, prBody: pr.body ?? null, mergedBy: merger ?? null });
+        await this.keepExampleOf({ repo, pr: pr.number, merged: !!pr.merged, repoPublic: typeof payload.repository?.private === "boolean" ? !payload.repository.private : null, issue: issueNo, prBody: pr.body ?? null, headSha: pr.head?.sha ?? null, mergeSha: pr.merged ? pr.merge_commit_sha ?? null : null });
       }
       if (!item) return "no matching card";
       const link = `[PR #${pr.number}](${pr.html_url})`;

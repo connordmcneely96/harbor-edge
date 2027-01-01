@@ -225,6 +225,11 @@ function marked(text: unknown, part: "order" | "patch" | "review"): string | nul
   const m = new RegExp(`^\\s*${part} by:\\s*((?:person|model):\\s*\\S.*)$`, "im").exec(text);
   return m ? m[1]!.trim() : null;
 }
+/** Our free builder's pull requests say so in one fixed line. */
+function freeBuilder(text: unknown): string | null {
+  const m = typeof text === "string" ? /^Built by the free builder \(([^,()\n]{2,60})[,)]/m.exec(text) : null;
+  return m ? `model: ${m[1]!.trim()}` : null;
+}
 /** What review changed, from the pull request's own text: the bullets under a heading that says review. Null = no such part. */
 export function faultsOf(body: unknown): string[] | null {
   if (typeof body !== "string") return null;
@@ -238,7 +243,7 @@ export function faultsOf(body: unknown): string[] | null {
   return found ? out : null;
 }
 
-export interface KeepInput { repo: string; pr: number; merged: boolean; repoPublic: boolean | null; issue: number; prBody: string | null; mergedBy: string | null }
+export interface KeepInput { repo: string; pr: number; merged: boolean; repoPublic: boolean | null; issue: number; prBody: string | null; headSha: string | null; mergeSha: string | null }
 export type Kept = { kind: "kept" | "exists"; may: boolean } | { kind: "skipped"; why: string } | { kind: "retry"; why: string };
 type Read = (path: string) => Promise<unknown>;
 const obj = (v: unknown): Record<string, unknown> | null => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null);
@@ -254,6 +259,7 @@ function patchesOf(list: unknown, what: string): Files | string {
   for (const f of list) {
     const o = obj(f);
     if (!o || typeof o.filename !== "string") return `could not read a file in the ${what}`;
+    if (o.filename === "setup.sh") continue; // only copies of the src files
     out[o.filename] = typeof o.patch === "string" ? o.patch : "(no text change on record)";
   }
   return out;
@@ -271,14 +277,21 @@ export async function keepExample(i: KeepInput, read: Read, store: ExampleStore)
     const labels = Array.isArray(issue.labels) ? issue.labels.map((l) => String(obj(l)?.name ?? l).toLowerCase()) : [];
     if (!labels.includes("train")) return { kind: "skipped", why: "not a train order" };
     const engine = labels.find((l) => l.startsWith("engine:"))?.slice(7).trim();
-    const commits = await read(`/repos/${i.repo}/pulls/${i.pr}/commits?per_page=100`);
-    const first = Array.isArray(commits) ? obj(commits[0]) : null;
+    // Our batches stack: a branch also holds the pull requests before it. What is this one's own is read from the merge itself:
+    // its change against main as it was just before, and the commits main did not have yet.
+    const merged = i.merged && i.mergeSha ? obj(await read(`/repos/${i.repo}/commits/${i.mergeSha}`)) : null;
+    const parents = Array.isArray(merged?.parents) ? merged.parents.map((p) => obj(p)?.sha) : [];
+    const before = parents.length === 2 && typeof parents[0] === "string" ? parents[0] : null;
+    const commits = before && i.headSha ? obj(await read(`/repos/${i.repo}/compare/${before}...${i.headSha}`))?.commits : await read(`/repos/${i.repo}/pulls/${i.pr}/commits?per_page=100`);
+    const own = (c: unknown) => { const p = obj(c)?.parents; return !Array.isArray(p) || p.length < 2; };
+    const first = Array.isArray(commits) ? obj(commits.find(own)) : null;
     if (!first || typeof first.sha !== "string") return { kind: "skipped", why: Array.isArray(commits) ? "no commit on record" : "could not read the commits" };
     const one = obj(await read(`/repos/${i.repo}/commits/${first.sha}`));
     const patch = patchesOf(one?.files, "first commit");
     if (typeof patch === "string") return { kind: "skipped", why: patch };
-    let all: unknown[] = [];
-    for (let page = 1; page <= 5; page++) {
+    let all: unknown[] = before && Array.isArray(merged?.files) ? merged.files : [];
+    if (all.length >= 300) return { kind: "skipped", why: "300 files or more changed" };
+    for (let page = 1; !before && page <= 5; page++) {
       const part = await read(`/repos/${i.repo}/pulls/${i.pr}/files?per_page=100&page=${page}`);
       if (!Array.isArray(part)) return { kind: "skipped", why: "could not read the files at the merge" };
       all = all.concat(part);
@@ -290,8 +303,8 @@ export async function keepExample(i: KeepInput, read: Read, store: ExampleStore)
     const faults = faultsOf(i.prBody) ?? [];
     const made = example(typeof issue.body === "string" ? issue.body : null, patch, { files: merge, faults }, i.merged ? (faults.length ? "fixed" : "used") : "refused", {
       order: marked(issue.body, "order"),
-      patch: engine ? `model: ${engine}` : marked(i.prBody, "patch"),
-      review: marked(i.prBody, "review") ?? (i.merged && i.mergedBy ? `person: ${i.mergedBy}` : null),
+      patch: marked(i.prBody, "patch") ?? freeBuilder(i.prBody) ?? (engine ? `model: ${engine}` : null),
+      review: marked(i.prBody, "review"), // who tapped merge is not who reviewed: an AI's review must never be kept as a person's
       repoPublic: i.repoPublic,
     });
     if (!made.ok) return { kind: "skipped", why: made.why };
