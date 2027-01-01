@@ -1,0 +1,226 @@
+{
+ "readAt": "2027-01-01",
+ "picks": [
+  {
+   "id": "deepseek/deepseek-v4.1-flash-1214",
+   "job": "Builds code",
+   "level": "Start here",
+   "why": "Built one of our real orders in 5 minutes, free, on 1 Jan 2027: the code passed review. MIT licence. Cheap when it isn't free.",
+   "tried": "Harbor order #762, 18 of its own tests passed, read by Claude"
+  },
+  {
+   "id": "tencent/hy4.1-flash",
+   "job": "Builds code",
+   "level": "Start here",
+   "why": "Its free version built the same order in 6 minutes and it worked, but it added extras nobody asked for. Good as a second builder.",
+   "tried": "Harbor order #762 on hy4-flash-free, 14 of its own tests passed, read by Claude"
+  },
+  {
+   "id": "zhipuai/glm-5.3-flash",
+   "job": "Builds code",
+   "level": "Worth a test",
+   "why": "MIT licence and among the cheapest to run. It has left OpenCode's free list, so it isn't proven here yet.",
+   "tried": "Its old free route failed at once on 1 Jan 2027"
+  },
+  {
+   "id": "moonshotai/kimi-k3.1-pro",
+   "job": "Hard code and long work",
+   "level": "Worth a test",
+   "why": "The strongest open model in the tests we read. Free to try at NVIDIA for testing only. Read its own licence before selling with it."
+  },
+  {
+   "id": "zhipuai/glm-5.3",
+   "job": "Hard code and long work",
+   "level": "Worth a test",
+   "why": "Strong at long coding jobs. The $5 Vercel plan gives the most use on this one. It has its own licence: read it first."
+  },
+  {
+   "id": "deepseek/deepseek-v4-pro-0813",
+   "job": "Hard code and long work",
+   "level": "Worth a test",
+   "why": "MIT licence, so it can go in a product. The bigger sister of V4.1 Flash."
+  },
+  {
+   "id": "xiaomi/mimo-v2.6-flash",
+   "job": "Builds code",
+   "level": "Worth a test",
+   "why": "MIT licence and cheap. Slow in our test: still running when the other two had finished.",
+   "tried": "Harbor order #762 on mimo-v2.6-flash-free"
+  },
+  {
+   "id": "alibaba/qwen3.8-27b",
+   "job": "Runs on your own computer",
+   "level": "Start here",
+   "why": "The best base for a model of our own: Apache 2.0, and it can be trained on one rented graphics card.",
+   "needs": "A graphics card with 24 GB, or a Mac with 32 GB or more"
+  },
+  {
+   "id": "alibaba/qwen4-35b-a3b",
+   "job": "Runs on your own computer",
+   "level": "Worth a test",
+   "why": "Apache 2.0 and fast for its size. Also among the cheapest hosted ones.",
+   "needs": "About 64 GB of memory to be comfortable"
+  },
+  {
+   "id": "openai/gpt-oss-20b",
+   "job": "Runs on your own computer",
+   "level": "Worth a test",
+   "why": "Apache 2.0. Small, quick and fine for sorting, tagging and short answers.",
+   "needs": "16 GB of memory"
+  },
+  {
+   "id": "google/gemma-4-12b-it",
+   "job": "Runs on your own computer",
+   "level": "Light work only",
+   "why": "Apache 2.0 and reads pictures. Not for building code.",
+   "needs": "A graphics card with 8 to 12 GB"
+  },
+  {
+   "id": "alibaba/qwen3.5-9b",
+   "job": "Runs on your own computer",
+   "level": "Light work only",
+   "why": "Apache 2.0. The one that fits an ordinary laptop. Notes, tags and summaries.",
+   "needs": "8 GB of memory"
+  },
+  {
+   "id": "openai/gpt-oss-120b",
+   "job": "Fast small jobs",
+   "level": "Start here",
+   "why": "Apache 2.0 and hosted nearly everywhere, Cloudflare and Groq's free plan included. Good for routing, summaries and checks."
+  },
+  {
+   "id": "anthropic/claude-haiku-5-5",
+   "job": "Fast small jobs",
+   "level": "Paid, low cost",
+   "why": "The low-cost Claude. Use it where a cheap model keeps getting it wrong."
+  },
+  {
+   "id": "anthropic/claude-opus-5-6",
+   "job": "Plans and reviews",
+   "level": "Paid",
+   "why": "Plans the work and reviews what the free models build. This is the seat we don't replace yet."
+  },
+  {
+   "id": "google/gemini-3.8-flash",
+   "job": "Video, pictures and long documents",
+   "level": "Free plan",
+   "why": "Watches video and reads very long files. Google's free plan learns from what you send, so public content only."
+  },
+  {
+   "id": "cloudflare/clef-2",
+   "job": "Routing and yes or no answers",
+   "level": "Worth a test",
+   "why": "Cloudflare's own small decision model, Apache 2.0. It picks a route; it never approves anything."
+  }
+ ],
+ "places": [
+  {
+   "name": "OpenCode, free models",
+   "cost": "Free, for a limited time",
+   "limit": "A shared daily limit they don't publish",
+   "private": "Depends on the model. DeepSeek V4.1 Flash and Hy4.1 flash: not kept, not trained on. Most others may train on what you send.",
+   "good": "Building code for nothing",
+   "catch": "Works only inside the OpenCode tool. Their page asks for a sign-in; our test ran without one. Models come and go: two of five failed at once.",
+   "source": "https://opencode.ai/docs/zen/"
+  },
+  {
+   "name": "NVIDIA, free keys",
+   "cost": "Free",
+   "limit": "About 40 requests a minute",
+   "private": "Treat as not private: testing terms",
+   "good": "Trying Kimi K3.1 Pro, GLM 5.3 Flash and MiniMax M3.1 Flash",
+   "catch": "Testing only. Its terms rule out real use in a product.",
+   "source": "https://byoklist.com/guides/nvidia-api-key"
+  },
+  {
+   "name": "Google AI Studio",
+   "cost": "Free plan",
+   "limit": "Google shows your limits in AI Studio; it doesn't publish them",
+   "private": "No: the free plan is used to improve Google's products",
+   "good": "Gemini for video and long documents",
+   "catch": "Public content only",
+   "source": "https://gravity.fast/data/free-llm-api-tiers/"
+  },
+  {
+   "name": "Groq",
+   "cost": "Free plan",
+   "limit": "10 requests a minute, 100 a day for each model",
+   "private": "Not checked",
+   "good": "Very fast short answers from gpt-oss and Qwen3.8 27B",
+   "catch": "The free limit was cut in mid-December 2026, too small for building code",
+   "source": "https://gravity.fast/data/free-llm-api-tiers/"
+  },
+  {
+   "name": "OpenRouter",
+   "cost": "Free models, or pay as you go",
+   "limit": "20 requests a minute and 50 a day; 1,000 a day after you buy 10 credits",
+   "private": "Depends on the model's host: check each one",
+   "good": "One key for hundreds of models",
+   "catch": "Free models change without notice",
+   "source": "https://gravity.fast/data/free-llm-api-tiers/"
+  },
+  {
+   "name": "Cloudflare Workers AI",
+   "cost": "10,000 neurons a day free, then $0.011 for 1,000",
+   "limit": "300 text requests a minute",
+   "private": "Not checked",
+   "good": "Harbor already runs here. It can also run our own trained add-on (LoRA).",
+   "catch": "Several newer models need the paid Workers plan",
+   "source": "https://gravity.fast/data/free-llm-api-tiers/"
+  },
+  {
+   "name": "SambaNova",
+   "cost": "Free plan",
+   "limit": "20 requests a minute, 20 a day for each model",
+   "private": "Not checked",
+   "good": "A spare for gpt-oss-120b and Gemma 4 31B",
+   "catch": "For testing only",
+   "source": "https://gravity.fast/data/free-llm-api-tiers/"
+  },
+  {
+   "name": "Cohere",
+   "cost": "Free trial key",
+   "limit": "1,000 calls a month",
+   "private": "Not checked",
+   "good": "Search ranking",
+   "catch": "For testing only",
+   "source": "https://gravity.fast/data/free-llm-api-tiers/"
+  },
+  {
+   "name": "Vercel Token Pass",
+   "cost": "$5 a month",
+   "limit": "Up to $100 of GLM 5.3, $50 of DeepSeek V4.1 Flash or $25 of Kimi. One fifth of it in any 5 hours.",
+   "private": "Yes: not kept",
+   "good": "The cheapest paid plan for building code",
+   "catch": "Only its featured models. Use a Token Pass key, so it stops at the limit and never spends credits.",
+   "source": "https://vercel.com/docs/ai-gateway/token-pass"
+  },
+  {
+   "name": "OpenCode Go",
+   "cost": "$10 a month",
+   "limit": "One fifth of it in any 5 hours, half in a week",
+   "private": "Yes for the open models: not kept. Grok, GPT and Claude on it: 30 days.",
+   "good": "One key for the most open models, GLM, Kimi, DeepSeek, Qwen and MiniMax",
+   "catch": "More models than Token Pass, at twice the price. Their page doesn't say whether unattended runs are fine: ask first.",
+   "source": "https://opencode.ai/docs/go/"
+  },
+  {
+   "name": "DeepSeek or Fireworks, pay as you go",
+   "cost": "DeepSeek V4.1 Flash from $0.15 in and $0.60 out for 1M tokens",
+   "limit": "Your own spend limit",
+   "private": "Fireworks: read its terms. DeepSeek: public content only until someone checks",
+   "good": "Busy days, when the free places are full",
+   "catch": "Set a spend limit first. DeepSeek doubles its price at busy hours.",
+   "source": "https://fireworks.ai/pricing"
+  },
+  {
+   "name": "Your own computer, with Ollama",
+   "cost": "Free, plus power",
+   "limit": "As fast as your computer",
+   "private": "Yes: nothing leaves it",
+   "good": "Private notes and small jobs",
+   "catch": "The computer must stay on",
+   "source": "https://ollama.com"
+  }
+ ]
+}

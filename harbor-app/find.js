@@ -4,7 +4,7 @@
 import { el } from "./progress.js";
 import { nativeHref } from "./chat.js";
 
-const SCREENS = [["Bridge", "#/bridge", "home progress spend"], ["Builds", "#/builds", "board shipped review"], ["All sprints", "#/sprints", "plan atlas mvp approve"], ["Spaces", "#/spaces", "team chat messages"], ["Activity", "#/activity", "mentions"], ["Agents", "#/agents", "claude grok gemini"], ["Tool catalog", "#/catalog", "mcp skills servers"]];
+const SCREENS = [["Bridge", "#/bridge", "home progress spend"], ["Builds", "#/builds", "board shipped review"], ["All sprints", "#/sprints", "plan atlas mvp approve"], ["Spaces", "#/spaces", "team chat messages"], ["Activity", "#/activity", "mentions"], ["Agents", "#/agents", "claude grok gemini"], ["Tools and AI models", "#/catalog", "tool catalog mcp skills servers free models prices openrouter"]];
 const MAX = 30;
 
 /** Every word must match. A bare number finds that sprint first. */

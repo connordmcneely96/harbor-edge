@@ -26,7 +26,7 @@ export function installApp(dist, env) {
   const src = join(HERE, "..", "harbor-app");
   const out = join(dist, "harbor");
   mkdirSync(out, { recursive: true });
-  const files = readdirSync(src).filter((f) => /\.(html|css|js|webmanifest|woff2|png|txt)$/.test(f));
+  const files = readdirSync(src).filter((f) => /\.(html|css|js|json|webmanifest|woff2|png|txt)$/.test(f));
   for (const f of files) copyFileSync(join(src, f), join(out, f));
   writeFileSync(join(out, "config.js"), appConfig(env));
   if (!files.includes("index.html")) throw new Error("harbor-app has no index.html");

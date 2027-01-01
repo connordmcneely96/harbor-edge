@@ -126,7 +126,7 @@ export function createSettings({ api, apex, sheet, info }) {
       box.append(row("Night shift", nightWhy, night), nightTimes);
 
       const links = el("div", "rows"), go = (text, href) => { const a = el("a", "find-row", text); a.href = href; a.addEventListener("click", () => sheet.close()); links.append(a); };
-      go("Tool catalog", "#/catalog"); go("Rowboat's own settings and members", `#/r/${info.org}`); go("Rowboat classic", `/${info.org}?classic`);
+      go("Tools and AI models", "#/catalog"); go("Rowboat's own settings and members", `#/r/${info.org}`); go("Rowboat classic", `/${info.org}?classic`);
       box.append(links);
       const v = el("p", "hint", "Version: reading…"); box.append(v);
       caches?.keys?.().then((k) => { const b = k.find((x) => x.startsWith("harbor-")); v.textContent = `${info.you() ? `Signed in as ${info.you()}. ` : ""}Version ${b ? b.slice(7) : "not kept on this phone yet"}.`; }).catch(() => { v.textContent = ""; });
