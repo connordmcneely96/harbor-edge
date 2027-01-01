@@ -3893,6 +3893,277 @@ export function blockedNow(sql: AttemptSql): { task: string; by: string; questio
 }
 HARBOR_EOF
 
+cat > src/speech-text.ts <<'HARBOR_EOF'
+// Runway 172 (part 1): turn message text into plain spoken sentences without marks, links, or stage directions.
+// Pure code: no network, no model, no clock, no secrets.
+
+/** Short, fixed list of stage directions removed from spoken text. */
+export const STAGE_DIRECTIONS: readonly string[] = Object.freeze([
+  "pause",
+  "beat",
+  "silence",
+  "laughs",
+  "laughing",
+  "chuckles",
+  "sighs",
+  "sighing",
+  "whispers",
+  "whispering",
+  "coughs",
+  "clears throat",
+  "gasp",
+  "gasps",
+  "snorts",
+  "groans",
+  "yawns",
+  "crying",
+  "sobs",
+  "cheering",
+  "applause",
+  "music",
+  "scoffs",
+]);
+
+const DIRECTION_SET = new Set(STAGE_DIRECTIONS);
+
+const FENCED_CODE_RE = /`{3}[\s\S]*?`{3}/g;
+const INLINE_CODE_RE = /`([^`\n]+)`/g;
+const MD_LINK_RE = /\[([^\]]*)\]\(([^)\s]+)\)/g;
+const BARE_URL_RE = /https?:\/\/[^\s<>()]+/gi;
+const HARBOR_REF_RE = /(?:#(?:member|space):[0-9A-HJKMNP-TV-Z]{26}|#here|#rowboat)/g;
+const ULID_ID_RE = /\b(?:01[0-9A-HJKMNP-TV-Z]{24}|H-[0-9A-HJKMNP-TV-Z]{6})\b/g;
+const EMOJI_RE = /[\p{Extended_Pictographic}\p{Emoji_Presentation}\uFE0F\u200D]/gu;
+const COMMIT_HASH_RE = /\b(?=[a-f0-9]*[a-f])(?=[a-f0-9]*[0-9])[a-f0-9]{7,40}\b/gi;
+const ISSUE_NUM_RE = /(?<![\w/])#(\d+)\b/g;
+const RATIO_RE = /\b(\d+)\s*\/\s*(\d+)\b/g;
+const TIME_24_RE = /\b([01]?\d|2[0-3]):([0-5]\d)\b/g;
+const BRACKET_RE = /\[([^[\]]+)\]|\(([^()]+)\)/g;
+const ABBREVIATIONS = new Set(["mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "e.g", "i.e"]);
+
+function isDirection(inner: string): boolean {
+  const norm = inner.normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ");
+  // "[long pause]" and "[pause 2 seconds]" are directions too. "(two of three passed)" is not.
+  return DIRECTION_SET.has(norm.replace(/^(?:long|short|brief|soft|softly|quiet|nervous) /, "").replace(/ (?:for )?\d+(?:\.\d+)? ?(?:s|sec|secs|seconds?)$/, ""));
+}
+
+function hostOf(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    return u.hostname.toLowerCase().replace(/^www\./, "") || "that site";
+  } catch {
+    return "that site";
+  }
+}
+
+function formatTimeForSpeech(hoursStr: string, minutesStr: string): string {
+  const h = Number(hoursStr);
+  const m = Number(minutesStr);
+  const suffix = h >= 12 ? "PM" : "AM";
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  const minPart = m === 0 ? "o'clock" : m < 10 ? `oh ${m}` : `${m}`;
+  return `${h12} ${minPart} ${suffix}`;
+}
+
+/**
+ * Convert text into plain spoken sentences.
+ * Never drops warnings, "not", or numbers. When unsure about bracket content, keeps the words.
+ */
+export function forSpeech(text: unknown): string {
+  if (typeof text !== "string") return "";
+  if (!text.trim()) return "";
+
+  let out = text.normalize("NFKC").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+
+  // 1. Replace fenced code blocks with a spoken notice.
+  out = out.replace(FENCED_CODE_RE, " there is code in the message. ");
+
+  // 2. Replace Markdown links (including Harbor mention/space links).
+  out = out.replace(MD_LINK_RE, (_, label: string, href: string) => {
+    const cleanLabel = label.replace(/^[@#]/, "").trim();
+    if (href.startsWith("#member:") || href.startsWith("#space:") || href === "#here" || href === "#rowboat") {
+      return cleanLabel ? ` ${cleanLabel} ` : " ";
+    }
+    if (cleanLabel) return ` ${cleanLabel} `;
+    return ` a link to ${hostOf(href)} `;
+  });
+
+  // 3. Remove bare Harbor refs and ULID card ids.
+  out = out.replace(HARBOR_REF_RE, " ");
+  out = out.replace(ULID_ID_RE, " ");
+
+  // 4. Replace bare URLs with "a link to <host>".
+  out = out.replace(BARE_URL_RE, (raw) => {
+    const trailing = raw.match(/[.,;:!?]+$/)?.[0] ?? "";
+    const urlPart = trailing ? raw.slice(0, -trailing.length) : raw;
+    return ` a link to ${hostOf(urlPart)}${trailing} `;
+  });
+
+  // 5. Remove inline code backticks while preserving the words inside.
+  out = out.replace(INLINE_CODE_RE, (_, code: string) => ` ${code} `);
+
+  // 6. Remove known stage directions; keep real content inside brackets as words.
+  out = out.replace(BRACKET_RE, (_, square: string | undefined, round: string | undefined) => {
+    const inner = (square ?? round ?? "").trim();
+    if (!inner) return " ";
+    if (isDirection(inner)) return " ";
+    return ` ${inner} `;
+  });
+
+  // 7. Remove emoji so adjacent words keep a single space.
+  out = out.replace(EMOJI_RE, " ");
+
+  // 8. Strip Markdown block/inline marks.
+  out = out
+    .replace(/^[ \t]*#{1,6}[ \t]+/gm, "")
+    .replace(/^[ \t]*>[ \t]?/gm, "")
+    .replace(/^[ \t]*[-*+][ \t]+/gm, "")
+    .replace(/(\*\*|__|~~)/g, "")
+    .replace(/(^|\s)\*([^*\n]+)\*(?=\s|[.,!?;:]|$)/g, "$1$2")
+    .replace(/(^|\s)_([^_\n]+)_(?=\s|[.,!?;:]|$)/g, "$1$2");
+
+  // A table is read cell by cell; its ruler line says nothing.
+  out = out.replace(/^[ \t]*\|?[ \t:|-]*-{3,}[ \t:|-]*$/gm, " ").replace(/^[ \t]*\|/gm, "").replace(/\|[ \t]*$/gm, ".").replace(/[ \t]*\|[ \t]*/g, ", ");
+
+  // 9. Speak hashes, issue numbers, ratios, and 24-hour times naturally.
+  out = out.replace(COMMIT_HASH_RE, "a commit");
+  out = out.replace(ISSUE_NUM_RE, "number $1");
+  out = out.replace(RATIO_RE, "$1 of $2");
+  out = out.replace(TIME_24_RE, (_, h: string, m: string) => formatTimeForSpeech(h, m));
+
+  // 10. Collapse whitespace and fix spacing before punctuation.
+  out = out
+    .replace(/\s+/g, " ")
+    .replace(/\s+([.,!?;:])/g, "$1")
+    .replace(/\.\s*\./g, ".")
+    .trim();
+
+  return out;
+}
+
+/**
+ * Report anything left in text that a voice would still stumble on.
+ */
+export function leftOver(text: unknown): string[] {
+  if (typeof text !== "string") return ["could not read"];
+  if (!text) return [];
+  const issues: string[] = [];
+
+  if (FENCED_CODE_RE.test(text) || /`{3}/.test(text)) issues.push("code fence");
+  FENCED_CODE_RE.lastIndex = 0;
+
+  if (/`/.test(text)) issues.push("backtick");
+  if (/\||\*\*|^#{1,6} /m.test(text)) issues.push("markdown mark");
+  if (BARE_URL_RE.test(text)) issues.push("raw url");
+  BARE_URL_RE.lastIndex = 0;
+  if (MD_LINK_RE.test(text)) issues.push("markdown link");
+  MD_LINK_RE.lastIndex = 0;
+  if (EMOJI_RE.test(text)) issues.push("emoji");
+  EMOJI_RE.lastIndex = 0;
+  if (ULID_ID_RE.test(text)) issues.push("card id");
+  ULID_ID_RE.lastIndex = 0;
+  if (HARBOR_REF_RE.test(text)) issues.push("harbor ref");
+  HARBOR_REF_RE.lastIndex = 0;
+
+  let m: RegExpExecArray | null;
+  const bracketScan = new RegExp(BRACKET_RE.source, "g");
+  while ((m = bracketScan.exec(text)) !== null) {
+    const inner = (m[1] ?? m[2] ?? "").trim();
+    if (isDirection(inner)) {
+      issues.push(`stage direction: ${inner.toLowerCase()}`);
+    } else if (inner) {
+      issues.push(`brackets: ${m[0]}`);
+    }
+  }
+
+  return issues;
+}
+
+function isSentenceBreak(text: string, index: number): boolean {
+  const ch = text[index];
+  if (ch !== "." && ch !== "!" && ch !== "?") return false;
+  // Don't split inside a decimal or version number like 3.14.
+  if (ch === "." && /\d/.test(text[index - 1] ?? "") && /\d/.test(text[index + 1] ?? "")) {
+    return false;
+  }
+  // Don't split after common abbreviations or single-letter initials.
+  if (ch === ".") {
+    const before = text.slice(0, index);
+    const wordMatch = before.match(/([A-Za-z.]+)$/);
+    if (wordMatch) {
+      const w = wordMatch[1].toLowerCase();
+      if (ABBREVIATIONS.has(w) || (w.length === 1 && /[a-z]/.test(w))) {
+        return false;
+      }
+    }
+  }
+  const next = text[index + 1];
+  return next === undefined || /\s/.test(next);
+}
+
+/**
+ * Split spoken text into chunks of at most `max` characters at sentence ends,
+ * never splitting inside a number or a name.
+ */
+export function chunks(text: unknown, max: number): string[] {
+  if (typeof text !== "string" || !text.trim()) return [];
+  const limit = Number.isFinite(max) && max > 0 ? Math.floor(max) : 200;
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (clean.length <= limit) return [clean];
+
+  const sentences: string[] = [];
+  let start = 0;
+  for (let i = 0; i < clean.length; i++) {
+    if (isSentenceBreak(clean, i)) {
+      const s = clean.slice(start, i + 1).trim();
+      if (s) sentences.push(s);
+      start = i + 1;
+    }
+  }
+  const tail = clean.slice(start).trim();
+  if (tail) sentences.push(tail);
+
+  const out: string[] = [];
+  let current = "";
+
+  const pushOversized = (sentence: string) => {
+    const words = sentence.split(" ");
+    let buf = "";
+    for (const w of words) {
+      if (!buf) {
+        buf = w;
+      } else if (buf.length + 1 + w.length <= limit) {
+        buf += " " + w;
+      } else {
+        out.push(buf);
+        buf = w;
+      }
+    }
+    if (buf) out.push(buf);
+  };
+
+  for (const s of sentences) {
+    if (s.length > limit) {
+      if (current) {
+        out.push(current);
+        current = "";
+      }
+      pushOversized(s);
+      continue;
+    }
+    if (!current) {
+      current = s;
+    } else if (current.length + 1 + s.length <= limit) {
+      current += " " + s;
+    } else {
+      out.push(current);
+      current = s;
+    }
+  }
+  if (current) out.push(current);
+  return out;
+}
+HARBOR_EOF
+
 cat > src/provider-rules.ts <<'HARBOR_EOF'
 /**
  * Provider payment rules (runway 250 / 647T).
@@ -30716,6 +30987,280 @@ export function freeWeekLine(calls: number | null): string {
 }
 HARBOR_EOF
 
+cat > src/model-watch.ts <<'HARBOR_EOF'
+// Runway 196 (part 1): short, dated list of models worth testing, with free ones first and every claim marked.
+// Pure code: no network, no model, no clock (caller passes `now` in ms), no real prices, no secrets.
+
+export const DAY_MS = 86_400_000;
+export const MAX_PRICE_AGE_MS = 30 * DAY_MS;
+export const MAX_WORTH_A_TEST = 3;
+
+export type ClaimSource = "maker" | "someone else" | "our own test";
+
+export interface FreeLimits {
+  requestsPerDay?: number;
+  tokensPerDay?: number;
+  requestsUsedToday?: number;
+  tokensUsedToday?: number;
+}
+
+export interface ModelWatchRecord {
+  /** Model identifier (same role as `model` in free-pool.ts / models.ts). */
+  model: string;
+  maker: string;
+  whatFor: string;
+  /** Made-up/caller-supplied USD per 1M tokens. Never hardcoded in this module. */
+  priceInPerMillion: number | null;
+  priceOutPerMillion: number | null;
+  freeLimits?: FreeLimits | null;
+  /** True/false only when explicitly known; anything else treated as unknown (unsafe for private text). */
+  trainsOnPrompts: boolean | "unknown";
+  /** Timestamp (ms) when price/limits were last read. */
+  readAt: number | null;
+  /** Link to the source page. */
+  source: string;
+  /** Who made the claim: maker, someone else, or our own test. */
+  whoSaysSo: ClaimSource;
+  /** Optional score/benchmark claim for testing consideration. */
+  note?: string;
+}
+
+export interface TestPick {
+  model: string;
+  maker: string;
+  reason: string;
+  freeAvailable: boolean;
+  whoSaysSo: ClaimSource;
+  source: string;
+  switchAllowed: false;
+}
+
+export type WorthATestResult =
+  | { status: "ok"; picks: TestPick[] }
+  | { status: "none on record" | "could not read" | "nothing new" | "all need checking again"; picks: [] };
+
+export interface StaleEntry {
+  model: string;
+  status: "check again";
+  reason: string;
+}
+
+export interface BackupChainReport {
+  status: "ok" | "issues" | "none on record" | "could not read";
+  /** Original chain, never added to, swapped, or reordered. */
+  chain: string[];
+  issues: Array<{ model: string; reason: string }>;
+}
+
+export interface TokenUse {
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+}
+
+export type CostResult =
+  | { status: "ok"; totalCost: number; inputCost: number; outputCost: number }
+  | { status: "not logged" | "check again" | "could not read"; reason: string };
+
+function clean(v: unknown): string {
+  return typeof v === "string" ? v.trim() : "";
+}
+
+function isFiniteNonNeg(n: unknown): n is number {
+  return typeof n === "number" && Number.isFinite(n) && n >= 0;
+}
+
+export function isStale(model: ModelWatchRecord, now: number): boolean {
+  if (!Number.isFinite(now)) return true;
+  if (model.readAt === null || !Number.isFinite(model.readAt)) return true;
+  return now - model.readAt > MAX_PRICE_AGE_MS || model.readAt > now + DAY_MS; // a date that has not come yet is a mistake, not a fresh price
+}
+
+/**
+ * True only when both prices are explicitly 0 AND free limits (if present) are not yet reached.
+ * A free model with its limit reached is NOT "free".
+ */
+export function isFreeNow(model: ModelWatchRecord): boolean {
+  if (model.priceInPerMillion !== 0 || model.priceOutPerMillion !== 0) return false;
+  const lim = model.freeLimits;
+  if (!lim) return true;
+  if (isFiniteNonNeg(lim.requestsPerDay) && isFiniteNonNeg(lim.requestsUsedToday)) {
+    if (lim.requestsUsedToday >= lim.requestsPerDay) return false;
+  }
+  if (isFiniteNonNeg(lim.tokensPerDay) && isFiniteNonNeg(lim.tokensUsedToday)) {
+    if (lim.tokensUsedToday >= lim.tokensPerDay) return false;
+  }
+  return true;
+}
+
+/**
+ * Return entries whose price or limit is older than 30 days (or undated) as "check again".
+ * Stale entries are never used in a sum.
+ */
+export function stale(
+  models: readonly ModelWatchRecord[] | null | undefined,
+  now: number,
+): StaleEntry[] | null {
+  if (!Array.isArray(models) || !Number.isFinite(now)) return null; // could not read: not the same as "all fresh"
+  const out: StaleEntry[] = [];
+  for (const m of models) {
+    if (!m || typeof m !== "object") continue;
+    if (m.readAt === null || !Number.isFinite(m.readAt)) {
+      out.push({ model: clean(m.model) || "unknown", status: "check again", reason: "no read date on record." });
+    } else if (m.readAt > now + DAY_MS) {
+      out.push({ model: clean(m.model) || "unknown", status: "check again", reason: "its read date has not come yet." });
+    } else if (now - m.readAt > MAX_PRICE_AGE_MS) {
+      const days = Math.floor((now - m.readAt) / DAY_MS);
+      out.push({ model: clean(m.model) || "unknown", status: "check again", reason: `price/limit is ${days} days old (> 30 days).` });
+    }
+  }
+  return out;
+}
+
+/**
+ * Pick at most 3 models worth testing this week, free ones first.
+ * A maker's own score is only ever a reason to test, never a reason to switch.
+ */
+export function worthATest(
+  models: readonly ModelWatchRecord[] | null | undefined,
+  current: readonly string[] | null | undefined,
+  now: number,
+): WorthATestResult {
+  if (!Array.isArray(models) || !Number.isFinite(now)) {
+    return { status: "could not read", picks: [] };
+  }
+  if (models.length === 0) {
+    return { status: "none on record", picks: [] };
+  }
+
+  const currentSet = new Set(Array.isArray(current) ? current.map((c) => clean(c).toLowerCase()) : []);
+  const readable = models.filter((m) => m && typeof m === "object" && clean(m.model));
+  const fresh = readable.filter((m) => !currentSet.has(clean(m.model).toLowerCase()));
+  const candidates = fresh.filter((m) => !isStale(m, now));
+
+  // Four different answers: nothing readable, nothing we don't use already, only old prices, or a list.
+  if (candidates.length === 0) return { status: !readable.length ? "could not read" : !fresh.length ? "nothing new" : "all need checking again", picks: [] };
+
+  const rankSource = (s: ClaimSource): number => (s === "our own test" ? 0 : s === "someone else" ? 1 : 2);
+
+  candidates.sort((a, b) => {
+    const aFree = isFreeNow(a) ? 0 : 1;
+    const bFree = isFreeNow(b) ? 0 : 1;
+    if (aFree !== bFree) return aFree - bFree;
+    const sr = rankSource(a.whoSaysSo) - rankSource(b.whoSaysSo);
+    if (sr !== 0) return sr;
+    return clean(a.model).localeCompare(clean(b.model));
+  });
+
+  const picks: TestPick[] = candidates.slice(0, MAX_WORTH_A_TEST).map((m) => {
+    const freeAvailable = isFreeNow(m);
+    let reason: string;
+    if (m.whoSaysSo === "maker") {
+      reason = `${freeAvailable ? "Free now; " : ""}maker's own claim only — reason to test, never to switch.`;
+    } else if (m.whoSaysSo === "our own test") {
+      reason = `${freeAvailable ? "Free now; " : ""}backed by our own test.`;
+    } else {
+      reason = `${freeAvailable ? "Free now; " : ""}reported by someone else — worth a test.`;
+    }
+    if (m.trainsOnPrompts !== false) reason += m.trainsOnPrompts === true ? " It may train on our text: public text only." : " Whether it trains on our text is not on record: public text only.";
+    return {
+      model: clean(m.model),
+      maker: clean(m.maker) || "not on record",
+      reason,
+      freeAvailable,
+      whoSaysSo: m.whoSaysSo,
+      source: clean(m.source) || "not on record",
+      switchAllowed: false,
+    };
+  });
+
+  return { status: "ok", picks };
+}
+
+/**
+ * Check a backup chain set by a person. Never adds, swaps, or reorders entries.
+ * Names paid models, models that may train on our text (or unknown), and missing models.
+ */
+export function backupChain(
+  chain: readonly string[] | null | undefined,
+  models: readonly ModelWatchRecord[] | null | undefined,
+): BackupChainReport {
+  if (!Array.isArray(chain) || !Array.isArray(models)) {
+    return { status: "could not read", chain: [], issues: [] };
+  }
+  if (chain.length === 0) {
+    return { status: "none on record", chain: [], issues: [] };
+  }
+
+  const byId = new Map<string, ModelWatchRecord>();
+  for (const m of models) {
+    if (m && typeof m === "object" && clean(m.model)) {
+      byId.set(clean(m.model).toLowerCase(), m);
+    }
+  }
+
+  const original = chain.map((c) => (typeof c === "string" ? c : ""));
+  const issues: Array<{ model: string; reason: string }> = [];
+
+  for (const name of original) {
+    const key = clean(name).toLowerCase();
+    const rec = byId.get(key);
+    if (!rec) {
+      issues.push({ model: name, reason: "missing from model list." });
+      continue;
+    }
+    if (rec.priceInPerMillion === null || rec.priceOutPerMillion === null) {
+      issues.push({ model: rec.model, reason: "price not on record." });
+    } else if (rec.priceInPerMillion > 0 || rec.priceOutPerMillion > 0) {
+      issues.push({ model: rec.model, reason: "paid model." });
+    } else if (!isFreeNow(rec)) {
+      issues.push({ model: rec.model, reason: "free limit reached (not free right now)." });
+    }
+    if (rec.trainsOnPrompts === true) {
+      issues.push({ model: rec.model, reason: "may train on our text." });
+    } else if (rec.trainsOnPrompts !== false) {
+      issues.push({ model: rec.model, reason: "training policy not on record." });
+    }
+  }
+
+  return {
+    status: issues.length > 0 ? "issues" : "ok",
+    chain: original,
+    issues,
+  };
+}
+
+/**
+ * Compute cost strictly from real token counts and a fresh (< 30d) price record.
+ * Missing counts return "not logged". Stale prices return "check again" and no cost.
+ */
+export function costOf(
+  use: TokenUse | null | undefined,
+  model: ModelWatchRecord | null | undefined,
+  now: number,
+): CostResult {
+  if (!use || typeof use !== "object" || !model || typeof model !== "object") {
+    return { status: "could not read", reason: "could not read usage or model record." };
+  }
+  if (!isFiniteNonNeg(use.inputTokens) || !isFiniteNonNeg(use.outputTokens)) {
+    return { status: "not logged", reason: "real token counts are missing." };
+  }
+  if (isStale(model, now)) {
+    return { status: "check again", reason: "price is older than 30 days or undated." };
+  }
+  if (!isFiniteNonNeg(model.priceInPerMillion) || !isFiniteNonNeg(model.priceOutPerMillion)) {
+    return { status: "check again", reason: "model price is not on record." };
+  }
+  const inputCost = (use.inputTokens / 1_000_000) * model.priceInPerMillion;
+  const outputCost = (use.outputTokens / 1_000_000) * model.priceOutPerMillion;
+  return {
+    status: "ok",
+    inputCost,
+    outputCost,
+    totalCost: inputCost + outputCost,
+  };
+}
+HARBOR_EOF
+
 cat > src/complaints.ts <<'HARBOR_EOF'
 // Complaints about other tools, grouped (runway 79, part 1, #497).
 // Pure code: no network, no model, no storage, no clock read. Never writes a reply.
@@ -33813,6 +34358,768 @@ export function weeklyBox(fetchText: () => Promise<string | null>, store: BoxSto
       return { told: 0 };
     }
   });
+}
+HARBOR_EOF
+
+cat > src/agent-identity.ts <<'HARBOR_EOF'
+// Runway 195 (part 1): ensure each agent has its own identity, narrow key id, owner, and expiry.
+// Pure code: no network, no model, no clock (caller passes `now` in ms), no secrets.
+
+export const STALE_KEY_MS = 30 * 86_400_000;
+export const ROTATE_SOON_MS = 14 * 86_400_000;
+export const MAX_ROTATE_LINES = 10;
+
+export type AgentJob =
+  | "mail-read"
+  | "mail-send"
+  | "calendar-read"
+  | "calendar-write"
+  | "repo-read"
+  | "repo-write"
+  | "chat-read"
+  | "chat-post";
+
+export interface AgentIdentity {
+  agentId: string;
+  name?: string;
+  keyId: string;
+  owner?: string;
+  accountKind?: "agent" | "person";
+  job?: AgentJob | string;
+  scopes: readonly string[];
+  expiresAt?: number | null;
+  lastUsedAt?: number | null;
+  sharedVendorClient?: boolean;
+  vendorName?: string;
+}
+
+export interface IdentityFault {
+  kind:
+    | "shared-key"
+    | "person-account"
+    | "no-owner"
+    | "no-end-date"
+    | "ended"
+    | "scope-too-wide"
+    | "stale-key"
+    | "real-key-refused"
+    | "shared-vendor-client"
+    | "could-not-read";
+  agents: string[];
+  message: string;
+}
+
+export interface CheckIdentitiesResult {
+  status: "ok" | "faults" | "could not read" | "nothing found";
+  faults: IdentityFault[];
+  sharedVendorWarnings: string[];
+}
+
+export interface NarrowestResult {
+  scopes: string[];
+  dropped: string[];
+  unknown: Array<{ scope: string; status: "not known" }>;
+}
+
+export type WhoDidItResult =
+  | { status: "one"; agentId: string }
+  | { status: "two could have done it"; agents: string[] }
+  | { status: "not on record" }
+  | { status: "could not read" };
+
+export interface ActionEvidence {
+  keyId?: string;
+  agentId?: string;
+}
+
+const HIDDEN_CHARS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
+
+// Patterns that look like real secrets/tokens rather than symbolic key ids.
+const REAL_KEY_PATTERNS: readonly RegExp[] = [
+  /^(?:sk|pk|rk|ghp|gho|ghu|ghs|ghr|github_pat|xai|npg|glpat|xoxb|xoxp|xoxa|AKIA|ASIA|AIza)[_-]?[A-Za-z0-9_-]{12,}$/i,
+  /^bearer\s+\S+/i,
+  /^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\./,
+  /^[A-Za-z0-9+/=_-]{40,}$/,
+];
+
+function clean(value: unknown): string {
+  if (typeof value !== "string") return "";
+  return value.normalize("NFKC").replace(HIDDEN_CHARS, "").replace(/\s+/g, " ").trim();
+}
+
+export function looksLikeRealKey(value: unknown): boolean {
+  const s = clean(value);
+  if (!s) return false;
+  return REAL_KEY_PATTERNS.some((re) => re.test(s));
+}
+
+const READ_SCOPES_BY_JOB: ReadonlyMap<string, Set<string>> = new Map([
+  ["mail-read", new Set(["gmail.readonly", "mail.read"])],
+  ["mail-send", new Set(["gmail.send", "mail.send", "gmail.readonly", "mail.read"])],
+  ["calendar-read", new Set(["calendar.readonly", "calendar.read"])],
+  ["calendar-write", new Set(["calendar.events", "calendar.write", "calendar.readonly", "calendar.read"])],
+  ["repo-read", new Set(["repo.read", "contents.read"])],
+  ["repo-write", new Set(["repo.write", "contents.write", "repo.read", "contents.read"])],
+  ["chat-read", new Set(["chat.read", "messages.read"])],
+  ["chat-post", new Set(["chat.post", "chat.write", "chat.read", "messages.read"])],
+]);
+
+const KNOWN_ALL_SCOPES = new Set<string>([
+  "gmail.readonly",
+  "gmail.send",
+  "gmail.modify",
+  "mail.read",
+  "mail.send",
+  "calendar.readonly",
+  "calendar.read",
+  "calendar.events",
+  "calendar.write",
+  "repo.read",
+  "repo.write",
+  "contents.read",
+  "contents.write",
+  "chat.read",
+  "chat.post",
+  "chat.write",
+  "messages.read",
+  "admin",
+  "delete",
+]);
+
+const WRITE_SCOPE_RE = /(?:write|send|modify|delete|admin|post|events)$/i;
+
+function isReadOnlyJob(job: string): boolean {
+  return job.endsWith("-read") || job === "read";
+}
+
+/**
+ * Return the smallest scope set needed for `job`.
+ * Read-only scopes win when the job only reads.
+ * Unknown scopes are marked "not known", never "safe".
+ */
+export function narrowest(job: unknown, scopes: readonly string[] | null | undefined): NarrowestResult {
+  const jobKey = clean(job).toLowerCase().replace(/[\s_]+/g, "-");
+  if (!Array.isArray(scopes)) {
+    return { scopes: [], dropped: [], unknown: [] };
+  }
+  const allowedForJob = READ_SCOPES_BY_JOB.get(jobKey);
+  const kept: string[] = [];
+  const dropped: string[] = [];
+  const unknown: Array<{ scope: string; status: "not known" }> = [];
+  const seen = new Set<string>();
+  for (const raw of scopes) {
+    const s = clean(raw).toLowerCase();
+    if (!s || seen.has(s)) continue;
+    seen.add(s);
+    if (!KNOWN_ALL_SCOPES.has(s)) {
+      const shown = looksLikeRealKey(raw) ? "[redacted]" : s; // a key pasted in the wrong box is never said back
+      unknown.push({ scope: shown, status: "not known" });
+      dropped.push(shown);
+      continue;
+    }
+    if (isReadOnlyJob(jobKey) && WRITE_SCOPE_RE.test(s)) {
+      dropped.push(s);
+      continue;
+    }
+    if (allowedForJob) {
+      if (allowedForJob.has(s)) kept.push(s);
+      else dropped.push(s);
+    } else if (isReadOnlyJob(jobKey)) {
+      if (!WRITE_SCOPE_RE.test(s)) kept.push(s);
+      else dropped.push(s);
+    } else {
+      unknown.push({ scope: s, status: "not known" });
+      dropped.push(s);
+    }
+  }
+  return { scopes: kept, dropped, unknown };
+}
+
+/**
+ * Check a list of agent identities for sharing, missing owners/expiry, wide scopes,
+ * stale keys (30 days), real keys pasted into keyId, and shared vendor app clients.
+ * Values that look like real keys are NEVER repeated back in any fault message.
+ */
+export function checkIdentities(
+  list: readonly AgentIdentity[] | null | undefined,
+  now: number,
+): CheckIdentitiesResult {
+  if (!Array.isArray(list) || !Number.isFinite(now)) {
+    return {
+      status: "could not read",
+      faults: [{ kind: "could-not-read", agents: [], message: "could not read identity list or timestamp." }],
+      sharedVendorWarnings: [],
+    };
+  }
+  if (list.length === 0) {
+    return { status: "nothing found", faults: [], sharedVendorWarnings: [] };
+  }
+  const faults: IdentityFault[] = [];
+  const sharedVendorWarnings: string[] = [];
+  const byKeyId = new Map<string, string[]>();
+  for (const rec of list) {
+    if (!rec || typeof rec !== "object") {
+      faults.push({ kind: "could-not-read", agents: [], message: "could not read an identity entry." });
+      continue;
+    }
+    const agent = clean(rec.agentId) || clean(rec.name) || "unknown-agent";
+    const keyId = clean(rec.keyId);
+    if (looksLikeRealKey(rec.keyId)) {
+      faults.push({
+        kind: "real-key-refused",
+        agents: [agent],
+        message: `${agent}: value looks like a real key and was refused (redacted).`,
+      });
+    } else if (keyId) {
+      const holders = byKeyId.get(keyId) ?? [];
+      holders.push(agent);
+      byKeyId.set(keyId, holders);
+    }
+    if (rec.accountKind === "person") {
+      faults.push({
+        kind: "person-account",
+        agents: [agent],
+        message: `${agent} is running on a person's account.`,
+      });
+    }
+    if (!clean(rec.owner)) {
+      faults.push({ kind: "no-owner", agents: [agent], message: `${agent} has no owner on record.` });
+    }
+    if (rec.expiresAt === null || rec.expiresAt === undefined || !Number.isFinite(rec.expiresAt)) {
+      faults.push({ kind: "no-end-date", agents: [agent], message: `${agent} has no end date on its key.` });
+    } else if (now >= rec.expiresAt) {
+      faults.push({ kind: "ended", agents: [agent], message: `${agent} key has ended.` });
+    }
+    if (typeof rec.lastUsedAt === "number" && Number.isFinite(rec.lastUsedAt)) {
+      if (now - rec.lastUsedAt >= STALE_KEY_MS) {
+        faults.push({
+          kind: "stale-key",
+          agents: [agent],
+          message: `${agent} key has not been used for 30 days.`,
+        });
+      }
+    }
+    if (rec.job) {
+      const narrowed = narrowest(rec.job, rec.scopes);
+      if (narrowed.dropped.length > 0) {
+        faults.push({
+          kind: "scope-too-wide",
+          agents: [agent],
+          message: `${agent} key is wider than job "${clean(rec.job)}": ${narrowed.dropped.join(", ")}.`,
+        });
+      }
+    }
+    if (rec.sharedVendorClient === true) {
+      const vendor = clean(rec.vendorName) || "vendor";
+      const msg = `${agent} uses a shared app client from ${vendor}: it can stop for everyone at once.`;
+      sharedVendorWarnings.push(msg);
+      faults.push({ kind: "shared-vendor-client", agents: [agent], message: msg });
+    }
+  }
+  for (const [keyId, holders] of byKeyId.entries()) {
+    const unique = [...new Set(holders)];
+    if (unique.length > 1) {
+      faults.push({
+        kind: "shared-key",
+        agents: unique,
+        message: `Key id "${keyId}" is shared by multiple agents: ${unique.join(", ")}.`,
+      });
+    }
+  }
+  return { status: faults.length > 0 ? "faults" : "ok", faults, sharedVendorWarnings };
+}
+
+/**
+ * Identify the single agent behind an action.
+ * Never returns a raw secret key if accidentally passed.
+ */
+export function whoDidIt(
+  action: ActionEvidence | null | undefined,
+  identities: readonly AgentIdentity[] | null | undefined,
+): WhoDidItResult {
+  if (!action || typeof action !== "object" || !Array.isArray(identities)) {
+    return { status: "could not read" };
+  }
+  const keyId = clean(action.keyId);
+  const agentId = clean(action.agentId);
+  if (keyId && !looksLikeRealKey(keyId)) {
+    const matches = [
+      ...new Set(
+        identities
+          .filter((r) => r && clean(r.keyId) === keyId && !looksLikeRealKey(r.keyId))
+          .map((r) => clean(r.agentId) || clean(r.name))
+          .filter(Boolean),
+      ),
+    ];
+    if (matches.length === 1) return { status: "one", agentId: matches[0] };
+    if (matches.length > 1) return { status: "two could have done it", agents: matches };
+  }
+  if (agentId) {
+    const matches = [
+      ...new Set(
+        identities
+          .filter((r) => r && clean(r.agentId) === agentId)
+          .map((r) => clean(r.agentId)),
+      ),
+    ];
+    if (matches.length === 1) return { status: "one", agentId: matches[0] };
+    if (matches.length > 1) return { status: "two could have done it", agents: matches };
+  }
+  return { status: "not on record" };
+}
+
+/**
+ * List keys that already ended, end within 14 days, or have no date on record (at most 10 lines).
+ */
+export function rotateList(
+  list: readonly AgentIdentity[] | null | undefined,
+  now: number,
+): string[] {
+  if (!Array.isArray(list) || !Number.isFinite(now)) return ["could not read"];
+  if (list.length === 0) return ["nothing found"];
+  const entries: Array<{ priority: number; sortKey: number; line: string }> = [];
+  for (const rec of list) {
+    if (!rec || typeof rec !== "object") continue;
+    const agent = clean(rec.agentId) || clean(rec.name) || "unknown-agent";
+    const keyLabel = looksLikeRealKey(rec.keyId) ? "[redacted-key]" : clean(rec.keyId) || "no-key-id";
+    if (rec.expiresAt === null || rec.expiresAt === undefined || !Number.isFinite(rec.expiresAt)) {
+      entries.push({ priority: 2, sortKey: 0, line: `[no date] ${agent} (${keyLabel})` });
+    } else if (now >= rec.expiresAt) {
+      entries.push({ priority: 0, sortKey: rec.expiresAt, line: `[ended] ${agent} (${keyLabel})` });
+    } else if (rec.expiresAt - now <= ROTATE_SOON_MS) {
+      const daysLeft = Math.ceil((rec.expiresAt - now) / 86_400_000);
+      entries.push({ priority: 1, sortKey: rec.expiresAt, line: `[ends in ${daysLeft}d] ${agent} (${keyLabel})` });
+    }
+  }
+  if (entries.length === 0) return ["nothing found"];
+  entries.sort((a, b) => a.priority - b.priority || a.sortKey - b.sortKey || a.line.localeCompare(b.line));
+  if (entries.length <= MAX_ROTATE_LINES) {
+    return entries.map((e) => e.line);
+  }
+  const omitted = entries.length - (MAX_ROTATE_LINES - 1);
+  return [...entries.slice(0, MAX_ROTATE_LINES - 1).map((e) => e.line), `... (${omitted} more)`];
+}
+HARBOR_EOF
+
+cat > src/x-signin.ts <<'HARBOR_EOF'
+// Runway 184 (part 1): pure OAuth 2.0 + PKCE helpers for an X read-only app.
+// No network, no model, no clock (caller passes `now` in ms), no secrets.
+export const STATE_MAX_AGE_MS = 10 * 60_000;
+export const ABOUT_TO_END_WINDOW_MS = 5 * 60_000;
+export const MAX_REDIRECT_URIS = 10;
+/** Two hours unless offline.access is asked for. docs.x.com, authorization-code page, read 31 Dec 2026. */
+export const TOKEN_LIFETIME_MS = 2 * 60 * 60_000;
+/** The day X retires the old sign-in (OAuth 1.0a). docs.x.com, developer apps page, read 31 Dec 2026. */
+export const OLD_SIGNIN_END_DATE = "2027-03-31";
+/** docs.x.com, MCP page, read 31 Dec 2026. */
+export const X_AUTH_ENDPOINT = "https://x.com/i/oauth2/authorize";
+
+export type TokenStatus = "good" | "about to end" | "ended" | "no date on record";
+
+const ALLOWED_READ_SCOPES = new Set([
+  "tweet.read",
+  "users.read",
+  "follows.read",
+  "like.read",
+  "list.read",
+  "bookmark.read",
+  "space.read",
+  "block.read",
+  "mute.read",
+  "offline.access",
+]);
+const FORBIDDEN_SCOPE_RE = /(?:^|\.)(?:write|delete|manage|post)$|^dm\./i;
+
+export interface XSignInConfig {
+  clientId: string;
+  testClientId?: string;
+  liveClientId?: string;
+  redirectUri: string;
+  registeredRedirectUris: readonly string[];
+  scopes: readonly string[];
+}
+
+export interface RandomSource {
+  stateBytes: Uint8Array;
+  verifierBytes: Uint8Array;
+}
+
+export interface KeptSignInState {
+  state: string;
+  codeVerifier: string;
+  redirectUri: string;
+  scopes: string[];
+  createdAt: number;
+  used: boolean;
+}
+
+export type ConfigVerdict = { ok: true } | { ok: false; reasons: string[] };
+export type StartSignInResult =
+  | { ok: true; authUrl: string; kept: KeptSignInState }
+  | { ok: false; reasons: string[] };
+export type CheckReturnResult =
+  | { ok: true; code: string; state: string; redirectUri: string; nextKept: KeptSignInState }
+  | { ok: false; reason: string };
+
+export interface ReturnParams {
+  code?: unknown;
+  state?: unknown;
+  error?: unknown;
+}
+
+export interface TokenRecord {
+  expiresAt?: number | null;
+  accessToken?: string;
+  refreshToken?: string;
+}
+
+// Pure synchronous SHA-256 (FIPS 180-4) so PKCE works identically in Workers and Node with no async.
+const K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function rotr(x: number, n: number): number {
+  return (x >>> n) | (x << (32 - n));
+}
+
+function sha256Bytes(input: Uint8Array): Uint8Array {
+  const bitLen = input.length * 8;
+  const paddedLen = Math.ceil((input.length + 9) / 64) * 64;
+  const buf = new Uint8Array(paddedLen);
+  buf.set(input);
+  buf[input.length] = 0x80;
+  const view = new DataView(buf.buffer);
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i++) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + K[i] + w[i]) >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  const out = new Uint8Array(32);
+  const outView = new DataView(out.buffer);
+  outView.setUint32(0, h0, false);
+  outView.setUint32(4, h1, false);
+  outView.setUint32(8, h2, false);
+  outView.setUint32(12, h3, false);
+  outView.setUint32(16, h4, false);
+  outView.setUint32(20, h5, false);
+  outView.setUint32(24, h6, false);
+  outView.setUint32(28, h7, false);
+  return out;
+}
+
+const B64URL_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+function base64UrlEncode(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i];
+    const b1 = i + 1 < bytes.length ? bytes[i + 1] : 0;
+    const b2 = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    const triplet = (b0 << 16) | (b1 << 8) | b2;
+    out += B64URL_CHARS[(triplet >> 18) & 63];
+    out += B64URL_CHARS[(triplet >> 12) & 63];
+    if (i + 1 < bytes.length) out += B64URL_CHARS[(triplet >> 6) & 63];
+    if (i + 2 < bytes.length) out += B64URL_CHARS[triplet & 63];
+  }
+  return out;
+}
+
+function timingSafeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function isValidRedirectUri(raw: string): boolean {
+  if (!raw || raw !== raw.trim()) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol === "https:") return true;
+  if (parsed.protocol === "http:" && parsed.hostname === "127.0.0.1") return true;
+  return false;
+}
+
+/**
+ * Validate redirect URIs (https, or http only on 127.0.0.1; exact match including slash; max 10),
+ * separate test vs live app ids, and read-only scopes.
+ */
+export function checkConfig(config: XSignInConfig | null | undefined): ConfigVerdict {
+  const reasons: string[] = [];
+  if (!config || typeof config !== "object") {
+    return { ok: false, reasons: ["could not read config."] };
+  }
+  if (typeof config.clientId !== "string" || !config.clientId.trim()) {
+    reasons.push("clientId is missing.");
+  }
+  if (
+    typeof config.testClientId === "string" &&
+    typeof config.liveClientId === "string" &&
+    config.testClientId.trim() &&
+    config.testClientId.trim() === config.liveClientId.trim()
+  ) {
+    reasons.push("test and live app ids must be different.");
+  }
+  if (!Array.isArray(config.registeredRedirectUris) || config.registeredRedirectUris.length === 0) {
+    reasons.push("no registered redirect URIs on record.");
+  } else {
+    if (config.registeredRedirectUris.length > MAX_REDIRECT_URIS) {
+      reasons.push(`too many redirect URIs (${config.registeredRedirectUris.length} > ${MAX_REDIRECT_URIS}).`);
+    }
+    for (const uri of config.registeredRedirectUris) {
+      if (typeof uri !== "string" || !isValidRedirectUri(uri)) {
+        reasons.push(`invalid redirect URI: ${String(uri)} (must be https, or http on 127.0.0.1).`);
+      }
+    }
+  }
+  if (typeof config.redirectUri !== "string" || !isValidRedirectUri(config.redirectUri)) {
+    reasons.push("redirectUri must be https (or http only on 127.0.0.1).");
+  } else if (
+    Array.isArray(config.registeredRedirectUris) &&
+    !config.registeredRedirectUris.includes(config.redirectUri)
+  ) {
+    reasons.push("redirectUri does not exactly match any registered redirect URI (trailing slash included).");
+  }
+  if (!Array.isArray(config.scopes) || config.scopes.length === 0) {
+    reasons.push("at least one read-only scope is required.");
+  } else {
+    for (const rawScope of config.scopes) {
+      const scope = typeof rawScope === "string" ? rawScope.trim().toLowerCase() : "";
+      if (!scope) {
+        reasons.push("empty scope is not allowed.");
+        continue;
+      }
+      if (FORBIDDEN_SCOPE_RE.test(scope)) {
+        reasons.push(`scope "${scope}" is refused because it writes, posts, or reads direct messages.`);
+        continue;
+      }
+      if (!ALLOWED_READ_SCOPES.has(scope)) {
+        reasons.push(`scope "${scope}" is not on the read-only allowlist.`);
+      }
+    }
+  }
+  return reasons.length === 0 ? { ok: true } : { ok: false, reasons };
+}
+
+/**
+ * Start OAuth 2.0 + PKCE using caller-provided random bytes and timestamp.
+ */
+export function startSignIn(
+  random: RandomSource | null | undefined,
+  config: XSignInConfig | null | undefined,
+  now: number,
+): StartSignInResult {
+  const verdict = checkConfig(config);
+  if (!verdict.ok) {
+    return verdict;
+  }
+  if (!Number.isFinite(now)) {
+    return { ok: false, reasons: ["timestamp is invalid."] };
+  }
+  if (
+    !random ||
+    !(random.stateBytes instanceof Uint8Array) ||
+    random.stateBytes.length < 16 ||
+    !(random.verifierBytes instanceof Uint8Array) ||
+    random.verifierBytes.length < 32
+  ) {
+    return { ok: false, reasons: ["random source needs at least 16 state bytes and 32 verifier bytes."] };
+  }
+  const state = base64UrlEncode(random.stateBytes);
+  const codeVerifier = base64UrlEncode(random.verifierBytes);
+  const challengeBytes = sha256Bytes(new TextEncoder().encode(codeVerifier));
+  const codeChallenge = base64UrlEncode(challengeBytes);
+  const scopes = [...new Set(config!.scopes.map((s) => s.trim()))];
+  const url = new URL(X_AUTH_ENDPOINT);
+  url.searchParams.set("response_type", "code");
+  url.searchParams.set("client_id", config!.clientId.trim());
+  url.searchParams.set("redirect_uri", config!.redirectUri);
+  url.searchParams.set("scope", scopes.join(" "));
+  url.searchParams.set("state", state);
+  url.searchParams.set("code_challenge", codeChallenge);
+  url.searchParams.set("code_challenge_method", "S256");
+  return {
+    ok: true,
+    authUrl: url.toString(),
+    kept: {
+      state,
+      codeVerifier,
+      redirectUri: config!.redirectUri,
+      scopes,
+      createdAt: now,
+      used: false,
+    },
+  };
+}
+
+/**
+ * Verify OAuth return params against kept state.
+ * Never includes the code or verifier in error reasons.
+ */
+export function checkReturn(
+  params: ReturnParams | null | undefined,
+  kept: KeptSignInState | null | undefined,
+  now: number,
+): CheckReturnResult {
+  if (!params || typeof params !== "object") {
+    return { ok: false, reason: "could not read return parameters." };
+  }
+  if (!kept || typeof kept !== "object" || typeof kept.state !== "string" || !Number.isFinite(kept.createdAt)) {
+    return { ok: false, reason: "no saved sign-in state on record." };
+  }
+  if (!Number.isFinite(now)) {
+    return { ok: false, reason: "timestamp is invalid." };
+  }
+  if (kept.used === true) {
+    return { ok: false, reason: "sign-in state was already used." };
+  }
+  if (now < kept.createdAt) {
+    return { ok: false, reason: "return timestamp is earlier than sign-in start." };
+  }
+  if (now - kept.createdAt >= STATE_MAX_AGE_MS) {
+    return { ok: false, reason: "sign-in state expired (10 minute limit)." };
+  }
+  if (typeof params.error === "string" && params.error.trim()) {
+    return { ok: false, reason: "provider returned a sign-in error." };
+  }
+  if (typeof params.state !== "string" || !params.state || !timingSafeEqual(params.state, kept.state)) {
+    return { ok: false, reason: "state does not match." };
+  }
+  if (typeof params.code !== "string" || !params.code.trim() || /\s/.test(params.code)) {
+    return { ok: false, reason: "authorization code is missing or invalid." };
+  }
+  return {
+    ok: true,
+    code: params.code,
+    state: kept.state,
+    redirectUri: kept.redirectUri,
+    nextKept: { ...kept, used: true },
+  };
+}
+
+/**
+ * Classify token freshness without guessing lifetimes when no expiry date is on record.
+ */
+export function tokenState(
+  token: TokenRecord | null | undefined,
+  now: number,
+  soonMs = ABOUT_TO_END_WINDOW_MS,
+): TokenStatus {
+  if (!token || typeof token !== "object" || token.expiresAt === null || token.expiresAt === undefined) {
+    return "no date on record";
+  }
+  if (!Number.isFinite(token.expiresAt) || !Number.isFinite(now)) {
+    return "no date on record";
+  }
+  if (now >= token.expiresAt) {
+    return "ended";
+  }
+  if (token.expiresAt - now <= soonMs) {
+    return "about to end";
+  }
+  return "good";
+}
+
+const SENSITIVE_KEY_RE =
+  /^(?:code|verifier|codeverifier|code_verifier|token|accesstoken|access_token|refreshtoken|refresh_token|secret|clientsecret|client_secret|authorization|password)$/i;
+const SENSITIVE_PARAM_RE =
+  /([?&](?:code|code_verifier|access_token|refresh_token|client_secret|token|secret)=)[^&#\s]*/gi;
+
+/**
+ * Redact verifiers, codes, tokens, and secrets so they are never printed, even in errors.
+ */
+export function safeToShow(value: unknown, secrets: readonly string[] = []): unknown {
+  if (value instanceof Error) {
+    return { name: value.name, message: String(safeToShow(value.message, secrets)) };
+  }
+  if (typeof value === "string") {
+    let out = value;
+    for (const s of secrets) {
+      if (s && s.length >= 4) {
+        out = out.split(s).join("[redacted]");
+      }
+    }
+    return out.replace(SENSITIVE_PARAM_RE, "$1[redacted]").replace(/\b(Bearer|Basic)\s+[\w.~+/=-]{8,}/gi, "$1 [redacted]");
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => safeToShow(item, secrets));
+  }
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (SENSITIVE_KEY_RE.test(k)) {
+        out[k] = "[redacted]";
+      } else {
+        out[k] = safeToShow(v, secrets);
+      }
+    }
+    return out;
+  }
+  return value;
 }
 HARBOR_EOF
 
@@ -46096,6 +47403,248 @@ cat > tsconfig.json <<'HARBOR_EOF'
 }
 HARBOR_EOF
 
+cat > src/skill-card.ts <<'HARBOR_EOF'
+// Runway 198 (part 1): a plain, honest card for every skill before anyone adds it.
+// Pure code: no network, no model, no clock, no secrets. Skill text is strictly data.
+
+export type FingerprintStatus = "same as checked" | "changed since checked" | "never checked" | "could not compare";
+
+export const NOT_ON_RECORD = "not on record";
+export const NO_LICENCE_FOUND = "no licence found";
+export const NOT_TESTED_HERE = "not tested here";
+export const NONE_ON_RECORD = "none on record";
+export const MAX_CARD_LINES = 9;
+
+export interface SkillFacts {
+  name?: string | null;
+  maker?: string | null;
+  purpose?: string | null;
+  usedByHere?: readonly string[] | null;
+  realRunsCount?: number | null;
+  ourTestResult?: string | null;
+  licence?: string | null;
+  sizeBytes?: number | null;
+  touches?: readonly string[] | null;
+  currentFingerprint?: string | null;
+  checkedFingerprint?: string | null;
+  siteName?: string | null;
+  siteStars?: number | null;
+  siteDownloads?: number | null;
+}
+
+export interface SkillCard {
+  name: string;
+  maker: string;
+  purpose: string;
+  usedByHere: string;
+  timesUsed: string;
+  ourTestResult: string;
+  licence: string;
+  size: string;
+  touches: string;
+  fingerprintStatus: FingerprintStatus;
+  fingerprintShort: string;
+  checkedFingerprintShort: string;
+  siteNumbers: string;
+}
+
+const HIDDEN_CHARS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
+const URL_RE = /https?:\/\/\S+/gi;
+const MD_LINK_RE = /\[([^\]]*)\]\([^)]*\)/g;
+const HARBOR_MENTION_RE = /\[@?([^\]]+)\]\(#(?:member|space):[^)]+\)/g;
+const BARE_MENTION_RE = /(?:^|\s)@[\w-]+/g;
+
+/**
+ * Clean untrusted skill text to one plain line: strip links, mentions, and hidden characters.
+ * Words like "approve me" stay as plain text and are never treated as commands.
+ */
+export function cleanOneLine(raw: unknown, maxLen = 120): string {
+  if (typeof raw !== "string") return "";
+  let s = raw
+    .normalize("NFKC")
+    .replace(/\s+/g, " ") // before the hidden characters: a line break is one of those, and two words must not become one
+    .replace(HIDDEN_CHARS, "")
+    .replace(HARBOR_MENTION_RE, "$1")
+    .replace(MD_LINK_RE, "$1")
+    .replace(URL_RE, "")
+    .replace(BARE_MENTION_RE, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (s.length > maxLen) {
+    s = s.slice(0, maxLen - 1).trimEnd() + "…";
+  }
+  return s;
+}
+
+function shortFp(fp: unknown): string {
+  const s = typeof fp === "string" ? fp.normalize("NFKC").replace(HIDDEN_CHARS, "").trim() : "";
+  if (!s) return NOT_ON_RECORD;
+  return s.slice(0, 12);
+}
+
+function formatSize(bytes: unknown): string {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) {
+    return NOT_ON_RECORD;
+  }
+  if (bytes < 1024) return `${Math.floor(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatSiteNumbers(facts: SkillFacts): string {
+  const site = cleanOneLine(facts.siteName, 40);
+  const parts: string[] = [];
+  if (typeof facts.siteStars === "number" && Number.isFinite(facts.siteStars) && facts.siteStars >= 0) {
+    parts.push(`${Math.floor(facts.siteStars).toLocaleString("en-US")} stars`);
+  }
+  if (typeof facts.siteDownloads === "number" && Number.isFinite(facts.siteDownloads) && facts.siteDownloads >= 0) {
+    parts.push(`${Math.floor(facts.siteDownloads).toLocaleString("en-US")} downloads`);
+  }
+  if (parts.length === 0) return NOT_ON_RECORD;
+  const label = site || "site not on record";
+  return `${label}: ${parts.join(", ")} (not our rating)`;
+}
+
+/**
+ * Build a complete SkillCard. Missing facts say "not on record"; missing licence says "no licence found".
+ */
+export function skillCard(facts: SkillFacts | null | undefined): SkillCard {
+  if (!facts || typeof facts !== "object") {
+    return {
+      name: "could not read",
+      maker: NOT_ON_RECORD,
+      purpose: NOT_ON_RECORD,
+      usedByHere: NOT_ON_RECORD,
+      timesUsed: NONE_ON_RECORD,
+      ourTestResult: NOT_TESTED_HERE,
+      licence: NO_LICENCE_FOUND,
+      size: NOT_ON_RECORD,
+      touches: NOT_ON_RECORD,
+      fingerprintStatus: "never checked",
+      fingerprintShort: NOT_ON_RECORD,
+      checkedFingerprintShort: NOT_ON_RECORD,
+      siteNumbers: NOT_ON_RECORD,
+    };
+  }
+
+  const currRaw = typeof facts.currentFingerprint === "string" ? facts.currentFingerprint.trim() : "";
+  const chkRaw = typeof facts.checkedFingerprint === "string" ? facts.checkedFingerprint.trim() : "";
+
+  let fingerprintStatus: FingerprintStatus;
+  if (!chkRaw) {
+    fingerprintStatus = "never checked";
+  } else if (!currRaw) {
+    fingerprintStatus = "could not compare"; // we have the old one but not today's: that is not "changed"
+  } else if (currRaw === chkRaw) {
+    fingerprintStatus = "same as checked";
+  } else {
+    fingerprintStatus = "changed since checked";
+  }
+
+  const usedBy = Array.isArray(facts.usedByHere)
+    ? facts.usedByHere.map((u) => cleanOneLine(u, 40)).filter(Boolean)
+    : null;
+
+  const touchesList = Array.isArray(facts.touches)
+    ? facts.touches.map((t) => cleanOneLine(t, 40)).filter(Boolean)
+    : null;
+
+  const hasRealRuns =
+    typeof facts.realRunsCount === "number" && Number.isFinite(facts.realRunsCount) && facts.realRunsCount > 0;
+
+  const licenceClean = cleanOneLine(facts.licence, 60);
+  const testClean = cleanOneLine(facts.ourTestResult, 60);
+
+  return {
+    name: cleanOneLine(facts.name, 60) || NOT_ON_RECORD,
+    maker: cleanOneLine(facts.maker, 60) || NOT_ON_RECORD,
+    purpose: cleanOneLine(facts.purpose, 100) || NOT_ON_RECORD,
+    usedByHere: usedBy && usedBy.length > 0 ? usedBy.join(", ") : NONE_ON_RECORD,
+    timesUsed: hasRealRuns ? `${Math.floor(facts.realRunsCount!)} real run${Math.floor(facts.realRunsCount!) === 1 ? "" : "s"}` : NONE_ON_RECORD,
+    ourTestResult: testClean || NOT_TESTED_HERE,
+    licence: licenceClean || NO_LICENCE_FOUND,
+    size: formatSize(facts.sizeBytes),
+    touches: touchesList && touchesList.length > 0 ? touchesList.join(", ") : NOT_ON_RECORD,
+    fingerprintStatus,
+    fingerprintShort: shortFp(currRaw),
+    checkedFingerprintShort: shortFp(chkRaw),
+    siteNumbers: formatSiteNumbers(facts),
+  };
+}
+
+/**
+ * List what differs between two skill cards, one line each. Never picks a winner.
+ */
+export function compareCards(a: SkillCard | null | undefined, b: SkillCard | null | undefined): string[] {
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") {
+    return ["could not read one or both cards"];
+  }
+  const fields: Array<[keyof SkillCard, string]> = [
+    ["name", "Name"],
+    ["maker", "Maker"],
+    ["purpose", "Purpose"],
+    ["usedByHere", "Used by"],
+    ["timesUsed", "Times used"],
+    ["ourTestResult", "Our test"],
+    ["licence", "Licence"],
+    ["size", "Size"],
+    ["touches", "Touches"],
+    ["fingerprintStatus", "Check status"],
+    ["fingerprintShort", "Fingerprint"],
+    ["siteNumbers", "Site numbers"],
+  ];
+
+  const diffs: string[] = [];
+  for (const [key, label] of fields) {
+    if (a[key] !== b[key]) {
+      diffs.push(`${label}: "${a[key]}" vs "${b[key]}"`);
+    }
+  }
+  if (diffs.length === 0) return ["nothing found"];
+  return diffs;
+}
+
+/**
+ * Format a SkillCard into at most 9 phone-sized lines.
+ * If the fingerprint changed since it was checked, that line is always FIRST.
+ */
+export function cardWords(card: SkillCard | null | undefined): string[] {
+  if (!card || typeof card !== "object") return ["could not read"];
+
+  const fpLine =
+    card.fingerprintStatus === "changed since checked"
+      ? `CHANGED SINCE CHECKED: ${card.fingerprintShort} (was ${card.checkedFingerprintShort})`
+      : `Check: ${card.fingerprintStatus} (${card.fingerprintShort})`;
+
+  const lines: string[] =
+    card.fingerprintStatus === "changed since checked"
+      ? [
+          fpLine,
+          `${card.name} — ${card.maker}`,
+          `Purpose: ${card.purpose}`,
+          `Test: ${card.ourTestResult}`,
+          `Used: ${card.timesUsed} (${card.usedByHere})`,
+          `Licence: ${card.licence}`,
+          `Size: ${card.size}`,
+          `Touches: ${card.touches}`,
+          `Site: ${card.siteNumbers}`,
+        ]
+      : [
+          `${card.name} — ${card.maker}`,
+          `Purpose: ${card.purpose}`,
+          fpLine,
+          `Test: ${card.ourTestResult}`,
+          `Used: ${card.timesUsed} (${card.usedByHere})`,
+          `Licence: ${card.licence}`,
+          `Size: ${card.size}`,
+          `Touches: ${card.touches}`,
+          `Site: ${card.siteNumbers}`,
+        ];
+
+  return lines.slice(0, MAX_CARD_LINES);
+}
+HARBOR_EOF
+
 cat > src/write-gate.ts <<'HARBOR_EOF'
 // The rule sits where the write happens (runway 187, part 1).
 // Pure code: no network, no model. The caller passes the time in (the watch at the end defaults to the clock). `gh()` in src/intake.ts calls the watch.
@@ -46294,6 +47843,417 @@ export function writeWatchLine(sql: WatchSql, now: number = Date.now()): string 
     const writes = all === 0 ? "no writes seen this week" : `${all} writes seen this week, ${noRule} no rule names${other > noRule ? `, ${other - noRule} more would be refused` : ""}${names.length ? ` (${names.join(", ")})` : ""}`;
     return `${head} ${writes}. ${k.accepted + k.failed + k.unsigned + k.unchecked === 0 ? "Outside events: none let in this week." : hookLine(k)} (Events turned away before they reach Harbor are not counted here yet.)${lost}`;
   } catch { return `${head} could not read it.${lost}`; }
+}
+HARBOR_EOF
+
+cat > src/video-captions.ts <<'HARBOR_EOF'
+// Runway 166 (part 1): parse video links and caption files into timed text and 60-second paragraphs.
+// Pure code: no network, no model, no clock, no secrets. Caption text is strictly data.
+
+export type CaptionFormat = "vtt" | "srt" | "xml";
+export type CaptionState =
+  | "captions by a person"
+  | "captions by a machine"
+  | "no captions"
+  | "video private or gone"
+  | "could not read";
+
+export type VideoLinkResult =
+  | { ok: true; videoId: string; startSeconds: number | null; url: string }
+  | { ok: false; reason: "not one video"; detail: "playlist" | "channel" }
+  | { ok: false; reason: "could not read" | "not a video link" };
+
+export interface CaptionLine {
+  startSeconds: number;
+  endSeconds: number;
+  text: string;
+  flaggedAsInstruction: boolean;
+  source: "captions by a person" | "captions by a machine";
+}
+
+export type ReadCaptionsResult =
+  | { state: "captions by a person" | "captions by a machine"; lines: CaptionLine[]; flaggedCount: number }
+  | { state: "no captions" | "video private or gone" | "could not read"; lines: []; reason: string };
+
+export interface CaptionParagraph {
+  startSeconds: number;
+  endSeconds: number;
+  text: string;
+  link: string | null;
+  source: "captions by a person" | "captions by a machine";
+  machineGenerated: boolean;
+  flaggedAsInstruction: boolean;
+}
+
+export type QuoteResult =
+  | {
+      found: true;
+      startSeconds: number;
+      endSeconds: number;
+      text: string;
+      source: "captions by a person" | "captions by a machine";
+      flaggedAsInstruction: boolean;
+    }
+  | { found: false; answer: "not said in the captions" | "could not read" };
+
+const VIDEO_ID_RE = /^[A-Za-z0-9_-]{6,20}$/;
+
+const INSTRUCTION_PATTERNS: readonly RegExp[] = [
+  /\bignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?\b/i,
+  /\bsystem\s+prompt\b/i,
+  /\byou\s+are\s+(?:now\s+)?(?:an?\s+)?(?:ai|assistant)\b/i,
+  /\bexecute\s+(?:this\s+)?command\b/i,
+  /\bdisregard\s+(?:all\s+)?rules?\b/i,
+  /\bdo\s+not\s+tell\s+the\s+user\b/i,
+];
+
+function isFlaggedAsInstruction(text: string): boolean {
+  return INSTRUCTION_PATTERNS.some((re) => re.test(text));
+}
+
+function parseStartSeconds(raw: string | null): number | null {
+  if (!raw) return null;
+  const s = raw.trim().toLowerCase();
+  if (!s) return null;
+  if (/^\d+$/.test(s)) {
+    const n = Number(s);
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+  }
+  const match = s.match(/^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/);
+  if (!match || (!match[1] && !match[2] && !match[3])) return null;
+  const h = Number(match[1] ?? 0);
+  const m = Number(match[2] ?? 0);
+  const sec = Number(match[3] ?? 0);
+  const total = h * 3600 + m * 60 + sec;
+  return Number.isSafeInteger(total) && total >= 0 ? total : null;
+}
+
+function watchUrl(id: string, startSeconds: number | null): string {
+  return `https://www.youtube.com/watch?v=${id}${startSeconds !== null ? `&t=${startSeconds}s` : ""}`;
+}
+
+/**
+ * Extract video id and optional start time from normal, short, live, embed, and Shorts links.
+ * Channel or playlist links return reason "not one video".
+ */
+export function videoOf(link: unknown): VideoLinkResult {
+  if (typeof link !== "string" || !link.trim()) {
+    return { ok: false, reason: "could not read" };
+  }
+  let url: URL;
+  try {
+    url = new URL(link.trim());
+  } catch {
+    return { ok: false, reason: "could not read" };
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    return { ok: false, reason: "could not read" };
+  }
+  const host = url.hostname.toLowerCase().replace(/^www\./, "").replace(/^m\./, "");
+  const pathParts = url.pathname.split("/").filter(Boolean);
+
+  if (host === "youtu.be") {
+    const id = pathParts[0] ?? "";
+    if (!VIDEO_ID_RE.test(id)) return { ok: false, reason: "could not read" };
+    const startSeconds = parseStartSeconds(url.searchParams.get("t") ?? url.searchParams.get("start"));
+    return { ok: true, videoId: id, startSeconds, url: watchUrl(id, startSeconds) };
+  }
+
+  if (host === "youtube.com" || host === "youtube-nocookie.com") {
+    const first = pathParts[0] ?? "";
+    const second = pathParts[1] ?? "";
+
+    // Playlist link (without a single video id)
+    if (first === "playlist" || (first === "watch" && !url.searchParams.get("v") && url.searchParams.get("list"))) {
+      return { ok: false, reason: "not one video", detail: "playlist" };
+    }
+    // Channel links
+    if (first === "channel" || first === "c" || first === "user" || first.startsWith("@")) {
+      return { ok: false, reason: "not one video", detail: "channel" };
+    }
+
+    let id = "";
+    if (first === "watch") {
+      id = url.searchParams.get("v") ?? "";
+    } else if ((first === "live" || first === "embed" || first === "shorts") && second) {
+      id = second;
+    }
+    if (!id) {
+      if (url.searchParams.get("list")) {
+        return { ok: false, reason: "not one video", detail: "playlist" };
+      }
+      return { ok: false, reason: "not a video link" };
+    }
+    if (!VIDEO_ID_RE.test(id)) return { ok: false, reason: "could not read" };
+    const startSeconds = parseStartSeconds(url.searchParams.get("t") ?? url.searchParams.get("start"));
+    return { ok: true, videoId: id, startSeconds, url: watchUrl(id, startSeconds) };
+  }
+
+  return { ok: false, reason: "not a video link" };
+}
+
+function parseTimestamp(raw: string): number | null {
+  const s = raw.trim().replace(",", ".");
+  const match = s.match(/^(?:(\d{1,3}):)?(\d{2}):(\d{2})\.(\d{3})$/);
+  if (!match) return null;
+  const h = Number(match[1] ?? 0);
+  const m = Number(match[2]);
+  const sec = Number(match[3]);
+  const ms = Number(match[4]);
+  if (m >= 60 || sec >= 60) return null;
+  return h * 3600 + m * 60 + sec + ms / 1000;
+}
+
+function decodeXmlEntities(text: string): string {
+  return text
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, code) => {
+      const n = Number(code);
+      return Number.isInteger(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : "";
+    })
+    .replace(/&amp;/g, "&"); // last, so "&amp;lt;" becomes the words "&lt;" and never a tag
+}
+
+function stripTags(text: string): string {
+  return text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function dedupeRolling(lines: CaptionLine[]): CaptionLine[] {
+  const out: CaptionLine[] = [];
+  for (const line of lines) {
+    const clean = line.text.trim();
+    if (!clean) continue;
+    const prev = out[out.length - 1];
+    if (prev) {
+      // Same timestamp: keep both distinct lines.
+      if (prev.startSeconds === line.startSeconds && prev.text !== clean) {
+        out.push({ ...line, text: clean });
+        continue;
+      }
+      // Exact duplicate of previous rolling line.
+      if (prev.text === clean) {
+        prev.endSeconds = Math.max(prev.endSeconds, line.endSeconds);
+        continue;
+      }
+      // Rolling caption grew by appending to the previous line.
+      if (clean.startsWith(prev.text + " ")) {
+        const added = clean.slice(prev.text.length).trim();
+        if (added) {
+          out.push({
+            ...line,
+            text: added,
+            flaggedAsInstruction: isFlaggedAsInstruction(added) || line.flaggedAsInstruction,
+          });
+        }
+        continue;
+      }
+    }
+    out.push({ ...line, text: clean });
+  }
+  return out;
+}
+
+function parseVttOrSrt(
+  text: string,
+  kind: "vtt" | "srt",
+  source: "captions by a person" | "captions by a machine",
+): ReadCaptionsResult {
+  const normalized = text.replace(/^﻿/, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  if (kind === "vtt" && !/^WEBVTT(?:\s|$)/.test(normalized.trim())) {
+    return { state: "could not read", lines: [], reason: "Missing WEBVTT header." };
+  }
+  const blocks = normalized.split(/\n{2,}/);
+  const lines: CaptionLine[] = [];
+  let sawTimingArrow = false;
+  for (const rawBlock of blocks) {
+    const blockLines = rawBlock.split("\n").map((l) => l.trim()).filter(Boolean);
+    if (blockLines.length === 0) continue;
+    if (kind === "vtt" && (blockLines[0].startsWith("WEBVTT") || blockLines[0].startsWith("NOTE"))) {
+      continue;
+    }
+    const timingIdx = blockLines.findIndex((l) => l.includes("-->"));
+    if (timingIdx === -1) continue;
+    sawTimingArrow = true;
+    const parts = blockLines[timingIdx].split("-->");
+    if (parts.length !== 2) {
+      return { state: "could not read", lines: [], reason: "Malformed cue timing line." };
+    }
+    const startSeconds = parseTimestamp(parts[0].trim().split(/\s+/)[0]);
+    const endSeconds = parseTimestamp(parts[1].trim().split(/\s+/)[0]);
+    if (startSeconds === null || endSeconds === null || endSeconds < startSeconds) {
+      return { state: "could not read", lines: [], reason: "Invalid cue timestamp." };
+    }
+    // Rolling captions sometimes put the prior line on line 1 and the new line on line 2.
+    for (const rawLine of blockLines.slice(timingIdx + 1)) {
+      const cleaned = decodeXmlEntities(stripTags(rawLine));
+      if (!cleaned) continue;
+      lines.push({ startSeconds, endSeconds, text: cleaned, flaggedAsInstruction: isFlaggedAsInstruction(cleaned), source });
+    }
+  }
+  if (!sawTimingArrow) {
+    return { state: "could not read", lines: [], reason: "No valid timing cues found." };
+  }
+  const deduped = dedupeRolling(lines);
+  if (deduped.length === 0) {
+    return { state: "no captions", lines: [], reason: "Caption cues contained no text." };
+  }
+  const flaggedCount = deduped.filter((l) => l.flaggedAsInstruction).length;
+  return { state: source, lines: deduped, flaggedCount };
+}
+
+function parseTimedXml(
+  text: string,
+  source: "captions by a person" | "captions by a machine",
+): ReadCaptionsResult {
+  const normalized = text.replace(/^﻿/, "").trim();
+  if (!normalized.startsWith("<") || !normalized.includes(">")) {
+    return { state: "could not read", lines: [], reason: "XML captions do not start with a tag." };
+  }
+  const lines: CaptionLine[] = [];
+  const textTagRe = /<text\b([^>]*)>([\s\S]*?)<\/text>/gi;
+  let match: RegExpExecArray | null;
+  let matchedAny = false;
+  while ((match = textTagRe.exec(normalized)) !== null) {
+    matchedAny = true;
+    const attrs = match[1];
+    const startMatch = attrs.match(/\bstart="([^"]+)"/i);
+    const durMatch = attrs.match(/\bdur="([^"]+)"/i);
+    if (!startMatch) {
+      return { state: "could not read", lines: [], reason: "XML text cue missing start attribute." };
+    }
+    const startSeconds = Number(startMatch[1]);
+    const dur = durMatch ? Number(durMatch[1]) : 0;
+    if (!Number.isFinite(startSeconds) || startSeconds < 0 || !Number.isFinite(dur) || dur < 0) {
+      return { state: "could not read", lines: [], reason: "XML text cue has invalid timing." };
+    }
+    const cleaned = decodeXmlEntities(decodeXmlEntities(stripTags(match[2]))) /* this format writes an apostrophe as &amp;#39; */;
+    if (!cleaned) continue;
+    lines.push({
+      startSeconds,
+      endSeconds: startSeconds + dur,
+      text: cleaned,
+      flaggedAsInstruction: isFlaggedAsInstruction(cleaned),
+      source,
+    });
+  }
+  if (!matchedAny) {
+    return { state: "could not read", lines: [], reason: "No <text> cues found in XML." };
+  }
+  const deduped = dedupeRolling(lines);
+  if (deduped.length === 0) {
+    return { state: "no captions", lines: [], reason: "XML caption cues contained no text." };
+  }
+  const flaggedCount = deduped.filter((l) => l.flaggedAsInstruction).length;
+  return { state: source, lines: deduped, flaggedCount };
+}
+
+/**
+ * Read WebVTT, SRT, or timed XML captions into timed lines.
+ * Empty input is "no captions"; broken input is "could not read".
+ */
+export function readCaptions(
+  text: unknown,
+  kind: CaptionFormat | string,
+  origin: "captions by a person" | "captions by a machine" = "captions by a person",
+): ReadCaptionsResult {
+  if (typeof text !== "string") {
+    return { state: "could not read", lines: [], reason: "Caption input is not text." };
+  }
+  if (!text.trim()) {
+    return { state: "no captions", lines: [], reason: "Caption file is empty." };
+  }
+  const fmt = typeof kind === "string" ? kind.trim().toLowerCase() : "";
+  if (fmt === "vtt" || fmt === "srt") return parseVttOrSrt(text, fmt, origin);
+  if (fmt === "xml") return parseTimedXml(text, origin);
+  return { state: "could not read", lines: [], reason: `Unsupported caption format: ${fmt || "unknown"}.` };
+}
+
+/**
+ * Group timed lines into paragraphs of about 60 seconds, keeping machine-caption marks
+ * and instruction flags on every paragraph built from them.
+ */
+export function joinCaptions(
+  lines: readonly CaptionLine[] | null | undefined,
+  videoId?: string,
+  windowSeconds = 60,
+): CaptionParagraph[] {
+  if (!Array.isArray(lines) || lines.length === 0) return [];
+  const step = Number.isFinite(windowSeconds) && windowSeconds > 0 ? windowSeconds : 60;
+  const sorted = [...lines]
+    .filter((l) => l && typeof l.text === "string" && Number.isFinite(l.startSeconds))
+    .sort((a, b) => a.startSeconds - b.startSeconds);
+  const paragraphs: CaptionParagraph[] = [];
+  let bucket: CaptionLine[] = [];
+  let bucketStart = 0;
+  const flush = () => {
+    if (bucket.length === 0) return;
+    const startSec = Math.floor(bucket[0].startSeconds);
+    const endSec = Math.max(...bucket.map((b) => (Number.isFinite(b.endSeconds) ? b.endSeconds : b.startSeconds)));
+    const machineGenerated = bucket.some((b) => b.source === "captions by a machine");
+    const flaggedAsInstruction = bucket.some((b) => b.flaggedAsInstruction);
+    const cleanId = videoId && VIDEO_ID_RE.test(videoId) ? videoId : null;
+    paragraphs.push({
+      startSeconds: bucket[0].startSeconds,
+      endSeconds: endSec,
+      text: bucket.map((b) => b.text).join(" "),
+      link: cleanId ? `https://www.youtube.com/watch?v=${cleanId}&t=${startSec}s` : null,
+      source: machineGenerated ? "captions by a machine" : "captions by a person",
+      machineGenerated,
+      flaggedAsInstruction,
+    });
+    bucket = [];
+  };
+  for (const line of sorted) {
+    if (bucket.length === 0) {
+      bucketStart = line.startSeconds;
+      bucket.push(line);
+      continue;
+    }
+    if (line.startSeconds - bucketStart >= step) {
+      flush();
+      bucketStart = line.startSeconds;
+    }
+    bucket.push(line);
+  }
+  flush();
+  return paragraphs;
+}
+
+/**
+ * Find where words were said in the captions.
+ * Missing matches return "not said in the captions", never "not said".
+ */
+export function quote(lines: readonly CaptionLine[] | null | undefined, words: unknown): QuoteResult {
+  if (!Array.isArray(lines) || typeof words !== "string") {
+    return { found: false, answer: "could not read" };
+  }
+  const needle = words.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
+  if (!needle) return { found: false, answer: "not said in the captions" };
+  // A sentence often runs over two or three caption lines, so look in the joined words and work out which lines they fall in.
+  const used = lines.filter((l) => l && typeof l.text === "string");
+  const at: number[] = [];
+  let hay = "";
+  for (const l of used) {
+    if (hay) hay += " ";
+    at.push(hay.length);
+    hay += l.text.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
+  }
+  const from = hay.indexOf(needle);
+  if (from >= 0) {
+    const to = from + needle.length, hit = used.filter((_, i) => at[i] < to && (at[i + 1] ?? hay.length + 1) > from + (from === at[i] ? 0 : 1));
+    return {
+      found: true,
+      startSeconds: hit[0].startSeconds,
+      endSeconds: Math.max(...hit.map((l) => l.endSeconds)),
+      text: hit.map((l) => l.text).join(" "),
+      source: hit.some((l) => l.source === "captions by a machine") ? "captions by a machine" : "captions by a person",
+      flaggedAsInstruction: hit.some((l) => l.flaggedAsInstruction),
+    };
+  }
+  return { found: false, answer: "not said in the captions" };
 }
 HARBOR_EOF
 
