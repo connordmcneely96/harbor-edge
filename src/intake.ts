@@ -127,7 +127,8 @@ import { saveAndCheck, sameMeaning, sayResult } from "./read-back";
 import { ANSWER_MS, CHAT_MS, OnePass, within } from "./within";
 import { changeMap, readMap, sprintHistory, type Kv, type SprintMap } from "./state-writes"; // runway 165, part 2
 import { dropReceipt, ensureDocReceipts, listReceipts, recordChange, undo as undoReceipt } from "./doc-receipt";
-import { dropOne, ensureResends, keep, keepFailed, listSetAside, noticeTick, sendOne, tick as resendTick, tryAgain, watchSend, type Place, type Seen } from "./dead-letter";
+import { countSay, fetchCopy, keepEvent, listCopies } from "./event-copy";
+import { dropOne, ensureResends, keep, keepFailed, listSetAside, noticeTick, sendOne, tick as resendTick, tryAgain, watchSend, type DeadLetterCmd, type Place, type Seen } from "./dead-letter";
 import { backAlert, HELD_MAX, heldAlert, quietNow, snoozeOk, type Held, type Quiet, ROUNDUP_HOUR, roundup } from "./later";
 import { costsOf, qualityOf, weekMessage, type PullRow, type Quality } from "./quality";
 import { watchHook, writeWatchLine, watchWrite } from "./write-gate";
@@ -4304,12 +4305,27 @@ export class IntakeBrain extends DurableObject<Env> {
     } catch { return candidatesText(null); }
   }
   /** `@LLD Agent set aside` / `try again <id>` / `drop <id>`. Only a person changes anything. */
-  async deadLetters(c: { op: "list" } | { op: "again" | "drop"; id: number | null }, person: boolean, spaceId = ""): Promise<string> {
+  async deadLetters(c: DeadLetterCmd, person: boolean, spaceId = "", memberId = ""): Promise<string> {
+    if (c.op === "events" || c.op === "event") return this.failedEvents(c, person, spaceId, memberId);
     const r = this.resends(), now = Date.now();
     if (!r) return "Could not read the set-aside list. That is not the same as nothing set aside.";
     if (c.op === "list") return listSetAside(r, now, !!spaceId && (await this.isPrivateSpace(spaceId).catch(() => false)));
     if (!person) return "Only a person can do that.";
     return c.id === null ? "Say which one: `try again <id>` or `drop <id>`." : c.op === "again" ? tryAgain(r, c.id, now) : dropOne(r, c.id, now);
+  }
+
+  /**
+   * Runway 164, part 2: `@LLD Agent failed events` / `failed event <id>`. The bodies only go to a person on MERGE_MEMBERS, in a private thread.
+   * Anywhere else (or when the asker or the thread can't be told) it is the count and where to ask.
+   */
+  private async failedEvents(c: { op: "events" } | { op: "event"; id: number }, person: boolean, spaceId: string, memberId: string): Promise<string> {
+    let sql: DurableObjectStorage["sql"];
+    try { sql = this.ctx.storage.sql; } catch { return "Could not read the failed events. That is not the same as none."; }
+    const now = Date.now();
+    const priv = !!spaceId && (await this.isPrivateSpace(spaceId).catch(() => false)); // can't tell: not private
+    if (!priv) return countSay(sql, now);
+    if (!person || !mayMerge(this.env.MERGE_MEMBERS, memberId)) return "Only the people named in Harbor's settings can see failed events.";
+    return c.op === "events" ? listCopies(sql, now) : fetchCopy(sql, c.id, now);
   }
 
   /** Runway 40: a backup run ended. It counts as a success only when the copy was restored, compared and stored. */
@@ -4330,8 +4346,23 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.alert({ level: "high", title: "No tested backup in 35 days", body: "Run Back up Harbor on GitHub: open the page, tap Run workflow.", url: `https://github.com/${this.knowledgeRepo()}/actions/workflows/backup.yml` }).catch(() => []);
   }
 
-  /** A verified GitHub webhook (worker.ts checks the signature). Posts status back into the card's thread. */
+  /** Runway 164, part 2: a GitHub event that throws, or leaves a send set aside, keeps one cleaned copy. Never changes the outcome, never throws. */
   async onGitHub(event: string, delivery: string, payload: Record<string, any>): Promise<string> {
+    const t0 = Date.now();
+    let result: string;
+    try { result = await this.handleGitHub(event, delivery, payload); }
+    catch (err) { this.copyFailedEvent(event, payload, err, t0); throw err; }
+    try {
+      const n = Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM resends WHERE made_at >= ? AND state = 'parked'", t0).toArray()[0]?.n);
+      if (n > 0) this.copyFailedEvent(event, payload, `${n} send${n === 1 ? " was" : "s were"} set aside while this was handled`, t0);
+    } catch { /* no set-aside table yet, or it can't be read: the work is done, nothing to keep */ }
+    return result;
+  }
+  private copyFailedEvent(event: string, payload: unknown, fault: unknown, now: number): void {
+    try { keepEvent(this.ctx.storage.sql, { kind: event, payload, fault, now: Date.now() || now }); } catch { /* a copy never stops the work */ }
+  }
+  /** A verified GitHub webhook (worker.ts checks the signature). Posts status back into the card's thread. */
+  private async handleGitHub(event: string, delivery: string, payload: Record<string, any>): Promise<string> {
     watchHook(this.ctx.storage.sql, { signature: "ok" }); // 187: worker.ts checked the signature before this call
     if (!this.env.AGENT_KEY || !this.env.AGENT_ORG) return "agent not configured";
     if (delivery) {
