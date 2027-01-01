@@ -580,3 +580,9 @@ html[data-way="forward"]{--from:28px;--to:-28px}html[data-way="back"]{--from:-28
 .risk-word{margin:0 0 6px;font:600 1rem var(--sans)}.risk-why{margin:8px 0 0;padding-left:18px;font:400 .90625rem/1.45 var(--sans);overflow-wrap:anywhere}
 
 .catchup{margin:8px 0 12px}.catchup-text{white-space:pre-wrap;overflow-wrap:anywhere;font:400 .9375rem/1.45 var(--sans);margin:10px 0 0;color:var(--ink,inherit)}.catchup [hidden]{display:none}
+
+/* Read with no signal (runway 310): the note, what is greyed and why, and the keep button in a thread. */
+.offline-note{margin:0;padding:13px 16px;background:color-mix(in srgb,var(--lamp) 13%,var(--surface));color:var(--ink);font-weight:500;font-size:.9375rem;line-height:1.45;overflow-wrap:anywhere}.offline-note[hidden]{display:none}
+.offline-grey,.offline-grey:disabled{opacity:.55;color:var(--muted);border-color:var(--line);cursor:not-allowed}
+.keep-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin:0 16px}.keep-row[hidden],.keep-row [hidden]{display:none}.keep-row .hint{margin:0;overflow-wrap:anywhere}
+#chat-keep[aria-pressed=true]{border-color:var(--brand);color:var(--ink)}

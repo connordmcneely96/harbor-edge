@@ -1,5 +1,8 @@
 // 634D: the Harbor app (Bridge home) — install into the web build, its config, schedule and the data route's CORS.
 import { budgetRows, loadoutLines, partLine, cardLines } from "../harbor-app/agents.js";
+import { stripTypeScriptTypes } from "node:module";
+import * as offlineApp from "../harbor-app/offline.js";
+import * as offlineRules from "../src/offline-keep.ts";
 
 test("budgetRows: per-agent weekly budget, bar capped at 100", () => {
   const r = budgetRows({ perAgent: { a: { usd: 1, cap: 4, calls: 3 }, b: { usd: 5, cap: 4, calls: 1 }, c: { usd: 0, cap: 0 } } });
@@ -827,7 +830,7 @@ describe("Builds board stage labels and blocked questions (runway 90, part 2)", 
 
 test("signed out: what this browser kept is removed and nothing stays readable; the deck's Back and Next stop at the ends", () => {
   const js = readFileSync("harbor-app/app.js", "utf8"), css = readFileSync("harbor-app/app.css", "utf8"), deck = readFileSync("harbor-app/deck.js", "utf8");
-  assert.match(js, /status === 401\) \{ signedOut\(\);/);
+  assert.match(js, /status === 401\) \{ await signedOut\(\);/);
   assert.match(js, /for \(const k of \[STORE, PROGRESS\]\) try \{ localStorage\.removeItem\(k\)/);
   assert.match(css, /\.signed-out :is\(\.screen,\.tabs\)\{visibility:hidden\}/);
   assert.match(deck, /prev\.disabled = i <= 0; next\.disabled = i >= items\.length - 1/);
@@ -955,3 +958,164 @@ describe("pull screen: why a person must look (runway 153, part 2)", () => {
     assert.doesNotMatch(src, /needs[^\n]*innerHTML/);
   });
 });
+
+// Runway 310, part 2: the app's offline copy. The rules must be the same as src/offline-keep.ts, and the store must forget on sign-out.
+{
+const bare = (s) => s.replace(/\s+/g, "");
+const T0 = Date.UTC(2027, 0, 10, 14, 5, 0);
+
+/** A small stand-in for IndexedDB: same calls, same async shape, and a way to make it full or broken. */
+function fakeIdb({ failWrites = false, failOpen = false } = {}) {
+  const rows = new Map(), flags = { failWrites, failOpen };
+  const later = (f) => queueMicrotask(f);
+  const req = (f) => { const r = {}; later(() => { try { r.result = f(); r.onsuccess?.(); } catch (e) { r.error = e; r.onerror?.(); } }); return r; };
+  const db = {
+    transaction() {
+      const tx = {}; let pending = 0, bad = null, closed = false;
+      const settle = () => later(() => later(() => { if (closed || pending) return; closed = true; if (bad) { tx.error = bad; tx.onabort?.(); } else tx.oncomplete?.(); }));
+      const op = (write, f) => { pending++; const r = {}; later(() => { try { if (write && flags.failWrites) throw new Error("QuotaExceededError"); r.result = f(); r.onsuccess?.(); } catch (e) { bad = e; } pending--; settle(); }); return r; };
+      tx.objectStore = () => ({ get: (id) => op(false, () => rows.get(id)), getAll: () => op(false, () => [...rows.values()]), put: (row) => op(true, () => rows.set(row.id, structuredClone(row))), delete: (id) => op(true, () => rows.delete(id)), clear: () => op(true, () => rows.clear()) });
+      settle(); return tx;
+    },
+    close() {},
+  };
+  return { rows, flags, open() { const r = {}; later(() => { if (flags.failOpen) { r.error = new Error("blocked"); r.onerror?.(); return; } r.result = db; r.onupgradeneeded?.(); r.onsuccess?.(); }); return r; } };
+}
+const store = () => { const m = new Map(); return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k), m }; };
+const make = (idb, storage = store(), extra = {}) => ({ storage, o: offlineApp.createOffline({ idb, storage, now: () => T0, tz: () => "UTC", persist: async () => true, ...extra }) });
+const entry = (id, over = {}) => ({ id, kind: "thread", owner: "me", private: false, data: { text: `words of ${id}` }, ...over });
+
+describe("the copy of the rules", () => {
+  test("proof: it is src/offline-keep.ts with its types taken out (spaces do not count)", () => {
+    const ts = stripTypeScriptTypes(readFileSync(new URL("../src/offline-keep.ts", import.meta.url), "utf8"));
+    const js = readFileSync(new URL("../harbor-app/offline.js", import.meta.url), "utf8");
+    const a = js.indexOf("// ---- copy of src/offline-keep.ts ----") + "// ---- copy of src/offline-keep.ts ----".length, b = js.indexOf("// ---- end of the copy of src/offline-keep.ts ----");
+    assert.ok(a > 40 && b > a, "markers found");
+    assert.equal(bare(js.slice(a, b)), bare(ts));
+  });
+  test("it gives the same answers", () => {
+    const item = (o = {}) => ({ id: "i", kind: "thread", owner: "me", private: false, size: 100, lastReadAt: T0 - 5e4, copiedAt: T0 - 6e4, ...o });
+    const cases = [[], [item()], [item({ private: true, owner: "x" })], [item({ secret: true })], [item({ size: 9e9 })], [item({ copiedAt: T0 - 9 * 864e5 }), item({ id: "k", keepOffline: true, copiedAt: T0 - 9 * 864e5 })], [null, 3, item({ id: "" })], "nope"];
+    for (const c of cases) for (const max of [0, 150, 1e6, NaN]) assert.deepEqual(offlineApp.plan("me", c, { maxBytes: max }, T0), offlineRules.plan("me", c, { maxBytes: max }, T0));
+    for (const t of [T0, T0 - 6e4, T0 - 7.2e6, T0 - 9e7, T0 - 3e8, T0 + 1, null, NaN]) assert.equal(offlineApp.ageWords(t, T0, "UTC"), offlineRules.ageWords(t, T0, "UTC"));
+    for (const k of ["read", "vote", "merge", "deploy", "spending", "sign-in", "settings", "", "fly", "toString"]) assert.deepEqual(offlineApp.mayAct(k), offlineRules.mayAct(k));
+    const copies = [{ id: "a", keptFor: "me" }, { id: "b", keptFor: "you" }, { id: "c" }];
+    assert.deepEqual(offlineApp.onSignOut(copies, "me"), offlineRules.onSignOut(copies, "me"));
+    assert.equal(offlineApp.onSignOut(null, "me"), null);
+  });
+});
+
+describe("the store", () => {
+  test("keeps after a read, and reads back with its age", async () => {
+    const { o } = make(fakeIdb());
+    assert.equal(await o.enter("me"), true);
+    assert.deepEqual(await o.keep([entry("thread:s/r")]), { kept: 1, dropped: 0 });
+    const r = await o.read("thread:s/r");
+    assert.equal(r.state, "saved"); assert.equal(r.age, "now"); assert.deepEqual(r.data, { text: "words of thread:s/r" });
+  });
+  test("three answers stay three: not saved, saved, could not read", async () => {
+    const idb = fakeIdb(), { o } = make(idb); await o.enter("me");
+    assert.equal((await o.read("nope")).state, "none");
+    assert.equal((await o.list("thread")).rows.length, 0); // an empty list is saved-and-empty, not unreadable
+    assert.equal((await o.list("thread")).state, "saved");
+    idb.flags.failOpen = true;
+    const broken = make(fakeIdb({ failOpen: true })).o; await broken.enter("me");
+    assert.equal((await broken.read("x")).state, "unreadable");
+    assert.equal((await broken.usage()).state, "unreadable");
+    assert.equal(make(undefined).o.working, false);
+  });
+  test("another person's private card and a secret are never written", async () => {
+    const { o, } = make(fakeIdb()); await o.enter("me");
+    await o.keep([entry("a", { private: true, owner: "kurt" }), entry("b", { data: { text: "see https://x.example/mcp/k/abc123" } }), entry("c", { data: { text: "link ?key=zzz" } }), entry("d")]);
+    assert.deepEqual((await o.list()).rows.map((r) => r.id), ["d"]);
+  });
+  test("20 MB at most: the rest waits, nothing is cut in half", async () => {
+    const { o } = make(fakeIdb()); await o.enter("me");
+    const big = (id) => entry(id, { data: { text: "x".repeat(9 * 1024 * 1024) } });
+    await o.keep([big("a"), big("b"), big("c")]);
+    assert.equal((await o.list()).rows.length, 2);
+    const u = await o.usage(); assert.ok(u.bytes <= offlineApp.MAX_BYTES, String(u.bytes));
+  });
+  test("proof: sign-out leaves nothing of theirs in the database", async () => {
+    const idb = fakeIdb(), { o, storage } = make(idb); await o.enter("me");
+    await o.keep([entry("t1"), entry("t2", { kind: "map", private: false }), entry("w", { kind: "waiting" })]);
+    await o.mark("t1", true);
+    assert.ok(idb.rows.size === 3);
+    idb.rows.set("stray", { id: "stray", keptFor: "other", kind: "thread", owner: "other", private: false, copiedAt: T0, size: 1, data: {} });
+    idb.rows.set("nobody", { id: "nobody", kind: "thread", owner: "x", private: false, copiedAt: T0, size: 1, data: {} });
+    assert.equal(await o.leave(), true);
+    assert.equal(idb.rows.size, 0, "nothing is left");
+    assert.equal(storage.getItem(offlineApp.WHO_KEY), null);
+    assert.equal((await o.read("t1")).state, "unreadable"); // and nothing can be read until a person is known again
+  });
+  test("proof: a changed person's copies go before the new person can read anything", async () => {
+    const idb = fakeIdb(), storage = store();
+    const a = make(idb, storage).o; await a.enter("me"); await a.keep([entry("mine")]);
+    const b = make(idb, storage).o; // the app restarts, and someone else is signed in
+    assert.equal(await b.enter("you"), true);
+    assert.equal(idb.rows.size, 0);
+    assert.equal((await b.read("mine")).state, "none");
+  });
+  test("a copy that says nothing of whom it was for is not shown, and goes at the next start", async () => {
+    const idb = fakeIdb(), storage = store(); storage.setItem(offlineApp.WHO_KEY, "me");
+    idb.rows.set("old", { id: "old", kind: "thread", owner: "me", private: false, copiedAt: T0, size: 1, data: { text: "x" } });
+    const { o } = make(idb, storage); await o.enter("me");
+    assert.equal((await o.read("old")).state, "none");
+  });
+  test("two events at once run one after the other", async () => {
+    const idb = fakeIdb(), { o } = make(idb); await o.enter("me");
+    const all = await Promise.all([o.keep([entry("a")]), o.leave(), o.keep([entry("b")])]);
+    assert.equal(all[1], true); assert.equal(all[2], null); // after sign-out, nothing is kept until a person enters again
+    assert.equal(idb.rows.size, 0);
+  });
+  test("a full or broken database never throws", async () => {
+    const idb = fakeIdb({ failWrites: true }), { o } = make(idb); await o.enter("me");
+    assert.equal(await o.keep([entry("a")]), null);
+    assert.equal(await o.mark("a"), false);
+    assert.equal((await o.read("a")).state, "none");
+    const bad = fakeIdb({ failWrites: true }), w = make(bad).o; await w.enter("me");
+    bad.rows.set("x", { id: "x", keptFor: "me", kind: "thread", owner: "me", private: false, copiedAt: T0, size: 1, data: {} });
+    assert.equal(await w.wipe(), false); // said out loud, not "done"
+  });
+  test("odd input: empty, no id, a name with odd characters", async () => {
+    const { o } = make(fakeIdb()); await o.enter("me");
+    assert.equal((await o.keep([])).kept, 0);
+    assert.equal((await o.keep(null)).kept, 0);
+    const id = "thread:s/é🌊 <b>\"'\\";
+    await o.keep([entry(id), null, { id: "" }, { kind: "thread" }]);
+    assert.equal((await o.read(id)).state, "saved");
+    assert.equal(await o.enter(""), false); assert.equal(await o.enter(undefined), false);
+  });
+  test("asks the browser to keep the storage once, after the person marks something", async () => {
+    let asked = 0; const { o } = make(fakeIdb(), store(), { persist: async () => { asked++; return false; } }); await o.enter("me");
+    await o.keep([entry("a"), entry("b")]); assert.equal(asked, 0);
+    await o.mark("a"); await o.mark("b"); assert.equal(asked, 1);
+    const r = make(fakeIdb(), store(), { persist: async () => { throw new Error("no"); } }).o; await r.enter("me"); await r.keep([entry("a")]);
+    assert.equal(await r.mark("a"), true); // refused is fine
+  });
+  test("a clock at the edge of the seven days", async () => {
+    const idb = fakeIdb(), { o } = make(idb, store(), { now: () => T0 });
+    await o.enter("me"); await o.keep([entry("a")]);
+    idb.rows.get("a").copiedAt = T0 - 7 * 864e5; assert.equal((await o.keep([entry("z")])).dropped, 0);
+    idb.rows.get("a").copiedAt = T0 - 7 * 864e5 - 1; assert.equal((await o.keep([entry("z")])).dropped, 1);
+    assert.equal(idb.rows.has("a"), false);
+  });
+  test("greyOut: what mayAct refuses is disabled with its line, and comes back", () => {
+    const mk = (act) => { const a = { dataset: { act }, disabled: false, cls: new Set(), attrs: {}, classList: { add: (c) => a.cls.add(c), remove: (c) => a.cls.delete(c) }, setAttribute: (k, v) => { a.attrs[k] = v; }, removeAttribute: (k) => { delete a.attrs[k]; } }; return a; };
+    const merge = mk("merge"), vote = mk("vote"), root = { querySelectorAll: () => [merge, vote] };
+    offlineApp.greyOut(root, true);
+    assert.equal(merge.disabled, true); assert.equal(merge.title, "Merge needs a connection."); assert.equal(vote.disabled, false);
+    offlineApp.greyOut(root, false);
+    assert.equal(merge.disabled, false); assert.equal(merge.dataset.line, undefined);
+  });
+});
+
+describe("the app's words", () => {
+  test("no innerHTML, and the bottom bar stays at five", () => {
+    for (const f of ["offline.js", "chat.js", "sprints.js", "settings.js", "app.js"]) assert.doesNotMatch(readFileSync(new URL(`../harbor-app/${f}`, import.meta.url), "utf8"), /\.innerHTML\s*=|insertAdjacentHTML/, f);
+    const html = readFileSync(new URL("../harbor-app/index.html", import.meta.url), "utf8");
+    assert.equal((html.match(/<a [^>]*data-tab=/g) ?? []).length, 5);
+    assert.match(html, /id="chat-keep"/); assert.match(html, /data-act="settings"/);
+  });
+});
+}

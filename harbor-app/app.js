@@ -3,15 +3,18 @@
 // Harbor doesn't know shows "—", never a made-up value. Decisions stay in Rowboat threads (✅ ✏️ ✗).
 // No inline script (the page's CSP forbids it) and no innerHTML with data: text goes in through textContent.
 
-import { mintSession } from "./session.js";
-import { createChat, chatHref, nativeHref, parseChatHash, parseSpaceHash } from "./chat.js";
+import { mintSession, readSession, rowboatFetch, SESSION_KEY } from "./session.js";
+import { NOT_SAVED, WHO_KEY, ageWords, createOffline, greyOut, mayAct } from "./offline.js";
+import { cardText, livePoll } from "./deck.js";
+import { rich } from "./rich.js";
+import { createChat, chatHref, nativeHref, parseChatHash, parseSpaceHash, parseThreadLink } from "./chat.js";
 import { createSpaces } from "./spaces.js";
 import { createFiles, parseFilesHash } from "./files.js";
 import { renderStation } from "./station.js";
 import { createCatalog } from "./catalog.js";
 import { createSprints } from "./sprints.js";
 import { createAgents } from "./agents.js";
-import { percent, renderProgress } from "./progress.js";
+import { el as make, percent, renderProgress } from "./progress.js";
 import { createSheet } from "./sheet.js";
 import { openFind } from "./find.js";
 import { startPwa } from "./pwa.js";
@@ -26,6 +29,9 @@ const CFG = (typeof window !== "undefined" && window.HARBOR) || {};
 const $ = (id) => document.getElementById(id);
 const STORE = "harbor-bridge-last";
 const PROGRESS = "harbor-progress-last";
+// Copies for reading with no signal (runway 310), kept in this browser's own database by person. Never throws: a broken or full database means the app works as before.
+const offline = createOffline();
+let isOff = false;
 const READ = { video: "video read", page: "page read", post: "post read", "note-only": "your note only", blocked: "could not be read" };
 
 function set(id, text) { const el = $(id); if (el) { el.textContent = text; el.classList.remove("skel"); } }
@@ -539,7 +545,8 @@ function retap(e) {
 /** Opens with the last numbers this browser saw, marked as updating, so the first screen is never blank. */
 function showLast() {
   try {
-    const d = JSON.parse(localStorage.getItem(STORE) || "null"), p = JSON.parse(localStorage.getItem(PROGRESS) || "null");
+    let d = JSON.parse(localStorage.getItem(STORE) || "null"); const p = JSON.parse(localStorage.getItem(PROGRESS) || "null"), who = localStorage.getItem(WHO_KEY);
+    if (d?.youId && who && d.youId !== who) d = null; // a copy made for another person is never shown
     if (Array.isArray(p?.groups)) progress = p;
     if (d) render(d, { stale: true, updating: true });
     if (Array.isArray(p?.groups)) renderProgress(p, { card: $("progress-card"), line: $("progress-line") });
@@ -568,9 +575,58 @@ async function loadProgress() {
 }
 
 /** The sign-in has ended: what this browser kept of the team's work goes, and nothing of it stays readable behind the sign-in box. */
-function signedOut() {
+async function signedOut() {
+  await offline.leave(); // first: nothing of this person is left in the database before anything else is shown
   for (const k of [STORE, PROGRESS]) try { localStorage.removeItem(k); } catch { /* storage off: nothing was kept */ }
   document.body.classList.add("signed-out");
+}
+
+/** No signal: say so, grey what needs a connection (each with its one line), and say how old the copy is. */
+function setOffline(v) {
+  isOff = v; document.body.classList.toggle("offline", v); greyOut(document, v);
+  const note = $("offline-note"); if (!note) return;
+  note.hidden = !v;
+  if (v) note.textContent = bridge?.at ? `No signal. Showing what this phone saved. Saved ${ageWords(Number(bridge.at), Date.now(), Intl.DateTimeFormat().resolvedOptions().timeZone)}.` : `No signal. ${NOT_SAVED}.`;
+}
+
+/** After a good read: keep every card that waits for this person, with its text, and the spec's words. At most every ten minutes. */
+let keptAt = 0;
+async function keepWaiting(d) {
+  if (!offline.working || !offline.person || Date.now() - keptAt < 600_000) return;
+  keptAt = Date.now();
+  const entries = [];
+  for (const x of (Array.isArray(d.decide) ? d.decide : []).filter((y) => y && typeof y.id === "string").slice(0, 12)) {
+    let text = null; // null = the words were not read: the copy says "not saved", never an empty card
+    const t = parseThreadLink(x.link);
+    if (t) {
+      try {
+        const r = await rowboatFetch({ api: CFG.api, apex: CFG.apex }, `/v1/spaces/${encodeURIComponent(t.space)}/threads/${encodeURIComponent(t.root)}?limit=200`);
+        if (r?.ok) { const th = await r.json(), all = [th.root, ...(th.messages ?? [])].filter(Boolean); text = cardText(x, all, livePoll(all, x.polls) ?? all.findLast((m) => m?.poll && x.polls?.includes(m.id)) ?? null) || null; }
+      } catch { /* not read: text stays null */ }
+    }
+    const kind = x.kind === "spec" ? "spec" : "waiting";
+    entries.push({ id: `${kind}:${x.id}`, kind, owner: offline.person, private: false, data: { id: x.id, title: x.title, kind: x.kind ?? null, priority: x.priority ?? null, lane: x.lane ?? null, link: x.link ?? null, text } });
+  }
+  if (!(await offline.keep(entries))) keptAt = 0; // could not keep: try again next time
+}
+
+/** A saved card with no signal: its words and the time it was saved, or "Not saved on this phone". */
+async function showSaved(id) {
+  const box = make("div"), card = (bridge?.decide ?? []).find((x) => x.id === id);
+  let r = await offline.read(`spec:${id}`); if (r.state === "none") r = await offline.read(`waiting:${id}`);
+  if (r.state === "saved") {
+    box.append(make("p", "hint", `Saved ${r.age}. No signal.`));
+    box.append(typeof r.data?.text === "string" && r.data.text ? rich(r.data.text) : make("p", "", `${NOT_SAVED}: its text.`));
+  } else box.append(make("p", "", r.state === "none" ? `${NOT_SAVED}.` : "Could not read what is saved on this phone."));
+  box.append(make("p", "hint", "You can decide when the signal is back."));
+  sheet.open(r.data?.title ?? card?.title ?? "Saved card", box);
+}
+
+/** A pull request with no signal: what is known, and a grey Merge with its one line. */
+function showPullOffline(p) {
+  const box = make("div"), merge = make("button", "btn-ghost", "Merge"); merge.type = "button"; merge.dataset.act = "merge";
+  box.append(make("p", "", `${p.repo} #${p.pr}`), merge, make("p", "hint", mayAct("merge").line), make("p", "hint", `${NOT_SAVED}: its changes.`));
+  greyOut(box, true); sheet.open(`Pull request #${p.pr}`, box, { fit: true });
 }
 
 /** Catch me up (runway 286, part 2): your own answer, on your own screen. Reading marks nothing as read. */
@@ -603,14 +659,18 @@ async function load() {
     let res = await get();
     // Signed out on Harbor's side: start the session from this browser's Rowboat sign-in, then try once more.
     if (res.status === 401 && CFG.apex && (await mintSession(CFG.apex))) res = await get();
-    if (res.status === 401) { signedOut(); $("gate").hidden = false; set("asof", "Signed out"); set("b-asof", "Signed out"); return; }
+    if (res.status === 401) { await signedOut(); $("gate").hidden = false; set("asof", "Signed out"); set("b-asof", "Signed out"); return; }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const d = await res.json();
+    await offline.enter(d.youId); // a different person from last time: the last person's copies go before this one is shown
+    setOffline(false);
     $("gate").hidden = true; document.body.classList.remove("signed-out");
     try { localStorage.setItem(STORE, JSON.stringify(d)); } catch { /* storage off: fine */ }
     render(d);
     loadProgress(); // after the Bridge, so the sign-in is already sorted out
-  } catch {
+    keepWaiting(d);
+  } catch (err) {
+    if (err instanceof TypeError || navigator.onLine === false) setOffline(true); // no signal, not a refusal
     let last = null;
     try { last = JSON.parse(localStorage.getItem(STORE) || "null"); } catch { /* none */ }
     if (last) render(last, { stale: true });
@@ -630,13 +690,18 @@ if (typeof document !== "undefined" && document.getElementById("app")) {
   try { tuckRailOnPhone(innerWidth, localStorage); } catch { /* storage off: the rail just starts docked */ }
   wireBoard();
   sheet = createSheet($("sheet"));
+  if (!readSession()) { for (const k of [STORE, PROGRESS]) try { localStorage.removeItem(k); } catch { /* storage off */ } offline.leave(); } else offline.resume(); // the sign-in has ended: nothing kept is shown, and the database is emptied before it can be read
+  addEventListener("storage", (e) => { if (e.key === SESSION_KEY && !e.newValue || e.key === null) { signedOut(); $("gate").hidden = false; } }); // another tab signed out
+  addEventListener("offline", () => setOffline(true));
+  addEventListener("online", () => { load(); });
+  if (navigator.onLine === false) setOffline(true);
   showLast();
   if (CFG.api && CFG.apex && CFG.org) {
     spaces = createSpaces({ api: CFG.api, apex: CFG.apex, $, sheet }); spaces.init();
-    chat = createChat({ api: CFG.api, apex: CFG.apex, org: CFG.org, $, sheet, read: () => spaces.unread(), decide: async (id) => { await load(); const list = (deck?.left(bridge?.decide) ?? []).filter((x) => x.link), i = list.findIndex((x) => x.polls?.includes(id)); return i >= 0 && deck.open(list, i); } }); chat.init();
+    chat = createChat({ api: CFG.api, apex: CFG.apex, org: CFG.org, $, sheet, offline, read: () => spaces.unread(), decide: async (id) => { await load(); const list = (deck?.left(bridge?.decide) ?? []).filter((x) => x.link), i = list.findIndex((x) => x.polls?.includes(id)); return i >= 0 && deck.open(list, i); } }); chat.init();
     files = createFiles({ api: CFG.api, apex: CFG.apex, org: CFG.org, $ }); files.init();
     catalog = createCatalog({ api: CFG.api, apex: CFG.apex, $ }); catalog.init();
-    sprints = createSprints({ api: CFG.api, apex: CFG.apex, $, sheet }); sprints.init();
+    sprints = createSprints({ api: CFG.api, apex: CFG.apex, $, sheet, offline, off: () => isOff }); sprints.init();
   }
   document.querySelector(".tabs").addEventListener("click", retap);
   for (const b of document.querySelectorAll("[data-find]")) b.addEventListener("click", () => {
@@ -648,14 +713,15 @@ if (typeof document !== "undefined" && document.getElementById("app")) {
     deck = createDeck({ ...door, later: (id, until) => { if (!bridge) return; const { [id]: _, ...rest } = bridge.later ?? {}; bridge = { ...bridge, later: until ? { ...rest, [id]: until } : rest, back: (bridge.back ?? []).filter((x) => x !== id) }; }, done: () => { if (bridge) render(bridge, shown); setTimeout(load, 1500); } });
     compose = createCompose({ ...door, repos: () => bridge?.repos ?? [] });
     agents = createAgents({ ...door, $, ask: (name) => compose.open("", name) }); agents.init(); $("agents-manage").href = `#/r/${CFG.org}/agents`;
-    const settings = createSettings({ ...door, info: { org: CFG.org, you: () => bridge?.you, id: () => bridge?.youId, themed: () => scene?.wake(), changed: () => { progressAt = 0; loadProgress(); } } }), pull = createPull({ ...door, merged: () => load() });
+    const settings = createSettings({ ...door, info: { offline, org: CFG.org, you: () => bridge?.you, id: () => bridge?.youId, themed: () => scene?.wake(), changed: () => { progressAt = 0; loadProgress(); } } }), pull = createPull({ ...door, merged: () => load() });
     $("settings-open").addEventListener("click", () => settings.open());
     for (const b of document.querySelectorAll("[data-new]")) b.addEventListener("click", () => compose.open());
     // A card opens in the deck; a pull request opens in the reader. Anything else, and any modified click, goes where it says.
     document.addEventListener("click", (e) => {
       const a = e.target.closest?.("a[href]"); if (!a || e.defaultPrevented || e.button || e.metaKey || e.ctrlKey || e.shiftKey || a.dataset.github) return;
+      if (a.dataset.item && isOff) { e.preventDefault(); showSaved(a.dataset.item); return; }
       if (a.dataset.item) { const w = awake(bridge), list = deck.left((w?.put ?? []).some((x) => x.id === a.dataset.item) ? w.put : w?.decide).filter((x) => x.link), i = list.findIndex((x) => x.id === a.dataset.item); if (i >= 0 && deck.open(list, i)) e.preventDefault(); return; }
-      const p = pullOf(a.href); if (p) { e.preventDefault(); pull(p, a.href); }
+      const p = pullOf(a.href); if (p) { e.preventDefault(); if (isOff) showPullOffline(p); else pull(p, a.href); }
     });
     const shared = sharedText(location.search); // from Android's share sheet, or the New shortcut
     if (shared || new URLSearchParams(location.search).has("new")) { history.replaceState(null, "", location.pathname + location.hash); compose.open(shared); }
