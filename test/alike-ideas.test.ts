@@ -96,17 +96,17 @@ describe("how ideas relate", () => {
   });
 
   test("proof: a refused suggestion never returns; a yes is kept, still marked suggested", () => {
-    assert.equal(relation({ kind: "suggested", answer: "no" }, { kind: "suggested" }), null);
-    assert.equal(relation({ kind: "suggested" }, { kind: "suggested", answer: "no" }), null);
+    assert.equal(relation({ kind: "suggested", answer: "no" }, { kind: "suggested" }), "refused");
+    assert.equal(relation({ kind: "suggested" }, { kind: "suggested", answer: "no" }), "refused");
     assert.equal(relation({ kind: "suggested", answer: "yes" }, { kind: "added by a person" }), "suggested");
-    assert.equal(relation({ kind: "suggested", answer: "no" }, { kind: "suggested", answer: "yes" }), null);
+    assert.equal(relation({ kind: "suggested", answer: "no" }, { kind: "suggested", answer: "yes" }), "refused");
   });
 
   test("a person's link or citation wins over a suggestion; a wrong record is not on record", () => {
     assert.equal(relation({ kind: "suggested" }, { kind: "added by a person" }), "added by a person");
     assert.equal(relation({ kind: "suggested" }, { kind: "cited" }), "cited");
     assert.equal(relation({ kind: "cited" }, { kind: "added by a person" }), "added by a person");
-    for (const bad of [{ kind: "maybe" }, { answer: "maybe" }, "nope", 7]) assert.equal(relation(bad as never, { kind: "suggested" }), null);
+    for (const bad of [{ kind: "maybe" }, { answer: "maybe" }, "nope", 7]) assert.equal(relation(bad as never, { kind: "suggested" }), "could not read");
   });
 });
 
@@ -120,7 +120,7 @@ describe("the idea's sprint", () => {
   test("no sprint, nothing found and could not read stay three answers", () => {
     assert.equal(sprintState(idea({ id: "a" }), []), "no sprint");
     assert.equal(sprintState(idea({ id: "a", sprint: "" }), null), "no sprint");
-    assert.equal(sprintState(idea({ id: "a", sprint: "s2" }), [{ id: "s1", status: "done" }]), "no sprint");
+    assert.equal(sprintState(idea({ id: "a", sprint: "s2" }), [{ id: "s1", status: "done" }]), "could not read");
     assert.equal(sprintState(idea({ id: "a", sprint: "s1" }), null), "could not read");
     assert.equal(sprintState(idea({ id: "a", sprint: "s1" }), "no" as never), "could not read");
     assert.equal(sprintState(idea({ id: "a", sprint: "s1" }), [{ id: "s1" }]), "could not read");
