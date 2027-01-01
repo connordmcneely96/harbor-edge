@@ -77,13 +77,14 @@ import { candidatesText, scriptCandidatesIntent, findCandidates as find2 } from 
 import { ensureWorkLog, readRunShapes, recordRun } from "../src/work-log.ts";
 
 const NOW = Date.parse("2027-01-01T12:00:00Z");
+const KEEP = 90 * 86400000;
 const wrap = (d) => ({ exec(q, ...b) { const st = d.prepare(q); if (/^\s*SELECT/i.test(q)) return { toArray: () => st.all(...b) }; st.run(...b); return { toArray: () => [] }; } });
 const ten = (routine, extra = {}) => Array.from({ length: 10 }, (_, i) => ({ id: `r${i}`, routine, steps: ["fetch", "post"], cost: 0.3, ...extra }));
 
 test("proof: ten made-up runs, nine alike, is one candidate and names the odd one", () => {
   const runs = ten("digest"); runs[9] = { ...runs[9], steps: ["fetch", "retry", "post"] };
   const t = candidatesText(find2(runs));
-  assert.match(t, /digest: 10 runs, alike 9\/10 \(90%\), \$3\.00\/month; different: r9/);
+  assert.match(t, /digest: 10 runs, alike 9\/10 \(90%\), tools not on record, \$3\.00\/month; different: r9/);
 });
 
 test("proof: nine runs say too few (9 of 10)", () => {
@@ -153,4 +154,62 @@ test("work log runs have no routine name, so the answer is 'not on record', neve
   const s = readRunShapes(sql, NOW);
   const t = candidatesText(find2(s.runs.map((r) => ({ id: r.id, steps: r.steps, space: r.space }))));
   assert.match(t, /Not on record: 12 run\(s\) have no routine name/);
+});
+
+// ---- runway 171, part 3: the routine behind a run ----
+import { ROUTINES, recordRoutineRun } from "../src/work-log.ts";
+const routineRun = (sql, routine, at, extra = {}) => recordRoutineRun(sql, { routine, startedAt: at, steps: ["command", "result"], ...extra }, NOW);
+const view = (sql, reader) => { const s = readRunShapes(sql, NOW); return candidatesText(find2(s.runs.map((r) => ({ id: r.id, routine: r.routine, steps: r.steps, tools: r.tools, space: r.space })), { reader })); };
+
+test("proof: ten daily intakes are listed with their count; a person's ask and old rows are not counted", () => {
+  const d = new DatabaseSync(":memory:"), sql = wrap(d); ensureWorkLog(sql);
+  recordRun(sql, { repo: "o/r", number: 7, agent: "claude", startedAt: NOW - 99000, updatedAt: NOW, state: "done", steps: [{ done: true, text: "a" }] }, NOW); // an old-style row
+  for (let i = 0; i < 10; i++) {
+    assert.equal(routineRun(sql, "daily-intake", NOW - 100000 * (i + 1)), true);
+    if (i === 4) assert.equal(routineRun(sql, null, NOW - 5), true); // a person's own ask in between
+  }
+  const t = view(sql);
+  assert.match(t, /- daily-intake: 10 runs\. Only that it started and ended is on record/);
+  assert.match(t, /Routines that could be a plain script/);
+  const r = readRunShapes(sql, NOW).runs;
+  assert.equal(r.filter((x) => x.routine === null).length, 2); // the old row and the ask: still no name
+});
+
+test("a name is kept only from the fixed list; odd names, a title or a model's words stay unnamed", () => {
+  const d = new DatabaseSync(":memory:"), sql = wrap(d);
+  for (const [i, bad] of ["Daily intake", "daily-intake\n", "@everyone", "", 5, {}, undefined].entries()) routineRun(sql, bad, NOW - 1000 * (i + 1));
+  assert.deepEqual(readRunShapes(sql, NOW).runs.map((r) => r.routine), Array(7).fill(null));
+  assert.ok(ROUTINES.every((n) => /^[a-z-]+$/.test(n)));
+});
+
+test("tools: by fixed name only; not on record is not none", () => {
+  const d = new DatabaseSync(":memory:"), sql = wrap(d);
+  routineRun(sql, "weekly-posts", NOW - 3000, { tools: ["github", "github", "rm -rf", "token abc"] });
+  routineRun(sql, "weekly-posts", NOW - 2000, { tools: [] });
+  routineRun(sql, "weekly-posts", NOW - 1000);
+  assert.deepEqual(readRunShapes(sql, NOW).runs.map((r) => r.tools), [["github"], [], null]);
+});
+
+test("the same run twice counts once; a start in the future, or past the keep limit, is refused", () => {
+  const d = new DatabaseSync(":memory:"), sql = wrap(d);
+  assert.equal(routineRun(sql, "daily-intake", NOW - 1000), true);
+  assert.equal(routineRun(sql, "daily-intake", NOW - 1000), false);
+  assert.equal(routineRun(sql, "daily-intake", NOW + 1), false);
+  assert.equal(routineRun(sql, "daily-intake", NOW - KEEP - 1), false);
+  assert.equal(routineRun(sql, "daily-intake", NOW - KEEP), true); // exactly at the limit is kept
+  assert.equal(readRunShapes(sql, NOW).runs.length, 2);
+  assert.equal(recordRoutineRun(sql, null, NOW), false);
+  assert.equal(recordRoutineRun(sql, { routine: "daily-intake", startedAt: NOW - 1, steps: ["nope"] }, NOW), false);
+  assert.equal(recordRoutineRun({ exec() { throw new Error("x"); } }, { routine: "daily-intake", startedAt: NOW - 1, steps: [] }, NOW), false);
+});
+
+test("a private Space's routine stays private; a damaged row is 'could not read', never empty", () => {
+  const d = new DatabaseSync(":memory:"), sql = wrap(d);
+  for (let i = 0; i < 10; i++) routineRun(sql, "daily-intake", NOW - 1000 * (i + 1), { space: "sp1" });
+  assert.match(view(sql, { space: "sp1" }), /daily-intake: 10 runs/);
+  assert.match(view(sql, { space: "sp2" }), /Nothing found|Not on record/);
+  assert.doesNotMatch(view(sql, { space: null }), /daily-intake/);
+  d.exec("UPDATE routine_runs SET steps = 'not json'");
+  assert.equal(readRunShapes(sql, NOW).status, "could not read");
+  assert.match(candidatesText(null), /Could not read/);
 });

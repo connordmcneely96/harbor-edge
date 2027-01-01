@@ -153,3 +153,158 @@ describe("bad input never becomes a guess", () => {
     assert.match(mayTrain({ by: { order: "person: Connor", patch: "model: DeepSeek V4.1 Flash", review: "person: Connor" }, repoPublic: "yes" }).reasons.join(" "), /could not be read/);
   });
 });
+
+// ── Part 2: keeping them ──────────────────────────────────────────────────────────────────────────────────────────────
+import { exampleName, exampleStore, examplesAnswer, faultsOf, keepExample, MAX_BYTES, type ExampleStore, type KeepInput } from "../src/build-example.ts";
+
+const memory = (): ExampleStore & { files: Map<string, string> } => {
+  const files = new Map<string, string>();
+  return { files, put: async (n, t) => (files.has(n) ? "exists" : (files.set(n, t), "stored")), get: async (n) => files.get(n) ?? null, list: async () => [...files.keys()] };
+};
+const input = (o: Partial<KeepInput> = {}): KeepInput => ({ repo: "o/r", pr: 7, merged: true, repoPublic: true, issue: 5, prBody: "## Review\n- renamed x\n\nReview by: person: Ada\nPatch by: model: DeepSeek V4.1 Flash", headSha: "head", mergeSha: null, ...o });
+const world = (o: { labels?: string[]; files?: unknown; body?: string } = {}) => async (path: string): Promise<unknown> => {
+  if (path.includes("/issues/")) return { body: o.body ?? "**Goal:** x\nOrder by: person: Connor", labels: (o.labels ?? ["train"]).map((name) => ({ name })) };
+  if (path.includes("/commits?")) return [{ sha: "abc" }];
+  if (path.includes("/commits/")) return { files: [{ filename: "src/a.ts", patch: "+1" }] };
+  return o.files ?? [{ filename: "src/a.ts", patch: "+2" }];
+};
+
+describe("keeping an example", () => {
+  test("a free model with a person's review is kept and may train", async () => {
+    const s = memory();
+    const k = await keepExample(input(), world(), s);
+    assert.deepEqual(k, { kind: "kept", may: true });
+    assert.equal(s.files.size, 1);
+  });
+  test("an engine label is the patch writer: Claude is kept, may not train, with the reason", async () => {
+    const s = memory();
+    const k = await keepExample(input({ prBody: "Review by: model: Claude" }), world({ labels: ["train", "engine:claude"] }), s);
+    assert.deepEqual(k, { kind: "kept", may: false });
+    const why = mayTrain(JSON.parse([...s.files.values()][0]!)).reasons.join("|");
+    assert.match(why, /closed model/);
+  });
+  test("a private or unknown repo keeps nothing", async () => {
+    const s = memory();
+    assert.deepEqual(await keepExample(input({ repoPublic: false }), world(), s), { kind: "skipped", why: "the repo is not public" });
+    assert.match((await keepExample(input({ repoPublic: null }), world(), s) as { why: string }).why, /not on record/);
+    assert.equal(s.files.size, 0);
+  });
+  test("the same event twice, or at once, is one file", async () => {
+    const s = memory();
+    const both = await Promise.all([keepExample(input(), world(), s), keepExample(input(), world(), s)]);
+    assert.equal(s.files.size, 1);
+    assert.equal(both.filter((b) => b.kind === "exists").length + both.filter((b) => b.kind === "kept").length, 2);
+    assert.equal((await keepExample(input(), world(), s)).kind, "exists");
+  });
+  test("not a train order, or no order, is a reason", async () => {
+    const s = memory();
+    assert.deepEqual(await keepExample(input(), world({ labels: ["bug"] }), s), { kind: "skipped", why: "not a train order" });
+    assert.match((await keepExample(input({ issue: 0 }), world(), s) as { why: string }).why, /no order/);
+  });
+  test("a refused pull request is kept as refused; unknown writers are not on record", async () => {
+    const s = memory();
+    await keepExample(input({ merged: false, prBody: null }), world({ body: "plain order" }), s);
+    const r = JSON.parse([...s.files.values()][0]!);
+    assert.equal(r.verdict, "refused");
+    assert.deepEqual(r.by, { order: "not on record", patch: "not on record", review: "not on record" });
+    assert.equal(mayTrain(r).yes, false);
+  });
+  test("over 400 KB is refused with the reason, and nothing is stored", async () => {
+    const s = memory();
+    const big = [{ filename: "a", patch: "ab ".repeat(MAX_BYTES / 3) }];
+    const k = await keepExample(input(), world({ files: big }), s);
+    assert.equal(k.kind, "skipped");
+    assert.match((k as { why: string }).why, /larger than 400 KB/);
+    assert.equal(s.files.size, 0);
+  });
+  test("a lost answer is retried, a plain no is a reason, and nothing is half written", async () => {
+    const s = memory();
+    const lost = async (p: string) => { if (p.includes("/files")) throw new Error("GitHub GET x → 502 bad"); return world()(p); };
+    assert.equal((await keepExample(input(), lost, s)).kind, "retry");
+    const no = async (p: string) => { if (p.includes("/files")) throw new Error("GitHub GET x → 404 gone"); return world()(p); };
+    assert.equal((await keepExample(input(), no, s)).kind, "skipped");
+    const slow: ExampleStore = { ...s, put: async () => { throw new (await import("../src/room-record.ts")).StoreError("no answer", "HTTP 500"); } };
+    assert.equal((await keepExample(input(), world(), slow)).kind, "retry");
+    assert.equal(s.files.size, 0);
+  });
+  test("empty and odd input never throws", async () => {
+    const s = memory();
+    assert.equal((await keepExample(input({ repo: "" }), world(), s)).kind, "skipped");
+    assert.equal((await keepExample(input({ pr: 0 }), world(), s)).kind, "skipped");
+    assert.equal((await keepExample(input(), async () => [], s)).kind, "skipped");
+    assert.equal(exampleName("Ö/ré po", 3), null);
+    assert.match(exampleName("Ö/r..é", 3)!, /^[a-z0-9-]+-pr3\.json$/);
+    assert.notEqual(exampleName("a/b-c", 1), exampleName("a-b/c", 1));
+  });
+  test("in a stack only this one's own change is kept, and its own first commit (review)", async () => {
+    const s = memory(), asked: string[] = [];
+    const gh = async (p: string): Promise<unknown> => {
+      asked.push(p);
+      if (p.includes("/issues/")) return { body: "x", labels: [{ name: "train" }, { name: "engine:claude" }] };
+      if (p.endsWith("/commits/merge")) return { parents: [{ sha: "main0" }, { sha: "head" }], files: [{ filename: "src/mine.ts", patch: "+after" }, { filename: "setup.sh", patch: "+copy" }] };
+      if (p.includes("/compare/main0...head")) return { commits: [{ sha: "join", parents: [{}, {}] }, { sha: "mine", parents: [{}] }] };
+      if (p.endsWith("/commits/mine")) return { files: [{ filename: "src/mine.ts", patch: "+before" }] };
+      throw new Error("not asked for: " + p);
+    };
+    assert.equal((await keepExample(input({ mergeSha: "merge" }), gh, s)).kind, "kept");
+    const r = JSON.parse([...s.files.values()][0]!);
+    assert.deepEqual(r.patch, { "src/mine.ts": "+before" }); assert.deepEqual(r.review, { "src/mine.ts": "+after" });
+  });
+  test("who tapped merge is never written down as who reviewed; the free builder's line is read (review)", async () => {
+    const s = memory();
+    await keepExample(input({ prBody: "Built by the free builder (DeepSeek V4.1 Flash, run 5). Reviewed and fixed by hand." }), world(), s);
+    const r = JSON.parse([...s.files.values()][0]!);
+    assert.equal(r.by.review, "not on record"); assert.equal(r.by.patch, "model: DeepSeek V4.1 Flash"); assert.equal(mayTrain(r).yes, false);
+  });
+  test("the limit is the edge: the largest that fits is kept, one more space is not", async () => {
+    const run = async (len: number) => {
+      const s = memory();
+      const k = await keepExample(input(), world({ files: [{ filename: "f", patch: "ab ".repeat(100000) + " ".repeat(len) }] }), s);
+      return { k, bytes: new TextEncoder().encode([...s.files.values()][0] ?? "").length };
+    };
+    let lo = 1, hi = MAX_BYTES; // the most padding that still fits
+    while (lo < hi) { const mid = Math.ceil((lo + hi) / 2); if ((await run(mid)).k.kind === "kept") lo = mid; else hi = mid - 1; }
+    const fits = await run(lo), over = await run(lo + 1);
+    assert.equal(fits.k.kind, "kept");
+    assert.ok(fits.bytes <= MAX_BYTES && fits.bytes === MAX_BYTES, `kept size ${fits.bytes}`);
+    assert.equal(over.k.kind, "skipped");
+  });
+  test("faultsOf reads the bullets under a review heading only", () => {
+    assert.deepEqual(faultsOf("## Changed\n- a\n### What review changed\n- b\n* c\n## Next\n- d"), ["b", "c"]);
+    assert.equal(faultsOf("no headings"), null);
+    assert.equal(faultsOf(undefined), null);
+    assert.deepEqual(faultsOf("## Review\nnothing"), []);
+  });
+});
+
+describe("the bucket and the count", () => {
+  const env = { BLOBS_S3_BUCKET: "b", BLOBS_S3_ENDPOINT: "https://x.example", BLOBS_S3_ACCESS_KEY_ID: "k", BLOBS_S3_SECRET_ACCESS_KEY: "s" };
+  test("a second put is refused by the bucket with If-None-Match and reads as exists", async () => {
+    const seen: Request[] = [];
+    const have = new Set<string>();
+    const send = async (r: Request) => { seen.push(r); if (have.has(r.url)) return new Response("", { status: 412 }); have.add(r.url); return new Response("", { status: 200 }); };
+    const st = exampleStore(env, send);
+    assert.equal(await st.put("a.json", "{}"), "stored");
+    assert.equal(await st.put("a.json", "{}"), "exists");
+    assert.equal(seen[0]!.headers.get("if-none-match"), "*");
+    assert.match(seen[0]!.url, /\/b\/build-examples\/a\.json$/);
+  });
+  test("no settings is 'not set up', a 403 is refused, a dropped call is no answer", async () => {
+    assert.throws(() => exampleStore({}), /not set up/);
+    await assert.rejects(exampleStore(env, async () => new Response("", { status: 403 })).get("a"), /refused/);
+    await assert.rejects(exampleStore(env, async () => { throw new Error("x"); }).get("a"), /no answer/);
+  });
+  test("examples: counts and reasons, and three different answers for nothing, could not read and empty", async () => {
+    const s = memory();
+    await keepExample(input(), world(), s);
+    await keepExample(input({ pr: 8, prBody: "Review by: model: Claude" }), world({ labels: ["train", "engine:claude"] }), s);
+    const text = await examplesAnswer(() => s, 1, 0);
+    assert.match(text, /^2 kept · 1 may train · 1 may not · 1 waiting/);
+    assert.match(text, /closed model/);
+    assert.ok(!text.includes("Goal"), "counts only, no text");
+    assert.match(await examplesAnswer(() => memory(), 0, 0), /^Nothing found/);
+    assert.match(await examplesAnswer(() => { throw new Error("not set up"); }, 0, 0), /^Could not read/);
+    s.files.set("bad.json", "{oops");
+    assert.match(await examplesAnswer(() => s, 0, 0), /1 could not be read/);
+  });
+});

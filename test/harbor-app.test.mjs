@@ -1,5 +1,8 @@
 // 634D: the Harbor app (Bridge home) — install into the web build, its config, schedule and the data route's CORS.
 import { budgetRows, loadoutLines, partLine, cardLines } from "../harbor-app/agents.js";
+import { stripTypeScriptTypes } from "node:module";
+import * as offlineApp from "../harbor-app/offline.js";
+import * as offlineRules from "../src/offline-keep.ts";
 
 test("budgetRows: per-agent weekly budget, bar capped at 100", () => {
   const r = budgetRows({ perAgent: { a: { usd: 1, cap: 4, calls: 3 }, b: { usd: 5, cap: 4, calls: 1 }, c: { usd: 0, cap: 0 } } });
@@ -611,7 +614,7 @@ describe("Station-lite map (T14, runway 34)", () => {
     assert.match(html, /id="station-map"/);
     const css = read("../harbor-app/app.css");
     const reduced = css.slice(css.lastIndexOf("@media (prefers-reduced-motion:reduce)"));
-    assert.match(reduced, /\.station-live\{animation:none\}/);
+    assert.match(reduced, /\.station-live,\.talk\.rec svg\{animation:none\}/);
     assert.doesNotMatch(css, /#station[^{]*\{/);
   });
 });
@@ -673,7 +676,7 @@ import { serviceWorker } from "../web-theme/apply.mjs";
 import { direction } from "../harbor-app/app.js";
 import { closesOn } from "../harbor-app/sheet.js";
 import { findAll } from "../harbor-app/find.js";
-import { mayReload } from "../harbor-app/pwa.js";
+import { mayReload, mayReloadAway } from "../harbor-app/pwa.js";
 
 describe("the installed app (runway 296)", () => {
   const read = (p) => readFileSync(new URL(`../harbor-app/${p}`, import.meta.url), "utf8");
@@ -718,6 +721,11 @@ describe("the installed app (runway 296)", () => {
     const calm = { sinceOpen: 2000, sheetOpen: false, typed: false, touched: false };
     assert.equal(mayReload(calm), true);
     for (const x of [{ sinceOpen: 9000 }, { sheetOpen: true }, { typed: true }, { touched: true }]) assert.equal(mayReload({ ...calm, ...x }), false);
+  });
+  test("put away with nothing half done, the app takes the waiting new version", () => {
+    assert.equal(mayReloadAway({ sheetOpen: false, typed: false }), true);
+    for (const x of [{ sheetOpen: true }, { typed: true }]) assert.equal(mayReloadAway({ sheetOpen: false, typed: false, ...x }), false);
+    assert.match(read("pwa.js"), /reg\.waiting && reg\.active && mayReloadAway\(/);
   });
   test("screens slide the way you go", () => {
     assert.equal(direction("#/bridge", "#/builds"), "forward");
@@ -827,7 +835,7 @@ describe("Builds board stage labels and blocked questions (runway 90, part 2)", 
 
 test("signed out: what this browser kept is removed and nothing stays readable; the deck's Back and Next stop at the ends", () => {
   const js = readFileSync("harbor-app/app.js", "utf8"), css = readFileSync("harbor-app/app.css", "utf8"), deck = readFileSync("harbor-app/deck.js", "utf8");
-  assert.match(js, /status === 401\) \{ signedOut\(\);/);
+  assert.match(js, /status === 401\) \{ await signedOut\(\);/);
   assert.match(js, /for \(const k of \[STORE, PROGRESS\]\) try \{ localStorage\.removeItem\(k\)/);
   assert.match(css, /\.signed-out :is\(\.screen,\.tabs\)\{visibility:hidden\}/);
   assert.match(deck, /prev\.disabled = i <= 0; next\.disabled = i >= items\.length - 1/);
@@ -954,4 +962,241 @@ describe("pull screen: why a person must look (runway 153, part 2)", () => {
     assert.match(src, /n === undefined \? null/); // an older server says nothing; "could not check" is its own answer
     assert.doesNotMatch(src, /needs[^\n]*innerHTML/);
   });
+});
+
+// Runway 310, part 2: the app's offline copy. The rules must be the same as src/offline-keep.ts, and the store must forget on sign-out.
+{
+const bare = (s) => s.replace(/\s+/g, "");
+const T0 = Date.UTC(2027, 0, 10, 14, 5, 0);
+
+/** A small stand-in for IndexedDB: same calls, same async shape, and a way to make it full or broken. */
+function fakeIdb({ failWrites = false, failOpen = false } = {}) {
+  const rows = new Map(), flags = { failWrites, failOpen };
+  const later = (f) => queueMicrotask(f);
+  const req = (f) => { const r = {}; later(() => { try { r.result = f(); r.onsuccess?.(); } catch (e) { r.error = e; r.onerror?.(); } }); return r; };
+  const db = {
+    transaction() {
+      const tx = {}; let pending = 0, bad = null, closed = false;
+      const settle = () => later(() => later(() => { if (closed || pending) return; closed = true; if (bad) { tx.error = bad; tx.onabort?.(); } else tx.oncomplete?.(); }));
+      const op = (write, f) => { pending++; const r = {}; later(() => { try { if (write && flags.failWrites) throw new Error("QuotaExceededError"); r.result = f(); r.onsuccess?.(); } catch (e) { bad = e; } pending--; settle(); }); return r; };
+      tx.objectStore = () => ({ get: (id) => op(false, () => rows.get(id)), getAll: () => op(false, () => [...rows.values()]), put: (row) => op(true, () => rows.set(row.id, structuredClone(row))), delete: (id) => op(true, () => rows.delete(id)), clear: () => op(true, () => rows.clear()) });
+      settle(); return tx;
+    },
+    close() {},
+  };
+  return { rows, flags, open() { const r = {}; later(() => { if (flags.failOpen) { r.error = new Error("blocked"); r.onerror?.(); return; } r.result = db; r.onupgradeneeded?.(); r.onsuccess?.(); }); return r; } };
+}
+const store = () => { const m = new Map(); return { getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k), m }; };
+const make = (idb, storage = store(), extra = {}) => ({ storage, o: offlineApp.createOffline({ idb, storage, now: () => T0, tz: () => "UTC", persist: async () => true, ...extra }) });
+const entry = (id, over = {}) => ({ id, kind: "thread", owner: "me", private: false, data: { text: `words of ${id}` }, ...over });
+
+describe("the copy of the rules", () => {
+  test("proof: it is src/offline-keep.ts with its types taken out (spaces do not count)", () => {
+    const ts = stripTypeScriptTypes(readFileSync(new URL("../src/offline-keep.ts", import.meta.url), "utf8"));
+    const js = readFileSync(new URL("../harbor-app/offline.js", import.meta.url), "utf8");
+    const a = js.indexOf("// ---- copy of src/offline-keep.ts ----") + "// ---- copy of src/offline-keep.ts ----".length, b = js.indexOf("// ---- end of the copy of src/offline-keep.ts ----");
+    assert.ok(a > 40 && b > a, "markers found");
+    assert.equal(bare(js.slice(a, b)), bare(ts));
+  });
+  test("it gives the same answers", () => {
+    const item = (o = {}) => ({ id: "i", kind: "thread", owner: "me", private: false, size: 100, lastReadAt: T0 - 5e4, copiedAt: T0 - 6e4, ...o });
+    const cases = [[], [item()], [item({ private: true, owner: "x" })], [item({ secret: true })], [item({ size: 9e9 })], [item({ copiedAt: T0 - 9 * 864e5 }), item({ id: "k", keepOffline: true, copiedAt: T0 - 9 * 864e5 })], [null, 3, item({ id: "" })], "nope"];
+    for (const c of cases) for (const max of [0, 150, 1e6, NaN]) assert.deepEqual(offlineApp.plan("me", c, { maxBytes: max }, T0), offlineRules.plan("me", c, { maxBytes: max }, T0));
+    for (const t of [T0, T0 - 6e4, T0 - 7.2e6, T0 - 9e7, T0 - 3e8, T0 + 1, null, NaN]) assert.equal(offlineApp.ageWords(t, T0, "UTC"), offlineRules.ageWords(t, T0, "UTC"));
+    for (const k of ["read", "vote", "merge", "deploy", "spending", "sign-in", "settings", "", "fly", "toString"]) assert.deepEqual(offlineApp.mayAct(k), offlineRules.mayAct(k));
+    const copies = [{ id: "a", keptFor: "me" }, { id: "b", keptFor: "you" }, { id: "c" }];
+    assert.deepEqual(offlineApp.onSignOut(copies, "me"), offlineRules.onSignOut(copies, "me"));
+    assert.equal(offlineApp.onSignOut(null, "me"), null);
+  });
+});
+
+describe("the store", () => {
+  test("keeps after a read, and reads back with its age", async () => {
+    const { o } = make(fakeIdb());
+    assert.equal(await o.enter("me"), true);
+    assert.deepEqual(await o.keep([entry("thread:s/r")]), { kept: 1, dropped: 0 });
+    const r = await o.read("thread:s/r");
+    assert.equal(r.state, "saved"); assert.equal(r.age, "now"); assert.deepEqual(r.data, { text: "words of thread:s/r" });
+  });
+  test("three answers stay three: not saved, saved, could not read", async () => {
+    const idb = fakeIdb(), { o } = make(idb); await o.enter("me");
+    assert.equal((await o.read("nope")).state, "none");
+    assert.equal((await o.list("thread")).rows.length, 0); // an empty list is saved-and-empty, not unreadable
+    assert.equal((await o.list("thread")).state, "saved");
+    idb.flags.failOpen = true;
+    const broken = make(fakeIdb({ failOpen: true })).o; await broken.enter("me");
+    assert.equal((await broken.read("x")).state, "unreadable");
+    assert.equal((await broken.usage()).state, "unreadable");
+    assert.equal(make(undefined).o.working, false);
+  });
+  test("another person's private card and a secret are never written", async () => {
+    const { o, } = make(fakeIdb()); await o.enter("me");
+    await o.keep([entry("a", { private: true, owner: "kurt" }), entry("b", { data: { text: "see https://x.example/mcp/k/abc123" } }), entry("c", { data: { text: "link ?key=zzz" } }), entry("d")]);
+    assert.deepEqual((await o.list()).rows.map((r) => r.id), ["d"]);
+  });
+  test("20 MB at most: the rest waits, nothing is cut in half", async () => {
+    const { o } = make(fakeIdb()); await o.enter("me");
+    const big = (id) => entry(id, { data: { text: "x".repeat(9 * 1024 * 1024) } });
+    await o.keep([big("a"), big("b"), big("c")]);
+    assert.equal((await o.list()).rows.length, 2);
+    const u = await o.usage(); assert.ok(u.bytes <= offlineApp.MAX_BYTES, String(u.bytes));
+  });
+  test("proof: sign-out leaves nothing of theirs in the database", async () => {
+    const idb = fakeIdb(), { o, storage } = make(idb); await o.enter("me");
+    await o.keep([entry("t1"), entry("t2", { kind: "map", private: false }), entry("w", { kind: "waiting" })]);
+    await o.mark("t1", true);
+    assert.ok(idb.rows.size === 3);
+    idb.rows.set("stray", { id: "stray", keptFor: "other", kind: "thread", owner: "other", private: false, copiedAt: T0, size: 1, data: {} });
+    idb.rows.set("nobody", { id: "nobody", kind: "thread", owner: "x", private: false, copiedAt: T0, size: 1, data: {} });
+    assert.equal(await o.leave(), true);
+    assert.equal(idb.rows.size, 0, "nothing is left");
+    assert.equal(storage.getItem(offlineApp.WHO_KEY), null);
+    assert.equal((await o.read("t1")).state, "unreadable"); // and nothing can be read until a person is known again
+  });
+  test("proof: a changed person's copies go before the new person can read anything", async () => {
+    const idb = fakeIdb(), storage = store();
+    const a = make(idb, storage).o; await a.enter("me"); await a.keep([entry("mine")]);
+    const b = make(idb, storage).o; // the app restarts, and someone else is signed in
+    assert.equal(await b.enter("you"), true);
+    assert.equal(idb.rows.size, 0);
+    assert.equal((await b.read("mine")).state, "none");
+  });
+  test("a copy that says nothing of whom it was for is not shown, and goes at the next start", async () => {
+    const idb = fakeIdb(), storage = store(); storage.setItem(offlineApp.WHO_KEY, "me");
+    idb.rows.set("old", { id: "old", kind: "thread", owner: "me", private: false, copiedAt: T0, size: 1, data: { text: "x" } });
+    const { o } = make(idb, storage); await o.enter("me");
+    assert.equal((await o.read("old")).state, "none");
+  });
+  test("two events at once run one after the other", async () => {
+    const idb = fakeIdb(), { o } = make(idb); await o.enter("me");
+    const all = await Promise.all([o.keep([entry("a")]), o.leave(), o.keep([entry("b")])]);
+    assert.equal(all[1], true); assert.equal(all[2], null); // after sign-out, nothing is kept until a person enters again
+    assert.equal(idb.rows.size, 0);
+  });
+  test("a full or broken database never throws", async () => {
+    const idb = fakeIdb({ failWrites: true }), { o } = make(idb); await o.enter("me");
+    assert.equal(await o.keep([entry("a")]), null);
+    assert.equal(await o.mark("a"), false);
+    assert.equal((await o.read("a")).state, "none");
+    const bad = fakeIdb({ failWrites: true }), w = make(bad).o; await w.enter("me");
+    bad.rows.set("x", { id: "x", keptFor: "me", kind: "thread", owner: "me", private: false, copiedAt: T0, size: 1, data: {} });
+    assert.equal(await w.wipe(), false); // said out loud, not "done"
+  });
+  test("odd input: empty, no id, a name with odd characters", async () => {
+    const { o } = make(fakeIdb()); await o.enter("me");
+    assert.equal((await o.keep([])).kept, 0);
+    assert.equal((await o.keep(null)).kept, 0);
+    const id = "thread:s/é🌊 <b>\"'\\";
+    await o.keep([entry(id), null, { id: "" }, { kind: "thread" }]);
+    assert.equal((await o.read(id)).state, "saved");
+    assert.equal(await o.enter(""), false); assert.equal(await o.enter(undefined), false);
+  });
+  test("asks the browser to keep the storage once, after the person marks something", async () => {
+    let asked = 0; const { o } = make(fakeIdb(), store(), { persist: async () => { asked++; return false; } }); await o.enter("me");
+    await o.keep([entry("a"), entry("b")]); assert.equal(asked, 0);
+    await o.mark("a"); await o.mark("b"); assert.equal(asked, 1);
+    const r = make(fakeIdb(), store(), { persist: async () => { throw new Error("no"); } }).o; await r.enter("me"); await r.keep([entry("a")]);
+    assert.equal(await r.mark("a"), true); // refused is fine
+  });
+  test("a clock at the edge of the seven days", async () => {
+    const idb = fakeIdb(), { o } = make(idb, store(), { now: () => T0 });
+    await o.enter("me"); await o.keep([entry("a")]);
+    idb.rows.get("a").copiedAt = T0 - 7 * 864e5; assert.equal((await o.keep([entry("z")])).dropped, 0);
+    idb.rows.get("a").copiedAt = T0 - 7 * 864e5 - 1; assert.equal((await o.keep([entry("z")])).dropped, 1);
+    assert.equal(idb.rows.has("a"), false);
+  });
+  test("greyOut: what mayAct refuses is disabled with its line, and comes back", () => {
+    const mk = (act) => { const a = { dataset: { act }, disabled: false, cls: new Set(), attrs: {}, classList: { add: (c) => a.cls.add(c), remove: (c) => a.cls.delete(c) }, setAttribute: (k, v) => { a.attrs[k] = v; }, removeAttribute: (k) => { delete a.attrs[k]; } }; return a; };
+    const merge = mk("merge"), vote = mk("vote"), root = { querySelectorAll: () => [merge, vote] };
+    offlineApp.greyOut(root, true);
+    assert.equal(merge.disabled, true); assert.equal(merge.title, "Merge needs a connection."); assert.equal(vote.disabled, false);
+    offlineApp.greyOut(root, false);
+    assert.equal(merge.disabled, false); assert.equal(merge.dataset.line, undefined);
+  });
+});
+
+describe("the app's words", () => {
+  test("no innerHTML, and the bottom bar stays at five", () => {
+    for (const f of ["offline.js", "chat.js", "sprints.js", "settings.js", "app.js"]) assert.doesNotMatch(readFileSync(new URL(`../harbor-app/${f}`, import.meta.url), "utf8"), /\.innerHTML\s*=|insertAdjacentHTML/, f);
+    const html = readFileSync(new URL("../harbor-app/index.html", import.meta.url), "utf8");
+    assert.equal((html.match(/<a [^>]*data-tab=/g) ?? []).length, 5);
+    assert.match(html, /id="chat-keep"/); assert.doesNotMatch(html, /data-act="settings"/);
+  });
+});
+}
+
+// Hold to talk (runway 24): with a made-up microphone, a made-up route and a made-up button.
+import { createTalk, addWords as addTalkWords, whyNot, lineFor, SAYS, MAX_BYTES as TALK_MAX } from "../harbor-app/talk.js";
+
+function world({ reply, size = 10, media, clock = { t: 0 } } = {}) {
+  const said = [], on = {}, calls = [], stopped = [];
+  const btn = { classList: { add() {}, remove() {}, toggle() {} }, setAttribute() {}, addEventListener(t, f) { on[t] = f; }, getBoundingClientRect: () => ({ left: 100, right: 144, top: 100, bottom: 144 }), setPointerCapture() {}, set innerHTML(_) {}, disabled: false, type: "" };
+  globalThis.document = { createElement: () => btn };
+  Object.defineProperty(globalThis, "navigator", { value: { mediaDevices: { getUserMedia() {} } }, configurable: true });
+  const area = { value: "", seen: [], focus() {}, dispatchEvent(e) { this.seen.push(e.type); } };
+  class Rec { static isTypeSupported() { return true; } constructor() { this.state = "inactive"; this.mimeType = "audio/webm"; } start() { this.state = "recording"; } stop() { this.state = "inactive"; this.ondataavailable?.({ data: new Blob([new Uint8Array(size)]) }); this.onstop?.(); } }
+  const t = createTalk({ api: "https://api.test", area, say: (s) => said.push(s), env: { media: media ?? (async () => ({ getTracks: () => [{ stop: () => stopped.push(1) }] })), Recorder: Rec, now: () => clock.t,
+    fetch: async (u, i) => { calls.push({ u, i }); if (reply === "offline") throw new TypeError("Failed to fetch"); return reply ?? { ok: true, status: 200, json: async () => ({ kind: "words", text: "approve H-123" }) }; } } });
+  const down = async () => on.pointerdown({ button: 0, preventDefault() {}, pointerId: 1 }), up = () => on.pointerup({});
+  const settle = () => new Promise((r) => setTimeout(r, 5));
+  return { t, area, said, calls, stopped, on, clock, down, up, settle };
+}
+
+test("talk: hold, speak, let go: the words stand in the box after what was there, and nothing is sent", async () => {
+  const w = world(); w.area.value = "Idea:";
+  await w.down(); w.clock.t = 1000; w.up(); await w.settle();
+  assert.equal(w.area.value, "Idea: approve H-123");
+  assert.equal(w.calls.length, 1); assert.equal(w.calls[0].u, "https://api.test/api/v1/talk"); // only the talk route; no message, no approval
+  assert.equal(w.stopped.length, 1); // the microphone is let go
+});
+test("talk: a tap starts, a second tap stops", async () => {
+  const w = world();
+  await w.down(); w.clock.t = 100; w.up(); assert.equal(w.calls.length, 0); // still listening
+  w.clock.t = 2000; await w.down(); w.up(); await w.settle();
+  assert.equal(w.calls.length, 1); assert.equal(w.area.value, "approve H-123");
+});
+test("talk: sliding away while holding cancels and sends nothing", async () => {
+  const w = world();
+  await w.down(); w.on.pointermove({ clientX: 400, clientY: 400 }); w.clock.t = 1000; w.up(); await w.settle();
+  assert.equal(w.calls.length, 0); assert.equal(w.area.value === "", true); assert.equal(w.stopped.length, 1);
+});
+test("talk: permission refused, no microphone and no recorder are three lines, and typing still works", async () => {
+  const a = world({ media: async () => { throw Object.assign(new Error("x"), { name: "NotAllowedError" }); } });
+  await a.down(); assert.equal(a.said.at(-1), SAYS.refused); assert.equal(a.calls.length, 0);
+  const b = world({ media: async () => { throw Object.assign(new Error("x"), { name: "NotFoundError" }); } });
+  await b.down(); assert.equal(b.said.at(-1), SAYS.nomic);
+  assert.equal(whyNot(new Error("other")), SAYS.none);
+  assert.equal(new Set([SAYS.refused, SAYS.nomic, SAYS.none]).size, 3);
+});
+test("talk: a lost connection, silence and a refusal each have their own line; words already typed stay", async () => {
+  const off = world({ reply: "offline" }); off.area.value = "keep"; await off.down(); off.clock.t = 1000; off.up(); await off.settle();
+  assert.equal(off.said.at(-1), SAYS.offline); assert.equal(off.area.value, "keep");
+  const quiet = world({ reply: { ok: true, status: 200, json: async () => ({ kind: "silence", text: "x" }) } });
+  await quiet.down(); quiet.clock.t = 1000; quiet.up(); await quiet.settle(); assert.equal(quiet.said.at(-1), SAYS.silence); assert.equal(quiet.area.value, "");
+  const lim = world({ reply: { ok: false, status: 429, json: async () => ({ text: "limit line" }) } });
+  await lim.down(); lim.clock.t = 1000; lim.up(); await lim.settle(); assert.equal(lim.said.at(-1), "limit line");
+});
+test("talk: too big a recording is stopped here, before it is sent", async () => {
+  const w = world({ size: TALK_MAX + 1 });
+  await w.down(); w.clock.t = 1000; w.up(); await w.settle();
+  assert.equal(w.calls.length, 0); assert.equal(w.said.at(-1), SAYS.long);
+});
+test("talk: closed while the phone was still asking, the microphone is let go and nothing listens (review)", async () => {
+  let give; const w = world({ media: () => new Promise((r) => { give = r; }) }), freed = [];
+  const d = w.down(); w.t.cancel(); give({ getTracks: () => [{ stop: () => freed.push(1) }] }); await d;
+  assert.equal(w.t.recording(), false); assert.equal(freed.length, 1); w.up(); await w.settle(); assert.equal(w.calls.length, 0);
+});
+test("talk: words that come back after the conversation was left go nowhere (review)", async () => {
+  let answer; const w = world({ reply: new Promise((r) => { answer = r; }) });
+  await w.down(); w.clock.t = 1000; w.up(); await w.settle(); w.t.cancel();
+  answer({ ok: true, status: 200, json: async () => ({ kind: "words", text: "for someone else" }) }); await w.settle();
+  assert.equal(w.area.value, "");
+});
+test("talk: the sound and the words pass the gateway without being kept there (review)", () => {
+  const src = readFileSync(new URL("../src/worker.ts", import.meta.url), "utf8"), at = src.indexOf('task: "voice.talk"');
+  assert.match(src.slice(at - 120, at), /collectLog: false/);
+});
+test("talk: helpers", () => {
+  assert.equal(addTalkWords("a", "b"), "a b"); assert.equal(addTalkWords("a", " "), "a");
+  assert.equal(lineFor(401, null), SAYS.signedOut); assert.equal(lineFor(413, null), SAYS.long); assert.equal(lineFor(502, null), SAYS.failed);
 });
