@@ -589,7 +589,7 @@ export async function catchUpSimpler(out, text, plain) {
   try {
     const res = await fetch(`${CFG.api}/api/v1/catchup`, { method: "POST", credentials: "include", headers: { "content-type": "application/json", accept: "application/json" }, body: JSON.stringify({ text: text.textContent }) });
     const d = res.ok ? await res.json() : null;
-    if (typeof d?.text !== "string") text.dataset.note = "Could not make it simpler.";
+    if (typeof d?.text !== "string") plain.textContent = "Could not make it simpler. Try again.";
     else if (d.same) plain.textContent = d.text; // nothing could be made simpler: say so; the text stays once
     else { text.textContent = d.text; plain.hidden = true; }
   } catch { plain.textContent = "Could not make it simpler. Try again."; }

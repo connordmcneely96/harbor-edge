@@ -215,6 +215,13 @@ export function catchUpText(person: CatchUpPerson, events: CatchUpEvent[] | null
 
 /** What "Say it simpler" answers: the simpler text, or one line saying nothing could be made simpler (never the same text twice). */
 export function simpler(text: string): { text: string; same: boolean } {
-  const out = plainer(text);
+  // Our own answer is a list with a name before each part, so it is taken line by line: proof and undo go, and the last line says so.
+  const lines = text.split("\n"), list = lines.some((l) => /^ {3}Choice: /.test(l));
+  const short = lines.filter((l) => !list || !/^ {3}(?:Evidence|Undo): /.test(l)).map((l) => {
+    const m = /^( {3}(?:Risk|Choice): )(.*)$/.exec(l);
+    return m ? m[1] + plainer(m[2]!) : plainer(l);
+  });
+  if (list) short.push("", "Left out: the proof, and how to undo each one. Tap Catch me up again to see them.");
+  const out = short.join("\n");
   return out === text ? { text: "I could not make this any simpler.", same: true } : { text: out, same: false };
 }

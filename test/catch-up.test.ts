@@ -240,3 +240,12 @@ describe("catch-up, part 2: one list, two surfaces", () => {
     assert.equal(catchUpCommand("@LLD Agent catch me up and deploy", "LLD Agent"), false);
   });
 });
+
+test("say it simpler works on a real answer, and says what it left out (review)", () => {
+  const full = "Last 24 hours: 1 merge.\n\nWaiting for you (1 of 1):\n1. Pull request #42 waits\n   Evidence: checks: green; 12 tests\n   Risk: low; new files only\n   Choice: it merges; a deploy is still needed\n   Undo: revert it";
+  const r = simpler(full);
+  assert.equal(r.same, false);
+  assert.match(r.text, /Risk: low\. New files only/); assert.match(r.text, /Choice: it merges\. A deploy is still needed/);
+  assert.doesNotMatch(r.text, /Evidence:|Undo:/); assert.match(r.text, /Left out: the proof, and how to undo/);
+  assert.equal(simpler("Nothing changed.").same, true);
+});
