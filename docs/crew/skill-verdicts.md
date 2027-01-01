@@ -21,7 +21,7 @@ How: `scripts/skills-gate.mjs` over each folder, then the main file and the line
 
 **SkillBlock.** Words only, no key, no account (`SKILL.md:9`). The gate refuses line 9 because it holds "without asking the user". The sentence says the reviewer shouldn't make the user write a prompt. That is harmless. The gate was not loosened for it. Use its method: follow each ad from trigger to instruction to what the reader sees, and keep credits that are tied to real use.
 
-**Prompting Master Brain.** Take the written guides only (`SKILL.md:39`, "Deliverables"). Leave out the scripts, the small server (`scripts/brain_mcp_server.py`) and `install.sh`, which deletes and rewrites a folder in the home directory (`install.sh:67`). It covers Claude, Gemini and Codex. **Grok is not in it.** Its guides are summaries, so check each line against the maker's page.
+**Prompting Master Brain.** Take the written guides only (`SKILL.md:32`, "Deliverables"). Leave out the scripts, the small server (`scripts/brain_mcp_server.py`) and `install.sh`, which deletes and rewrites a folder in the home directory (`install.sh:67`). It covers Claude, Gemini and Codex. **Grok is not in it.** Its guides are summaries, so check each line against the maker's page.
 
 **Icon Design.** One Python tool with no outside packages, no network and no other program started (`scripts/icon_tool.py:3-13`). It writes one file, where you say, and never over an existing one (`:641`). The delete commands the gate found are in its own tests. First in line to bring in, for Harbor's icons (279).
 
@@ -40,7 +40,7 @@ How: `scripts/skills-gate.mjs` over each folder, then the main file and the line
 **Code2Image Master.** 2,176 files and about 130 MB, most of it examples and fonts. Too much to read in one sitting and too big for this repo. Uncertain. If 279 needs it, use it outside the repo and read its setup scripts first.
 
 ## What the gate taught us
-- It refused one good skill over a harmless sentence, and called seven "a person must read", mostly for being scripts. It sorts; it can't decide.
+- It refused one good skill over a harmless sentence, and called eight "a person must read", mostly for being scripts. It sorts; it can't decide.
 - It scans the `.git` folder when it is given a whole clone, which adds findings that mean nothing. Point it at the skill's own folder.
 
 ## Next, part 2
