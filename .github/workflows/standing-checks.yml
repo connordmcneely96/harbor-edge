@@ -1,0 +1,58 @@
+# Two routines (runway 81, 78, 208; scripts/standing-page.mjs). Each keeps one GitHub issue and starts no build.
+#   Every night: open every screen with made-up data and write down one fault that shows twice.
+#   Mondays: what changed this week, docs that went stale, rules for agents that need a look.
+# 8 runs a week. Why a clock and not an event: both look back over a stretch of time, and nothing announces a stale page.
+name: Standing checks
+
+on:
+  schedule:
+    - cron: '41 8 * * *'
+    - cron: '11 12 * * 1'
+  workflow_dispatch:
+    inputs:
+      what: { description: Which one, type: choice, options: [night, week], default: night }
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: standing-checks-${{ github.event.schedule || inputs.what }}
+  cancel-in-progress: false
+
+jobs:
+  night:
+    if: github.event.schedule == '41 8 * * *' || inputs.what == 'night'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: npm install --no-save playwright-core@1.63.0
+      - name: Look at every screen
+        run: |
+          mkdir -p "$RUNNER_TEMP/night"
+          node --import ./test/hooks.mjs scripts/night-check.mjs --out "$RUNNER_TEMP/night/night.md" && code=0 || code=$?
+          echo "NIGHT_CODE=$code" >> "$GITHUB_ENV"
+          if [ -f "$RUNNER_TEMP/night/night.md" ]; then cat "$RUNNER_TEMP/night/night.md" >> "$GITHUB_STEP_SUMMARY"; fi
+      - uses: actions/upload-artifact@v4
+        with: { name: night, path: '${{ runner.temp }}/night', retention-days: 14, if-no-files-found: ignore }
+      - run: node scripts/standing-page.mjs night --code "$NIGHT_CODE" --report "$RUNNER_TEMP/night/night.md"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  week:
+    if: github.event.schedule == '11 12 * * 1' || inputs.what == 'week'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0, persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: node scripts/standing-page.mjs week
+        env:
+          GH_TOKEN: ${{ github.token }}
