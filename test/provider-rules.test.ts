@@ -280,3 +280,8 @@ describe("no silent move to a paid key; the pay command", () => {
     assert.equal(payIntent(""), null);
   });
 });
+
+test("talk that begins with pay is not a question about an agent", () => {
+  for (const t of ["pay attention to this", "pay attention", "pay the invoice for the new hosting", "payment", "please pay"]) assert.equal(payIntent(t), null, t);
+  assert.deepEqual(payIntent("pay Chief of Staff?"), { agent: "Chief of Staff" });
+});

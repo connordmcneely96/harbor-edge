@@ -4472,8 +4472,9 @@ export function paymentChangeRefusal(from: unknown, to: unknown, by: "person" | 
 
 /** "pay <agent>" from an @LLD Agent message (the @ name already removed). Null when it is not that command. */
 export function payIntent(text: string): { agent: string } | null {
-  const m = /^pay\s+(.{1,80})$/i.exec(String(text ?? "").trim().replace(/[?.!]+$/, ""));
-  return m ? { agent: m[1]!.trim() } : null;
+  // Three words at most: "pay attention to the invoice" is talk, not a question about an agent.
+  const m = /^pay\s+(?!attention\b)(\S+(?:\s+\S+){0,2})$/i.exec(String(text ?? "").trim().replace(/[?.!]+$/, ""));
+  return m && m[1]!.length <= 80 ? { agent: m[1]! } : null;
 }
 HARBOR_EOF
 
