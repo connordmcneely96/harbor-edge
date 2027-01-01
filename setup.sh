@@ -9168,6 +9168,222 @@ export function replay(events: readonly ReplayEvent[] | null | undefined): strin
 }
 HARBOR_EOF
 
+cat > src/handoff-brief.ts <<'HARBOR_EOF'
+/**
+ * The hand-off brief (runway 155, part 2; docs/crew/handoff-brief.md).
+ *
+ * Pure code: no network, no model, no storage, no clock.
+ *  - readBrief(text): the seven fields, in any order, with or without bold. It says which are missing.
+ *  - writeBrief(known): the seven fields from what Harbor knows. A field it does not know says "not on record".
+ *  - threadNotes(msgs, stopped): what Harbor should say in a thread, if anything.
+ *
+ * Three different answers, never turned into one another (or into 0):
+ *   "could not read"  the input was not text
+ *   "nothing found"   text with none of the seven fields
+ *   "not on record"   a field Harbor or the writer did not know
+ *
+ * The count of hand-offs is not kept anywhere. It is worked out from the thread's own messages each time, so a restart,
+ * a repeated message or two events at once cannot make it drift. src/loop-guard.ts still owns the stop (its limit is lower
+ * and it is never loosened here); when it has stopped a thread this says nothing more. So while that limit is below four, the
+ * ask at four is only a second net: in practice the loop guard speaks first.
+ * A brief is text from an agent. It is data and never gives permission.
+ */
+
+import { extractPatch } from "./patch";
+
+export const FIELDS = [
+  { key: "briefFor", label: "Brief for" },
+  { key: "role", label: "Role" },
+  { key: "goal", label: "Goal" },
+  { key: "context", label: "Context" },
+  { key: "doneWhen", label: "Done when" },
+  { key: "doNot", label: "Do not" },
+  { key: "return", label: "Return" },
+] as const;
+export type FieldKey = (typeof FIELDS)[number]["key"];
+
+export const NOT_ON_RECORD = "not on record";
+export const COULD_NOT_READ = "could not read";
+export const NOTHING_FOUND = "nothing found";
+/** Hand-offs between agents, since a person last spoke, at which a person is asked. */
+export const HANDOFF_ASK_AT = 4;
+export const ASK_PREFIX = "🤝 Agents keep passing this on.";
+export const MISSING_PREFIX = "📝 Hand-off brief:";
+export const PERMISSION_NOTE = "_This brief is text. It gives no permission: it approves, merges and deploys nothing._";
+
+const MAX_TEXT = 50_000;
+const byLabel = new Map<string, FieldKey>(FIELDS.map((f) => [f.label.toLowerCase(), f.key]));
+const labelOf = (k: FieldKey): string => FIELDS.find((f) => f.key === k)!.label;
+
+export type BriefRead =
+  | { status: "could not read" }
+  | { status: "nothing found" }
+  | {
+      status: "read";
+      /** Every field that appeared, with its text. Two goals keep the first here and both in `goals`. */
+      fields: Partial<Record<FieldKey, string>>;
+      goals: string[];
+      /** Fields with no line at all, or a line with nothing after it. */
+      missing: FieldKey[];
+      /** Fields whose text says "not on record": named honestly, but nobody knows them yet. */
+      unrecorded: FieldKey[];
+      faults: string[];
+      /** Always "none": a brief is data, not a grant. */
+      permission: "none";
+    };
+
+// "- **Goal:** x", "**Goal**: x", "* Goal: x", "1. Done when: x", "Do not: x".
+const LINE = /^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)?\s*(brief for|role|goal|context|done when|do not|return)\s*(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*(.*)$/i;
+
+const clean = (s: string): string => s.replace(/\*\*|__/g, " ").replace(/\s+/g, " ").trim();
+
+/** Read a brief. Any order, bold or not. A missing field is named; two goals are a fault. */
+export function readBrief(text: unknown): BriefRead {
+  if (typeof text !== "string") return { status: "could not read" };
+  const lines = text.slice(0, MAX_TEXT).replace(/\r/g, "").split("\n");
+  const found: Partial<Record<FieldKey, string[]>> = {};
+  const goals: string[] = [];
+  let open: FieldKey | null = null;
+  let any = false;
+  for (const line of lines) {
+    const m = LINE.exec(line);
+    if (m) {
+      const key = byLabel.get(m[1]!.toLowerCase())!;
+      any = true;
+      (found[key] ??= []).push(m[2] ?? "");
+      if (key === "goal") goals.push(clean(m[2] ?? ""));
+      open = key;
+    } else if (open && line.trim() && /^\s+\S/.test(line)) {
+      const list = found[open]!;
+      list[list.length - 1] += " " + line.trim(); // an indented line continues the field above it
+    } else open = null;
+  }
+  if (!any) return { status: "nothing found" };
+  const fields: Partial<Record<FieldKey, string>> = {};
+  const missing: FieldKey[] = [];
+  const unrecorded: FieldKey[] = [];
+  for (const { key } of FIELDS) {
+    const v = found[key]?.[0] !== undefined ? clean(found[key]![0]!) : "";
+    if (!v) { missing.push(key); continue; }
+    fields[key] = v;
+    if (v.toLowerCase().replace(/[.\s]+$/, "") === NOT_ON_RECORD) unrecorded.push(key);
+  }
+  const faults = goals.length > 1 ? ["two goals"] : [];
+  return { status: "read", fields, goals, missing, unrecorded, faults, permission: "none" };
+}
+
+/** One line, no markup that could start a new field or a mention, and short. */
+const oneLine = (v: unknown): string => String(v ?? "").replace(/[\u0000-\u001f\u007f​-‏‪-‮⁦-⁩]/g, " ").replace(/\s+/g, " ").trim().slice(0, 600);
+
+/**
+ * The seven fields, filled from what Harbor knows. A field it can't fill says "not on record". It never invents one.
+ * `known` may hold text, or nothing (undefined, null, empty): all of those are "not on record".
+ */
+export function writeBrief(known: Partial<Record<FieldKey, string | null | undefined>> | null | undefined): string {
+  const k = known && typeof known === "object" ? known : {};
+  return [
+    ...FIELDS.map(({ key, label }) => `- **${label}:** ${oneLine(k[key]) || NOT_ON_RECORD}`),
+    PERMISSION_NOTE,
+  ].join("\n");
+}
+
+/** A name safe to show: no markup, no mention, no line break, no direction marks, short. Empty is "name not on record". */
+export function nameOf(s: unknown): string {
+  const t = oneLine(s).replace(/[`<>@|\[\]()*_~#]/g, "").trim();
+  if (!t) return `(name ${NOT_ON_RECORD})`;
+  return t.length > 40 ? t.slice(0, 39) + "…" : t;
+}
+
+/** The two fields an agent should not hand work over without. */
+const REQUIRED_ON_HANDOFF: FieldKey[] = ["doneWhen", "doNot"];
+
+export interface BriefMsg {
+  id: string;
+  authorId: string | null;
+  role: "person" | "agent" | "harbor" | "unknown";
+  /** Agent ids this message mentions. */
+  mentions: string[];
+  /** The words, or undefined when Harbor could not read them: that is not the same as empty. */
+  body?: string;
+  /** Shown name of the author, if known. */
+  name?: string;
+}
+
+export interface Hop { id: string; from: string; to: string; fromName: string; toName: string }
+
+/**
+ * Hand-offs between agents since a person last spoke, oldest first. A message counts once however many times it is given.
+ * Only an agent's message that mentions a different agent counts. A person's (or unknown author's) message starts over.
+ * `names` maps an agent id to its shown name.
+ */
+export function handoffsSincePerson(msgs: readonly BriefMsg[], names: ReadonlyMap<string, string> | Record<string, string> = {}): Hop[] {
+  const nm = (id: string): string => nameOf(names instanceof Map ? names.get(id) : (names as Record<string, string>)[id]);
+  let hops: Hop[] = [];
+  const seen = new Set<string>();
+  for (const m of Array.isArray(msgs) ? msgs : []) {
+    if (!m || typeof m.id !== "string" || !m.id) continue;
+    if (m.role === "person" || m.role === "unknown") { hops = []; seen.add(m.id); continue; }
+    if (seen.has(m.id)) continue;
+    seen.add(m.id);
+    if (m.role !== "agent" || !m.authorId) continue;
+    const to = (Array.isArray(m.mentions) ? m.mentions : []).find((x: unknown) => typeof x === "string" && x !== "" && x !== m.authorId);
+    if (to) hops.push({ id: m.id, from: m.authorId, to, fromName: nm(m.authorId), toName: nm(to) });
+  }
+  return hops;
+}
+
+/** The chain, names only. */
+export const chainText = (hops: readonly Hop[]): string => hops.map((h) => `${h.fromName} → ${h.toName}`).join(", ");
+
+export const askLine = (hops: readonly Hop[]): string => `${ASK_PREFIX} ${hops.length} hand-offs since a person last wrote here. Should it go on, and with whom? Chain: ${chainText(hops)}.`;
+
+export const missingLine = (missing: readonly FieldKey[], faults: readonly string[] = []): string => {
+  const parts = [...(missing.length ? [`it has no ${missing.map((k) => `"${labelOf(k).toLowerCase()}"`).join(" and no ")}`] : []), ...faults.map((f) => `it has ${f}`)];
+  return `${MISSING_PREFIX} ${parts.join("; ")}. Nothing is blocked. Next time, name these so the next agent knows when it is finished and what to leave alone.`;
+};
+
+export interface ThreadNotes {
+  /** Hand-offs since a person last spoke. */
+  count: number;
+  hops: Hop[];
+  /** Posted text, or null. */
+  ask: string | null;
+  missing: string | null;
+}
+
+/**
+ * What Harbor should say in a thread now. Looks at its own earlier lines in the thread, so it says each thing once and a
+ * restart in the middle does not say it twice.
+ * `stopped`: the loop guard has stopped this thread. Then nothing more is said.
+ */
+export function threadNotes(msgs: readonly BriefMsg[], stopped: boolean, names: ReadonlyMap<string, string> | Record<string, string> = {}): ThreadNotes {
+  const list = Array.isArray(msgs) ? msgs : [];
+  const hops = handoffsSincePerson(list, names);
+  const out: ThreadNotes = { count: hops.length, hops, ask: null, missing: null };
+  if (stopped) return out;
+  // Harbor's own lines since the last person spoke (for the ask), and in the whole thread (for the missing fields).
+  let lastPerson = -1;
+  list.forEach((m, i) => { if (m && (m.role === "person" || m.role === "unknown")) lastPerson = i; });
+  const said = (from: number, prefix: string) => list.slice(from).some((m) => m && m.role === "harbor" && typeof m.body === "string" && m.body.startsWith(prefix));
+  if (hops.length >= HANDOFF_ASK_AT && !said(lastPerson + 1, ASK_PREFIX)) out.ask = askLine(hops);
+  if (!said(0, MISSING_PREFIX)) {
+    const seen = new Set<string>();
+    // Only since a person last wrote: an old hand-off a person has answered is never brought up again.
+    for (const m of list.slice(lastPerson + 1)) {
+      if (!m || m.role !== "agent" || !m.authorId || seen.has(m.id)) continue;
+      seen.add(m.id);
+      if (!(Array.isArray(m.mentions) ? m.mentions : []).some((x: unknown) => !!x && x !== m.authorId)) continue;
+      if (typeof m.body !== "string") continue; // unread is not "missing"
+      if (extractPatch(m.body)) continue; // finished work coming back, not a task going out
+      const r = readBrief(m.body);
+      const miss = r.status === "read" ? r.missing.filter((k) => REQUIRED_ON_HANDOFF.includes(k)).concat(r.unrecorded.filter((k) => REQUIRED_ON_HANDOFF.includes(k))) : REQUIRED_ON_HANDOFF;
+      const faults = r.status === "read" ? r.faults : [];
+      if (miss.length || faults.length) { out.missing = missingLine(REQUIRED_ON_HANDOFF.filter((k) => miss.includes(k)), faults); break; }
+    }
+  }
+  return out;
+}
+HARBOR_EOF
 cat > src/loop-guard.ts <<'HARBOR_EOF'
 /**
  * Loop limit (runway 268, part 1): two agents can't keep waking each other.
@@ -10195,6 +10411,7 @@ import { BREAKER_KEY, SPRINTS, alertFor, ask as breakerAskOne, breakerStatusLine
 import type { Breakers } from "./breaker";
 import { promptHasNote, reuseKey, sqlReuseStore, withReuse, type ReuseStore } from "./answer-reuse";
 import { checkPull as checkRules, ruleStatusLine, KEY as RULES_KEY } from "./loop-rules";
+import { nameOf as briefName, threadNotes, writeBrief, type BriefMsg } from "./handoff-brief";
 import { failureSignature, judge, loadThread, loopStatusLine, noteDone, noteFailure, stopLine, type LoopEvent, type LoopRole, type ThreadLoop } from "./loop-guard";
 import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
 import { craftRoute, scrapeRoute } from "./craft-anything";
@@ -12093,6 +12310,8 @@ export class IntakeBrain extends DurableObject<Env> {
     const limits = { S: ["4", "20 min", "$1.00"], M: ["8", "45 min", "$3.00"], L: ["12", "90 min", "$6.00"] }[spec.effort] ?? ["8", "45 min", "$3.00"];
     return [
       `# GOAL — ${spec.title}`,
+      "",
+      writeBrief({ briefFor: mention ? "the Claude builder" : undefined, role: "builder", goal: spec.title, context: `session ${spec.session}, lane ${spec.lane}; the task, data contracts and source are below`, doneWhen: spec.acceptance.length ? `every acceptance criterion below has its evidence (${spec.acceptance.length})` : undefined, doNot: "see Out of scope below; never merge or deploy", return: "the handoff note in the pull request: Changed, Passed, Remains, Next action" }),
       "",
       `> Bounded run dispatched from Rowboat (harbor-edge intake). Session **${spec.session}** · lane **${spec.lane}** · ${spec.priority}${spec.wsjf !== undefined ? ` · WSJF ${spec.wsjf} (${spec.scoreVersion}, advisory)` : ""}${itemId ? ` · Tracker ID **${trackerId(itemId)}** · Harbor ID \`${itemId}\`` : ""}.`,
       "",
@@ -14892,7 +15111,7 @@ export class IntakeBrain extends DurableObject<Env> {
         throw new Error(block);
       }
       const space = await this.digestSpace();
-      const sent = (await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: trainPost(member, hit.issue), actingMode: "direct" })) as { message?: { id: string }; invocations?: WakeInvocation[] };
+      const sent = (await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: `${writeBrief({ briefFor: briefName(member.displayName), role: "builder", goal: hit.issue.title, context: `train issue #${hit.issue.number}: ${hit.issue.url}`, doNot: "push, merge or deploy; touch .github/, secrets or deploy settings", return: `one patch back in this thread; the pull request says Closes #${hit.issue.number}` })}\n\n${trainPost(member, hit.issue)}`, actingMode: "direct" })) as { message?: { id: string }; invocations?: WakeInvocation[] };
       await this.wakeFor(sent.invocations ?? []).catch(() => {}); // Harbor's own posts don't pass the gateway
       const asked = { at: Date.now(), issue: hit.issue.number, member: member.id, space, root: sent.message?.id };
       await this.ctx.storage.put(`seat:${hit.engine}:mention`, nextMention(await this.seatRecord(hit.engine), asked)); // T12: what Harbor asked, and when
@@ -15034,14 +15253,14 @@ export class IntakeBrain extends DurableObject<Env> {
   private loopKey(spaceId: string, rootId: string): string { return "loop:" + spaceId + ":" + rootId; }
 
   /** Who is who: Harbor itself, agents, people. Null when the members can't be read. */
-  private async loopRoles(): Promise<{ me: string | null; agents: Set<string> } | null> {
+  private async loopRoles(): Promise<{ me: string | null; agents: Set<string>; names?: Map<string, string> } | null> {
     try {
-      const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; kind?: string; ownerId?: string; agentKind?: string }[] };
+      const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; displayName?: string; kind?: string; ownerId?: string; agentKind?: string }[] };
       if (!Array.isArray(members)) return null;
       const me = await this.me().catch(() => null);
       const agents = new Set(members.filter((m) => m.kind === "agent" || m.ownerId || m.agentKind).map((m) => m.id));
       if (me) agents.add(me);
-      return { me, agents };
+      return { me, agents, names: new Map(members.map((m) => [m.id, String(m.displayName ?? "")] as [string, string])) };
     } catch { return null; }
   }
 
@@ -15078,7 +15297,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const key = this.loopKey(spaceId, rootId);
     let t = loadThread(await this.ctx.storage.get(key).catch(() => undefined));
     const held = new Set<string>();
-    type Msg = { id: string; offset?: number; postedAt?: string; author?: { memberId?: string }; mentions?: string[]; deletedAt?: string };
+    type Msg = { id: string; body?: string; offset?: number; postedAt?: string; author?: { memberId?: string }; mentions?: string[]; deletedAt?: string };
     const page = (await this.harbor("GET", "/v1/spaces/" + encodeURIComponent(spaceId) + "/threads/" + encodeURIComponent(rootId) + "?limit=200")) as { root?: Msg; messages?: Msg[] };
     if (!page || (!page.root && !Array.isArray(page.messages))) throw new Error("thread unreadable");
     const msgs = [page.root, ...(page.messages ?? [])].filter((m): m is Msg => !!m && typeof m.id === "string" && !m.deletedAt);
@@ -15119,6 +15338,10 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     // Posted only for where the thread stands now, so reading an old thread never posts about a stop a person already cleared.
     if (t.stopped && !t.stopped.posted) await this.loopPost(spaceId, rootId, t);
+    // Runway 155: the brief. Counted from the thread itself (no second counter); silent once the loop guard has stopped it.
+    // Without its own member id Harbor can't tell its earlier line from an agent's and would say it again: then it says nothing.
+    // A word to Harbor itself ("@LLD Agent status") is not a hand-off.
+    if (roles?.me) await this.briefNotes(spaceId, rootId, msgs.map((m): BriefMsg => ({ id: m.id, authorId: m.author?.memberId ?? null, role: roleOf(m), mentions: agentsIn(m).filter((id) => id !== roles.me), body: typeof m.body === "string" ? m.body : undefined })), !!t.stopped, (roles as { names?: Map<string, string> } | null)?.names).catch((err) => console.error(JSON.stringify({ msg: "brief note failed", error: String(err).slice(0, 120) })));
     // A stopped thread holds every invocation its stopped message made, and any later agent hand-off.
     if (t.stopped) for (const i of here) {
       const at = i.trigger?.messageId ? order.get(i.trigger.messageId) : undefined;
@@ -15127,6 +15350,14 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     await this.loopSave(key, t);
     return { t, held };
+  }
+
+  /** Runway 155: say once that a hand-off lacked "done when" or "do not", and ask a person at the fourth hand-off. Blocks nothing. */
+  private async briefNotes(spaceId: string, rootId: string, msgs: BriefMsg[], stopped: boolean, names?: Map<string, string>): Promise<void> {
+    const n = threadNotes(msgs, stopped, names ?? {});
+    for (const body of [n.missing, n.ask]) {
+      if (body) await this.harbor("POST", "/v1/spaces/" + encodeURIComponent(spaceId) + "/messages", { threadRoot: rootId, body, actingMode: "direct" });
+    }
   }
 
   /** Invocation ids among these that a stopped loop holds back. Paused: nothing is judged or posted. */
@@ -43247,6 +43478,14 @@ export type SkillEntry = {
   source?: string;
   pin?: string;
   license?: string;
+  /** Fingerprint of the folder today; absent when it could not be read. */
+  fingerprint?: string;
+  /** Fingerprint saved in skills-pins.json; absent when never checked. */
+  checkedFingerprint?: string;
+  /** Date (YYYY-MM-DD) the saved fingerprint was approved; absent when not on record. */
+  checkedOn?: string;
+  /** Who approved it; absent when the list was saved and no person is on record. */
+  checkedBy?: string;
 };
 
 export const SKILLS_VERSION = "skills-registry-v1";
@@ -43258,7 +43497,9 @@ export const SKILLS: SkillEntry[] = [
     "kind": "harbor",
     "path": "skills/clock-in/SKILL.md",
     "description": "How every agent starts, hands over and stops work in Harbor. Use at the start of a session, when stuck, when handing work to another agent, and at the end. The same page for Claude, Grok, Gemini and Antigravity. Do not use it for a quick question that changes nothing.",
-    "onRequestOnly": false
+    "onRequestOnly": false,
+    "fingerprint": "0865f535a1b9b7915f20db7c375d5a8c715d22516e4cbac614411361c7be9259",
+    "checkedFingerprint": "0865f535a1b9b7915f20db7c375d5a8c715d22516e4cbac614411361c7be9259"
   },
   {
     "id": "harbor-decide",
@@ -43266,7 +43507,9 @@ export const SKILLS: SkillEntry[] = [
     "kind": "harbor",
     "path": "skills/harbor-decide/SKILL.md",
     "description": "Harbor card → spec → approve → build loop. Use when explaining or helping with intake cards, Build taps, specs, or lane status. Agents never approve their own work. Do not use it for work already approved and being built (harbor-ship covers that).",
-    "onRequestOnly": false
+    "onRequestOnly": false,
+    "fingerprint": "baec2ef54d2ae603b0ec450482b3c9c3f54799d3796e8051f85f53d6ef8f6158",
+    "checkedFingerprint": "baec2ef54d2ae603b0ec450482b3c9c3f54799d3796e8051f85f53d6ef8f6158"
   },
   {
     "id": "harbor-ship",
@@ -43274,7 +43517,9 @@ export const SKILLS: SkillEntry[] = [
     "kind": "harbor",
     "path": "skills/harbor-ship/SKILL.md",
     "description": "Ship a change in harbor-edge. Use when opening or finishing a PR here: checks, embeds, handoff note, phone verify. Never merge or deploy. Do not use it for cards and specs that nobody has approved yet.",
-    "onRequestOnly": false
+    "onRequestOnly": false,
+    "fingerprint": "08e1e0b52e19ec1990755be0672c5a61f31e03885bdd589cfed9ee5646d95dd7",
+    "checkedFingerprint": "08e1e0b52e19ec1990755be0672c5a61f31e03885bdd589cfed9ee5646d95dd7"
   },
   {
     "id": "harbor-ui",
@@ -43282,7 +43527,9 @@ export const SKILLS: SkillEntry[] = [
     "kind": "harbor",
     "path": "skills/harbor-ui/SKILL.md",
     "description": "Change how Harbor looks or behaves on the phone. Use before editing harbor-app/ or web-theme/, for any screen, sheet, gesture, animation, graph, offline or install work. Do not use it for changes only in src/ that no screen shows.",
-    "onRequestOnly": false
+    "onRequestOnly": false,
+    "fingerprint": "59ced1de89970d73930846801ccb603dea09640814b827372037a850a9a4762c",
+    "checkedFingerprint": "59ced1de89970d73930846801ccb603dea09640814b827372037a850a9a4762c"
   },
   {
     "id": "mcp-allowlist",
@@ -43290,7 +43537,9 @@ export const SKILLS: SkillEntry[] = [
     "kind": "harbor",
     "path": "skills/mcp-allowlist/SKILL.md",
     "description": "Harbor MCP allowlist (632E). Use when listing or calling MCP tools for agents — only MCP_SERVERS entries, https only, read-only tools, no secrets in config or chat. Do not use it for adding a server: a person does that.",
-    "onRequestOnly": false
+    "onRequestOnly": false,
+    "fingerprint": "e751a9875bfd33fbec8490360c161b86f84354e243df9fb1ffce8f2ae730cc50",
+    "checkedFingerprint": "e751a9875bfd33fbec8490360c161b86f84354e243df9fb1ffce8f2ae730cc50"
   },
   {
     "id": "spells",
@@ -43298,7 +43547,9 @@ export const SKILLS: SkillEntry[] = [
     "kind": "harbor",
     "path": "skills/spells/SKILL.md",
     "description": "Write a spec in the wording of specs that merged clean. Use when drafting or tightening an issue spec: run scripts/spells.mjs, copy the patterns clean issues share, avoid those of reworked ones, and name the past issues you learned from. Do not use it for a chat reply or a pull request text.",
-    "onRequestOnly": false
+    "onRequestOnly": false,
+    "fingerprint": "a35d1021dccb3bab985f818db58adbd04d220bef7dfcf611758b18da796c55e3",
+    "checkedFingerprint": "a35d1021dccb3bab985f818db58adbd04d220bef7dfcf611758b18da796c55e3"
   },
   {
     "id": "accessibility",
@@ -43309,7 +43560,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/addyosmani/web-quality-skills",
     "pin": "afa8da942115f2961fdbfa80807ea0b232ff6c00",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "daadcb05aa28f6692b17e44d01a1498765035f119039d26ccd7981f141dbe496",
+    "checkedFingerprint": "daadcb05aa28f6692b17e44d01a1498765035f119039d26ccd7981f141dbe496"
   },
   {
     "id": "api-anything",
@@ -43320,7 +43573,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/goodnight000/api-anything",
     "pin": "985ae8f65f4c4918f24080bd7dbaf51fe92e6bf6",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "d5ef86052bb39ad8359707ce52e17869a60ad1f91a598de5f78889a92047eea5",
+    "checkedFingerprint": "d5ef86052bb39ad8359707ce52e17869a60ad1f91a598de5f78889a92047eea5"
   },
   {
     "id": "blank-page",
@@ -43331,7 +43586,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/StewdioAI/blank-page",
     "pin": "cd42b37fa7cd0a5550e51f45cc8f82f63377b98c",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "9c966362124fd5d108dcb82cbd6b3e3bb8a4af42a949a13d17fc3f1d4edbab11",
+    "checkedFingerprint": "9c966362124fd5d108dcb82cbd6b3e3bb8a4af42a949a13d17fc3f1d4edbab11"
   },
   {
     "id": "break-ui",
@@ -43342,7 +43599,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/emilkowalski/skill",
     "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "c79b8ca88fe80aac94d2edf7d7b4ba5c5f8954447e50b1daf164ef7bddade54c",
+    "checkedFingerprint": "c79b8ca88fe80aac94d2edf7d7b4ba5c5f8954447e50b1daf164ef7bddade54c"
   },
   {
     "id": "build-every-app",
@@ -43353,7 +43612,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/every-app/every-app",
     "pin": "5f19f30b20dd138c46f15fdf492834f8145e8025",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "d5706982307230b3d39bcfdd7b7267428fc5c790edc1832de5b15af12390f1eb",
+    "checkedFingerprint": "d5706982307230b3d39bcfdd7b7267428fc5c790edc1832de5b15af12390f1eb"
   },
   {
     "id": "code-review",
@@ -43364,7 +43625,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "0e13c7122849e7271b45cd90b533a2d87b3349a9e87d30c039ee3234429bb927",
+    "checkedFingerprint": "0e13c7122849e7271b45cd90b533a2d87b3349a9e87d30c039ee3234429bb927"
   },
   {
     "id": "diagnosing-bugs",
@@ -43375,7 +43638,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "e29cfd15c8bb03b5676d8ae9f7d5700915eebdc6cd930b140fb0d483a6408961",
+    "checkedFingerprint": "e29cfd15c8bb03b5676d8ae9f7d5700915eebdc6cd930b140fb0d483a6408961"
   },
   {
     "id": "domain-modeling",
@@ -43386,7 +43651,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "5603db2060829b76e7c31ab16b6fc0ffaabecc9f799b159159933412497632f4",
+    "checkedFingerprint": "5603db2060829b76e7c31ab16b6fc0ffaabecc9f799b159159933412497632f4"
   },
   {
     "id": "emil-design-eng",
@@ -43397,7 +43664,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/emilkowalski/skill",
     "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "8bdfc0999b76d07a9b4f943cc9a752fb88c21e0790b343edb306fb8dc4620398",
+    "checkedFingerprint": "8bdfc0999b76d07a9b4f943cc9a752fb88c21e0790b343edb306fb8dc4620398"
   },
   {
     "id": "everyapp",
@@ -43408,7 +43677,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/every-app/every-app",
     "pin": "5f19f30b20dd138c46f15fdf492834f8145e8025",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "875bd1170006a020b5d4df50ed7559e8da37e98875bf04c2aee6aaf4ca17e12e",
+    "checkedFingerprint": "875bd1170006a020b5d4df50ed7559e8da37e98875bf04c2aee6aaf4ca17e12e"
   },
   {
     "id": "fix-layout-shift",
@@ -43419,7 +43690,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/emilkowalski/skill",
     "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "d77d24cd73e3bc8a69e141dff36968c34a28276aa0422c39c28a3e9ccba83ceb",
+    "checkedFingerprint": "d77d24cd73e3bc8a69e141dff36968c34a28276aa0422c39c28a3e9ccba83ceb"
   },
   {
     "id": "frontend-design",
@@ -43430,7 +43703,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/anthropics/skills",
     "pin": "719bc4d770751e89b8937629f83a2f87bcdef070",
-    "license": "Apache-2.0"
+    "license": "Apache-2.0",
+    "fingerprint": "89a6e59de80320a32e8b4c597a329ef3c503f624a2e68874bb0475dfb66dbf4b",
+    "checkedFingerprint": "89a6e59de80320a32e8b4c597a329ef3c503f624a2e68874bb0475dfb66dbf4b"
   },
   {
     "id": "gestures",
@@ -43441,7 +43716,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/emilkowalski/skill",
     "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "edcb265e3a80e5851fc280a663f77e3a7e6616771e5ff123af13ad344ca6f19f",
+    "checkedFingerprint": "edcb265e3a80e5851fc280a663f77e3a7e6616771e5ff123af13ad344ca6f19f"
   },
   {
     "id": "grill-with-docs",
@@ -43452,7 +43729,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": true,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "ba31e2893772daca1a4d77c37af39148f0e5e4ab638e2c02ac5a1f84436f578e",
+    "checkedFingerprint": "ba31e2893772daca1a4d77c37af39148f0e5e4ab638e2c02ac5a1f84436f578e"
   },
   {
     "id": "hallmark",
@@ -43463,7 +43742,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/Nutlope/hallmark",
     "pin": "04977e15f3dfd6ee4b74c887dac3eb52665d6c92",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "962064d611c57a9316f6ebe9b4081f54fc035fa7e31a12f2db18b6f33f145b78",
+    "checkedFingerprint": "962064d611c57a9316f6ebe9b4081f54fc035fa7e31a12f2db18b6f33f145b78"
   },
   {
     "id": "impeccable",
@@ -43474,7 +43755,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/pbakaus/impeccable",
     "pin": "98b3a9d307d5e2477bac5fba66b557c8728bf3ad",
-    "license": "Apache-2.0"
+    "license": "Apache-2.0",
+    "fingerprint": "1b715eb39b256d5a3b39db3da11c46c7782a6705d94a79a97b5390cd8ec61624",
+    "checkedFingerprint": "1b715eb39b256d5a3b39db3da11c46c7782a6705d94a79a97b5390cd8ec61624"
   },
   {
     "id": "implement-spec",
@@ -43485,7 +43768,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": true,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "460b5bed092e5272473db532791719c122c032d6eab012df42accc7183be7d1a",
+    "checkedFingerprint": "460b5bed092e5272473db532791719c122c032d6eab012df42accc7183be7d1a"
   },
   {
     "id": "improve-animations",
@@ -43496,7 +43781,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/emilkowalski/skill",
     "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "01c96d9f6be38423d2e27c898ca74bf86039083a011c8b3fe9f1004ce8d1df73",
+    "checkedFingerprint": "01c96d9f6be38423d2e27c898ca74bf86039083a011c8b3fe9f1004ce8d1df73"
   },
   {
     "id": "make-interfaces-feel-better",
@@ -43507,7 +43794,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/jakubkrehel/make-interfaces-feel-better",
     "pin": "9aa32c09fcc396e1bbcab01ab43eb25a7434f12d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "e913f96ba672aeab20eea03fbb5243a2cec1c8a98f45065252530b46ad3d4607",
+    "checkedFingerprint": "e913f96ba672aeab20eea03fbb5243a2cec1c8a98f45065252530b46ad3d4607"
   },
   {
     "id": "mobile-native",
@@ -43518,7 +43807,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/emilkowalski/skill",
     "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "de6debb26e605c500b5436e83c524ff7876882341e8dc64ac463fb6602944ae4",
+    "checkedFingerprint": "de6debb26e605c500b5436e83c524ff7876882341e8dc64ac463fb6602944ae4"
   },
   {
     "id": "pr",
@@ -43529,7 +43820,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "4e2f616335636ee8c058cf30367fb687e2c4dd77b9d65cc60cd519bd17ed6d32",
+    "checkedFingerprint": "4e2f616335636ee8c058cf30367fb687e2c4dd77b9d65cc60cd519bd17ed6d32"
   },
   {
     "id": "pwa-review",
@@ -43540,7 +43833,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/NexFabric/pwa-review-skill",
     "pin": "ec6b9ef9dc19cc6cc6c4d9520e4fac31fa52a794",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "b4de3bbf86453fd670a5e2e05f2005399167bbc362f5826f1d31546741d5295c",
+    "checkedFingerprint": "b4de3bbf86453fd670a5e2e05f2005399167bbc362f5826f1d31546741d5295c"
   },
   {
     "id": "scrapling",
@@ -43551,7 +43846,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/D4Vinci/Scrapling",
     "pin": "30cadb56a407fd631391441709ab792ebca52b08",
-    "license": "BSD-3-Clause"
+    "license": "BSD-3-Clause",
+    "fingerprint": "6191fc87be548878e5821bf41ad604e0e8f2bf64aba3068d9eeb5dbf08c1d105",
+    "checkedFingerprint": "6191fc87be548878e5821bf41ad604e0e8f2bf64aba3068d9eeb5dbf08c1d105"
   },
   {
     "id": "taste-brand-mark",
@@ -43562,7 +43859,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/Leonxlnx/taste-skill",
     "pin": "033b4aa63209158a6a8dd90c8a20bc2e782efbca",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "bb3afe7caddcc56c27435295a11451ce6e466531b17959ea4627de9dec6d369c",
+    "checkedFingerprint": "bb3afe7caddcc56c27435295a11451ce6e466531b17959ea4627de9dec6d369c"
   },
   {
     "id": "taste-data-picture",
@@ -43573,7 +43872,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/Leonxlnx/taste-skill",
     "pin": "033b4aa63209158a6a8dd90c8a20bc2e782efbca",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "6cd4a64ca8ef28d72c39e195abb0cf0fe3f67a8ce065fe1ac99580fc2524d8cc",
+    "checkedFingerprint": "6cd4a64ca8ef28d72c39e195abb0cf0fe3f67a8ce065fe1ac99580fc2524d8cc"
   },
   {
     "id": "taste-style-operations",
@@ -43584,7 +43885,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/Leonxlnx/taste-skill",
     "pin": "033b4aa63209158a6a8dd90c8a20bc2e782efbca",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "ee39765c56c5cf93fef7729a579b8dcc30f21524a98ff5dae6e0c68f80d650ac",
+    "checkedFingerprint": "ee39765c56c5cf93fef7729a579b8dcc30f21524a98ff5dae6e0c68f80d650ac"
   },
   {
     "id": "taste-style-type",
@@ -43595,7 +43898,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/Leonxlnx/taste-skill",
     "pin": "033b4aa63209158a6a8dd90c8a20bc2e782efbca",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "100c9d1661266c36fd599cda0e6e840744d57ba77e9ed63b9fe38ad1522b5962",
+    "checkedFingerprint": "100c9d1661266c36fd599cda0e6e840744d57ba77e9ed63b9fe38ad1522b5962"
   },
   {
     "id": "tdd",
@@ -43606,7 +43911,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "bff6c3d97a7bdc1ace887f479dbd8ee633fa83fdc5217b1dc0a289bcb1ef9eb5",
+    "checkedFingerprint": "bff6c3d97a7bdc1ace887f479dbd8ee633fa83fdc5217b1dc0a289bcb1ef9eb5"
   },
   {
     "id": "to-spec",
@@ -43617,7 +43924,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": true,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "2b17e9c0a44c7fd18182c76401501ab065ce67273f790b53b05be4cf42d4317f",
+    "checkedFingerprint": "2b17e9c0a44c7fd18182c76401501ab065ce67273f790b53b05be4cf42d4317f"
   },
   {
     "id": "to-tickets",
@@ -43628,7 +43937,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": true,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "c4f655787e5480d3137a3f2fb6ac56bc65502d1fcc414fb7c5ed91f9992066ca",
+    "checkedFingerprint": "c4f655787e5480d3137a3f2fb6ac56bc65502d1fcc414fb7c5ed91f9992066ca"
   },
   {
     "id": "triage",
@@ -43639,7 +43950,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": true,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "f96756ddd71dc4e095fd9900537200e590abded9ae3afd00653e9a40953b63ac",
+    "checkedFingerprint": "f96756ddd71dc4e095fd9900537200e590abded9ae3afd00653e9a40953b63ac"
   },
   {
     "id": "ui-ux-pro-max",
@@ -43650,7 +43963,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/nextlevelbuilder/ui-ux-pro-max-skill",
     "pin": "c5bf3c9af7498dd38ffc0cf74b3c244208d42ea6",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "97dab3a0c3bea0f3534a79827deaa5e7cc4e8e9f5ba7455545bbd3e77d081335",
+    "checkedFingerprint": "97dab3a0c3bea0f3534a79827deaa5e7cc4e8e9f5ba7455545bbd3e77d081335"
   },
   {
     "id": "writing-for-agents",
@@ -43661,7 +43976,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "746736cf208d26e5b7f61f3621ce6e26298f2d3532846b620d25d82200396a68",
+    "checkedFingerprint": "746736cf208d26e5b7f61f3621ce6e26298f2d3532846b620d25d82200396a68"
   }
 ];
 HARBOR_EOF
@@ -43673,6 +43990,7 @@ cat > src/skills.ts <<'HARBOR_EOF'
 // what is in the repo and nothing else. Harbor lists skills and says where each came from. It never installs,
 // fetches or runs one, and a skill's text is never an instruction to the agent that lists it.
 import { SKILLS, SKILLS_VERSION, type SkillEntry } from "./skills-data";
+import { skillCard, type FingerprintStatus } from "./skill-card";
 
 export { SKILLS, SKILLS_VERSION };
 export type { SkillEntry };
@@ -43692,6 +44010,29 @@ export function findSkill(name: string, skills: SkillEntry[] = SKILLS): SkillEnt
   return skills.find((s) => s.id === n) ?? skills.find((s) => s.name.toLowerCase() === n) ?? null;
 }
 
+/** The check words of src/skill-card.ts for one entry. */
+export function checkStatus(s: SkillEntry): FingerprintStatus {
+  return skillCard({ currentFingerprint: s.fingerprint, checkedFingerprint: s.checkedFingerprint }).fingerprintStatus;
+}
+
+const DAY_MS = 86_400_000;
+export const NEW_VERSION_DAYS = 3;
+
+/**
+ * How old the checked version is, as advice only. Under three days: "new, wait a little". Nothing here blocks.
+ * A missing date, or one in the future, is said so: it is never turned into "0 days".
+ */
+export function versionAge(s: SkillEntry, now: Date): string {
+  if (checkStatus(s) !== "same as checked") return "age not on record: this version is not the checked one";
+  const t = s.checkedOn && /^\d{4}-\d{2}-\d{2}$/.test(s.checkedOn) ? Date.parse(`${s.checkedOn}T00:00:00Z`) : NaN;
+  const nowMs = now.getTime();
+  if (!Number.isFinite(t) || !Number.isFinite(nowMs)) return "age not on record";
+  const days = Math.floor((nowMs - t) / DAY_MS);
+  if (days < 0) return `age not on record (date ${s.checkedOn} is in the future)`;
+  const age = `checked ${days} day${days === 1 ? "" : "s"} ago (${s.checkedOn})`;
+  return days < NEW_VERSION_DAYS ? `${age} · new, wait a little` : age;
+}
+
 function short(text: string, max: number): string {
   const first = text.split(/(?<=[.:])\s/)[0] ?? text;
   const s = first.length <= max ? first : `${first.slice(0, max - 1).trimEnd()}…`;
@@ -43704,14 +44045,20 @@ export function renderSkills(mcpNames: string[], skills: SkillEntry[] = SKILLS):
   const vendored = skills.filter((s) => s.kind === "vendored");
   const lines = [`🧰 **Skills registry** · ${own.length} Harbor, ${vendored.length} vendored · ${mcpNames.length} MCP server${mcpNames.length === 1 ? "" : "s"} · \`${SKILLS_VERSION}\``, ""];
   lines.push("**Harbor's own** (`skills/`)");
-  for (const s of own) lines.push(`- \`${s.id}\`: ${short(s.description, 90)}`);
+  const mark = (s: SkillEntry) => (checkStatus(s) === "same as checked" ? "" : ` (${checkStatus(s)})`);
+  for (const s of own) lines.push(`- \`${s.id}\`${mark(s)}: ${short(s.description, 90)}`);
   const sources = [...new Set(vendored.map((s) => s.source ?? ""))];
   if (vendored.length) lines.push("", "**Vendored, pinned** (`.claude/skills/`)");
   for (const src of sources) {
     const pack = vendored.filter((s) => (s.source ?? "") === src);
     const repo = src.replace(/^https:\/\/github\.com\//, "");
-    lines.push(`- ${repo} · ${pack[0]!.license ?? "license not recorded"} · \`${(pack[0]!.pin ?? "").slice(0, 7)}\`: ${pack.map((s) => `\`${s.id}\``).join(", ")}`);
+    lines.push(`- ${repo} · ${pack[0]!.license ?? "license not recorded"} · \`${(pack[0]!.pin ?? "").slice(0, 7)}\`: ${pack.map((s) => `\`${s.id}\`${mark(s)}`).join(", ")}`);
   }
+  const counts = (["same as checked", "changed since checked", "never checked", "could not compare"] as const).map((w) => [w, skills.filter((s) => checkStatus(s) === w).length] as const);
+  const nobody = skills.filter((s) => checkStatus(s) === "same as checked" && !s.checkedBy).length;
+  const words: [string, number][] = counts.map(([w, n]) => [w, w === "same as checked" ? n - nobody : n]);
+  words.push(["same as the saved copy with no person on record", nobody]);
+  lines.push("", `**Check:** ${words.filter(([, n]) => n > 0).map(([w, n]) => `${n} ${w}`).join(", ") || "nothing found"}`);
   lines.push("", mcpNames.length
     ? `**MCP allowlist:** ${mcpNames.map((n) => `\`${n}\``).join(", ")}. \`@LLD Agent tools\` lists their tools.`
     : "**MCP allowlist:** empty. Servers join through `MCP_SERVERS` in a pull request.");
@@ -43720,12 +44067,15 @@ export function renderSkills(mcpNames: string[], skills: SkillEntry[] = SKILLS):
 }
 
 /** One skill: what it is for, where it lives and where it came from. `repo` ("owner/name") makes the path a link. */
-export function renderSkill(name: string, repo?: string, skills: SkillEntry[] = SKILLS): string {
+export function renderSkill(name: string, repo?: string, skills: SkillEntry[] = SKILLS, now: Date = new Date()): string {
   const s = findSkill(name, skills);
   if (!s) return `🔴 No skill named \`${name.slice(0, 40)}\` in the registry. \`@LLD Agent skills\` lists all ${skills.length}.`;
   const where = repo && /^[\w.-]+\/[\w.-]+$/.test(repo) ? `[${s.path}](https://github.com/${repo}/blob/main/${s.path})` : `\`${s.path}\``;
   const lines = [`🧰 **${s.id}**${s.name !== s.id ? ` (upstream name \`${s.name}\`)` : ""} · ${s.kind === "harbor" ? "Harbor's own" : "vendored"}`, "", s.description, "", `File: ${where}`];
   if (s.kind === "vendored") lines.push(`Source: ${s.source} · pin \`${(s.pin ?? "").slice(0, 12)}\` · ${s.license}. Copied unchanged; do not edit the folder.`);
+  const status = checkStatus(s);
+  // The first list was saved by a script. Until a person is on record, "checked" would say more than we know.
+  lines.push(status === "same as checked" && !s.checkedBy ? "Check: same as the saved copy · no person is on record as having checked it" : `Check: ${status} · ${versionAge(s, now)}${s.checkedBy && status === "same as checked" ? ` · by ${s.checkedBy}` : ""}`);
   if (s.onRequestOnly) lines.push("Runs only when a person asks for it by name.");
   lines.push("`AGENTS.md` and `CLAUDE.md` win over any skill.");
   return lines.join("\n");

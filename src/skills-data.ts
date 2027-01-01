@@ -10,6 +10,14 @@ export type SkillEntry = {
   source?: string;
   pin?: string;
   license?: string;
+  /** Fingerprint of the folder today; absent when it could not be read. */
+  fingerprint?: string;
+  /** Fingerprint saved in skills-pins.json; absent when never checked. */
+  checkedFingerprint?: string;
+  /** Date (YYYY-MM-DD) the saved fingerprint was approved; absent when not on record. */
+  checkedOn?: string;
+  /** Who approved it; absent when the list was saved and no person is on record. */
+  checkedBy?: string;
 };
 
 export const SKILLS_VERSION = "skills-registry-v1";
@@ -21,7 +29,9 @@ export const SKILLS: SkillEntry[] = [
     "kind": "harbor",
     "path": "skills/clock-in/SKILL.md",
     "description": "How every agent starts, hands over and stops work in Harbor. Use at the start of a session, when stuck, when handing work to another agent, and at the end. The same page for Claude, Grok, Gemini and Antigravity. Do not use it for a quick question that changes nothing.",
-    "onRequestOnly": false
+    "onRequestOnly": false,
+    "fingerprint": "0865f535a1b9b7915f20db7c375d5a8c715d22516e4cbac614411361c7be9259",
+    "checkedFingerprint": "0865f535a1b9b7915f20db7c375d5a8c715d22516e4cbac614411361c7be9259"
   },
   {
     "id": "harbor-decide",
@@ -29,7 +39,9 @@ export const SKILLS: SkillEntry[] = [
     "kind": "harbor",
     "path": "skills/harbor-decide/SKILL.md",
     "description": "Harbor card → spec → approve → build loop. Use when explaining or helping with intake cards, Build taps, specs, or lane status. Agents never approve their own work. Do not use it for work already approved and being built (harbor-ship covers that).",
-    "onRequestOnly": false
+    "onRequestOnly": false,
+    "fingerprint": "baec2ef54d2ae603b0ec450482b3c9c3f54799d3796e8051f85f53d6ef8f6158",
+    "checkedFingerprint": "baec2ef54d2ae603b0ec450482b3c9c3f54799d3796e8051f85f53d6ef8f6158"
   },
   {
     "id": "harbor-ship",
@@ -37,7 +49,9 @@ export const SKILLS: SkillEntry[] = [
     "kind": "harbor",
     "path": "skills/harbor-ship/SKILL.md",
     "description": "Ship a change in harbor-edge. Use when opening or finishing a PR here: checks, embeds, handoff note, phone verify. Never merge or deploy. Do not use it for cards and specs that nobody has approved yet.",
-    "onRequestOnly": false
+    "onRequestOnly": false,
+    "fingerprint": "08e1e0b52e19ec1990755be0672c5a61f31e03885bdd589cfed9ee5646d95dd7",
+    "checkedFingerprint": "08e1e0b52e19ec1990755be0672c5a61f31e03885bdd589cfed9ee5646d95dd7"
   },
   {
     "id": "harbor-ui",
@@ -45,7 +59,9 @@ export const SKILLS: SkillEntry[] = [
     "kind": "harbor",
     "path": "skills/harbor-ui/SKILL.md",
     "description": "Change how Harbor looks or behaves on the phone. Use before editing harbor-app/ or web-theme/, for any screen, sheet, gesture, animation, graph, offline or install work. Do not use it for changes only in src/ that no screen shows.",
-    "onRequestOnly": false
+    "onRequestOnly": false,
+    "fingerprint": "59ced1de89970d73930846801ccb603dea09640814b827372037a850a9a4762c",
+    "checkedFingerprint": "59ced1de89970d73930846801ccb603dea09640814b827372037a850a9a4762c"
   },
   {
     "id": "mcp-allowlist",
@@ -53,7 +69,9 @@ export const SKILLS: SkillEntry[] = [
     "kind": "harbor",
     "path": "skills/mcp-allowlist/SKILL.md",
     "description": "Harbor MCP allowlist (632E). Use when listing or calling MCP tools for agents — only MCP_SERVERS entries, https only, read-only tools, no secrets in config or chat. Do not use it for adding a server: a person does that.",
-    "onRequestOnly": false
+    "onRequestOnly": false,
+    "fingerprint": "e751a9875bfd33fbec8490360c161b86f84354e243df9fb1ffce8f2ae730cc50",
+    "checkedFingerprint": "e751a9875bfd33fbec8490360c161b86f84354e243df9fb1ffce8f2ae730cc50"
   },
   {
     "id": "spells",
@@ -61,7 +79,9 @@ export const SKILLS: SkillEntry[] = [
     "kind": "harbor",
     "path": "skills/spells/SKILL.md",
     "description": "Write a spec in the wording of specs that merged clean. Use when drafting or tightening an issue spec: run scripts/spells.mjs, copy the patterns clean issues share, avoid those of reworked ones, and name the past issues you learned from. Do not use it for a chat reply or a pull request text.",
-    "onRequestOnly": false
+    "onRequestOnly": false,
+    "fingerprint": "a35d1021dccb3bab985f818db58adbd04d220bef7dfcf611758b18da796c55e3",
+    "checkedFingerprint": "a35d1021dccb3bab985f818db58adbd04d220bef7dfcf611758b18da796c55e3"
   },
   {
     "id": "accessibility",
@@ -72,7 +92,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/addyosmani/web-quality-skills",
     "pin": "afa8da942115f2961fdbfa80807ea0b232ff6c00",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "daadcb05aa28f6692b17e44d01a1498765035f119039d26ccd7981f141dbe496",
+    "checkedFingerprint": "daadcb05aa28f6692b17e44d01a1498765035f119039d26ccd7981f141dbe496"
   },
   {
     "id": "api-anything",
@@ -83,7 +105,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/goodnight000/api-anything",
     "pin": "985ae8f65f4c4918f24080bd7dbaf51fe92e6bf6",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "d5ef86052bb39ad8359707ce52e17869a60ad1f91a598de5f78889a92047eea5",
+    "checkedFingerprint": "d5ef86052bb39ad8359707ce52e17869a60ad1f91a598de5f78889a92047eea5"
   },
   {
     "id": "blank-page",
@@ -94,7 +118,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/StewdioAI/blank-page",
     "pin": "cd42b37fa7cd0a5550e51f45cc8f82f63377b98c",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "9c966362124fd5d108dcb82cbd6b3e3bb8a4af42a949a13d17fc3f1d4edbab11",
+    "checkedFingerprint": "9c966362124fd5d108dcb82cbd6b3e3bb8a4af42a949a13d17fc3f1d4edbab11"
   },
   {
     "id": "break-ui",
@@ -105,7 +131,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/emilkowalski/skill",
     "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "c79b8ca88fe80aac94d2edf7d7b4ba5c5f8954447e50b1daf164ef7bddade54c",
+    "checkedFingerprint": "c79b8ca88fe80aac94d2edf7d7b4ba5c5f8954447e50b1daf164ef7bddade54c"
   },
   {
     "id": "build-every-app",
@@ -116,7 +144,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/every-app/every-app",
     "pin": "5f19f30b20dd138c46f15fdf492834f8145e8025",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "d5706982307230b3d39bcfdd7b7267428fc5c790edc1832de5b15af12390f1eb",
+    "checkedFingerprint": "d5706982307230b3d39bcfdd7b7267428fc5c790edc1832de5b15af12390f1eb"
   },
   {
     "id": "code-review",
@@ -127,7 +157,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "0e13c7122849e7271b45cd90b533a2d87b3349a9e87d30c039ee3234429bb927",
+    "checkedFingerprint": "0e13c7122849e7271b45cd90b533a2d87b3349a9e87d30c039ee3234429bb927"
   },
   {
     "id": "diagnosing-bugs",
@@ -138,7 +170,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "e29cfd15c8bb03b5676d8ae9f7d5700915eebdc6cd930b140fb0d483a6408961",
+    "checkedFingerprint": "e29cfd15c8bb03b5676d8ae9f7d5700915eebdc6cd930b140fb0d483a6408961"
   },
   {
     "id": "domain-modeling",
@@ -149,7 +183,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "5603db2060829b76e7c31ab16b6fc0ffaabecc9f799b159159933412497632f4",
+    "checkedFingerprint": "5603db2060829b76e7c31ab16b6fc0ffaabecc9f799b159159933412497632f4"
   },
   {
     "id": "emil-design-eng",
@@ -160,7 +196,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/emilkowalski/skill",
     "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "8bdfc0999b76d07a9b4f943cc9a752fb88c21e0790b343edb306fb8dc4620398",
+    "checkedFingerprint": "8bdfc0999b76d07a9b4f943cc9a752fb88c21e0790b343edb306fb8dc4620398"
   },
   {
     "id": "everyapp",
@@ -171,7 +209,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/every-app/every-app",
     "pin": "5f19f30b20dd138c46f15fdf492834f8145e8025",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "875bd1170006a020b5d4df50ed7559e8da37e98875bf04c2aee6aaf4ca17e12e",
+    "checkedFingerprint": "875bd1170006a020b5d4df50ed7559e8da37e98875bf04c2aee6aaf4ca17e12e"
   },
   {
     "id": "fix-layout-shift",
@@ -182,7 +222,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/emilkowalski/skill",
     "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "d77d24cd73e3bc8a69e141dff36968c34a28276aa0422c39c28a3e9ccba83ceb",
+    "checkedFingerprint": "d77d24cd73e3bc8a69e141dff36968c34a28276aa0422c39c28a3e9ccba83ceb"
   },
   {
     "id": "frontend-design",
@@ -193,7 +235,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/anthropics/skills",
     "pin": "719bc4d770751e89b8937629f83a2f87bcdef070",
-    "license": "Apache-2.0"
+    "license": "Apache-2.0",
+    "fingerprint": "89a6e59de80320a32e8b4c597a329ef3c503f624a2e68874bb0475dfb66dbf4b",
+    "checkedFingerprint": "89a6e59de80320a32e8b4c597a329ef3c503f624a2e68874bb0475dfb66dbf4b"
   },
   {
     "id": "gestures",
@@ -204,7 +248,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/emilkowalski/skill",
     "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "edcb265e3a80e5851fc280a663f77e3a7e6616771e5ff123af13ad344ca6f19f",
+    "checkedFingerprint": "edcb265e3a80e5851fc280a663f77e3a7e6616771e5ff123af13ad344ca6f19f"
   },
   {
     "id": "grill-with-docs",
@@ -215,7 +261,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": true,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "ba31e2893772daca1a4d77c37af39148f0e5e4ab638e2c02ac5a1f84436f578e",
+    "checkedFingerprint": "ba31e2893772daca1a4d77c37af39148f0e5e4ab638e2c02ac5a1f84436f578e"
   },
   {
     "id": "hallmark",
@@ -226,7 +274,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/Nutlope/hallmark",
     "pin": "04977e15f3dfd6ee4b74c887dac3eb52665d6c92",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "962064d611c57a9316f6ebe9b4081f54fc035fa7e31a12f2db18b6f33f145b78",
+    "checkedFingerprint": "962064d611c57a9316f6ebe9b4081f54fc035fa7e31a12f2db18b6f33f145b78"
   },
   {
     "id": "impeccable",
@@ -237,7 +287,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/pbakaus/impeccable",
     "pin": "98b3a9d307d5e2477bac5fba66b557c8728bf3ad",
-    "license": "Apache-2.0"
+    "license": "Apache-2.0",
+    "fingerprint": "1b715eb39b256d5a3b39db3da11c46c7782a6705d94a79a97b5390cd8ec61624",
+    "checkedFingerprint": "1b715eb39b256d5a3b39db3da11c46c7782a6705d94a79a97b5390cd8ec61624"
   },
   {
     "id": "implement-spec",
@@ -248,7 +300,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": true,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "460b5bed092e5272473db532791719c122c032d6eab012df42accc7183be7d1a",
+    "checkedFingerprint": "460b5bed092e5272473db532791719c122c032d6eab012df42accc7183be7d1a"
   },
   {
     "id": "improve-animations",
@@ -259,7 +313,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/emilkowalski/skill",
     "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "01c96d9f6be38423d2e27c898ca74bf86039083a011c8b3fe9f1004ce8d1df73",
+    "checkedFingerprint": "01c96d9f6be38423d2e27c898ca74bf86039083a011c8b3fe9f1004ce8d1df73"
   },
   {
     "id": "make-interfaces-feel-better",
@@ -270,7 +326,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/jakubkrehel/make-interfaces-feel-better",
     "pin": "9aa32c09fcc396e1bbcab01ab43eb25a7434f12d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "e913f96ba672aeab20eea03fbb5243a2cec1c8a98f45065252530b46ad3d4607",
+    "checkedFingerprint": "e913f96ba672aeab20eea03fbb5243a2cec1c8a98f45065252530b46ad3d4607"
   },
   {
     "id": "mobile-native",
@@ -281,7 +339,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/emilkowalski/skill",
     "pin": "3ee2f065beba5b627beba0217d79d17b9c2a8423",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "de6debb26e605c500b5436e83c524ff7876882341e8dc64ac463fb6602944ae4",
+    "checkedFingerprint": "de6debb26e605c500b5436e83c524ff7876882341e8dc64ac463fb6602944ae4"
   },
   {
     "id": "pr",
@@ -292,7 +352,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "4e2f616335636ee8c058cf30367fb687e2c4dd77b9d65cc60cd519bd17ed6d32",
+    "checkedFingerprint": "4e2f616335636ee8c058cf30367fb687e2c4dd77b9d65cc60cd519bd17ed6d32"
   },
   {
     "id": "pwa-review",
@@ -303,7 +365,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/NexFabric/pwa-review-skill",
     "pin": "ec6b9ef9dc19cc6cc6c4d9520e4fac31fa52a794",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "b4de3bbf86453fd670a5e2e05f2005399167bbc362f5826f1d31546741d5295c",
+    "checkedFingerprint": "b4de3bbf86453fd670a5e2e05f2005399167bbc362f5826f1d31546741d5295c"
   },
   {
     "id": "scrapling",
@@ -314,7 +378,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/D4Vinci/Scrapling",
     "pin": "30cadb56a407fd631391441709ab792ebca52b08",
-    "license": "BSD-3-Clause"
+    "license": "BSD-3-Clause",
+    "fingerprint": "6191fc87be548878e5821bf41ad604e0e8f2bf64aba3068d9eeb5dbf08c1d105",
+    "checkedFingerprint": "6191fc87be548878e5821bf41ad604e0e8f2bf64aba3068d9eeb5dbf08c1d105"
   },
   {
     "id": "taste-brand-mark",
@@ -325,7 +391,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/Leonxlnx/taste-skill",
     "pin": "033b4aa63209158a6a8dd90c8a20bc2e782efbca",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "bb3afe7caddcc56c27435295a11451ce6e466531b17959ea4627de9dec6d369c",
+    "checkedFingerprint": "bb3afe7caddcc56c27435295a11451ce6e466531b17959ea4627de9dec6d369c"
   },
   {
     "id": "taste-data-picture",
@@ -336,7 +404,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/Leonxlnx/taste-skill",
     "pin": "033b4aa63209158a6a8dd90c8a20bc2e782efbca",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "6cd4a64ca8ef28d72c39e195abb0cf0fe3f67a8ce065fe1ac99580fc2524d8cc",
+    "checkedFingerprint": "6cd4a64ca8ef28d72c39e195abb0cf0fe3f67a8ce065fe1ac99580fc2524d8cc"
   },
   {
     "id": "taste-style-operations",
@@ -347,7 +417,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/Leonxlnx/taste-skill",
     "pin": "033b4aa63209158a6a8dd90c8a20bc2e782efbca",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "ee39765c56c5cf93fef7729a579b8dcc30f21524a98ff5dae6e0c68f80d650ac",
+    "checkedFingerprint": "ee39765c56c5cf93fef7729a579b8dcc30f21524a98ff5dae6e0c68f80d650ac"
   },
   {
     "id": "taste-style-type",
@@ -358,7 +430,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/Leonxlnx/taste-skill",
     "pin": "033b4aa63209158a6a8dd90c8a20bc2e782efbca",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "100c9d1661266c36fd599cda0e6e840744d57ba77e9ed63b9fe38ad1522b5962",
+    "checkedFingerprint": "100c9d1661266c36fd599cda0e6e840744d57ba77e9ed63b9fe38ad1522b5962"
   },
   {
     "id": "tdd",
@@ -369,7 +443,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "bff6c3d97a7bdc1ace887f479dbd8ee633fa83fdc5217b1dc0a289bcb1ef9eb5",
+    "checkedFingerprint": "bff6c3d97a7bdc1ace887f479dbd8ee633fa83fdc5217b1dc0a289bcb1ef9eb5"
   },
   {
     "id": "to-spec",
@@ -380,7 +456,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": true,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "2b17e9c0a44c7fd18182c76401501ab065ce67273f790b53b05be4cf42d4317f",
+    "checkedFingerprint": "2b17e9c0a44c7fd18182c76401501ab065ce67273f790b53b05be4cf42d4317f"
   },
   {
     "id": "to-tickets",
@@ -391,7 +469,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": true,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "c4f655787e5480d3137a3f2fb6ac56bc65502d1fcc414fb7c5ed91f9992066ca",
+    "checkedFingerprint": "c4f655787e5480d3137a3f2fb6ac56bc65502d1fcc414fb7c5ed91f9992066ca"
   },
   {
     "id": "triage",
@@ -402,7 +482,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": true,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "f96756ddd71dc4e095fd9900537200e590abded9ae3afd00653e9a40953b63ac",
+    "checkedFingerprint": "f96756ddd71dc4e095fd9900537200e590abded9ae3afd00653e9a40953b63ac"
   },
   {
     "id": "ui-ux-pro-max",
@@ -413,7 +495,9 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/nextlevelbuilder/ui-ux-pro-max-skill",
     "pin": "c5bf3c9af7498dd38ffc0cf74b3c244208d42ea6",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "97dab3a0c3bea0f3534a79827deaa5e7cc4e8e9f5ba7455545bbd3e77d081335",
+    "checkedFingerprint": "97dab3a0c3bea0f3534a79827deaa5e7cc4e8e9f5ba7455545bbd3e77d081335"
   },
   {
     "id": "writing-for-agents",
@@ -424,6 +508,8 @@ export const SKILLS: SkillEntry[] = [
     "onRequestOnly": false,
     "source": "https://github.com/mattpocock/skills",
     "pin": "4ae2317ddb22b046e26455e4f9c9b3aaaf62212d",
-    "license": "MIT"
+    "license": "MIT",
+    "fingerprint": "746736cf208d26e5b7f61f3621ce6e26298f2d3532846b620d25d82200396a68",
+    "checkedFingerprint": "746736cf208d26e5b7f61f3621ce6e26298f2d3532846b620d25d82200396a68"
   }
 ];

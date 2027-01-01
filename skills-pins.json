@@ -1,0 +1,3167 @@
+{
+  "version": 1,
+  "skills": [
+    {
+      "name": "accessibility",
+      "fingerprint": "daadcb05aa28f6692b17e44d01a1498765035f119039d26ccd7981f141dbe496",
+      "fileCount": 4,
+      "source": "https://github.com/addyosmani/web-quality-skills",
+      "licence": "MIT",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "LICENSE",
+          "sha256": "c122223ac43e86421958e18623979942c21b642951e2e3736dcb63eff13587c3",
+          "size": 1068
+        },
+        {
+          "path": "SKILL.md",
+          "sha256": "267fb2a0707d6142f2871f22688203a42ba21291a2aa200fb740936e41362b5d",
+          "size": 14358
+        },
+        {
+          "path": "references/A11Y-PATTERNS.md",
+          "sha256": "f10e238dd4dd3c4f51134c2056bc02d3dd4f8fb6ccc9145c2c1ba7aab4d58140",
+          "size": 6036
+        },
+        {
+          "path": "references/WCAG.md",
+          "sha256": "16683e025e3833d931c9d880645d98a448827f97e10189b6c8f12c832e7a2361",
+          "size": 9079
+        }
+      ]
+    },
+    {
+      "name": "api-anything",
+      "fingerprint": "d5ef86052bb39ad8359707ce52e17869a60ad1f91a598de5f78889a92047eea5",
+      "fileCount": 4,
+      "source": "https://github.com/goodnight000/api-anything",
+      "licence": "MIT",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "LICENSE",
+          "sha256": "9c57c501762e9acf850474f081cdd44914f8820f0ca0099d54f8754109a47999",
+          "size": 1070
+        },
+        {
+          "path": "SKILL.md",
+          "sha256": "a99294ab79ea751ab0acf3b10c3d280e6d23f917b12a0ec01d66915aab6ad1b4",
+          "size": 3503
+        },
+        {
+          "path": "references/authoring.md",
+          "sha256": "e742b5c168bc0a43ac9a54ed50b23dbecb2a784e8e6ba0fc43bb55c11945e76b",
+          "size": 3016
+        },
+        {
+          "path": "references/writes.md",
+          "sha256": "3a9646806a77d6f367f53652778834b2efdaa20a74417b4bc2ca997ed05da45d",
+          "size": 1644
+        }
+      ]
+    },
+    {
+      "name": "blank-page",
+      "fingerprint": "9c966362124fd5d108dcb82cbd6b3e3bb8a4af42a949a13d17fc3f1d4edbab11",
+      "fileCount": 8,
+      "source": "https://github.com/StewdioAI/blank-page",
+      "licence": "MIT",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "LICENSE",
+          "sha256": "4533bc64e6e26958fd9bf4f9a56b422f9ab31b7dbcfac7bc23a8bd0d5cbdfde9",
+          "size": 1069
+        },
+        {
+          "path": "SKILL.md",
+          "sha256": "c294a1942a01ef8201fdee96dca0e90c6ec629c6de45b27ed23018a83aee2b11",
+          "size": 13784
+        },
+        {
+          "path": "agents/openai.yaml",
+          "sha256": "d6e7d6d7e7395afd435d23a736d812a47ba1605070ca7bbf09f3142d5e53138f",
+          "size": 131
+        },
+        {
+          "path": "references/examples.md",
+          "sha256": "9b3d355dad933a67a840b67ec6c04b3976e75b24c12d07015a6e4a83fadf8879",
+          "size": 13803
+        },
+        {
+          "path": "references/finding-references.md",
+          "sha256": "295de73baf3e86a7f5ead6b57327f7a4f7b44a32ee1c0d1d7236e6bcac523399",
+          "size": 20701
+        },
+        {
+          "path": "references/patterns.md",
+          "sha256": "ce794b6c3f3aabe3233792807821a2ef179eb2d4e64646ebcafb6d476582da5c",
+          "size": 9392
+        },
+        {
+          "path": "references/vocabulary.md",
+          "sha256": "5d80f01599eba448938316ffc3955d0e89513a61cfa5614a4e7035ee5d64586e",
+          "size": 7513
+        },
+        {
+          "path": "scripts/find_refs.py",
+          "sha256": "e0fadb2443b67a1aba39d06e4469361780eeae1a8badc570b1380e72f4e33f43",
+          "size": 20813
+        }
+      ]
+    },
+    {
+      "name": "break-ui",
+      "fingerprint": "c79b8ca88fe80aac94d2edf7d7b4ba5c5f8954447e50b1daf164ef7bddade54c",
+      "fileCount": 3,
+      "source": "https://github.com/emilkowalski/skill",
+      "licence": "MIT",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "CATALOG.md",
+          "sha256": "c1781f8966a05438e8923b589db5818fe78686ac9f6a01cda470466394da17bf",
+          "size": 8274
+        },
+        {
+          "path": "LICENSE",
+          "sha256": "4ff5bdb7887ec1435c9cab0e8d1a7caee704d894d65c2a008ccc68b1cc2f260b",
+          "size": 1070
+        },
+        {
+          "path": "SKILL.md",
+          "sha256": "7281833801f56bd58ce01eac6558e672da9a37d9a0f4bc08e30085a6c518142d",
+          "size": 14717
+        }
+      ]
+    },
+    {
+      "name": "build-every-app",
+      "fingerprint": "d5706982307230b3d39bcfdd7b7267428fc5c790edc1832de5b15af12390f1eb",
+      "fileCount": 4,
+      "source": "https://github.com/every-app/every-app",
+      "licence": "MIT",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "LICENSE",
+          "sha256": "41804e0fe22c2cf6fe9bf9cd06927b096dec914c51c399ab33e640967a08b599",
+          "size": 1072
+        },
+        {
+          "path": "SKILL.md",
+          "sha256": "75c8c22f701de039859328227d7454008f5ed257a787100219b2d9a0883b8cbb",
+          "size": 6415
+        },
+        {
+          "path": "VENDORED.md",
+          "sha256": "eaac5f8e30ab219e88c0bed340c2ca1c4e7d9d101ab564ed62df39a729edabac",
+          "size": 508
+        },
+        {
+          "path": "patterns.md",
+          "sha256": "7f69e7cb1e979ab9eb346570768a0bab830ed777ab1b03c62993a186d1bcd186",
+          "size": 10016
+        }
+      ]
+    },
+    {
+      "name": "clock-in",
+      "fingerprint": "0865f535a1b9b7915f20db7c375d5a8c715d22516e4cbac614411361c7be9259",
+      "fileCount": 1,
+      "source": "local",
+      "licence": "not on record",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "e0a9651bbbf0e71753bb08e9e804a0b04c0cec8bd2aeac9b971331ac843a6663",
+          "size": 2271
+        }
+      ]
+    },
+    {
+      "name": "code-review",
+      "fingerprint": "0e13c7122849e7271b45cd90b533a2d87b3349a9e87d30c039ee3234429bb927",
+      "fileCount": 2,
+      "source": "https://github.com/mattpocock/skills",
+      "licence": "MIT",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "9c921a8d88138a41401d8897ca1bb852088ab1b7b605cdd04edc13e3e8aab6dd",
+          "size": 6721
+        },
+        {
+          "path": "agents/openai.yaml",
+          "sha256": "8229ca854e11dc8e6aef2131ee03f31fb1561cf905fab9ccc325180cf3331352",
+          "size": 100
+        }
+      ]
+    },
+    {
+      "name": "diagnosing-bugs",
+      "fingerprint": "e29cfd15c8bb03b5676d8ae9f7d5700915eebdc6cd930b140fb0d483a6408961",
+      "fileCount": 3,
+      "source": "https://github.com/mattpocock/skills",
+      "licence": "MIT",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "849198df88cdb65fd0d97236604c1fca7ff2f22d2f705f9724a800d0266b118d",
+          "size": 8664
+        },
+        {
+          "path": "agents/openai.yaml",
+          "sha256": "3e430dbe4334a87597488c060cb3dc3786bb00c9182877d6f5ec41f62490e90b",
+          "size": 103
+        },
+        {
+          "path": "scripts/hitl-loop.template.sh",
+          "sha256": "35103539fc36873eea36074769ad454f9379d6fc8b2dc0e26ce987fd3bfe5503",
+          "size": 1316
+        }
+      ]
+    },
+    {
+      "name": "domain-modeling",
+      "fingerprint": "5603db2060829b76e7c31ab16b6fc0ffaabecc9f799b159159933412497632f4",
+      "fileCount": 4,
+      "source": "https://github.com/mattpocock/skills",
+      "licence": "MIT",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "ADR-FORMAT.md",
+          "sha256": "944c92aa790e8fbdc9199640b170979abb8a34ba8d0fe18c2a01a63bce140ca0",
+          "size": 2733
+        },
+        {
+          "path": "GLOSSARY-FORMAT.md",
+          "sha256": "21dcc40cdec8e151a829b98ab1517c1867bc444e3665134a98c6983411996801",
+          "size": 2300
+        },
+        {
+          "path": "SKILL.md",
+          "sha256": "7b925d7b1e341a2eeae33ad68a8a8c0ab889a38ddd22a7598e4c240e5a7556a3",
+          "size": 3346
+        },
+        {
+          "path": "agents/openai.yaml",
+          "sha256": "f6bf2aa996c6e6f53fdd0708e18a0d16a56aed8322cca59fedbe3c0d2c75f06b",
+          "size": 101
+        }
+      ]
+    },
+    {
+      "name": "emil-design-eng",
+      "fingerprint": "8bdfc0999b76d07a9b4f943cc9a752fb88c21e0790b343edb306fb8dc4620398",
+      "fileCount": 4,
+      "source": "https://github.com/emilkowalski/skill",
+      "licence": "MIT",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "LICENSE",
+          "sha256": "4ff5bdb7887ec1435c9cab0e8d1a7caee704d894d65c2a008ccc68b1cc2f260b",
+          "size": 1070
+        },
+        {
+          "path": "RECIPES.md",
+          "sha256": "5bcb5e9d0ff4d5a59c5bb7af202ca243c6db2db7f232abb72d1923991353ef03",
+          "size": 9904
+        },
+        {
+          "path": "SKILL.md",
+          "sha256": "b610a2eb62875aecd5197d32b4922c80117b8ea9d4dc0a0291314a67d9ce8ebb",
+          "size": 14242
+        },
+        {
+          "path": "TECHNIQUES.md",
+          "sha256": "e2b27bcf2587b269004d37d7e1dae3751046ec7c67d530abf1add30b1c4dbdd5",
+          "size": 6029
+        }
+      ]
+    },
+    {
+      "name": "everyapp",
+      "fingerprint": "875bd1170006a020b5d4df50ed7559e8da37e98875bf04c2aee6aaf4ca17e12e",
+      "fileCount": 27,
+      "source": "https://github.com/every-app/every-app",
+      "licence": "MIT",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "LICENSE",
+          "sha256": "41804e0fe22c2cf6fe9bf9cd06927b096dec914c51c399ab33e640967a08b599",
+          "size": 1072
+        },
+        {
+          "path": "SKILL.md",
+          "sha256": "6b0070740456bf3a780235ac8dd2f9dd460ae7fc0c30439b4ff82eba1af01fcd",
+          "size": 10094
+        },
+        {
+          "path": "VENDORED.md",
+          "sha256": "037406c0fd8cc86e34a71d5ff51b34e7efa158f7ba98196888ed651af3013a72",
+          "size": 501
+        },
+        {
+          "path": "mcp.md",
+          "sha256": "df5b6cadec32e43e349c5d60d6f249793dcaa582826d6103a3b5143471f916f1",
+          "size": 22732
+        },
+        {
+          "path": "security-review.md",
+          "sha256": "003332f93ab2f2e866e52a595ed76e05272411cee099d37a96b583b72173dae0",
+          "size": 3357
+        },
+        {
+          "path": "setup/README.md",
+          "sha256": "dc838bbe01c6590de110682c51a7bf8d1562695ca4c4f190313845c6c982cb3b",
+          "size": 23396
+        },
+        {
+          "path": "setup/access.md",
+          "sha256": "5c0e4b8ac57509d7aa62c506ed84fa9776c8d0c0a1872019d44f21b1c5bf4b02",
+          "size": 15075
+        },
+        {
+          "path": "setup/ai-gateway.md",
+          "sha256": "5717a6bd99224c86b7dd84981e9ad95d25b9f9ffc40d2ab724b65de4c1288502",
+          "size": 6361
+        },
+        {
+          "path": "setup/ai.md",
+          "sha256": "8f9fc21aabdfc44bdbd78571b1ffb0f97baeffda75e196d1afca1a6aec361da9",
+          "size": 7892
+        },
+        {
+          "path": "setup/context.md",
+          "sha256": "c71efe65ff15f9523e02b0d00c799ec1e7d4445003cd601864ea204999cd516a",
+          "size": 37431
+        },
+        {
+          "path": "setup/dataforseo.md",
+          "sha256": "bacbc949f2a4c46a1d70baeb34ecc08fd1f90d2758a4bb671ba7c4a33a4e659e",
+          "size": 26991
+        },
+        {
+          "path": "setup/email.md",
+          "sha256": "74721e6baf336add38f9488f27af841f3e372604e4056b5b0a34e5dd2e773476",
+          "size": 33054
+        },
+        {
+          "path": "setup/gateway.md",
+          "sha256": "a73743230cb3bcfcd8f579d101b5e75de772974f9c3ae618f61ae5b1793c67ab",
+          "size": 51748
+        },
+        {
+          "path": "setup/google.md",
+          "sha256": "46446aca159b14bcfcd887a6b4b95c21fa7c418420d960d19660fcd063ac1ecf",
+          "size": 22325
+        },
+        {
+          "path": "setup/microsoft-365.md",
+          "sha256": "82ce2a276922533c9a54e96c44700e3332686d7aca621f19c4a4fb5dd021e87c",
+          "size": 30679
+        },
+        {
+          "path": "setup/openai.md",
+          "sha256": "76c7012ddd94eaca6c9f7b6ac79a89f3bcd5170ed24e0579b9fb774e24c32a69",
+          "size": 34502
+        },
+        {
+          "path": "setup/openrouter.md",
+          "sha256": "e690a5184c3edd33228526da28d7f72bae807d00683730ab1411f69a8fb7de42",
+          "size": 29966
+        },
+        {
+          "path": "setup/providers.md",
+          "sha256": "fcd2c25613f187c4ace5fa1366d538b3c9746934c80fbd4a006771b5ccef55bd",
+          "size": 111964
+        },
+        {
+          "path": "setup/remote-mcp.md",
+          "sha256": "645b9554cca42afebd5bdf423b3ea2f572f6f1a76b0447fab1a112d857debb38",
+          "size": 12163
+        },
+        {
+          "path": "setup/signin-apple.md",
+          "sha256": "e932e2b97726399ef3f378ce1f5f87d910f19623883f15d378fc34a7352a3e5f",
+          "size": 11767
+        },
+        {
+          "path": "setup/signin-cloudflare.md",
+          "sha256": "aefd482ce88dcaa834a3397aebab0b0dedd4c285ed604787a493a3d9d4d1fab4",
+          "size": 8750
+        },
+        {
+          "path": "setup/signin-github.md",
+          "sha256": "bf2e7b138ff93b908df62d297010f9c83c965ad8e32f0f0083ff4c9ff2a66a28",
+          "size": 8038
+        },
+        {
+          "path": "setup/signin-google.md",
+          "sha256": "d9a88adbf776905a0e356b557b12891764bd3c291ef68bcf695724374c9c57ed",
+          "size": 11341
+        },
+        {
+          "path": "setup/signin-microsoft.md",
+          "sha256": "7381e05e536f0e41c09761e3792c0c0b9dd598fd124831b37b5c847f80b4ec04",
+          "size": 11626
+        },
+        {
+          "path": "setup/signin-oidc.md",
+          "sha256": "1b204f9b65ae577cf94462f3c6118a20bf479142e7d08f3b6b3cc2734a79f1a8",
+          "size": 10085
+        },
+        {
+          "path": "setup/slack.md",
+          "sha256": "52f9802cfce9f816d78e47b50600129b9aee7db57122d80a95da2445788217da",
+          "size": 22323
+        },
+        {
+          "path": "setup/workers-ai.md",
+          "sha256": "863cb9bc8bb483c67c07c12cd2f6cfd56ddc3a880c9231cb13918d06600adba9",
+          "size": 30785
+        }
+      ]
+    },
+    {
+      "name": "fix-layout-shift",
+      "fingerprint": "d77d24cd73e3bc8a69e141dff36968c34a28276aa0422c39c28a3e9ccba83ceb",
+      "fileCount": 3,
+      "source": "https://github.com/emilkowalski/skill",
+      "licence": "MIT",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "CATALOG.md",
+          "sha256": "7e676942d22d80ad57035b56b9c243e553d577497a9b5a2960f44b8055180075",
+          "size": 14942
+        },
+        {
+          "path": "LICENSE",
+          "sha256": "4ff5bdb7887ec1435c9cab0e8d1a7caee704d894d65c2a008ccc68b1cc2f260b",
+          "size": 1070
+        },
+        {
+          "path": "SKILL.md",
+          "sha256": "4267e39d004200e33ab2dca11faa5ee5c467ed1588d29fcc57db812ad1319e79",
+          "size": 15129
+        }
+      ]
+    },
+    {
+      "name": "frontend-design",
+      "fingerprint": "89a6e59de80320a32e8b4c597a329ef3c503f624a2e68874bb0475dfb66dbf4b",
+      "fileCount": 2,
+      "source": "https://github.com/anthropics/skills",
+      "licence": "Apache-2.0",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "LICENSE.txt",
+          "sha256": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594",
+          "size": 10174
+        },
+        {
+          "path": "SKILL.md",
+          "sha256": "d91970639e9f5c37682ac7ab60094d35f1c7c1f38d731bd56396563aee10c1d3",
+          "size": 9390
+        }
+      ]
+    },
+    {
+      "name": "gestures",
+      "fingerprint": "edcb265e3a80e5851fc280a663f77e3a7e6616771e5ff123af13ad344ca6f19f",
+      "fileCount": 2,
+      "source": "https://github.com/emilkowalski/skill",
+      "licence": "MIT",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "LICENSE",
+          "sha256": "4ff5bdb7887ec1435c9cab0e8d1a7caee704d894d65c2a008ccc68b1cc2f260b",
+          "size": 1070
+        },
+        {
+          "path": "SKILL.md",
+          "sha256": "d665df23f1b3e3d3452e3ac3fc87054b867b3872cc78c6bc66da58124feef7bb",
+          "size": 11933
+        }
+      ]
+    },
+    {
+      "name": "grill-with-docs",
+      "fingerprint": "ba31e2893772daca1a4d77c37af39148f0e5e4ab638e2c02ac5a1f84436f578e",
+      "fileCount": 2,
+      "source": "https://github.com/mattpocock/skills",
+      "licence": "MIT",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "7de372c13488f1ee96cc11cd8907b56b6809cc93eef776eeddd37de6b6cbe3fe",
+          "size": 247
+        },
+        {
+          "path": "agents/openai.yaml",
+          "sha256": "94cd0ab161fb468a836349f5ed482ba58ce8e709a05c57ce533d739dbd35cca9",
+          "size": 145
+        }
+      ]
+    },
+    {
+      "name": "hallmark",
+      "fingerprint": "962064d611c57a9316f6ebe9b4081f54fc035fa7e31a12f2db18b6f33f145b78",
+      "fileCount": 102,
+      "source": "https://github.com/Nutlope/hallmark",
+      "licence": "MIT",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "LICENSE",
+          "sha256": "06088a8b94598626f27612dea42300154bf7be967c85d9d3eee4490cb056af7d",
+          "size": 1078
+        },
+        {
+          "path": "SKILL.md",
+          "sha256": "25a1ff92d925b2389e8409f42fb8ad7e033fceca8b5d1f07ed4ca4c28da53dc3",
+          "size": 18239
+        },
+        {
+          "path": "references/anatomy.md",
+          "sha256": "70f570279d42ac0bef4af809c80b522e550c6dacaaa0a93349a0fff0d5b93500",
+          "size": 7037
+        },
+        {
+          "path": "references/brand-truth.md",
+          "sha256": "01c17c45d3b213f80ef28c93548d1b99aa2afad75ed8b236811ba56169c3f068",
+          "size": 3685
+        },
+        {
+          "path": "references/comp.md",
+          "sha256": "597f16de607e136f93ea5829c9d82663223a1c1c0423d581b55fa0b51c08f37f",
+          "size": 7669
+        },
+        {
+          "path": "references/craft.md",
+          "sha256": "1b7b40f81f0fe1c04dce133696182ca1229d16162f8f3203603f24a0f585c41c",
+          "size": 19279
+        },
+        {
+          "path": "references/dark-mode.md",
+          "sha256": "99e86439eed1caa9e898a31baa05e65c856c53918faf6fdcb5d71a8e0f1ef131",
+          "size": 3919
+        },
+        {
+          "path": "references/data-viz.md",
+          "sha256": "1a26f9e8e16ca065d7412d2db57200698459cdbda498e08e8eaf0ea7a82097dc",
+          "size": 3398
+        },
+        {
+          "path": "references/design-md.md",
+          "sha256": "839d4cd8d5b07007854e9c6de95491691725f2968a0922f9b8fcfdbe42e2784c",
+          "size": 3061
+        },
+        {
+          "path": "references/direction.md",
+          "sha256": "19e00099e95be52df2ae893881e29a23cd7a5ee5dc8434a87588376818851642",
+          "size": 7525
+        },
+        {
+          "path": "references/export-formats.md",
+          "sha256": "3078bcb08e6324904ee156b6871dc0f47aa170e5d4baf09d43a5c48c46ca7c6b",
+          "size": 6294
+        },
+        {
+          "path": "references/flow.md",
+          "sha256": "d24fa0bbfd8ea6f8add579029598e09815a697fc99a4abdb8c17f67155e368e5",
+          "size": 16750
+        },
+        {
+          "path": "references/fonts.md",
+          "sha256": "87d50b1b32b9c901d9df5376870cf6d8e39334f468fe9a582a2720d9da5586ec",
+          "size": 5302
+        },
+        {
+          "path": "references/gates.md",
+          "sha256": "63ad234a1acab5e081dfe8ecf2331518a43cbf42760dc5c6ababfb24d7b3e50c",
+          "size": 39061
+        },
+        {
+          "path": "references/genres/atmospheric.md",
+          "sha256": "39c2ba5b282fcc934742aeb410d1bb4d6c65f1da1514b0f18a9600aa8f13f289",
+          "size": 1664
+        },
+        {
+          "path": "references/genres/editorial.md",
+          "sha256": "1d47311bfd4d3e4c02f88f25e4852d920d168eb838370fee77b917bcc6e3592c",
+          "size": 1372
+        },
+        {
+          "path": "references/genres/modern-minimal.md",
+          "sha256": "5f84b3c056be101707c6f2d7ac929e879f5ab7b009ac8426156c11054193cd9b",
+          "size": 1551
+        },
+        {
+          "path": "references/genres/playful.md",
+          "sha256": "974e13a9ada8b49e2cfcc05efb8235be60103acef02e390d8f819cd8e2abd3a9",
+          "size": 1610
+        },
+        {
+          "path": "references/imagery.md",
+          "sha256": "b5a4abaa3fd949ac2e2890c9aa37b2953587ed419fdd1b4ff343a4fc04838e7e",
+          "size": 14343
+        },
+        {
+          "path": "references/interaction-and-states.md",
+          "sha256": "08e232008734fce86b1ec6085db72342e90d2f855351eb84f20ea3799fe0808a",
+          "size": 6034
+        },
+        {
+          "path": "references/layout.md",
+          "sha256": "fa904b5b46f19ca08ee325c99deb1cf30c67acb00106e7b74945c30e428c7eab",
+          "size": 16258
+        },
+        {
+          "path": "references/macrostructures.md",
+          "sha256": "3389dbc0434bd9a6161896a19b4ec6664859d49f1b0329cd0e8fae6f045e1c43",
+          "size": 14614
+        },
+        {
+          "path": "references/macrostructures/01-bento-grid.md",
+          "sha256": "1efd7da3e1857d22da50307af0effa92200198b59c26f0e429b8ffcaa9cd96ae",
+          "size": 1554
+        },
+        {
+          "path": "references/macrostructures/02-long-document.md",
+          "sha256": "4d7524c16b764daef6fd8bc5e6757dcc4d886addf33f324b32f024c64bcbc573",
+          "size": 1833
+        },
+        {
+          "path": "references/macrostructures/03-marquee-hero.md",
+          "sha256": "cb379a2eb56d8503265ab541ef9711e59bb2d51dadedfe3e47ccb697b3948e79",
+          "size": 1649
+        },
+        {
+          "path": "references/macrostructures/04-stat-led.md",
+          "sha256": "2a065807340244d188de455fdb21c7ff8906bb95240873d0993f734c85c8f4a1",
+          "size": 1923
+        },
+        {
+          "path": "references/macrostructures/05-workbench.md",
+          "sha256": "6bc0ccd0604afef8c749706189cf91b35078bcc52738eb29603840db0db151c6",
+          "size": 1671
+        },
+        {
+          "path": "references/macrostructures/06-conversational-faq.md",
+          "sha256": "000a182731d543eaa9e2fda2be50fd4032ff25ed83a6befbbb0cd03567dbe15b",
+          "size": 1530
+        },
+        {
+          "path": "references/macrostructures/07-manifesto.md",
+          "sha256": "3ac47d67fa8e0ee8db2fba2fd329c5ffcbf981a0b760e482748935f6e3411c46",
+          "size": 1931
+        },
+        {
+          "path": "references/macrostructures/08-photographic.md",
+          "sha256": "d07d2508845277b68cb8cacc8f82d8fac84b69063277ec277d19a7f59fe43992",
+          "size": 1554
+        },
+        {
+          "path": "references/macrostructures/09-quote-led.md",
+          "sha256": "1609ddc34d842c730e4d18bacc010b1b43cfa59892043c523b51bdffead0fb56",
+          "size": 1666
+        },
+        {
+          "path": "references/macrostructures/10-specimen.md",
+          "sha256": "18313a17c6512afda417c8c19f4e0bea1549ecd5fc43e87ba89fb4e526b56eea",
+          "size": 1527
+        },
+        {
+          "path": "references/macrostructures/11-catalogue.md",
+          "sha256": "20708e7e61ed610506971f48d36eec88512423b77855f78cc8c65b75ba90e0ae",
+          "size": 1495
+        },
+        {
+          "path": "references/macrostructures/12-letter.md",
+          "sha256": "0d6779b5da3e3a44b573b3665daefe489fbd4857c1124ca4b8ff0fe6fc17a34f",
+          "size": 1282
+        },
+        {
+          "path": "references/macrostructures/13-index-first.md",
+          "sha256": "ba7b085f91a8c2eb0baf376b88e4307b38250a2d4dd707fb22f2e5faeb32a7e2",
+          "size": 1237
+        },
+        {
+          "path": "references/macrostructures/14-narrative-workflow.md",
+          "sha256": "4e120a5cb04a54aa172a5d2b5e727c27603ccddf37a2f8c9a15756993a9337fc",
+          "size": 2096
+        },
+        {
+          "path": "references/macrostructures/15-split-studio.md",
+          "sha256": "49c758082ce6d4a6e541bb8706412fe4eb92ffd9dd772208b6a21142aa4bf3c6",
+          "size": 1426
+        },
+        {
+          "path": "references/macrostructures/16-feature-stack.md",
+          "sha256": "df26d2d4094b3059c0a35db94389524b0ba76f8fe64e89d4e6ba3def7eed1ece",
+          "size": 1753
+        },
+        {
+          "path": "references/macrostructures/17-type-specimen.md",
+          "sha256": "4ff06c001a10f973b9c70b1a0fa21ea1ce54ac0e3727cf8b5ec2e0a1b6bf568d",
+          "size": 1211
+        },
+        {
+          "path": "references/macrostructures/18-portfolio-grid.md",
+          "sha256": "d035dee299e329efeea7dd3b4b897b11f0547f03ac4c2f0c62a3fd422d30f618",
+          "size": 1177
+        },
+        {
+          "path": "references/macrostructures/19-map-diagram.md",
+          "sha256": "b8c0021c01fb8a970907caefa74a8c462cb573a2666fc4b223082812f9b19399",
+          "size": 1497
+        },
+        {
+          "path": "references/macrostructures/20-ecosystem-index.md",
+          "sha256": "27b1909d028f553efbc112ecd5a8c843e191e97a286bf2bd258daad86bfa64c4",
+          "size": 1315
+        },
+        {
+          "path": "references/macrostructures/21-component-playground.md",
+          "sha256": "830b52f62bdb722f3bd954f4f9ce60fc8c6e521ba2cc1f173e6c0fc3b5611413",
+          "size": 1315
+        },
+        {
+          "path": "references/microinteractions.md",
+          "sha256": "e7ec31f08e58edcdb8986fc57d276466c1f7b08445756f3a7cf6f46e8b5a8c8e",
+          "size": 6484
+        },
+        {
+          "path": "references/patterns.md",
+          "sha256": "bb15954cb04083c9a3b796dda5df5c33c9c05dddf2341d7befe2571e715f613b",
+          "size": 10928
+        },
+        {
+          "path": "references/redesign.md",
+          "sha256": "cd3fc1dd10af22bb0374b41340fbab8f2b3be997ea5b63716da3d44ba0bb0552",
+          "size": 12231
+        },
+        {
+          "path": "references/responsive.md",
+          "sha256": "7ed0cd54fda3351be9e7b5514ebf4a5306a837cf3d893b31e96c7fd490b348ea",
+          "size": 3504
+        },
+        {
+          "path": "references/review-finish.md",
+          "sha256": "9d00de59e71ee2516212140b0512d6d2e90a120d4a328eeba9cb12396ff38d64",
+          "size": 3865
+        },
+        {
+          "path": "references/review-hero.md",
+          "sha256": "e84702982bcad34fc8ef4aaf032a5482356912992ce72d84b12e05cd4a519fb2",
+          "size": 2548
+        },
+        {
+          "path": "references/scroll-choreography.md",
+          "sha256": "809c0fc84011412766db10e3e14def2b3ce02f0452d7fb2e60adecfa85991393",
+          "size": 6099
+        },
+        {
+          "path": "references/texture.md",
+          "sha256": "b5749c008fef0511188d491aec0c5556b19f6731b13539934ecc1cb584a2e756",
+          "size": 6082
+        },
+        {
+          "path": "references/themes/README.md",
+          "sha256": "aece9d5f273ef6a4eb3e59833bc428c17232ad4ade1247637355636087d5264d",
+          "size": 7649
+        },
+        {
+          "path": "references/themes/almanac.md",
+          "sha256": "b5c85e7c96cda4f13af81dd42c020c7eae7c4f63b4530b7e9fcef09340d96efc",
+          "size": 7491
+        },
+        {
+          "path": "references/themes/arcade.md",
+          "sha256": "a6e6d644412e9cbe0172fa784bc05a69767c792a642ab860e6da1af33ef861f9",
+          "size": 7504
+        },
+        {
+          "path": "references/themes/atelier.md",
+          "sha256": "8cffffd26a857adab803fd0e1c5eb49ade86cd486a8dc3c576728032a84a5ccf",
+          "size": 7851
+        },
+        {
+          "path": "references/themes/bloom.md",
+          "sha256": "2965adfc995a5605078f45b4ca09a549f1587e6b960fa1986890850668543660",
+          "size": 7995
+        },
+        {
+          "path": "references/themes/blueprint.md",
+          "sha256": "9de09c493df045f8b3f720638248d21f857b076be264e7ee0262e9877a5040d6",
+          "size": 7561
+        },
+        {
+          "path": "references/themes/broadside.md",
+          "sha256": "9a4ebceef5ca462a0b7ade98250a07ad33cfa40f97f6e78434e638fa9e626222",
+          "size": 7360
+        },
+        {
+          "path": "references/themes/brutal.md",
+          "sha256": "4e087f62f815635cbf9c1a7f2a58db77c610ae97f31bef70acd777871859aa97",
+          "size": 7065
+        },
+        {
+          "path": "references/themes/carnival.md",
+          "sha256": "fc8e876e5a1c23bda103719b61a7440e203ff91ff050ebded53f732108c43b82",
+          "size": 7588
+        },
+        {
+          "path": "references/themes/cobalt.md",
+          "sha256": "d24a5609f0c42e6ff6a1976d5f7f0651ec40eed69db5d6c4680c1385a65f2007",
+          "size": 7990
+        },
+        {
+          "path": "references/themes/console.md",
+          "sha256": "d52eda46d5480ab0123f78ab83ea1187813f4b26ddb02d0f4e61e2b511ae6309",
+          "size": 7598
+        },
+        {
+          "path": "references/themes/coral.md",
+          "sha256": "f8444921b5e751b3b9be94d448aaee502e509729aa89411ff887087777bb1c28",
+          "size": 7966
+        },
+        {
+          "path": "references/themes/darkroom.md",
+          "sha256": "946e2233f310dde0304f970070408a7ff6581e3b442faaa14da80f39e31e9499",
+          "size": 7591
+        },
+        {
+          "path": "references/themes/dose.md",
+          "sha256": "780a5e57a813b3008ac6a8c7287affc5516a68e51310d77df890286f6d6369f5",
+          "size": 7912
+        },
+        {
+          "path": "references/themes/dusk.md",
+          "sha256": "47cf0ede99ba90b88cec14eb2ec80d5fd9e003e9ed3878708275553e2c52d4bf",
+          "size": 7955
+        },
+        {
+          "path": "references/themes/editorial.md",
+          "sha256": "cafd967f2ac736c9927a749de1b8f4216183e3fa3adce95e638d124b2de5876f",
+          "size": 7551
+        },
+        {
+          "path": "references/themes/formwork.md",
+          "sha256": "e2c0f88b2a83eec6ac076be536cd71cfd883bb21a234c268bba0ccd12e773416",
+          "size": 7444
+        },
+        {
+          "path": "references/themes/furrow.md",
+          "sha256": "16f9ffc0fe9588754d25a96a32d6ca25e4b5a918623e90a1ee0dc5006953fc89",
+          "size": 7914
+        },
+        {
+          "path": "references/themes/garden.md",
+          "sha256": "2f2197da95ef795a10eeef1c60f9ae98e62ca110c34260035b9789c1f3486185",
+          "size": 7041
+        },
+        {
+          "path": "references/themes/grid.md",
+          "sha256": "0f81c1efa45ec32ae3bd24b15eb96144edff8e018eec7a3d6a6a8bb25e42f520",
+          "size": 7803
+        },
+        {
+          "path": "references/themes/halftone.md",
+          "sha256": "a19da44930e5c475cf9c285f939d959ab590da17faea21426387332a5d8ca682",
+          "size": 7498
+        },
+        {
+          "path": "references/themes/hedgerow.md",
+          "sha256": "23371c7894032ccc4f51236539d535d9c47b201b3007a40949db234c19b84ddd",
+          "size": 7181
+        },
+        {
+          "path": "references/themes/hum.md",
+          "sha256": "180ef874894a544230f4e3a867a7120da3a79d5994d15737e806e0373e4cc5c7",
+          "size": 7485
+        },
+        {
+          "path": "references/themes/ink.md",
+          "sha256": "7dd419ccec59a33461c86d894856085edaeddd6139f8eb9eff22f22e45fbdf9f",
+          "size": 7347
+        },
+        {
+          "path": "references/themes/kiln.md",
+          "sha256": "94909cf878a89b88ba96d3a69dfccb64ce32968a3a4544a920a9c927d5a56fd4",
+          "size": 7467
+        },
+        {
+          "path": "references/themes/loom.md",
+          "sha256": "835789caae2ef444b1db967411856f79ddcf844c8a988f75a62f3f5d4b53d819",
+          "size": 7578
+        },
+        {
+          "path": "references/themes/lumen.md",
+          "sha256": "8a202bde1d9eb9b4615b0f0e2279adeb5c95a82dedd003fdba1613c70b715450",
+          "size": 7604
+        },
+        {
+          "path": "references/themes/manifesto.md",
+          "sha256": "326c63f732128ed5cda8ff3187793ffe9bcb56936387367cc932b5a3e216b862",
+          "size": 7212
+        },
+        {
+          "path": "references/themes/midnight.md",
+          "sha256": "cb29035685b63a56762c291dc4246c6a66c6ec6d8bc4559d6823ee2d2a80e40d",
+          "size": 6998
+        },
+        {
+          "path": "references/themes/newsprint.md",
+          "sha256": "2fd477d10f9dde600993486a7dab5ff5f643c8821833cb3837f176005eafb5e0",
+          "size": 7373
+        },
+        {
+          "path": "references/themes/overprint.md",
+          "sha256": "79010c27e619fad842da18559658c83cec86172266b00bb5933871b3f7bf852b",
+          "size": 7597
+        },
+        {
+          "path": "references/themes/pasteup.md",
+          "sha256": "7e8d5013bda81e945f27b401f967f08e41bbc7d10ddc14d1ef7dd91c25f95c3d",
+          "size": 7568
+        },
+        {
+          "path": "references/themes/piste.md",
+          "sha256": "79c1b4b7297467d9a0d057ad790d475f4b88a41af1867172dfd77b951cda803a",
+          "size": 7082
+        },
+        {
+          "path": "references/themes/refract.md",
+          "sha256": "74970c11c5759685610608fc569e18eb409f12ac479c3409c9156a8a352c5fdc",
+          "size": 7953
+        },
+        {
+          "path": "references/themes/ribbon.md",
+          "sha256": "0bcc8708d3ceec0cb246fa134a4fcf8e019fa8012af1f87646737cc1c8b324a1",
+          "size": 7906
+        },
+        {
+          "path": "references/themes/rim.md",
+          "sha256": "ac134e8ccbda501b660f4cd83ace56059f2b254b187f574a612460c7c796e49f",
+          "size": 7018
+        },
+        {
+          "path": "references/themes/riso.md",
+          "sha256": "333577e736f793c94161994dd8087c583ab53dd5af50a5dc63c3bfc5f4bf28ad",
+          "size": 7585
+        },
+        {
+          "path": "references/themes/solstice.md",
+          "sha256": "6813e8556faa9e34637ce52a2cefadbf74795e7956503f14cf1c672c3f92c5d1",
+          "size": 7346
+        },
+        {
+          "path": "references/themes/specimen.md",
+          "sha256": "f9ed583e2adfe885eced94374fed3f697ff932705eee029a9c226d4db39667ed",
+          "size": 6880
+        },
+        {
+          "path": "references/themes/spore.md",
+          "sha256": "2b4f30287f6779404104a98bddd2f2876f000abad2533228c9aa105b3c30ca7d",
+          "size": 7312
+        },
+        {
+          "path": "references/themes/sport.md",
+          "sha256": "5714651df7c46925357d33876e498ac4ecaa3c8b3d50bee5ead3bf7ce54d863a",
+          "size": 7425
+        },
+        {
+          "path": "references/themes/squeeze.md",
+          "sha256": "d007f2f09a6d8da5cf53a9fe98bc9cb3ead7f013d71569b605e65e7f295b2cb5",
+          "size": 7579
+        },
+        {
+          "path": "references/themes/sticker.md",
+          "sha256": "5c266f131f506d7ba2e51e12015141e8d1ac394523ce537504a6b21336f0f953",
+          "size": 7554
+        },
+        {
+          "path": "references/themes/studio.md",
+          "sha256": "7e0352a5de3485bbc61043c412258490aa7750eab03a5534a422a717f44db194",
+          "size": 7629
+        },
+        {
+          "path": "references/themes/terminal.md",
+          "sha256": "cb5104b31d31e2ece13cc736a2ee5819d9b80a3272ff5a905e0f772c2865f19e",
+          "size": 7564
+        },
+        {
+          "path": "references/themes/terrazzo.md",
+          "sha256": "9f2a03aa0670fe7caef3789e077eb917483034a38c756b45977ea9f27ee1dc02",
+          "size": 7034
+        },
+        {
+          "path": "references/themes/ultraviolet.md",
+          "sha256": "b706384370d51ad849faaa87f80c2beeff9d14ca2f253385d20e28ac09bc9569",
+          "size": 7359
+        },
+        {
+          "path": "references/themes/vantage.md",
+          "sha256": "08405ead89e69270c2fa5946c6d3f7905168d10eb06a34502c5c129d262f96db",
+          "size": 7295
+        },
+        {
+          "path": "references/themes/vellum.md",
+          "sha256": "4914d9e6ca704d55b57fe6630ca2edc1ed49dea0fdd0912c97d437939fd3e893",
+          "size": 7606
+        },
+        {
+          "path": "references/themes/wayfind.md",
+          "sha256": "7849521b843f82a3956727e0d06a595d6ecec5f501f4c31f577bf4bd1bae9e2c",
+          "size": 7351
+        },
+        {
+          "path": "references/themes/werkstatt.md",
+          "sha256": "b3a31e2acb8a15ca46bbb194f23b9555ef19d9c70ceb1cf67d9fde3b55b7e08a",
+          "size": 7441
+        }
+      ]
+    },
+    {
+      "name": "harbor-decide",
+      "fingerprint": "baec2ef54d2ae603b0ec450482b3c9c3f54799d3796e8051f85f53d6ef8f6158",
+      "fileCount": 1,
+      "source": "local",
+      "licence": "not on record",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "73481638587ab2858263608e889019c9dd485c9c2f3b1ce4e7be389230eafb25",
+          "size": 2450
+        }
+      ]
+    },
+    {
+      "name": "harbor-ship",
+      "fingerprint": "08e1e0b52e19ec1990755be0672c5a61f31e03885bdd589cfed9ee5646d95dd7",
+      "fileCount": 1,
+      "source": "local",
+      "licence": "not on record",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "b879bfbfd8f0a625a6db9613701da593f4d71056ae168f65268865b2397ceeae",
+          "size": 1881
+        }
+      ]
+    },
+    {
+      "name": "harbor-ui",
+      "fingerprint": "59ced1de89970d73930846801ccb603dea09640814b827372037a850a9a4762c",
+      "fileCount": 160,
+      "source": "local",
+      "licence": "not on record",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "c4ee0d55fcb5b56a58d73a40dc81ae87fea719cc99c477049bf5c1c9c1481fc8",
+          "size": 2428
+        },
+        {
+          "path": "review-rules/LICENSE",
+          "sha256": "6cd1609c9c12233507cdd2ce0d32e9a721e3c27494951be06b90090deeeb7af2",
+          "size": 1068
+        },
+        {
+          "path": "review-rules/command.md",
+          "sha256": "d246b026f4f29b5823a9cc857f9edf3d2507002e055e32040cadeaf3b38e0234",
+          "size": 8055
+        },
+        {
+          "path": "web-guides/LICENSE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "size": 11358
+        },
+        {
+          "path": "web-guides/accessibility/accessibility.md",
+          "sha256": "752d3998044bbcdd2736262906ba0951fd6e334efeb52ebf1f8f54cbb6e21217",
+          "size": 51700
+        },
+        {
+          "path": "web-guides/accessibility/accessible-error-announcement.md",
+          "sha256": "82b0bc7b4a67cc1aa7d9ddfbbc5c1289560e851bad7597f3fff6db5964ace3c7",
+          "size": 13642
+        },
+        {
+          "path": "web-guides/accessibility/accessible-generated-content.md",
+          "sha256": "41f549013461d609d9077250527515422c72acfc8a8743b45442797426baad4b",
+          "size": 2215
+        },
+        {
+          "path": "web-guides/accessibility/respect-os-text-scale.md",
+          "sha256": "c6bc60d7b68cb2723dee1ac1cc6b5801bf2fec1b1957c7751a36e05030e38904",
+          "size": 7224
+        },
+        {
+          "path": "web-guides/css/animate-to-intrinsic-sizes.md",
+          "sha256": "aec9a5b2ef6dbd742d94f0d39c173c9586d25c87410d54d97217acfd218886c7",
+          "size": 5809
+        },
+        {
+          "path": "web-guides/css/atrule-support-conditionals.md",
+          "sha256": "ec27ce4152550f5bdecf49ec759ce761f6398f705ef40d179114d1007c189627",
+          "size": 5775
+        },
+        {
+          "path": "web-guides/css/calculate-with-intrinsic-sizes.md",
+          "sha256": "f5f951be8a6a3199048e67bb8ace9abaebaf8d82287b0eee2a4e20d162bf8d23",
+          "size": 10671
+        },
+        {
+          "path": "web-guides/css/child-state-based-styling.md",
+          "sha256": "003e92ac56029dbf40925e5dc01a6b0362ebaaebae6996755d2c35a6b5dafd3e",
+          "size": 4969
+        },
+        {
+          "path": "web-guides/css/content-based-styling.md",
+          "sha256": "e2f89c713bf0959898ff9d3d83f606a69b248abf572da25f47ba68db02aac3e1",
+          "size": 5341
+        },
+        {
+          "path": "web-guides/css/css-layout.md",
+          "sha256": "1a1ad52e86158182ddb5f79bf46f64bd419ea15a18627cda3df159d25146d5f5",
+          "size": 21844
+        },
+        {
+          "path": "web-guides/css/css.md",
+          "sha256": "c7b757f31bf0838a8c1de9702092f5a7b1bd67d283c06b12a28f1f22f314073a",
+          "size": 12644
+        },
+        {
+          "path": "web-guides/css/design-token-reactivity.md",
+          "sha256": "b01a7c7f3acbe3dac8ecb0e5f46301cc4ca13a6e5cb25d93ca96a59a798fa906",
+          "size": 5922
+        },
+        {
+          "path": "web-guides/css/dynamic-sibling-styling.md",
+          "sha256": "2aeec9f0bc264365b952180594780a3e9e5d8263232791e8220f0d7f7876d712",
+          "size": 3689
+        },
+        {
+          "path": "web-guides/css/fluid-scaling.md",
+          "sha256": "8b86dfa13f3b8971ed345b758d488c2130b4ff0a6d05f8b71a9308610f962509",
+          "size": 3317
+        },
+        {
+          "path": "web-guides/css/individual-transform-properties.md",
+          "sha256": "5dea4d563fe07b39b820feda8683fa25bfa7948a1c6d1ce9de417fb050e2d374",
+          "size": 3693
+        },
+        {
+          "path": "web-guides/css/overflow-clipping-control.md",
+          "sha256": "db3cb3c57960e7ce4c170b5719ea877c8fc41c07fe79a730ff7838e18da1ce2e",
+          "size": 8248
+        },
+        {
+          "path": "web-guides/css/reduce-style-repetition.md",
+          "sha256": "08250d9f19b128548e317ea95e63f8ed967916e2ffac99edcb161e3002660814",
+          "size": 4011
+        },
+        {
+          "path": "web-guides/css/responsive-design.md",
+          "sha256": "4bd7f40d677cbaeaebddac90aa2b23a81701ef6c2215b689148906f8d4d2da8f",
+          "size": 1885
+        },
+        {
+          "path": "web-guides/css/selector-atrule-combinations.md",
+          "sha256": "e26e044839fdf4c62b430438378e27bbac9e91c4527fcb6a4b3d5fa505c11a14",
+          "size": 3650
+        },
+        {
+          "path": "web-guides/css/size-aware-styling.md",
+          "sha256": "18605ef97e5cd22604ce07be958176ad700c17ac7387790ddeff78ddbce1b7b1",
+          "size": 2993
+        },
+        {
+          "path": "web-guides/css/style-parent-with-has.md",
+          "sha256": "ae79167408e3b708c7c75b67922329e6ffbb7913b8b34185535c585946d27275",
+          "size": 13964
+        },
+        {
+          "path": "web-guides/css/usage-aware-component-variations.md",
+          "sha256": "515b34e7a6f9174fb4a6bbcc6a9af39d1e78d10adecdceb22f56b6b9bc1516d6",
+          "size": 5270
+        },
+        {
+          "path": "web-guides/performance/batch-analytics-events.md",
+          "sha256": "4233400a2e90fdb93ecc5de90a947b561fac0cf16eb1284007ed7c2e23117c72",
+          "size": 6594
+        },
+        {
+          "path": "web-guides/performance/break-up-long-tasks.md",
+          "sha256": "f59316388b8bf1e1a5ac2e655ad3231195de98c71caa5e0da3702ed88f1c0d35",
+          "size": 3190
+        },
+        {
+          "path": "web-guides/performance/calculate-total-foreground-time.md",
+          "sha256": "867b01937c2c2734a5165174e712e2d6fcf8f40895e0b8ba752aea4c53654e4d",
+          "size": 2978
+        },
+        {
+          "path": "web-guides/performance/conditional-async-dependencies.md",
+          "sha256": "dbbae1b3a60a26c9ad041e87fe7ebdd19ea2faaebb885a6f996a5c77175e362d",
+          "size": 5419
+        },
+        {
+          "path": "web-guides/performance/custom-ml-model-inference.md",
+          "sha256": "25ae6590c2b0bec128e66bdc412eef4346cb4a2d5511f6b413977e73975e1d36",
+          "size": 19782
+        },
+        {
+          "path": "web-guides/performance/data-parallel-computation.md",
+          "sha256": "8a0cc07996e7d27895e29e3368bc58c893772940c1f5f2a83d2fa5b707135249",
+          "size": 19270
+        },
+        {
+          "path": "web-guides/performance/defer-rendering-heavy-content.md",
+          "sha256": "99f4e9b7b376b7be9c9acd22c04ec66d8bb8b50677a31d212c394d84f74adae9",
+          "size": 6418
+        },
+        {
+          "path": "web-guides/performance/defer-work-until-scroll-ends.md",
+          "sha256": "f7e93312844a9da5f81d2092072f326a5b6041606f9945992781b01ee83e38ac",
+          "size": 3367
+        },
+        {
+          "path": "web-guides/performance/deliver-optimized-decorative-images.md",
+          "sha256": "5537b241966ff8a8e9ce99232ed715d887aad8db72965ca77965a328ebc41ab1",
+          "size": 2918
+        },
+        {
+          "path": "web-guides/performance/deprioritize-background-fetches.md",
+          "sha256": "14836fc6fc94567c2451ef427c11c381a71b1d348ae57f23b4082eceb9773b12",
+          "size": 1870
+        },
+        {
+          "path": "web-guides/performance/detect-initial-visibility-state.md",
+          "sha256": "0b25ee2c2c22ea9de9122ec7dada3374573bc0f91c002ef74129e44eedb2aa8c",
+          "size": 4675
+        },
+        {
+          "path": "web-guides/performance/efficient-background-processing.md",
+          "sha256": "81b62df212b562faa35210d8e05a64265ae0a58ac10f16d52dc854408de0cb42",
+          "size": 5141
+        },
+        {
+          "path": "web-guides/performance/faster-spa-view-transitions.md",
+          "sha256": "c8a397c7fb5c41a09e3d52ad8af1988b7c89ee45795a6f45df00efe3ade91a85",
+          "size": 3733
+        },
+        {
+          "path": "web-guides/performance/flicker-free-client-side-ab-testing.md",
+          "sha256": "6b12c61733a35960a52c3a16e35d634f991e5ec1e9117f1d41bff8c2caf173db",
+          "size": 8671
+        },
+        {
+          "path": "web-guides/performance/full-session-analytics.md",
+          "sha256": "d0867403f262e8eabd35452a49321b451ea84e6200d236be5cc957168021d172",
+          "size": 5842
+        },
+        {
+          "path": "web-guides/performance/identify-heavy-scripts.md",
+          "sha256": "7b70e9b8e3bcd1cbf142b9242388888888fc922eee9bcad85a01d1a035d70620",
+          "size": 4333
+        },
+        {
+          "path": "web-guides/performance/identify-inp-causes.md",
+          "sha256": "2a2a4c8ce12872a62de18690022b00655cc89ca201dd8d2058b65d81b95fa138",
+          "size": 8912
+        },
+        {
+          "path": "web-guides/performance/improve-next-page-load-performance.md",
+          "sha256": "6ac433a19590213b9186497acf1790742b0373486a4e65b4aa2d6ac081371f72",
+          "size": 7645
+        },
+        {
+          "path": "web-guides/performance/interaction-paint-timing.md",
+          "sha256": "65c00b9da9b93482a2bb7f09c165693e655493e846b2fb3de0c806b3773b203f",
+          "size": 11508
+        },
+        {
+          "path": "web-guides/performance/interactions-in-complex-layouts.md",
+          "sha256": "32519cb50656ec3188565cf934826f483c1f1ef3075547dc04414f1908deafc3",
+          "size": 3432
+        },
+        {
+          "path": "web-guides/performance/large-scene-rendering.md",
+          "sha256": "3c31ef92d8fe0d92aa801e878660089b0f8d28c849eefd69574cbf1a38826b7b",
+          "size": 23077
+        },
+        {
+          "path": "web-guides/performance/lazy-load-video-and-audio.md",
+          "sha256": "c0e4753df3153663faa3ecad330dec3cd8d4d18ddf9cff1edb71b4ca13c9e9f1",
+          "size": 9789
+        },
+        {
+          "path": "web-guides/performance/optimize-image-priority.md",
+          "sha256": "4f1345b87b2e96b3e97185082cd1f38b8fc06f5a2e98f5c66062aa88ed00bc46",
+          "size": 4592
+        },
+        {
+          "path": "web-guides/performance/optimize-preload-priority.md",
+          "sha256": "5239d1bb2718a2698a5288b069018af1cf40385c2a2d997e7ab9d7b49c892bf1",
+          "size": 3357
+        },
+        {
+          "path": "web-guides/performance/optimize-script-priority.md",
+          "sha256": "a3b6af33195d56febe9ca9490af06e420b0d3c62f37d9cf3594f89233d5ab41a",
+          "size": 2650
+        },
+        {
+          "path": "web-guides/performance/out-of-order-html-streaming.md",
+          "sha256": "c84a6b9a0be2553b9c22a6fc892ec7c5fc6af6e1785a4eab260ee4b591c8545e",
+          "size": 14898
+        },
+        {
+          "path": "web-guides/performance/performance.md",
+          "sha256": "0dde03667a73cb67e56994b7737d33af90ffabb57b594d35a99da2fba2cca273",
+          "size": 21115
+        },
+        {
+          "path": "web-guides/performance/resolution-optimized-pseudo-elements.md",
+          "sha256": "05375d370b54f814e07ce0232f0909ee2a937e03d1a53f7004620dc9e9916fb8",
+          "size": 2378
+        },
+        {
+          "path": "web-guides/performance/schedule-tasks-by-priority.md",
+          "sha256": "89729b3d10964d3fd25e632a41af23ccd477119c32cc2a727a7051cedc8c0895",
+          "size": 3866
+        },
+        {
+          "path": "web-guides/pwa/install-web-app.md",
+          "sha256": "bc6b3108da13a764e63604e590b5ebe498ba43e32f8401ddda02d3fbb7d5b470",
+          "size": 15786
+        },
+        {
+          "path": "web-guides/pwa/migrate-web-app-origin.md",
+          "sha256": "39419f5c9d856f61bd7690b523233107fb4d6c56288b334e15f2ac64b54c54e9",
+          "size": 3700
+        },
+        {
+          "path": "web-guides/ui-atoms/carousel-slide-effects.md",
+          "sha256": "40d50d25208732d99ed46ebd632a058544b01504131a64716a0f9ff9a7a1621a",
+          "size": 10358
+        },
+        {
+          "path": "web-guides/ui-atoms/component-specific-light-dark-theme.md",
+          "sha256": "1ea4cdda119197a0a9d8cd7654a48e83b86979b460f0f0041d2e68b44d0d6e62",
+          "size": 9738
+        },
+        {
+          "path": "web-guides/ui-atoms/icons.md",
+          "sha256": "2a2af02010b388de90e707b5ecf8f70fa78b5ea67e2c9c063183222515de0eee",
+          "size": 18343
+        },
+        {
+          "path": "web-guides/ui-atoms/position-aware-tooltips.md",
+          "sha256": "a381cfebf675c0baf37b7aaa17e88a627425f469a6dff35687d12917665edfd7",
+          "size": 9009
+        },
+        {
+          "path": "web-guides/ui-atoms/pull-to-reveal.md",
+          "sha256": "5d32443019753701784cb76e3b673174071b6495e7353e5b818503ac2c94d0b5",
+          "size": 5137
+        },
+        {
+          "path": "web-guides/ui-atoms/responsive-table.md",
+          "sha256": "b1b1c84034398b83cda29a04fbd152c94aced38b11151791b3eb1c9d05af7666",
+          "size": 4556
+        },
+        {
+          "path": "web-guides/ui-atoms/scroll-position-aware-elements.md",
+          "sha256": "1c3361ee7a9dce6f11e7cbe22725013a1237ef015969f1faca1f2268aa869128",
+          "size": 4349
+        },
+        {
+          "path": "web-guides/ui-atoms/scroll-progress-indicator.md",
+          "sha256": "9dd9ed62c88f99c930671dd5ec1a8aaf42ab509adc21d9d57bf16cf7dacd0faa",
+          "size": 6774
+        },
+        {
+          "path": "web-guides/ui-atoms/scrollability-affordance-hints.md",
+          "sha256": "bb1c84eeeed46024bfff8bdaae60797e283f565c2f38970cfaaca727e4b20357",
+          "size": 12224
+        },
+        {
+          "path": "web-guides/ui-atoms/shrinking-header-on-scroll.md",
+          "sha256": "e5e78dae57b0ff09ced03fa348b2f79dd026dd6dec41915c501446afd0820031",
+          "size": 7191
+        },
+        {
+          "path": "web-guides/ui-atoms/single-line-overflow.md",
+          "sha256": "6b02fab6c2d736ceab49a4960ed03ff1863a718d4c8849044fdd0f3cc4c0051a",
+          "size": 16426
+        },
+        {
+          "path": "web-guides/ui-atoms/state-aware-sticky-headers.md",
+          "sha256": "712fc6c6902c89161518eda7fbf2846ccc2826f133fcfb4d32312547a188d4b3",
+          "size": 6885
+        },
+        {
+          "path": "web-guides/ui-atoms/viewport-aware-dropdowns.md",
+          "sha256": "bfa31e090e9a43ae106714e9721b5dad226fbc625136df68f0984655a8647292",
+          "size": 10736
+        },
+        {
+          "path": "web-guides/ui-behaviors/2d-panning.md",
+          "sha256": "504b35e5261f0f5b4c3f9ead6c8bcff5950995cd81e63d268a111b40c975ed4c",
+          "size": 9444
+        },
+        {
+          "path": "web-guides/ui-behaviors/anchor-positioning-tab-underline.md",
+          "sha256": "92cd1a805a606273df0ea04eb05f38cde41fa86d2ba3061bc26a515bbd9b2cfc",
+          "size": 4310
+        },
+        {
+          "path": "web-guides/ui-behaviors/animate-element-entry-exit.md",
+          "sha256": "2bf30ba88fa7d1fbdc3f7c2e3898bb0d37ea0a938912b8e34ed04de5ac485948",
+          "size": 7840
+        },
+        {
+          "path": "web-guides/ui-behaviors/animate-to-from-top-layer.md",
+          "sha256": "540f7d64336979251c0d2884d04e620c388eea6dadadaea5bfed39417a1045a3",
+          "size": 11491
+        },
+        {
+          "path": "web-guides/ui-behaviors/carousel-snap-highlights.md",
+          "sha256": "b5fb101bb1ccb6aad294014e4aaa074f3bcdf9131ce22a1f7b83a3a2184896f7",
+          "size": 7678
+        },
+        {
+          "path": "web-guides/ui-behaviors/consistent-cross-document-transitions.md",
+          "sha256": "44d41ffd57747c9195eff4bdead8284cde55fe606a49d4a29268dd7fce8d9f4d",
+          "size": 14282
+        },
+        {
+          "path": "web-guides/ui-behaviors/cross-document-transitions.md",
+          "sha256": "139ebe0cdf97343631b5cc1ab5f4b29a22c65f94f2d6f794e4646dddef1f077b",
+          "size": 4555
+        },
+        {
+          "path": "web-guides/ui-behaviors/custom-button-actions.md",
+          "sha256": "a878d578d492203d13436a8c82a8b52ec727b109d6edb8dd9d2a58017f7c7265",
+          "size": 8609
+        },
+        {
+          "path": "web-guides/ui-behaviors/declarative-dialog-popover-control.md",
+          "sha256": "512dd25e209e2bf542d4720dcbde60d68138ec742b200a2dfacc877e70756f80",
+          "size": 8950
+        },
+        {
+          "path": "web-guides/ui-behaviors/directional-navigation-transitions.md",
+          "sha256": "0a584ec619b1688a7245b688c54f682c8acc93009a9376dc9281636c8f381e8f",
+          "size": 5225
+        },
+        {
+          "path": "web-guides/ui-behaviors/drag-and-drop.md",
+          "sha256": "622f59e07e15344f44401cb16e1f77ac3cfc7608513880c406754a3f6db29fd1",
+          "size": 17181
+        },
+        {
+          "path": "web-guides/ui-behaviors/drag.md",
+          "sha256": "9694a7687b4c2298d0aca753ded83bf5f7a033ad42a4e50d965dde25962f4600",
+          "size": 7087
+        },
+        {
+          "path": "web-guides/ui-behaviors/dynamic-sibling-animations.md",
+          "sha256": "2c4c49375ff98a206e3849a753ca53562c56efbc7a550d9e5f2b01e1cfbb08b6",
+          "size": 4729
+        },
+        {
+          "path": "web-guides/ui-behaviors/dynamic-sort.md",
+          "sha256": "60eb7cf5f0095565b216f71dd9218c16e0960134a7e2ad63d1316e896bc44f2e",
+          "size": 7149
+        },
+        {
+          "path": "web-guides/ui-behaviors/group-element-transitions.md",
+          "sha256": "a559459cf88a35382775f2c80f61701687639fb531ad4ac02ba6b51d46b451df",
+          "size": 6365
+        },
+        {
+          "path": "web-guides/ui-behaviors/highlight-text-ranges.md",
+          "sha256": "5d769ceba3ede009799820c5a2fed9656ca06c6ed7038ef85afbf40fcb3d402d",
+          "size": 6525
+        },
+        {
+          "path": "web-guides/ui-behaviors/interactive-content-reveal.md",
+          "sha256": "370ce4169b73a5bc745786dbb2455456c86d43421464a6f7e29cc9135cc730d0",
+          "size": 5846
+        },
+        {
+          "path": "web-guides/ui-behaviors/interest-triggered-action-previews.md",
+          "sha256": "ab16aa5f77cdd9f3f777509025b743ec5cab9b0500b3fb11f385946f34890a5b",
+          "size": 5775
+        },
+        {
+          "path": "web-guides/ui-behaviors/light-dismiss-a-dialog.md",
+          "sha256": "7e0a059f72fd761aa2173f13cda52e3e3a6d624e586ebf27b9b0cf5be4ac2e44",
+          "size": 4244
+        },
+        {
+          "path": "web-guides/ui-behaviors/motion.md",
+          "sha256": "332a13a46a95bcea8f20385f95c19c0eda49aeeb613c29acdde4f11a9ce76824",
+          "size": 7787
+        },
+        {
+          "path": "web-guides/ui-behaviors/move-dom-element-without-losing-state.md",
+          "sha256": "98442d73f34e865e9b4faaf86fc3fe8468e4452851641815e761c97ac4bae130",
+          "size": 3851
+        },
+        {
+          "path": "web-guides/ui-behaviors/parallax-scroll-effects.md",
+          "sha256": "2f464df489cf7289c980c3ade5ff620afb5afecf546e0d8be093ff791067b9a1",
+          "size": 9753
+        },
+        {
+          "path": "web-guides/ui-behaviors/persistent-top-layer-ui.md",
+          "sha256": "bb1610227b1098fc30a4ee28adfc1e943a6f2ade9b97ff991aed2ffcef3a27e6",
+          "size": 2345
+        },
+        {
+          "path": "web-guides/ui-behaviors/physics-based-easing.md",
+          "sha256": "b1bbe494a75fdf31e36af25d7f37b7af01250394e2b317c3f0f8b517ef51f040",
+          "size": 5954
+        },
+        {
+          "path": "web-guides/ui-behaviors/platform-controls-dismiss-dialog.md",
+          "sha256": "7562a746db5c6c7c4f5e93a5711015b997ae4015455245e43f008caed61e6e0c",
+          "size": 3480
+        },
+        {
+          "path": "web-guides/ui-behaviors/prevent-page-scroll-under-modal-dialog.md",
+          "sha256": "33ef136d35c34a4fc1b6ab3e1f64dd523910cb734e3cd0e4790d135b106c5d2c",
+          "size": 5089
+        },
+        {
+          "path": "web-guides/ui-behaviors/same-document-transitions.md",
+          "sha256": "2bc5e0af24ad534d4b3ae336aa2afd229da1eb3951101c19ad6c08ac09a974b5",
+          "size": 8485
+        },
+        {
+          "path": "web-guides/ui-behaviors/scoped-component-transitions.md",
+          "sha256": "44352258d7b5e0852f78367045d771d270e733246a7732bb7aa56a29d8924744",
+          "size": 12024
+        },
+        {
+          "path": "web-guides/ui-behaviors/scroll-completion-effects.md",
+          "sha256": "82dbce83a4618efd43bc1be822cc1350fac6f7805b5c9a5bab5995e350fb8d12",
+          "size": 7630
+        },
+        {
+          "path": "web-guides/ui-behaviors/scroll-entry-exit-effects.md",
+          "sha256": "b33f4197dd98525635e6ecb652a405415658db361001aa421743cea311a0cdb4",
+          "size": 10057
+        },
+        {
+          "path": "web-guides/ui-behaviors/scroll-snap-realtime-feedback.md",
+          "sha256": "8f73828d38765ca3ec8949e5f154c009173341e52edf7f2f5976c938fd6309d6",
+          "size": 10987
+        },
+        {
+          "path": "web-guides/ui-behaviors/scroll-snap-state-sync.md",
+          "sha256": "f24bedcaab8ea76dcc5b074cee58683d404287fd8fbaf2014914f18f878f0288",
+          "size": 5546
+        },
+        {
+          "path": "web-guides/ui-behaviors/scroll-target-on-load.md",
+          "sha256": "70d70f3d474189208de76f5fc76c84e19626ba3cab29fe3af4f7ecd8285baf69",
+          "size": 5949
+        },
+        {
+          "path": "web-guides/ui-behaviors/scrollytelling.md",
+          "sha256": "7f3a25a84f74a1e31f5a3d9fc1fb93d4b80a24b4e822b59614ed9433f114032d",
+          "size": 9013
+        },
+        {
+          "path": "web-guides/ui-behaviors/search-hidden-content.md",
+          "sha256": "aa36a5c80316d2c395cc953a2d1c642973f4cf9ba5d77c342c6b12f78d8db722",
+          "size": 7235
+        },
+        {
+          "path": "web-guides/ui-behaviors/sortable-table.md",
+          "sha256": "f37da303bd8a6146b927c3d17d2e87b962f3412e75a3f380c59a5048c940bd24",
+          "size": 9011
+        },
+        {
+          "path": "web-guides/ui-behaviors/spatial-navigation.md",
+          "sha256": "edbc7cc716299a9acc810ebfc3fa9607e82aa9ca0d2b832c87890173a612fc67",
+          "size": 6937
+        },
+        {
+          "path": "web-guides/ui-behaviors/swipe-to-remove.md",
+          "sha256": "9b258a1f9f1233fc88266b512d7bae7048ccc6eff94422762878b49a166511ad",
+          "size": 34703
+        },
+        {
+          "path": "web-guides/ui-behaviors/swipe-to-reveal.md",
+          "sha256": "65d3df7c32c33c3891aaef887b4f72e5eb2cdb19c7ecb47dad17549ac559055e",
+          "size": 14518
+        },
+        {
+          "path": "web-guides/ui-components/accordion.md",
+          "sha256": "3c0bcd860dd992e7ce41877572d061e3b40d846fa2c98b07fecb2624916cde98",
+          "size": 15102
+        },
+        {
+          "path": "web-guides/ui-components/app-menus.md",
+          "sha256": "53a46b011975b28e829fdef9c8e0cf24f9221f5069f7c9053aabbf50c6adf595",
+          "size": 16817
+        },
+        {
+          "path": "web-guides/ui-components/breadcrumbs.md",
+          "sha256": "07a93c271bba3523f7e35d7db22bf678d00c3bc043132bdb82e3ed45197cc61a",
+          "size": 12894
+        },
+        {
+          "path": "web-guides/ui-components/card.md",
+          "sha256": "18099aaca072463e69ad356a1bc4840002d566d4c13e3fa615e0bb899924d3e5",
+          "size": 8413
+        },
+        {
+          "path": "web-guides/ui-components/carousel.md",
+          "sha256": "284773a2f0447de1f59424fc6220d7bf12f1025193fe7b305779fe89af184b42",
+          "size": 19827
+        },
+        {
+          "path": "web-guides/ui-components/checkbox.md",
+          "sha256": "fd04484f6aef1fd550488d6d6bc9473f09bfc29aa30a37ff10a809b4950c5a76",
+          "size": 5878
+        },
+        {
+          "path": "web-guides/ui-components/context-menu.md",
+          "sha256": "d33642e45f04ade93b83db334976a38a8767dd9219e4848169381430303bcedc",
+          "size": 11785
+        },
+        {
+          "path": "web-guides/ui-components/copy-button.md",
+          "sha256": "b55ac2c3376a63a3f9fa39dff3c25413f68dbaa68e85fcce12494f99bd1000c7",
+          "size": 15754
+        },
+        {
+          "path": "web-guides/ui-components/dark-mode-toggle.md",
+          "sha256": "2a99ef825c4a67a75c2b48f8c1e364bdcc59e5ab2ef0345688a8515b44856211",
+          "size": 9388
+        },
+        {
+          "path": "web-guides/ui-components/dialog.md",
+          "sha256": "6b6557396adca4793763452e43828975896956d7a47a1cb5b92dba2e27782a88",
+          "size": 13252
+        },
+        {
+          "path": "web-guides/ui-components/hovercard.md",
+          "sha256": "b2b62a4d5a49d5c83969eba0000ad1b648b50c7bbde7008b79cc61ef3c3e94ed",
+          "size": 22406
+        },
+        {
+          "path": "web-guides/ui-components/menu.md",
+          "sha256": "0b051a9edda19fbb40c3f657c325c24dace8e8d281204e47ddf718a500f25067",
+          "size": 33165
+        },
+        {
+          "path": "web-guides/ui-components/navbar.md",
+          "sha256": "50ac5bad9fc12384c595055e953563de9d048be5d726f7aebd067931083829aa",
+          "size": 18900
+        },
+        {
+          "path": "web-guides/ui-components/navigation-drawer.md",
+          "sha256": "94597ab44b89e25feb43be3696bca5e420334c25bc236b3f2eed7f39d614dc56",
+          "size": 20826
+        },
+        {
+          "path": "web-guides/ui-components/persistent-app-tours.md",
+          "sha256": "05ea0a4572830fea2867259abdf455e60737fb5c54aefdda01a1a5a7e7942928",
+          "size": 12084
+        },
+        {
+          "path": "web-guides/ui-components/persistent-toast-notifications.md",
+          "sha256": "1baf86c6e3cb3e1be754c25792ca50102e83cdcf4f56023c6b9ecfa654a9fea8",
+          "size": 14671
+        },
+        {
+          "path": "web-guides/ui-components/progress-ring.md",
+          "sha256": "74024b26be275efdbdbe3650f0d04b398bba039e058ff6db5237fc6eea488c3e",
+          "size": 7212
+        },
+        {
+          "path": "web-guides/ui-components/progress.md",
+          "sha256": "50e3067565662bd56f75b36704982c0c122d5759b00878e502334935a995fc54",
+          "size": 10867
+        },
+        {
+          "path": "web-guides/ui-components/scrollspy.md",
+          "sha256": "a83db4a958107003caf33d95ffb041e5003855560e7339215526f3120c7f2b19",
+          "size": 7036
+        },
+        {
+          "path": "web-guides/ui-components/skeleton.md",
+          "sha256": "77b26128a1b2d8eda643ceb063a202278590257f04d98aa6069b5c2e0c1c2ea1",
+          "size": 19925
+        },
+        {
+          "path": "web-guides/ui-components/spinner.md",
+          "sha256": "f138ff2df179d3f6e89b48cb75a4724ce853ecd2b874101190f635b64d24c0a8",
+          "size": 6025
+        },
+        {
+          "path": "web-guides/ui-components/stack-drill-down.md",
+          "sha256": "7f85fed871903386daca946372d60f34e413a13a4e1f1bd6c8b3a2337dda26fc",
+          "size": 37348
+        },
+        {
+          "path": "web-guides/ui-components/tabs.md",
+          "sha256": "9621168dd25f18a89e2018d18de4af5ef7658f8074d0b3247415bc28b4470ae8",
+          "size": 22204
+        },
+        {
+          "path": "web-guides/ui-components/toolbar.md",
+          "sha256": "289ad7191f9aaace94e60ac105ad2bfd4461019fd5124b77479b54408983f045",
+          "size": 22862
+        },
+        {
+          "path": "web-guides/ui-components/tooltip.md",
+          "sha256": "066a7aa22d7530a032b0efd950ff55f0091a3c416179dc875adb20c4a7f8d45e",
+          "size": 21179
+        },
+        {
+          "path": "web-guides/user-experience/content-first-noise-reduction.md",
+          "sha256": "79955db12fc6b6511e6befc15b30191bc9f55de790471581802be0a320e125e5",
+          "size": 9024
+        },
+        {
+          "path": "web-guides/user-experience/form-factor-adaptation.md",
+          "sha256": "3a9029fff36f9f95bdde195280cd47ce23278409f980be6334f0198300181932",
+          "size": 7707
+        },
+        {
+          "path": "web-guides/user-experience/natural-interactions.md",
+          "sha256": "db17c2ef18a31923fcea26d816276ba18314c1ead2776f761b2d39b4ae334dfc",
+          "size": 10490
+        },
+        {
+          "path": "web-guides/visual-design/adapt-scrollbar-to-contrast-preferences.md",
+          "sha256": "77ad439049922b3721cee88302395654536c8918f8db5086c211739e4db58446",
+          "size": 3993
+        },
+        {
+          "path": "web-guides/visual-design/apply-webgl-shaders.md",
+          "sha256": "46c13d09d47b7e17e8c3f3c8d45e92152fc2f7465cf92b628403368821a163d7",
+          "size": 13434
+        },
+        {
+          "path": "web-guides/visual-design/browser-ui-theming.md",
+          "sha256": "1276ba601bb6c69f2197bb0d50e645017f6cd5825ac63bd579a528944eebd845",
+          "size": 4231
+        },
+        {
+          "path": "web-guides/visual-design/color.md",
+          "sha256": "4a6051491fddc3c9b7c2f88affb3a9b15ac4ff815bf8b271aa1b6f4757965b67",
+          "size": 4843
+        },
+        {
+          "path": "web-guides/visual-design/complex-shapes.md",
+          "sha256": "dad784ec45a78656fe6eb3f4be32132f50d6517dd25b087ece2b7b9dcaa6de36",
+          "size": 3592
+        },
+        {
+          "path": "web-guides/visual-design/contrast-color.md",
+          "sha256": "a862883250106412fcb91889d89b97d808127ff59a9d7c2eae2a5db1715d918d",
+          "size": 8319
+        },
+        {
+          "path": "web-guides/visual-design/custom-text-decorations.md",
+          "sha256": "963d1597ceb4c54fa193320ee2aa6bc85cf5b95bed6cd99f0ca832a33516154c",
+          "size": 16878
+        },
+        {
+          "path": "web-guides/visual-design/customize-scrollbar-color-and-thickness.md",
+          "sha256": "0da9848aeb53787a1ad062298df38e93ab7d6b1783cf6d5db8a841dfb37a30ab",
+          "size": 3298
+        },
+        {
+          "path": "web-guides/visual-design/dark-mode.md",
+          "sha256": "c57fdef7a64529c61a2579969fc8d8a2053f80ae874b09174b00167b3a25d124",
+          "size": 17518
+        },
+        {
+          "path": "web-guides/visual-design/element-shape.md",
+          "sha256": "1bc303b63bf86de9a079e97012e8d6a28c07cfcc020a85cddce93e17172330c9",
+          "size": 19825
+        },
+        {
+          "path": "web-guides/visual-design/equal-width-text-lines.md",
+          "sha256": "f0ecebf310b9523bf1761941a6035b3b117eaeaf7eebebf7a46f464b730ed7a5",
+          "size": 6542
+        },
+        {
+          "path": "web-guides/visual-design/export-html-media-from-canvas.md",
+          "sha256": "99d619561dd93d230b1466abb5f5978dea8b0b31404e2812347b9f4098a484f5",
+          "size": 17583
+        },
+        {
+          "path": "web-guides/visual-design/expose-canvas-content-to-browser-features.md",
+          "sha256": "3cd9d993befe6a612165d6d1c32211a779f705cbd3190358fa12ce6303d71312",
+          "size": 20105
+        },
+        {
+          "path": "web-guides/visual-design/improve-text-layout-and-legibility.md",
+          "sha256": "5b6ab6845b100f39ee2dd40abc905cd9b99af9fb4b701f5c507817d77fe325af",
+          "size": 5210
+        },
+        {
+          "path": "web-guides/visual-design/interactive-content-in-3d-scenes.md",
+          "sha256": "c0bb3ee4c5d443647c6efdb5f68c6e760a791374e983feacabc53494aa5f9bd3",
+          "size": 19599
+        },
+        {
+          "path": "web-guides/visual-design/precise-text-alignment.md",
+          "sha256": "c7061a6c41065d52c26b9ad29d1ec4a48edde43e70af2f97a24252840efa56b4",
+          "size": 4872
+        },
+        {
+          "path": "web-guides/visual-design/shaped-cutouts.md",
+          "sha256": "6de1c4d19bb48b2eb9b14c7708cdf69ab51e33203b41fef7bae90c1b0ee7a569",
+          "size": 7311
+        },
+        {
+          "path": "web-guides/visual-design/teaser.md",
+          "sha256": "8c6b8dd82906109522e63d493e21e9a89ecd84fb615060506fda3188492989a7",
+          "size": 6021
+        },
+        {
+          "path": "web-guides/visual-design/typography.md",
+          "sha256": "f72047c1af0828ba0def676c58900bdc8ba3f9f3205507852172af00eadfc828",
+          "size": 3678
+        },
+        {
+          "path": "web-guides/visual-design/visual-effects.md",
+          "sha256": "35a88c1127379a32d1f9e106d2fb6fd22f0fb462ebf7f8b8c6e4237203283a54",
+          "size": 4907
+        },
+        {
+          "path": "web-guides/visual-design/visually-stable-font-fallbacks.md",
+          "sha256": "5abff774ec3f29204e47fa64c29923a7ecaf33968ed8df4d644ccccf85f0369e",
+          "size": 2978
+        },
+        {
+          "path": "web-guides/visual-design/visually-stable-mixed-fonts.md",
+          "sha256": "be0e8769f8da79e5ba7758354fbd5ddbda4996fe9240bb25808fbfab1bb36f1e",
+          "size": 2914
+        },
+        {
+          "path": "web-guides/visual-design/visually-texture-content.md",
+          "sha256": "a7607a7d1144fd2883898219e96a13e6276305fecac26a66df9e9f7eb134a39b",
+          "size": 3814
+        }
+      ]
+    },
+    {
+      "name": "impeccable",
+      "fingerprint": "1b715eb39b256d5a3b39db3da11c46c7782a6705d94a79a97b5390cd8ec61624",
+      "fileCount": 52,
+      "source": "https://github.com/pbakaus/impeccable",
+      "licence": "Apache-2.0",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "LICENSE",
+          "sha256": "02bb8c3b4e70190e3986c0404ad2fd8d639b4f534252d82379cc1b502b6d1812",
+          "size": 10766
+        },
+        {
+          "path": "NOTICE.md",
+          "sha256": "8c71f64b2cfcfedcb927ae7e3ef2220279f5c516611d3f5487b291add8cc1308",
+          "size": 1966
+        },
+        {
+          "path": "SKILL.md",
+          "sha256": "e7afbe39bed0e5d87f75535c587a95086488a0064af54177fadbc3af25563c12",
+          "size": 8227
+        },
+        {
+          "path": "reference/adapt.md",
+          "sha256": "ea9dfb9576f5f6566d488e3f2b9b3770e974e2b4b05d6e69724898f1e16845dd",
+          "size": 11375
+        },
+        {
+          "path": "reference/adapt.native.md",
+          "sha256": "acbeecbcbf6558d438ed4aec6b85027d72587bf181b8ae12d4dfbe8dce62e9a5",
+          "size": 3910
+        },
+        {
+          "path": "reference/android.md",
+          "sha256": "43780abcf10ac12a569d98001ae38af2b337727a0f7ce66268246ac1d54b5d34",
+          "size": 4203
+        },
+        {
+          "path": "reference/animate.md",
+          "sha256": "fc2a6bc9956618698ea468244d6af39bc30037493f36af9136cf62aaa9cfcb92",
+          "size": 8747
+        },
+        {
+          "path": "reference/audit.md",
+          "sha256": "f20235eb95370ee9a61011779c7dec6abe9dee2868b4f56f68f4a68f0fc9bcad",
+          "size": 12694
+        },
+        {
+          "path": "reference/audit.native.md",
+          "sha256": "38759910f1a908ec41725d5a1b4fe56b3dd1b76863c28073afce9f0f2cf8967a",
+          "size": 9272
+        },
+        {
+          "path": "reference/bolder.md",
+          "sha256": "7c8a1bc801a49c2c2e51765bb663d5b8bc5b3cd0021876844a5ded9e07c780cc",
+          "size": 3486
+        },
+        {
+          "path": "reference/clarify.md",
+          "sha256": "6c382f8283756e8a693d832b750f7e4cbff1ca5bdcc3825b2b4ef4da9f21876a",
+          "size": 4590
+        },
+        {
+          "path": "reference/colorize.md",
+          "sha256": "d1fbd55074abb2251bdaa03749d34acc42c38e46e47549f18f5848df57d43c42",
+          "size": 4537
+        },
+        {
+          "path": "reference/component-review.md",
+          "sha256": "7780461422046ea2d7ae8b62558cbcb2a32a3c8160af8f1cb16f3c434abc00bc",
+          "size": 7954
+        },
+        {
+          "path": "reference/craft-floor.md",
+          "sha256": "bec99599dca08d32171311d750fbeb665e50bdf4d6ef28298623f7881b4a8cd0",
+          "size": 4013
+        },
+        {
+          "path": "reference/craft.md",
+          "sha256": "9205e222bc6565b37fb504ceec93233c2d2a456802b69d16e6b1c44723907c4c",
+          "size": 555
+        },
+        {
+          "path": "reference/critique-rubric.md",
+          "sha256": "ba070404e3f61c62b40c25a5d096b803825408de12a0fbb559b1587c89692866",
+          "size": 19937
+        },
+        {
+          "path": "reference/critique.md",
+          "sha256": "7cbd9d5a8c9ec43abad78397dd9dad5be3b160864c624aa5e5b0dcb6f441dc2e",
+          "size": 20077
+        },
+        {
+          "path": "reference/degraded/asset-producer.md",
+          "sha256": "d9e6cf59768bd442c43cd5e06823928ba8b9cc72b1fd19c86ccd80765549d119",
+          "size": 8450
+        },
+        {
+          "path": "reference/degraded/documenter.md",
+          "sha256": "5a175082e1357b20cbf25c965e18b520700aa441d9fdb76757cc43fc590b9305",
+          "size": 3834
+        },
+        {
+          "path": "reference/degraded/finish-reviewer.md",
+          "sha256": "905e318d3664baae7ac01afa8d52446e8e9aff92ed549a582cd71f6569411ae9",
+          "size": 16751
+        },
+        {
+          "path": "reference/degraded/manual-edit-applier.md",
+          "sha256": "4e377450509b555420c94d7c63e4273c4cf304c8aa8825766d1c945e24f09a3a",
+          "size": 6730
+        },
+        {
+          "path": "reference/degraded/motion-reviewer.md",
+          "sha256": "363003cd992724abdec08c30d54e79e33829d1938b5f875a7770be98d15e043f",
+          "size": 6666
+        },
+        {
+          "path": "reference/delight.md",
+          "sha256": "56500b1f9d2fcec8324d7f448d813048b5831a46d3feeb1055bd3eb17ec3660f",
+          "size": 3716
+        },
+        {
+          "path": "reference/distill.md",
+          "sha256": "a5702d46b5a17a38c555044439c2e76585848ee8c5a74b8470fa5de06aaa03f8",
+          "size": 5626
+        },
+        {
+          "path": "reference/doctor.md",
+          "sha256": "7a2a50c7006e69bf392ea8614b09343aad1ab76896007d13513853cedea87011",
+          "size": 3849
+        },
+        {
+          "path": "reference/document.md",
+          "sha256": "282aefa610a07d1bdb0328e91d7c735ee1086453ec77bd984309f43b6788e8ff",
+          "size": 13857
+        },
+        {
+          "path": "reference/extract.md",
+          "sha256": "29044a3df6598786b2f9023af89aa6683b9745b7cd9a0c89386da2d0e50e0166",
+          "size": 3337
+        },
+        {
+          "path": "reference/generate.md",
+          "sha256": "8afed3e0fe8055555c4434624133adcd7f2b08f1756c45271cfd9eaba54b4a8b",
+          "size": 8115
+        },
+        {
+          "path": "reference/harden.md",
+          "sha256": "865b1ddd58f96c2d1b90dcbb1109cd0e66183bfc3feccc9638ba5ba082e5dcab",
+          "size": 11336
+        },
+        {
+          "path": "reference/hooks.md",
+          "sha256": "e4eff4bfefbc04844c39b3e1c8688b6bc290852e419c5a4a92f371d346a63377",
+          "size": 10511
+        },
+        {
+          "path": "reference/init.md",
+          "sha256": "c21fbad192978ab7901187fbaa84deddbf6da06df04b8abb318a47fe398b2e91",
+          "size": 8762
+        },
+        {
+          "path": "reference/ios.md",
+          "sha256": "40c87038b5f75147a5952a96237acf312a327bf70c1bcd8e0a5f064625ae9668",
+          "size": 3812
+        },
+        {
+          "path": "reference/layout.md",
+          "sha256": "3a858ec08ada9c56d49ee7a46f1728bedf411cabbffa1cac417533e6224fba5d",
+          "size": 5174
+        },
+        {
+          "path": "reference/live-setup.md",
+          "sha256": "fceb33b230981ccde3b65fbf56d25b9d7e01add2a94a2d1d66999c8f82a8802c",
+          "size": 5914
+        },
+        {
+          "path": "reference/live.md",
+          "sha256": "978ea64fa85c87188f653323823d08a031a26aca98c4fc26de390ce65004e2ae",
+          "size": 24100
+        },
+        {
+          "path": "reference/mode-operate.md",
+          "sha256": "7a52dd7a94ee75f6ae89542c86a1b6e1d306812b16e0d9dbf12d4acad44d148b",
+          "size": 4716
+        },
+        {
+          "path": "reference/mode-persuade.md",
+          "sha256": "21e78c8a77badb3f83290cd4577ed3b24bd4dd3b57136d7da75733d4f3ee9ac0",
+          "size": 3638
+        },
+        {
+          "path": "reference/mode-read.md",
+          "sha256": "a569989e6a3d6453b4c45e9474e162a15cc54e11732ac6baa7990a6e7cccc0b5",
+          "size": 4396
+        },
+        {
+          "path": "reference/new-work-comp.md",
+          "sha256": "5f547867bfeeaddf3e077a1b851da69b0a9e3c8c8c4ce31a7d5620bc962a54db",
+          "size": 14569
+        },
+        {
+          "path": "reference/new-work-world.md",
+          "sha256": "692f68c64964383f8fbb6b6d7d9c06e760cb0cec10f23455ff2ed06a3b18dd72",
+          "size": 20904
+        },
+        {
+          "path": "reference/new-work.md",
+          "sha256": "beb7df7e028ec14eeec6abc55e6b801fc181c9848055dcba08f4185e6993a2f3",
+          "size": 23584
+        },
+        {
+          "path": "reference/onboard.md",
+          "sha256": "9fa9e5cd55b00cc17ddf0d8053b8f238ad833d0d4527933257d9f1622833c8de",
+          "size": 7966
+        },
+        {
+          "path": "reference/operate.md",
+          "sha256": "66db3c97508195074f8dbaee1bf964dc69424c99d3d0ac2b65bc8ceac966e37f",
+          "size": 4307
+        },
+        {
+          "path": "reference/optimize.md",
+          "sha256": "7ecc07226fa99b198eba37ea57f3c3e2465a80cc65093f0098dc888f7ee27273",
+          "size": 7577
+        },
+        {
+          "path": "reference/overdrive.md",
+          "sha256": "3dcde0d10ba7098b8fc10557663ec10af3505d72cb78282e9a9168ade0ef1009",
+          "size": 9192
+        },
+        {
+          "path": "reference/polish.md",
+          "sha256": "d2c01f911955b8988b40f6d09f18b3cc52be8953cacfc031b8792cf0504ea5ea",
+          "size": 5805
+        },
+        {
+          "path": "reference/quieter.md",
+          "sha256": "51592b206ae91048701d221391a1ecd9011c6a103ecf8f2c29d7c0896198ecf5",
+          "size": 4996
+        },
+        {
+          "path": "reference/region-map.md",
+          "sha256": "5c0d1dca9ab72c3ae4a0ea728d6acecf8af980a5b7defa1c7a3924992b62f69a",
+          "size": 3340
+        },
+        {
+          "path": "reference/routing.md",
+          "sha256": "8778973d7d48a1167cc285fd0bb36f49fecef3843f07f0e617b9588aa7329dbe",
+          "size": 3455
+        },
+        {
+          "path": "reference/shape.md",
+          "sha256": "e037e5165c316255fde107dadfbdd34aaf9064941c751a066bf57014d48e2317",
+          "size": 3684
+        },
+        {
+          "path": "reference/typeset.md",
+          "sha256": "d396acf7175988f5bad611eac7d99d0d7c64db061585fd2aab9310bad974a57b",
+          "size": 7048
+        },
+        {
+          "path": "reference/visualize.md",
+          "sha256": "6a74c280102fef7b22f8764ae2afa604094a90fd49a698b56d726a5998ce7a80",
+          "size": 14089
+        }
+      ]
+    },
+    {
+      "name": "implement-spec",
+      "fingerprint": "460b5bed092e5272473db532791719c122c032d6eab012df42accc7183be7d1a",
+      "fileCount": 2,
+      "source": "https://github.com/mattpocock/skills",
+      "licence": "MIT",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "1993a473cec40ac85d081c112cdffdc63ec3267c2e412055ad09e013a2f623d1",
+          "size": 2835
+        },
+        {
+          "path": "agents/openai.yaml",
+          "sha256": "fd41efb42c60c96320d6531be7e4bf15cbf5518cd652d57dff27ccffa46988e9",
+          "size": 168
+        }
+      ]
+    },
+    {
+      "name": "improve-animations",
+      "fingerprint": "01c96d9f6be38423d2e27c898ca74bf86039083a011c8b3fe9f1004ce8d1df73",
+      "fileCount": 10,
+      "source": "https://github.com/emilkowalski/skill",
+      "licence": "MIT",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "AUDIT.md",
+          "sha256": "d4b1b69be3be35c38bb38429645b154785aee0d05a65ea137d8622cbf6fb461f",
+          "size": 7772
+        },
+        {
+          "path": "FIND.md",
+          "sha256": "224616a74792957d817370bb76ecd8f8e7e14c8da8de0bec7737fced71e8b79c",
+          "size": 8913
+        },
+        {
+          "path": "INTERRUPT.md",
+          "sha256": "45e5a87c397594c6374fc44bf1a967163bf5eebf51707411c3e08cd510488ba7",
+          "size": 4340
+        },
+        {
+          "path": "LICENSE",
+          "sha256": "4ff5bdb7887ec1435c9cab0e8d1a7caee704d894d65c2a008ccc68b1cc2f260b",
+          "size": 1070
+        },
+        {
+          "path": "PERFORMANCE.md",
+          "sha256": "8c1bedef778e7d2c91fbf817e23d6111b189f18f2a7516228e90c96302830ea8",
+          "size": 13191
+        },
+        {
+          "path": "PLAN-TEMPLATE.md",
+          "sha256": "fadbace9ac9492b69e9ea159d2c20634dc86c1578e5a8ccd1c5aa5926774f9b8",
+          "size": 2912
+        },
+        {
+          "path": "REMOVE.md",
+          "sha256": "ac52192d470ac124c05e877661361c5d34213f8f553e576c4d8a6c3f5c4966ce",
+          "size": 10296
+        },
+        {
+          "path": "REVIEW.md",
+          "sha256": "d339f532132039e097885ade6fde8812c10b0e51fd55323cc8432fcc7c6ce99b",
+          "size": 8620
+        },
+        {
+          "path": "RULES.md",
+          "sha256": "3552cf8e99ce4ac6783a656647a17189876d22375355666535de5a4dda265a13",
+          "size": 11884
+        },
+        {
+          "path": "SKILL.md",
+          "sha256": "1c309fd599718e051e81649e497fbea8101bdb0b3cbdd76db8ad637d9005d73c",
+          "size": 4655
+        }
+      ]
+    },
+    {
+      "name": "make-interfaces-feel-better",
+      "fingerprint": "e913f96ba672aeab20eea03fbb5243a2cec1c8a98f45065252530b46ad3d4607",
+      "fileCount": 11,
+      "source": "https://github.com/jakubkrehel/make-interfaces-feel-better",
+      "licence": "MIT",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "LICENSE",
+          "sha256": "ed1dfe988fc40511b4845ccd9050a143a2002fee3bedc8064c47fa342b5d8d4f",
+          "size": 1069
+        },
+        {
+          "path": "SKILL.md",
+          "sha256": "1cbabbffea98c7577c89ec51be540cb0b29b3c5ff350a213d3a735b788a2ae23",
+          "size": 4470
+        },
+        {
+          "path": "agents/openai.yaml",
+          "sha256": "cfd001d736ca9f821cd2b6983c2a2d22f6eca7247f7737343ac2c4cf74ee1341",
+          "size": 137
+        },
+        {
+          "path": "animations.md",
+          "sha256": "6db12a3670b3f57febff4b9d9d1af4d131b0c094f6bcb69bd27c257aa7e20b75",
+          "size": 5802
+        },
+        {
+          "path": "feedback.md",
+          "sha256": "1f1906463dfed16029777a42c316b7bc5b44ad8a683112ab9dcf06028aeba16d",
+          "size": 2348
+        },
+        {
+          "path": "icons.md",
+          "sha256": "72dab5aad3cd6fc443d449fb95fbd427b253a93c89e66a2b1edae86a0c5ca9a7",
+          "size": 2463
+        },
+        {
+          "path": "interactions.md",
+          "sha256": "a7cdaf1af28ebcbc93bab7b01a9cc808b8f380a8fa17cfd0c223d45318f92088",
+          "size": 3823
+        },
+        {
+          "path": "performance.md",
+          "sha256": "6d8e2a6c63d698c924c4f9c295f28ed2341eb405bf7f920059dd303c1a406412",
+          "size": 1909
+        },
+        {
+          "path": "review.md",
+          "sha256": "ed3c3ce70560428a03923db53611d654e7f4f6298978d2a6d7bbfcb8f6b15206",
+          "size": 3957
+        },
+        {
+          "path": "surfaces.md",
+          "sha256": "6fbaabf1a1e0110a5117c3bc2addf54f03005d69cad75929f1ab556165e8dee6",
+          "size": 4274
+        },
+        {
+          "path": "typography.md",
+          "sha256": "359657123e357e659db05c1a722910370c0f6b42c9e8b570a1ac7aa3e9b1af5f",
+          "size": 2969
+        }
+      ]
+    },
+    {
+      "name": "mcp-allowlist",
+      "fingerprint": "e751a9875bfd33fbec8490360c161b86f84354e243df9fb1ffce8f2ae730cc50",
+      "fileCount": 1,
+      "source": "local",
+      "licence": "not on record",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "ac13a3c99acc652227bbe964e6f529bfb05b89459e4a819064230a30bac59be6",
+          "size": 3027
+        }
+      ]
+    },
+    {
+      "name": "mobile-native",
+      "fingerprint": "de6debb26e605c500b5436e83c524ff7876882341e8dc64ac463fb6602944ae4",
+      "fileCount": 2,
+      "source": "https://github.com/emilkowalski/skill",
+      "licence": "MIT",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "LICENSE",
+          "sha256": "4ff5bdb7887ec1435c9cab0e8d1a7caee704d894d65c2a008ccc68b1cc2f260b",
+          "size": 1070
+        },
+        {
+          "path": "SKILL.md",
+          "sha256": "eae237a933b6d8e7675603c93f352e61375f00d2eadf53a7c02733a9f8417a7e",
+          "size": 17704
+        }
+      ]
+    },
+    {
+      "name": "pr",
+      "fingerprint": "4e2f616335636ee8c058cf30367fb687e2c4dd77b9d65cc60cd519bd17ed6d32",
+      "fileCount": 3,
+      "source": "https://github.com/mattpocock/skills",
+      "licence": "MIT",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "CREDITS.md",
+          "sha256": "a7a087127665d7298a72280ef6e19c41ad8404523712a788c8dc3ab414bc2497",
+          "size": 604
+        },
+        {
+          "path": "SKILL.md",
+          "sha256": "ab63f1cf78647389edcd386c9427c5dfca27ed2836930c24773ffee834c19bcd",
+          "size": 4169
+        },
+        {
+          "path": "agents/openai.yaml",
+          "sha256": "2295b586624db4ef546f3fd4695492f039d941a46d8a1593a702ce3ca511b8ad",
+          "size": 93
+        }
+      ]
+    },
+    {
+      "name": "pwa-review",
+      "fingerprint": "b4de3bbf86453fd670a5e2e05f2005399167bbc362f5826f1d31546741d5295c",
+      "fileCount": 5,
+      "source": "https://github.com/NexFabric/pwa-review-skill",
+      "licence": "MIT",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "LICENSE",
+          "sha256": "12f3e17fb44ac2cdb75da8ee678cb992b7abc615e0b1c1801b8e99a61fe1621c",
+          "size": 1062
+        },
+        {
+          "path": "SKILL.md",
+          "sha256": "2482b7d6fb4b6f2bf338d9bd2b8a7b49e1549605caf33e9e263cf7936241f541",
+          "size": 29928
+        },
+        {
+          "path": "references/fix-recipes.md",
+          "sha256": "f98de0ffa4370d65283fd28322d025200561e7a68982ee7cdaabbb0c4e9de110",
+          "size": 9761
+        },
+        {
+          "path": "references/platform-notes.md",
+          "sha256": "58e5a4ec41d8ced2962ddd3d0e7188cd59bf90ec3bb5538765309f483418d964",
+          "size": 7274
+        },
+        {
+          "path": "scripts/collect.py",
+          "sha256": "9d0579e08c4df0cf1d7c981290a03b6cbd12016ef9207c01ee28fef866d0ccde",
+          "size": 35580
+        }
+      ]
+    },
+    {
+      "name": "scrapling",
+      "fingerprint": "6191fc87be548878e5821bf41ad604e0e8f2bf64aba3068d9eeb5dbf08c1d105",
+      "fileCount": 25,
+      "source": "https://github.com/D4Vinci/Scrapling",
+      "licence": "BSD-3-Clause",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "LICENSE.txt",
+          "sha256": "5c782ef0346e4fbfe0dc76fd435f181a0f1e4a1a7a6b13c169c6e74314ff5964",
+          "size": 1499
+        },
+        {
+          "path": "SKILL.md",
+          "sha256": "3b9eced237fc5c1774cc9d16230ac55d28db706eaed5982d06f52aeb3552df2b",
+          "size": 27590
+        },
+        {
+          "path": "examples/01_fetcher_session.py",
+          "sha256": "05fdb45c20a304f0fc8c979eabe7eb78b467951219be7b0a6a45d44c05b3ff68",
+          "size": 853
+        },
+        {
+          "path": "examples/02_browser_session.py",
+          "sha256": "786c2925550d36f0cfb84c0d53736ada24e7a5b6c0e0ad3f043a46d27a0dee33",
+          "size": 954
+        },
+        {
+          "path": "examples/03_stealthy_session.py",
+          "sha256": "a461dd666b82ce478e4bfdb966724d1c1b8807a3a10ce6b918d449c4d553bd4d",
+          "size": 952
+        },
+        {
+          "path": "examples/04_spider.py",
+          "sha256": "2a899a24ebc827bec0b395f60d276813a99d27575255d28ede30e2cce38beac7",
+          "size": 1941
+        },
+        {
+          "path": "examples/README.md",
+          "sha256": "b4ca830ebb7385eb0c47ef3b7cc8f577aedd5dfdb41c0b379946fb65e0071f17",
+          "size": 1377
+        },
+        {
+          "path": "references/building-rag-systems.md",
+          "sha256": "6caf201c1e3bc55071f950457db8a40b93afb3395de98c435e30a426b8055a99",
+          "size": 4934
+        },
+        {
+          "path": "references/fetching/choosing.md",
+          "sha256": "a2aeeca0f256e2ded491311c5b1e8f90a5108637d12c999760ea9aac74c27e45",
+          "size": 6447
+        },
+        {
+          "path": "references/fetching/static.md",
+          "sha256": "782785aeec3abb641a659f889f3608d0e3d26a288ba9ff1587846fd1b32eb836",
+          "size": 17626
+        },
+        {
+          "path": "references/fetching/stealthy.md",
+          "sha256": "db86bb58995fde1b79386e0fb135380bb2a787b7803dc528dc366241756d0e17",
+          "size": 36526
+        },
+        {
+          "path": "references/integrations/scrapy.md",
+          "sha256": "911f5524b6cb8a5cf36f6971a7794b158912cbf1afcf40f51b888a539b51186d",
+          "size": 2985
+        },
+        {
+          "path": "references/mcp-server.md",
+          "sha256": "8724e69b0aeaf7723ecf9b2d7566e30b4616d10985516e973c3f458c5b8bf170",
+          "size": 27482
+        },
+        {
+          "path": "references/migrating_from_beautifulsoup.md",
+          "sha256": "b168e29be6eb94dcb442611e003f3dc74b87a4702f631d6baef220c1400d9a48",
+          "size": 12646
+        },
+        {
+          "path": "references/parsing/adaptive.md",
+          "sha256": "ca20857787e826ff380ca6c4e9483156c3f8feecd8e2285f8a9c630330481bcb",
+          "size": 12777
+        },
+        {
+          "path": "references/parsing/main_classes.md",
+          "sha256": "d7096792810392e97d2b9f6a8c06c999944badcc935d6da73f1eec2a839bab3c",
+          "size": 28470
+        },
+        {
+          "path": "references/parsing/selection.md",
+          "sha256": "1f558ce3162d2e24f19919c11fc2600b7d2515958ddc6cf051a1bc55ca0695de",
+          "size": 24754
+        },
+        {
+          "path": "references/spiders/advanced.md",
+          "sha256": "d9ffa2dc200c14b690d825231c8f390fe269d5b456392adec1dc842e978269d3",
+          "size": 19174
+        },
+        {
+          "path": "references/spiders/architecture.md",
+          "sha256": "ac24904d1bc4867fc51656456ade695e6c2245ac34278612aa0f1a7548ae6cc9",
+          "size": 7448
+        },
+        {
+          "path": "references/spiders/generic-templates.md",
+          "sha256": "18177ecb7fe26a974bc7fb9cc0d20411f98e3e92dc7f18da78ca504361e14b11",
+          "size": 12419
+        },
+        {
+          "path": "references/spiders/getting-started.md",
+          "sha256": "bb339e385338bf4fe3ed9cb72c75f4982b245311f28d607dc3290af00722d069",
+          "size": 7260
+        },
+        {
+          "path": "references/spiders/platform-templates.md",
+          "sha256": "0f557e46385d218b4c7976ea6763b0bb948fa2dc453b8bbf3ef33f07bf2fe88c",
+          "size": 3306
+        },
+        {
+          "path": "references/spiders/proxy-blocking.md",
+          "sha256": "12fa63415ba818b729ae23ca54de7b1920b048970f3cf37565d70a51c9d9ada9",
+          "size": 9293
+        },
+        {
+          "path": "references/spiders/requests-responses.md",
+          "sha256": "c238afb9ab0f6f513deb68583cff2dfe8197b2e26441f717f0a38d6885404cab",
+          "size": 8988
+        },
+        {
+          "path": "references/spiders/sessions.md",
+          "sha256": "ab92cc48e882f1bdebc76cffe8304ab74e9a003de1908e29d1312fa25800e6a1",
+          "size": 9750
+        }
+      ]
+    },
+    {
+      "name": "spells",
+      "fingerprint": "a35d1021dccb3bab985f818db58adbd04d220bef7dfcf611758b18da796c55e3",
+      "fileCount": 1,
+      "source": "local",
+      "licence": "not on record",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "4910f9fc1a968b22b095a6aaf1e9c408801b0b49fb09daaf4394649d6cbf3abf",
+          "size": 1527
+        }
+      ]
+    },
+    {
+      "name": "taste-brand-mark",
+      "fingerprint": "bb3afe7caddcc56c27435295a11451ce6e466531b17959ea4627de9dec6d369c",
+      "fileCount": 7,
+      "source": "https://github.com/Leonxlnx/taste-skill",
+      "licence": "MIT",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "LICENSE",
+          "sha256": "4575a543ab88dad12ccea7d97e563d0bce5b448b06072e65d3264497dad326df",
+          "size": 1065
+        },
+        {
+          "path": "SKILL.md",
+          "sha256": "bcebe24bf2ce1e6900b28555383fc1815f99c2b7f62dd37b27e5f46eceb03406",
+          "size": 3502
+        },
+        {
+          "path": "check.mjs",
+          "sha256": "47896a3b0f71fb0d643c9223e7aba230e5d33ba788a8d99fe0e23e48d1e35cfc",
+          "size": 3504
+        },
+        {
+          "path": "example/favicon.svg",
+          "sha256": "d8f525e93160dee191b175a86c5a537bb828de78b90ab9c235cff8a80684e02a",
+          "size": 262
+        },
+        {
+          "path": "example/index.html",
+          "sha256": "11b384b247140cef4f4062c470fd173371799727d44e0550547c7252b0cbac5d",
+          "size": 3830
+        },
+        {
+          "path": "example/mark.svg",
+          "sha256": "e4b4c84cbc60409d98d495c88cd6f38782ed89c34f1d8e34ea37f035bf155223",
+          "size": 209
+        },
+        {
+          "path": "example/style.css",
+          "sha256": "dc338036d77b801e871306b0a5b8088e714de8a3135f763e0d97f3220fb82822",
+          "size": 4726
+        }
+      ]
+    },
+    {
+      "name": "taste-data-picture",
+      "fingerprint": "6cd4a64ca8ef28d72c39e195abb0cf0fe3f67a8ce065fe1ac99580fc2524d8cc",
+      "fileCount": 6,
+      "source": "https://github.com/Leonxlnx/taste-skill",
+      "licence": "MIT",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "LICENSE",
+          "sha256": "4575a543ab88dad12ccea7d97e563d0bce5b448b06072e65d3264497dad326df",
+          "size": 1065
+        },
+        {
+          "path": "SKILL.md",
+          "sha256": "31e3ce55dbb4816bc1f1d807764725a036e56f00ade603dfd28e3062a45ed232",
+          "size": 4056
+        },
+        {
+          "path": "check.mjs",
+          "sha256": "3dbc8d24854b9cc24c8f4f6fe66a0a0950801d092037089592ccd62f1faad01c",
+          "size": 3607
+        },
+        {
+          "path": "example/fixture.mjs",
+          "sha256": "af6ec7d74530923fe582ee03d312b8c8b5e89f3d29b1dd13fcda5474d5cba3d1",
+          "size": 4497
+        },
+        {
+          "path": "example/index.html",
+          "sha256": "8b5eea29bd8fccf7d356205b280cc26735e5b5e9b290699637afac264cba3ee6",
+          "size": 4838
+        },
+        {
+          "path": "example/style.css",
+          "sha256": "835cd08f54dea1741b2b980e8413f5c62dc1b4aa7f1c37aece2cbd538040a1d2",
+          "size": 5260
+        }
+      ]
+    },
+    {
+      "name": "taste-style-operations",
+      "fingerprint": "ee39765c56c5cf93fef7729a579b8dcc30f21524a98ff5dae6e0c68f80d650ac",
+      "fileCount": 2,
+      "source": "https://github.com/Leonxlnx/taste-skill",
+      "licence": "MIT",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "LICENSE",
+          "sha256": "4575a543ab88dad12ccea7d97e563d0bce5b448b06072e65d3264497dad326df",
+          "size": 1065
+        },
+        {
+          "path": "SKILL.md",
+          "sha256": "fe91f171d7b388cdf3c5e4e7480394d66cd946d9013c8b048e2b4bc597d7e6cb",
+          "size": 1168
+        }
+      ]
+    },
+    {
+      "name": "taste-style-type",
+      "fingerprint": "100c9d1661266c36fd599cda0e6e840744d57ba77e9ed63b9fe38ad1522b5962",
+      "fileCount": 2,
+      "source": "https://github.com/Leonxlnx/taste-skill",
+      "licence": "MIT",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "LICENSE",
+          "sha256": "4575a543ab88dad12ccea7d97e563d0bce5b448b06072e65d3264497dad326df",
+          "size": 1065
+        },
+        {
+          "path": "SKILL.md",
+          "sha256": "47d995924c685157ad046570830bbf7ee45107578d50f76934ecc63772f86317",
+          "size": 1000
+        }
+      ]
+    },
+    {
+      "name": "tdd",
+      "fingerprint": "bff6c3d97a7bdc1ace887f479dbd8ee633fa83fdc5217b1dc0a289bcb1ef9eb5",
+      "fileCount": 4,
+      "source": "https://github.com/mattpocock/skills",
+      "licence": "MIT",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "5505d25bbaa8fc14a79e4d20163936958992a2995b7f1dd1d6197edc9ed722e0",
+          "size": 3629
+        },
+        {
+          "path": "agents/openai.yaml",
+          "sha256": "ea6f01cf1b8c06a4b0f5b649d74b1b8ce8685e72af1b38d70d877693e092af0b",
+          "size": 87
+        },
+        {
+          "path": "mocking.md",
+          "sha256": "3ceb807fdf4a47d6a93d4d9a891e5ba6d362a6247bd08adc451feebfc17361ef",
+          "size": 1481
+        },
+        {
+          "path": "tests.md",
+          "sha256": "859f9e592c188fda4fc7277dd180e4ce9c7a2e13f6efe1f6f29eccc9d28c106a",
+          "size": 2214
+        }
+      ]
+    },
+    {
+      "name": "to-spec",
+      "fingerprint": "2b17e9c0a44c7fd18182c76401501ab065ce67273f790b53b05be4cf42d4317f",
+      "fileCount": 2,
+      "source": "https://github.com/mattpocock/skills",
+      "licence": "MIT",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "43ad9cf318e5e7d3d1fa360253a37021796dc87a0c2e595ad262661a10f85088",
+          "size": 3043
+        },
+        {
+          "path": "agents/openai.yaml",
+          "sha256": "1c5b4d1e3d8e52287ef19cc2742fdbbfae1914ac75d33af3e4c8174f08cc55bb",
+          "size": 135
+        }
+      ]
+    },
+    {
+      "name": "to-tickets",
+      "fingerprint": "c4f655787e5480d3137a3f2fb6ac56bc65502d1fcc414fb7c5ed91f9992066ca",
+      "fileCount": 2,
+      "source": "https://github.com/mattpocock/skills",
+      "licence": "MIT",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "56ec23c5b2782785d4e65bff9e315b6d3aeb4ef977c174a219e99489fada1995",
+          "size": 5812
+        },
+        {
+          "path": "agents/openai.yaml",
+          "sha256": "21bc6215fffcd7614e9f772bb1760e87cc5fc7dcc707e7d282bc9414267a6090",
+          "size": 146
+        }
+      ]
+    },
+    {
+      "name": "triage",
+      "fingerprint": "f96756ddd71dc4e095fd9900537200e590abded9ae3afd00653e9a40953b63ac",
+      "fileCount": 4,
+      "source": "https://github.com/mattpocock/skills",
+      "licence": "MIT",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "AGENT-BRIEF.md",
+          "sha256": "7f5f87fed3033df1b06e083c480f3e847b1fbb0647746b8a4c6a50f9f26ef44f",
+          "size": 7942
+        },
+        {
+          "path": "OUT-OF-SCOPE.md",
+          "sha256": "1fbf9b432130c6380aa65813b55553cfda150309b27c595e183f8e335b8a190d",
+          "size": 4667
+        },
+        {
+          "path": "SKILL.md",
+          "sha256": "917b0baf74be583e74f110857ed45df2766617f75c00baf61fd136d7af515edf",
+          "size": 6558
+        },
+        {
+          "path": "agents/openai.yaml",
+          "sha256": "2e683717720cf456d165d0bb1a68bb600d0b6a8ccb61841c172e50d26f95351c",
+          "size": 135
+        }
+      ]
+    },
+    {
+      "name": "ui-ux-pro-max",
+      "fingerprint": "97dab3a0c3bea0f3534a79827deaa5e7cc4e8e9f5ba7455545bbd3e77d081335",
+      "fileCount": 50,
+      "source": "https://github.com/nextlevelbuilder/ui-ux-pro-max-skill",
+      "licence": "MIT",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "LICENSE",
+          "sha256": "738f69dfa83db5c347c678fb9d90e560877059f0de93a327c39001bff92dc014",
+          "size": 1075
+        },
+        {
+          "path": "SKILL.md",
+          "sha256": "da9076af213b8cf93043cd80501dc45845713e9ba83dec2c1b4bdf797188e6df",
+          "size": 18728
+        },
+        {
+          "path": "data/app-interface.csv",
+          "sha256": "331e7cf2c0b222d80c566c5f255c63cb339f65bfd02e471a720f28e4864a9f08",
+          "size": 11046
+        },
+        {
+          "path": "data/catalog-summary.json",
+          "sha256": "addd9c9b7f24ef67950f2f4a419b054c9a4409eec0634a04db8a2d68f9ba7fdf",
+          "size": 2392
+        },
+        {
+          "path": "data/charts.csv",
+          "sha256": "80045f5793cbeca3b1373831851c992444a38967960cbba900c1472f1420e978",
+          "size": 23682
+        },
+        {
+          "path": "data/colors.csv",
+          "sha256": "f14cc97bc4c3527e6181b2ec3231704271249ca4ad56dcaa9bf562ab795a3dd7",
+          "size": 38488
+        },
+        {
+          "path": "data/data-provenance.json",
+          "sha256": "2e3cfbd927d6101abae5ca5e2449bc082d3bb665b9d9c1445f0e04c4ce2ec52c",
+          "size": 47763
+        },
+        {
+          "path": "data/google-font-licenses.json",
+          "sha256": "35688523f2955795caa1a47c53b83099e60c1708461476f9cc3a050cf3b0148a",
+          "size": 433127
+        },
+        {
+          "path": "data/google-fonts.csv",
+          "sha256": "1c8c3b2ea1faf6a1012da463756def8b3889db33f2226f0343bb4daa80307d03",
+          "size": 747241
+        },
+        {
+          "path": "data/icons.csv",
+          "sha256": "50816c6012030178195a16ee481ebf58b47bd985d70e8ec58886cc83f6eddafc",
+          "size": 57945
+        },
+        {
+          "path": "data/landing.csv",
+          "sha256": "9a2edd3bb676c2a58f00ade7a062e285222d4297bfd847c8d5b056f0dbbf52d0",
+          "size": 25449
+        },
+        {
+          "path": "data/motion.csv",
+          "sha256": "f3fde3b915b2d9eeb7aed034ca728fc0a9cf497421b28ded07154dea69e66933",
+          "size": 22306
+        },
+        {
+          "path": "data/phosphor-icons-upstream.json",
+          "sha256": "2399325233b277b5c97a80e6a5e8941154f5d057beee4e7613db87c87d700236",
+          "size": 823933
+        },
+        {
+          "path": "data/products.csv",
+          "sha256": "88aa8720e061d22494695aa7dbdc0c5bafcef999c86eba7084daeaaaae78c5f0",
+          "size": 78628
+        },
+        {
+          "path": "data/react-performance.csv",
+          "sha256": "3d925802539abac5afeb63ae8aa1960b7229ad271b3a47caed40ab2d97ad0734",
+          "size": 15080
+        },
+        {
+          "path": "data/stacks/angular.csv",
+          "sha256": "704be83f2bad30c7e6de01afb113ffa01e0c458762f48b7102f31ba2367b5553",
+          "size": 19863
+        },
+        {
+          "path": "data/stacks/astro.csv",
+          "sha256": "2c2f55fadaafc05e04cc321c8194a1a28b656e6757fe2ba316f41b16428299c6",
+          "size": 14591
+        },
+        {
+          "path": "data/stacks/avalonia.csv",
+          "sha256": "442fca14675a020683473e7e49f08abb27b9df0765c80efe54aef61f1a4ac258",
+          "size": 27327
+        },
+        {
+          "path": "data/stacks/flutter.csv",
+          "sha256": "64dba0ac17349f28bce517a0f5f48c54d9ed2e487ec0c0258303463b382f41a0",
+          "size": 14192
+        },
+        {
+          "path": "data/stacks/html-tailwind.csv",
+          "sha256": "d05a581d20af57b8ca0104a6d31d90a07c437d500662a96c3029fc2f9a4678ee",
+          "size": 16551
+        },
+        {
+          "path": "data/stacks/javafx.csv",
+          "sha256": "2e819b8d5abdd23ad4dae0991650fdb57af497aabd68b37463aa9c442944c869",
+          "size": 33577
+        },
+        {
+          "path": "data/stacks/jetpack-compose.csv",
+          "sha256": "557d6c6e7be9f68184c546655c65c46831d7558325b7f5652f13b3d1985e7b3f",
+          "size": 12315
+        },
+        {
+          "path": "data/stacks/laravel.csv",
+          "sha256": "854ea4daa5fc61292d22235ad33b49ba3fe22423c3de8d3cb03758ffed3b59f9",
+          "size": 20163
+        },
+        {
+          "path": "data/stacks/nextjs.csv",
+          "sha256": "ecd2c27b2ea0127d203ae726060efcdd7335b5e83f96b99e4f3befbbfeebd5a4",
+          "size": 18687
+        },
+        {
+          "path": "data/stacks/nuxt-ui.csv",
+          "sha256": "8d6cea7382b94f762f97f41318875bcface18e35599c1fab620d5675ab5e9aad",
+          "size": 37760
+        },
+        {
+          "path": "data/stacks/nuxtjs.csv",
+          "sha256": "3d9b54ed2d151bd9c86e9e5609b8a6f88a00c4c52fa601a30af96c49b2c4d176",
+          "size": 23014
+        },
+        {
+          "path": "data/stacks/pyside6-qss.csv",
+          "sha256": "95c9f067dc6b250ea0b0eb6175ec41fc1e366524d6971202a4b71267518ea238",
+          "size": 32178
+        },
+        {
+          "path": "data/stacks/react-native.csv",
+          "sha256": "ba31dd9c0c04da6bc02a74448bf121f9c0728ae5ba3b4d47b487778b0a1135b5",
+          "size": 14049
+        },
+        {
+          "path": "data/stacks/react.csv",
+          "sha256": "baa9abc1a8449bcc6ea4a91226548911d7ecbc89d5aa4ec75527aaabb0d91255",
+          "size": 21242
+        },
+        {
+          "path": "data/stacks/shadcn.csv",
+          "sha256": "e56cfde5b74907836ac3582a4779d5b7f3d206a702ab81b8669a1b668c3eeb51",
+          "size": 23184
+        },
+        {
+          "path": "data/stacks/svelte.csv",
+          "sha256": "f6e379ba802941ba26b01d4ffbe3cd39120f2587659a1d93851c707f66bc13db",
+          "size": 15078
+        },
+        {
+          "path": "data/stacks/swiftui.csv",
+          "sha256": "55915ff33036871a64bbf2d2375a01ae26cfdcdb2e7634bdcd56966aaaf055a6",
+          "size": 15329
+        },
+        {
+          "path": "data/stacks/threejs.csv",
+          "sha256": "78972ceb7814f88b14bf4a26594b72ee5b6aced0551a0ab5cc537b3d758e24a4",
+          "size": 47215
+        },
+        {
+          "path": "data/stacks/uno.csv",
+          "sha256": "a0474363e4225b5367214d5675fd3e075f137026f9500f0d04357882ef4f6d48",
+          "size": 30091
+        },
+        {
+          "path": "data/stacks/uwp.csv",
+          "sha256": "c409f08c1fbba1f1029f1acaa554e7b4471cc85517a5751c9f2e62465badcd5c",
+          "size": 24692
+        },
+        {
+          "path": "data/stacks/vue.csv",
+          "sha256": "b655f1ebb9dff2652d15981f31b1784c8a6d4759efd2815a14f3088257569f95",
+          "size": 12813
+        },
+        {
+          "path": "data/stacks/winui.csv",
+          "sha256": "e676dc1c13ee6c205c40b0746f1335150a346c7a49a0616d2545bc3d2c930c85",
+          "size": 27890
+        },
+        {
+          "path": "data/stacks/wpf.csv",
+          "sha256": "9781a9950b20333637b30a02e498b7efca21b618a3eeb8665836f3ac6e974da7",
+          "size": 24158
+        },
+        {
+          "path": "data/styles.csv",
+          "sha256": "a9b6cadbd1cb9e7cb8398a3b445e0691d01e42ed5e5efa60a5d0c08c99c8100d",
+          "size": 152958
+        },
+        {
+          "path": "data/typography.csv",
+          "sha256": "321fc446e89024488ebae96dda93efc4d2307bd8bddb240857ad51364f6782c8",
+          "size": 49997
+        },
+        {
+          "path": "data/ui-reasoning.csv",
+          "sha256": "60b8b1a0fc426d65c8d536fbd348e89e6c6484ab9cb54ddbcfe85b4339d960f9",
+          "size": 78979
+        },
+        {
+          "path": "data/ux-guidelines.csv",
+          "sha256": "03b89ae5e237ab2f23a2e9a7ecebd5d70e42776341d0d7eb7302393fbd79c26a",
+          "size": 41929
+        },
+        {
+          "path": "references/pro-rules.md",
+          "sha256": "a70245dd2ddd295d363cb162269aa692fae82ace82f435caf91ef79f5433565f",
+          "size": 11250
+        },
+        {
+          "path": "references/quick-reference.md",
+          "sha256": "96abf9945ed3f0b14a304d45a4d0a1453cce37f8130977caad0940415167eb3c",
+          "size": 27960
+        },
+        {
+          "path": "scripts/core.py",
+          "sha256": "a0471e2331e5b4f2de392c8ae1c7ebc2d26eb43325479edeb5657f4b1d7a70e4",
+          "size": 58662
+        },
+        {
+          "path": "scripts/design_system.py",
+          "sha256": "f5a887dc7bb349f357acf011243799363852fcd188814cecefde711acc750335",
+          "size": 97735
+        },
+        {
+          "path": "scripts/preview.py",
+          "sha256": "f6ecb2a5c653162942accced536e5df25d6de3d2b72d7901943981199195d83b",
+          "size": 20712
+        },
+        {
+          "path": "scripts/reasoning_contract.py",
+          "sha256": "b8bac1af82aa280d3e06f00aabaeac4337e632996b07fed874e2b6ee6e9c5913",
+          "size": 5824
+        },
+        {
+          "path": "scripts/search.py",
+          "sha256": "02cd90196fc98691278e01ed34095edb698d774666927cf316a468e48bd3f448",
+          "size": 18089
+        },
+        {
+          "path": "scripts/validate_data.py",
+          "sha256": "324c43b4ab98bd60555b36fff7d91b8050821c9098389384b8dca6a6479df530",
+          "size": 52680
+        }
+      ]
+    },
+    {
+      "name": "writing-for-agents",
+      "fingerprint": "746736cf208d26e5b7f61f3621ce6e26298f2d3532846b620d25d82200396a68",
+      "fileCount": 3,
+      "source": "https://github.com/mattpocock/skills",
+      "licence": "MIT",
+      "date": "not on record",
+      "approvedBy": "not on record",
+      "proof": "no test on record",
+      "warnings": [],
+      "files": [
+        {
+          "path": "SKILL-MECHANICS.md",
+          "sha256": "c768e6307c7c10728c401c213f2c4ba71c542127eeb7ad2956aabd15a0fa0059",
+          "size": 2629
+        },
+        {
+          "path": "SKILL.md",
+          "sha256": "551adca942227b44192edba88acd4e8db911f0121ce58ad16944ccf6a896a74a",
+          "size": 10886
+        },
+        {
+          "path": "agents/openai.yaml",
+          "sha256": "eacb24b2a618cfb81dacb0416f4fdd75ddf3a8060f8ddb99aae1b1e301907e4b",
+          "size": 102
+        }
+      ]
+    }
+  ]
+}

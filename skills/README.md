@@ -48,3 +48,9 @@ Agents only see MCP servers listed in `MCP_SERVERS` (`harbor.config.env`). Code:
 3. Link out to `AGENTS.md` for long policy; keep the skill short and checkable.
 4. No secrets, tokens, or private URLs in skill text.
 5. Run `npm run registry`, then copy `src/skills-data.ts` into its block in `setup.sh` (`npm run check-embeds` tells you if you missed it).
+
+## Saved fingerprints (runway 178)
+
+`skills-pins.json` holds one fingerprint per skill folder here and in `.claude/skills/`. `npm test` checks it: a changed, added or removed skill fails with its name and file. Line endings (Windows or Linux) do not change a fingerprint. Approver, licence and date come from `skills/registry.json`; where it is silent the list says "not on record", and no name is ever guessed.
+
+To accept a change, a person reads the files the test names, then runs `node scripts/skill-pins.mjs --write --approve <skill>=<their name>` once for each changed skill (one name for many skills is refused), then `npm run registry` and copies the two generated `src/` files into `setup.sh`. In Rowboat, `@LLD Agent skill <name>` and `@LLD Agent skills` show "same as checked", "changed since checked" or "never checked". A version checked under three days ago says "new, wait a little": advice only, it blocks nothing.

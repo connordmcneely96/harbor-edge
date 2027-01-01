@@ -100,6 +100,7 @@ import { BREAKER_KEY, SPRINTS, alertFor, ask as breakerAskOne, breakerStatusLine
 import type { Breakers } from "./breaker";
 import { promptHasNote, reuseKey, sqlReuseStore, withReuse, type ReuseStore } from "./answer-reuse";
 import { checkPull as checkRules, ruleStatusLine, KEY as RULES_KEY } from "./loop-rules";
+import { nameOf as briefName, threadNotes, writeBrief, type BriefMsg } from "./handoff-brief";
 import { failureSignature, judge, loadThread, loopStatusLine, noteDone, noteFailure, stopLine, type LoopEvent, type LoopRole, type ThreadLoop } from "./loop-guard";
 import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
 import { craftRoute, scrapeRoute } from "./craft-anything";
@@ -1998,6 +1999,8 @@ export class IntakeBrain extends DurableObject<Env> {
     const limits = { S: ["4", "20 min", "$1.00"], M: ["8", "45 min", "$3.00"], L: ["12", "90 min", "$6.00"] }[spec.effort] ?? ["8", "45 min", "$3.00"];
     return [
       `# GOAL — ${spec.title}`,
+      "",
+      writeBrief({ briefFor: mention ? "the Claude builder" : undefined, role: "builder", goal: spec.title, context: `session ${spec.session}, lane ${spec.lane}; the task, data contracts and source are below`, doneWhen: spec.acceptance.length ? `every acceptance criterion below has its evidence (${spec.acceptance.length})` : undefined, doNot: "see Out of scope below; never merge or deploy", return: "the handoff note in the pull request: Changed, Passed, Remains, Next action" }),
       "",
       `> Bounded run dispatched from Rowboat (harbor-edge intake). Session **${spec.session}** · lane **${spec.lane}** · ${spec.priority}${spec.wsjf !== undefined ? ` · WSJF ${spec.wsjf} (${spec.scoreVersion}, advisory)` : ""}${itemId ? ` · Tracker ID **${trackerId(itemId)}** · Harbor ID \`${itemId}\`` : ""}.`,
       "",
@@ -4797,7 +4800,7 @@ export class IntakeBrain extends DurableObject<Env> {
         throw new Error(block);
       }
       const space = await this.digestSpace();
-      const sent = (await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: trainPost(member, hit.issue), actingMode: "direct" })) as { message?: { id: string }; invocations?: WakeInvocation[] };
+      const sent = (await this.harbor("POST", `/v1/spaces/${space}/messages`, { body: `${writeBrief({ briefFor: briefName(member.displayName), role: "builder", goal: hit.issue.title, context: `train issue #${hit.issue.number}: ${hit.issue.url}`, doNot: "push, merge or deploy; touch .github/, secrets or deploy settings", return: `one patch back in this thread; the pull request says Closes #${hit.issue.number}` })}\n\n${trainPost(member, hit.issue)}`, actingMode: "direct" })) as { message?: { id: string }; invocations?: WakeInvocation[] };
       await this.wakeFor(sent.invocations ?? []).catch(() => {}); // Harbor's own posts don't pass the gateway
       const asked = { at: Date.now(), issue: hit.issue.number, member: member.id, space, root: sent.message?.id };
       await this.ctx.storage.put(`seat:${hit.engine}:mention`, nextMention(await this.seatRecord(hit.engine), asked)); // T12: what Harbor asked, and when
@@ -4939,14 +4942,14 @@ export class IntakeBrain extends DurableObject<Env> {
   private loopKey(spaceId: string, rootId: string): string { return "loop:" + spaceId + ":" + rootId; }
 
   /** Who is who: Harbor itself, agents, people. Null when the members can't be read. */
-  private async loopRoles(): Promise<{ me: string | null; agents: Set<string> } | null> {
+  private async loopRoles(): Promise<{ me: string | null; agents: Set<string>; names?: Map<string, string> } | null> {
     try {
-      const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; kind?: string; ownerId?: string; agentKind?: string }[] };
+      const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: { id: string; displayName?: string; kind?: string; ownerId?: string; agentKind?: string }[] };
       if (!Array.isArray(members)) return null;
       const me = await this.me().catch(() => null);
       const agents = new Set(members.filter((m) => m.kind === "agent" || m.ownerId || m.agentKind).map((m) => m.id));
       if (me) agents.add(me);
-      return { me, agents };
+      return { me, agents, names: new Map(members.map((m) => [m.id, String(m.displayName ?? "")] as [string, string])) };
     } catch { return null; }
   }
 
@@ -4983,7 +4986,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const key = this.loopKey(spaceId, rootId);
     let t = loadThread(await this.ctx.storage.get(key).catch(() => undefined));
     const held = new Set<string>();
-    type Msg = { id: string; offset?: number; postedAt?: string; author?: { memberId?: string }; mentions?: string[]; deletedAt?: string };
+    type Msg = { id: string; body?: string; offset?: number; postedAt?: string; author?: { memberId?: string }; mentions?: string[]; deletedAt?: string };
     const page = (await this.harbor("GET", "/v1/spaces/" + encodeURIComponent(spaceId) + "/threads/" + encodeURIComponent(rootId) + "?limit=200")) as { root?: Msg; messages?: Msg[] };
     if (!page || (!page.root && !Array.isArray(page.messages))) throw new Error("thread unreadable");
     const msgs = [page.root, ...(page.messages ?? [])].filter((m): m is Msg => !!m && typeof m.id === "string" && !m.deletedAt);
@@ -5024,6 +5027,10 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     // Posted only for where the thread stands now, so reading an old thread never posts about a stop a person already cleared.
     if (t.stopped && !t.stopped.posted) await this.loopPost(spaceId, rootId, t);
+    // Runway 155: the brief. Counted from the thread itself (no second counter); silent once the loop guard has stopped it.
+    // Without its own member id Harbor can't tell its earlier line from an agent's and would say it again: then it says nothing.
+    // A word to Harbor itself ("@LLD Agent status") is not a hand-off.
+    if (roles?.me) await this.briefNotes(spaceId, rootId, msgs.map((m): BriefMsg => ({ id: m.id, authorId: m.author?.memberId ?? null, role: roleOf(m), mentions: agentsIn(m).filter((id) => id !== roles.me), body: typeof m.body === "string" ? m.body : undefined })), !!t.stopped, (roles as { names?: Map<string, string> } | null)?.names).catch((err) => console.error(JSON.stringify({ msg: "brief note failed", error: String(err).slice(0, 120) })));
     // A stopped thread holds every invocation its stopped message made, and any later agent hand-off.
     if (t.stopped) for (const i of here) {
       const at = i.trigger?.messageId ? order.get(i.trigger.messageId) : undefined;
@@ -5032,6 +5039,14 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     await this.loopSave(key, t);
     return { t, held };
+  }
+
+  /** Runway 155: say once that a hand-off lacked "done when" or "do not", and ask a person at the fourth hand-off. Blocks nothing. */
+  private async briefNotes(spaceId: string, rootId: string, msgs: BriefMsg[], stopped: boolean, names?: Map<string, string>): Promise<void> {
+    const n = threadNotes(msgs, stopped, names ?? {});
+    for (const body of [n.missing, n.ask]) {
+      if (body) await this.harbor("POST", "/v1/spaces/" + encodeURIComponent(spaceId) + "/messages", { threadRoot: rootId, body, actingMode: "direct" });
+    }
   }
 
   /** Invocation ids among these that a stopped loop holds back. Paused: nothing is judged or posted. */
