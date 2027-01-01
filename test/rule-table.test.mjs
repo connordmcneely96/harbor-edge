@@ -6,7 +6,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { answerKey, mistakes, ruleId, ruleTable, formatRuleTable } from "../scripts/rule-table.mjs";
+import { answerKey, mistakes, ruleId, ruleTable, formatRuleTable, nextCheck, readRuleTable } from "../scripts/rule-table.mjs";
 
 const SCRIPT = fileURLToPath(new URL("../scripts/rule-table.mjs", import.meta.url));
 const dir = (t) => { const d = mkdtempSync(join(tmpdir(), "rule-table-")); t.after(() => rmSync(d, { recursive: true, force: true })); return d; };
@@ -22,10 +22,10 @@ test("proof: a marked rule shows its file, an unmarked one says nothing, a broke
   write(root, "src/not-a-mark.ts", `const s = "enforces: ${ruleId(two)}";\n`);
   write(root, ".github/workflows/check.yml", `# enforces: ${gone}\n`);
   const out = run(root);
-  const marked = out.split("\n").find((l) => l.includes(one));
+  const marked = out.split("\n").find((l) => l.startsWith("| r-") && l.includes(one));
   assert.match(marked, /\| code \| src\/check\.ts:1 \|/);
   assert.ok(marked.includes(ruleId(one)));
-  const unmarked = out.split("\n").find((l) => l.includes(three));
+  const unmarked = out.split("\n").find((l) => l.startsWith("| r-") && l.includes(three));
   assert.match(unmarked, /\| nothing \| nothing \|/);
   assert.doesNotMatch(out, /src\/not-a-mark\.ts/);
   assert.match(out, /points at nothing/);
@@ -54,7 +54,7 @@ test("a page with a markdown pipe and odd characters stays one safe table row", 
   const out = formatRuleTable(a);
   const row = out.split("\n").find((l) => l.startsWith("| r-"));
   assert.ok(row && row.includes("a\\|b"));
-  assert.equal(row.split(/(?<!\\)\|/).length, 8); // six columns between seven bars
+  assert.equal(row.split(/(?<!\\)\|/).length, 9); // seven columns between eight bars
 });
 
 test("unreadable is could not read, missing is nothing found, never the same", (t) => {
@@ -151,4 +151,45 @@ test("a new rule close to an unchanged one is new; a removed rule is listed; a m
   const reworded = ruleTable(`- ${b}\n`, [{ id: ruleId(a), file: "src/a.ts", line: 3 }], [{ id: ruleId(a), text: a }]);
   assert.deepEqual(reworded.gone, []);
   assert.match(formatRuleTable(reworded), new RegExp(`points at nothing: that rule was reworded and is now ${ruleId(b)}`));
+});
+
+// Runway 283, part 2.
+test("a mark in this repo that points at nothing fails, and names the rule", () => {
+  const a = readRuleTable({ cwd: fileURLToPath(new URL("..", import.meta.url)) });
+  assert.notEqual(a.status, "could_not_read", a.why ?? JSON.stringify(a.unreadable));
+  assert.deepEqual(a.broken.map((b) => `${b.id} at ${b.file}:${b.line} ${b.reason}`), [], "a mark names a rule that AGENTS.md no longer has (reworded or removed); fix the id");
+});
+
+test("a rule removed from a copy of AGENTS.md: the mark is named, and a rule with no mark is not a failure", (t) => {
+  const root = dir(t), kept = "Never commit secrets.", other = "Always keep each change small.";
+  write(root, "AGENTS.md", `- ${kept}\n- ${other}\n`);
+  write(root, "test/a.test.mjs", `// enforces: ${ruleId(kept)}\n`);
+  let a = readRuleTable({ cwd: root });
+  assert.equal(a.broken.length, 0);
+  assert.equal(a.rows.find((r) => r.id === ruleId(other)).enforcedBy, "nothing");
+  write(root, "AGENTS.md", `- ${other}\n`);
+  a = readRuleTable({ cwd: root });
+  assert.equal(a.broken.length, 1);
+  assert.equal(a.broken[0].id, ruleId(kept));
+  assert.equal(a.broken[0].file, "test/a.test.mjs");
+});
+
+test("a rule cut from a longer sentence shows the whole sentence; its id does not move", () => {
+  const md = "- Tokens go in secrets; never put it in a file, an argument or chat. Other words follow.\n";
+  const a = ruleTable(md, []);
+  assert.equal(a.rows[0].text, "never put it in a file, an argument or chat.");
+  assert.equal(a.rows[0].whole, "Tokens go in secrets; never put it in a file, an argument or chat.");
+  assert.equal(a.rows[0].id, ruleId("never put it in a file, an argument or chat."));
+  assert.match(formatRuleTable(a), /Tokens go in secrets; never put it in a file/);
+});
+
+test("rules only words keep are listed first, with the one to turn into a check next", () => {
+  const a = ruleTable("- Never commit secrets.\n- Don't write `.catch(() => [])` around a look-up.\n- Never upload a copy.\n", [{ id: ruleId("Never upload a copy."), file: "test/x.test.mjs", line: 1, kind: "test" }]);
+  const out = formatRuleTable(a);
+  assert.ok(out.indexOf("Only words keep these (2)") < out.indexOf("| Rule id |"));
+  assert.equal(nextCheck(a.rows).id, ruleId("Don't write `.catch(() => [])` around a look-up."));
+  assert.doesNotMatch(out.slice(0, out.indexOf("## All rules")), /Never upload a copy/);
+  assert.equal(nextCheck([]), null);
+  assert.equal(nextCheck(null), null);
+  assert.match(formatRuleTable(ruleTable("- Never upload a copy.\n", [{ id: ruleId("Never upload a copy."), file: "src/a.ts", line: 1, kind: "code" }])), /Every rule found has a mark/);
 });

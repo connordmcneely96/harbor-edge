@@ -220,6 +220,19 @@ describe("ruleStep", () => {
     assert.match(h.posts[0]!, /Proof 1: https:\/\/github\.com\/o\/r\/pull\//);
     assert.match(h.posts[0]!, /Proof 2: /); assert.match(h.posts[0]!, /Would go in: AGENTS\.md of o\/r/); assert.match(h.posts[0]!, /Asked in order: no to all three/);
   });
+  test("one mistake makes no card, the second makes one (kind, where, strongest fix), a third makes no second card", async () => {
+    const sql = fresh(), h = host(sql);
+    miss(sql, { reason: "say what you could not review" });
+    assert.equal(await ruleStep(h, T0), 0);
+    assert.equal(h.posts.length, 0);
+    miss(sql, { reason: "say what you could not review" });
+    assert.equal(await ruleStep(h, T0), 1);
+    assert.match(h.posts[0]!, /^Kind: .+$/m); assert.match(h.posts[0]!, /^Where: o\/r/m); assert.match(h.posts[0]!, /^Strongest fix first: change the code so it can't happen/m);
+    miss(sql, { reason: "say what you could not review" });
+    assert.equal(await ruleStep(h, T0), 0);
+    assert.equal(await ruleStep(host(sql), T0), 0);
+    assert.equal(h.posts.length, 1);
+  });
   test("two at once post once", async () => {
     const sql = fresh(); miss(sql, { reason: "say what you could not review" }); miss(sql, { reason: "say what you could not review" });
     const a = host(sql), b = host(sql);

@@ -41,6 +41,7 @@ test("in Harbor: one label and one comment per pull request, a new push updates 
   await b.taskSweep("o/r", []); await b.taskSweep("o/r", []);
   assert.deepEqual(sent.slice(4), ["POST /7/labels", "POST /7/comments listed"], "a missed webhook is caught by the sweep, once"); assert.equal(kv.has("guard:o/r#5"), false);
 });
+// enforces: r-da9171ca (AGENTS.md: "don't loosen that policy", the guard is not a pull_request_target workflow)
 test("it isn't a workflow on pull_request_target any more", () => assert.equal(existsSync(new URL("../.github/workflows/check-guard.yml", import.meta.url)), false));
 
 test("a key that can only read is told once, waited on, and tried again later; a passing limit is not blamed on the key", async () => {

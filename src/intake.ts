@@ -121,6 +121,7 @@ import { SprintsAuthError, authorizeUrl, callTool, exchangeCode, parseTrackerId,
 import { HARBOR_BASE, noteSlug, renderSourceNote, renderSpecNote, setProps, yamlLink, yamlString, type GardenStatus } from "./garden";
 import { engineOf, extractPatch, refusePatch } from "./patch";
 import { PLANTED_LINE, plantedLine, plantedOrders } from "./planted";
+import { catchUpText, simpler, type CatchUpEvent } from "./catch-up";
 import { askItems, bridgeView, cardItems, collect, holdItems, merge as mergeQueue, myListText, pullItems, questionItems, signInItems, type QueueSource } from "./review-queue";
 import { HOLD_BUTTONS, decideByVote, gateOutside, getHold, listHolds, heldNotice, holdStatusLine, noAdmins } from "./hold";
 import { heldLineToday, heldMailLine, mailRef, markRead as markMailRead, pendingCards, processMail, rulesFrom as mailRules, type Mail } from "./mail-gate";
@@ -7385,6 +7386,36 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       return myListText(await this.reviewSources(), Date.now(), { name: asker.name, kind: asker.agent ? "agent" : "person", later });
     } catch { return "Could not read the list. That is not the same as nothing waiting."; }
   }
+  /** Runway 286, part 2: what changed (last week, public only) for `catchUpText`. null = could not read. Private work is left out here, before the call. */
+  private catchEvents(now: number): CatchUpEvent[] | null {
+    try {
+      const sql = this.ctx.storage.sql, since = now - 7 * 86_400_000, out: CatchUpEvent[] = [];
+      const pub = "(item_id IS NULL OR item_id NOT IN (SELECT id FROM items WHERE origin_space IS NOT NULL))";
+      for (const r of sql.exec(`SELECT repo, pr, state, checks, updated_at FROM pulls WHERE updated_at > ? AND ${pub}`, since).toArray()) {
+        const at = Number(r.updated_at), n = Number(r.pr), repo = String(r.repo).split("/").pop() ?? "";
+        if (r.state === "merged") out.push({ at, what: `Pull request #${n} merged in ${repo}` });
+        else if (r.state === "open" && /^(success|passed|green)$/i.test(String(r.checks ?? ""))) out.push({ at, what: "green check", routine: true });
+        else if (r.state === "open" && /^(failure|failed|red)$/i.test(String(r.checks ?? ""))) out.push({ at, what: `Checks failed on pull request #${n} in ${repo}` });
+      }
+      for (const r of sql.exec("SELECT title, card, created_at FROM items WHERE created_at > ? AND origin_space IS NULL AND status IN ('posted','spec')", since).toArray()) {
+        const t = (JSON.parse(String(r.card ?? "{}")) as { proposal_title?: string } | null)?.proposal_title || String(r.title ?? "");
+        out.push({ at: Number(r.created_at), what: `New card: ${t || "(untitled)"}` });
+      }
+      return out;
+    } catch { return null; }
+  }
+  /** `@LLD Agent catch me up` and the Bridge button. Asking marks nothing as read and changes nothing. Never throws. */
+  async catchMeUp(asker: { id: string; name: string; agent: boolean }, surface: "app" | "team"): Promise<string> {
+    try {
+      const now = Date.now(), own = surface === "app" && !asker.agent;
+      const list = mergeQueue(await this.reviewSources(), now, own ? asker.name : null);
+      const later = own ? (await this.laterOf(asker.id).catch(() => null))?.later : undefined;
+      // Harbor keeps no "last message" per person: not on record, so the answer says so and shows 24 hours.
+      return catchUpText({ id: asker.id, name: asker.name, lastMessageAt: null }, this.catchEvents(now), list, now, own ? "app" : "team", later);
+    } catch { return "Could not read. That is not the same as nothing changed."; }
+  }
+  /** "Say it simpler" under a catch-up answer: fixed rules only. */
+  simplerText(text: string): { text: string; same: boolean } { return simpler(text); }
   /** Runway 182 (watching only): note the model a cheaper rule would have picked. Never awaited, never throws; the call goes on as it was. */
   private watchModel(r: ReturnType<typeof route>, text: string, usd: number | null, priv: boolean): void {
     try { const u = this.spendReport()[r.agent]; noteWatch(this.ctx.storage.sql, { now: Date.now(), week: isoWeek(), task: r.task, agent: r.agent, text, used: r.model, data: r.data, priv, usd, spentUsd: u?.usd, capUsd: u?.cap, highRisk: r.task === "spec.write" || r.task === "sprint.plan" }); } catch { /* watching only */ }

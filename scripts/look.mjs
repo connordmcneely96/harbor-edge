@@ -15,6 +15,7 @@ import { pathToFileURL } from "node:url";
 export const SCREENS = [
   { id: "Bridge", go: "#/bridge", see: "#decide .row", files: ["app.js", "scene.js", "progress.js", "backups.js"] },
   { id: "Decide deck", go: "#/bridge", tap: "#hero-go", see: ".deck-card", files: ["deck.js", "later.js"] },
+  { id: "Catch me up", go: "#/bridge", tap: "#catchup-go", see: "#catchup-out:not([hidden]) .catchup-text", files: ["app.js"] },
   { id: "New", go: "#/bridge", tap: "[data-new]", see: ".compose textarea", files: ["compose.js"] },
   { id: "Pull request", go: "#/bridge", tap: "#pull-rows a", see: ".pull-part", files: ["pull.js", "notes.js"] },
   { id: "Settings", go: "#/bridge", tap: "#settings-open", see: ".seg button", files: ["settings.js"] },

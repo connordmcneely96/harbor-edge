@@ -282,6 +282,7 @@ describe("Harbor chat pane (29d)", () => {
   test("the pane is hidden until a thread opens it", () => {
     assert.doesNotMatch(readFileSync(new URL("../harbor-app/app.css", import.meta.url), "utf8"), /#chat\.screen\{/, "an id rule would beat .screen[hidden]");
   });
+  // enforces: r-c6a7b0d2 (AGENTS.md: "never offer one in the app", no approve button)
   test("no innerHTML or inline script, no approve button, 44px targets, no new tab", () => {
     const read = (p) => readFileSync(new URL(p, import.meta.url), "utf8");
     assert.doesNotMatch(read("../harbor-app/chat.js"), /innerHTML|insertAdjacentHTML|document\.write/);
