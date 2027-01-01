@@ -28,3 +28,7 @@ The run stops after 15 minutes and lists any screens it did not reach.
 - `0`: nothing reproducible found.
 - `1`: a fault reproduced twice, with steps.
 - `2`: the check itself could not run (never reported as nothing found).
+
+## Every night on GitHub
+
+`.github/workflows/standing-checks.yml` runs this each night and `scripts/standing-page.mjs` keeps the result on one issue with the label `night-check`: a fault opens it, the same fault again changes nothing, and a clean run on every screen closes it. Nobody builds the fix until a person adds `train` and `ready`. On Mondays it also writes one page with the label `weekly-page`: what changed, docs that went stale, and rules for agents that need a look.
