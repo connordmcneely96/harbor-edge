@@ -2,7 +2,7 @@
  * Rubric (runway 191, part 1): the scoring sheet is fixed before the work starts.
  *
  * Pure code. No network, no model, no clock: the caller passes every time in (milliseconds since the epoch).
- * Nothing in Harbor calls it yet.
+ * Part 2 (below the marker) wires it to approval, pull requests and "score of": every function there never throws.
  *
  * - `makeRubric` refuses vague items, weights that do not add to 100, duplicate ids and more than 12 items.
  * - `seal` makes a fingerprint (SHA-256) of the content; the same rubric in any item order gives the same one.
@@ -222,4 +222,233 @@ export function without(runs: unknown, part: unknown): Result<{ result: Without 
   const meanWith = sw / counts.with;
   const meanWithout = so / counts.without;
   return { ok: true, result: { verdict: helped ? "helped" : "did not help", ...counts, meanWith, meanWithout, difference: meanWith - meanWithout } };
+}
+
+// ───────────────────────── Part 2: seal on approval, compare on a pull request, score on request ─────────────────────────
+
+import { mergeVerdicts, readVerdicts, type Verdict } from "./criterion-check";
+
+export interface Sql { exec(q: string, ...a: unknown[]): { toArray(): Record<string, unknown>[] } }
+export const RUBRIC_TABLE = `CREATE TABLE IF NOT EXISTS rubrics (item_id TEXT PRIMARY KEY, state TEXT NOT NULL, points TEXT NOT NULL, vague TEXT NOT NULL, rubric TEXT, fingerprint TEXT, sealed_at INTEGER, said TEXT)`;
+const norm = (s: string): string => s.normalize("NFKC").replace(/\s+/g, " ").trim();
+const clip = (s: string, n = 90): string => { const t = norm(s).replace(/[\u0000-\u001f]/g, " "); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
+const ensure = (sql: Sql) => void sql.exec(RUBRIC_TABLE);
+
+/** Whole-number shares that add to exactly 100: the first `100 % n` points get one more. Nothing is lost to rounding. */
+export function shares(n: number): number[] {
+  if (!Number.isInteger(n) || n < 1) return [];
+  const base = Math.floor(WEIGHT_TOTAL / n);
+  const extra = WEIGHT_TOTAL - base * n;
+  return Array.from({ length: n }, (_, i) => base + (i < extra ? 1 : 0));
+}
+
+const VAGUE_WORDS = /\b(robust|seamless(ly)?|successfully|properly|user[- ]friendly|intuitive|efficient(ly)?|enhance[sd]?|improve[sd]?|optimi[sz]ed?|best practices|scalable|reliable|as needed|etc)\b/i;
+const CHECKABLE = /(`[^`]+`|\/[\w.-]+|\b\d+\b|"[^"]+"|\b(returns?|responds?|shows?|lists?|exits?|passes|fails?|posts?|renders?|contains?|equals?|rejects?|refuses?|catches?|says?|keeps?|stops?|never)\b)/i;
+/** Too vague to score: too short to be a claim, or vague words with nothing to look at. */
+export function isVague(point: string): boolean {
+  const t = norm(point);
+  return t.length < 12 || (VAGUE_WORDS.test(t) && !CHECKABLE.test(t.replace(VAGUE_WORDS, "")));
+}
+
+/** How a point is checked, read from the text: a `command`, a `path/file.ext`, else a person. */
+function checkOf(point: string): Check {
+  for (const m of point.matchAll(/`([^`]+)`/g)) {
+    const t = m[1]!.trim();
+    if (/^(npm|npx|node|git|curl|sh|bash|pnpm|yarn|tsc)\b/.test(t)) return { kind: "command", command: t };
+  }
+  for (const m of point.matchAll(/`([^`\s]+)`/g)) if (/[/]|\.\w{1,5}$/.test(m[1]!)) return { kind: "file", path: m[1]! };
+  return { kind: "person", who: "reviewer" };
+}
+
+export interface Sheet { state: "sealed" | "too many" | "nothing to score"; rubric?: Rubric; sealed?: Sealed; points: string[]; vague: string[] }
+
+/** The sheet for a list of acceptance points. Pure. Vague points are named, not scored; more than 12 seals nothing. */
+export function sheetFor(points: unknown, builder: string, at: number): Result<{ sheet: Sheet }> {
+  if (!Array.isArray(points) || points.some((p) => typeof p !== "string")) return fail("the points are not a list of text");
+  const all = points.map(norm).filter(Boolean);
+  const vague = all.filter(isVague);
+  const scorable = all.filter((p) => !isVague(p));
+  if (all.length > MAX_ITEMS) return { ok: true, sheet: { state: "too many", points: all, vague } };
+  if (!scorable.length) return { ok: true, sheet: { state: "nothing to score", points: all, vague } };
+  const w = shares(scorable.length);
+  // ids follow the point's place in the whole list, so a vague point does not renumber the others
+  let k = 0;
+  const items = all.flatMap((p, i) => (isVague(p) ? [] : [{ id: `P${i + 1}`, question: `Is this true: ${p.replace(/[?.!\s]+$/, "")}?`, weight: w[k++]!, check: checkOf(p) }]));
+  const made = makeRubric(items, builder);
+  if (!made.ok) return made;
+  const sealed = seal(made.rubric, at);
+  if (!sealed.ok) return sealed;
+  return { ok: true, sheet: { state: "sealed", rubric: made.rubric, sealed: sealed.sealed, points: all, vague } };
+}
+
+/** The points of a GOAL issue: the "Acceptance criteria" part, one per checkbox line. null = no such part (not "no points"). */
+export function pointsFromIssue(body: unknown): string[] | null {
+  if (typeof body !== "string") return null;
+  const m = /^#{2,3}\s*Acceptance criteria\s*$/im.exec(body);
+  if (!m) return null;
+  const rest = body.slice(m.index + m[0].length);
+  const end = rest.search(/^#{1,3}\s/m);
+  const lines = (end < 0 ? rest : rest.slice(0, end)).split(/\r?\n/);
+  return lines.map((l) => /^\s*(?:[-*]|\d{1,2}[.)])\s+(?:\[[ xX]\]\s*)?(.+)$/.exec(l)?.[1]).filter((x): x is string => !!x).map(norm).filter(Boolean);
+}
+
+/** On approval. Never throws, never stops the approval. Returns a line for the card, or "". The same points again change nothing. A person who approves new points (after a revise) seals those. */
+export function sealOnApproval(sql: Sql, itemId: string, points: unknown, builder: string, now: number): string {
+  try {
+    ensure(sql);
+    const had = sql.exec("SELECT points FROM rubrics WHERE item_id = ?", itemId).toArray()[0];
+    const r = sheetFor(points, builder, now);
+    if (!r.ok) return `Scoring sheet: not made (${clip(r.errors.join("; "), 160)}). The approval goes on.`;
+    const sh = r.sheet;
+    if (had && String(had.points) === JSON.stringify(sh.points)) return "";
+    sql.exec("INSERT OR REPLACE INTO rubrics (item_id, state, points, vague, rubric, fingerprint, sealed_at) VALUES (?,?,?,?,?,?,?)", itemId, sh.state, JSON.stringify(sh.points), JSON.stringify(sh.vague), sh.rubric ? JSON.stringify(sh.rubric) : null, sh.sealed?.fingerprint ?? null, sh.sealed?.at ?? null);
+    const named = sh.vague.length ? ` Too vague to score: ${sh.vague.map((v) => `"${clip(v, 60)}"`).join(", ")}.` : "";
+    if (sh.state === "too many") return `Scoring sheet: too many points to score (${sh.points.length}; the limit is ${MAX_ITEMS}). Nothing sealed.`;
+    if (sh.state === "nothing to score") return `Scoring sheet: no point is specific enough to score.${named}`;
+    return `Scoring sheet sealed: ${sh.rubric!.items.length} points, 100 in all.${named}`;
+  } catch (err) {
+    console.error(JSON.stringify({ msg: "rubric seal failed", error: String(err).slice(0, 200) }));
+    return "";
+  }
+}
+
+export type Change = { state: "same" | "no sheet" | "not sealed" | "changed"; added: string[]; removed: string[] };
+const tally = (xs: string[]) => xs.reduce((m, x) => m.set(x, (m.get(x) ?? 0) + 1), new Map<string, number>());
+
+/** Points now against the points at the seal. `current` null (could not read the goal) is the caller's to say: it never comes here. Order is not content. */
+export function compareToSeal(sql: Sql, itemId: string, current: string[]): Change {
+  const none = (state: Change["state"]): Change => ({ state, added: [], removed: [] });
+  try {
+    ensure(sql);
+    const row = sql.exec("SELECT state, points, rubric, fingerprint FROM rubrics WHERE item_id = ?", itemId).toArray()[0];
+    if (!row) return none("no sheet");
+    if (row.state !== "sealed") return none("not sealed");
+    const then = (JSON.parse(String(row.points)) as string[]).map(norm);
+    const now = current.map(norm).filter(Boolean);
+    const a = tally(then), b = tally(now);
+    const removed = [...a].flatMap(([k, n]) => Array(Math.max(0, n - (b.get(k) ?? 0))).fill(k) as string[]);
+    const added = [...b].flatMap(([k, n]) => Array(Math.max(0, n - (a.get(k) ?? 0))).fill(k) as string[]);
+    return { state: removed.length || added.length ? "changed" : "same", added, removed };
+  } catch { return none("not sealed"); }
+}
+
+/** The words for a changed goal: which points. A person decides. */
+export function changedText(c: Change): string {
+  const l = [`The goal changed after the work started. Points differ from the sealed sheet:`];
+  for (const r of c.removed.slice(0, 4)) l.push(`- sealed, now gone or reworded: "${clip(r, 100)}"`);
+  for (const r of c.added.slice(0, 4)) l.push(`- now there, not sealed: "${clip(r, 100)}"`);
+  const more = c.removed.length + c.added.length - Math.min(4, c.removed.length) - Math.min(4, c.added.length);
+  if (more > 0) l.push(`- and ${more} more`);
+  l.push("A person decides whether the new points stand.");
+  return l.join("\n");
+}
+
+/** Pull request opened: says it once per different set of points. Never throws. Returns the line to post, or "". */
+export function noteOnPull(sql: Sql, itemId: string, current: string[] | null): string {
+  try {
+    if (current === null) return ""; // could not read the goal: not "changed", not "same"
+    const c = compareToSeal(sql, itemId, current);
+    if (c.state !== "changed") return "";
+    const key = sha256(JSON.stringify(current.map(norm)));
+    if (String(sql.exec("SELECT said FROM rubrics WHERE item_id = ?", itemId).toArray()[0]?.said ?? "") === key) return "";
+    sql.exec("UPDATE rubrics SET said = ? WHERE item_id = ?", key, itemId);
+    return changedText(c);
+  } catch { return ""; }
+}
+
+export type How = "measured" | "judged";
+/** Measured: a command ran and gave the answer. Everything else is a person's or a model's reading. */
+export const howOf = (v: Pick<Verdict, "proof"> | undefined): How => (v && /exit codes?\b/i.test(v.proof ?? "") ? "measured" : "judged");
+
+/** Check results to answers. Matched by the point's own text, never by position: an id the check made up means nothing here. */
+export function answersFrom(sheetPoints: Record<string, string>, checked: { id: string; text: string }[], verdicts: readonly Verdict[]): { answers: Record<string, Answer>; how: Record<string, How> } {
+  const answers: Record<string, Answer> = {}, how: Record<string, How> = {};
+  const byText = new Map(Object.entries(sheetPoints).map(([id, t]) => [norm(t), id]));
+  for (const p of checked) {
+    const id = byText.get(norm(p.text));
+    const v = verdicts.find((x) => x.id === p.id);
+    if (!id || !v) continue;
+    if (v.status === "PASS") answers[id] = "yes";
+    else if (v.status === "FAIL" || v.status === "SOMETIMES_FAILS") answers[id] = "no";
+    else continue; // UNTESTED: not checked
+    how[id] = howOf(v);
+  }
+  return { answers, how };
+}
+
+export interface Report { text: string }
+/** At most 10 lines. "Could not read", "no sheet on record" and "nothing checked" stay three answers. */
+export function report(label: string, row: Record<string, unknown> | undefined, checked: { answers: Record<string, Answer>; how: Record<string, How> } | null, startedAt: number | null, scorer: string | null): string {
+  if (!row) return `${label}: no sheet on record.`;
+  if (row.state === "too many") return `${label}: too many points to score. Nothing was sealed.`;
+  if (row.state !== "sealed") return `${label}: no point was specific enough to score. Nothing was sealed.`;
+  if (checked === null || startedAt === null || scorer === null) return `${label}: could not read the check, so I can't score it. That is not a 0.`;
+  const rubric = JSON.parse(String(row.rubric)) as Rubric;
+  const texts: Record<string, string> = {};
+  (JSON.parse(String(row.points)) as string[]).forEach((p, i) => { texts[`P${i + 1}`] = p; });
+  const r = score({ fingerprint: String(row.fingerprint), at: Number(row.sealed_at) }, rubric, checked.answers, startedAt, scorer);
+  if (!r.ok) return `${label}: not scored. ${clip(r.errors.join("; "), 200)}`;
+  const tag = (id: string) => `${id} "${clip(texts[id] ?? id, 60)}"${checked.how[id] ? ` (${checked.how[id]})` : ""}`;
+  const out = [`${label}: ${r.score}/100${r.complete ? "" : ` (${r.notChecked.length} not checked, counted as no)`}`];
+  const m = Object.values(checked.how).filter((h) => h === "measured").length;
+  out.push(`Measured ${m}, judged ${Object.keys(checked.how).length - m}, not checked ${r.notChecked.length}.`);
+  if (r.no.length) out.push(`Failed: ${r.no.slice(0, 3).map(tag).join("; ")}${r.no.length > 3 ? ` and ${r.no.length - 3} more` : ""}`);
+  if (r.notChecked.length) out.push(`Nobody checked: ${r.notChecked.slice(0, 3).map(tag).join("; ")}${r.notChecked.length > 3 ? ` and ${r.notChecked.length - 3} more` : ""}`);
+  const vague = JSON.parse(String(row.vague ?? "[]")) as string[];
+  if (vague.length) out.push(`Left off as too vague: ${vague.length}.`);
+  return out.slice(0, 10).join("\n");
+}
+
+/** "score of harbor-edge#12" / "score of #12". The agent name is already taken off. */
+export function scoreIntent(text: string): { n: number; repo?: string } | null {
+  const m = /^(?:the )?score (?:of|for) (?:(?:pr |pull request |issue )?([\w.-]+(?:\/[\w.-]+)?)?#|(?:pr |pull request |issue ))\s*(\d{1,7})[?.! ]*$/i.exec(norm(String(text ?? "").replace(/`/g, " ")));
+  return m ? { n: Number(m[2]), ...(m[1] ? { repo: m[1] } : {}) } : null;
+}
+
+export interface ScoreIO { sql: Sql; gh(path: string): Promise<unknown>; thread(space: string, root: string): Promise<{ id: string; memberId: string; body: unknown }[]> }
+
+/** "score of [repo]#N" for the card in `asked` space. Never throws. N is a pull request or an issue of a build repo. */
+export async function scoreOf(io: ScoreIO, n: number, repo: string | null, askedSpace: string): Promise<string> {
+  const label = `Score of ${repo ?? ""}#${n}`;
+  try {
+    ensure(io.sql);
+    const q = repo ? repo.toLowerCase() : null;
+    const hit = (r: Record<string, unknown>) => !q || String(r.repo ?? "").toLowerCase() === q;
+    const byIssue = io.sql.exec("SELECT id, space_id, origin_space, issue_repo AS repo FROM items WHERE issue = ?", n).toArray().filter(hit);
+    const byPull = io.sql.exec("SELECT i.id, i.space_id, i.origin_space, p.repo AS repo FROM pulls p JOIN items i ON i.id = p.item_id WHERE p.pr = ?", n).toArray().filter(hit);
+    const found = new Map<string, Record<string, unknown>>();
+    for (const r of [...byIssue, ...byPull]) found.set(String(r.id), r);
+    if (found.size === 0) return `${label}: not a build I know. Nothing on record.`;
+    if (found.size > 1) return `${label}: more than one build has that number. Say which: \`score of harbor-edge#${n}\`.`;
+    const item = [...found.values()][0]!;
+    const owner = String(item.origin_space || item.space_id || "");
+    if (owner && owner !== askedSpace) return `${label}: that build belongs to another Space, so it is not shown here.`;
+    const id = String(item.id);
+    const row = io.sql.exec("SELECT * FROM rubrics WHERE item_id = ?", id).toArray()[0];
+    if (!row) return `${label}: no sheet on record.`;
+    if (row.state !== "sealed") return report(label, row, null, null, null);
+    const pull = io.sql.exec("SELECT repo, pr FROM pulls WHERE item_id = ? ORDER BY updated_at DESC", id).toArray()[0];
+    if (!pull) return `${label}: no pull request yet, so nothing has been checked.`;
+    const ck = io.sql.exec("SELECT * FROM cross_checks WHERE repo = ? AND pr = ? AND state = 'answered' ORDER BY round DESC", pull.repo, pull.pr).toArray()[0];
+    if (!ck) return `${label}: the point-by-point check is not in yet. Nothing to score.`;
+    if (norm(String(ck.engine ?? "")) === norm(String(ck.builder ?? "")) && ck.engine) return `${label}: the builder may not score itself.`;
+    let ord: { points?: { id: string; text: string }[] | null } = {};
+    try { ord = JSON.parse(String(ck.ord ?? "{}")) ?? {}; } catch { /* not on record */ }
+    if (!Array.isArray(ord.points)) return `${label}: the check had no points on record. Nothing to score.`;
+    const msgs = await io.thread(String(ck.space), String(ck.root)).catch(() => null);
+    if (!msgs) return report(label, row, null, null, null);
+    const at = msgs.findIndex((m) => m.id === ck.ask_id);
+    const mine = (at >= 0 ? msgs.slice(at + 1) : msgs).filter((m) => m.memberId === ck.member);
+    const vr = mergeVerdicts(mine.map((m) => readVerdicts(typeof m.body === "string" ? m.body : null, ord.points)));
+    if (vr.status === "could_not_read") return report(label, row, null, null, null);
+    if (vr.status === "nothing_found" || vr.status === "not_on_record") return `${label}: the check gave no answer for any point. Nothing to score.`;
+    let started: number | null = null;
+    try { const t = Date.parse(String(((await io.gh(`/repos/${pull.repo}/pulls/${pull.pr}`)) as { created_at?: unknown })?.created_at ?? "")); started = Number.isFinite(t) ? t : null; } catch { /* could not read */ }
+    const texts: Record<string, string> = {};
+    (JSON.parse(String(row.points)) as string[]).forEach((p, i) => { texts[`P${i + 1}`] = p; });
+    return report(label, row, answersFrom(texts, ord.points, vr.verdicts), started, String(ck.engine ?? "") || null);
+  } catch (err) {
+    console.error(JSON.stringify({ msg: "rubric score failed", error: String(err).slice(0, 200) }));
+    return `${label}: could not read it, so I can't say. That is not a 0.`;
+  }
 }
