@@ -41,6 +41,7 @@ import { callTool, checkPlan, listGated, mcpIntent, mcpServers, tokenVar, type M
 import { LISTING_START, approveTool, checkTool, gateFor, gateStates, gateStatus, switchTool, toolGateIntent, turnOff, type SwitchAnswer, type SwitchRequest } from "./tool-gate";
 import { connectionsText, cutServer, openConnection, parseScopeCommand, scopeRefusal, spaceRefs, type ScopeCommand } from "./connection-scope";
 import { renderSkill, renderSkills, skillsIntent } from "./skills";
+import { payIntent } from "./provider-rules";
 import { nightCommand } from "./night-shift"; // runway 284, part 2
 import { deadLetterCommand } from "./dead-letter";
 import { receiptsCommand } from "./doc-receipt";
@@ -520,6 +521,8 @@ export class AgentBrain extends DurableObject<Env> {
       // Read from the generated list only: nothing is fetched, installed or run.
       const si = action === "chat" ? skillsIntent(withoutSelf(inv.trigger.body, selfName)) : null;
       if (si) return void (await say(si.kind === "list" ? renderSkills(servers.map((x) => x.name)) : renderSkill(si.name, this.env.KNOWLEDGE_GH_REPO)));
+      const pi = action === "chat" ? payIntent(withoutSelf(inv.trigger.body, selfName)) : null; // 250: how an agent pays, no model
+      if (pi) return void (await say(await intake.payAnswer(pi.agent)));
       const mi = action === "chat" && servers.length ? mcpIntent(withoutSelf(inv.trigger.body, selfName), servers.map((x) => x.name)) : null;
       if (mi) {
         await this.report(inv.id, { state: "working", activity: mi.kind === "list" ? "Reading tool lists" : `Asking ${mi.server}` });

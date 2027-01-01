@@ -8,6 +8,8 @@
  * A record may name the secret it uses (an environment variable name). It never holds a value.
  */
 
+import { gatePayment, type PayGate } from "./provider-rules";
+
 /** How Harbor gets work to the agent. */
 export type Reach = "builder" | "webhook" | "email" | "api" | "poll" | "door";
 /** Who pays for the agent's work. */
@@ -43,6 +45,25 @@ export const AGENT_RECORDS: AgentRecord[] = [
   { id: "gemini-agent", names: ["Gemini"], engine: "gemini", reach: "email", pays: "own-runtime", harness: null, skills: null, mcp: null, work: ["research"], secret: "GEMINI_WAKE_EMAIL", rights: ["read", "draft", "post"] },
   { id: "antigravity", names: ["Antigravity"], engine: "gemini", reach: "api", pays: "own-runtime", harness: null, skills: null, mcp: null, work: ["code"], secret: "ANTIGRAVITY_API_KEY", rights: ["read", "draft", "post"] },
 ];
+
+/**
+ * Runway 250, part 2: how each agent pays TODAY. An agent here keeps running if a payment rule would stop it or ask (a person
+ * decides; one notice in #team). Change its way of paying and it is no longer listed: it is checked like any new agent.
+ * Against the table of 24 Dec 2026: claude own-runtime = yes. grok-chief own-runtime, gemini-agent own-runtime and antigravity
+ * own-runtime = "ask" (xAI's own rule not found; Google's reading covers only hosted use).
+ */
+export const RUNNING_TODAY: { id: string; pays: Payer }[] = [
+  { id: "claude", pays: "own-runtime" },
+  { id: "grok-chief", pays: "own-runtime" },
+  { id: "gemini-agent", pays: "own-runtime" },
+  { id: "antigravity", pays: "own-runtime" },
+];
+/** True when this record is exactly how the agent runs today. */
+export const runsToday = (r: AgentRecord): boolean => RUNNING_TODAY.some((x) => x.id === r.id && x.pays === r.pays);
+/** The record a wake engine ("grok", "gemini", "antigravity") starts. */
+export const recordForEngine = (engine: string): AgentRecord | undefined => AGENT_RECORDS.find((r) => r.id === engine) ?? AGENT_RECORDS.find((r) => r.engine === engine);
+/** The answer of the payment rules for one record. */
+export const payGateOf = (r: AgentRecord, now: number, content?: unknown): PayGate => gatePayment({ engine: r.engine, way: r.pays, content, now, running: runsToday(r) });
 
 /**
  * Agents in the room that Harbor never starts or wakes, so they stay out of AGENT_RECORDS (wake, train, catalog and the payment
@@ -82,6 +103,10 @@ export function recordProblems(records: AgentRecord[]): string[] {
       const other = claimed.get(k);
       if (other !== undefined && other !== r.id) out.push(`Records "${other}" and "${r.id}" both claim the name "${n}"`);
       claimed.set(k, r.id);
+    }
+    if (r.pays !== null && PAYERS.includes(r.pays) && typeof r.engine === "string" && r.engine) {
+      const g = payGateOf(r, Date.now());
+      if (g.verdict === "stop") out.push(`${who} is set to a way of paying that is not allowed. ${g.line}`);
     }
     if (r.secret !== undefined && !SECRET_NAME.test(r.secret)) out.push(`${who} must name its secret (like GROK_WAKE_KEY), not hold a value`);
     if (strings(r).some(looksLikeKey)) out.push(`${who} holds something that looks like a key; keep only the secret's name`);

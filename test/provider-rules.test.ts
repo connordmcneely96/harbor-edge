@@ -172,3 +172,111 @@ describe("checkPayment", () => {
     assert.equal(badInput.row, null);
   });
 });
+
+// ── runway 250, part 2: enforcement ──
+import { STALE_DAYS, gatePayment, paymentChangeRefusal, payIntent, ruleAge, type ProviderRule } from "../src/provider-rules.ts";
+import { RUNNING_TODAY, payGateOf, recordForEngine, runsToday } from "../src/agent-records.ts";
+
+const NOW = Date.parse("2027-01-01T12:00:00Z");
+const DAY = 86_400_000;
+
+describe("gatePayment", () => {
+  test("a refused way is one line: what was asked, why, the page, the date", () => {
+    const g = gatePayment({ engine: "gemini", way: "plan-in-harbor", now: NOW });
+    assert.equal(g.verdict, "stop");
+    assert.match(g.line, /^Asked: google paid by plan-in-harbor\. Not allowed: .+ Source: Google AI developer forum staff replies, read 2026-12-24\.$/);
+    assert.ok(!g.line.includes("\n"));
+  });
+  test("an allowed way goes; a yes never comes from a not-found source", () => {
+    assert.equal(gatePayment({ engine: "claude", way: "own-runtime", now: NOW }).verdict, "go");
+    assert.equal(gatePayment({ engine: "grok", way: "own-key", now: NOW }).verdict, "go");
+    assert.equal(gatePayment({ engine: "grok", way: "own-runtime", now: NOW }).verdict, "ask");
+  });
+  test("unknown maker, unknown way, nothing recorded: ask, never yes", () => {
+    for (const [engine, way] of [["zork", "own-key"], ["claude", "barter"], ["claude", null], ["claude", ""], [undefined, undefined], ["cla\u0000ude\n<b>", "own-key"]] as const) {
+      const g = gatePayment({ engine, way, now: NOW });
+      assert.equal(g.verdict, "ask", `${engine}/${way}`);
+      assert.equal(g.unknown, true);
+      assert.ok(!g.line.includes("\n") && !g.line.includes("<b>") && !g.line.includes("\u0000"));
+    }
+    assert.match(gatePayment({ engine: "claude", way: null, now: NOW }).line, /not on record/);
+  });
+  test("a long pasted string is never repeated", () => {
+    const g = gatePayment({ engine: "claude", way: "sk-abcdefghijklmnopqrstuvwxyz0123456789", now: NOW });
+    assert.equal(g.verdict, "ask");
+    assert.ok(!g.line.includes("sk-abcdef"));
+  });
+  test("stale at 90 days: the edge, and only words change", () => {
+    const read = Date.parse(DATE_READ);
+    assert.equal(ruleAge(DATE_READ, read + STALE_DAYS * DAY), false);
+    assert.equal(ruleAge(DATE_READ, read + STALE_DAYS * DAY + 1), true);
+    assert.equal(ruleAge(DATE_READ, NaN), null);
+    assert.equal(ruleAge("not a date", NOW), null);
+    const fresh = gatePayment({ engine: "claude", way: "plan-in-harbor", now: read + STALE_DAYS * DAY });
+    const old = gatePayment({ engine: "claude", way: "plan-in-harbor", now: read + STALE_DAYS * DAY + DAY });
+    assert.doesNotMatch(fresh.line, /read a while ago/);
+    assert.match(old.line, /read 2026-12-24 \(read a while ago\)\./);
+    assert.equal(fresh.verdict, old.verdict);
+    assert.match(gatePayment({ engine: "claude", way: "plan-in-harbor", now: NaN }).line, /age not checked/);
+  });
+  test("an agent that runs today keeps running; the line says what a person decides", () => {
+    const g = gatePayment({ engine: "grok", way: "own-runtime", now: NOW, running: true });
+    assert.equal(g.verdict, "go");
+    assert.equal(g.grandfathered, true);
+    assert.match(g.line, /A person decides/);
+    const no = gatePayment({ engine: "claude", way: "plan-in-harbor", now: NOW, running: true });
+    assert.equal(no.verdict, "go");
+    assert.equal(no.grandfathered, true);
+  });
+  test("running today does not excuse private content in the free pool", () => {
+    const g = gatePayment({ engine: "grok", way: "free-pool", content: "private", now: NOW, running: true });
+    assert.equal(g.verdict, "stop");
+  });
+  test("a made-up table is used, and a yes row without a source still asks", () => {
+    const rows: ProviderRule[] = [{ provider: "claude", way: "own-key", answer: "yes", reason: "ok", source: NOT_FOUND_SOURCE, dateRead: DATE_READ }];
+    assert.equal(gatePayment({ engine: "claude", way: "own-key", now: NOW }, rows).verdict, "ask");
+  });
+});
+
+describe("Harbor's agents today", () => {
+  test("every running agent still runs; each rule that touches one is named", () => {
+    const touched: string[] = [];
+    for (const { id, pays } of RUNNING_TODAY) {
+      const r = AGENT_RECORDS.find((x) => x.id === id)!;
+      assert.equal(r.pays, pays);
+      assert.equal(runsToday(r), true);
+      const g = payGateOf(r, NOW);
+      assert.equal(g.verdict, "go", id);
+      if (g.grandfathered) touched.push(id);
+    }
+    assert.deepEqual(touched, ["grok-chief", "gemini-agent", "antigravity"]);
+  });
+  test("change how one pays and it is no longer excused", () => {
+    const r = { ...AGENT_RECORDS.find((x) => x.id === "antigravity")!, pays: "free-pool" as const };
+    assert.equal(runsToday(r), false);
+    assert.equal(payGateOf(r, NOW).verdict, "ask");
+  });
+  test("wake engines find their record", () => {
+    assert.equal(recordForEngine("grok")?.id, "grok-chief");
+    assert.equal(recordForEngine("gemini")?.id, "gemini-agent");
+    assert.equal(recordForEngine("antigravity")?.id, "antigravity");
+    assert.equal(recordForEngine("zork"), undefined);
+  });
+});
+
+describe("no silent move to a paid key; the pay command", () => {
+  test("only a person moves an agent onto an API key", () => {
+    assert.match(paymentChangeRefusal("own-runtime", "own-key", "system")!, /Only a person/);
+    assert.match(paymentChangeRefusal("own-runtime", "own-key", "agent")!, /Only a person/);
+    assert.equal(paymentChangeRefusal("own-runtime", "own-key", "person"), null);
+    assert.equal(paymentChangeRefusal("own-key", "own-key", "system"), null);
+    assert.equal(paymentChangeRefusal(null, "own-key", "system") !== null, true);
+  });
+  test("payIntent", () => {
+    assert.deepEqual(payIntent("pay grok"), { agent: "grok" });
+    assert.deepEqual(payIntent("Pay Chief of Staff?"), { agent: "Chief of Staff" });
+    assert.equal(payIntent("pay"), null);
+    assert.equal(payIntent("payment plans"), null);
+    assert.equal(payIntent(""), null);
+  });
+});

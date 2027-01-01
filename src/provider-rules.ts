@@ -218,3 +218,86 @@ export function checkPayment(input: PaymentCheckInput, rules: readonly ProviderR
 
   return { allowed: false, answer: "ask", reason: row.reason, row };
 }
+
+// ── Runway 250, part 2: the rules are enforced where a way of paying is set and where a run starts ──
+
+/** A rule older than this says "read a while ago" beside the answer. It never changes the answer. */
+export const STALE_DAYS = 90;
+const DAY_MS = 86_400_000;
+
+/** A short plain name, or a fixed phrase: what an unknown input is called in a line a person reads. Never a long or odd string. */
+export const plainName = (value: unknown): string => describe(value);
+
+/** True (stale), false (fresh) or null (the date or the clock could not be read: never turned into fresh or stale). */
+export function ruleAge(dateRead: string, now: number): boolean | null {
+  const read = /^\d{4}-\d{2}-\d{2}$/.test(dateRead) ? Date.parse(dateRead) : NaN;
+  if (!Number.isFinite(read) || typeof now !== "number" || !Number.isFinite(now)) return null;
+  return now - read > STALE_DAYS * DAY_MS;
+}
+
+export type PayVerdict = "go" | "stop" | "ask";
+export interface PayGate {
+  /** `go`: start it. `stop`: refused. `ask`: a person on MERGE_MEMBERS decides; not started meanwhile. */
+  verdict: PayVerdict;
+  /** A rule would have stopped it or asked, but it runs today, so it keeps running and a person decides. */
+  grandfathered: boolean;
+  /** Could not tell which provider or way (or none recorded): always `ask`. */
+  unknown: boolean;
+  stale: boolean | null;
+  /** One line: what was asked, why, the page it comes from and the date it was read. */
+  line: string;
+  decision: PaymentDecision | null;
+}
+
+export interface PayGateInput {
+  /** The agent's engine in src/agent-records.ts. */
+  engine: unknown;
+  /** How it pays now. `null`/missing = not on record. */
+  way: unknown;
+  content?: unknown;
+  now: number;
+  /** True only for an agent in RUNNING_TODAY whose way is the one it runs on today. */
+  running?: boolean;
+}
+
+const oneLine = (s: string): string => s.replace(/\s+/g, " ").trim().replace(/[.\s]+$/, "");
+const ageNote = (stale: boolean | null): string => (stale === null ? " (age not checked)" : stale ? " (read a while ago)" : "");
+
+/**
+ * Ask the rules before a way of paying is set or a run starts. Pure. Only "yes" is `go`, except for an agent that runs today:
+ * that one keeps running (`grandfathered`) and the line says what a person must decide. Unknown maker or way is `ask`.
+ */
+export function gatePayment(input: PayGateInput, rules: readonly ProviderRule[] = PROVIDER_RULES): PayGate {
+  const engine = typeof input?.engine === "string" ? input.engine : "";
+  const provider = providerOfEngine(engine.trim().toLowerCase());
+  const way = asOneOf(PAYMENT_WAYS, input?.way);
+  const now = input?.now;
+  if (!provider || !way) {
+    const asked = `${provider ?? plainName(engine)} paid by ${way ?? (normalize(input?.way) === null ? "not on record" : plainName(input?.way))}`;
+    return { verdict: "ask", grandfathered: false, unknown: true, stale: null, decision: null, line: `Asked: ${asked}. A person decides: the maker or the way is not one Harbor has a rule for. Source: none.` };
+  }
+  const decision = checkPayment({ provider, way, content: input.content }, rules);
+  const row = decision.row;
+  const stale = row ? ruleAge(row.dateRead, now) : null;
+  const what = decision.allowed ? "Allowed" : decision.answer === "no" ? "Not allowed" : "A person decides";
+  const src = row ? `${row.source}, read ${row.dateRead}${ageNote(stale)}` : "none";
+  const line = `Asked: ${provider} paid by ${way}. ${what}: ${oneLine(decision.reason)}. Source: ${src}.`;
+  if (decision.allowed) return { verdict: "go", grandfathered: false, unknown: false, stale, line, decision };
+  // Private content in the free pool is a data rule, not a payment rule: no agent is excused from it.
+  const excused = input.running === true && input.content === undefined;
+  if (excused) return { verdict: "go", grandfathered: true, unknown: false, stale, line, decision };
+  return { verdict: decision.answer === "no" ? "stop" : "ask", grandfathered: false, unknown: false, stale, line, decision };
+}
+
+/** Nothing moves from a plan (or any other way) to a paid key by itself: only a person may make that change. */
+export function paymentChangeRefusal(from: unknown, to: unknown, by: "person" | "system" | "agent"): string | null {
+  const a = asOneOf(PAYMENT_WAYS, from), b = asOneOf(PAYMENT_WAYS, to);
+  if (b === "own-key" && a !== "own-key" && by !== "person") return "Only a person may move an agent onto a paid API key; it never happens by itself.";
+  return null;
+}
+
+/** "pay <agent>" from an @LLD Agent message (the @ name already removed). Null when it is not that command. */
+export function payIntent(text: string): { agent: string } | null {
+  const m = /^pay\s+(.{1,80})$/i.exec(String(text ?? "").trim().replace(/[?.!]+$/, ""));
+  return m ? { agent: m[1]!.trim() } : null;
+}

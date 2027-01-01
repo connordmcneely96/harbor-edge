@@ -1,8 +1,10 @@
 // Runway 29c, part 1: pick an agent's model, harness, skills and tools.
-// Pure code: no network, no model, no clock, no env. Nothing in Harbor calls it yet (part 2 connects it).
+// Pure code: no network, no model, no clock, no env (the payment rules are asked with no clock). Nothing in Harbor calls it yet (part 2 connects it).
 // Only an allowed, tested choice can be picked; a costly one, or one that can change things, needs a person.
 // No key, token or address with a secret ever comes out: an entry that holds one is refused, and
 // every id echoed back is checked first.
+
+import { gatePayment, paymentChangeRefusal, providerOfEngine, type PaymentWay } from "./provider-rules";
 
 export type Kind = "model" | "harness" | "skill" | "tool";
 /** Who pays. "unknown" is a real answer and is never shown as free; a missing payer is refused. */
@@ -247,9 +249,21 @@ export function propose(current: unknown, change: unknown, menu: Menu): Proposal
 
   if (same(cur, next)) return refuse("nothing would change");
 
+  // Runway 250, part 2: the maker's payment rules, and nothing moves onto a paid key unless a person asks.
+  const wayOf = (p: Payer): PaymentWay | null => (p === "plan" ? "own-runtime" : p === "api-key" ? "own-key" : p === "free" ? "free-pool" : null);
+  const payReasons: string[] = [];
+  for (const e of adds) {
+    if (by.kind === "agent" && e.payer === "api-key") { const why = paymentChangeRefusal("own-runtime", "own-key", "agent"); if (why) return refuse(why); }
+    const engine = e.id === "antigravity" ? "gemini" : e.id;
+    if (e.kind !== "harness" || !providerOfEngine(engine)) continue; // a runtime Harbor has no maker rule for is judged by its payer alone, as before
+    const g = gatePayment({ engine, way: wayOf(e.payer), now: NaN }); // no clock here: the line says the age was not checked
+    if (g.verdict === "stop") return refuse(g.line);
+    if (g.verdict === "ask" && wayOf(e.payer)) payReasons.push(g.line);
+  }
+
   // What is really new: an entry already in the set starts no cost.
   const had = new Set([cur.model, cur.harness, ...cur.skills, ...cur.tools].filter((x): x is string => !!x).map(keyOf));
-  const reasons: string[] = [];
+  const reasons: string[] = [...payReasons];
   for (const e of adds) if (!had.has(keyOf(e.id))) { const r = costsOrChanges(e); if (r) reasons.push(r); }
   if (by.kind === "agent") reasons.push("an agent asked for a change to another agent's set");
   return reasons.length ? { status: "needs-person", set: next, reasons } : { status: "yes", set: next };

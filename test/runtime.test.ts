@@ -887,3 +887,24 @@ export class T extends DurableObject {
     return "ok";
   } }
 export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
+
+// ── runway 250, part 2: payment rules where a run starts and where a set changes ──
+import { propose as proposeSet, makeMenu as makeLoadMenu } from "../src/loadout.ts";
+test("runway 250 p2: a hosted Google runtime on 'my plan' is refused with the reason and source; a plan key never moves by itself", () => {
+  const m = makeLoadMenu([
+    { kind: "harness", id: "gemini", name: "Gemini", payer: "plan", tested: true },
+    { kind: "harness", id: "grok", name: "Grok", payer: "api-key", tested: true },
+    { kind: "harness", id: "claude", name: "Claude", payer: "plan", tested: true },
+  ]);
+  assert.ok(m.ok);
+  const cur = { model: null, harness: null, skills: [], tools: [] };
+  const person = { kind: "person", id: "p" };
+  const g = proposeSet(cur, { agent: "a", by: person, harness: "gemini" }, m.menu);
+  assert.equal(g.status, "needs-person");
+  assert.match((g as { reasons: string[] }).reasons.join(" "), /google paid by own-runtime\. A person decides: .* Source: Google AI developer forum staff replies, read 2026-12-24/);
+  assert.equal(proposeSet(cur, { agent: "a", by: person, harness: "claude" }, m.menu).status, "yes");
+  const byAgent = proposeSet(cur, { agent: "a", by: { kind: "agent", id: "b" }, harness: "grok" }, m.menu);
+  assert.equal(byAgent.status, "refused");
+  assert.match((byAgent as { reason: string }).reason, /Only a person/);
+  assert.equal(proposeSet(cur, { agent: "a", by: person, harness: "grok" }, m.menu).status, "needs-person");
+});

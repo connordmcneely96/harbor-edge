@@ -4392,6 +4392,89 @@ export function checkPayment(input: PaymentCheckInput, rules: readonly ProviderR
 
   return { allowed: false, answer: "ask", reason: row.reason, row };
 }
+
+// ── Runway 250, part 2: the rules are enforced where a way of paying is set and where a run starts ──
+
+/** A rule older than this says "read a while ago" beside the answer. It never changes the answer. */
+export const STALE_DAYS = 90;
+const DAY_MS = 86_400_000;
+
+/** A short plain name, or a fixed phrase: what an unknown input is called in a line a person reads. Never a long or odd string. */
+export const plainName = (value: unknown): string => describe(value);
+
+/** True (stale), false (fresh) or null (the date or the clock could not be read: never turned into fresh or stale). */
+export function ruleAge(dateRead: string, now: number): boolean | null {
+  const read = /^\d{4}-\d{2}-\d{2}$/.test(dateRead) ? Date.parse(dateRead) : NaN;
+  if (!Number.isFinite(read) || typeof now !== "number" || !Number.isFinite(now)) return null;
+  return now - read > STALE_DAYS * DAY_MS;
+}
+
+export type PayVerdict = "go" | "stop" | "ask";
+export interface PayGate {
+  /** `go`: start it. `stop`: refused. `ask`: a person on MERGE_MEMBERS decides; not started meanwhile. */
+  verdict: PayVerdict;
+  /** A rule would have stopped it or asked, but it runs today, so it keeps running and a person decides. */
+  grandfathered: boolean;
+  /** Could not tell which provider or way (or none recorded): always `ask`. */
+  unknown: boolean;
+  stale: boolean | null;
+  /** One line: what was asked, why, the page it comes from and the date it was read. */
+  line: string;
+  decision: PaymentDecision | null;
+}
+
+export interface PayGateInput {
+  /** The agent's engine in src/agent-records.ts. */
+  engine: unknown;
+  /** How it pays now. `null`/missing = not on record. */
+  way: unknown;
+  content?: unknown;
+  now: number;
+  /** True only for an agent in RUNNING_TODAY whose way is the one it runs on today. */
+  running?: boolean;
+}
+
+const oneLine = (s: string): string => s.replace(/\s+/g, " ").trim().replace(/[.\s]+$/, "");
+const ageNote = (stale: boolean | null): string => (stale === null ? " (age not checked)" : stale ? " (read a while ago)" : "");
+
+/**
+ * Ask the rules before a way of paying is set or a run starts. Pure. Only "yes" is `go`, except for an agent that runs today:
+ * that one keeps running (`grandfathered`) and the line says what a person must decide. Unknown maker or way is `ask`.
+ */
+export function gatePayment(input: PayGateInput, rules: readonly ProviderRule[] = PROVIDER_RULES): PayGate {
+  const engine = typeof input?.engine === "string" ? input.engine : "";
+  const provider = providerOfEngine(engine.trim().toLowerCase());
+  const way = asOneOf(PAYMENT_WAYS, input?.way);
+  const now = input?.now;
+  if (!provider || !way) {
+    const asked = `${provider ?? plainName(engine)} paid by ${way ?? (normalize(input?.way) === null ? "not on record" : plainName(input?.way))}`;
+    return { verdict: "ask", grandfathered: false, unknown: true, stale: null, decision: null, line: `Asked: ${asked}. A person decides: the maker or the way is not one Harbor has a rule for. Source: none.` };
+  }
+  const decision = checkPayment({ provider, way, content: input.content }, rules);
+  const row = decision.row;
+  const stale = row ? ruleAge(row.dateRead, now) : null;
+  const what = decision.allowed ? "Allowed" : decision.answer === "no" ? "Not allowed" : "A person decides";
+  const src = row ? `${row.source}, read ${row.dateRead}${ageNote(stale)}` : "none";
+  const line = `Asked: ${provider} paid by ${way}. ${what}: ${oneLine(decision.reason)}. Source: ${src}.`;
+  if (decision.allowed) return { verdict: "go", grandfathered: false, unknown: false, stale, line, decision };
+  // Private content in the free pool is a data rule, not a payment rule: no agent is excused from it.
+  const excused = input.running === true && input.content === undefined;
+  if (excused) return { verdict: "go", grandfathered: true, unknown: false, stale, line, decision };
+  return { verdict: decision.answer === "no" ? "stop" : "ask", grandfathered: false, unknown: false, stale, line, decision };
+}
+
+/** Nothing moves from a plan (or any other way) to a paid key by itself: only a person may make that change. */
+export function paymentChangeRefusal(from: unknown, to: unknown, by: "person" | "system" | "agent"): string | null {
+  const a = asOneOf(PAYMENT_WAYS, from), b = asOneOf(PAYMENT_WAYS, to);
+  if (b === "own-key" && a !== "own-key" && by !== "person") return "Only a person may move an agent onto a paid API key; it never happens by itself.";
+  return null;
+}
+
+/** "pay <agent>" from an @LLD Agent message (the @ name already removed). Null when it is not that command. */
+export function payIntent(text: string): { agent: string } | null {
+  const m = /^pay\s+(.{1,80})$/i.exec(String(text ?? "").trim().replace(/[?.!]+$/, ""));
+  return m ? { agent: m[1]!.trim() } : null;
+}
 HARBOR_EOF
 
 cat > src/method-validator.ts <<'HARBOR_EOF'
@@ -7349,6 +7432,7 @@ import { callTool, checkPlan, listGated, mcpIntent, mcpServers, tokenVar, type M
 import { LISTING_START, approveTool, checkTool, gateFor, gateStates, gateStatus, switchTool, toolGateIntent, turnOff, type SwitchAnswer, type SwitchRequest } from "./tool-gate";
 import { connectionsText, cutServer, openConnection, parseScopeCommand, scopeRefusal, spaceRefs, type ScopeCommand } from "./connection-scope";
 import { renderSkill, renderSkills, skillsIntent } from "./skills";
+import { payIntent } from "./provider-rules";
 import { nightCommand } from "./night-shift"; // runway 284, part 2
 import { deadLetterCommand } from "./dead-letter";
 import { receiptsCommand } from "./doc-receipt";
@@ -7828,6 +7912,8 @@ export class AgentBrain extends DurableObject<Env> {
       // Read from the generated list only: nothing is fetched, installed or run.
       const si = action === "chat" ? skillsIntent(withoutSelf(inv.trigger.body, selfName)) : null;
       if (si) return void (await say(si.kind === "list" ? renderSkills(servers.map((x) => x.name)) : renderSkill(si.name, this.env.KNOWLEDGE_GH_REPO)));
+      const pi = action === "chat" ? payIntent(withoutSelf(inv.trigger.body, selfName)) : null; // 250: how an agent pays, no model
+      if (pi) return void (await say(await intake.payAnswer(pi.agent)));
       const mi = action === "chat" && servers.length ? mcpIntent(withoutSelf(inv.trigger.body, selfName), servers.map((x) => x.name)) : null;
       if (mi) {
         await this.report(inv.id, { state: "working", activity: mi.kind === "list" ? "Reading tool lists" : `Asking ${mi.server}` });
@@ -10383,7 +10469,8 @@ cat > src/intake.ts <<'HARBOR_EOF'
  */
 import { atlasLinks, atlasRoute, renderLinks, specAtlasLines } from "./atlas-store";
 import { RULES_VERSION, brief, briefText, clock, ensureBriefing, holding, notesSince, seenAt, shiftOf, waitingFor, type Agent as ClockAgent, type Answer as ClockAnswer, type Briefing, type Change, type Task as BriefTask } from "./briefing";
-import { AGENT_RECORDS, SEATED_RECORDS, answersTo } from "./agent-records";
+import { AGENT_RECORDS, SEATED_RECORDS, answersTo, payGateOf, recordForEngine } from "./agent-records";
+import { plainName as payName } from "./provider-rules";
 import { dailyUnplanned, noteAgentSeen, scanUnplanned } from "./roster-guard"; // runway 135, part 2
 import { check as seatCheck, SEAT_GATE, watchCall, watchLine } from "./seat-rights";
 import { BACKUP_RUN, backupLine, isLate, type BackupDrill } from "./backups";
@@ -15298,6 +15385,53 @@ export class IntakeBrain extends DurableObject<Env> {
     }
   }
 
+  // ── runway 250, part 2: the maker's payment rules where a run starts ──
+
+  private payTold = new Set<string>();
+  /** Do `send` once for this key, ever. Claimed before the first await so two events at once tell once; a failed send is tried next time. */
+  private async payOnce(key: string, send: () => Promise<unknown>): Promise<void> {
+    if (this.payTold.has(key)) return;
+    this.payTold.add(key);
+    try {
+      if (await this.ctx.storage.get(key)) return;
+      await this.ctx.storage.put(key, Date.now());
+      await send();
+    } catch (err) {
+      this.payTold.delete(key);
+      await this.ctx.storage.delete(key).catch(() => {});
+      console.error(JSON.stringify({ msg: "payment notice failed", error: String(err).slice(0, 160) }));
+    }
+  }
+
+  /** True when the agent behind this wake engine may start. "ask" goes to a person on MERGE_MEMBERS once and does not start; "no" does not start. One that runs today keeps running, with one notice in #team. */
+  private async payAllowed(engine: string): Promise<boolean> {
+    const r = recordForEngine(engine);
+    if (!r) return false; // no record of who this is: never a yes
+    const g = payGateOf(r, Date.now());
+    const name = r.names[0] ?? r.id, key = `pay:told:${r.id}:${r.pays ?? "none"}:${g.verdict}${g.grandfathered ? ":kept" : ""}`;
+    if (g.verdict === "go" && !g.grandfathered) return true;
+    if (g.grandfathered) {
+      await this.payOnce(key, async () => this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: `Payment rule notice for ${name}: ${g.line} It runs today, so it keeps running. A person decides whether to change it.`, actingMode: "direct" }));
+      return true;
+    }
+    if (g.verdict === "stop") {
+      await this.payOnce(key, async () => this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: `${name} was not started. ${g.line}`, actingMode: "direct" }));
+      return false;
+    }
+    await this.payOnce(key, async () => this.pushTo({ level: "high", title: `${name} is waiting for a decision on how it pays`, body: `${g.line} It is not started until a person decides.`, url: this.webUrl() }, (await this.pushSubs()).filter((s) => mayMerge(this.env.MERGE_MEMBERS, s.memberId))));
+    return false;
+  }
+
+  /** `@LLD Agent pay <agent>`: how it pays, whether that is allowed, and the source. Never a key, a balance or an account name. */
+  async payAnswer(asked: string): Promise<string> {
+    const n = asked.trim().toLowerCase();
+    const r = SEATED_RECORDS.find((x) => x.id === n || x.names.some((m) => m.toLowerCase() === n)) ?? SEATED_RECORDS.find((x) => answersTo(x, asked));
+    if (!r) return `No agent called "${payName(asked)}" is on record. Nothing is known about how it pays.`;
+    const g = payGateOf(r, Date.now());
+    const kept = g.grandfathered ? " It runs today, so it keeps running; a person decides." : g.verdict === "ask" ? " It is not started until a person decides." : "";
+    return `${r.names[0] ?? r.id} pays: ${r.pays ?? "not on record"}.\n${g.line}${kept}`;
+  }
+
   /** Queue a wake for each mention Rowboat accepted. The mention's own id is the key, so one mention is one wake. */
   async wakeFor(invocations: WakeInvocation[]): Promise<number> {
     const held = await this.loopHeld(invocations).catch(() => new Set<string>()); // #249: a stopped loop wakes nobody
@@ -15307,6 +15441,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const roles = await this.loopRoles().catch(() => null);
     for (const w of wakesFor(invocations, members)) {
       if (held.has(w.id) || !canWake(this.env, w.engine)) continue;
+      if (!(await this.payAllowed(w.engine))) continue; // 250: the maker's payment rules, before a run starts
       const go = this.floorWake(w, invocations.find((i) => i.id === w.id), roles); // runway 76: the floor; never throws
       if (go && enqueue(this.ctx.storage.sql, "mention", go.id, go)) n++;
     }
@@ -29061,10 +29196,12 @@ HARBOR_EOF
 
 cat > src/loadout.ts <<'HARBOR_EOF'
 // Runway 29c, part 1: pick an agent's model, harness, skills and tools.
-// Pure code: no network, no model, no clock, no env. Nothing in Harbor calls it yet (part 2 connects it).
+// Pure code: no network, no model, no clock, no env (the payment rules are asked with no clock). Nothing in Harbor calls it yet (part 2 connects it).
 // Only an allowed, tested choice can be picked; a costly one, or one that can change things, needs a person.
 // No key, token or address with a secret ever comes out: an entry that holds one is refused, and
 // every id echoed back is checked first.
+
+import { gatePayment, paymentChangeRefusal, providerOfEngine, type PaymentWay } from "./provider-rules";
 
 export type Kind = "model" | "harness" | "skill" | "tool";
 /** Who pays. "unknown" is a real answer and is never shown as free; a missing payer is refused. */
@@ -29309,9 +29446,21 @@ export function propose(current: unknown, change: unknown, menu: Menu): Proposal
 
   if (same(cur, next)) return refuse("nothing would change");
 
+  // Runway 250, part 2: the maker's payment rules, and nothing moves onto a paid key unless a person asks.
+  const wayOf = (p: Payer): PaymentWay | null => (p === "plan" ? "own-runtime" : p === "api-key" ? "own-key" : p === "free" ? "free-pool" : null);
+  const payReasons: string[] = [];
+  for (const e of adds) {
+    if (by.kind === "agent" && e.payer === "api-key") { const why = paymentChangeRefusal("own-runtime", "own-key", "agent"); if (why) return refuse(why); }
+    const engine = e.id === "antigravity" ? "gemini" : e.id;
+    if (e.kind !== "harness" || !providerOfEngine(engine)) continue; // a runtime Harbor has no maker rule for is judged by its payer alone, as before
+    const g = gatePayment({ engine, way: wayOf(e.payer), now: NaN }); // no clock here: the line says the age was not checked
+    if (g.verdict === "stop") return refuse(g.line);
+    if (g.verdict === "ask" && wayOf(e.payer)) payReasons.push(g.line);
+  }
+
   // What is really new: an entry already in the set starts no cost.
   const had = new Set([cur.model, cur.harness, ...cur.skills, ...cur.tools].filter((x): x is string => !!x).map(keyOf));
-  const reasons: string[] = [];
+  const reasons: string[] = [...payReasons];
   for (const e of adds) if (!had.has(keyOf(e.id))) { const r = costsOrChanges(e); if (r) reasons.push(r); }
   if (by.kind === "agent") reasons.push("an agent asked for a change to another agent's set");
   return reasons.length ? { status: "needs-person", set: next, reasons } : { status: "yes", set: next };
@@ -39190,6 +39339,8 @@ cat > src/agent-records.ts <<'HARBOR_EOF'
  * A record may name the secret it uses (an environment variable name). It never holds a value.
  */
 
+import { gatePayment, type PayGate } from "./provider-rules";
+
 /** How Harbor gets work to the agent. */
 export type Reach = "builder" | "webhook" | "email" | "api" | "poll" | "door";
 /** Who pays for the agent's work. */
@@ -39225,6 +39376,25 @@ export const AGENT_RECORDS: AgentRecord[] = [
   { id: "gemini-agent", names: ["Gemini"], engine: "gemini", reach: "email", pays: "own-runtime", harness: null, skills: null, mcp: null, work: ["research"], secret: "GEMINI_WAKE_EMAIL", rights: ["read", "draft", "post"] },
   { id: "antigravity", names: ["Antigravity"], engine: "gemini", reach: "api", pays: "own-runtime", harness: null, skills: null, mcp: null, work: ["code"], secret: "ANTIGRAVITY_API_KEY", rights: ["read", "draft", "post"] },
 ];
+
+/**
+ * Runway 250, part 2: how each agent pays TODAY. An agent here keeps running if a payment rule would stop it or ask (a person
+ * decides; one notice in #team). Change its way of paying and it is no longer listed: it is checked like any new agent.
+ * Against the table of 24 Dec 2026: claude own-runtime = yes. grok-chief own-runtime, gemini-agent own-runtime and antigravity
+ * own-runtime = "ask" (xAI's own rule not found; Google's reading covers only hosted use).
+ */
+export const RUNNING_TODAY: { id: string; pays: Payer }[] = [
+  { id: "claude", pays: "own-runtime" },
+  { id: "grok-chief", pays: "own-runtime" },
+  { id: "gemini-agent", pays: "own-runtime" },
+  { id: "antigravity", pays: "own-runtime" },
+];
+/** True when this record is exactly how the agent runs today. */
+export const runsToday = (r: AgentRecord): boolean => RUNNING_TODAY.some((x) => x.id === r.id && x.pays === r.pays);
+/** The record a wake engine ("grok", "gemini", "antigravity") starts. */
+export const recordForEngine = (engine: string): AgentRecord | undefined => AGENT_RECORDS.find((r) => r.id === engine) ?? AGENT_RECORDS.find((r) => r.engine === engine);
+/** The answer of the payment rules for one record. */
+export const payGateOf = (r: AgentRecord, now: number, content?: unknown): PayGate => gatePayment({ engine: r.engine, way: r.pays, content, now, running: runsToday(r) });
 
 /**
  * Agents in the room that Harbor never starts or wakes, so they stay out of AGENT_RECORDS (wake, train, catalog and the payment
@@ -39264,6 +39434,10 @@ export function recordProblems(records: AgentRecord[]): string[] {
       const other = claimed.get(k);
       if (other !== undefined && other !== r.id) out.push(`Records "${other}" and "${r.id}" both claim the name "${n}"`);
       claimed.set(k, r.id);
+    }
+    if (r.pays !== null && PAYERS.includes(r.pays) && typeof r.engine === "string" && r.engine) {
+      const g = payGateOf(r, Date.now());
+      if (g.verdict === "stop") out.push(`${who} is set to a way of paying that is not allowed. ${g.line}`);
     }
     if (r.secret !== undefined && !SECRET_NAME.test(r.secret)) out.push(`${who} must name its secret (like GROK_WAKE_KEY), not hold a value`);
     if (strings(r).some(looksLikeKey)) out.push(`${who} holds something that looks like a key; keep only the secret's name`);

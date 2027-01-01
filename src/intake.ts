@@ -48,7 +48,8 @@
  */
 import { atlasLinks, atlasRoute, renderLinks, specAtlasLines } from "./atlas-store";
 import { RULES_VERSION, brief, briefText, clock, ensureBriefing, holding, notesSince, seenAt, shiftOf, waitingFor, type Agent as ClockAgent, type Answer as ClockAnswer, type Briefing, type Change, type Task as BriefTask } from "./briefing";
-import { AGENT_RECORDS, SEATED_RECORDS, answersTo } from "./agent-records";
+import { AGENT_RECORDS, SEATED_RECORDS, answersTo, payGateOf, recordForEngine } from "./agent-records";
+import { plainName as payName } from "./provider-rules";
 import { dailyUnplanned, noteAgentSeen, scanUnplanned } from "./roster-guard"; // runway 135, part 2
 import { check as seatCheck, SEAT_GATE, watchCall, watchLine } from "./seat-rights";
 import { BACKUP_RUN, backupLine, isLate, type BackupDrill } from "./backups";
@@ -4963,6 +4964,53 @@ export class IntakeBrain extends DurableObject<Env> {
     }
   }
 
+  // ── runway 250, part 2: the maker's payment rules where a run starts ──
+
+  private payTold = new Set<string>();
+  /** Do `send` once for this key, ever. Claimed before the first await so two events at once tell once; a failed send is tried next time. */
+  private async payOnce(key: string, send: () => Promise<unknown>): Promise<void> {
+    if (this.payTold.has(key)) return;
+    this.payTold.add(key);
+    try {
+      if (await this.ctx.storage.get(key)) return;
+      await this.ctx.storage.put(key, Date.now());
+      await send();
+    } catch (err) {
+      this.payTold.delete(key);
+      await this.ctx.storage.delete(key).catch(() => {});
+      console.error(JSON.stringify({ msg: "payment notice failed", error: String(err).slice(0, 160) }));
+    }
+  }
+
+  /** True when the agent behind this wake engine may start. "ask" goes to a person on MERGE_MEMBERS once and does not start; "no" does not start. One that runs today keeps running, with one notice in #team. */
+  private async payAllowed(engine: string): Promise<boolean> {
+    const r = recordForEngine(engine);
+    if (!r) return false; // no record of who this is: never a yes
+    const g = payGateOf(r, Date.now());
+    const name = r.names[0] ?? r.id, key = `pay:told:${r.id}:${r.pays ?? "none"}:${g.verdict}${g.grandfathered ? ":kept" : ""}`;
+    if (g.verdict === "go" && !g.grandfathered) return true;
+    if (g.grandfathered) {
+      await this.payOnce(key, async () => this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: `Payment rule notice for ${name}: ${g.line} It runs today, so it keeps running. A person decides whether to change it.`, actingMode: "direct" }));
+      return true;
+    }
+    if (g.verdict === "stop") {
+      await this.payOnce(key, async () => this.harbor("POST", `/v1/spaces/${await this.digestSpace()}/messages`, { body: `${name} was not started. ${g.line}`, actingMode: "direct" }));
+      return false;
+    }
+    await this.payOnce(key, async () => this.pushTo({ level: "high", title: `${name} is waiting for a decision on how it pays`, body: `${g.line} It is not started until a person decides.`, url: this.webUrl() }, (await this.pushSubs()).filter((s) => mayMerge(this.env.MERGE_MEMBERS, s.memberId))));
+    return false;
+  }
+
+  /** `@LLD Agent pay <agent>`: how it pays, whether that is allowed, and the source. Never a key, a balance or an account name. */
+  async payAnswer(asked: string): Promise<string> {
+    const n = asked.trim().toLowerCase();
+    const r = SEATED_RECORDS.find((x) => x.id === n || x.names.some((m) => m.toLowerCase() === n)) ?? SEATED_RECORDS.find((x) => answersTo(x, asked));
+    if (!r) return `No agent called "${payName(asked)}" is on record. Nothing is known about how it pays.`;
+    const g = payGateOf(r, Date.now());
+    const kept = g.grandfathered ? " It runs today, so it keeps running; a person decides." : g.verdict === "ask" ? " It is not started until a person decides." : "";
+    return `${r.names[0] ?? r.id} pays: ${r.pays ?? "not on record"}.\n${g.line}${kept}`;
+  }
+
   /** Queue a wake for each mention Rowboat accepted. The mention's own id is the key, so one mention is one wake. */
   async wakeFor(invocations: WakeInvocation[]): Promise<number> {
     const held = await this.loopHeld(invocations).catch(() => new Set<string>()); // #249: a stopped loop wakes nobody
@@ -4972,6 +5020,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const roles = await this.loopRoles().catch(() => null);
     for (const w of wakesFor(invocations, members)) {
       if (held.has(w.id) || !canWake(this.env, w.engine)) continue;
+      if (!(await this.payAllowed(w.engine))) continue; // 250: the maker's payment rules, before a run starts
       const go = this.floorWake(w, invocations.find((i) => i.id === w.id), roles); // runway 76: the floor; never throws
       if (go && enqueue(this.ctx.storage.sql, "mention", go.id, go)) n++;
     }
