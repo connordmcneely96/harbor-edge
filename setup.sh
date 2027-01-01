@@ -7468,7 +7468,7 @@ async function eachId(ids: string[], run: (id: string) => Promise<string>): Prom
   return out.join("\n");
 }
 
-export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "decisions" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | { kind: "reassign"; taskId: string; engine: "gemini" | "claude" | "grok" } | { kind: "miss"; text: string } | { kind: "misses" } | { kind: "lessons" } | { kind: "fleet" } | { kind: "clockin" } | { kind: "followup"; op: "check" | "list" | "cancel"; text: string } | { kind: "scoreboard" } | { kind: "explain"; id: string } | null {
+export function repoCommand(body: string, selfName = ""): { kind: "target"; id: string; repo: string } | { kind: "approve"; id: string } | { kind: "repos" } | { kind: "decisions" } | { kind: "trace"; id: string } | { kind: "connect" } | { kind: "skip"; ids: string[] } | { kind: "revise"; ids: string[]; notes: string } | { kind: "reassign"; taskId: string; engine: "gemini" | "claude" | "grok" } | { kind: "miss"; text: string } | { kind: "misses" } | { kind: "lessons" } | { kind: "fleet" } | { kind: "clockin" } | { kind: "followup"; op: "check" | "list" | "cancel"; text: string } | { kind: "scoreboard" } | { kind: "explain"; id: string } | { kind: "replay"; id: string } | null {
   let text = withoutSelf(body, selfName);
   // Drop "harbor"/"please" only as whole words, so a repo named "harbor-edge" survives.
   text = text.replace(/`/g, " ").trim().replace(/^(?:(?:harbor|please)\s+)+/i, "").replace(/\s+please$/i, "").trim().replace(/\s+/g, " ");
@@ -7489,6 +7489,8 @@ export function repoCommand(body: string, selfName = ""): { kind: "target"; id: 
   if (/^(?:check fleet|fleet check)[.!?]?$/i.test(text)) return { kind: "fleet" }; // runway 173, part 2
   const ex = text.match(/^explain\s+(H-[A-Z0-9]{6}|(?:[\w.-]+\/[\w.-]+)?#\d+|(?:url|idea|yt|x):\S+?)[.!?]?$/i); // an ID, never "explain this"
   if (ex) return { kind: "explain", id: ex[1]! }; // runway 103
+  const rp = text.match(/^replay\s+(H-[A-Z0-9]{6})[.!?]?$/i); // runway 161, part 2: an ID, never "replay this"
+  if (rp) return { kind: "replay", id: rp[1]! };
   const ms = text.match(/^miss\s*:\s*(.+)$/i);
   if (ms) return { kind: "miss", text: ms[1]! };
   if (/^connect (?:nexus )?sprints[.!?]?$/i.test(text)) return { kind: "connect" };
@@ -7924,6 +7926,7 @@ export class AgentBrain extends DurableObject<Env> {
           : rc.kind === "scoreboard" ? await intake.scoreboard()
           : rc.kind === "fleet" ? await this.fleetReply(intake.fleetCheck.bind(intake))
           : rc.kind === "explain" ? await intake.explain(rc.id, inv.conversation?.spaceId ?? null, true)
+          : rc.kind === "replay" ? await intake.replayById(rc.id, inv.conversation?.spaceId ?? null)
           : rc.kind === "miss" || rc.kind === "misses" ? await intake.missCommand(rc.kind, rc.kind === "miss" ? rc.text : "", spaceId, threadRootId)
           : rc.kind === "decisions" ? renderDecisions(await intake.decisions(spaceId))
           : rc.kind === "trace" ? await intake.trace(rc.id)
@@ -10257,6 +10260,7 @@ import { runQuiz, sundayPost, type QuizOp } from "./knowledge-quiz";
 import { countCall, callsSince, freeModelsText, freePool, freeWeekLine } from "./free-pool";
 import { answerComplaints, runWeekly, type ComplaintsRequest, type WeeklyIO } from "./complaint-read";
 import { readWaiting, ringOnce, waitingReply, type WaitRead } from "./ticket-graph";
+import { blastRadius, countsAsYes, replay, type PersonRecord, type ReplayEvent, type YesVerdict } from "./self-approval";
 import { firstAnswers, planningAskStep, seatsFrom, type AskIO, type AskState } from "./planning-ask";
 import { NO_QUESTION, PRIVATE_BLOCKED_LABEL, claimBlockedAlert, clipQuestion, extractBlockedQuestion, questionKey, readBoardStage, readStageRow, recordStageBlock, recordStageCheck, recordStageMerged, recordStageUnblock } from "./stage-store";
 
@@ -10325,6 +10329,14 @@ type Msg = { id: string; author: { memberId: string }; body: string; offset: num
 type CardPoll = { itemId: string; answers: (string | "skip" | "all")[] };
 /** How long buttons stay open: the most Rowboat allows, 32 days. After that the Decide deck asks for fresh ones (reopenButtons). */
 const BUTTON_HOURS = 768;
+/** Runway 161, part 2: what Harbor says when a yes does not count. */
+const CANT_TELL = "I can't tell who answered. Please try again.";
+const notCounted = (v: YesVerdict) => `That yes did not count: ${v.reason.replace(/\.$/, "")}. Only a person's yes opens this. Nothing changed.`;
+/** One line before a yes: what it can reach. "Not known" stays "not known". */
+function reachLine(action = "build"): string {
+  const r = blastRadius(action), known = (Object.entries(r) as [string, string][]).filter(([, v]) => v !== "not known");
+  return known.length ? `Reach: ${known.map(([k, v]) => `${k} ${v}`).join("; ")}.` : "Reach: not known.";
+}
 /** A spec draft's buttons (635A): approve (only when the gate allows), revise, drop. */
 type SpecPoll = { itemId: string; answers: ("approve" | "revise" | "drop")[] };
 type SpecDraft = { draft: Draft; gate: GateResult; repo: string; at: number };
@@ -15516,8 +15528,14 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const row = this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ?", itemId).toArray()[0];
     if (!row) return;
     const gateOn = (this.env.SPEC_GATE ?? "on").toLowerCase() !== "off";
-    if (row.status === "queued" || row.status === "approved" || (row.status === "posted" && (!gateOn || row.source === "sprint"))) return this.promote(itemId, log);
-    if (row.status === "posted") await this.draftSpec(itemId, undefined, log);
+    if (row.status === "queued" || row.status === "approved" || (row.status === "posted" && (!gateOn || row.source === "sprint"))) {
+      await this.promote(itemId, log);
+      return void (await this.recordEvent(itemId, { kind: "action", label: "build requested (issue filing tried)" })); // runway 161: on record for replay
+    }
+    if (row.status === "posted") {
+      await this.draftSpec(itemId, undefined, log);
+      await this.recordEvent(itemId, { kind: "action", label: "spec drafting started" });
+    }
   }
 
   /** The Spec writer (Workers AI, private) → the pinned gate → the spec and its buttons in the card's thread. */
@@ -15579,7 +15597,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const labels = answers.map((a) => (a === "approve" ? (verdict === "pass" ? `Approve spec → build in ${repo.split("/")[1]}` : "Approve (accept the notes)") : a === "revise" ? "Revise (re-draft)" : "Drop it").slice(0, 55));
     const { message } = (await this.harbor("POST", `/v1/spaces/${row.space_id}/messages`, {
       threadRoot: row.root_id,
-      body: `Spec for "${title.slice(0, 120)}"?\n${labels.map((l, i) => `${i + 1}. ${l}`).join("\n")}`,
+      body: `Spec for "${title.slice(0, 120)}"?\n${labels.map((l, i) => `${i + 1}. ${l}`).join("\n")}\n${reachLine()}`,
       poll: { question: `Spec for "${title.slice(0, 200)}"?`, answers: labels.map((text, i) => ({ text, emoji: answers[i] === "approve" ? "✅" : answers[i] === "revise" ? "✏️" : "🗑️" })), durationHours: BUTTON_HOURS },
       actingMode: "direct",
     })) as { message: Msg };
@@ -15689,6 +15707,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
 
   /** Who may approve a spec: LANE_OWNERS ("engine:Connor,ui:Kurt", names or member ids); unset = anyone on the team. */
   private async mayApproveSpec(lane: string, memberId: string): Promise<boolean> {
+    // Runway 161: an agent member, or a member list that can't be read, approves nothing. The lane rule below still applies on top.
+    try { if ((await this.agentIds()).has(memberId)) return false; } catch { return false; }
     const owners = list(this.env.LANE_OWNERS).map((x) => x.split(":")).filter((x) => x[0]?.trim().toLowerCase() === lane).map((x) => (x[1] ?? "").trim().toLowerCase());
     if (!owners.length) return true;
     if (owners.includes(memberId.toLowerCase())) return true;
@@ -15697,9 +15717,96 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     return owners.some((o) => o && name.includes(o));
   }
 
-  private async personVoter(m: Msg, answerId: number): Promise<string | undefined> {
-    const agents = await this.agentIds();
-    return (m.poll?.votes ?? []).find((v) => v.answerId === answerId)?.memberIds.find((id) => !agents.has(id));
+  /**
+   * Runway 161: the first voter on this answer whose yes counts. Both rules must pass: the old "not an agent" rule and countsAsYes.
+   * A vote that doesn't count changes nothing and is answered once in the thread. A member list that can't be read counts nobody.
+   */
+  private async personVoter(m: Msg, answerId: number, itemId?: string, where?: { space: string; root: string }): Promise<string | undefined> {
+    const voters = (m.poll?.votes ?? []).find((v) => v.answerId === answerId)?.memberIds ?? [];
+    if (!voters.length) return undefined;
+    const row = itemId ? this.ctx.storage.sql.exec("SELECT created_at, space_id, root_id FROM items WHERE id = ?", itemId).toArray()[0] : undefined;
+    const sp = where ?? (row?.space_id && row.root_id ? { space: String(row.space_id), root: String(row.root_id) } : undefined);
+    const ok = await this.yesVerdicts(itemId ?? `poll:${m.id}`, Number(row?.created_at) || 1, voters, "tap");
+    if (!ok.readable && sp) await this.tellOnce(sp.space, sp.root, `${m.id}:unreadable`, CANT_TELL);
+    let found: string | undefined;
+    for (const id of voters) {
+      const v = ok.results.get(id);
+      if (v?.counts) { found ??= id; if (itemId) await this.recordAnswer(itemId, id, v, "tap"); }
+      else if (v && sp) { await this.tellOnce(sp.space, sp.root, `${m.id}:${id}:${answerId}`, notCounted(v)); if (itemId) await this.recordAnswer(itemId, id, v, "tap"); }
+    }
+    return found;
+  }
+
+  /** Runway 161: who is a person and who is an agent, from one read of the member list. readable:false = nobody counts. */
+  private async yesVerdicts(askId: string, askedAt: number, voters: string[], channel: "tap" | "message"): Promise<{ readable: boolean; results: Map<string, YesVerdict> }> {
+    const results = new Map<string, YesVerdict>();
+    try {
+      const agents = await this.agentIds(); // the one place the member list is read: it throws when it can't be, and then nobody counts
+      const me = await this.me().catch(() => "harbor"); // agentIds() already read it; this only names the asker
+      const people: PersonRecord[] = [...agents].map((id) => ({ id, isAgent: true }));
+      if (!agents.has(me)) people.push({ id: me, isAgent: true });
+      // Kept from the old rule: a sender the (cached) list doesn't show yet is not an agent, so it is a person as before. Only a list that can't be read counts nobody.
+      for (const id of voters) if (!people.some((x) => x.id === id)) people.push({ id, isAgent: false });
+      const request = { id: askId, asker: me, askedAt, what: "", expiresAt: Number.MAX_SAFE_INTEGER }; // polls have their own end; this rule adds no new expiry
+      const now = Math.max(Date.now(), askedAt + 1);
+      for (const id of voters) results.set(id, countsAsYes(request, { id: `${askId}:${id}`, requestId: askId, sender: id, channel, answeredAt: now, yes: true }, people));
+      return { readable: true, results };
+    } catch {
+      return { readable: false, results };
+    }
+  }
+
+  private toldNo = new Set<string>();
+  /** Say a refusal in the thread once: set before the first await (two events at once), kept across a restart. Never throws. */
+  private async tellOnce(space: string, root: string, key: string, text: string): Promise<void> {
+    if (this.toldNo.has(key)) return;
+    this.toldNo.add(key);
+    try {
+      if (await this.ctx.storage.get(`noyes:${key}`)) return;
+      await this.ctx.storage.put(`noyes:${key}`, Date.now());
+      await this.say(space, root, text);
+    } catch { /* the refusal stands even if it could not be told */ }
+  }
+
+  /** Runway 161: one answer on record (who, how, counted or not). Kept per card, capped, repeats of the same answer not added. Never throws. */
+  private async recordAnswer(itemId: string, memberId: string, v: YesVerdict, how: string): Promise<void> {
+    await this.recordEvent(itemId, { kind: "answer", label: `${how}: ${v.counts ? "yes, counted" : `yes, not counted (${v.reason.replace(/\.$/, "")})`}`, actor: await this.nameOf(memberId).catch(() => "") || "unknown member", yes: true, person: v.counts });
+  }
+
+  private async recordEvent(itemId: string, e: Omit<ReplayEvent, "at" | "requestId">): Promise<void> {
+    try {
+      const key = `yes:${itemId}`;
+      const all = (await this.ctx.storage.get<ReplayEvent[]>(key)) ?? [];
+      if (all.some((x) => x.kind === e.kind && x.label === e.label && x.actor === e.actor)) return;
+      all.push({ ...e, at: Date.now(), requestId: itemId });
+      await this.ctx.storage.put(key, all.slice(-60));
+    } catch { /* the record is a help, never a gate */ }
+  }
+
+  /** Runway 161: a typed build or approve only counts from a person. "" = go on; otherwise the reason, to say. */
+  private async typedYes(itemId: string, memberId: string): Promise<string> {
+    if (!memberId) return ""; // Harbor's own call (a card tap already checked), not a typed answer
+    const row = this.ctx.storage.sql.exec("SELECT created_at FROM items WHERE id = ?", itemId).toArray()[0];
+    const ok = await this.yesVerdicts(itemId, Number(row?.created_at) || 1, [memberId], "message");
+    if (!ok.readable) return CANT_TELL;
+    const v = ok.results.get(memberId)!;
+    await this.recordAnswer(itemId, memberId, v, "typed");
+    return v.counts ? "" : notCounted(v);
+  }
+
+  /** `@LLD Agent replay H-XXXXXX`: at most 12 lines from the record. Names only. A private card shows only in its own Space. */
+  async replayById(id: string, spaceId?: string | null): Promise<string> {
+    const item = this.findItem(id.trim());
+    if (!item || (item.origin_space && item.origin_space !== spaceId)) return `I can't find a card with ID \`${id}\` here. Copy the ID from the card's last line.`;
+    const itemId = String(item.id);
+    let kept: ReplayEvent[];
+    try { kept = (await this.ctx.storage.get<ReplayEvent[]>(`yes:${itemId}`)) ?? []; } catch { return "Could not read the record for this card. That is not the same as nothing on record."; }
+    const events: ReplayEvent[] = [{ at: Number(item.created_at) || 0, kind: "request", label: `asked: build "${String(item.title).slice(0, 80)}"?`, requestId: itemId }, ...kept];
+    const lines = replay(events).map((l) => l.replace(/(^|\] )(\d{12,14}) /, (_m, p: string, ms: string) => `${p}${new Date(Number(ms)).toISOString().slice(0, 16)}Z `));
+    const missing: string[] = [];
+    if (!kept.some((e) => e.kind === "answer")) missing.push(`Not on record: who answered${item.approved_by ? ` (only "${cell(String(item.approved_by)).slice(0, 60)}")` : ""}, or how.`);
+    if (!kept.some((e) => e.kind === "action") && ["approved", "queued", "promoted"].includes(String(item.status))) missing.push("Not on record: what was done.");
+    return [...lines.slice(0, 12 - missing.length), ...missing].join("\n");
   }
 
   private async actOnSpecVote(sp: SpecPoll, answerId: number, voter: string, log: string[]): Promise<void> {
@@ -15757,6 +15864,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     this.draftPairNote(itemId, "approved", approvedBy, d);
     await this.outgoingDraft(itemId, voter, d); // 207: noted, nothing said
     await this.promote(itemId, log);
+    await this.recordEvent(itemId, { kind: "action", label: "spec approved, filing tried" }); // runway 161
     if (!row.origin_space) await this.notebook("add", { items: [{ title: `Approved spec — ${d.title}`.slice(0, 200), content: renderSpec(d, saved.gate, saved.repo, { url: String(row.url), title: String(row.title) }, cell) }] }).catch(() => {});
     return "approved";
   }
@@ -15810,6 +15918,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     if (unknown) return `\`${unknown}\` isn't a build repo. Choose: ${this.buildRepos().map((r) => r.split("/")[1]).join(", ")}.`;
     const base = this.pickCard(rows, ins.text, ins.cardId);
     if (typeof base === "string") return base;
+    const no = await this.typedYes(String(base.id), memberId);
+    if (no) return `⏸ ${no}`;
     const named = ins.all ? this.buildRepos() : this.reposIn(ins.text);
     const footer = /\b(deploy|merge)\b/i.test(ins.text) ? "\nMerging and deploying stay with a person: tap Merge on the PR, then Deploy Harbor." : "";
     return (await this.actOnCard(String(base.id), named, ins, who, memberId)) + footer;
@@ -15988,7 +16098,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const question = `Build "${title.slice(0, 200)}"?`;
     const { message } = (await this.harbor("POST", `/v1/spaces/${spaceId}/messages`, {
       threadRoot: rootId,
-      body: `${question}\n${labels.map((l, i) => `${i + 1}. ${l}`).join("\n")}`,
+      body: `${question}\n${labels.map((l, i) => `${i + 1}. ${l}`).join("\n")}\n${reachLine()}`,
       poll: { question, answers: labels.map((text, i) => ({ text, emoji: answers[i] === "skip" ? "⏭️" : answers[i] === "all" ? "🛠️" : "🔨" })), durationHours: BUTTON_HOURS },
       actingMode: "direct",
     })) as { message: Msg };
@@ -16003,19 +16113,19 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const sp = await this.ctx.storage.get<SpecPoll>(`specpoll:${messageId}`);
     if (sp) {
       const { message } = (await this.harbor("GET", `/v1/spaces/${spaceId}/messages/${messageId}`)) as { message: Msg };
-      const voter = await this.personVoter(message, answerId);
+      const voter = await this.personVoter(message, answerId, sp.itemId);
       if (voter) await this.actOnSpecVote(sp, answerId, voter, []);
       return;
     }
     const poll = await this.ctx.storage.get<CardPoll>(`poll:${messageId}`);
     if (!poll) return;
     const { message } = (await this.harbor("GET", `/v1/spaces/${spaceId}/messages/${messageId}`)) as { message: Msg };
-    if (!(await this.votedByPerson(message, answerId))) return;
+    if (!(await this.votedByPerson(message, answerId, poll.itemId))) return;
     await this.actOnVote(poll, answerId, []);
   }
 
-  private async votedByPerson(m: Msg, answerId: number): Promise<boolean> {
-    return (await this.personVoter(m, answerId)) !== undefined;
+  private async votedByPerson(m: Msg, answerId: number, itemId?: string): Promise<boolean> {
+    return (await this.personVoter(m, answerId, itemId)) !== undefined;
   }
 
   private async actOnVote(poll: CardPoll, answerId: number, log: string[]): Promise<void> {
@@ -16047,16 +16157,17 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
   private async checkVotes(m: Msg, log: string[]): Promise<void> {
     const sp = await this.ctx.storage.get<SpecPoll>(`specpoll:${m.id}`);
     if (sp) {
-      const agents = await this.agentIds();
-      const v = (m.poll?.votes ?? []).find((x) => x.memberIds.some((id) => !agents.has(id)));
-      if (v) await this.actOnSpecVote(sp, v.answerId, v.memberIds.find((id) => !agents.has(id))!, log);
+      for (const v of m.poll?.votes ?? []) {
+        const voter = await this.personVoter(m, v.answerId, sp.itemId);
+        if (voter) return void (await this.actOnSpecVote(sp, v.answerId, voter, log));
+      }
       return;
     }
     const poll = await this.ctx.storage.get<CardPoll>(`poll:${m.id}`);
     if (!poll || !m.poll?.votes?.length) return;
-    const agents = await this.agentIds();
-    const picked = m.poll.votes.find((v) => v.memberIds.some((id) => !agents.has(id)));
-    if (picked) await this.actOnVote(poll, picked.answerId, log);
+    for (const v of m.poll.votes) {
+      if (await this.votedByPerson(m, v.answerId, poll.itemId)) return void (await this.actOnVote(poll, v.answerId, log));
+    }
   }
 
   /** "@LLD Agent build this in harbor-edge" (or the Build option) inside a digest thread: no ID needed. */
@@ -16315,6 +16426,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     if (item.status === "spec") {
       // T17: a waiting spec approves from the one decision list too: same gate, same lane-owner check as the ✅.
       const log: string[] = [];
+      const noYes = await this.typedYes(String(item.id), memberId ?? "");
+      if (noYes) return `⏸ ${noYes} It's still waiting.`;
       const r = await this.approveSpec(String(item.id), memberId ?? who, log, who);
       if (r === "gate-fail") return "🔴 The spec gate refused this spec, so it wasn't filed. Say `revise <ID>: <what to change>` or `skip <ID>`.";
       if (r === "not-owner") return "⏸ Only the lane owner can approve this spec (LANE_OWNERS). It's still waiting.";
@@ -16325,6 +16438,8 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
     const log: string[] = [];
     const no = item.status === "queued" ? await this.secondYes(String(item.id), who, memberId) : "";
     if (no) return `⏸ ${no} **${cell(String(item.title))}** keeps waiting.`;
+    const noYes = await this.typedYes(String(item.id), memberId ?? "");
+    if (noYes) return `⏸ ${noYes} **${cell(String(item.title))}** keeps waiting.`;
     this.ctx.storage.sql.exec("UPDATE items SET approved_by = ? WHERE id = ?", who, item.id);
     await this.requestBuild(String(item.id), log);
     const now = this.ctx.storage.sql.exec("SELECT status, issue, issue_repo FROM items WHERE id = ?", item.id).toArray()[0] as Record<string, unknown>;
@@ -16574,7 +16689,7 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
       if (row && !noAdmins(this.holdAdmins()) && !(await this.ctx.storage.get(`holdbtn:${key}`))) {
         const question = "Release or drop this held item?";
         const poll = ((await this.harbor("POST", `/v1/spaces/${space}/messages`, { threadRoot: line, body: `${question}\n1. Release\n2. Drop`, poll: { question, answers: HOLD_BUTTONS.map((text, i) => ({ text, emoji: i ? "🗑️" : "✅" })), durationHours: BUTTON_HOURS }, actingMode: "direct" })) as { message: { id: string } }).message.id;
-        await this.ctx.storage.put(`holdpoll:${poll}`, { holdId: row.id });
+        await this.ctx.storage.put(`holdpoll:${poll}`, { holdId: row.id, askedAt: Date.now() });
         await this.ctx.storage.put(`holdbtn:${key}`, poll);
       }
     } catch (err) {
@@ -16585,12 +16700,18 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
 
   /** A tap on Release or Drop. True when the message is a held-item poll. */
   private async onHoldVote(spaceId: string, messageId: string, answerId: number): Promise<boolean> {
-    const hp = await this.ctx.storage.get<{ holdId: number }>(`holdpoll:${messageId}`);
+    const hp = await this.ctx.storage.get<{ holdId: number; askedAt?: number }>(`holdpoll:${messageId}`);
     if (!hp) return false;
     try {
       const { message } = (await this.harbor("GET", `/v1/spaces/${spaceId}/messages/${messageId}`)) as { message: Msg & { threadRoot?: string } };
       const agents = await this.agentIds(); // cannot tell who is an agent: nobody is released
-      for (const id of (message.poll?.votes ?? []).find((v) => v.answerId === answerId)?.memberIds ?? []) {
+      const root = message.threadRoot ?? messageId;
+      const voters = (message.poll?.votes ?? []).find((v) => v.answerId === answerId)?.memberIds ?? [];
+      const ok = await this.yesVerdicts(`hold:${hp.holdId}`, hp.askedAt ?? 1, voters, "tap"); // runway 161: a person's tap, after the question
+      if (!ok.readable) await this.tellOnce(spaceId, root, `hold:${hp.holdId}:unreadable`, CANT_TELL);
+      for (const id of voters) {
+        const v = ok.results.get(id);
+        if (!v?.counts) { if (v) await this.tellOnce(spaceId, root, `hold:${hp.holdId}:${id}:${answerId}`, notCounted(v)); continue; }
         const d = decideByVote(this.ctx.storage.sql, hp.holdId, answerId, { id, name: await this.nameOf(id), agent: agents.has(id) }, this.holdAdmins());
         if (d.changed && answerId === 1) await this.schedule("daily");
         if (d.changed || d.refused) await this.say(spaceId, message.threadRoot ?? messageId, d.message);
