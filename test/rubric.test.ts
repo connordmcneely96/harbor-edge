@@ -197,3 +197,164 @@ test("without refuses what it cannot read instead of counting it as 0 or skippin
   const spaced = without([...runs(5, false, 1), ...Array.from({ length: 5 }, () => ({ score: 2, parts: [" memory "] }))], "memory");
   assert.ok(spaced.ok && spaced.result.verdict === "helped");
 });
+
+// ---- Part 2 (runway 191): seal on approval, compare on a pull request, score on request ----
+import { DatabaseSync } from "node:sqlite";
+import { RUBRIC_TABLE, answersFrom, compareToSeal, isVague, noteOnPull, pointsFromIssue, report, scoreIntent, scoreOf, sealOnApproval, shares, sheetFor, type Sql } from "../src/rubric.ts";
+
+const P3 = ["`npm test` passes with the new cases", "The file `src/a.ts` exports a function named `x`", "The reply lists what failed in at most 10 lines"];
+function db() {
+  const d = new DatabaseSync(":memory:");
+  const sql: Sql = { exec: (q: string, ...a: unknown[]) => { const st = d.prepare(q); if (/^\s*SELECT/i.test(q)) return { toArray: () => st.all(...(a as never[])) as Record<string, unknown>[] }; st.run(...(a as never[])); return { toArray: () => [] }; } };
+  d.exec("CREATE TABLE items (id TEXT, space_id TEXT, origin_space TEXT, issue INTEGER, issue_repo TEXT)");
+  d.exec("CREATE TABLE pulls (repo TEXT, pr INTEGER, item_id TEXT, updated_at INTEGER)");
+  d.exec("CREATE TABLE cross_checks (repo TEXT, pr INTEGER, round INTEGER, state TEXT, engine TEXT, builder TEXT, member TEXT, space TEXT, root TEXT, ask_id TEXT, ord TEXT)");
+  return { d, sql };
+}
+
+test("shares: any count of points adds to exactly 100, nothing lost", () => {
+  for (let n = 1; n <= 12; n++) { const s = shares(n); assert.equal(s.length, n); assert.equal(s.reduce((a, b) => a + b, 0), 100); assert.ok(s.every((x) => x >= 1)); }
+  assert.deepEqual(shares(3), [34, 33, 33]);
+  assert.deepEqual(shares(0), []);
+  assert.deepEqual(shares(2.5), []);
+});
+
+test("sheetFor: three points share 100; a vague one is named and left off; thirteen seals nothing", () => {
+  const r = sheetFor(P3, "builder", T0);
+  assert.ok(r.ok && r.sheet.state === "sealed");
+  if (r.ok) assert.deepEqual(r.sheet.rubric!.items.map((i) => i.weight), [34, 33, 33]);
+  const v = sheetFor([...P3, "Make it robust"], "builder", T0);
+  assert.ok(v.ok && v.sheet.state === "sealed" && v.sheet.vague.length === 1 && v.sheet.rubric!.items.length === 3);
+  const many = sheetFor(Array.from({ length: 13 }, (_, i) => `The route \`/a${i}\` returns 200`), "builder", T0);
+  assert.ok(many.ok && many.sheet.state === "too many" && !many.sheet.sealed);
+  const twelve = sheetFor(Array.from({ length: 12 }, (_, i) => `The route \`/a${i}\` returns 200`), "builder", T0);
+  assert.ok(twelve.ok && twelve.sheet.state === "sealed", "twelve is the edge");
+  assert.ok(!sheetFor("x", "builder", T0).ok);
+  assert.ok(!sheetFor([1], "builder", T0).ok);
+  const empty = sheetFor([], "builder", T0);
+  assert.ok(empty.ok && empty.sheet.state === "nothing to score");
+  const same = sheetFor(["The route `/a` returns 200", "The route `/a` returns 200"], "builder", T0);
+  assert.ok(same.ok && same.sheet.state === "sealed", "a repeated point does not make a repeated id");
+  assert.ok(isVague("Make it robust") && !isVague("The route `/a` returns 200"));
+});
+
+test("seal on approval: stored once; one changed word on a pull request is caught; reorder and a ticked box are not", () => {
+  const { sql } = db();
+  assert.match(sealOnApproval(sql, "i1", P3, "builder", T0), /sealed: 3 points/);
+  assert.equal(sealOnApproval(sql, "i1", P3, "builder", T0 + 5), "", "a second event changes nothing");
+  assert.equal(compareToSeal(sql, "i1", P3).state, "same");
+  assert.equal(compareToSeal(sql, "i1", [...P3].reverse()).state, "same");
+  const body = `## Acceptance criteria\n${P3.map((p, i) => `- [${i ? " " : "x"}] ${p}`).join("\n")}\n\n## Evidence\n- x`;
+  assert.equal(noteOnPull(sql, "i1", pointsFromIssue(body)), "", "a ticked box is the same point");
+  const edited = P3.map((p, i) => (i === 1 ? p.replace("exports", "imports") : p));
+  const c = compareToSeal(sql, "i1", edited);
+  assert.equal(c.state, "changed");
+  assert.deepEqual(c.removed, [P3[1]]);
+  assert.deepEqual(c.added, [edited[1]]);
+  const said = noteOnPull(sql, "i1", edited);
+  assert.match(said, /the goal changed after the work started/i);
+  assert.ok(said.includes("exports a function") && said.includes("imports a function"));
+  assert.equal(noteOnPull(sql, "i1", edited), "", "said once for the same points");
+  assert.notEqual(noteOnPull(sql, "i1", [...edited, "A third kind of new point here"]), "");
+  assert.equal(noteOnPull(sql, "i1", null), "", "could not read the goal is neither same nor changed");
+  assert.equal(compareToSeal(sql, "none", P3).state, "no sheet");
+});
+
+test("too many points: nothing sealed, says so, compare finds nothing sealed", () => {
+  const { sql } = db();
+  const many = Array.from({ length: 13 }, (_, i) => `The route \`/a${i}\` returns 200`);
+  assert.match(sealOnApproval(sql, "big", many, "builder", T0), /too many points to score/);
+  assert.equal(compareToSeal(sql, "big", many).state, "not sealed");
+  assert.equal(noteOnPull(sql, "big", ["other"]), "");
+  assert.match(report("Score of #1", sql.exec("SELECT * FROM rubrics WHERE item_id = 'big'").toArray()[0], null, null, null), /too many points to score/);
+});
+
+test("a failure to seal or compare never throws", () => {
+  const broken: Sql = { exec: () => { throw new Error("disk"); } };
+  assert.doesNotThrow(() => sealOnApproval(broken, "i", P3, "b", T0));
+  assert.doesNotThrow(() => noteOnPull(broken, "i", P3));
+  assert.equal(compareToSeal(broken, "i", P3).state, "not sealed");
+  assert.doesNotThrow(() => sealOnApproval(db().sql, "i", undefined, "b", NaN));
+  assert.doesNotThrow(() => sealOnApproval(db().sql, "i", P3, "b", NaN));
+  assert.match(sealOnApproval(db().sql, "i", P3, "b", NaN), /approval goes on/);
+});
+
+test("pointsFromIssue: no part is null, not an empty list; odd text is kept", () => {
+  assert.equal(pointsFromIssue(undefined), null);
+  assert.equal(pointsFromIssue("## Task\nx"), null);
+  assert.deepEqual(pointsFromIssue("### Acceptance criteria\n"), []);
+  assert.deepEqual(pointsFromIssue("## Acceptance criteria\n- [ ] Naïve 日本語 \"q\" 😀 | `a`\n1. second one here\n## Next\n- [ ] no"), ['Naïve 日本語 "q" 😀 | `a`', "second one here"]);
+});
+
+test("scoreIntent reads the words and nothing near them", () => {
+  assert.deepEqual(scoreIntent("score of harbor-edge#12"), { n: 12, repo: "harbor-edge" });
+  assert.deepEqual(scoreIntent("Score of #12?"), { n: 12 });
+  assert.deepEqual(scoreIntent("score for `o/r#7`"), { n: 7, repo: "o/r" });
+  assert.equal(scoreIntent("what is the score of the game"), null);
+  assert.equal(scoreIntent("score of #"), null);
+  assert.equal(scoreIntent(undefined as unknown as string), null);
+});
+
+function scored(opts: { post?: string; fails?: boolean; engine?: string; space?: string; noCheck?: boolean; ghFails?: boolean } = {}) {
+  const { sql } = db();
+  sealOnApproval(sql, "i1", P3, "builder", T0);
+  sql.exec("INSERT INTO items VALUES ('i1','sp1',NULL,5,'o/r')");
+  sql.exec("INSERT INTO pulls VALUES ('o/r',9,'i1',1)");
+  if (!opts.noCheck) sql.exec("INSERT INTO cross_checks VALUES ('o/r',9,1,'answered',?, 'claude','m1','sp1','root','ask1',?)", opts.engine ?? "grok", JSON.stringify({ points: P3.map((text, i) => ({ id: `P${i + 1}`, text })) }));
+  const post = opts.post ?? "P1: PASS | src/a.ts:3 test output ok\nP2: FAIL | no export found\nP3: UNTESTED";
+  const io = {
+    sql, gh: async () => { if (opts.ghFails) throw new Error("502"); return { created_at: new Date(T0 + 1000).toISOString() }; },
+    thread: async () => { if (opts.fails) throw new Error("down"); return [{ id: "ask1", memberId: "bot", body: "q" }, { id: "a", memberId: "m1", body: post }]; },
+  };
+  return { sql, io };
+}
+
+test("score: 34 for one yes of three, the failure and the unanswered point listed, at most 10 lines", async () => {
+  const { io } = scored();
+  const t = await scoreOf(io, 9, "o/r", "sp1");
+  assert.match(t, /34\/100/);
+  assert.match(t, /Failed: P2/);
+  assert.match(t, /Nobody checked: P3/);
+  assert.match(t, /1 not checked/);
+  assert.ok(t.split("\n").length <= 10);
+  assert.match(await scoreOf(io, 5, null, "sp1"), /34\/100/, "the issue number finds it too");
+});
+
+test("score: each non-answer stays its own answer and none is 0", async () => {
+  const sealedNoCheck = scored({ noCheck: true });
+  assert.match(await scoreOf(sealedNoCheck.io, 9, "o/r", "sp1"), /not in yet/);
+  assert.match(await scoreOf(scored({ fails: true }).io, 9, "o/r", "sp1"), /could not read the check.*not a 0/);
+  assert.match(await scoreOf(scored({ ghFails: true }).io, 9, "o/r", "sp1"), /could not read the check/);
+  assert.match(await scoreOf(scored({ post: "no lines here" }).io, 9, "o/r", "sp1"), /no answer for any point/);
+  assert.match(await scoreOf(scored().io, 77, "o/r", "sp1"), /Nothing on record/);
+  const old = scored(); old.sql.exec("DELETE FROM rubrics");
+  assert.match(await scoreOf(old.io, 9, "o/r", "sp1"), /no sheet on record/);
+  assert.match(await scoreOf(scored({ engine: "claude" }).io, 9, "o/r", "sp1"), /builder may not score itself/);
+  assert.match(await scoreOf(scored().io, 9, "o/r", "other-space"), /another Space/);
+});
+
+test("score refuses a sheet changed after sealing, and a seal that came after the work", async () => {
+  const a = scored();
+  a.sql.exec("UPDATE rubrics SET rubric = REPLACE(rubric, 'exports', 'imports')");
+  assert.match(await scoreOf(a.io, 9, "o/r", "sp1"), /not scored.*changed after it was sealed/);
+  const b = scored();
+  b.io.gh = async () => ({ created_at: new Date(T0).toISOString() });
+  assert.match(await scoreOf(b.io, 9, "o/r", "sp1"), /sealed at or after the work started/);
+});
+
+test("answersFrom matches by the point's own text; an unknown id or UNTESTED is not an answer", () => {
+  const sheet = { P1: "one point", P2: "two point" };
+  const got = answersFrom(sheet, [{ id: "X", text: "one point" }, { id: "Y", text: "two point" }, { id: "Z", text: "not on the sheet" }], [
+    { id: "X", status: "PASS", proof: "npm test (exit codes: 0)", note: null }, { id: "Y", status: "UNTESTED", proof: null, note: null }, { id: "Z", status: "PASS", proof: "x", note: null }]);
+  assert.deepEqual(got.answers, { P1: "yes" });
+  assert.deepEqual(got.how, { P1: "measured" });
+});
+
+test("the table statement can run twice", () => { const { sql } = db(); sql.exec(RUBRIC_TABLE); sql.exec(RUBRIC_TABLE); });
+
+test("review: new points approved after a revise are the sealed ones, so the goal did not change", () => {
+  const db = new DatabaseSync(":memory:"), sql: Sql = { exec: (q, ...a) => { const st = db.prepare(q); if (/^\s*SELECT/i.test(q)) return { toArray: () => st.all(...(a as never[])) as Record<string, unknown>[] }; st.run(...(a as never[])); return { toArray: () => [] }; } };
+  const old = ["The list shows 5 rows", "The page returns 200"], neu = ["The list shows 9 rows", "The page returns 200"];
+  sealOnApproval(sql, "r1", old, "builder", 1000); assert.match(sealOnApproval(sql, "r1", neu, "builder", 2000), /sealed: 2 points/);
+  assert.equal(noteOnPull(sql, "r1", neu), ""); assert.match(noteOnPull(sql, "r1", old), /The goal changed/); assert.equal(sql.exec("SELECT sealed_at FROM rubrics").toArray()[0]!.sealed_at, 2000);
+});
