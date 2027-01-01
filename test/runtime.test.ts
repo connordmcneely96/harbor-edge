@@ -871,3 +871,19 @@ export class T extends DurableObject { constructor(state, env) { super(state, en
     return "ok";
   } }
 export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
+
+test("the wake floor and usage lines store and read in Cloudflare's own runtime (runway 76, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { floorGate, floorRelease, floorNext, wakeWeekRead, usageWeekRead, usageText } from "./src/usage-week.ts";
+export class T extends DurableObject {
+  run() {
+    const t0 = 1_800_000_000_000, w = (id) => ({ id, engine: "grok", spaceId: "s", threadRootId: "r" }), sent = [];
+    assert.equal(floorGate(this.ctx.storage.sql, w("a"), false, t0).action, "wake");
+    assert.equal(floorGate(this.ctx.storage.sql, w("b"), false, t0 + 30000).action, "held");
+    assert.equal(floorRelease(this.ctx.storage.sql, (x) => (sent.push(x.ids), true), t0 + 120000), 1);
+    assert.deepEqual(sent, [["b"]]); assert.equal(floorNext(this.ctx.storage.sql), null);
+    assert.equal(wakeWeekRead(this.ctx.storage.sql, t0 + 120000)[0].held, 1);
+    assert.match(usageText(usageWeekRead({ exec: () => ({ toArray: () => [] }) }, t0), wakeWeekRead(this.ctx.storage.sql, t0 + 120000)), /Grok: 2 wake-ups/);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));

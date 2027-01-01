@@ -65,7 +65,7 @@ import { nightPage, nightStandup } from "./night-audit";
 import { buildStandup, centralDateLabel, centralDay, centralHour, inClaimOrder, type StandupCard, type StandupIssue, type StandupPull } from "./standup";
 import { drain, enqueue, enqueueMerge, ensureInbox, openCount, prune, step, timerKey, type InboxRow } from "./inbox";
 import { SEATS, SEAT_QUIET_MS, nextMention, seatHealth, seatsLine, type SeatId, type SeatRecord } from "./agent";
-import { usageWeek } from "./usage-week";
+import { ensureFloor, floorGate, floorNext, floorRelease, usageLines, usageText, usageWeek, usageWeekRead, wakeWeekRead } from "./usage-week";
 import { bookFrom, callNote, costReport, recordCall, type CallNote, type CostAsk } from "./cost-split"; // runway 158, part 2
 import { PRICES as MODEL_PRICES } from "./models";
 import { addRecord as addHookRecord, hookLine, type HookRecord } from "./tool-hook";
@@ -678,6 +678,7 @@ export class IntakeBrain extends DurableObject<Env> {
       // 640B: Claude's hub invocations and the build issue each became (src/hub.ts).
       ensureOutbox(this.ctx.storage.sql); // 39: every write on GitHub, once and on record
       ensureInbox(this.ctx.storage.sql); // T08: one inbox (src/inbox.ts)
+      try { ensureFloor(this.ctx.storage.sql); } catch { /* runway 76: the floor makes its tables again when it first runs; never stops start-up */ }
       ensureTrace(this.ctx.storage.sql); // T11: one trace ID, end to end (src/trace.ts)
       ensureHealth(this.ctx.storage.sql); // 40a: how the app answers, version by version
       ensureAttempts(this.ctx.storage.sql); ensureFlags(this.ctx.storage.sql); ensureMisses(this.ctx.storage.sql); // #251: attempt log and task flags; runway 77: miss log
@@ -3856,7 +3857,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const data = {
       waiting: waiting && { rows: waiting.rows, blind: waiting.blind },
       at: new Date(now).toISOString(), paused: paused ? { by: paused.by, at: paused.at } : null, blind,
-      runs: list, held, crew: crewOf(list, held, seats), usage: usageWeek(this.ctx.storage.sql, now), trust: await this.trustForScreen(), notOnPlan: scanUnplanned(this.ctx.storage.sql, SEATED_RECORDS, now, await this.peopleNames()),
+      runs: list, held, crew: crewOf(list, held, seats), usage: usageWeek(this.ctx.storage.sql, now), usageLines: this.usageNow(now, false), trust: await this.trustForScreen(), notOnPlan: scanUnplanned(this.ctx.storage.sql, SEATED_RECORDS, now, await this.peopleNames()),
       tries: tries.map((t) => ({ repo: String(t.repo), issue: Number(t.issue), agent: String(t.agent), at: Number(t.at), outcome: String(t.outcome), why: String(t.why), title: hidden(String(t.repo), Number(t.issue)) ? null : [...titles].find(([k]) => k.toLowerCase() === `${t.repo}#${t.issue}`)?.[1] ?? null })),
     };
     if (!blind.length) this.liveCache = { at: now, data };
@@ -4208,6 +4209,8 @@ export class IntakeBrain extends DurableObject<Env> {
     if (!result.empty && prev?.fingerprint && prev.fingerprint === result.fingerprint)
       text = "🧭 **Morning standup — " + label + "**: nothing changed since yesterday." + (result.waiting ? " Still waiting for Connor: " + result.waiting + " · [board](" + this.webUrl().replace(/\/$/, "") + "/harbor/)" : "");
 
+    const use = this.usageNow(now, false); // runway 76: one line per agent; never stops the standup
+    if (use.length) text += "\n" + use.join("\n");
     text += "\n" + (await this.nightText("standup", now).catch(() => "🌙 Night check: could not read the night's record.")); // runway 141: never stops the standup
     // Claim the day before posting: two runs at once, or a restart after the post, never post a second.
     let claimed = false;
@@ -4736,6 +4739,8 @@ export class IntakeBrain extends DurableObject<Env> {
       const { engine, issue } = JSON.parse(row.payload) as NonNullable<ReturnType<typeof trainEngine>>;
       await this.alert({ level: "high", title: `Hand-off not posted: #${issue.number}`, body: `Harbor could not hand ${issue.title} to ${engine}: ${why}. To try again, take the engine label off the issue and put it back.`, url: issue.url });
     });
+    try { floorRelease(sql, (w) => enqueue(sql, "mention", w.id, w)); } catch (err) { console.error(JSON.stringify({ msg: "wake floor release failed", error: String(err).slice(0, 200) })); }
+    await this.floorAlarm().catch(() => {});
     await drain(sql, "mention", crypto.randomUUID(), async (row: InboxRow) => {
       const wake = JSON.parse(row.payload) as Wake;
       const link = this.threadLink(wake.spaceId, wake.threadRootId);
@@ -4839,7 +4844,13 @@ export class IntakeBrain extends DurableObject<Env> {
     if (!anyWake(this.env)) return 0;
     const { members } = (await this.cached("members", () => this.harbor("GET", "/v1/members"))) as { members: WakeMember[] };
     let n = 0;
-    for (const w of wakesFor(invocations, members)) if (!held.has(w.id) && canWake(this.env, w.engine) && enqueue(this.ctx.storage.sql, "mention", w.id, w)) n++;
+    const roles = await this.loopRoles().catch(() => null);
+    for (const w of wakesFor(invocations, members)) {
+      if (held.has(w.id) || !canWake(this.env, w.engine)) continue;
+      const go = this.floorWake(w, invocations.find((i) => i.id === w.id), roles); // runway 76: the floor; never throws
+      if (go && enqueue(this.ctx.storage.sql, "mention", go.id, go)) n++;
+    }
+    await this.floorAlarm().catch(() => {});
     if (!n) return 0;
     const jobs = new Set((await this.ctx.storage.get<string[]>("jobs")) ?? []);
     jobs.add("inbox");
@@ -4920,7 +4931,7 @@ export class IntakeBrain extends DurableObject<Env> {
     let since = -1; // the newest person's message so far: only turns from there on count
     for (const [idx, m] of msgs.entries()) {
       const isPerson = roleOf(m) === "person" || roleOf(m) === "unknown";
-      if (isPerson) since = idx;
+      if (isPerson) { since = idx; this.floorPerson.set(key, typeof m.offset === "number" ? m.offset : idx); } // runway 76: a person who wrote lifts the wake floor
       if (t.messages.includes("m:" + m.id)) continue;
       const offset = typeof m.offset === "number" ? m.offset : 0;
       const authorId = m.author?.memberId ?? null;
@@ -5175,6 +5186,43 @@ export class IntakeBrain extends DurableObject<Env> {
     lines.push(silenceLine(await this.ctx.storage.get("silence:last").catch(() => null)));
     lines.push(await this.watchSavedLine());
     return lines.join("\n");
+  }
+
+  // ── runway 76, part 2: a floor on wake-ups, one usage line per agent (src/usage-week.ts) ──
+
+  /** The wake to queue now, or null when the floor holds it (it is in wake_wait, and the alarm sends it). A throw here wakes as before. */
+  private floorPerson = new Map<string, number>();
+  private floorWake(w: Wake, inv: WakeInvocation | undefined, roles: { me: string | null; agents: Set<string> } | null): Wake | null {
+    try {
+      const author = (inv as { trigger?: { authorId?: string } } | undefined)?.trigger?.authorId ?? null;
+      const d = floorGate(this.ctx.storage.sql, w, this.loopRole(author, roles) !== "agent", Date.now(), this.floorPerson.get(this.loopKey(w.spaceId, w.threadRootId)) ?? null);
+      return d.action === "wake" ? d.wake : null;
+    } catch (err) {
+      console.error(JSON.stringify({ msg: "wake floor failed, waking as before", error: String(err).slice(0, 200) }));
+      return w;
+    }
+  }
+
+  private async floorAlarm(): Promise<void> {
+    const due = floorNext(this.ctx.storage.sql);
+    if (due === null) return;
+    const jobs = new Set((await this.ctx.storage.get<string[]>("jobs")) ?? []);
+    jobs.add("inbox");
+    await this.ctx.storage.put("jobs", [...jobs]);
+    const at = Math.max(due, Date.now()) + 500, cur = await this.ctx.storage.getAlarm();
+    if (cur === null || cur > at) await this.ctx.storage.setAlarm(at);
+  }
+
+  /** The usage lines for the Bridge and the standup. A throw is "could not read", never an empty list. */
+  private usageNow(now: number, before: boolean): string[] {
+    try { return usageLines(usageWeekRead(this.ctx.storage.sql, now), wakeWeekRead(this.ctx.storage.sql, now), before); }
+    catch { return ["Usage: could not read this week's record."]; }
+  }
+
+  /** "@lld Agent usage": every agent's lines with the week before beside them. */
+  usageReply(now = Date.now()): string {
+    try { return usageText(usageWeekRead(this.ctx.storage.sql, now), wakeWeekRead(this.ctx.storage.sql, now)); }
+    catch { return "Usage: could not read the record."; }
   }
 
   // ── notebook bridge: Gemini / NotebookLM (635A anchor) ─────────────────────
