@@ -44982,7 +44982,7 @@ export function shouldRunNight(
  */
 export function mayStart(ticket: NightTicket | null | undefined, state: WindowState): MayStartResult {
   if (state === "off") {
-    return { allowed: false, status: "stopped", question: "The night shift stop switch is on. Turn it off before starting?" };
+    return { allowed: false, status: "stopped", question: "The night shift is off: it is not switched on, the stop switch is on, or its hours can't be read. Switch it on?" };
   }
   if (state !== "open") {
     return { allowed: false, status: "waiting", question: `Window is "${state}". Wait for the next open night shift.` };
@@ -45002,11 +45002,11 @@ export function mayStart(ticket: NightTicket | null | undefined, state: WindowSt
   }
   for (const rawPath of ticket.paths ?? []) {
     const p = String(rawPath ?? "").replace(/\\/g, "/").trim().toLowerCase();
-    if (p.startsWith(".github/") || p === ".github") {
+    if (/^\.(?:github|claude)(?:\/|$)/.test(p.replace(/^(?:\.\/)+/, ""))) {
       return {
         allowed: false,
         status: "needs a person",
-        question: `Ticket touches .github (${rawPath}), which never runs at night. Can a person review it?`,
+        question: `Ticket touches the workflows or the agents' own settings (${rawPath}), which never runs at night. Can a person review it?`,
       };
     }
     if (/(?:^|\/)\.env(?:\.|$)|secrets?\//i.test(p)) {
