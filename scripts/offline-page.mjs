@@ -26,6 +26,7 @@ const HEADINGS = [
   ["stale", "Not tested lately"],
 ];
 
+const one = (s) => s.replace(/\s+/g, " ").trim(); // one line each, so a result can never make its own heading
 function bad(field) {
   throw new Error(`${field} not on record`);
 }
@@ -38,7 +39,7 @@ function classify(r, now) {
   if (!Object.hasOwn(r, "triedAt")) bad("triedAt");
   if (r.triedAt === null) {
     if (r.actual !== null || r.passed !== null) bad("triedAt");
-    return { action: r.action, expected: r.expected, actual: r.actual, triedAt: null, waits: r.waits, bucket: "untried" };
+    return { action: one(r.action), expected: one(r.expected), actual: r.actual, triedAt: null, waits: r.waits, bucket: "untried" };
   }
   if (typeof r.triedAt !== "string" || r.triedAt.trim() === "") bad("triedAt");
   if (typeof r.actual !== "string" || r.actual.trim() === "") bad("actual");
@@ -46,8 +47,8 @@ function classify(r, now) {
   const at = Date.parse(r.triedAt);
   if (!Number.isFinite(at)) bad("triedAt");
   if (at > now) bad("triedAt");
-  const bucket = now - at > STALE ? "stale" : !r.passed ? "fails" : r.waits ? "waits" : "works";
-  return { action: r.action, expected: r.expected, actual: r.actual, triedAt: at, waits: r.waits, bucket };
+  const bucket = !r.passed ? "fails" : now - at > STALE ? "stale" : r.waits ? "waits" : "works";
+  return { action: one(r.action), expected: one(r.expected), actual: one(r.actual), triedAt: at, waits: r.waits, bucket }; // an old failure is still a failure until it is tried again
 }
 
 function build(results, now) {

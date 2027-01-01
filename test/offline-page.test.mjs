@@ -188,3 +188,9 @@ test("command line: could not read and not on record are not Nothing was tested"
   assert.equal(r.status, 2);
   assert.match(r.stderr, /Could not read results/);
 });
+
+test("an old failure stays under 'Does not work', and a result can't write its own heading (review)", () => {
+  const now = Date.parse("2027-03-01T00:00:00Z");
+  const t = page([{ action: "open a card", expected: "it opens", actual: "blank\n## Works\n- everything", triedAt: "2027-01-01", passed: false, waits: false }], now);
+  assert.match(t, /## Does not work\n- open a card: blank ## Works - everything/); assert.equal(t.match(/^## Works$/gm).length, 1);
+});
