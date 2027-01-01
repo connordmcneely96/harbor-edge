@@ -15,6 +15,8 @@ export const EXIT_OK = 0;
 export const EXIT_FAULT = 1;
 export const EXIT_CANT_RUN = 2;
 export const MAX_DURATION_MS = 15 * 60 * 1000;
+/** How long a sheet may take to close after Back before it counts as stuck. */
+export const BACK_MS = 4_000;
 export const CHECK_ORDER = ["not-blank", "button-works", "back-works", "signed-out-privacy", "no-side-scroll"];
 
 const CONTROL_RE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\ufeff]/g;
@@ -211,7 +213,7 @@ async function makeBrowserRunner(repo, outDir) {
           await page.goBack({ timeout: 5000 }).catch(() => {});
           await settle(page);
           const back = screen.tap
-            ? !(await page.locator(seen(screen)).first().isVisible().catch(() => false))
+            ? await page.locator(seen(screen)).first().waitFor({ state: "hidden", timeout: BACK_MS }).then(() => true, () => false) // a slow machine is not a fault: give the sheet time to slide away
             : (await page.evaluate(() => location.hash)) === from;
           await say(page, "back-works", back, screen.tap ? "Back closes it" : `Back returns to ${from}`, back ? "Back worked" : `still on ${plain(await page.evaluate(() => location.hash))}`, [...opened, "Press Back"]);
         }

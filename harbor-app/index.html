@@ -32,6 +32,8 @@
     <p class="tide" id="tide" hidden></p>
   </section>
 
+  <p class="glass offline-note" id="offline-note" role="status" hidden></p>
+
   <section class="glass install" id="install" aria-label="Install Harbor" hidden>
     <p><b>Put Harbor on your home screen.</b> It opens full screen, and it opens with no signal.</p>
     <div class="install-row"><button class="btn-ghost" id="install-no" type="button">Not now</button><button class="btn-signal" id="install-yes" type="button">Install</button></div>
@@ -165,6 +167,7 @@
       <a class="icon-btn" id="chat-rowboat" href="#/spaces" aria-label="Open in Rowboat"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17L17 7M9 7h8v8"/></svg></a>
     </div>
   </header>
+  <div class="keep-row"><button class="btn-ghost" type="button" id="chat-keep" aria-pressed="false" hidden>Keep on this phone</button><span class="hint" id="chat-saved"></span></div>
   <p class="hint" id="chat-status" role="status"></p>
   <ol class="msgs" id="chat-msgs" tabindex="0" aria-label="Messages"></ol>
   <div class="chat-dock">
@@ -182,6 +185,7 @@
       <button class="icon-btn" id="chat-plus" type="button" aria-label="Attach" aria-expanded="false" aria-controls="chat-attach"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
       <label for="chat-input" class="sr">Message</label>
       <textarea id="chat-input" rows="1" placeholder="Message" maxlength="60000"></textarea>
+      <span id="chat-talk"></span>
       <button class="btn-signal" id="chat-send" type="submit">Send</button>
     </form>
   </div>

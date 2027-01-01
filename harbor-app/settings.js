@@ -3,6 +3,7 @@
 import { el } from "./progress.js";
 import { mintSession } from "./session.js";
 import { buzz } from "./pwa.js";
+import { bytesWords } from "./offline.js";
 
 const bytes = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
 /** Can this browser take alerts, and what stands in the way in plain words. */
@@ -127,6 +128,14 @@ export function createSettings({ api, apex, sheet, info }) {
 
       const links = el("div", "rows"), go = (text, href) => { const a = el("a", "find-row", text); a.href = href; a.addEventListener("click", () => sheet.close()); links.append(a); };
       go("Tools and AI models", "#/catalog"); go("Rowboat's own settings and members", `#/r/${info.org}`); go("Rowboat classic", `/${info.org}?classic`);
+      // Saved on this phone (runway 310): how much is kept for reading with no signal, and one button to delete all of it.
+      const off = info.offline;
+      if (off) {
+        const said = el("span", "", "Reading…"), del = el("button", "btn-ghost", "Delete what is saved here"); del.type = "button"; said.setAttribute("role", "status");
+        const count = async () => { const u = await off.usage(); said.textContent = u.state !== "saved" ? "Could not read what is saved here." : u.count ? `${bytesWords(u.bytes)} kept in ${u.count} ${u.count === 1 ? "copy" : "copies"}, for reading with no signal.` : "Nothing is saved here."; };
+        del.addEventListener("click", async () => { del.disabled = true; const ok = await off.wipe(); said.textContent = ok ? "Deleted. Nothing is saved here." : "Could not delete it all. Try again."; if (ok) await count(); del.disabled = false; });
+        box.append(row("Saved on this phone", said, del)); count();
+      }
       box.append(links);
       const v = el("p", "hint", "Version: reading…"); box.append(v);
       caches?.keys?.().then((k) => { const b = k.find((x) => x.startsWith("harbor-")); v.textContent = `${info.you() ? `Signed in as ${info.you()}. ` : ""}Version ${b ? b.slice(7) : "not kept on this phone yet"}.`; }).catch(() => { v.textContent = ""; });
