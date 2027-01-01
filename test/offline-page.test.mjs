@@ -61,10 +61,10 @@ test("only tried and passed works; untried, stale and failed each have their own
   assert.match(section(text, "Works"), /exact limit/);
   assert.doesNotMatch(section(text, "Works"), /old exact limit|never tried|old failure/);
   assert.match(section(text, "Not tested lately"), /old exact limit: last tried 2026-01-01/);
-  assert.match(section(text, "Not tested lately"), /old failure: last tried/);
+  assert.doesNotMatch(section(text, "Not tested lately"), /old failure/);
   assert.match(section(text, "Not tested"), /never tried: never tried/);
   assert.match(section(text, "Does not work"), /wait failed/);
-  assert.doesNotMatch(section(text, "Does not work"), /old failure/);
+  assert.match(section(text, "Does not work"), /old failure: broke/); // still a failure until it is tried again
 });
 
 test("empty input says Nothing was tested, and no banned claims appear", () => {
