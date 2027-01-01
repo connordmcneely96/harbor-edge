@@ -1115,7 +1115,7 @@ describe("the app's words", () => {
     for (const f of ["offline.js", "chat.js", "sprints.js", "settings.js", "app.js"]) assert.doesNotMatch(readFileSync(new URL(`../harbor-app/${f}`, import.meta.url), "utf8"), /\.innerHTML\s*=|insertAdjacentHTML/, f);
     const html = readFileSync(new URL("../harbor-app/index.html", import.meta.url), "utf8");
     assert.equal((html.match(/<a [^>]*data-tab=/g) ?? []).length, 5);
-    assert.match(html, /id="chat-keep"/); assert.match(html, /data-act="settings"/);
+    assert.match(html, /id="chat-keep"/); assert.doesNotMatch(html, /data-act="settings"/);
   });
 });
 }

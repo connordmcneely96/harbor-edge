@@ -576,7 +576,8 @@ async function loadProgress() {
 
 /** The sign-in has ended: what this browser kept of the team's work goes, and nothing of it stays readable behind the sign-in box. */
 async function signedOut() {
-  await offline.leave(); // first: nothing of this person is left in the database before anything else is shown
+  document.body.classList.add("signed-out"); // hidden at once, whatever the database does
+  await Promise.race([offline.leave(), new Promise((r) => setTimeout(r, 2000))]); // nothing of this person is left before the sign-in box shows; a stuck database can't hold the screen
   for (const k of [STORE, PROGRESS]) try { localStorage.removeItem(k); } catch { /* storage off: nothing was kept */ }
   document.body.classList.add("signed-out");
 }

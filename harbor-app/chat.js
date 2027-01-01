@@ -154,11 +154,16 @@ export function createChat({ api: host, apex, org, $, sheet, decide = async () =
   const threadId = () => `thread:${cur.space}/${cur.root ?? ""}`;
   const saved = () => $("chat-saved") ?? { textContent: "" };
   const keepBtn = () => $("chat-keep");
+  let keptKey = "", keptAt = 0; // the open thread is read every few seconds: it is written again only when it changed, or to freshen its time
   async function keepThread(marked) {
     if (!offline?.working || !cur || !offline.person) return null;
+    const key = `${threadId()}|${msgs.length}|${msgs.reduce((t, m) => Math.max(t, m.offset || 0), 0)}|${JSON.stringify(msgs).length}`;
+    if (!marked && key === keptKey && Date.now() - keptAt < 300_000) return null;
+    keptKey = key; keptAt = Date.now();
     const at = cur, kind = spaces.get(at.space)?.kind, list = msgs.slice(-100);
     const names = {}; for (const m of [rootMsg, ...list]) { const id = m?.author?.memberId, n = id && members.get(id)?.displayName; if (n) names[id] = n; }
     const r = await offline.keep([{ id: `thread:${at.space}/${at.root ?? ""}`, kind: "thread", owner: offline.person, private: kind !== "public", keepOffline: marked || undefined, data: { root: rootMsg, messages: list, names, where: spaceName() } }]);
+    if (!r) keptKey = ""; // not kept: try again at the next read
     return r;
   }
   async function showKeep() {
@@ -437,7 +442,7 @@ export function createChat({ api: host, apex, org, $, sheet, decide = async () =
     if (!ready) { ready = true; newFrom = j.readOffset ?? null; marked = j.readOffset ?? 0; }
     if (!had.length || msgs[0] !== had[0]) if (msgs[0]?.offset === [...(j.messages ?? [])].sort((a, b) => a.offset - b.offset)[0]?.offset) more = !!j.hasMore;
     paint();
-    keepThread(false).then(showKeep);
+    keepThread(false).then((r) => { if (r) showKeep(); });
   }
   async function earlier() {
     const first = msgs[0]; if (!first) return;
