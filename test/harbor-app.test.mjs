@@ -1061,6 +1061,13 @@ describe("the store", () => {
     assert.equal(idb.rows.size, 0);
     assert.equal((await b.read("mine")).state, "none");
   });
+  test("opened straight on a thread: what was read before the person was known is kept once they are, and dropped at sign-out (review)", async () => {
+    const idb = fakeIdb(), { o } = make(idb);
+    await o.keep([entry("early", { owner: null })]); assert.equal(idb.rows.size, 0, "nobody is known yet: nothing is written");
+    await o.enter("me"); assert.equal((await o.read("early")).state, "saved");
+    const other = fakeIdb(), p = make(other).o; await p.keep([entry("early", { owner: null })]); await p.leave(); await p.enter("you");
+    assert.equal((await p.read("early")).state, "none"); assert.equal(other.rows.size, 0);
+  });
   test("a copy that says nothing of whom it was for is not shown, and goes at the next start", async () => {
     const idb = fakeIdb(), storage = store(); storage.setItem(offlineApp.WHO_KEY, "me");
     idb.rows.set("old", { id: "old", kind: "thread", owner: "me", private: false, copiedAt: T0, size: 1, data: { text: "x" } });
