@@ -1,13 +1,31 @@
 // Runway 172 (part 1): turn message text into plain spoken sentences without marks, links, or stage directions.
 // Pure code: no network, no model, no clock, no secrets.
 
-export type LookupState = "could not read" | "not on record" | "nothing found";
-
 /** Short, fixed list of stage directions removed from spoken text. */
 export const STAGE_DIRECTIONS: readonly string[] = Object.freeze([
-  "pause", "beat", "silence", "laughs", "laughing", "chuckles", "sighs", "sighing",
-  "whispers", "whispering", "coughs", "clears throat", "gasp", "gasps", "snorts",
-  "groans", "yawns", "crying", "sobs", "cheering", "applause", "music", "scoffs",
+  "pause",
+  "beat",
+  "silence",
+  "laughs",
+  "laughing",
+  "chuckles",
+  "sighs",
+  "sighing",
+  "whispers",
+  "whispering",
+  "coughs",
+  "clears throat",
+  "gasp",
+  "gasps",
+  "snorts",
+  "groans",
+  "yawns",
+  "crying",
+  "sobs",
+  "cheering",
+  "applause",
+  "music",
+  "scoffs",
 ]);
 
 const DIRECTION_SET = new Set(STAGE_DIRECTIONS);
@@ -17,19 +35,19 @@ const INLINE_CODE_RE = /`([^`\n]+)`/g;
 const MD_LINK_RE = /\[([^\]]*)\]\(([^)\s]+)\)/g;
 const BARE_URL_RE = /https?:\/\/[^\s<>()]+/gi;
 const HARBOR_REF_RE = /(?:#(?:member|space):[0-9A-HJKMNP-TV-Z]{26}|#here|#rowboat)/g;
-const ULID_ID_RE = /\b01[0-9A-HJKMNP-TV-Z]{24}\b/g;
-const EMOJI_RE = /[\p{Extended_Pictographic}\p{Emoji_Presentation}️‍]/gu;
+const ULID_ID_RE = /\b(?:01[0-9A-HJKMNP-TV-Z]{24}|H-[0-9A-HJKMNP-TV-Z]{6})\b/g;
+const EMOJI_RE = /[\p{Extended_Pictographic}\p{Emoji_Presentation}\uFE0F\u200D]/gu;
 const COMMIT_HASH_RE = /\b(?=[a-f0-9]*[a-f])(?=[a-f0-9]*[0-9])[a-f0-9]{7,40}\b/gi;
 const ISSUE_NUM_RE = /(?<![\w/])#(\d+)\b/g;
 const RATIO_RE = /\b(\d+)\s*\/\s*(\d+)\b/g;
 const TIME_24_RE = /\b([01]?\d|2[0-3]):([0-5]\d)\b/g;
 const BRACKET_RE = /\[([^[\]]+)\]|\(([^()]+)\)/g;
-
 const ABBREVIATIONS = new Set(["mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "e.g", "i.e"]);
 
 function isDirection(inner: string): boolean {
   const norm = inner.normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ");
-  return DIRECTION_SET.has(norm);
+  // "[long pause]" and "[pause 2 seconds]" are directions too. "(two of three passed)" is not.
+  return DIRECTION_SET.has(norm.replace(/^(?:long|short|brief|soft|softly|quiet|nervous) /, "").replace(/ (?:for )?\d+(?:\.\d+)? ?(?:s|sec|secs|seconds?)$/, ""));
 }
 
 function hostOf(rawUrl: string): string {
@@ -57,6 +75,7 @@ function formatTimeForSpeech(hoursStr: string, minutesStr: string): string {
 export function forSpeech(text: unknown): string {
   if (typeof text !== "string") return "";
   if (!text.trim()) return "";
+
   let out = text.normalize("NFKC").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
 
   // 1. Replace fenced code blocks with a spoken notice.
@@ -106,6 +125,9 @@ export function forSpeech(text: unknown): string {
     .replace(/(^|\s)\*([^*\n]+)\*(?=\s|[.,!?;:]|$)/g, "$1$2")
     .replace(/(^|\s)_([^_\n]+)_(?=\s|[.,!?;:]|$)/g, "$1$2");
 
+  // A table is read cell by cell; its ruler line says nothing.
+  out = out.replace(/^[ \t]*\|?[ \t:|-]*-{3,}[ \t:|-]*$/gm, " ").replace(/^[ \t]*\|/gm, "").replace(/\|[ \t]*$/gm, ".").replace(/[ \t]*\|[ \t]*/g, ", ");
+
   // 9. Speak hashes, issue numbers, ratios, and 24-hour times naturally.
   out = out.replace(COMMIT_HASH_RE, "a commit");
   out = out.replace(ISSUE_NUM_RE, "number $1");
@@ -122,14 +144,19 @@ export function forSpeech(text: unknown): string {
   return out;
 }
 
-/** Report anything left in text that a voice would still stumble on. */
+/**
+ * Report anything left in text that a voice would still stumble on.
+ */
 export function leftOver(text: unknown): string[] {
   if (typeof text !== "string") return ["could not read"];
   if (!text) return [];
   const issues: string[] = [];
+
   if (FENCED_CODE_RE.test(text) || /`{3}/.test(text)) issues.push("code fence");
   FENCED_CODE_RE.lastIndex = 0;
+
   if (/`/.test(text)) issues.push("backtick");
+  if (/\||\*\*|^#{1,6} /m.test(text)) issues.push("markdown mark");
   if (BARE_URL_RE.test(text)) issues.push("raw url");
   BARE_URL_RE.lastIndex = 0;
   if (MD_LINK_RE.test(text)) issues.push("markdown link");
@@ -151,6 +178,7 @@ export function leftOver(text: unknown): string[] {
       issues.push(`brackets: ${m[0]}`);
     }
   }
+
   return issues;
 }
 

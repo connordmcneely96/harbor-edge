@@ -59,3 +59,9 @@ test("chunks splits at sentence ends and never breaks numbers or abbreviations",
   assert.ok(parts.some((p) => p.includes("Dr. Smith")));
   assert.deepEqual(chunks("", 20), []);
 });
+
+test("review: directions with a length, card ids, checkboxes and tables", () => {
+  assert.equal(forSpeech("Wait. [long pause] Go. [pause 2 seconds] Now."), "Wait. Go. Now."); assert.equal(forSpeech("(two of three passed)"), "two of three passed"); assert.equal(forSpeech("(brief notes)"), "brief notes");
+  assert.equal(forSpeech("Approve H-7D6VKE today"), "Approve today"); assert.equal(forSpeech("- [ ] Do not deploy"), "Do not deploy");
+  const t = forSpeech("| Name | State |\n|---|---|\n| Night check | red |"); assert.equal(t, "Name, State. Night check, red."); assert.deepEqual(leftOver(t), []); assert.ok(leftOver("| a | b |").includes("markdown mark"));
+});
