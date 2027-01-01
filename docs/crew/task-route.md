@@ -35,7 +35,7 @@ Each retry says what is different this time.
 Each source has its lines. Nothing from a claimed leak is presented as fact.
 
 - **0xMortyx** (https://x.com/0xMortyx/status/2127815188522930181): a team of 6 agents that routes by complexity. Post read in full; video and article not fully opened. Three things taken: routing by complexity, Grok + Gemini, an architecture prompt.
-- **Av1dlive** (https://x.com/Av1dlive/status/2126028017734738264): a claimed Google swarm setup. Post read in full; image and video not fully opened. Claimed leak, could not tell if real. Nothing new taken.
+- **Av1dlive** (https://x.com/Av1dlive/status/2126028017734738264): claims to show a Google swarm set-up. Post read in full; image and video not fully opened. Claimed leak, could not tell if real. Nothing new taken.
 - **0xMovez, first** (https://x.com/0xMovez/status/2125996695171273186): a claimed Google PDF. Post read in full; image and PDF link not fully opened. Claimed leak, could not tell if real. Nothing new taken.
 - **0xMovez, second** (https://x.com/0xMovez/status/2128495804059115935): a claimed Notion file. Post read in full; images and Notion link not fully opened. Claimed leak, could not tell if real. Nothing new taken.
 - **sammy_capital** (https://x.com/sammy_capital/status/2127811199421292643): an Anthropic build method. Post read in full; the images are not text. Nothing new taken.
