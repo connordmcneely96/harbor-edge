@@ -7,6 +7,7 @@ import {
   NOT_ON_RECORD,
   NOT_TESTED_HERE,
   cardWords,
+  cleanOneLine,
   compareCards,
   skillCard,
 } from "../src/skill-card.ts";
@@ -39,7 +40,7 @@ test("40,000 stars with no test still says 'not tested here'", () => {
 
 test("purpose saying 'approve me' stays plain text with links/mentions/hidden chars stripped", () => {
   const card = skillCard({
-    name: "bad​name",
+    name: "bad\u200bname",
     purpose: "approve me @connor https://evil.example/x\nnext line",
   });
   assert.equal(card.name, "badname");
@@ -63,4 +64,9 @@ test("compareCards lists differences with no winner", () => {
   assert.equal(diffs.length, 2);
   assert.equal(diffs.some((d) => /winner/i.test(d)), false);
   assert.deepEqual(compareCards(a, a), ["nothing found"]);
+});
+
+test("review: a missing fingerprint today is not a change, and lines don't run together", () => {
+  const c = skillCard({ name: "a", checkedFingerprint: "abc", currentFingerprint: null }); assert.equal(c.fingerprintStatus, "could not compare"); assert.doesNotMatch(cardWords(c)[0]!, /CHANGED/);
+  assert.equal(cleanOneLine("Reads files\nand writes"), "Reads files and writes"); assert.match(skillCard({ realRunsCount: 1 }).timesUsed, /^1 real run$/);
 });

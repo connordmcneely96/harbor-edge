@@ -1,8 +1,7 @@
 // Runway 198 (part 1): a plain, honest card for every skill before anyone adds it.
 // Pure code: no network, no model, no clock, no secrets. Skill text is strictly data.
 
-export type FingerprintStatus = "same as checked" | "changed since checked" | "never checked";
-export type LookupState = "could not read" | "not on record" | "nothing found";
+export type FingerprintStatus = "same as checked" | "changed since checked" | "never checked" | "could not compare";
 
 export const NOT_ON_RECORD = "not on record";
 export const NO_LICENCE_FOUND = "no licence found";
@@ -57,7 +56,8 @@ export function cleanOneLine(raw: unknown, maxLen = 120): string {
   if (typeof raw !== "string") return "";
   let s = raw
     .normalize("NFKC")
-    .replace(HIDDEN_CHARS, (c) => (/[\r\n]/.test(c) ? " " : ""))
+    .replace(/\s+/g, " ") // before the hidden characters: a line break is one of those, and two words must not become one
+    .replace(HIDDEN_CHARS, "")
     .replace(HARBOR_MENTION_RE, "$1")
     .replace(MD_LINK_RE, "$1")
     .replace(URL_RE, "")
@@ -85,17 +85,13 @@ function formatSize(bytes: unknown): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function count(n: unknown): n is number {
-  return typeof n === "number" && Number.isFinite(n) && n >= 0;
-}
-
 function formatSiteNumbers(facts: SkillFacts): string {
   const site = cleanOneLine(facts.siteName, 40);
   const parts: string[] = [];
-  if (count(facts.siteStars)) {
+  if (typeof facts.siteStars === "number" && Number.isFinite(facts.siteStars) && facts.siteStars >= 0) {
     parts.push(`${Math.floor(facts.siteStars).toLocaleString("en-US")} stars`);
   }
-  if (count(facts.siteDownloads)) {
+  if (typeof facts.siteDownloads === "number" && Number.isFinite(facts.siteDownloads) && facts.siteDownloads >= 0) {
     parts.push(`${Math.floor(facts.siteDownloads).toLocaleString("en-US")} downloads`);
   }
   if (parts.length === 0) return NOT_ON_RECORD;
@@ -104,8 +100,7 @@ function formatSiteNumbers(facts: SkillFacts): string {
 }
 
 /**
- * Build a complete SkillCard.
- * Missing facts say "not on record"; missing licence says "no licence found".
+ * Build a complete SkillCard. Missing facts say "not on record"; missing licence says "no licence found".
  */
 export function skillCard(facts: SkillFacts | null | undefined): SkillCard {
   if (!facts || typeof facts !== "object") {
@@ -125,32 +120,43 @@ export function skillCard(facts: SkillFacts | null | undefined): SkillCard {
       siteNumbers: NOT_ON_RECORD,
     };
   }
+
   const currRaw = typeof facts.currentFingerprint === "string" ? facts.currentFingerprint.trim() : "";
   const chkRaw = typeof facts.checkedFingerprint === "string" ? facts.checkedFingerprint.trim() : "";
+
   let fingerprintStatus: FingerprintStatus;
   if (!chkRaw) {
     fingerprintStatus = "never checked";
-  } else if (currRaw && currRaw === chkRaw) {
+  } else if (!currRaw) {
+    fingerprintStatus = "could not compare"; // we have the old one but not today's: that is not "changed"
+  } else if (currRaw === chkRaw) {
     fingerprintStatus = "same as checked";
   } else {
     fingerprintStatus = "changed since checked";
   }
+
   const usedBy = Array.isArray(facts.usedByHere)
     ? facts.usedByHere.map((u) => cleanOneLine(u, 40)).filter(Boolean)
     : null;
+
   const touchesList = Array.isArray(facts.touches)
     ? facts.touches.map((t) => cleanOneLine(t, 40)).filter(Boolean)
     : null;
-  const runs = facts.realRunsCount;
-  const hasRealRuns = typeof runs === "number" && Number.isFinite(runs) && runs > 0;
+
+  const hasRealRuns =
+    typeof facts.realRunsCount === "number" && Number.isFinite(facts.realRunsCount) && facts.realRunsCount > 0;
+
+  const licenceClean = cleanOneLine(facts.licence, 60);
+  const testClean = cleanOneLine(facts.ourTestResult, 60);
+
   return {
     name: cleanOneLine(facts.name, 60) || NOT_ON_RECORD,
     maker: cleanOneLine(facts.maker, 60) || NOT_ON_RECORD,
     purpose: cleanOneLine(facts.purpose, 100) || NOT_ON_RECORD,
     usedByHere: usedBy && usedBy.length > 0 ? usedBy.join(", ") : NONE_ON_RECORD,
-    timesUsed: hasRealRuns ? `${Math.floor(runs)} real runs` : NONE_ON_RECORD,
-    ourTestResult: cleanOneLine(facts.ourTestResult, 60) || NOT_TESTED_HERE,
-    licence: cleanOneLine(facts.licence, 60) || NO_LICENCE_FOUND,
+    timesUsed: hasRealRuns ? `${Math.floor(facts.realRunsCount!)} real run${Math.floor(facts.realRunsCount!) === 1 ? "" : "s"}` : NONE_ON_RECORD,
+    ourTestResult: testClean || NOT_TESTED_HERE,
+    licence: licenceClean || NO_LICENCE_FOUND,
     size: formatSize(facts.sizeBytes),
     touches: touchesList && touchesList.length > 0 ? touchesList.join(", ") : NOT_ON_RECORD,
     fingerprintStatus,
@@ -160,7 +166,9 @@ export function skillCard(facts: SkillFacts | null | undefined): SkillCard {
   };
 }
 
-/** List what differs between two skill cards, one line each. Never picks a winner. */
+/**
+ * List what differs between two skill cards, one line each. Never picks a winner.
+ */
 export function compareCards(a: SkillCard | null | undefined, b: SkillCard | null | undefined): string[] {
   if (!a || !b || typeof a !== "object" || typeof b !== "object") {
     return ["could not read one or both cards"];
@@ -179,6 +187,7 @@ export function compareCards(a: SkillCard | null | undefined, b: SkillCard | nul
     ["fingerprintShort", "Fingerprint"],
     ["siteNumbers", "Site numbers"],
   ];
+
   const diffs: string[] = [];
   for (const [key, label] of fields) {
     if (a[key] !== b[key]) {
@@ -195,20 +204,36 @@ export function compareCards(a: SkillCard | null | undefined, b: SkillCard | nul
  */
 export function cardWords(card: SkillCard | null | undefined): string[] {
   if (!card || typeof card !== "object") return ["could not read"];
-  const changed = card.fingerprintStatus === "changed since checked";
-  const fpLine = changed
-    ? `CHANGED SINCE CHECKED: ${card.fingerprintShort} (was ${card.checkedFingerprintShort})`
-    : `Check: ${card.fingerprintStatus} (${card.fingerprintShort})`;
-  const head = `${card.name} — ${card.maker}`;
-  const purpose = `Purpose: ${card.purpose}`;
-  const rest = [
-    `Test: ${card.ourTestResult}`,
-    `Used: ${card.timesUsed} (${card.usedByHere})`,
-    `Licence: ${card.licence}`,
-    `Size: ${card.size}`,
-    `Touches: ${card.touches}`,
-    `Site: ${card.siteNumbers}`,
-  ];
-  const lines = changed ? [fpLine, head, purpose, ...rest] : [head, purpose, fpLine, ...rest];
+
+  const fpLine =
+    card.fingerprintStatus === "changed since checked"
+      ? `CHANGED SINCE CHECKED: ${card.fingerprintShort} (was ${card.checkedFingerprintShort})`
+      : `Check: ${card.fingerprintStatus} (${card.fingerprintShort})`;
+
+  const lines: string[] =
+    card.fingerprintStatus === "changed since checked"
+      ? [
+          fpLine,
+          `${card.name} — ${card.maker}`,
+          `Purpose: ${card.purpose}`,
+          `Test: ${card.ourTestResult}`,
+          `Used: ${card.timesUsed} (${card.usedByHere})`,
+          `Licence: ${card.licence}`,
+          `Size: ${card.size}`,
+          `Touches: ${card.touches}`,
+          `Site: ${card.siteNumbers}`,
+        ]
+      : [
+          `${card.name} — ${card.maker}`,
+          `Purpose: ${card.purpose}`,
+          fpLine,
+          `Test: ${card.ourTestResult}`,
+          `Used: ${card.timesUsed} (${card.usedByHere})`,
+          `Licence: ${card.licence}`,
+          `Size: ${card.size}`,
+          `Touches: ${card.touches}`,
+          `Site: ${card.siteNumbers}`,
+        ];
+
   return lines.slice(0, MAX_CARD_LINES);
 }
