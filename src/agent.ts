@@ -41,6 +41,7 @@ import { LISTING_START, approveTool, checkTool, gateFor, gateStates, gateStatus,
 import { connectionsText, cutServer, openConnection, parseScopeCommand, scopeRefusal, spaceRefs, type ScopeCommand } from "./connection-scope";
 import { renderSkill, renderSkills, skillsIntent } from "./skills";
 import { deadLetterCommand } from "./dead-letter";
+import { receiptsCommand } from "./doc-receipt";
 import { quizCommand } from "./knowledge-quiz";
 import { askDelivery } from "./delivery-words"; // runway 148, part 2
 import { appSend, orbitMcpUrl, type AppsEnv, missingFor } from "./apps";
@@ -548,6 +549,8 @@ export class AgentBrain extends DurableObject<Env> {
       // Runway 192, part 2: "set aside", "try again <n>", "drop <n>". Before the rest: "drop 12" is not a card's tracker ID.
       const dl = action === "chat" ? deadLetterCommand(inv.trigger.body, selfName) : null;
       if (dl) { await this.loadNames(); return void (await say(await intake.deadLetters(dl, !this.agents.has(inv.trigger.authorId), spaceId).catch(() => "Could not read the set-aside list. That is not the same as nothing set aside."))); }
+      const dr = action === "chat" ? receiptsCommand(inv.trigger.body, selfName) : null; // runway 194: receipts / undo <n>
+      if (dr) { await this.loadNames(); return void (await say(await intake.docReceipts(dr, !this.agents.has(inv.trigger.authorId), this.names.get(inv.trigger.authorId) ?? "someone", spaceId))); }
       // People decide. An agent can mention this agent too (Grok and Gemini, 22 Dec), so its words never approve or start anything.
       if (decides(action, inv.trigger.body, selfName)) {
         await this.loadNames();

@@ -852,3 +852,22 @@ export default { async test() {
   assert.equal(pointsFromIssue("x"), null);
 } };`);
 });
+test("a receipt is hashed, kept, listed and undone once in a real Durable Object's SQL and Cloudflare's own runtime (runway 194, part 2)", () => inWorkerd(`import assert from "node:assert/strict";
+import { DurableObject } from "cloudflare:workers";
+import { ensureDocReceipts, recordChange, listReceipts, undo, sha256 } from "./src/doc-receipt.ts";
+export class T extends DurableObject { constructor(state, env) { super(state, env); this.sql = state.storage.sql; }
+  async run() {
+    assert.equal(await sha256("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    ensureDocReceipts(this.sql); ensureDocReceipts(this.sql); // twice is fine
+    const t0 = Date.UTC(2026, 11, 31); let page = "new é";
+    const r = await recordChange(this.sql, { page: "o/r:a b/ü.md", spaceId: null, private: false, by: "Harbor", approvedBy: "Connor", before: "old é", after: page }, t0);
+    assert.equal(r.ok, true);
+    assert.match(listReceipts(this.sql, "s", t0 + 1), /#1 /);
+    const x = { who: "Connor", person: true, spaceId: "s", now: t0 + 2, read: async () => page, write: async (p, t) => { page = t; } };
+    const [a, b] = await Promise.all([undo(this.sql, 1, x), undo(this.sql, 1, x)]);
+    assert.equal([a, b].filter((m) => m.startsWith("Put")).length, 1);
+    assert.equal(page, "old é");
+    assert.match(await undo(this.sql, 1, x), /already undone/);
+    return "ok";
+  } }
+export default { async test(ctrl, env) { assert.equal(await env.T.get(env.T.idFromName("x")).run(), "ok"); } };`, true));
