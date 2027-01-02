@@ -7,6 +7,7 @@ import { mintSession, readSession, rowboatFetch, SESSION_KEY } from "./session.j
 import { NOT_SAVED, WHO_KEY, ageWords, createOffline, greyOut, mayAct } from "./offline.js";
 import { cardText, livePoll } from "./deck.js";
 import { rich } from "./rich.js";
+import { createPlayer } from "./listen.js";
 import { createChat, chatHref, nativeHref, parseChatHash, parseSpaceHash, parseThreadLink } from "./chat.js";
 import { createSpaces } from "./spaces.js";
 import { createFiles, parseFilesHash } from "./files.js";
@@ -453,7 +454,7 @@ function wireBoard() {
 // ── Harbor shell (638O): Bridge is native; the other tabs show Rowboat's own screens in the frame. ──────────
 export const TABS = ["bridge", "builds", "spaces", "activity", "agents", "browse"];
 const NATIVE = { bridge: "app", builds: "builds", chat: "chat", files: "files", catalog: "catalog", sprints: "sprints", agents: "agents", spaces: "spaces", activity: "activity" };
-let spaces = null, agents = null, chat = null, files = null, catalog = null, sprints = null, lastChat = null, sheet = null, deck = null, compose = null;
+let spaces = null, agents = null, chat = null, files = null, catalog = null, sprints = null, lastChat = null, sheet = null, deck = null, compose = null, player = null, catchListen = null;
 
 /** "#/activity" → { tab, path }. Only paths inside this org are ever framed; anything else falls back to the Bridge. */
 export function resolveRoute(hash, org) {
@@ -495,6 +496,7 @@ function go() {
 }
 
 function route() {
+  player?.stop(); // leaving the screen stops the voice
   const thread = parseChatHash(location.hash) ?? parseSpaceHash(location.hash);
   const filesView = !thread ? parseFilesHash(location.hash) : null;
   const catalogView = !thread && !filesView && location.hash === "#/catalog";
@@ -635,7 +637,7 @@ function showPullOffline(p) {
 
 /** Catch me up (runway 286, part 2): your own answer, on your own screen. Reading marks nothing as read. */
 export async function catchUpAsk(go, out, text, plain) {
-  const show = (t, more) => { text.textContent = t; out.hidden = false; plain.hidden = !more; };
+  const show = (t, more) => { text.textContent = t; out.hidden = false; plain.hidden = !more; const l = out.querySelector("#catchup-listen"); if (l) l.hidden = !more || !catchListen || !player?.ok(t); };
   go.disabled = true;
   try {
     const res = await fetch(`${CFG.api}/api/v1/catchup`, { credentials: "include", headers: { accept: "application/json" } });
@@ -699,6 +701,13 @@ if (typeof document !== "undefined" && document.getElementById("app")) {
   try { tuckRailOnPhone(innerWidth, localStorage); } catch { /* storage off: the rail just starts docked */ }
   wireBoard();
   sheet = createSheet($("sheet"));
+  player = createPlayer({ sheet, el: make });
+  addEventListener("pagehide", () => player.stop());
+  player.ready().then((l) => { // a phone with no voice shows no button
+    const b = $("catchup-listen"); if (!l || !b) return;
+    b.addEventListener("click", () => player.open("catchup", "Catch me up", $("catchup-text").textContent));
+    catchListen = b;
+  });
   if (!readSession()) { for (const k of [STORE, PROGRESS]) try { localStorage.removeItem(k); } catch { /* storage off */ } offline.leave(); } else offline.resume(); // the sign-in has ended: nothing kept is shown, and the database is emptied before it can be read
   addEventListener("storage", (e) => { if (e.key === SESSION_KEY && !e.newValue || e.key === null) { signedOut(); $("gate").hidden = false; } }); // another tab signed out
   addEventListener("offline", () => setOffline(true));
@@ -707,7 +716,7 @@ if (typeof document !== "undefined" && document.getElementById("app")) {
   showLast();
   if (CFG.api && CFG.apex && CFG.org) {
     spaces = createSpaces({ api: CFG.api, apex: CFG.apex, $, sheet }); spaces.init();
-    chat = createChat({ api: CFG.api, apex: CFG.apex, org: CFG.org, $, sheet, offline, waiting, read: () => spaces.unread(), decide: async (id) => { await load(); const list = (deck?.left(bridge?.decide) ?? []).filter((x) => x.link), i = list.findIndex((x) => x.polls?.includes(id)); return i >= 0 && deck.open(list, i); } }); chat.init();
+    chat = createChat({ listen: player, api: CFG.api, apex: CFG.apex, org: CFG.org, $, sheet, offline, waiting, read: () => spaces.unread(), decide: async (id) => { await load(); const list = (deck?.left(bridge?.decide) ?? []).filter((x) => x.link), i = list.findIndex((x) => x.polls?.includes(id)); return i >= 0 && deck.open(list, i); } }); chat.init();
     files = createFiles({ api: CFG.api, apex: CFG.apex, org: CFG.org, $ }); files.init();
     catalog = createCatalog({ api: CFG.api, apex: CFG.apex, $ }); catalog.init();
     sprints = createSprints({ api: CFG.api, apex: CFG.apex, $, sheet, offline, off: () => isOff }); sprints.init();

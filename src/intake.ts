@@ -49,7 +49,7 @@
 import { takeSlot } from "./voice-text";
 import { atlasLinks, atlasRoute, renderLinks, specAtlasLines } from "./atlas-store";
 import { RULES_VERSION, brief, briefText, clock, ensureBriefing, holding, notesSince, seenAt, shiftOf, waitingFor, type Agent as ClockAgent, type Answer as ClockAnswer, type Briefing, type Change, type Task as BriefTask } from "./briefing";
-import { AGENT_RECORDS, SEATED_RECORDS, answersTo, payGateOf, recordForEngine } from "./agent-records";
+import { AGENT_RECORDS, JOBS, SEATED_RECORDS, answersTo, payGateOf, recordForEngine } from "./agent-records";
 import { plainName as payName } from "./provider-rules";
 import { dailyUnplanned, noteAgentSeen, scanUnplanned } from "./roster-guard"; // runway 135, part 2
 import { check as seatCheck, SEAT_GATE, watchCall, watchLine } from "./seat-rights";
@@ -72,6 +72,8 @@ import { ensureFloor, floorGate, floorNext, floorRelease, usageLines, usageText,
 import { bookFrom, callNote, costReport, recordCall, type CallNote, type CostAsk } from "./cost-split"; // runway 158, part 2
 import { PRICES as MODEL_PRICES } from "./models";
 import { addRecord as addHookRecord, hookLine, type HookRecord } from "./tool-hook";
+import { HANDOVER_MARK, buildHandover, COULD_NOT_READ, type Handover, type LinkState } from "./handover";
+import { checkFaults, checkPull, checkReady, retryHeld, type OrderIO } from "./order-check";
 import { agentOfPull, attemptsFor, closedIssues, creditAttempt, engineOfIssues, ensureAttempts, handoffRecord, privateTask, recordAttempt } from "./attempts";
 import { agentTime, agentTimeLine, agentTimeText } from "./usage-tips";
 import { declineProposal, monthlyNote, ruleStep, rulesReply, type AgentsRead } from "./rule-from-mistake";
@@ -167,7 +169,8 @@ import { onGreen as crossCheckGreen, sweep as crossCheckSweep, type CrossIO } fr
 import { noteOnPull, pointsFromIssue, scoreOf, sealOnApproval } from "./rubric";
 import { spaceStep, type SpaceReply, type SpaceRequest } from "./space-context";
 import { runQuiz, sundayPost, type QuizOp } from "./knowledge-quiz";
-import { countCall, callsSince, freeModelsText, freePool, freeWeekLine } from "./free-pool";
+import { countCall, callsSince, emptyUsed, freeModelsText, freePool, freeWeekLine, limitReached, record as recordFree } from "./free-pool";
+import { MARK as LOOK_MARK, chooseModel, commentFor as lookComment, look as secondLook, lookPool as lookPoolOf, mayLook, takeSlot as takeLook, type LookCommand, type Outcome as LookOutcome } from "./second-look"; // runway 42
 import { answerComplaints, runWeekly, type ComplaintsRequest, type WeeklyIO } from "./complaint-read";
 import { readWaiting, ringOnce, waitingReply, type WaitRead } from "./ticket-graph";
 import { blastRadius, countsAsYes, replay, type PersonRecord, type ReplayEvent, type YesVerdict } from "./self-approval";
@@ -3967,7 +3970,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const data = {
       waiting: waiting && { rows: waiting.rows, blind: waiting.blind },
       at: new Date(now).toISOString(), paused: paused ? { by: paused.by, at: paused.at } : null, blind,
-      runs: list, held, crew: crewOf(list, held, seats), usage: usageWeek(this.ctx.storage.sql, now), usageLines: this.usageNow(now, false), trust: await this.trustForScreen(), notOnPlan: scanUnplanned(this.ctx.storage.sql, SEATED_RECORDS, now, await this.peopleNames()),
+      jobs: JOBS, runs: list, held, crew: crewOf(list, held, seats), usage: usageWeek(this.ctx.storage.sql, now), usageLines: this.usageNow(now, false), trust: await this.trustForScreen(), notOnPlan: scanUnplanned(this.ctx.storage.sql, SEATED_RECORDS, now, await this.peopleNames()),
       tries: tries.map((t) => ({ repo: String(t.repo), issue: Number(t.issue), agent: String(t.agent), at: Number(t.at), outcome: String(t.outcome), why: String(t.why), title: hidden(String(t.repo), Number(t.issue)) ? null : [...titles].find(([k]) => k.toLowerCase() === `${t.repo}#${t.issue}`)?.[1] ?? null })),
     };
     if (!blind.length) this.liveCache = { at: now, data };
@@ -4485,6 +4488,10 @@ export class IntakeBrain extends DurableObject<Env> {
       if (payload.action === "synchronize" && pr.head?.sha) await this.fixAnswered(repo, pr.number, pr.head.sha); // 304
       recordPullWebhook(this.ctx.storage.sql, repo, payload.action, pr);
       if (payload.action !== "closed") await this.guardPull(repo, pr);
+      if (String(payload.action) === "opened" && this.env.INTAKE_GH_TOKEN) { // runway 188: one line, blocks nothing. Only when it opens: a later push may join other branches to it on purpose
+        const no = Number((pr.body ?? "").match(PR_CLOSES)?.[1] ?? (pr.head?.ref ?? "").match(/issue-(\d+)/)?.[1] ?? 0);
+        if (no) await checkPull(this.orderIO(), repo, pr, no).catch(() => {});
+      }
       const known = this.ctx.storage.sql.exec("SELECT item_id FROM pulls WHERE repo = ? AND pr = ?", repo, pr.number).toArray()[0];
       const issueNo = Number((pr.body ?? "").match(PR_CLOSES)?.[1] ?? (pr.head?.ref ?? "").match(/issue-(\d+)/)?.[1] ?? 0);
       const item = known ? this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ?", known.item_id).toArray()[0] : issueNo ? byIssue(issueNo) : undefined;
@@ -4570,6 +4577,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const issue = payload.issue as { number: number; html_url: string; pull_request?: unknown; labels?: unknown };
       const item = issue.pull_request ? undefined : byIssue(issue.number);
       if (!issue.pull_request) this.commentFlags(repo, issue.number, payload.comment, payload.issue); // #251: record, person's note, builder stopped
+      if (!issue.pull_request && fromTeam(payload.comment)) { const bv = builderVerdict([payload.comment as BuilderComment]); if (bv && bv.state !== "ok") await this.postHandover(repo, issue.number).catch(() => {}); } // 139: a build stopped
       const v = item ? builderVerdict([payload.comment as BuilderComment]) : null;
       if (!item || !v) return "not a builder verdict";
       if (v.state === "failed" || v.state === "blocked") {
@@ -4585,11 +4593,13 @@ export class IntakeBrain extends DurableObject<Env> {
     }
 
     if (event === "issues" && payload.action === "labeled") {
+      if (["building", "needs-human", "parked"].includes(String(payload.label?.name ?? "").toLowerCase()) && payload.issue && !payload.issue.pull_request) await this.postHandover(repo, Number(payload.issue.number), true, String(payload.label?.name ?? "").toLowerCase() === "building").catch(() => {}); // 139: given on, or parked
       const card = needsHumanCard(payload); // T13 (src/stall.ts): the dispatcher's needs-human label, read not counted
       if (card) { // a redelivered webhook was dropped above, so each time it lands here is news
         await this.alert(needsHumanAlert(card)).catch(() => []);
         return "needs-human";
       }
+      if (String(payload.label?.name ?? "").toLowerCase() === "ready" && payload.issue && !payload.issue.pull_request && this.env.INTAKE_GH_TOKEN) await checkReady(this.orderIO(), repo, Number(payload.issue.number)).catch(() => {}); // runway 188: read the order before the train starts it
       await this.handoffNote(repo, payload).catch(() => {}); // #251: past tries, as a record
       return this.trainNote(repo, payload);
     }
@@ -4630,6 +4640,7 @@ export class IntakeBrain extends DurableObject<Env> {
     // Builds approved from a card are not train issues: this reads GitHub for them and tells the team once if one failed.
     await this.syncBuilds([], true).catch((err) => console.error(JSON.stringify({ msg: "build sync failed", error: String(err).slice(0, 200) })));
     await crossCheckSweep(this.crossIO()).catch(() => {}); // runway 66
+    await retryHeld(this.orderIO(), this.knowledgeRepo()).catch(() => []); // runway 188: orders held for a missing part, a clash or an unreadable GitHub
     await this.backupLate();
     await this.waitingNow(); // runway 134: a circle or a missing blocker rings even when nobody opens the screen
     const repo = this.knowledgeRepo(); // Harbor's own repo holds the dispatcher
@@ -4720,7 +4731,7 @@ export class IntakeBrain extends DurableObject<Env> {
     this.guarding.add(at);
     try {
       const was = await this.ctx.storage.get<{ head: string; comment?: number; body?: string; hit?: boolean; refused?: number }>(at);
-      if (was?.head === head && (!was.refused || Date.now() - was.refused < REFUSED_WAIT_MS)) { await this.riskPull(repo, pr, head, null); return; } // the card still follows new notes, and a write that failed
+      if (was?.head === head && (!was.refused || Date.now() - was.refused < REFUSED_WAIT_MS)) { await this.riskPull(repo, pr, head, null); await this.lookPull(repo, pr, head, null); return; } // the card still follows new notes, and a write that failed
       const files: GuardFile[] = [];
       for (let page = 1; page <= 30; page++) {
         const got = (await this.gh("GET", `/repos/${repo}/pulls/${pr.number}/files?per_page=100&page=${page}`)) as GuardFile[];
@@ -4730,6 +4741,7 @@ export class IntakeBrain extends DurableObject<Env> {
       recordPullFiles(this.ctx.storage.sql, repo, pr, files, Date.now()); // runway 63: never throws
       await checkRules({ gh: (m, p, b) => this.gh(m, p, b), get: (k) => this.ctx.storage.get(k), put: (k, v) => this.ctx.storage.put(k, v), priorTries: (r, n, p) => { try { return Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM attempts WHERE repo = ? AND issue = ? AND key != ?", r.toLowerCase(), n, `pr:${r.toLowerCase()}#${p}`).toArray()[0]?.n ?? 0); } catch { return 0; } } }, repo, pr, files).catch((err) => console.error(JSON.stringify({ msg: "loop rules failed", error: String(err).slice(0, 200) }))); // runway 130: report only
       await this.riskPull(repo, pr, head, files);
+      await this.lookPull(repo, pr, head, files); // runway 42: never throws
       const cut = files.length >= 3000, list = guardFindings(files), hit = list.length > 0 || cut; // GitHub lists at most 3000 files
       if (hit) await this.gh("POST", `/repos/${repo}/issues/${pr.number}/labels`, { labels: [GUARD_LABEL] });
       else if (was?.hit) await this.gh("DELETE", `/repos/${repo}/issues/${pr.number}/labels/${GUARD_LABEL}`).catch((err) => { if (!String(err).includes("404")) throw err; });
@@ -4812,6 +4824,88 @@ export class IntakeBrain extends DurableObject<Env> {
       await this.ctx.storage.put(at, { head, ...(was?.body ? { body: was.body } : {}), ...(id ? { comment: id } : {}), ...(result ? { result } : {}), done: false, ...(keyRefused(err) ? { refused: Date.now() } : {}) }).catch(() => {});
     }
   }
+  /**
+   * Runway 42: one free second look per pull request, public repos only. One comment, edited in place on new commits. It posts a
+   * comment and nothing else: no label, no status, no approval. A private repo, or one Harbor can't read, gets nothing at all.
+   * Never throws. The model is asked once per commit; a look that could not run is tried again after an hour.
+   */
+  private async lookPull(repo: string, pr: { number: number; body?: string | null }, head: string, files: GuardFile[] | null): Promise<void> {
+    const at = `secondlook:${repo.toLowerCase()}#${pr.number}`;
+    if (this.looking.has(at)) return; // two events at once: the second one finds the first one's answer on its next turn
+    this.looking.add(at);
+    type Kept = { head: string; comment?: number; body?: string; retry?: number };
+    let was: Kept | undefined, id: number | undefined;
+    try {
+      if ((await this.ctx.storage.get("secondlook:off")) === true || (await this.paused())) return;
+      was = await this.ctx.storage.get<Kept>(at); id = was?.comment;
+      if (was?.head === head && !(was.retry && Date.now() >= was.retry)) return; // this commit has its comment already
+      const info = await this.gh("GET", `/repos/${repo}`).catch(() => null); // can't read it: it is not public
+      if (!mayLook(repo, info)) return;
+      if (!files) {
+        files = [];
+        for (let page = 1; page <= 30; page++) {
+          const got = (await this.gh("GET", `/repos/${repo}/pulls/${pr.number}/files?per_page=100&page=${page}`)) as GuardFile[];
+          files.push(...got); if (got.length < 100) break;
+        }
+      }
+      const n = Number((pr.body ?? "").match(PR_CLOSES)?.[1] ?? 0);
+      let order: { text: string | null; read: boolean } = { text: null, read: true };
+      if (n) { try { const i = (await this.gh("GET", `/repos/${repo}/issues/${n}`)) as { body?: string | null; pull_request?: unknown }; order = { text: i.pull_request ? null : String(i.body ?? "") || null, read: true }; } catch { order = { text: null, read: false }; } }
+      const now = Date.now();
+      const pool = this.lookPool();
+      const used = (await this.ctx.storage.get("secondlook:used")) ?? emptyUsed();
+      const pickd = chooseModel(pool, used, now);
+      let out: LookOutcome;
+      if (pickd.model === null) out = await secondLook({ order, files, cut: files.length >= 3000, model: null, modelWhy: pickd.why, io: { ask: async () => { throw new Error("no model"); } } });
+      else if (pickd.provider !== "Cloudflare Workers AI") out = await secondLook({ order, files, cut: files.length >= 3000, model: null, modelWhy: `${pickd.provider} has no caller in Harbor`, io: { ask: async () => { throw new Error("no caller"); } } });
+      else {
+        const slot = takeLook((await this.ctx.storage.get<{ day: string; n: number }>("secondlook:day")) ?? undefined, now);
+        if (!slot.ok) out = await secondLook({ order, files, cut: files.length >= 3000, model: pickd.model, io: { ask: async () => { throw new Error(slot.why === "over the limit" ? "limit reached" : "no count"); } } }).then((o) => (o.state === "limit" ? { ...o, why: "40 looks a day are used up; the next one opens tomorrow (UTC)" } : o.state === "failed" ? { ...o, why: "the day's count could not be read" } : o));
+        else {
+          await this.ctx.storage.put("secondlook:day", slot.rec); // counted before the call: a restart in the middle never gives a free extra
+          const r = { ...route("intake.read", { ...this.env, GEMINI_API_KEY: undefined } as typeof this.env, "public"), model: pickd.model };
+          let spent: unknown = used;
+          out = await secondLook({ order, files, cut: files.length >= 3000, model: pickd.model, io: { ask: async (prompt, model) => {
+            const c = await guarded(this, modelName(model), () => workersAI(this.env, { ...r, model }, [{ role: "system", content: "You give a short, careful second look at a change. You return strict JSON. /no_think" }, { role: "user", content: prompt }], 1200));
+            const tokens = (c.tokensIn ?? 0) + (c.tokensOut ?? 0);
+            const rec = recordFree(spent, model, tokens, Date.now(), pool); if (rec.ok) { spent = rec.used; await this.ctx.storage.put("secondlook:used", spent); }
+            countCall(this.ctx.storage.sql, Date.now());
+            return { text: c.text, tokens: tokens || undefined };
+          } } });
+          if (out.state === "limit") { const lr = limitReached(spent, pickd.provider, Date.now(), pool); if (lr.ok) await this.ctx.storage.put("secondlook:used", lr.used); }
+        }
+      }
+      if (out.state === "no model" && !id) { await this.ctx.storage.put(at, { head, retry: Date.now() + 3_600_000 }); return; } // nothing to say yet: no comment that only says so
+      const body = lookComment(out, head);
+      if (!id) { // look before sending: a restart between the post and the save must not leave a second comment
+        const me = String(((await this.gh("GET", "/user")) as { login?: string } | null)?.login ?? "").toLowerCase();
+        for (let page = 1; page <= 5 && !id && me; page++) {
+          const got = (await this.gh("GET", `/repos/${repo}/issues/${pr.number}/comments?per_page=100&page=${page}`)) as { id: number; body?: string; user?: { login?: string } }[];
+          id = got.find((c) => String(c.body ?? "").includes(LOOK_MARK) && String(c.user?.login ?? "").toLowerCase() === me)?.id;
+          if (got.length < 100) break;
+        }
+      }
+      if (!id || was?.body !== body) {
+        const c = (await this.gh(id ? "PATCH" : "POST", id ? `/repos/${repo}/issues/comments/${id}` : `/repos/${repo}/issues/${pr.number}/comments`, { body })) as { id?: number };
+        id = c.id ?? id;
+      }
+      const again = out.state === "failed" || out.state === "limit" || out.state === "no model" || out.state === "blocked";
+      await this.ctx.storage.put(at, { head, body, ...(id ? { comment: id } : {}), ...(again ? { retry: Date.now() + 3_600_000 } : {}) });
+    } catch (err) {
+      console.error(JSON.stringify({ msg: "second look failed", error: String(err).slice(0, 200) }));
+      await this.ctx.storage.put(at, { head, ...(was?.body ? { body: was.body } : {}), ...(id ? { comment: id } : {}), retry: Date.now() + (keyRefused(err) ? REFUSED_WAIT_MS : 3_600_000) }).catch(() => {});
+    } finally { this.looking.delete(at); }
+  }
+  private looking = new Set<string>();
+  private lookPool = lookPoolOf; // a test puts its own pool here
+  /** `second look`, `second look on`, `second look off`. Switching: only people on MERGE_MEMBERS. Seeing: anyone. */
+  async lookSay(cmd: LookCommand, memberId: string): Promise<{ status: number; ok: boolean; text: string }> {
+    const off = (await this.ctx.storage.get("secondlook:off")) === true;
+    if (cmd.kind === "show") return { status: 200, ok: true, text: `Second look is ${off ? "off" : "on"}. One open model on Cloudflare comments once on each public pull request, at most 40 a day. It approves nothing and blocks nothing.` };
+    try { if (!memberId || (await this.agentIds()).has(memberId) || !mayMerge(this.env.MERGE_MEMBERS, memberId)) return { status: 403, ok: false, text: "Only the people named in Harbor's settings can switch the second look." }; } catch { return { status: 502, ok: false, text: "I can't tell who asked. Please try again." }; }
+    await this.ctx.storage.put("secondlook:off", cmd.kind === "off");
+    return { status: 200, ok: true, text: cmd.kind === "off" ? "Second look is off. No new comments; the ones already there stay." : "Second look is on." };
+  }
   /** Harbor's key can read a pull request but not write on it: one alert a week, with the way to fix it. */
   private async keyAlert(repo: string, pr: number): Promise<void> {
     const at = `keyalert:${repo.toLowerCase()}`, last = (await this.ctx.storage.get<number>(at)) ?? 0;
@@ -4873,7 +4967,8 @@ export class IntakeBrain extends DurableObject<Env> {
         const m = [...String(p?.body ?? "").matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)/gi)].map((x) => Number(x[1]))[0] ?? Number(String(p?.head?.ref ?? "").match(/issue-(\d+)/)?.[1] ?? 0);
         if (!m || typeof p.number !== "number" || p.state === "open") continue;
         const merged = !!p.merged_at;
-        recordAttempt(sql, { key: `pr:${repo.toLowerCase()}#${p.number}`, repo, issue: m, agent: agentOfPull(p.head?.ref, labels.get(m)), at: Date.parse(String(merged ? p.merged_at : p.closed_at)), outcome: merged ? "worked" : "failed", why: merged ? `pull request ${p.number} merged` : `pull request ${p.number} closed without merging` });
+        const added = recordAttempt(sql, { key: `pr:${repo.toLowerCase()}#${p.number}`, repo, issue: m, agent: agentOfPull(p.head?.ref, labels.get(m)), at: Date.parse(String(merged ? p.merged_at : p.closed_at)), outcome: merged ? "worked" : "failed", why: merged ? `pull request ${p.number} merged` : `pull request ${p.number} closed without merging` });
+        if (added && !merged) await checkFaults(this.orderIO(), repo, m).catch(() => {}); // runway 188
       }
       await this.rereadStages(repo, all);
       for (const p of all.filter((x) => x.state === "open").slice(0, 20)) await this.guardPull(repo, p as { number: number; head?: { sha?: string } });
@@ -4937,7 +5032,8 @@ export class IntakeBrain extends DurableObject<Env> {
     const v = builderVerdict([c as BuilderComment]);
     if (v && v.state !== "ok") {
       const engine = ((issue?.labels ?? []) as any[]).map((l) => String(l?.name ?? l).toLowerCase()).find((l) => l.startsWith("engine:"));
-      recordAttempt(sql, { key: `comment:${repo.toLowerCase()}#${c.id ?? c.html_url ?? v.at}`, repo, issue: n, agent: engine ? engine.slice(7) : "claude", at: Date.parse(v.at), outcome: v.state === "failed" ? "failed" : "blocked", why: v.state === "failed" ? `builder stopped with an error${v.after ? ` after ${v.after}` : ""}` : `builder stopped: ${v.reason ?? "blocked"}` });
+      const added = recordAttempt(sql, { key: `comment:${repo.toLowerCase()}#${c.id ?? c.html_url ?? v.at}`, repo, issue: n, agent: engine ? engine.slice(7) : "claude", at: Date.parse(v.at), outcome: v.state === "failed" ? "failed" : "blocked", why: v.state === "failed" ? `builder stopped with an error${v.after ? ` after ${v.after}` : ""}` : `builder stopped: ${v.reason ?? "blocked"}` });
+      if (added && v.state === "failed" && this.env.INTAKE_GH_TOKEN) { const p = checkFaults(this.orderIO(), repo, n).catch(() => {}); try { this.ctx.waitUntil(p); } catch { /* no waitUntil: it still runs */ } } // runway 188: two failed the same way goes to a person
     }
   }
 
@@ -4959,6 +5055,16 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.ctx.storage.put(at, [...done].sort((a, b) => b - a).slice(0, 300));
   }
 
+  /** Runway 188 (src/order-check.ts): GitHub and Harbor's store for the order check. */
+  private orderIO(): OrderIO {
+    const st = this.ctx.storage;
+    return {
+      gh: (m, p, b) => this.gh(m, p, b),
+      get: (k) => st.get(k), put: (k, v) => st.put(k, v), del: async (k) => { await st.delete(k); },
+      tries: (r, n) => attemptsFor(st.sql, r, n).map((a) => ({ agent: a.agent, at: a.at, outcome: a.outcome, why: a.why })),
+    };
+  }
+
   /** #251: when a task goes to `building` and has past tries, put them on the issue for the next agent, once per new row. Marked as a record. */
   private async handoffNote(repo: string, payload: Record<string, any>): Promise<void> {
     if (String(payload.label?.name ?? "").toLowerCase() !== "building" || !payload.issue || payload.issue.pull_request || !this.env.INTAKE_GH_TOKEN) return;
@@ -4969,6 +5075,61 @@ export class IntakeBrain extends DurableObject<Env> {
     if (await this.ctx.storage.get(key)) return;
     await this.ctx.storage.put(key, Date.now());
     await this.gh("POST", `/repos/${repo}/issues/${n}/comments`, { body: handoffRecord(rows) });
+  }
+
+  /** 139: the hand-over page for one task, from the record. A look-up that fails says so; it is never "none". Never throws. */
+  private async handoverFor(repo: string, n: number, resumed = false): Promise<Handover> {
+    const sql = this.ctx.storage.sql;
+    let rows: ReturnType<typeof attemptsFor> | null = null;
+    try { ensureAttempts(sql); rows = attemptsFor(sql, repo, n); } catch { rows = null; }
+    let title: string | null = COULD_NOT_READ;
+    try { title = String(((await this.gh("GET", `/repos/${repo}/issues/${n}`)) as { title?: unknown }).title ?? "") || null; } catch { /* stays "could not read" */ }
+    const pulls: Record<number, LinkState> = {};
+    for (const r of rows ?? []) {
+      const m = r.outcome === "worked" ? /pull request (\d+) merged/.exec(r.why) : null;
+      if (!m || Object.keys(pulls).length >= 5 || Number(m[1]) in pulls) continue;
+      try { await this.gh("GET", `/repos/${repo}/pulls/${m[1]}`); pulls[Number(m[1])] = true; } catch (err) { pulls[Number(m[1])] = / 404 /.test(String(err)) ? false : null; }
+    }
+    return buildHandover({ repo, issue: n, title, attempts: rows, pulls, resumed, private: privateTask(sql, repo, n) });
+  }
+
+  private handing = new Set<string>();
+  /**
+   * 139: the hand-over comment on an issue: posted once, later stops edit it. Two tries at the same fault take `ready` off
+   * and ask a person on one card. With `needRows` nothing is posted for a task that has no tries on record.
+   */
+  private async postHandover(repo: string, n: number, needRows = false, resumed = false): Promise<string> {
+    if (!this.env.INTAKE_GH_TOKEN || !this.buildRepos().includes(repo) || !Number.isInteger(n) || n <= 0) return "not here";
+    const key = `${repo.toLowerCase()}#${n}`;
+    if (this.handing.has(key)) return "busy"; // two events at once: the second changes nothing
+    this.handing.add(key);
+    try {
+      let found: Record<string, any> | undefined;
+      for (let page = 1; page <= 5; page++) {
+        const got = await this.gh("GET", `/repos/${repo}/issues/${n}/comments?per_page=100&page=${page}`);
+        if (!Array.isArray(got)) return "could not read comments"; // can't look is not "not there"
+        found = (got as Array<Record<string, any>>).find((c) => fromTeam(c) && String(c.body ?? "").startsWith(HANDOVER_MARK)) ?? found;
+        if (got.length < 100) break;
+      }
+      const h = await this.handoverFor(repo, n, resumed);
+      if (needRows && !found && h.tries === 0) return "nothing on record";
+      if (!found) await this.gh("POST", `/repos/${repo}/issues/${n}/comments`, { body: h.text });
+      else if (String(found.body) !== h.text) await this.gh("PATCH", `/repos/${repo}/issues/comments/${found.id}`, { body: h.text });
+      if (!h.stop) return found ? "edited" : "posted";
+      await this.gh("DELETE", `/repos/${repo}/issues/${n}/labels/ready`).catch((err) => { if (!/ 404 /.test(String(err))) throw err; });
+      const once = `handover:stop:${key}:${h.fault}`;
+      if (!(await this.ctx.storage.get(once))) {
+        await this.ctx.storage.put(once, Date.now());
+        await this.alert({ level: "high", title: `Issue #${n} stopped after two tries at one fault`, body: `${h.fault}. The order is off the train. Decide what changes; the hand-over is on the issue.`, url: `https://github.com/${repo}/issues/${n}` });
+      }
+      return "stopped";
+    } finally { this.handing.delete(key); }
+  }
+
+  /** `@LLD Agent hand over #12`: the page as it would be written now. Reads only. */
+  async handoverReply(n: number): Promise<string> {
+    try { return (await this.handoverFor(this.repo(), n)).text.replace(HANDOVER_MARK + "\n", ""); }
+    catch { return `Could not build the hand-over for #${n}. That is not the same as nothing on record.`; }
   }
 
   /** T01 (src/train.ts): a train issue turned `building` with a grok/gemini engine label → one mention in the team Space. */

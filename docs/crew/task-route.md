@@ -30,6 +30,14 @@ Who: the engine that built the task. Ends at a pass, or after two retries, when 
 
 Each retry says what is different this time.
 
+## Which steps code checks now (`src/order-check.ts`, runway 188 part 2)
+
+- **At the start:** when a `train` issue gets `ready`, code reads its goal, files it may touch, files it may not touch, proof and `Depends on:`. Something missing: one comment naming it, `ready` comes off, nothing is built. Add the part and the next half-hourly watch puts `ready` back (only on an issue this check took it from). An older order with none of the parts keeps working. An empty one is refused.
+- **Lanes:** two running orders that want one file: the newer is told and both go on, because batches share `src/intake.ts` on purpose. Two orders that both make the same new file: the newer waits until the other is closed. A pull request that changes a file its order does not list gets one line; `setup.sh` and files listed "(new)" are fine. Nothing is blocked.
+- **Retries:** two failed tries on one order with the same fault (read from the attempt log, `src/attempts.ts`) go to a person with both tries named, and `needs-human` is added.
+- **GitHub unreadable:** the order is not started, the comment says "could not read", and it is tried again later. That is not "nothing found".
+- **Not checked by code:** the budget, the checker being a different model, and what "different this time" says on a retry.
+
 ## What each source adds
 
 Each source has its lines. Nothing from a claimed leak is presented as fact.

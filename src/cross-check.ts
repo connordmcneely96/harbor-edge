@@ -18,15 +18,23 @@ const engineName = (v: unknown): Engine | null => {
 };
 
 /** An engine that did not build it. The router's check owner first; if that one built it or is not seated, another seated engine. */
-export function reviewerFor(builtBy: unknown, seated: unknown): Reviewer {
+export function reviewerFor(builtBy: unknown, seated: unknown, alsoBuilt: unknown = []): Reviewer {
   const builder = engineName(builtBy);
-  if (!builder) return { to: "person", reason: "the builder is not known, so a person checks it" };
-  const free = new Set((Array.isArray(seated) ? seated : []).map(engineName).filter((e): e is Engine => !!e && e !== builder));
+  if (!builder) return { to: "person", reason: "the builder is not known, so a person checks it" }; // an open model or a name we do not know is never checked by a guess
+  // Every engine that built part of this pull request (after a hand-over, more than one) is out, not only the one on the branch.
+  const built = new Set<Engine>([builder]);
+  for (const b of Array.isArray(alsoBuilt) ? alsoBuilt : []) {
+    if (b === null || b === undefined || b === "") continue; // an earlier round with no builder on record adds nothing
+    const e = engineName(b);
+    if (!e) return { to: "person", reason: "an earlier builder is not known, so a person checks it" };
+    built.add(e);
+  }
+  const free = new Set((Array.isArray(seated) ? seated : []).map(engineName).filter((e): e is Engine => !!e && !built.has(e)));
   const route = routeTask({ kind: "check", lane: null }, builder);
-  if (route.to === "engine" && route.engine !== builder && free.has(route.engine)) return { to: "engine", engine: route.engine, reason: `${route.engine} did not build it` };
+  if (route.to === "engine" && !built.has(route.engine) && free.has(route.engine)) return { to: "engine", engine: route.engine, reason: `${route.engine} did not build it` };
   const other = ENGINES.find((e) => free.has(e));
   if (other) return { to: "engine", engine: other, reason: `${other} did not build it` };
-  return { to: "person", reason: `no seated engine other than ${builder} is free, so a person checks it` };
+  return { to: "person", reason: `no seated engine other than ${[...built].join(" and ")} is free, so a person checks it` };
 }
 
 export interface Order { goal?: unknown; files?: unknown; proof?: unknown }
@@ -387,7 +395,7 @@ export async function onGreen(io: CrossIO, g: Green): Promise<Result> {
     let members: TrainMember[];
     try { members = await io.members(); } catch { return cannot("who is seated"); }
     const seated = ENGINES.filter((e) => { const m = engineMember(members, e); return !!m && !handoffBlock(m); });
-    const who = reviewerFor(builder, seated);
+    const who = reviewerFor(builder, seated, mine.map((r) => r.builder)); // a hand-over: whoever built in an earlier round is out too
     if (who.to !== "engine") return skip("no other engine", `Cross-check skipped: ${plainWords(who.reason, 200)}.`);
     const member = engineMember(members, who.engine)!;
 

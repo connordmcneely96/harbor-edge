@@ -58,6 +58,15 @@ export function waitingLines(w) {
   return out.length ? out : [{ tag: "", tagClass: "", name: "Nothing is waiting.", meta: ["Every open train issue has started."] }];
 }
 /**
+ * The four jobs and who does each today (runway 138, part 2). `undefined` = this Harbor does not send them (nothing shown),
+ * `null` or anything unreadable = could not read, a job with no one = "nobody yet". Words only; the charter is a link.
+ */
+export function jobLines(jobs) {
+  if (jobs === undefined) return null;
+  if (!Array.isArray(jobs)) return [{ name: "Could not read the jobs.", meta: ["That is not the same as no jobs."] }];
+  return jobs.filter((j) => j && typeof j.title === "string").map((j) => ({ name: j.title, meta: [typeof j.who === "string" && j.who ? j.who : "nobody yet", "charter"], href: typeof j.charter === "string" && /^docs\/charters\/[\w.-]+\.md$/.test(j.charter) ? j.charter : null }));
+}
+/**
  * "Not on the plan" (runway 135, part 2): agents that acted in the last 7 days and are not on the roster. Three answers stay
  * different: `undefined` = this Harbor does not send it (nothing shown), "could not read", and "none found".
  */
@@ -299,6 +308,16 @@ export function createAgents({ api, apex, $, sheet, ask }) {
     const lines = planLines(p); wrap.hidden = !lines;
     if (lines) $("agents-plan").replaceChildren(...lines.map((l) => line("", { tag: "", tagClass: "", name: l.name, meta: l.meta })));
   }
+  function drawJobs(jobs) {
+    let wrap = $("agents-jobs-wrap");
+    if (!wrap) {
+      const crewList = $("agents-crew")?.closest("section"); if (!crewList) return;
+      wrap = el("section", "list"); wrap.id = "agents-jobs-wrap"; wrap.setAttribute("aria-labelledby", "h-jobs");
+      const h = el("h2", "", "The four jobs"); h.id = "h-jobs"; const ol = el("ol", "rows"); ol.id = "agents-jobs"; wrap.append(h, ol); crewList.after(wrap);
+    }
+    const lines = jobLines(jobs); wrap.hidden = !lines;
+    if (lines) $("agents-jobs").replaceChildren(...lines.map((l) => line("", { tag: "", tagClass: "", name: l.name, meta: l.meta, ...(l.href ? { href: `https://github.com/connordmcneely96/harbor-edge/blob/main/${l.href}` } : {}) })));
+  }
   function drawTrust(trust) {
     let wrap = $("agents-trust-wrap");
     if (!wrap) {
@@ -356,6 +375,7 @@ export function createAgents({ api, apex, $, sheet, ask }) {
     $("agents-budget").replaceChildren(...budgetLis, ...usageLis);
     $("agents-budget-wrap").hidden = !rows.length && !use.length;
     try { drawWaiting(d.waiting); } catch { /* the waiting list never stops the rest of the screen */ }
+    try { drawJobs(d.jobs); } catch { /* the jobs never stop the rest of the screen */ }
     try { drawPlan(d.notOnPlan); } catch { /* naming never stops the rest of the screen */ }
     try { drawTrust(d.trust); } catch { /* the levels never stop the rest of the screen */ }
     $("agents-status").textContent = stale ? "Offline. This is how it stood when last read." : d.blind.length ? `Harbor can't read ${d.blind.join(" and ")} right now, so work there may be missing.` : "";

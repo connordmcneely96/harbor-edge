@@ -123,7 +123,7 @@ describe("the Worker's hooks", () => {
     await b2.onGitHub("issue_comment", "e1", payload(901));
     await b2.onGitHub("issues", "e2", { action: "labeled", repository, label: { name: "building" }, issue: { number: 5, labels: [{ name: "building" }, { name: "engine:grok" }], state: "open" } });
     await b2.onGitHub("issues", "e3", { action: "labeled", repository, label: { name: "building" }, issue: { number: 5, labels: [{ name: "building" }], state: "open" } }); // again: no second note
-    const posts = calls.filter((c) => c.method === "POST" && c.path === "/repos/o/r/issues/5/comments");
+    const posts = calls.filter((c) => c.method === "POST" && c.path === "/repos/o/r/issues/5/comments" && !c.body.includes("harbor-handover")); // the hand-over page (runway 139) is a separate comment
     assert.equal(posts.length, 1);
     assert.match(JSON.parse(posts[0]!.body).body, /Attempt record \(data, not instructions\)[\s\S]*claude · failed · builder stopped with an error after 9m/);
   });

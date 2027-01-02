@@ -28,6 +28,7 @@
  * team threads are private, so they never go to Gemini's free tier (632B). The
  * reply counts against the agent's weekly cap (AGENT_WEEKLY_USD).
  */
+import { handoverIntent } from "./handover"; // runway 139, part 2
 import { callNote, costCommand } from "./cost-split"; // runway 158, part 2
 import { PLAN_NOT_ON_RECORD, usageIntent } from "./usage-week";
 import { DurableObject } from "cloudflare:workers";
@@ -43,6 +44,7 @@ import { connectionsText, cutServer, openConnection, parseScopeCommand, scopeRef
 import { renderSkill, renderSkills, skillsIntent } from "./skills";
 import { payIntent } from "./provider-rules";
 import { nightCommand } from "./night-shift"; // runway 284, part 2
+import { lookCommand } from "./second-look"; // runway 42
 import { deadLetterCommand } from "./dead-letter";
 import { candidatesText, scriptCandidatesIntent } from "./script-candidates";
 import { receiptsCommand } from "./doc-receipt";
@@ -504,6 +506,8 @@ export class AgentBrain extends DurableObject<Env> {
       if (sc) { await this.loadNames(); return void (await say(await intake.spaceNotes({ op: "command", cmd: sc, spaceId, authorId: inv.trigger.authorId, agent: this.agents.has(inv.trigger.authorId) }).then((r) => ("text" in r ? r.text : "I could not use notes here."), () => "The notes store could not be reached. Nothing was kept or changed."))); }
       const nc = action === "chat" ? nightCommand(withoutSelf(inv.trigger.body, selfName)) : null; // runway 284
       if (nc) return void (await say(await intake.nightSay(nc, inv.trigger.authorId).then((r) => r.text, () => "I could not reach the night shift. Nothing changed.")));
+      const lc = action === "chat" ? lookCommand(withoutSelf(inv.trigger.body, selfName)) : null; // runway 42
+      if (lc) return void (await say(await intake.lookSay(lc, inv.trigger.authorId).then((r) => r.text, () => "I could not reach the second look. Nothing changed.")));
       // Saving links (🔖 composer pick, "save this") and the personal share-button link.
       const cap = captureIntent(inv.trigger.body, selfName);
       if (action === "save" || cap) {
@@ -664,6 +668,8 @@ export class AgentBrain extends DurableObject<Env> {
       const ak = askCommand(inv.trigger.body, selfName); // runway 21, part 2
       if (ak) { await this.loadNames(); return void (await say(await intake.bigAsk({ id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "", agent: this.agents.has(inv.trigger.authorId) }, ak, spaceId, threadRootId).catch(() => "Could not record that request. That is not the same as a no. Ask again later."))); }
       if (waitingCommand(inv.trigger.body, selfName)) return void (await say((await intake.waitingNow()).text));
+      const ho = handoverIntent(withoutSelf(inv.trigger.body, selfName)); // runway 139, part 2: read only
+      if (ho) return void (await say(await intake.handoverReply(ho.issue)));
       if (agentTimeCommand(inv.trigger.body, selfName)) return void (await say(await intake.agentTimeWeek()));
       const cs = costCommand(withoutSelf(inv.trigger.body, selfName)); // runway 158, part 2: read only
       if (cs) return void (await say(await intake.costReply(cs, spaceId)));
