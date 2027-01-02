@@ -418,13 +418,7 @@ export async function onGreen(io: CrossIO, g: Green): Promise<Result> {
 const mention = (m: TrainMember) => `[@${plainWords(m.displayName, 60) || "agent"}](#member:${String(m.id).replace(/[^\w-]/g, "")})`;
 
 /** What the order file stores beside goal, files and proof (runway 154): the points, the branch and the size of the change. */
-interface StoredOrder extends Order { points?: CriterionPoint[] | null; ref?: string; lines?: number; claim?: string }
-
-/** What the builder says it did, for the checker: always marked as a claim, never as proof. Nothing said is null (not on record). */
-export function asClaim(summary: unknown, builder: Engine | null, headRef?: string | null): string | null {
-  const t = plainWords(hideBuilder(typeof summary === "string" ? summary : "", builder, headRef), 400);
-  return t ? `The builder's own words, a claim and not proof. Check each part yourself: ${t}` : null;
-}
+interface StoredOrder extends Order { points?: CriterionPoint[] | null; ref?: string; lines?: number }
 
 /** One point per line (or per ";") of the issue's Proof part. No Proof part: null, which is "not on record", never an empty list. */
 export function pointsFrom(proof: unknown): CriterionPoint[] | null {
@@ -466,8 +460,7 @@ export function blindAsk(order: StoredOrder, files: ChangeFile[], builder: Engin
   const note = !Array.isArray(order.points) ? "The issue has no Proof part, so there are no points to check. Say so, and report only what you find wrong." : "";
   const generated = files.filter((f) => chapterOf(f.filename) === "made").map((f) => hide(f.filename));
   return [
-    order.claim ? "Left out on purpose: the builder's name, its score and the time. Its own words are given once, below, as a claim." : "Left out on purpose: the builder's name, its message, its score and the time.",
-    ...(order.claim ? [hide(order.claim)] : []),
+    "Left out on purpose: the builder's name, its message, its score and the time.",
     ...(pack.omitted.length ? [`Also not given: ${pack.omitted.join(", ")}.`] : []),
     ...(note ? [note] : []),
     pack.prompt,
