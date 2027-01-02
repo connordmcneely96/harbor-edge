@@ -318,3 +318,38 @@ describe("phone keys on the server (311)", () => {
     assert.equal(b.take("u1", "k", t0 + PHONE_KEEP_MS + 1).state, "new");
   });
 });
+
+// Review: every message, idea and vote now goes through this one door, so the whole way is tested with the real key table.
+import { DatabaseSync } from "node:sqlite";
+import worker from "../src/worker.ts";
+import { trackerId } from "../src/sprints.ts";
+function door() {
+  const db = new DatabaseSync(":memory:"), kv = new Map<string, unknown>([["poll:p1", { itemId: "item1" }]]), sent: { path: string; body: any }[] = [], w = { sent, answer: 200, kv, db, brain: null as any, send: null as any };
+  const ctx = { blockConcurrencyWhile: (fn: () => unknown) => fn(), storage: { sql: { exec: (q: string, ...a: unknown[]) => { const st = db.prepare(q); if (/^\s*SELECT/i.test(q)) return { toArray: () => st.all(...(a as never[])) }; st.run(...(a as never[])); return { toArray: () => [] }; } }, get: async (k: string) => kv.get(k), put: async (k: string, v: unknown) => void kv.set(k, v), list: async ({ prefix }: { prefix: string }) => new Map([...kv].filter(([k]) => k.startsWith(prefix))), getAlarm: async () => 1, setAlarm: async () => {} } };
+  w.brain = new IntakeBrain(ctx as never, { AGENT_KEY: "k", AGENT_ORG: "lld-team", APEX_DOMAIN: "s.e.com", BUILD_REPOS: "o/r", INTAKE_GH_REPO: "o/r" } as never);
+  db.prepare("INSERT INTO items (id, title, status) VALUES ('item1','T','posted')").run();
+  const env = { APEX_DOMAIN: "s.e.com", AGENT_ORG: "lld-team", WEB_DOMAIN: "app.e.com", INTAKE: { idFromName: () => "x", get: () => w.brain }, HARBOR: { testFetch: async (r: Request) => {
+    const path = new URL(r.url).pathname; if (path === "/v1/me") return Response.json({ member: { id: "u1", displayName: "C", kind: "human" } });
+    if (w.answer !== 200) return new Response("no", { status: w.answer }); sent.push({ path, body: await r.json() }); return Response.json({ message: { id: `m${sent.length}` } });
+  } } };
+  w.send = async (body: unknown) => { const r = await worker.fetch!(new Request("https://lld-team.s.e.com/api/v1/phone/send", { method: "POST", headers: { "content-type": "application/json", origin: "https://app.e.com", cookie: "s=1" }, body: JSON.stringify(body) }) as never, env as never, { waitUntil() {} } as never); return { status: r.status, ...(await r.json() as object) } as any; };
+  return w;
+}
+describe("the door for what the phone sends (311, review)", () => {
+  const vote = (key: string, over = {}) => ({ key, kind: "vote", thread: "sp1/p1", card: `${trackerId("item1")}:1`, cardVersion: "card:p1", ...over });
+  test("a long message goes out whole, once, into its thread", async () => {
+    const d = door(), text = "ü".repeat(50_000), one = await d.send({ key: "a", kind: "message", thread: "sp1/r1", text });
+    assert.equal(one.outcome, "sent"); assert.equal(one.messageId, "m1"); const again = await d.send({ key: "a", kind: "message", thread: "sp1/r1", text }); assert.equal(again.repeated, true); assert.equal(again.messageId, "m1");
+    assert.equal(d.sent.length, 1); assert.equal(d.sent[0]!.path, "/v1/spaces/sp1/messages"); assert.deepEqual(d.sent[0]!.body, { threadRoot: "r1", body: text, actingMode: "direct" });
+  });
+  test("a vote is cast; new buttons mean the card changed; a decided card says so", async () => {
+    const d = door(); assert.equal((await d.send(vote("v1"))).outcome, "sent"); assert.equal(d.sent[0]!.path, "/v1/spaces/sp1/messages/p1/poll/votes"); assert.equal(d.sent[0]!.body.answerId, 1);
+    d.kv.set("poll:p2", { itemId: "item1" }); assert.equal((await d.send(vote("v2"))).outcome, "card changed");
+    d.db.prepare("UPDATE items SET status = 'building'").run(); const r = await d.send(vote("v3")); assert.equal(r.outcome, "refused"); assert.match(r.reason, /not waiting any more/); assert.equal(d.sent.length, 1);
+  });
+  test("Rowboat asleep: nothing is lost and the same key goes later; a lost vote is sent again, a lost message is not", async () => {
+    const d = door(); d.answer = 503; assert.equal((await d.send({ key: "a", kind: "idea", thread: "sp2", text: "x" })).outcome, "no answer"); d.answer = 200; assert.equal((await d.send({ key: "a", kind: "idea", thread: "sp2", text: "x" })).outcome, "sent");
+    const old = Date.now() - PHONE_PENDING_MS - 1; for (const k of ["lv", "lm"]) d.brain.phoneTake("u1", k, old);
+    assert.equal((await d.send(vote("lv"))).outcome, "sent"); const m = await d.send({ key: "lm", kind: "message", thread: "sp1", text: "x" }); assert.equal(m.outcome, "refused"); assert.match(m.reason, /Could not tell/);
+  });
+});

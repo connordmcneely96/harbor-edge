@@ -336,7 +336,7 @@ export function createWaiting({ api, apex, storage = globalThis.localStorage, no
   async function post(item) {
     if (send) return send(item);
     const body = { key: item.key, kind: item.kind, thread: item.thread, ...(item.kind === "vote" ? { card: item.card, cardVersion: item.cardVersion } : { text: item.text }) };
-    let r; try { r = await rowboatFetch({ api, apex }, SEND_PATH, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: globalThis.AbortSignal?.timeout ? AbortSignal.timeout(TIMEOUT_MS) : undefined }, { f }); } catch { return { outcome: "no answer" }; }
+    let r; try { r = await rowboatFetch({ api, apex }, SEND_PATH, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), keepalive: JSON.stringify(body).length < 16_000, signal: globalThis.AbortSignal?.timeout ? AbortSignal.timeout(TIMEOUT_MS) : undefined }, { f }); } catch { return { outcome: "no answer" }; }
     if (!r) return { outcome: "no answer" }; // signed out: nothing was sent
     const j = await r.json().catch(() => null);
     if (j && (j.outcome === "sent" || j.outcome === "card changed")) return j;
@@ -419,7 +419,8 @@ export function createWaiting({ api, apex, storage = globalThis.localStorage, no
 export async function sendOnce(waiting, item) {
   const key = item.key ?? newKey(), made = waiting.add({ ...item, key });
   if (!made.ok) return { state: "error", error: made.error };
-  await waiting.flush();
+  // "busy": another send (here or in another window) holds the lock. It is not "no signal", so wait for it a moment.
+  for (let i = 0; (await waiting.flush()) === "busy" && i < 40; i++) await new Promise((r) => setTimeout(r, 250));
   const l = waiting.list();
   if (!l.ok) return { state: "error", error: l.error };
   const it = l.list.find((x) => x.key === key), got = waiting.result(key);
@@ -443,7 +444,7 @@ export function createWaitingScreen({ waiting, sheet, line, look = () => {}, iph
     const box = el("li", `wait-row ${it.state}`), head = el("p", "wait-head"), acts = el("div", "wait-acts");
     head.append(el("b", "", kindWord(it)), el("span", "hint", ` ${nowWords(it)}`));
     if (editing === it.key) {
-      const area = el("textarea"), say = el("p", "hint"); area.rows = 4; area.maxLength = 8000; area.value = it.text ?? ""; area.setAttribute("aria-label", "Your words"); say.setAttribute("role", "status");
+      const area = el("textarea"), say = el("p", "hint"); area.rows = 4; area.maxLength = 60_000; area.value = it.text ?? ""; area.setAttribute("aria-label", "Your words"); say.setAttribute("role", "status");
       const ok = el("button", "btn-signal", "Save"), no = el("button", "btn-ghost", "Cancel"); ok.type = no.type = "button";
       ok.addEventListener("click", () => { const r = waiting.edit(it.key, { text: area.value }); if (!r.ok) { say.textContent = r.error; return; } editing = null; draw(); });
       no.addEventListener("click", () => { editing = null; draw(); });
@@ -474,7 +475,11 @@ export function createWaitingScreen({ waiting, sheet, line, look = () => {}, iph
 /** Sign-out with things waiting: say how many and ask. `then` runs when the person is free to sign out. */
 export function askBeforeSignOut({ waiting, sheet, signOut }) {
   const n = waiting.count();
-  if (n === 0) return signOut();
+  if (n === 0) { // one stray tap at the foot of the page must not sign a person out
+    const ask = el("div", "wait"), yes = el("button", "btn-signal", "Sign out"), no = el("button", "btn-ghost", "Stay signed in"); yes.type = no.type = "button";
+    yes.addEventListener("click", () => { sheet.close(); signOut(); }); no.addEventListener("click", () => sheet.close());
+    ask.append(el("p", "", "Sign out of Harbor on this phone?"), yes, no); return sheet.open("Sign out", ask, { fit: true });
+  }
   const box = el("div", "wait"), say = el("p", "", n === null ? "Could not read what is waiting to send on this phone." : `${n} ${n === 1 ? "item is" : "items are"} waiting to send.`), hint = el("p", "hint", "Send them first, or delete them. They are never left for the next person.");
   const go = el("button", "btn-signal", "Send first"), del = el("button", "btn-ghost", "Delete and sign out"), stay = el("button", "btn-ghost", "Stay signed in"), status = el("p", "hint"); status.setAttribute("role", "status");
   go.type = del.type = stay.type = "button";

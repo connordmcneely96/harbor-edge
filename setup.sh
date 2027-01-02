@@ -1065,11 +1065,11 @@ const ID = /^[^\s/?#%\\]{1,120}$/u;
  * People only. Merge, deploy, spending, sign-in and settings are not here and never will be.
  */
 async function phoneRoute(request: Request, env: Env, url: URL): Promise<Response> {
-  const p = await personPost(request, env, url, 20_000);
+  const p = await personPost(request, env, url, 200_000);
   if (p instanceof Response) return p;
   const b = p.body ?? {};
   const made = phonePut([], { key: b.key as string, kind: b.kind as "idea", thread: b.thread as string, text: b.text as string, card: b.card as string, cardVersion: b.cardVersion as string }, Date.now());
-  if (!made.ok || (b.key as string).length > 200 || ((b.text as string | undefined)?.length ?? 0) > 8000) return p.say(400, { error: made.ok ? "That is too long to send." : made.error });
+  if (!made.ok || (b.key as string).length > 200 || ((b.text as string | undefined)?.length ?? 0) > 60_000) return p.say(400, { error: made.ok ? "That is too long to send." : made.error });
   const item = made.item, who = p.member.id!;
   const [space, second] = item.thread.split("/"), extra = item.thread.split("/").length;
   if (!ID.test(space!) || extra > 2 || (second !== undefined && !ID.test(second))) return p.say(400, { error: "That thread can not be read." });
@@ -1077,7 +1077,7 @@ async function phoneRoute(request: Request, env: Env, url: URL): Promise<Respons
   if (item.kind === "vote" && (!vote || !second)) return p.say(400, { error: "That vote can not be read." });
   if (item.kind === "idea" && second) return p.say(400, { error: "An idea goes to a space, not a thread." });
 
-  const took = await (async () => intakeOf(env).phoneTake(who, item.key))().catch(() => null);
+  const took = await (async () => intakeOf(env).phoneTake(who, item.key, Date.now(), item.kind === "vote"))().catch(() => null);
   if (!took) return p.say(503, { outcome: "no answer", error: "Harbor could not look the key up. Nothing was sent." });
   if (took.state === "done") return p.say(200, { ...took.answer, repeated: true });
   if (took.state === "busy") return p.say(409, { outcome: "no answer", error: "It is being sent from another window." });
@@ -1089,6 +1089,7 @@ async function phoneRoute(request: Request, env: Env, url: URL): Promise<Respons
   if (vote) {
     const now = await (async () => intakeOf(env).phoneVersion(vote[1]!))().catch(() => undefined);
     if (now === undefined) { await (async () => intakeOf(env).phoneRelease(who, item.key))().catch(() => {}); return p.say(503, { outcome: "no answer", error: "Harbor could not read the card." }); }
+    if (now === null) return keep({ outcome: "refused", reason: "This card is not waiting any more. It may be decided already." });
     if (now !== String(item.cardVersion)) return keep({ outcome: "card changed", reason: "This card changed. Look again." });
   }
   const path = vote ? `/v1/spaces/${encodeURIComponent(space!)}/messages/${encodeURIComponent(second!)}/poll/votes` : `/v1/spaces/${encodeURIComponent(space!)}/messages`;
@@ -14877,7 +14878,7 @@ export class IntakeBrain extends DurableObject<Env> {
    * minute is a lost answer and is never sent again on a guess: it comes back refused, and the person decides. Keys live 30 days.
    * No await inside: two calls at once are taken one after the other.
    */
-  phoneTake(memberId: string, key: string, now: number = Date.now()): { state: "new" } | { state: "busy" } | { state: "done"; answer: PhoneAnswer } {
+  phoneTake(memberId: string, key: string, now: number = Date.now(), twiceIsOnce = false): { state: "new" } | { state: "busy" } | { state: "done"; answer: PhoneAnswer } {
     this.ctx.storage.sql.exec("DELETE FROM phone_keys WHERE at < ?", now - PHONE_KEEP_MS);
     const row = this.ctx.storage.sql.exec("SELECT state, answer, at FROM phone_keys WHERE member = ? AND key = ?", memberId, key).toArray()[0];
     if (!row) {
@@ -14886,6 +14887,10 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     if (row.state === "done") return { state: "done", answer: JSON.parse(String(row.answer)) as PhoneAnswer };
     if (now - Number(row.at) < PHONE_PENDING_MS) return { state: "busy" };
+    if (twiceIsOnce) { // the same vote by the same person counts once in Rowboat however often it arrives: a lost answer is simply sent again
+      this.ctx.storage.sql.exec("UPDATE phone_keys SET at = ? WHERE member = ? AND key = ?", now, memberId, key);
+      return { state: "new" };
+    }
     const lost: PhoneAnswer = { outcome: "refused", reason: "Could not tell if this was sent. Look in the thread, then write it again if it is not there." };
     this.phoneDone(memberId, key, lost);
     return { state: "done", answer: lost };

@@ -3813,7 +3813,7 @@ export class IntakeBrain extends DurableObject<Env> {
    * minute is a lost answer and is never sent again on a guess: it comes back refused, and the person decides. Keys live 30 days.
    * No await inside: two calls at once are taken one after the other.
    */
-  phoneTake(memberId: string, key: string, now: number = Date.now()): { state: "new" } | { state: "busy" } | { state: "done"; answer: PhoneAnswer } {
+  phoneTake(memberId: string, key: string, now: number = Date.now(), twiceIsOnce = false): { state: "new" } | { state: "busy" } | { state: "done"; answer: PhoneAnswer } {
     this.ctx.storage.sql.exec("DELETE FROM phone_keys WHERE at < ?", now - PHONE_KEEP_MS);
     const row = this.ctx.storage.sql.exec("SELECT state, answer, at FROM phone_keys WHERE member = ? AND key = ?", memberId, key).toArray()[0];
     if (!row) {
@@ -3822,6 +3822,10 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     if (row.state === "done") return { state: "done", answer: JSON.parse(String(row.answer)) as PhoneAnswer };
     if (now - Number(row.at) < PHONE_PENDING_MS) return { state: "busy" };
+    if (twiceIsOnce) { // the same vote by the same person counts once in Rowboat however often it arrives: a lost answer is simply sent again
+      this.ctx.storage.sql.exec("UPDATE phone_keys SET at = ? WHERE member = ? AND key = ?", now, memberId, key);
+      return { state: "new" };
+    }
     const lost: PhoneAnswer = { outcome: "refused", reason: "Could not tell if this was sent. Look in the thread, then write it again if it is not there." };
     this.phoneDone(memberId, key, lost);
     return { state: "done", answer: lost };

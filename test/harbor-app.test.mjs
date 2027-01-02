@@ -1314,6 +1314,11 @@ describe("waiting.js (311)", () => {
     const r = await wait.sendOnce(w, { kind: "vote", thread: "sp1/p1", card: "H-ABCDEF:1", cardVersion: "card:p1" }); assert.equal(r.state, "refused"); assert.equal(r.changed, true); assert.equal(w.has(w.list().list.find((x) => x.kind === "vote")?.key ?? "none"), false);
     assert.equal((await wait.sendOnce(make(fakeServer()).w, { kind: "merge", thread: "t" })).state, "error");
   });
+  test("another send holding the lock is not 'no signal': two quick votes are both sent (review)", async () => {
+    const srv = fakeServer(), slow = srv.fetch; srv.fetch = async (...x) => { await new Promise((r) => setTimeout(r, 120)); return slow(...x); };
+    const { w } = make(srv, new Map(), { locks: lockSet(), f: (...x) => srv.fetch(...x) }), v = (c) => wait.sendOnce(w, { kind: "vote", thread: "sp1/p1", card: `${c}:1`, cardVersion: "card:p1" });
+    assert.deepEqual((await Promise.all([v("H-AAAAAA"), v("H-BBBBBB")])).map((r) => r.state), ["sent", "sent"]); assert.equal(srv.posted.length, 2);
+  });
   test("the screens use the outbox, say so on iPhone, and never put words in as markup", () => {
     const src = (f) => readFileSync(new URL(`../harbor-app/${f}`, import.meta.url), "utf8");
     for (const f of ["compose.js", "chat.js", "deck.js"]) assert.match(src(f), /sendOnce/, f);
