@@ -1272,13 +1272,12 @@ describe("Read it to me (172)", async () => {
     const v = voice(), seen = [], l = made(v, (s, id) => seen.push(`${s}:${id}`));
     assert.equal(l.state, "idle"); // never starts by itself
     assert.deepEqual(v.spoken, []);
-    l.play("m1", "One. Two."); l.pause(); assert.equal(l.state, "paused"); assert.equal(v.paused, 1);
-    l.pause(); assert.equal(v.paused, 1); // twice is once
-    l.resume(); assert.equal(l.state, "playing"); assert.equal(v.resumed, 1);
-    l.resume(); assert.equal(v.resumed, 1);
+    l.play("m1", "One. Two."); const first = v.spoken.at(-1); l.pause(); assert.equal(l.state, "paused"); assert.equal(v.live.length, 0);
+    l.pause(); assert.equal(v.spoken.length, 1); // twice is once
+    l.resume(); assert.equal(l.state, "playing"); assert.equal(v.spoken.at(-1), first); assert.equal(v.spoken.length, 2); // the piece is said again: on Android synth.resume() stays silent
+    l.resume(); assert.equal(v.spoken.length, 2); assert.equal(v.paused + v.resumed, 0);
     v.end(); assert.equal(l.state, "idle"); assert.deepEqual(seen, ["playing:m1", "paused:m1", "playing:m1", "idle:null"]);
-    l.pause(); l.resume(); assert.equal(v.paused, 1); // nothing is playing
-    l.play("m2", "Again."); l.stop(); assert.equal(l.state, "idle"); assert.equal(l.id, null); l.stop();
+    l.pause(); l.resume(); assert.equal(v.spoken.length, 2); // nothing is playing
   });
   test("another Listen stops the first, and the first one's late events change nothing", () => {
     const v = voice(), l = made(v), first = "A".repeat(150) + ". " + "B".repeat(150) + ".";

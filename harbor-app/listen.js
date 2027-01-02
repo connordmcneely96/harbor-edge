@@ -60,8 +60,9 @@ export function createListener({ synth, Utterance, rules, onChange = () => {} })
       list = p; at = 0; const mine = ++token; set("playing", who); next(mine);
       return true;
     },
-    pause() { if (state !== "playing") return; try { synth.pause(); } catch { /* keep going */ } set("paused", id); },
-    resume() { if (state !== "paused") return; try { synth.resume(); } catch { /* keep going */ } set("playing", id); },
+    // Not synth.pause(): on Android it ends the voice and resume() stays silent. So the piece is dropped and said again from its start.
+    pause() { if (state !== "playing") return; token++; at = Math.max(0, at - 1); try { synth.cancel(); } catch { /* nothing to cancel */ } set("paused", id); },
+    resume() { if (state !== "paused") return; const mine = ++token; set("playing", id); next(mine); },
     stop() {
       token++; list = []; at = 0;
       try { synth?.cancel?.(); } catch { /* nothing to cancel */ }
@@ -76,7 +77,7 @@ export function createListener({ synth, Utterance, rules, onChange = () => {} })
  * The listener is made once, when the rules have loaded. `synth` and `Utterance` default to the phone's own.
  */
 export function createPlayer({ sheet, el, synth = typeof speechSynthesis !== "undefined" ? speechSynthesis : null, Utterance = typeof SpeechSynthesisUtterance !== "undefined" ? SpeechSynthesisUtterance : null, load = loadRules }) {
-  let ls = null, rulesP = null, paint = () => {};
+  let ls = null, rulesP = null, open = false, paint = () => {};
   const get = () => (rulesP ??= load().then((rules) => (ls = createListener({ synth, Utterance, rules, onChange: (s, id) => paint(s, id) }))));
   return {
     /** The listener, or null when this phone has no voice (the caller then shows no button). */
@@ -92,10 +93,10 @@ export function createPlayer({ sheet, el, synth = typeof speechSynthesis !== "un
       paint = (s) => { pause.textContent = s === "paused" ? "Resume" : "Pause"; status.textContent = s === "paused" ? "Paused." : s === "idle" ? "Done." : "Reading it to you."; pause.disabled = s === "idle"; };
       pause.addEventListener("click", () => (l.state === "paused" ? l.resume() : l.pause()));
       stop.addEventListener("click", () => { l.stop(); sheet.close(); });
-      sheet.open(title, box, { fit: true, closed: () => l.stop() }); // before play: a sheet that was already open is replaced, not closed
+      sheet.open(title, box, { fit: true, closed: () => { open = false; l.stop(); } }); open = true; // before play: a sheet that was already open is replaced, not closed
       return l.play(who, text);
     },
     /** Leaving the screen. */
-    stop() { ls?.stop(); if (sheet.isOpen) sheet.close(); },
+    stop() { ls?.stop(); if (open && sheet.isOpen) sheet.close(); }, // only its own sheet: another one may be open for another reason
   };
 }
