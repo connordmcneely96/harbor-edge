@@ -9,7 +9,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { SCREENS } from "./look.mjs";
+import { SCREENS, prepare, tapAll } from "./look.mjs";
 
 export const EXIT_OK = 0;
 export const EXIT_FAULT = 1;
@@ -142,7 +142,7 @@ async function makeBrowserRunner(repo, outDir) {
 
   const seen = (screen) => screen.see.split(",").map((x) => `${x.trim()}:visible`).join(", ");
   /** A clean start: a new browser profile with made-up data. `state.signedOut` makes every address refuse from then on. */
-  const start = async () => {
+  const start = async (screen) => {
     const state = { signedOut: false, words: new Set(), calls: 0 };
     const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true, serviceWorkers: "block" });
     const collect = (v) => {
@@ -161,6 +161,7 @@ async function makeBrowserRunner(repo, outDir) {
       return r.fulfill({ status: body ? 200 : 404, headers: cors, json: body ?? {} });
     });
     const page = await ctx.newPage();
+    await prepare(page, screen);
     return { ctx, page, state };
   };
   const settle = async (page, ms = 400) => { await page.waitForLoadState("networkidle").catch(() => {}); await page.waitForTimeout(ms); };
@@ -174,7 +175,7 @@ async function makeBrowserRunner(repo, outDir) {
   const runner = async (screen, attempt) => {
     if (!browser.isConnected()) throw new Error("the browser stopped");
     const from = screen.go === "#/bridge" ? "#/builds" : "#/bridge"; // somewhere to go Back to
-    const opened = [`Open ${from}`, `Go to ${screen.go}`, ...(screen.tap ? [`Tap ${screen.tap}`] : [])];
+    const opened = [`Open ${from}`, `Go to ${screen.go}`, ...(screen.tap ? [`Tap ${[].concat(screen.tap).join(", then ")}`] : [])];
     const results = [];
     const say = async (page, check, ok, expected, actual, steps = opened) => {
       let picture = null;
@@ -194,7 +195,7 @@ async function makeBrowserRunner(repo, outDir) {
 
     // 1. Blank, sideways, the screen's own button, and Back, in one visit.
     {
-      const { ctx, page, state } = await start();
+      const { ctx, page, state } = await start(screen);
       try {
         await reach(page);
         const before = (await bodyText(page)).length;
@@ -202,7 +203,7 @@ async function makeBrowserRunner(repo, outDir) {
         await say(page, "not-blank", shown, screen.tap ? "the screen has content" : `${screen.see} is on the screen`, before < 20 ? "the screen was blank" : shown ? "content rendered" : `${screen.see} never showed`, opened.slice(0, 2));
         let works = true;
         if (screen.tap && shown) {
-          works = await page.locator(`${screen.tap}:visible`).first().click({ timeout: 6000 })
+          works = await tapAll(page, screen)
             .then(() => page.locator(seen(screen)).first().waitFor({ timeout: 8000 })).then(() => true, () => false);
           if (!works) await say(page, "button-works", false, `${screen.see} opens`, `the tap on ${screen.tap} opened nothing`);
         }
@@ -219,7 +220,7 @@ async function makeBrowserRunner(repo, outDir) {
         }
       } finally { await ctx.close().catch(() => {}); }
       // 2. Signed out: what this screen showed a member must be gone after the sign-in ends.
-      const out = await start();
+      const out = await start(screen);
       try {
         await reach(out.page);
         const member = await bodyText(out.page);
@@ -236,7 +237,7 @@ async function makeBrowserRunner(repo, outDir) {
 
     // 3. Every other button on the screen, one clean page each: something must happen.
     if (!results.some((r) => !r.ok && (r.check === "not-blank" || r.check === "button-works"))) {
-      const { ctx, page, state } = await start();
+      const { ctx, page, state } = await start(screen);
       let dead = null;
       try {
         let popups = 0;
@@ -246,7 +247,7 @@ async function makeBrowserRunner(repo, outDir) {
         const show = async () => {
           await page.goto("about:blank");
           await reach(page);
-          if (screen.tap) await page.locator(`${screen.tap}:visible`).first().click({ timeout: 6000 });
+          if (screen.tap) await tapAll(page, screen);
           await page.waitForTimeout(400);
         };
         await show();
