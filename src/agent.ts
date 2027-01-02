@@ -649,7 +649,7 @@ export class AgentBrain extends DurableObject<Env> {
           : rc.kind === "explain" ? await intake.explain(rc.id, inv.conversation?.spaceId ?? null, true)
           : rc.kind === "replay" ? await intake.replayById(rc.id, inv.conversation?.spaceId ?? null)
           : rc.kind === "miss" || rc.kind === "misses" ? await intake.missCommand(rc.kind, rc.kind === "miss" ? rc.text : "", spaceId, threadRootId)
-          : rc.kind === "decisions" ? renderDecisions(await intake.decisions(spaceId))
+          : rc.kind === "decisions" ? `${renderDecisions(await intake.decisions(spaceId))}\n\n${await intake.shadowText()}`
           : rc.kind === "trace" ? await intake.trace(rc.id)
           : rc.kind === "connect" ? (this.mayResume(inv.trigger.authorId, who) ? await intake.sprintsConnectLink(who) : `Only ${this.env.HARBOR_ADMINS} can connect Nexus Sprints.`)
           : rc.kind === "reassign" ? (this.mayResume(inv.trigger.authorId, who) ? await intake.reassignAutopilotClaim(rc.taskId, rc.engine, who) : `Only ${this.env.HARBOR_ADMINS} can reassign claims.`)

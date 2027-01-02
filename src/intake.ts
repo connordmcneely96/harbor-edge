@@ -94,7 +94,7 @@ import { engineMember, handoffBlock, mentionToken, trainEngine, trainKey, trainP
 import { DurableObject } from "cloudflare:workers";
 import { getContainer } from "@cloudflare/containers";
 import type { Env } from "./worker";
-import { decideRoute } from "./router";
+import { SHADOW_DAILY_MAX, decideRoute, shadowAsk, newFormReport, type ShadowRow } from "./router";
 import { cheaperWatchLine, noteWatch } from "./budget-watch";
 import { BudgetError, ROUTER_VERSION, assertDataRule, dataRulesLine, extractJson, geminiPublic, route, weeklyCaps, workersAI, type Agent } from "./models";
 import { alertChannels, alertsLine, notify, telegramChats, telegramDiagnose, type Alert } from "./notify";
@@ -112,7 +112,7 @@ import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract,
 import { craftRoute, scrapeRoute } from "./craft-anything";
 import { keepApproved, lessonsText, noteFirstDraft } from "./draft-pairs";
 import * as autoLabel from "./auto-label";
-import { buildTask, isTaskRecord, type TaskOrigin, type TaskRecord } from "./task-shape";
+import { TASK_KINDS, buildTask, isTaskRecord, type TaskOrigin, type TaskRecord } from "./task-shape";
 import { proposalMessage, proposalOf, proposalUnread } from "./proposal";
 import { DEPLOYS, SPRINT_LIST_PATH, SPRINT_LIST_TTL, approvedLine, buildsByRunway, confirmedLine, liveUpTo, mergesByWeek, parseSprintList, progressOf, pullsByRunway, settle, stateNow, stillWaiting, whyNotApprovable, type DoneRule, type LiveUpTo, type SprintApproval, type SprintBuild, type SprintList, type SprintProgress, type SprintSource, type SprintState } from "./sprint-list";
 import { grokTemplatesRoute } from "./grok-bot-templates";
@@ -707,6 +707,7 @@ export class IntakeBrain extends DurableObject<Env> {
       this.ctx.storage.sql.exec(`INSERT OR IGNORE INTO pulls SELECT ?, pr, item_id, url, state, checks, head, updated_at FROM prs`, this.repo());
       this.ctx.storage.sql.exec(`UPDATE items SET issue_repo = ? WHERE issue IS NOT NULL AND issue_repo IS NULL`, this.repo());
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS spend (week TEXT, agent TEXT, usd REAL, calls INTEGER, PRIMARY KEY (week, agent))`);
+      this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS shadow_route (id TEXT PRIMARY KEY, day TEXT NOT NULL, at INTEGER NOT NULL, question TEXT NOT NULL, order_shown TEXT NOT NULL, old_kind TEXT, status TEXT NOT NULL, new_kind TEXT, new_sure INTEGER NOT NULL DEFAULT 0, top REAL, truth TEXT)`); // runway 163: no titles, ever
       // 640B: Claude's hub invocations and the build issue each became (src/hub.ts).
       ensureOutbox(this.ctx.storage.sql); // 39: every write on GitHub, once and on record
       ensureInbox(this.ctx.storage.sql); // T08: one inbox (src/inbox.ts)
@@ -1027,7 +1028,8 @@ export class IntakeBrain extends DurableObject<Env> {
       const send = (r: Request) => { if (tok) r.headers.set("authorization", `Bearer ${tok}`); return base(r); };
       return orbitRoute(request, { ORBIT_MCP_URL: mcpUrl }, send);
     }
-    if (url.pathname === "/_intake/route") return Response.json(await this.routeKind(url.searchParams.get("title") ?? "", url.searchParams.get("kind") ?? "", url.searchParams.get("private") === "1"));
+    if (url.pathname === "/_intake/route") { const { d, shadowId } = await this.routeKindShadowed(url.searchParams.get("title") ?? "", url.searchParams.get("kind") ?? "", url.searchParams.get("private") === "1"); return Response.json(shadowId ? { ...d, shadowId } : d); }
+    if (url.pathname === "/_intake/route-correct") return Response.json(this.shadowCorrect(url.searchParams.get("id") ?? "", url.searchParams.get("kind") ?? "")); // runway 163: a person's fix is the truth for both
     return new Response("Not found", { status: 404 });
   }
 
@@ -7212,17 +7214,65 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
 
   /** Runway 209: who routes a kind the table does not know. One call, inside the spend cap and the breaker; a failure is "a person decides". */
   async routeKind(title: string, kind: string, isPrivate: boolean) {
+    return (await this.routeKindShadowed(title, kind, isPrivate)).d;
+  }
+
+  private async routeKindShadowed(title: string, kind: string, isPrivate: boolean) {
     const r = route("lld.answer", this.env, isPrivate ? "team" : "public");
-    return decideRoute({ kind, title }, {
-      dataClass: isPrivate ? "team" : "public", noTraining: r.provider === "workers-ai",
-      ask: async (prompt) => {
-        await this.spendCheck(r.agent);
-        const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You return strict JSON. /no_think" }, { role: "user", content: prompt }], 200));
-        this.spendRecord(r.agent, out.usd);
-        this.watchModel(r, prompt, out.usd, isPrivate);
-        return out.text;
-      },
-    });
+    const ask = async (prompt: string) => {
+      await this.spendCheck(r.agent);
+      const out = await guarded(this, modelName(r.model), () => workersAI(this.env, r, [{ role: "system", content: "You return strict JSON. /no_think" }, { role: "user", content: prompt }], 200));
+      this.spendRecord(r.agent, out.usd);
+      this.watchModel(r, prompt, out.usd, isPrivate);
+      return out.text;
+    };
+    const noTraining = r.provider === "workers-ai";
+    const d = await decideRoute({ kind, title }, { dataClass: isPrivate ? "team" : "public", noTraining, ask });
+    let shadowId: string | null = null;
+    try { shadowId = this.shadowRoute(title, d.kind ?? ((TASK_KINDS as readonly string[]).includes(kind) && d.route.to === "engine" ? kind : null), isPrivate && !noTraining, ask); } catch { /* the real answer is already decided */ }
+    return { d, shadowId };
+  }
+
+  /**
+   * Runway 163: the new small-decision form, asked beside the old way. Its answer is only written down. It never throws and is never awaited
+   * by the caller, so a fault or a slow answer cannot change or delay the real one. At most SHADOW_DAILY_MAX a day; SHADOW_DECISIONS=off stops it.
+   * The row is reserved in one synchronous step, so two events at once cannot pass the limit. No title is kept.
+   */
+  shadowRoute(title: string, oldKind: string | null, refused: boolean, ask: (prompt: string) => Promise<string>, now = Date.now()): string | null {
+    if (refused || !title.trim() || String((this.env as { SHADOW_DECISIONS?: string }).SHADOW_DECISIONS ?? "").trim().toLowerCase() === "off") return null;
+    const sql = this.ctx.storage.sql;
+    const day = new Date(now).toISOString().slice(0, 10);
+    const used = Number(sql.exec("SELECT COUNT(*) AS n FROM shadow_route WHERE day = ?", day).toArray()[0]?.n);
+    if (!Number.isFinite(used) || used >= SHADOW_DAILY_MAX) return null; // a count that can't be read is not "room left": no call
+    const id = crypto.randomUUID();
+    sql.exec("INSERT INTO shadow_route (id, day, at, question, order_shown, old_kind, status) VALUES (?, ?, ?, ?, '', ?, 'asked')", id, day, now, "route-kind", oldKind);
+    void (async () => {
+      try {
+        const a = await shadowAsk({ title }, { ask, rand: Math.random });
+        sql.exec("UPDATE shadow_route SET order_shown = ?, status = ?, new_kind = ?, new_sure = ?, top = ? WHERE id = ?", a.order.join(","), a.status, a.option, a.sure ? 1 : 0, a.top, id);
+      } catch { /* left as asked: counted, and shown as no usable answer */ }
+    })();
+    return id;
+  }
+
+  /** A person's correction is the truth for both ways. "Not on record" is not "kept". */
+  shadowCorrect(id: string, kind: string): { ok: boolean; note: string } {
+    if (!TASK_KINDS.includes(kind as never)) return { ok: false, note: "not a kind of work" };
+    const sql = this.ctx.storage.sql;
+    if (!sql.exec("SELECT id FROM shadow_route WHERE id = ?", id).toArray().length) return { ok: false, note: "not on record" };
+    sql.exec("UPDATE shadow_route SET truth = ? WHERE id = ?", kind, id);
+    return { ok: true, note: "kept" };
+  }
+
+  /** The new-form report for `@LLD Agent decisions`. Could not read is said as such, never as 0. */
+  shadowText(): string {
+    try {
+      const rows = this.ctx.storage.sql.exec("SELECT old_kind, status, new_kind, new_sure, truth FROM shadow_route").toArray().map((t): ShadowRow => ({
+        oldKind: t.old_kind === null ? null : String(t.old_kind), status: String(t.status) as ShadowRow["status"],
+        newKind: t.new_kind === null ? null : String(t.new_kind), newSure: Number(t.new_sure) === 1, truth: t.truth === null ? null : String(t.truth),
+      }));
+      return newFormReport(rows);
+    } catch { return "🧪 New decision form (shadow): could not read the record."; }
   }
   /** Cost per passed build for the Bridge (202). Null = could not read the log; [] = nothing found. Never throws. */
   private costs(): ReturnType<typeof costsOf> | null {
