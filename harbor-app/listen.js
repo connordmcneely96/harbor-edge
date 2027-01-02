@@ -93,7 +93,7 @@ export function createPlayer({ sheet, el, synth = typeof speechSynthesis !== "un
       paint = (s) => { pause.textContent = s === "paused" ? "Resume" : "Pause"; status.textContent = s === "paused" ? "Paused." : s === "idle" ? "Done." : "Reading it to you."; pause.disabled = s === "idle"; };
       pause.addEventListener("click", () => (l.state === "paused" ? l.resume() : l.pause()));
       stop.addEventListener("click", () => { l.stop(); sheet.close(); });
-      sheet.open(title, box, { fit: true, closed: () => { open = false; l.stop(); } }); open = true; // before play: a sheet that was already open is replaced, not closed
+      sheet.open(title, box, { closed: () => { open = false; l.stop(); } }); open = true; // before play: a sheet that was already open is replaced, not closed
       return l.play(who, text);
     },
     /** Leaving the screen. */

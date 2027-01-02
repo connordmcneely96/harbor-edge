@@ -478,7 +478,7 @@ export function askBeforeSignOut({ waiting, sheet, signOut }) {
   if (n === 0) { // one stray tap at the foot of the page must not sign a person out
     const ask = el("div", "wait"), yes = el("button", "btn-signal", "Sign out"), no = el("button", "btn-ghost", "Stay signed in"); yes.type = no.type = "button";
     yes.addEventListener("click", () => { sheet.close(); signOut(); }); no.addEventListener("click", () => sheet.close());
-    ask.append(el("p", "", "Sign out of Harbor on this phone?"), yes, no); return sheet.open("Sign out", ask, { fit: true });
+    const acts = el("div", "wait-acts"); acts.append(yes, no); ask.append(el("p", "", "Sign out of Harbor on this phone?"), acts); return sheet.open("Sign out", ask);
   }
   const box = el("div", "wait"), say = el("p", "", n === null ? "Could not read what is waiting to send on this phone." : `${n} ${n === 1 ? "item is" : "items are"} waiting to send.`), hint = el("p", "hint", "Send them first, or delete them. They are never left for the next person.");
   const go = el("button", "btn-signal", "Send first"), del = el("button", "btn-ghost", "Delete and sign out"), stay = el("button", "btn-ghost", "Stay signed in"), status = el("p", "hint"); status.setAttribute("role", "status");
@@ -492,8 +492,8 @@ export function askBeforeSignOut({ waiting, sheet, signOut }) {
   });
   del.addEventListener("click", () => { if (waiting.clear()) { sheet.close(); signOut(); } else status.textContent = "Could not delete them. Nothing was changed."; });
   stay.addEventListener("click", () => sheet.close());
-  box.append(say, hint, go, del, stay, status);
-  sheet.open("Sign out", box, { fit: true });
+  const acts = el("div", "wait-acts"); acts.append(go, del, stay); box.append(say, hint, acts, status);
+  sheet.open("Sign out", box);
 }
 
 /** A copy of where things go, kept so a send can be written with no signal: the inbox, the team, and the agents by name. */
