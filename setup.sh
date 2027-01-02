@@ -39080,6 +39080,8 @@ cat > src/order-check.ts <<'HARBOR_EOF'
 // this checks four steps of it. Pure code, no model. It refuses, waits or tells. It never merges, deploys or blocks a pull request.
 // Three different answers are kept apart everywhere: "could not read" (GitHub), "not on record" (null), "nothing found" ([]).
 
+import { faultKey } from "./handover";
+
 export interface Entry { path: string; isNew: boolean }
 export interface Parsed {
   goal: string | null;
@@ -39157,12 +39159,12 @@ export function strayFiles(listed: Entry[] | null, changed: unknown): string[] |
 }
 
 export interface Try { agent: string; at: number; outcome: string; why: string }
-const fault = (why: string) => why.toLowerCase().replace(/\d+/g, "#").replace(/\s+/g, " ").trim();
+const fault = (why: string) => faultKey(why); // one rule for "the same fault", the hand-over page's: two rules would stop an order for a reason the page doesn't show
 const UNCOMPARABLE = /^(?:details kept in its own thread|no reason written|)$/;
 /** The two newest failed tries that failed the same way, or null. A private task's reason is not kept, so it is never "the same". */
 export function sameFault(tries: Try[]): [Try, Try] | null {
   const failed = tries.filter((t) => t.outcome === "failed" && !UNCOMPARABLE.test(t.why.trim().toLowerCase())).sort((a, b) => b.at - a.at);
-  for (let i = 0; i < failed.length; i++) for (let j = i + 1; j < failed.length; j++) if (fault(failed[i]!.why) === fault(failed[j]!.why)) return [failed[i]!, failed[j]!];
+  for (let i = 0; i < failed.length; i++) for (let j = i + 1; j < failed.length; j++) if (fault(failed[i]!.why) !== null && fault(failed[i]!.why) === fault(failed[j]!.why)) return [failed[i]!, failed[j]!];
   return null;
 }
 
