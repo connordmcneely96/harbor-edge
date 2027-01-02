@@ -16,3 +16,7 @@ Any coding AI that runs on its own cloud computer can build for Harbor. No lapto
 ## The free builders that need no browser
 
 An order with only new files can go to a free model on GitHub's own computers: add one label. `open:auto` shares a batch between the models that have passed a review. A model on trial has its own label. The list is in `scripts/open-builder.mjs`.
+
+## Picking one in Harbor (runway 320)
+
+The Agents tab has a **Builders** part: every builder, what it costs, whether it is proven or on trial, and how many orders it built and merged here ("not on record" when nobody counted, "could not read" when GitHub didn't answer). `src/builders.ts` is the one list; the free ones must match `scripts/open-builder.mjs` (a test checks). A tap on a free builder gives it an order with its `open:` label, added by Harbor's own key. A tap on a browser builder shows the message above with the order numbers filled in, a Copy button and a link to its page; Harbor sends nothing, and the order is marked as given so nobody else is offered it ("Take it back" frees it). The counts come from one line in a pull request, `Free builder: open:<name>`: add it when you open a free builder's work. In a thread: `@LLD Agent builders`, `@LLD Agent give #123 to mimo`, `@LLD Agent take back #123`. People only; an agent is refused.

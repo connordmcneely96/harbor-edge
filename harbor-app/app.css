@@ -606,3 +606,10 @@ html[data-way="forward"]{--from:28px;--to:-28px}html[data-way="back"]{--from:-28
 .wait-head{margin:0 0 6px}.wait-text{margin:0 0 10px;white-space:pre-wrap}
 .wait-acts{display:flex;flex-wrap:wrap;gap:8px}.wait-acts button{min-height:44px}.wait-row textarea{width:100%;box-sizing:border-box;font:inherit;font-size:1rem}
 .foot-link{background:none;border:0;padding:12px 8px;font:inherit;color:inherit;text-decoration:underline;cursor:pointer;min-height:44px}
+
+/* Builders (runway 320): a tick row in the order picker keeps a 44px target and wraps long titles */
+.pick-row{display:flex;gap:8px;align-items:flex-start;min-height:44px;padding:8px 0;overflow-wrap:anywhere}.pick-list{list-style:none;margin:0;padding:0}.pick-row{padding:0;align-items:center;cursor:pointer}.pick-row span{padding:10px 0;min-width:0}
+.pick-row input{appearance:none;width:44px;height:44px;flex:none;margin:0 0 0 -8px;display:grid;place-items:center;background:none;border:0}
+.pick-row input::before{content:"";width:22px;height:22px;border:2px solid currentColor;border-radius:6px;display:grid;place-items:center;font-weight:700;font-size:1rem;line-height:1;box-sizing:border-box;text-align:center}
+.pick-row input:checked::before{content:"✓"}.pick-row input:disabled{opacity:.5}.pick-sum{min-height:44px;display:flex;align-items:center}
+.builder-sheet textarea{width:100%;box-sizing:border-box;margin:8px 0;font:inherit;overflow-wrap:anywhere}

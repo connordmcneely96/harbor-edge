@@ -847,6 +847,26 @@ async function agentsRoute(request: Request, env: Env, url: URL): Promise<Respon
     const data = await (async (): Promise<Record<string, unknown>> => intakeOf(env).agentsLive())().catch(() => null);
     return data ? g.say(200, data) : g.say(502, { error: "Harbor can't see the agents right now." });
   }
+  if (url.pathname === `${AGENTS_PATH}/builders`) { // runway 320: the list of builders (GET), and give / take back an order (POST). People only.
+    if (request.method !== "POST") {
+      const g = await personGet(request, env, url);
+      if (g instanceof Response) return g;
+      const view = await (async (): Promise<Record<string, unknown>> => intakeOf(env).buildersView())().catch(() => null);
+      return view ? g.say(200, view) : g.say(502, { error: "Harbor could not read the builders. That is not the same as none." });
+    }
+    const b = await personPost(request, env, url);
+    if (b instanceof Response) return b;
+    const nums = Array.isArray(b.body?.numbers) ? (b.body!.numbers as unknown[]).filter((n): n is number => typeof n === "number") : [];
+    if (b.body?.action === "take-back" && nums.length) {
+      const r = await (async () => intakeOf(env).takeBackOrders(nums))().catch(() => null);
+      return r ? b.say(r.status, { ok: r.ok, text: r.text }) : b.say(502, { error: "Harbor could not finish that. Look again before you retry." });
+    }
+    if (b.body?.action === "give" && typeof b.body.builder === "string" && nums.length === (b.body.numbers as unknown[]).length) {
+      const r = await (async () => intakeOf(env).giveOrders(nums, b.body!.builder as string, b.member.displayName ?? ""))().catch(() => null);
+      return r ? b.say(r.status, { ok: r.ok, text: r.text, message: r.message, results: r.results }) : b.say(502, { error: "Harbor could not finish that. Look again before you retry." });
+    }
+    return b.say(400, { error: "send {action: give|take-back, builder, numbers: [..]}" });
+  }
   const p = await personPost(request, env, url);
   if (p instanceof Response) return p;
   const { say, member, body } = p, repo = body?.repo;

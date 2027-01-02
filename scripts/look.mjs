@@ -28,6 +28,10 @@ export const SCREENS = [
   { id: "Spaces", go: "#/spaces", see: "#spaces .rows li, #spaces .rows a", files: ["spaces.js"] },
   { id: "Activity", go: "#/activity", see: "#activity .rows li", files: ["spaces.js"] },
   { id: "Agents", go: "#/agents", see: "#agents-crew li", files: ["agents.js"] },
+  // Runway 320: the Builders part, and the sheet for a free builder and for a browser builder.
+  { id: "Builders", go: "#/agents", see: "#agents-builders li", files: ["builders.js"] },
+  { id: "Give an order to a free builder", go: "#/agents", tap: "#agents-builders li button:has-text(MiMo)", see: "dialog[open] .pick-row", files: ["builders.js"] },
+  { id: "Give an order to a browser builder", go: "#/agents", tap: "#agents-builders li button:has-text(Mistral)", see: "dialog[open] .pick-row", files: ["builders.js"] },
   { id: "Tool catalog", go: "#/catalog", see: "#catalog-list > *", files: ["catalog.js"] },
   { id: "AI models", go: "#/catalog", tap: "#catalog-tabs [data-show=models]", see: "#catalog-list .catalog-source", files: ["catalog.js", "ai-models.json"] },
   { id: "Chat", go: "#/chat/sp1/r1", see: ".msgs", files: ["chat.js", "rich.js", "chips.js", "offline.js", "talk.js"] },
