@@ -46,7 +46,7 @@ describe("what leaves Harbor", () => {
   test("a long recent answer stays whole, an old one is shortened, and a patch is only named", () => {
     const long = `start ${"z".repeat(9_000)} end`;
     assert.match(room([msg(1, long)]), /z end/);
-    const later = Array.from({ length: 12 }, (_, i) => msg(i + 2, "ok"));
+    const later = Array.from({ length: 12 }, (_, i) => msg(i + 2, `${i} ${"k".repeat(1_900)}`)); // short ones no longer use up a place
     assert.doesNotMatch(room([msg(1, long), ...later]), /z end/);
     const out = room([msg(1, `ready\n\n\`\`\`\`diff\n+a\n\`\`\`\n+b\n\`\`\`\`\nthanks`)]);
     assert.match(out, /ready[\s\S]*\[patch, \d+ characters\][\s\S]*thanks/);
@@ -165,4 +165,13 @@ describe("the room at work", () => {
     const cron = /ROOM_CRON = "([^"]+)"/.exec(readFileSync("src/worker.ts", "utf8"))![1]!;
     assert.ok(readFileSync("wrangler.toml", "utf8").split("\n").some((l) => l.startsWith("crons") && l.includes(`"${cron}"`)));
   });
+});
+
+test("a flood of short notes never pushes out or cuts a long answer, and nothing repeated is lost in silence", () => {
+  const long = (i: number) => msg(i, `answer ${i} ` + "w".repeat(6000)), notes = Array.from({ length: 60 }, (_, i) => msg(100 + i, "📝 Hand-off brief: it has no done when."));
+  const out = room([long(1), long(2), long(3), ...notes, ...Array.from({ length: 14 }, (_, i) => msg(200 + i, `short ${i}`))]);
+  assert.equal(out.split("📝 Hand-off brief").length - 1, 1); assert.match(out, /said 60 times, shown once/);
+  for (const i of [1, 2, 3]) assert.match(out, new RegExp(`answer ${i} w{6000}`));
+  assert.doesNotMatch(out, /older messages are left out|more characters/);
+  assert.match(room(Array.from({ length: 30 }, (_, i) => long(i))), /_\d+ older messages are left out\._/);
 });

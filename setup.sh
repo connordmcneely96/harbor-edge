@@ -6138,7 +6138,7 @@ cat > src/room.ts <<'HARBOR_EOF'
 export const ROOM_TITLE = "Harbor room: Claude's view of #team (written by Harbor)";
 /** GitHub takes 65,536 characters in an issue body. */
 export const ROOM_MAX = 58_000;
-/** The newest messages are kept whole up to this; older ones are shortened, so one long answer can be read and the room still goes back days. */
+/** The newest long messages are kept whole up to this (short ones don't use up a place); older ones are shortened, so one long answer can be read and the room still goes back days. */
 const MESSAGE_MAX = 1_800, RECENT = 12, RECENT_MAX = 14_000;
 
 export interface RoomMessage { id: string; threadRoot?: string; author?: { memberId?: string }; body: string; postedAt: string; offset: number; deletedAt?: string }
@@ -6194,16 +6194,24 @@ export function renderRoom(o: { messages: RoomMessage[]; members: RoomMember[]; 
   ].join("\n");
   const blocks: string[] = [];
   let size = head.length;
-  let left = 0;
-  const live = o.messages.filter((m) => !m.deletedAt && m.body).sort((a, b) => b.offset - a.offset);
+  let left = 0, seen = 0, long = 0;
+  const all = o.messages.filter((m) => !m.deletedAt && m.body).sort((a, b) => b.offset - a.offset);
+  // The same words from the same author again and again are one message with a count, so a repeat never pushes out an answer.
+  const same = new Map<string, number>(), id = (m: RoomMessage) => `${m.author?.memberId ?? ""}\n${m.body}`;
+  for (const m of all) same.set(id(m), (same.get(id(m)) ?? 0) + 1);
+  const shown = new Set<string>();
+  const live = all.filter((m) => (shown.has(id(m)) ? false : !!shown.add(id(m))));
   for (const m of live) {
     // Mask first: a cut could split a key into a shape the masks don't know. A patch is only named: it is on GitHub.
     const text = scrub(m.body).replace(/^(`{3,})diff\n[\s\S]*?^\1\s*$/gm, (p) => `[patch, ${p.length} characters]`);
-    const max = blocks.length < RECENT ? RECENT_MAX : MESSAGE_MAX;
+    const max = text.length <= MESSAGE_MAX || long < RECENT ? RECENT_MAX : MESSAGE_MAX;
+    if (text.length > MESSAGE_MAX) long++;
+    const times = same.get(id(m))!;
     const cut = text.length > max ? `${text.slice(0, max)}\n… (${text.length - max} more characters in Harbor)` : text;
-    const block = `\n**${scrub(name.get(m.author?.memberId ?? "") ?? "someone")}** · ${m.postedAt.slice(0, 16).replace("T", " ")}Z · ${m.threadRoot ? "reply in" : "thread"} \`${m.threadRoot ?? m.id}\`\n${quote(cut)}\n`;
-    if (size + block.length > ROOM_MAX) { left = live.length - blocks.length; break; }
+    const block = `\n**${scrub(name.get(m.author?.memberId ?? "") ?? "someone")}** · ${m.postedAt.slice(0, 16).replace("T", " ")}Z · ${m.threadRoot ? "reply in" : "thread"} \`${m.threadRoot ?? m.id}\`${times > 1 ? ` · said ${times} times, shown once` : ""}\n${quote(cut)}\n`;
+    if (size + block.length > ROOM_MAX) { left = all.length - seen; break; }
     blocks.push(block);
+    seen += times;
     size += block.length;
   }
   return `${head}\n${left ? `\n_${left} older messages are left out._\n` : ""}${blocks.reverse().join("")}`;
@@ -9841,6 +9849,8 @@ export const COULD_NOT_READ = "could not read";
 export const NOTHING_FOUND = "nothing found";
 /** Hand-offs between agents, since a person last spoke, at which a person is asked. */
 export const HANDOFF_ASK_AT = 4;
+/** Only a hand-off this fresh gets a note. Harbor reads old threads again after a restart; on 1 Jan 2027 that put the same note on 60 of them. */
+export const FRESH_MS = 30 * 60_000;
 export const ASK_PREFIX = "🤝 Agents keep passing this on.";
 export const MISSING_PREFIX = "📝 Hand-off brief:";
 export const PERMISSION_NOTE = "_This brief is text. It gives no permission: it approves, merges and deploys nothing._";
@@ -9941,6 +9951,8 @@ export interface BriefMsg {
   body?: string;
   /** Shown name of the author, if known. */
   name?: string;
+  /** When it was posted, in ms. */
+  at?: number;
 }
 
 export interface Hop { id: string; from: string; to: string; fromName: string; toName: string }
@@ -9990,8 +10002,11 @@ export interface ThreadNotes {
  * restart in the middle does not say it twice.
  * `stopped`: the loop guard has stopped this thread. Then nothing more is said.
  */
-export function threadNotes(msgs: readonly BriefMsg[], stopped: boolean, names: ReadonlyMap<string, string> | Record<string, string> = {}): ThreadNotes {
+export function threadNotes(msgs: readonly BriefMsg[], stopped: boolean, names: ReadonlyMap<string, string> | Record<string, string> = {}, now?: number): ThreadNotes {
   const list = Array.isArray(msgs) ? msgs : [];
+  // With a time given, a hand-off that is old, or whose time can't be read, gets no note.
+  const fresh = (m: BriefMsg) => now === undefined || (typeof m.at === "number" && now - m.at < FRESH_MS);
+  const handsOn = (m: BriefMsg) => m?.role === "agent" && !!m.authorId && (Array.isArray(m.mentions) ? m.mentions : []).some((x: unknown) => !!x && x !== m.authorId);
   const hops = handoffsSincePerson(list, names);
   const out: ThreadNotes = { count: hops.length, hops, ask: null, missing: null };
   if (stopped) return out;
@@ -9999,7 +10014,7 @@ export function threadNotes(msgs: readonly BriefMsg[], stopped: boolean, names: 
   let lastPerson = -1;
   list.forEach((m, i) => { if (m && (m.role === "person" || m.role === "unknown")) lastPerson = i; });
   const said = (from: number, prefix: string) => list.slice(from).some((m) => m && m.role === "harbor" && typeof m.body === "string" && m.body.startsWith(prefix));
-  if (hops.length >= HANDOFF_ASK_AT && !said(lastPerson + 1, ASK_PREFIX)) out.ask = askLine(hops);
+  if (hops.length >= HANDOFF_ASK_AT && list.slice(lastPerson + 1).some((m) => handsOn(m) && fresh(m)) && !said(lastPerson + 1, ASK_PREFIX)) out.ask = askLine(hops);
   if (!said(0, MISSING_PREFIX)) {
     const seen = new Set<string>();
     // Only since a person last wrote: an old hand-off a person has answered is never brought up again.
@@ -10007,6 +10022,7 @@ export function threadNotes(msgs: readonly BriefMsg[], stopped: boolean, names: 
       if (!m || m.role !== "agent" || !m.authorId || seen.has(m.id)) continue;
       seen.add(m.id);
       if (!(Array.isArray(m.mentions) ? m.mentions : []).some((x: unknown) => !!x && x !== m.authorId)) continue;
+      if (!fresh(m)) continue;
       if (typeof m.body !== "string") continue; // unread is not "missing"
       if (extractPatch(m.body)) continue; // finished work coming back, not a task going out
       const r = readBrief(m.body);
@@ -16152,7 +16168,7 @@ export class IntakeBrain extends DurableObject<Env> {
     // Runway 155: the brief. Counted from the thread itself (no second counter); silent once the loop guard has stopped it.
     // Without its own member id Harbor can't tell its earlier line from an agent's and would say it again: then it says nothing.
     // A word to Harbor itself ("@LLD Agent status") is not a hand-off.
-    if (roles?.me) await this.briefNotes(spaceId, rootId, msgs.map((m): BriefMsg => ({ id: m.id, authorId: m.author?.memberId ?? null, role: roleOf(m), mentions: agentsIn(m).filter((id) => id !== roles.me), body: typeof m.body === "string" ? m.body : undefined })), !!t.stopped, (roles as { names?: Map<string, string> } | null)?.names).catch((err) => console.error(JSON.stringify({ msg: "brief note failed", error: String(err).slice(0, 120) })));
+    if (roles?.me) await this.briefNotes(spaceId, rootId, msgs.map((m): BriefMsg => ({ id: m.id, authorId: m.author?.memberId ?? null, role: roleOf(m), mentions: agentsIn(m).filter((id) => id !== roles.me), body: typeof m.body === "string" ? m.body : undefined, at: Date.parse(m.postedAt ?? "") || undefined })), !!t.stopped, (roles as { names?: Map<string, string> } | null)?.names).catch((err) => console.error(JSON.stringify({ msg: "brief note failed", error: String(err).slice(0, 120) })));
     // A stopped thread holds every invocation its stopped message made, and any later agent hand-off.
     if (t.stopped) for (const i of here) {
       const at = i.trigger?.messageId ? order.get(i.trigger.messageId) : undefined;
@@ -16165,7 +16181,7 @@ export class IntakeBrain extends DurableObject<Env> {
 
   /** Runway 155: say once that a hand-off lacked "done when" or "do not", and ask a person at the fourth hand-off. Blocks nothing. */
   private async briefNotes(spaceId: string, rootId: string, msgs: BriefMsg[], stopped: boolean, names?: Map<string, string>): Promise<void> {
-    const n = threadNotes(msgs, stopped, names ?? {});
+    const n = threadNotes(msgs, stopped, names ?? {}, Date.now());
     for (const body of [n.missing, n.ask]) {
       if (body) await this.harbor("POST", "/v1/spaces/" + encodeURIComponent(spaceId) + "/messages", { threadRoot: rootId, body, actingMode: "direct" });
     }
