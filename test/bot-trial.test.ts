@@ -1,4 +1,5 @@
 // One new bot at a time (runway 175, part 2).
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
@@ -107,4 +108,11 @@ test("a store that can't be read says so, not 'none'", () => {
   const bad: BotSql = { exec: () => { throw new Error("down"); } };
   assert.match(botTrial(bad, { kind: "list" }, P, W, T0), /Could not read.*not the same as none/);
   assert.deepEqual(dueQuestions(bad, T0), []);
+});
+
+test("the agent hears the commands, and says who asked (review: nothing called this)", () => {
+  const src = readFileSync(new URL("../src/agent.ts", import.meta.url), "utf8");
+  assert.match(src, /botTrialCommand\(inv\.trigger\.body, selfName\)/); assert.match(src, /intake\.botTrials\(bt, \{ id: inv\.trigger\.authorId, name: [^}]*agent: this\.agents\.has/);
+  assert.equal(botTrialCommand("[@LLD Agent](#member:a1) try bot Foo, for triage", "LLD Agent")?.kind, "try"); assert.equal(botTrialCommand("@LLD Agent bot trials", "LLD Agent")?.kind, "list");
+  for (const t of ["@LLD Agent try the bot again", "@LLD Agent what is a bot verdict?", "@LLD Agent build it"]) assert.equal(botTrialCommand(t, "LLD Agent"), null, t);
 });

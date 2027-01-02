@@ -8018,6 +8018,7 @@ import { guarded, isBreakerOpen, mcpName, modelName } from "./breaker-use";
 import { parseSpaceCommand, type SpaceCmd } from "./space-context";
 import { nightCheckIntent } from "./night-audit";
 import { scoreIntent } from "./rubric";
+import { botTrialCommand } from "./bot-trial"; // runway 175, part 2
 
 const INSTANCE = "harbor-primary";
 const THREAD_WINDOW = 40;
@@ -8628,6 +8629,8 @@ export class AgentBrain extends DurableObject<Env> {
       if (catchUpCommand(inv.trigger.body, selfName)) { await this.loadNames(); return void (await say(await intake.catchMeUp({ id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "someone", agent: this.agents.has(inv.trigger.authorId) }, "team").catch(() => "Could not read. That is not the same as nothing changed."))); }
       const ak = askCommand(inv.trigger.body, selfName); // runway 21, part 2
       if (ak) { await this.loadNames(); return void (await say(await intake.bigAsk({ id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "", agent: this.agents.has(inv.trigger.authorId) }, ak, spaceId, threadRootId).catch(() => "Could not record that request. That is not the same as a no. Ask again later."))); }
+      const bt = botTrialCommand(inv.trigger.body, selfName); // runway 175, part 2: one new bot at a time
+      if (bt) { await this.loadNames(); return void (await say(await intake.botTrials(bt, { id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "", agent: this.agents.has(inv.trigger.authorId) }, spaceId, threadRootId).catch(() => "Could not read the bot trials. That is not the same as none on record."))); }
       if (waitingCommand(inv.trigger.body, selfName)) return void (await say((await intake.waitingNow()).text));
       if (agentTimeCommand(inv.trigger.body, selfName)) return void (await say(await intake.agentTimeWeek()));
       const cs = costCommand(withoutSelf(inv.trigger.body, selfName)); // runway 158, part 2: read only
@@ -19367,7 +19370,7 @@ function start(sql: BotSql, c: Extract<BotTrialCmd, { kind: "try" }>, who: BotTr
   } catch {
     const r = running(sql); // two starts at once: the other one got the place
     if (!r) throw new Error("not kept");
-    return `Not started: “${r.name}” was started a moment ago. One at a time. ${day(daysLeft(num(r.started_at), now))} left.`;
+    return `Not started: ${hidden(r, where) ? "a private one" : `“${r.name}”`} was started a moment ago. One at a time. ${day(daysLeft(num(r.started_at), now))} left.`;
   }
   return `Trial kept: “${c.name}”, asked by ${clean(who.name, 60) || "someone"}, ${new Date(now).toISOString().slice(0, 10)}.\nThe one job: “${c.job}”\nA good week: ${c.good ? `“${c.good}”` : "not said. Say it in the verdict."}\nSeven days, then one question here: keep, change or stop. ${NOT_START}`;
 }

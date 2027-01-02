@@ -116,7 +116,7 @@ function start(sql: BotSql, c: Extract<BotTrialCmd, { kind: "try" }>, who: BotTr
   } catch {
     const r = running(sql); // two starts at once: the other one got the place
     if (!r) throw new Error("not kept");
-    return `Not started: “${r.name}” was started a moment ago. One at a time. ${day(daysLeft(num(r.started_at), now))} left.`;
+    return `Not started: ${hidden(r, where) ? "a private one" : `“${r.name}”`} was started a moment ago. One at a time. ${day(daysLeft(num(r.started_at), now))} left.`;
   }
   return `Trial kept: “${c.name}”, asked by ${clean(who.name, 60) || "someone"}, ${new Date(now).toISOString().slice(0, 10)}.\nThe one job: “${c.job}”\nA good week: ${c.good ? `“${c.good}”` : "not said. Say it in the verdict."}\nSeven days, then one question here: keep, change or stop. ${NOT_START}`;
 }
