@@ -349,3 +349,22 @@ test("agent.ts reaches it with the line breaks kept, before a pasted 'build' or 
   assert.ok(at > 0 && at < src.indexOf("instructionIntent(inv.trigger.body") && at < src.indexOf("cardIntent(inv.trigger.body"));
   assert.doesNotMatch(src.slice(at, at + 160), /withoutSelf/); // it joins all lines into one
 });
+
+// ---- Runway 138, part 2: the four charters on record stay ready ----
+import { readFileSync } from "node:fs";
+import { JOBS } from "../src/agent-records.ts";
+
+for (const j of JOBS) {
+  test(`138: the ${j.title} charter passes checkCharter`, () => {
+    const text = readFileSync(new URL(`../${j.charter}`, import.meta.url), "utf8");
+    const r = checkCharter(text);
+    assert.deepEqual(r.findings, [], j.id);
+    assert.equal(r.ok, true);
+  });
+  test(`138: the ${j.title} charter fails when its "Never" lines are taken out`, () => {
+    const text = readFileSync(new URL(`../${j.charter}`, import.meta.url), "utf8");
+    const cut = text.replace(/^- Never .*$/gim, "");
+    assert.notEqual(cut, text);
+    assert.equal(checkCharter(cut).ok, false);
+  });
+}

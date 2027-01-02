@@ -126,3 +126,15 @@ assertRecords(SEATED_RECORDS);
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 /** Whole-word, case-insensitive: does a display name answer to one of the record's names? */
 export const answersTo = (r: AgentRecord, displayName: string): boolean => r.names.some((n) => new RegExp(`\\b${escape(n.trim())}\\b`, "i").test(displayName));
+
+/**
+ * The four jobs (runway 138, part 2). A job is not an agent: nobody is added, woken or seated. Each shows who does it today and
+ * its charter. `who: null` is "nobody yet", never a guess.
+ */
+export interface Job { id: string; title: string; charter: string; who: string | null }
+export const JOBS: Job[] = [
+  { id: "spec-writer", title: "Spec writer", charter: "docs/charters/spec-writer.md", who: "Harbor's own spec writer" },
+  { id: "bug-reproducer", title: "Bug reproducer", charter: "docs/charters/bug-reproducer.md", who: null },
+  { id: "pr-builder", title: "PR builder", charter: "docs/charters/pr-builder.md", who: "The engine on the order" },
+  { id: "pr-checker", title: "PR checker", charter: "docs/charters/pr-checker.md", who: "The cross-check: an engine that did not build it, or a person" },
+];

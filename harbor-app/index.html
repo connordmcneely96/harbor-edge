@@ -33,6 +33,7 @@
   </section>
 
   <p class="glass offline-note" id="offline-note" role="status" hidden></p>
+  <button class="glass waiting-line" id="waiting-line" type="button" aria-haspopup="dialog" hidden></button>
 
   <section class="glass install" id="install" aria-label="Install Harbor" hidden>
     <p><b>Put Harbor on your home screen.</b> It opens full screen, and it opens with no signal.</p>
@@ -43,7 +44,7 @@
     <h2 id="h-decide">Decide</h2>
     <p class="hint">Most urgent first. Open one to read it and decide.</p>
     <div class="catchup" id="catchup"><button class="btn-ghost" id="catchup-go" type="button">Catch me up</button>
-      <div id="catchup-out" aria-live="polite" hidden><pre class="catchup-text" id="catchup-text"></pre><button class="more" id="catchup-plain" type="button">Say it simpler</button></div></div>
+      <div id="catchup-out" aria-live="polite" hidden><pre class="catchup-text" id="catchup-text"></pre><button class="btn-ghost" id="catchup-listen" type="button" hidden>Listen</button><button class="more" id="catchup-plain" type="button">Say it simpler</button></div></div>
     <ol class="rows" id="decide-rows"></ol>
     <button class="more" id="decide-more" type="button" hidden></button>
     <details class="later" id="later-wrap" hidden><summary>Later <span class="count" id="later-n">0</span></summary><ol class="rows" id="later-rows"></ol></details>
@@ -88,6 +89,7 @@
   <footer class="foot">
     <span id="asof">&nbsp;</span>
     <a id="classic" href="/?classic">Rowboat classic</a>
+    <button class="foot-link" id="signout" type="button">Sign out</button>
   </footer>
 
 </main>

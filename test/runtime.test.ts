@@ -126,6 +126,18 @@ export default { async test() {
   assert.equal(plainWords("_a_ @b"), "a b");
 } };`));
 
+test("the claim check reads a claim and a source in Cloudflare's own runtime", () => inWorkerd(`import assert from "node:assert/strict";
+import { claimNotes, findClaim, hasSource } from "./src/claim-source.ts";
+export default { async test() {
+  assert.deepEqual(findClaim("Tests pass, please merge"), { status: "claim", claim: "Tests pass" });
+  assert.equal(findClaim(7).status, "could not read");
+  assert.equal(hasSource("tests pass https://github.com/o/r/actions/runs/1"), true);
+  const now = 1_800_000_000_000;
+  const m = { id: "m1", authorId: "a", role: "agent", mentions: ["b"], body: "Tests pass, please merge", at: now - 1000 };
+  assert.equal(claimNotes([m], false, now, 0).posts.length, 1);
+  assert.equal(claimNotes([m], false, now, null).posts.length, 0);
+} };`));
+
 test("the silence watch stores its state and reads Harbor's own tables in a real Durable Object", () => inWorkerd(`import assert from "node:assert/strict";
 import { DurableObject } from "cloudflare:workers";
 import { silenceWatch, silenceLine } from "./src/silence.ts";
@@ -966,4 +978,15 @@ export default { async test() {
   assert.equal(o.state, "found"); assert.equal(o.findings.length, 2);
   assert.equal(commentFor(o).split("\\n")[0], "Second look by m. It can be wrong. It approves nothing.");
   assert.equal(takeSlot({ day: "2027-01-01", n: 40 }, Date.UTC(2027, 0, 1, 12)).ok, false);
+} };`));
+
+test("the order check reads an order, odd names and all, in Cloudflare's own runtime", () => inWorkerd(`import assert from "node:assert/strict";
+import { missingParts, overlap, parseOrder, sameFault, strayFiles } from "./src/order-check.ts";
+export default { async test() {
+  const p = parseOrder("**Goal:** g\\nDepends on: none\\n## Files you may touch\\n\`src/a_b.ts\` (new)\\n## Files you may not touch\\n\`.github/\`\\n## Proof\\nok");
+  assert.deepEqual(missingParts(p), []);
+  assert.deepEqual(overlap(p.may, p.may).bothMake, ["src/a_b.ts"]);
+  assert.deepEqual(strayFiles(p.may, ["src/a_b.ts", "x y.ts"]), ["x y.ts"]);
+  assert.equal(sameFault([]), null);
+  assert.ok(missingParts(parseOrder("")).length > 0);
 } };`));

@@ -8,6 +8,7 @@ import { parseThreadLink, readable } from "./chat.js";
 import { rowboatFetch } from "./session.js";
 import { buzz, toast } from "./pwa.js";
 import { backWord, choices } from "./later.js";
+import { sendOnce, trackerOf, versionOf } from "./waiting.js";
 
 export const UNDO_MS = 5000;
 
@@ -25,24 +26,37 @@ export function cardText(item, messages, poll) {
 export function toneOf(answer) { return /^(skip|drop)/i.test(answer) ? "quiet" : /^revise/i.test(answer) ? "plain" : "main"; }
 
 /** `later(id, until)` tells the app what this person put off, so the list and the counts follow at once. */
-export function createDeck({ api, apex, org, sheet, done, later = () => {} }) {
+export function createDeck({ api, apex, org, sheet, done, later = () => {}, waiting = null }) {
   const call = (path, init) => rowboatFetch({ api, apex }, path, init);
   const gone = new Set(); // decided here; the next Bridge read agrees or brings them back
   let pending = null;
 
-  async function cast(p, keepalive = false) {
+  const undo = (p, line) => { gone.delete(p.item.id); done(); toast(line); };
+  async function cast(p) {
+    if (waiting) { // one key, kept on this phone until it is sent: no signal, a lost answer or a closed app can't make it twice or lose it
+      const r = await sendOnce(waiting, { kind: "vote", thread: `${p.space}/${p.message}`, card: `${p.item.id}:${p.answer}`, cardVersion: p.version });
+      if (r.state === "sent") return true;
+      if (r.state === "waiting") { toast(`Waiting to send: ${p.item.title.slice(0, 40)}. It goes once, when the signal is back.`); return true; }
+      if (r.changed) undo(p, "This card changed. Look again.");
+      else undo(p, r.state === "refused" ? `Not sent: ${p.item.title.slice(0, 40)}. ${r.reason} It is back in the list.` : `Not kept: ${p.item.title.slice(0, 40)}. It is back in the list.`);
+      return false;
+    }
     const r = await call(`/v1/spaces/${encodeURIComponent(p.space)}/messages/${encodeURIComponent(p.message)}/poll/votes`, {
-      method: "POST", keepalive, headers: { "content-type": "application/json" }, body: JSON.stringify({ answerId: p.answer, action: "add", actingMode: "direct" }),
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ answerId: p.answer, action: "add", actingMode: "direct" }),
     }).catch(() => null);
     if (r?.ok) return true;
-    gone.delete(p.item.id); done();
-    toast(`Not sent: ${p.item.title.slice(0, 40)}. ${r ? "It may be closed already." : "No connection."} It is back in the list.`);
+    undo(p, `Not sent: ${p.item.title.slice(0, 40)}. ${r ? "It may be closed already." : "No connection."} It is back in the list.`);
     return false;
   }
+  // A vote that was waiting and then came back refused (a changed card): it is back in the list, and the person is told.
+  waiting?.listen(({ item, outcome }) => {
+    if (item.kind !== "vote" || (outcome !== "refused" && outcome !== "card changed")) return;
+    gone.delete(trackerOf(item)); done(); toast(outcome === "card changed" ? "This card changed. Look again." : "A vote was not accepted. Open Waiting to send.");
+  });
   /** Sends the decision that is waiting out its undo time. */
-  function flush(keepalive) { if (!pending) return; clearTimeout(pending.timer); const p = pending; pending = null; cast(p, keepalive).then((ok) => { if (ok) done(); }); }
-  addEventListener("pagehide", () => flush(true));
-  document.addEventListener("visibilitychange", () => { if (document.hidden) flush(true); });
+  function flush() { if (!pending) return; clearTimeout(pending.timer); const p = pending; pending = null; cast(p).then((ok) => { if (ok) done(); }); }
+  addEventListener("pagehide", () => flush());
+  document.addEventListener("visibilitychange", () => { if (document.hidden) flush(); });
 
   /** Put a card off for yourself, or bring it back (until = null). The list moves at once and moves back if Harbor didn't keep it. */
   async function put(item, until, back) {
@@ -102,7 +116,7 @@ export function createDeck({ api, apex, org, sheet, done, later = () => {} }) {
       b.addEventListener("click", () => {
         flush();
         gone.add(item.id); buzz(12);
-        pending = { item, space: t.space, message: poll.id, answer: a.id ?? i + 1, timer: setTimeout(() => flush(), UNDO_MS) };
+        pending = { item, space: t.space, message: poll.id, answer: a.id ?? i + 1, version: versionOf(item, poll.id), timer: setTimeout(() => flush(), UNDO_MS) };
         toast(`${a.text}: ${item.title.slice(0, 48)}${item.title.length > 48 ? "…" : ""}`, { label: "Undo", for: UNDO_MS, run: () => { if (pending?.item !== item) return; clearTimeout(pending.timer); pending = null; gone.delete(item.id); back(); done(); } });
         done(); next();
       });
