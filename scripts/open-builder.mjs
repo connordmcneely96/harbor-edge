@@ -22,6 +22,21 @@ export const MODELS = Object.freeze({
   deepseek: "opencode/deepseek-v4.1-flash-free",
   hy4: "opencode/hy4-flash-free",
 });
+/**
+ * Free models on trial: each has its own label (open:mimo, open:pickle …), and open:auto never picks one. When one has built a real
+ * order here that passed review, it moves up to MODELS by a pull request. Some makers keep what they are sent and may train on it
+ * (OpenCode's page, read 1 Jan 2027). That is why they see this public repo and nothing else: no key, no private code, no threads.
+ */
+export const TRIAL = Object.freeze({
+  mimo: "opencode/mimo-v2.6-flash-free",
+  nemotron: "opencode/nemotron-3.5-super-vl-free",
+  lightning: "opencode/nemotron-3.5-lightning-free",
+  pickle: "opencode/big-pickle",
+  iceman: "opencode/iceman-free",
+  tidepool: "opencode/tidepool-alpha-free",
+  flint: "opencode/flint-v1.1-free",
+  muse: "opencode/muse-ember-1.1-free",
+});
 export const MAX_FILES = 8;
 export const MAX_FILE_BYTES = 200_000;
 const WRITERS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
@@ -59,6 +74,9 @@ export function filesOf(body) {
   return errors.length ? { ok: false, errors } : { ok: true, files: [...new Set(named.map((f) => f.path))] };
 }
 
+/** The same models, starting at a different one for each order, so a batch is spread and no free model takes it all. */
+export const inTurn = (list, n) => { const at = list.length ? Math.abs(Math.trunc(n)) % list.length : 0; return [...list.slice(at), ...list.slice(0, at)]; };
+
 /** May this issue be built, and by which models, in the order they are tried? `issue` is GitHub's own answer. */
 export function plan(issue) {
   if (!issue || typeof issue.number !== "number") return { ok: false, errors: ["the issue could not be read"] };
@@ -70,8 +88,9 @@ export function plan(issue) {
   const asked = labels.filter((l) => l.startsWith("open:")).map((l) => l.slice(5));
   let models = [];
   if (asked.length !== 1) errors.push("it needs exactly one open: label");
-  else if (asked[0] === "auto") models = Object.values(MODELS);
+  else if (asked[0] === "auto") models = inTurn(Object.values(MODELS), issue.number);
   else if (Object.hasOwn(MODELS, asked[0])) models = [MODELS[asked[0]]];
+  else if (Object.hasOwn(TRIAL, asked[0])) models = [TRIAL[asked[0]]];
   else errors.push(`open:${asked[0]} is not a model on the list`);
   if (!/\(runway [^)]*\)/i.test(issue.title ?? "")) errors.push("the title doesn't say which sprint it is for");
   const f = filesOf(issue.body); if (!f.ok) errors.push(...f.errors);
