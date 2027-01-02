@@ -72,6 +72,8 @@ import { ensureFloor, floorGate, floorNext, floorRelease, usageLines, usageText,
 import { bookFrom, callNote, costReport, recordCall, type CallNote, type CostAsk } from "./cost-split"; // runway 158, part 2
 import { PRICES as MODEL_PRICES } from "./models";
 import { addRecord as addHookRecord, hookLine, type HookRecord } from "./tool-hook";
+import { HANDOVER_MARK, buildHandover, COULD_NOT_READ, type Handover, type LinkState } from "./handover";
+import { checkFaults, checkPull, checkReady, retryHeld, type OrderIO } from "./order-check";
 import { agentOfPull, attemptsFor, closedIssues, creditAttempt, engineOfIssues, ensureAttempts, handoffRecord, privateTask, recordAttempt } from "./attempts";
 import { agentTime, agentTimeLine, agentTimeText } from "./usage-tips";
 import { declineProposal, monthlyNote, ruleStep, rulesReply, type AgentsRead } from "./rule-from-mistake";
@@ -4441,6 +4443,10 @@ export class IntakeBrain extends DurableObject<Env> {
       if (payload.action === "synchronize" && pr.head?.sha) await this.fixAnswered(repo, pr.number, pr.head.sha); // 304
       recordPullWebhook(this.ctx.storage.sql, repo, payload.action, pr);
       if (payload.action !== "closed") await this.guardPull(repo, pr);
+      if (String(payload.action) === "opened" && this.env.INTAKE_GH_TOKEN) { // runway 188: one line, blocks nothing. Only when it opens: a later push may join other branches to it on purpose
+        const no = Number((pr.body ?? "").match(PR_CLOSES)?.[1] ?? (pr.head?.ref ?? "").match(/issue-(\d+)/)?.[1] ?? 0);
+        if (no) await checkPull(this.orderIO(), repo, pr, no).catch(() => {});
+      }
       const known = this.ctx.storage.sql.exec("SELECT item_id FROM pulls WHERE repo = ? AND pr = ?", repo, pr.number).toArray()[0];
       const issueNo = Number((pr.body ?? "").match(PR_CLOSES)?.[1] ?? (pr.head?.ref ?? "").match(/issue-(\d+)/)?.[1] ?? 0);
       const item = known ? this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ?", known.item_id).toArray()[0] : issueNo ? byIssue(issueNo) : undefined;
@@ -4526,6 +4532,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const issue = payload.issue as { number: number; html_url: string; pull_request?: unknown; labels?: unknown };
       const item = issue.pull_request ? undefined : byIssue(issue.number);
       if (!issue.pull_request) this.commentFlags(repo, issue.number, payload.comment, payload.issue); // #251: record, person's note, builder stopped
+      if (!issue.pull_request && fromTeam(payload.comment)) { const bv = builderVerdict([payload.comment as BuilderComment]); if (bv && bv.state !== "ok") await this.postHandover(repo, issue.number).catch(() => {}); } // 139: a build stopped
       const v = item ? builderVerdict([payload.comment as BuilderComment]) : null;
       if (!item || !v) return "not a builder verdict";
       if (v.state === "failed" || v.state === "blocked") {
@@ -4541,11 +4548,13 @@ export class IntakeBrain extends DurableObject<Env> {
     }
 
     if (event === "issues" && payload.action === "labeled") {
+      if (["building", "needs-human", "parked"].includes(String(payload.label?.name ?? "").toLowerCase()) && payload.issue && !payload.issue.pull_request) await this.postHandover(repo, Number(payload.issue.number), true, String(payload.label?.name ?? "").toLowerCase() === "building").catch(() => {}); // 139: given on, or parked
       const card = needsHumanCard(payload); // T13 (src/stall.ts): the dispatcher's needs-human label, read not counted
       if (card) { // a redelivered webhook was dropped above, so each time it lands here is news
         await this.alert(needsHumanAlert(card)).catch(() => []);
         return "needs-human";
       }
+      if (String(payload.label?.name ?? "").toLowerCase() === "ready" && payload.issue && !payload.issue.pull_request && this.env.INTAKE_GH_TOKEN) await checkReady(this.orderIO(), repo, Number(payload.issue.number)).catch(() => {}); // runway 188: read the order before the train starts it
       await this.handoffNote(repo, payload).catch(() => {}); // #251: past tries, as a record
       return this.trainNote(repo, payload);
     }
@@ -4586,6 +4595,7 @@ export class IntakeBrain extends DurableObject<Env> {
     // Builds approved from a card are not train issues: this reads GitHub for them and tells the team once if one failed.
     await this.syncBuilds([], true).catch((err) => console.error(JSON.stringify({ msg: "build sync failed", error: String(err).slice(0, 200) })));
     await crossCheckSweep(this.crossIO()).catch(() => {}); // runway 66
+    await retryHeld(this.orderIO(), this.knowledgeRepo()).catch(() => []); // runway 188: orders held for a missing part, a clash or an unreadable GitHub
     await this.backupLate();
     await this.waitingNow(); // runway 134: a circle or a missing blocker rings even when nobody opens the screen
     const repo = this.knowledgeRepo(); // Harbor's own repo holds the dispatcher
@@ -4912,7 +4922,8 @@ export class IntakeBrain extends DurableObject<Env> {
         const m = [...String(p?.body ?? "").matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)/gi)].map((x) => Number(x[1]))[0] ?? Number(String(p?.head?.ref ?? "").match(/issue-(\d+)/)?.[1] ?? 0);
         if (!m || typeof p.number !== "number" || p.state === "open") continue;
         const merged = !!p.merged_at;
-        recordAttempt(sql, { key: `pr:${repo.toLowerCase()}#${p.number}`, repo, issue: m, agent: agentOfPull(p.head?.ref, labels.get(m)), at: Date.parse(String(merged ? p.merged_at : p.closed_at)), outcome: merged ? "worked" : "failed", why: merged ? `pull request ${p.number} merged` : `pull request ${p.number} closed without merging` });
+        const added = recordAttempt(sql, { key: `pr:${repo.toLowerCase()}#${p.number}`, repo, issue: m, agent: agentOfPull(p.head?.ref, labels.get(m)), at: Date.parse(String(merged ? p.merged_at : p.closed_at)), outcome: merged ? "worked" : "failed", why: merged ? `pull request ${p.number} merged` : `pull request ${p.number} closed without merging` });
+        if (added && !merged) await checkFaults(this.orderIO(), repo, m).catch(() => {}); // runway 188
       }
       await this.rereadStages(repo, all);
       for (const p of all.filter((x) => x.state === "open").slice(0, 20)) await this.guardPull(repo, p as { number: number; head?: { sha?: string } });
@@ -4976,7 +4987,8 @@ export class IntakeBrain extends DurableObject<Env> {
     const v = builderVerdict([c as BuilderComment]);
     if (v && v.state !== "ok") {
       const engine = ((issue?.labels ?? []) as any[]).map((l) => String(l?.name ?? l).toLowerCase()).find((l) => l.startsWith("engine:"));
-      recordAttempt(sql, { key: `comment:${repo.toLowerCase()}#${c.id ?? c.html_url ?? v.at}`, repo, issue: n, agent: engine ? engine.slice(7) : "claude", at: Date.parse(v.at), outcome: v.state === "failed" ? "failed" : "blocked", why: v.state === "failed" ? `builder stopped with an error${v.after ? ` after ${v.after}` : ""}` : `builder stopped: ${v.reason ?? "blocked"}` });
+      const added = recordAttempt(sql, { key: `comment:${repo.toLowerCase()}#${c.id ?? c.html_url ?? v.at}`, repo, issue: n, agent: engine ? engine.slice(7) : "claude", at: Date.parse(v.at), outcome: v.state === "failed" ? "failed" : "blocked", why: v.state === "failed" ? `builder stopped with an error${v.after ? ` after ${v.after}` : ""}` : `builder stopped: ${v.reason ?? "blocked"}` });
+      if (added && v.state === "failed" && this.env.INTAKE_GH_TOKEN) { const p = checkFaults(this.orderIO(), repo, n).catch(() => {}); try { this.ctx.waitUntil(p); } catch { /* no waitUntil: it still runs */ } } // runway 188: two failed the same way goes to a person
     }
   }
 
@@ -4998,6 +5010,16 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.ctx.storage.put(at, [...done].sort((a, b) => b - a).slice(0, 300));
   }
 
+  /** Runway 188 (src/order-check.ts): GitHub and Harbor's store for the order check. */
+  private orderIO(): OrderIO {
+    const st = this.ctx.storage;
+    return {
+      gh: (m, p, b) => this.gh(m, p, b),
+      get: (k) => st.get(k), put: (k, v) => st.put(k, v), del: async (k) => { await st.delete(k); },
+      tries: (r, n) => attemptsFor(st.sql, r, n).map((a) => ({ agent: a.agent, at: a.at, outcome: a.outcome, why: a.why })),
+    };
+  }
+
   /** #251: when a task goes to `building` and has past tries, put them on the issue for the next agent, once per new row. Marked as a record. */
   private async handoffNote(repo: string, payload: Record<string, any>): Promise<void> {
     if (String(payload.label?.name ?? "").toLowerCase() !== "building" || !payload.issue || payload.issue.pull_request || !this.env.INTAKE_GH_TOKEN) return;
@@ -5008,6 +5030,61 @@ export class IntakeBrain extends DurableObject<Env> {
     if (await this.ctx.storage.get(key)) return;
     await this.ctx.storage.put(key, Date.now());
     await this.gh("POST", `/repos/${repo}/issues/${n}/comments`, { body: handoffRecord(rows) });
+  }
+
+  /** 139: the hand-over page for one task, from the record. A look-up that fails says so; it is never "none". Never throws. */
+  private async handoverFor(repo: string, n: number, resumed = false): Promise<Handover> {
+    const sql = this.ctx.storage.sql;
+    let rows: ReturnType<typeof attemptsFor> | null = null;
+    try { ensureAttempts(sql); rows = attemptsFor(sql, repo, n); } catch { rows = null; }
+    let title: string | null = COULD_NOT_READ;
+    try { title = String(((await this.gh("GET", `/repos/${repo}/issues/${n}`)) as { title?: unknown }).title ?? "") || null; } catch { /* stays "could not read" */ }
+    const pulls: Record<number, LinkState> = {};
+    for (const r of rows ?? []) {
+      const m = r.outcome === "worked" ? /pull request (\d+) merged/.exec(r.why) : null;
+      if (!m || Object.keys(pulls).length >= 5 || Number(m[1]) in pulls) continue;
+      try { await this.gh("GET", `/repos/${repo}/pulls/${m[1]}`); pulls[Number(m[1])] = true; } catch (err) { pulls[Number(m[1])] = / 404 /.test(String(err)) ? false : null; }
+    }
+    return buildHandover({ repo, issue: n, title, attempts: rows, pulls, resumed, private: privateTask(sql, repo, n) });
+  }
+
+  private handing = new Set<string>();
+  /**
+   * 139: the hand-over comment on an issue: posted once, later stops edit it. Two tries at the same fault take `ready` off
+   * and ask a person on one card. With `needRows` nothing is posted for a task that has no tries on record.
+   */
+  private async postHandover(repo: string, n: number, needRows = false, resumed = false): Promise<string> {
+    if (!this.env.INTAKE_GH_TOKEN || !this.buildRepos().includes(repo) || !Number.isInteger(n) || n <= 0) return "not here";
+    const key = `${repo.toLowerCase()}#${n}`;
+    if (this.handing.has(key)) return "busy"; // two events at once: the second changes nothing
+    this.handing.add(key);
+    try {
+      let found: Record<string, any> | undefined;
+      for (let page = 1; page <= 5; page++) {
+        const got = await this.gh("GET", `/repos/${repo}/issues/${n}/comments?per_page=100&page=${page}`);
+        if (!Array.isArray(got)) return "could not read comments"; // can't look is not "not there"
+        found = (got as Array<Record<string, any>>).find((c) => fromTeam(c) && String(c.body ?? "").startsWith(HANDOVER_MARK)) ?? found;
+        if (got.length < 100) break;
+      }
+      const h = await this.handoverFor(repo, n, resumed);
+      if (needRows && !found && h.tries === 0) return "nothing on record";
+      if (!found) await this.gh("POST", `/repos/${repo}/issues/${n}/comments`, { body: h.text });
+      else if (String(found.body) !== h.text) await this.gh("PATCH", `/repos/${repo}/issues/comments/${found.id}`, { body: h.text });
+      if (!h.stop) return found ? "edited" : "posted";
+      await this.gh("DELETE", `/repos/${repo}/issues/${n}/labels/ready`).catch((err) => { if (!/ 404 /.test(String(err))) throw err; });
+      const once = `handover:stop:${key}:${h.fault}`;
+      if (!(await this.ctx.storage.get(once))) {
+        await this.ctx.storage.put(once, Date.now());
+        await this.alert({ level: "high", title: `Issue #${n} stopped after two tries at one fault`, body: `${h.fault}. The order is off the train. Decide what changes; the hand-over is on the issue.`, url: `https://github.com/${repo}/issues/${n}` });
+      }
+      return "stopped";
+    } finally { this.handing.delete(key); }
+  }
+
+  /** `@LLD Agent hand over #12`: the page as it would be written now. Reads only. */
+  async handoverReply(n: number): Promise<string> {
+    try { return (await this.handoverFor(this.repo(), n)).text.replace(HANDOVER_MARK + "\n", ""); }
+    catch { return `Could not build the hand-over for #${n}. That is not the same as nothing on record.`; }
   }
 
   /** T01 (src/train.ts): a train issue turned `building` with a grok/gemini engine label → one mention in the team Space. */

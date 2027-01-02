@@ -1208,6 +1208,115 @@ test("talk: helpers", () => {
   assert.equal(lineFor(401, null), SAYS.signedOut); assert.equal(lineFor(413, null), SAYS.long); assert.equal(lineFor(502, null), SAYS.failed);
 });
 
+// Runway 172, part 2: read it to me.
+describe("Read it to me (172)", async () => {
+  const { createListener, createPlayer, pieces } = await import("../harbor-app/listen.js");
+  const { speechRules } = await import("../web-theme/apply.mjs");
+  const src = await import("../src/speech-text.ts");
+  const copy = await import(`data:text/javascript;base64,${Buffer.from(speechRules()).toString("base64")}`);
+  const FENCE = "`".repeat(3);
+  const MESSAGE = `**Result**\n\n| Job | State |\n|---|---|\n| build | passed |\n\nSee [the run](https://example.com/run/1) and https://example.com/x. Card #668 is in, commit 3f2a9c1d7e. [pause] Do not deploy yet.\n${FENCE}\nrm -rf /\n${FENCE}\nDone 😀`;
+  const MARKS = /[|`*#\[\]]|https?:|\/\/|\[pause\]|3f2a9c1d7e/;
+  // A made-up voice: it remembers what it was handed and ends a piece only when the test says so.
+  function voice(voices = [{ name: "Made-up" }]) {
+    const v = { spoken: [], live: [], cancelled: 0, paused: 0, resumed: 0, getVoices: () => voices, speak(u) { v.spoken.push(u.text); v.live.push(u); }, cancel() { v.cancelled++; const old = v.live; v.live = []; for (const u of old) u.onerror?.({ error: "canceled" }); }, pause() { v.paused++; }, resume() { v.resumed++; }, addEventListener() {}, removeEventListener() {} };
+    v.end = () => { const u = v.live.shift(); u?.onend?.(); };
+    return v;
+  }
+  class U { constructor(t) { this.text = t; } }
+  const made = (v, onChange) => createListener({ synth: v, Utterance: U, rules: copy, onChange });
+
+  test("the app's copy of the rules says what the source says", () => {
+    for (const t of [MESSAGE, "", "   ", "[pause] [whispers]", "Warning: do not deploy #12 at 14:05, 2/3 passed", "a".repeat(900), "Dr. Smith said 3.14. Then left.", "\u0000 odd ‮ name \uD83D", null, 5])
+      for (const f of ["forSpeech", "leftOver"]) assert.deepEqual(copy[f](t), src[f](t), `${f} of ${String(t).slice(0, 20)}`);
+    assert.deepEqual(copy.chunks(MESSAGE, 40), src.chunks(MESSAGE, 40));
+    assert.deepEqual(copy.STAGE_DIRECTIONS, src.STAGE_DIRECTIONS);
+  });
+  test("install writes that copy, made from the source (a changed rule can't go unnoticed)", () => {
+    const dist = mkdtempSync(join(tmpdir(), "speech-"));
+    installApp(dist, { APEX_DOMAIN: "spaces.example.com", AGENT_ORG: "lld-team" });
+    assert.equal(readFileSync(join(dist, "harbor", "speech-rules.js"), "utf8"), speechRules());
+    assert.match(readFileSync(join(dist, "harbor", "sw.js"), "utf8"), /speech-rules\.js/); // kept for no signal, too
+    assert.throws(() => speechRules(join(dist, "harbor", "config.js")), /no longer exports/);
+  });
+  test("proof: a table, a link, a card number, a commit and [pause]: no mark reaches the voice", () => {
+    const list = pieces(MESSAGE, copy);
+    assert.ok(list.length > 0);
+    for (const p of list) { assert.doesNotMatch(p, MARKS, p); assert.deepEqual(copy.leftOver(p), []); }
+    const all = list.join(" ");
+    assert.match(all, /number 668/); assert.match(all, /do not deploy yet/i); assert.match(all, /passed/);
+    const v = voice(), l = made(v); assert.ok(l.play("m1", MESSAGE));
+    for (let i = 0; i < 30 && v.live.length; i++) v.end();
+    assert.deepEqual(v.spoken, list);
+  });
+  test("a piece that still has something in it is left out, not spoken", () => {
+    const rules = { ...copy, leftOver: (p) => (/BAD/.test(p) ? ["bad"] : []), chunks: () => ["fine one.", "BAD piece.", "fine two."] };
+    assert.deepEqual(pieces("x", rules), ["fine one.", "fine two."]);
+    assert.deepEqual(pieces("x", null), []); // no rules: nothing is spoken on a guess
+  });
+  test("nothing to say: empty, blank, only marks, not text", () => {
+    const l = made(voice());
+    for (const t of ["", "   ", "[pause]", "😀", null, undefined, 7, {}]) assert.equal(l.play("x", t), false, String(t));
+    assert.equal(l.state, "idle");
+  });
+  test("no voice, no button; a voice that arrives late gets one", async () => {
+    assert.equal(made(voice([])).available(), false);
+    assert.equal(createListener({ synth: null, Utterance: null, rules: copy }).available(), false);
+    assert.equal(createListener({ synth: voice(), Utterance: U, rules: null }).available(), false);
+    assert.equal(made(voice([])).play("x", "Hello there."), false);
+    const v = voice([]); let fire; v.addEventListener = (_, f) => { fire = f; };
+    const l = made(v), p = l.whenVoices(5000); v.getVoices = () => [{ name: "late" }]; fire(); assert.equal(await p, true);
+    assert.equal(await made(voice([])).whenVoices(5), false); // says no, and does not hang
+  });
+  test("play, pause, resume, stop; it ends by itself and says so", () => {
+    const v = voice(), seen = [], l = made(v, (s, id) => seen.push(`${s}:${id}`));
+    assert.equal(l.state, "idle"); // never starts by itself
+    assert.deepEqual(v.spoken, []);
+    l.play("m1", "One. Two."); const first = v.spoken.at(-1); l.pause(); assert.equal(l.state, "paused"); assert.equal(v.live.length, 0);
+    l.pause(); assert.equal(v.spoken.length, 1); // twice is once
+    l.resume(); assert.equal(l.state, "playing"); assert.equal(v.spoken.at(-1), first); assert.equal(v.spoken.length, 2); // the piece is said again: on Android synth.resume() stays silent
+    l.resume(); assert.equal(v.spoken.length, 2); assert.equal(v.paused + v.resumed, 0);
+    v.end(); assert.equal(l.state, "idle"); assert.deepEqual(seen, ["playing:m1", "paused:m1", "playing:m1", "idle:null"]);
+    l.pause(); l.resume(); assert.equal(v.spoken.length, 2); // nothing is playing
+  });
+  test("another Listen stops the first, and the first one's late events change nothing", () => {
+    const v = voice(), l = made(v), first = "A".repeat(150) + ". " + "B".repeat(150) + ".";
+    l.play("a", first); const old = v.live[0]; l.play("b", "Second message."); assert.equal(l.id, "b");
+    old.onend(); old.onerror({ error: "interrupted" }); // the first piece's late end and error
+    assert.equal(l.id, "b"); assert.equal(l.state, "playing"); assert.deepEqual(v.spoken, ["A".repeat(150) + ".", "Second message."]);
+    v.end(); assert.equal(l.state, "idle");
+  });
+  test("a voice that errors stops cleanly; a voice that throws does too", () => {
+    const v = voice(), l = made(v); l.play("a", "One."); v.live[0].onerror({ error: "synthesis-failed" }); assert.equal(l.state, "idle");
+    const bad = voice(); bad.speak = () => { throw new Error("no"); }; const l2 = made(bad); assert.doesNotThrow(() => l2.play("a", "One.")); assert.equal(l2.state, "idle");
+    const l3 = made(voice(), () => { throw new Error("screen"); }); assert.doesNotThrow(() => l3.play("a", "One."));
+  });
+  test("the player: opens the sheet, Stop and closing the sheet stop it, leaving the screen stops it", async () => {
+    const el = (tag, cls, text) => { const n = { tag, cls, text, kids: [], on: {}, append(...k) { this.kids.push(...k); }, addEventListener(e, f) { this.on[e] = f; }, setAttribute() {} }; Object.defineProperty(n, "textContent", { get: () => n.text, set: (v) => { n.text = v; } }); return n; };
+    const v = voice(); let closed = null, open = false; const sheet = { get isOpen() { return open; }, open(t, b, o) { open = true; closed = o.closed; this.box = b; }, close() { if (open) { open = false; closed?.(); } } };
+    const p = createPlayer({ sheet, el, synth: v, Utterance: U, load: async () => copy });
+    assert.equal(p.ok("Hello."), false); // before it is ready: no button
+    assert.ok(await p.ready()); assert.equal(p.ok("Hello."), true); assert.equal(p.ok("[pause]"), false);
+    assert.equal(await p.open("m1", "Sam", "[pause]"), false); assert.equal(open, false);
+    assert.equal(await p.open("m1", "Sam", "Hello there."), true); assert.equal(open, true); assert.equal(v.spoken.length, 1);
+    await p.open("m2", "Kit", "Second."); assert.deepEqual(v.spoken, ["Hello there.", "Second."]);
+    p.stop(); assert.equal(open, false); assert.equal(v.live.length, 0);
+    await p.open("m3", "Sam", "Third."); const [, row] = sheet.box.kids; row.kids[1].on.click(); assert.equal(open, false); assert.equal(v.live.length, 0);
+    await p.open("m4", "Sam", "Fourth."); sheet.close(); assert.equal(v.live.length, 0); // Back, Escape or a drag down
+    const none = createPlayer({ sheet, el, synth: voice([]), Utterance: U, load: async () => copy }); assert.equal(await none.ready(), null);
+    const lost = createPlayer({ sheet, el, synth: v, Utterance: U, load: async () => null }); assert.equal(await lost.ready(), null); // rules file missing: no button
+  });
+  test("the app wires it: no new tab, leaving stops it, a voice is needed for the buttons", () => {
+    const app = readFileSync(new URL("../harbor-app/app.js", import.meta.url), "utf8"), html = readFileSync(new URL("../harbor-app/index.html", import.meta.url), "utf8");
+    assert.match(app, /function route\(\) \{\n  player\?\.stop\(\)/);
+    assert.match(app, /addEventListener\("pagehide", \(\) => player\.stop\(\)\)/);
+    assert.match(readFileSync(new URL("../harbor-app/chat.js", import.meta.url), "utf8"), /close\(\) \{\n      talk\?\.cancel\(\); listen\?\.stop\(\);/);
+    assert.match(html, /id="catchup-listen"[^>]*hidden/);
+    assert.equal((html.match(/<nav class="tabs"[\s\S]*?<\/nav>/)?.[0].match(/<a /g) ?? []).length, 5);
+    assert.doesNotMatch(readFileSync(new URL("../harbor-app/listen.js", import.meta.url), "utf8"), /speak\(.*\)\s*;?\s*\n.*DOMContentLoaded|\.click\(\)/);
+  });
+});
+
 test("the four jobs in words (runway 138, part 2): not sent, unreadable and nobody stay different", async () => {
   const { jobLines } = await import("../harbor-app/agents.js");
   assert.equal(jobLines(undefined), null);

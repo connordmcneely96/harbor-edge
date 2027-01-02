@@ -7,6 +7,7 @@
 // Fails loudly if an entry doesn't look like Rowboat's web.html, so a Rowboat upgrade can't silently drop the look.
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
+import { stripTypeScriptTypes } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -21,6 +22,13 @@ export function appConfig(env) {
   return `window.HARBOR = ${JSON.stringify({ api: `https://${org}.${apex}`, apex: `https://${apex}`, org })};\n`;
 }
 
+/** 172: the app's copy of the speech rules, made from src/speech-text.ts (plain JS, types removed). There is one set of rules; a test fails when the copy differs. */
+export function speechRules(source = join(HERE, "..", "src", "speech-text.ts")) {
+  const js = stripTypeScriptTypes(readFileSync(source, "utf8"));
+  if (!/export function forSpeech\b/.test(js) || !/export function leftOver\b/.test(js) || !/export function chunks\b/.test(js)) throw new Error("src/speech-text.ts no longer exports forSpeech, leftOver and chunks");
+  return `// Made from src/speech-text.ts by web-theme/apply.mjs. Do not edit: change the source.\n${js}`;
+}
+
 /** 634D: the Harbor app at /harbor/ on the same site, so it shares the Rowboat sign-in. */
 export function installApp(dist, env) {
   const src = join(HERE, "..", "harbor-app");
@@ -29,9 +37,10 @@ export function installApp(dist, env) {
   const files = readdirSync(src).filter((f) => /\.(html|css|js|json|webmanifest|woff2|png|txt)$/.test(f));
   for (const f of files) copyFileSync(join(src, f), join(out, f));
   writeFileSync(join(out, "config.js"), appConfig(env));
+  writeFileSync(join(out, "speech-rules.js"), speechRules());
   if (!files.includes("index.html")) throw new Error("harbor-app has no index.html");
   writeFileSync(join(out, "sw.js"), serviceWorker(out, readFileSync(join(src, "sw.js"), "utf8")));
-  return `Harbor app installed at /harbor/ (${files.length + 1} files)`;
+  return `Harbor app installed at /harbor/ (${files.length + 2} files)`;
 }
 
 /** The service worker with this deploy's file list, and a build name that changes only when a file does (296). */
