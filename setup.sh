@@ -11064,7 +11064,7 @@ cat > src/intake.ts <<'HARBOR_EOF'
 import { takeSlot } from "./voice-text";
 import { atlasLinks, atlasRoute, renderLinks, specAtlasLines } from "./atlas-store";
 import { RULES_VERSION, brief, briefText, clock, ensureBriefing, holding, notesSince, seenAt, shiftOf, waitingFor, type Agent as ClockAgent, type Answer as ClockAnswer, type Briefing, type Change, type Task as BriefTask } from "./briefing";
-import { AGENT_RECORDS, SEATED_RECORDS, answersTo, payGateOf, recordForEngine } from "./agent-records";
+import { AGENT_RECORDS, JOBS, SEATED_RECORDS, answersTo, payGateOf, recordForEngine } from "./agent-records";
 import { plainName as payName } from "./provider-rules";
 import { dailyUnplanned, noteAgentSeen, scanUnplanned } from "./roster-guard"; // runway 135, part 2
 import { check as seatCheck, SEAT_GATE, watchCall, watchLine } from "./seat-rights";
@@ -14940,7 +14940,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const data = {
       waiting: waiting && { rows: waiting.rows, blind: waiting.blind },
       at: new Date(now).toISOString(), paused: paused ? { by: paused.by, at: paused.at } : null, blind,
-      runs: list, held, crew: crewOf(list, held, seats), usage: usageWeek(this.ctx.storage.sql, now), usageLines: this.usageNow(now, false), trust: await this.trustForScreen(), notOnPlan: scanUnplanned(this.ctx.storage.sql, SEATED_RECORDS, now, await this.peopleNames()),
+      jobs: JOBS, runs: list, held, crew: crewOf(list, held, seats), usage: usageWeek(this.ctx.storage.sql, now), usageLines: this.usageNow(now, false), trust: await this.trustForScreen(), notOnPlan: scanUnplanned(this.ctx.storage.sql, SEATED_RECORDS, now, await this.peopleNames()),
       tries: tries.map((t) => ({ repo: String(t.repo), issue: Number(t.issue), agent: String(t.agent), at: Number(t.at), outcome: String(t.outcome), why: String(t.why), title: hidden(String(t.repo), Number(t.issue)) ? null : [...titles].find(([k]) => k.toLowerCase() === `${t.repo}#${t.issue}`)?.[1] ?? null })),
     };
     if (!blind.length) this.liveCache = { at: now, data };
@@ -39893,15 +39893,23 @@ const engineName = (v: unknown): Engine | null => {
 };
 
 /** An engine that did not build it. The router's check owner first; if that one built it or is not seated, another seated engine. */
-export function reviewerFor(builtBy: unknown, seated: unknown): Reviewer {
+export function reviewerFor(builtBy: unknown, seated: unknown, alsoBuilt: unknown = []): Reviewer {
   const builder = engineName(builtBy);
-  if (!builder) return { to: "person", reason: "the builder is not known, so a person checks it" };
-  const free = new Set((Array.isArray(seated) ? seated : []).map(engineName).filter((e): e is Engine => !!e && e !== builder));
+  if (!builder) return { to: "person", reason: "the builder is not known, so a person checks it" }; // an open model or a name we do not know is never checked by a guess
+  // Every engine that built part of this pull request (after a hand-over, more than one) is out, not only the one on the branch.
+  const built = new Set<Engine>([builder]);
+  for (const b of Array.isArray(alsoBuilt) ? alsoBuilt : []) {
+    if (b === null || b === undefined || b === "") continue; // an earlier round with no builder on record adds nothing
+    const e = engineName(b);
+    if (!e) return { to: "person", reason: "an earlier builder is not known, so a person checks it" };
+    built.add(e);
+  }
+  const free = new Set((Array.isArray(seated) ? seated : []).map(engineName).filter((e): e is Engine => !!e && !built.has(e)));
   const route = routeTask({ kind: "check", lane: null }, builder);
-  if (route.to === "engine" && route.engine !== builder && free.has(route.engine)) return { to: "engine", engine: route.engine, reason: `${route.engine} did not build it` };
+  if (route.to === "engine" && !built.has(route.engine) && free.has(route.engine)) return { to: "engine", engine: route.engine, reason: `${route.engine} did not build it` };
   const other = ENGINES.find((e) => free.has(e));
   if (other) return { to: "engine", engine: other, reason: `${other} did not build it` };
-  return { to: "person", reason: `no seated engine other than ${builder} is free, so a person checks it` };
+  return { to: "person", reason: `no seated engine other than ${[...built].join(" and ")} is free, so a person checks it` };
 }
 
 export interface Order { goal?: unknown; files?: unknown; proof?: unknown }
@@ -40262,7 +40270,7 @@ export async function onGreen(io: CrossIO, g: Green): Promise<Result> {
     let members: TrainMember[];
     try { members = await io.members(); } catch { return cannot("who is seated"); }
     const seated = ENGINES.filter((e) => { const m = engineMember(members, e); return !!m && !handoffBlock(m); });
-    const who = reviewerFor(builder, seated);
+    const who = reviewerFor(builder, seated, mine.map((r) => r.builder)); // a hand-over: whoever built in an earlier round is out too
     if (who.to !== "engine") return skip("no other engine", `Cross-check skipped: ${plainWords(who.reason, 200)}.`);
     const member = engineMember(members, who.engine)!;
 
@@ -42257,6 +42265,18 @@ assertRecords(SEATED_RECORDS);
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 /** Whole-word, case-insensitive: does a display name answer to one of the record's names? */
 export const answersTo = (r: AgentRecord, displayName: string): boolean => r.names.some((n) => new RegExp(`\\b${escape(n.trim())}\\b`, "i").test(displayName));
+
+/**
+ * The four jobs (runway 138, part 2). A job is not an agent: nobody is added, woken or seated. Each shows who does it today and
+ * its charter. `who: null` is "nobody yet", never a guess.
+ */
+export interface Job { id: string; title: string; charter: string; who: string | null }
+export const JOBS: Job[] = [
+  { id: "spec-writer", title: "Spec writer", charter: "docs/charters/spec-writer.md", who: "Harbor's own spec writer" },
+  { id: "bug-reproducer", title: "Bug reproducer", charter: "docs/charters/bug-reproducer.md", who: null },
+  { id: "pr-builder", title: "PR builder", charter: "docs/charters/pr-builder.md", who: "The engine on the order" },
+  { id: "pr-checker", title: "PR checker", charter: "docs/charters/pr-checker.md", who: "The cross-check: an engine that did not build it, or a person" },
+];
 HARBOR_EOF
 
 cat > src/train.ts <<'HARBOR_EOF'

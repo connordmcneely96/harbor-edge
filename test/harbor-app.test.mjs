@@ -1316,3 +1316,16 @@ describe("Read it to me (172)", async () => {
     assert.doesNotMatch(readFileSync(new URL("../harbor-app/listen.js", import.meta.url), "utf8"), /speak\(.*\)\s*;?\s*\n.*DOMContentLoaded|\.click\(\)/);
   });
 });
+
+test("the four jobs in words (runway 138, part 2): not sent, unreadable and nobody stay different", async () => {
+  const { jobLines } = await import("../harbor-app/agents.js");
+  assert.equal(jobLines(undefined), null);
+  assert.match(jobLines(null)[0].name, /Could not read/);
+  assert.match(jobLines("x")[0].name, /Could not read/);
+  const l = jobLines([{ id: "a", title: "Bug reproducer", charter: "docs/charters/bug-reproducer.md", who: null }, { title: "PR builder", charter: "https://evil.example/x", who: "The engine on the order" }, null]);
+  assert.equal(l.length, 2);
+  assert.deepEqual(l[0].meta, ["nobody yet", "charter"]);
+  assert.equal(l[0].href, "docs/charters/bug-reproducer.md");
+  assert.equal(l[1].href, null); // only a charter path is a link
+  assert.deepEqual(jobLines([]), []);
+});
