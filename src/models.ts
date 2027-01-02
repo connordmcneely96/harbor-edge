@@ -19,7 +19,7 @@ export type Task = "intake.read" | "intake.score" | "sprint.plan" | "spec.write"
 export type Agent = "intake" | "sprint" | "spec" | "lld";
 export type Route = { provider: "workers-ai" | "gemini"; model: string; tier: 0 | 1 | 2; data: "public" | "private"; agent: Agent; task: Task };
 
-const QWEN = "@cf/qwen/qwen3-30b-a3b-fp8";
+export const QWEN = "@cf/qwen/qwen3-30b-a3b-fp8";
 const GEMMA = "@cf/google/gemma-4-26b-a4b-it";
 const GEMINI = "gemini-3.8-flash";
 

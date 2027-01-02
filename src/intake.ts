@@ -167,7 +167,8 @@ import { onGreen as crossCheckGreen, sweep as crossCheckSweep, type CrossIO } fr
 import { noteOnPull, pointsFromIssue, scoreOf, sealOnApproval } from "./rubric";
 import { spaceStep, type SpaceReply, type SpaceRequest } from "./space-context";
 import { runQuiz, sundayPost, type QuizOp } from "./knowledge-quiz";
-import { countCall, callsSince, freeModelsText, freePool, freeWeekLine } from "./free-pool";
+import { countCall, callsSince, emptyUsed, freeModelsText, freePool, freeWeekLine, limitReached, record as recordFree } from "./free-pool";
+import { MARK as LOOK_MARK, chooseModel, commentFor as lookComment, look as secondLook, lookPool as lookPoolOf, mayLook, takeSlot as takeLook, type LookCommand, type Outcome as LookOutcome } from "./second-look"; // runway 42
 import { answerComplaints, runWeekly, type ComplaintsRequest, type WeeklyIO } from "./complaint-read";
 import { readWaiting, ringOnce, waitingReply, type WaitRead } from "./ticket-graph";
 import { blastRadius, countsAsYes, replay, type PersonRecord, type ReplayEvent, type YesVerdict } from "./self-approval";
@@ -4675,7 +4676,7 @@ export class IntakeBrain extends DurableObject<Env> {
     this.guarding.add(at);
     try {
       const was = await this.ctx.storage.get<{ head: string; comment?: number; body?: string; hit?: boolean; refused?: number }>(at);
-      if (was?.head === head && (!was.refused || Date.now() - was.refused < REFUSED_WAIT_MS)) { await this.riskPull(repo, pr, head, null); return; } // the card still follows new notes, and a write that failed
+      if (was?.head === head && (!was.refused || Date.now() - was.refused < REFUSED_WAIT_MS)) { await this.riskPull(repo, pr, head, null); await this.lookPull(repo, pr, head, null); return; } // the card still follows new notes, and a write that failed
       const files: GuardFile[] = [];
       for (let page = 1; page <= 30; page++) {
         const got = (await this.gh("GET", `/repos/${repo}/pulls/${pr.number}/files?per_page=100&page=${page}`)) as GuardFile[];
@@ -4685,6 +4686,7 @@ export class IntakeBrain extends DurableObject<Env> {
       recordPullFiles(this.ctx.storage.sql, repo, pr, files, Date.now()); // runway 63: never throws
       await checkRules({ gh: (m, p, b) => this.gh(m, p, b), get: (k) => this.ctx.storage.get(k), put: (k, v) => this.ctx.storage.put(k, v), priorTries: (r, n, p) => { try { return Number(this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM attempts WHERE repo = ? AND issue = ? AND key != ?", r.toLowerCase(), n, `pr:${r.toLowerCase()}#${p}`).toArray()[0]?.n ?? 0); } catch { return 0; } } }, repo, pr, files).catch((err) => console.error(JSON.stringify({ msg: "loop rules failed", error: String(err).slice(0, 200) }))); // runway 130: report only
       await this.riskPull(repo, pr, head, files);
+      await this.lookPull(repo, pr, head, files); // runway 42: never throws
       const cut = files.length >= 3000, list = guardFindings(files), hit = list.length > 0 || cut; // GitHub lists at most 3000 files
       if (hit) await this.gh("POST", `/repos/${repo}/issues/${pr.number}/labels`, { labels: [GUARD_LABEL] });
       else if (was?.hit) await this.gh("DELETE", `/repos/${repo}/issues/${pr.number}/labels/${GUARD_LABEL}`).catch((err) => { if (!String(err).includes("404")) throw err; });
@@ -4766,6 +4768,88 @@ export class IntakeBrain extends DurableObject<Env> {
       console.error(JSON.stringify({ msg: "risk card failed", error: String(err).slice(0, 200) }));
       await this.ctx.storage.put(at, { head, ...(was?.body ? { body: was.body } : {}), ...(id ? { comment: id } : {}), ...(result ? { result } : {}), done: false, ...(keyRefused(err) ? { refused: Date.now() } : {}) }).catch(() => {});
     }
+  }
+  /**
+   * Runway 42: one free second look per pull request, public repos only. One comment, edited in place on new commits. It posts a
+   * comment and nothing else: no label, no status, no approval. A private repo, or one Harbor can't read, gets nothing at all.
+   * Never throws. The model is asked once per commit; a look that could not run is tried again after an hour.
+   */
+  private async lookPull(repo: string, pr: { number: number; body?: string | null }, head: string, files: GuardFile[] | null): Promise<void> {
+    const at = `secondlook:${repo.toLowerCase()}#${pr.number}`;
+    if (this.looking.has(at)) return; // two events at once: the second one finds the first one's answer on its next turn
+    this.looking.add(at);
+    type Kept = { head: string; comment?: number; body?: string; retry?: number };
+    let was: Kept | undefined, id: number | undefined;
+    try {
+      if ((await this.ctx.storage.get("secondlook:off")) === true || (await this.paused())) return;
+      was = await this.ctx.storage.get<Kept>(at); id = was?.comment;
+      if (was?.head === head && !(was.retry && Date.now() >= was.retry)) return; // this commit has its comment already
+      const info = await this.gh("GET", `/repos/${repo}`).catch(() => null); // can't read it: it is not public
+      if (!mayLook(repo, info)) return;
+      if (!files) {
+        files = [];
+        for (let page = 1; page <= 30; page++) {
+          const got = (await this.gh("GET", `/repos/${repo}/pulls/${pr.number}/files?per_page=100&page=${page}`)) as GuardFile[];
+          files.push(...got); if (got.length < 100) break;
+        }
+      }
+      const n = Number((pr.body ?? "").match(PR_CLOSES)?.[1] ?? 0);
+      let order: { text: string | null; read: boolean } = { text: null, read: true };
+      if (n) { try { const i = (await this.gh("GET", `/repos/${repo}/issues/${n}`)) as { body?: string | null; pull_request?: unknown }; order = { text: i.pull_request ? null : String(i.body ?? "") || null, read: true }; } catch { order = { text: null, read: false }; } }
+      const now = Date.now();
+      const pool = this.lookPool();
+      const used = (await this.ctx.storage.get("secondlook:used")) ?? emptyUsed();
+      const pickd = chooseModel(pool, used, now);
+      let out: LookOutcome;
+      if (pickd.model === null) out = await secondLook({ order, files, cut: files.length >= 3000, model: null, modelWhy: pickd.why, io: { ask: async () => { throw new Error("no model"); } } });
+      else if (pickd.provider !== "Cloudflare Workers AI") out = await secondLook({ order, files, cut: files.length >= 3000, model: null, modelWhy: `${pickd.provider} has no caller in Harbor`, io: { ask: async () => { throw new Error("no caller"); } } });
+      else {
+        const slot = takeLook((await this.ctx.storage.get<{ day: string; n: number }>("secondlook:day")) ?? undefined, now);
+        if (!slot.ok) out = await secondLook({ order, files, cut: files.length >= 3000, model: pickd.model, io: { ask: async () => { throw new Error(slot.why === "over the limit" ? "limit reached" : "no count"); } } }).then((o) => (o.state === "limit" ? { ...o, why: "40 looks a day are used up; the next one opens tomorrow (UTC)" } : o.state === "failed" ? { ...o, why: "the day's count could not be read" } : o));
+        else {
+          await this.ctx.storage.put("secondlook:day", slot.rec); // counted before the call: a restart in the middle never gives a free extra
+          const r = { ...route("intake.read", { ...this.env, GEMINI_API_KEY: undefined } as typeof this.env, "public"), model: pickd.model };
+          let spent: unknown = used;
+          out = await secondLook({ order, files, cut: files.length >= 3000, model: pickd.model, io: { ask: async (prompt, model) => {
+            const c = await guarded(this, modelName(model), () => workersAI(this.env, { ...r, model }, [{ role: "system", content: "You give a short, careful second look at a change. You return strict JSON. /no_think" }, { role: "user", content: prompt }], 1200));
+            const tokens = (c.tokensIn ?? 0) + (c.tokensOut ?? 0);
+            const rec = recordFree(spent, model, tokens, Date.now(), pool); if (rec.ok) { spent = rec.used; await this.ctx.storage.put("secondlook:used", spent); }
+            countCall(this.ctx.storage.sql, Date.now());
+            return { text: c.text, tokens: tokens || undefined };
+          } } });
+          if (out.state === "limit") { const lr = limitReached(spent, pickd.provider, Date.now(), pool); if (lr.ok) await this.ctx.storage.put("secondlook:used", lr.used); }
+        }
+      }
+      if (out.state === "no model" && !id) { await this.ctx.storage.put(at, { head, retry: Date.now() + 3_600_000 }); return; } // nothing to say yet: no comment that only says so
+      const body = lookComment(out, head);
+      if (!id) { // look before sending: a restart between the post and the save must not leave a second comment
+        const me = String(((await this.gh("GET", "/user")) as { login?: string } | null)?.login ?? "").toLowerCase();
+        for (let page = 1; page <= 5 && !id && me; page++) {
+          const got = (await this.gh("GET", `/repos/${repo}/issues/${pr.number}/comments?per_page=100&page=${page}`)) as { id: number; body?: string; user?: { login?: string } }[];
+          id = got.find((c) => String(c.body ?? "").includes(LOOK_MARK) && String(c.user?.login ?? "").toLowerCase() === me)?.id;
+          if (got.length < 100) break;
+        }
+      }
+      if (!id || was?.body !== body) {
+        const c = (await this.gh(id ? "PATCH" : "POST", id ? `/repos/${repo}/issues/comments/${id}` : `/repos/${repo}/issues/${pr.number}/comments`, { body })) as { id?: number };
+        id = c.id ?? id;
+      }
+      const again = out.state === "failed" || out.state === "limit" || out.state === "no model" || out.state === "blocked";
+      await this.ctx.storage.put(at, { head, body, ...(id ? { comment: id } : {}), ...(again ? { retry: Date.now() + 3_600_000 } : {}) });
+    } catch (err) {
+      console.error(JSON.stringify({ msg: "second look failed", error: String(err).slice(0, 200) }));
+      await this.ctx.storage.put(at, { head, ...(was?.body ? { body: was.body } : {}), ...(id ? { comment: id } : {}), retry: Date.now() + (keyRefused(err) ? REFUSED_WAIT_MS : 3_600_000) }).catch(() => {});
+    } finally { this.looking.delete(at); }
+  }
+  private looking = new Set<string>();
+  private lookPool = lookPoolOf; // a test puts its own pool here
+  /** `second look`, `second look on`, `second look off`. Switching: only people on MERGE_MEMBERS. Seeing: anyone. */
+  async lookSay(cmd: LookCommand, memberId: string): Promise<{ status: number; ok: boolean; text: string }> {
+    const off = (await this.ctx.storage.get("secondlook:off")) === true;
+    if (cmd.kind === "show") return { status: 200, ok: true, text: `Second look is ${off ? "off" : "on"}. One open model on Cloudflare comments once on each public pull request, at most 40 a day. It approves nothing and blocks nothing.` };
+    try { if (!memberId || (await this.agentIds()).has(memberId) || !mayMerge(this.env.MERGE_MEMBERS, memberId)) return { status: 403, ok: false, text: "Only the people named in Harbor's settings can switch the second look." }; } catch { return { status: 502, ok: false, text: "I can't tell who asked. Please try again." }; }
+    await this.ctx.storage.put("secondlook:off", cmd.kind === "off");
+    return { status: 200, ok: true, text: cmd.kind === "off" ? "Second look is off. No new comments; the ones already there stay." : "Second look is on." };
   }
   /** Harbor's key can read a pull request but not write on it: one alert a week, with the way to fix it. */
   private async keyAlert(repo: string, pr: number): Promise<void> {
