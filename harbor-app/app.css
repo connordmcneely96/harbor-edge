@@ -595,3 +595,6 @@ html[data-way="forward"]{--from:28px;--to:-28px}html[data-way="back"]{--from:-28
 .talk.away{box-shadow:inset 0 0 0 2px var(--danger);opacity:.7}
 .talk:disabled{opacity:.5}
 @keyframes talk-pulse{50%{opacity:.4}}
+
+/* Read it to me (172) */
+.listen-box{display:grid;gap:12px}.listen-box .hint{margin:0}.listen-row{display:flex;flex-wrap:wrap;gap:8px}.listen-row .btn-ghost{flex:1 1 120px;cursor:pointer}.listen-row .btn-ghost:disabled{opacity:.55}.catchup #catchup-listen{margin:8px 0 0}
