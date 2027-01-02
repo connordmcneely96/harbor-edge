@@ -136,7 +136,7 @@ function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.
 function hhmm(iso) { const d = new Date(iso); return Number.isNaN(+d) ? "" : `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; }
 
 /** `decide(messageId)` opens the Decide deck on that poll's card and answers (as a promise) whether it did. `read()` is told when a mark moved. */
-export function createChat({ api: host, apex, org, $, sheet, decide = async () => false, read = () => {}, offline = null }) {
+export function createChat({ api: host, apex, org, $, sheet, decide = async () => false, read = () => {}, offline = null, listen = null }) {
   let cur = null, members = new Map(), people = [], spaces = new Map(), timer = 0, me = null, sending = false;
   let attachments = [], attachSeq = 0, viewSeq = 0, talk = null;
   let msgs = [], rootMsg = null, more = false, drawn = "", newFrom = null, marked = 0, ready = false;
@@ -354,6 +354,8 @@ export function createChat({ api: host, apex, org, $, sheet, decide = async () =
     box.append(row);
     const act = (label, run) => { const b = el("button", "btn-ghost", label); b.type = "button"; b.addEventListener("click", run); box.append(b); };
     if (!cur.root) act("Reply in a thread", () => { sheet.close(); location.hash = `#/chat/${cur.space}/${m.id}`; });
+    const say = m.poll ? "" : parseMessageParts(m.body, hostName).filter((x) => x.kind === "text").map((x) => x.text).join("\n\n");
+    if (say && listen?.ok(say)) act("Listen", () => listen.open(m.id, nameOf(m.author?.memberId), say)); // the sheet is replaced by the player, not closed first
     act("Copy the text", () => { navigator.clipboard?.writeText(readable(m.body)).then(() => toast("Copied."), () => toast("Copying isn't allowed here.")); sheet.close(); });
     act("Open in Rowboat", () => { const to = `#/r/${org}/s/${cur.space}/t/${cur.root ?? m.id}`; sheet.close(); location.hash = to; }); // edit and delete live there
     sheet.open(nameOf(m.author?.memberId), box, { fit: true });
@@ -497,7 +499,7 @@ export function createChat({ api: host, apex, org, $, sheet, decide = async () =
       if (mySeq === viewSeq && cur) { heading(); drawChips(); if (ready) paint(); }
     },
     close() {
-      talk?.cancel();
+      talk?.cancel(); listen?.stop();
       if (!cur) return;
       clearInterval(timer);
       viewSeq++;
