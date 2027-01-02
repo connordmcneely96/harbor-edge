@@ -979,3 +979,14 @@ export default { async test() {
   assert.equal(commentFor(o).split("\\n")[0], "Second look by m. It can be wrong. It approves nothing.");
   assert.equal(takeSlot({ day: "2027-01-01", n: 40 }, Date.UTC(2027, 0, 1, 12)).ok, false);
 } };`));
+
+test("the order check reads an order, odd names and all, in Cloudflare's own runtime", () => inWorkerd(`import assert from "node:assert/strict";
+import { missingParts, overlap, parseOrder, sameFault, strayFiles } from "./src/order-check.ts";
+export default { async test() {
+  const p = parseOrder("**Goal:** g\\nDepends on: none\\n## Files you may touch\\n\`src/a_b.ts\` (new)\\n## Files you may not touch\\n\`.github/\`\\n## Proof\\nok");
+  assert.deepEqual(missingParts(p), []);
+  assert.deepEqual(overlap(p.may, p.may).bothMake, ["src/a_b.ts"]);
+  assert.deepEqual(strayFiles(p.may, ["src/a_b.ts", "x y.ts"]), ["x y.ts"]);
+  assert.equal(sameFault([]), null);
+  assert.ok(missingParts(parseOrder("")).length > 0);
+} };`));

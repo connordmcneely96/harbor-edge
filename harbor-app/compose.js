@@ -6,8 +6,10 @@ import { agentsOf, composeBody } from "./chat.js";
 import { rowboatFetch } from "./session.js";
 import { buzz, toast } from "./pwa.js";
 import { createTalk } from "./talk.js";
+import { keepPlaces, readPlaces, sendOnce } from "./waiting.js";
 
 const DRAFT = "harbor-draft";
+const dot = (t) => (/[.!?]$/.test(String(t)) ? String(t) : `${t}.`);
 /** Text handed over by another app's share button. */
 export function sharedText(search) {
   const q = new URLSearchParams(search), parts = ["title", "text", "url"].map((k) => (q.get(k) ?? "").trim()).filter(Boolean);
@@ -19,14 +21,19 @@ export function placeFor(kind, spaces) {
   return kind === "idea" ? find("inbox") ?? null : find("team") ?? null;
 }
 
-export function createCompose({ api, apex, sheet, repos = () => [] }) {
+export function createCompose({ api, apex, sheet, repos = () => [], waiting = null, who = () => null }) {
   const call = (path, init) => rowboatFetch({ api, apex }, path, init);
   let known = null;
   async function people() {
     if (known) return known;
     const [m, s] = await Promise.all([call("/v1/members"), call("/v1/spaces")].map((p) => p.then((r) => (r?.ok ? r.json() : null)).catch(() => null)));
-    if (!m || !s) return null;
-    return (known = { agents: agentsOf(m.members), spaces: s.spaces ?? [] });
+    if (!m || !s) { // no signal: the places kept from the last good read, so an idea can still be written and is sent once later
+      const kept = waiting && who() ? readPlaces(who()) : null;
+      return kept ? { agents: kept.agents, spaces: [["inbox", kept.inbox], ["team", kept.team]].filter(([, id]) => id).map(([name, id]) => ({ id, name, kind: "channel" })), kept: true } : null;
+    }
+    known = { agents: agentsOf(m.members), spaces: s.spaces ?? [] };
+    if (waiting && who()) keepPlaces(known, who());
+    return known;
   }
   return {
     async open(text = "", name = "") { // name: the agent to ask, when a person tapped one
@@ -53,14 +60,19 @@ export function createCompose({ api, apex, sheet, repos = () => [] }) {
         if (!place) { say.textContent = `There is no ${to ? "#team" : "#inbox"} space you can post in.`; return; }
         busy = true; draw();
         const body = composeBody(who ? `@${who.displayName} ${area.value}` : area.value, info.agents);
-        const r = await call(`/v1/spaces/${encodeURIComponent(place.id)}/messages`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ body, actingMode: "direct" }) }).catch(() => null);
+        const words = body, r = waiting ? await sendOnce(waiting, { kind: to ? "message" : "idea", thread: place.id, text: words }) : await legacy(place, words);
         busy = false;
-        if (!r?.ok) { draw(); say.textContent = r ? `Not sent (HTTP ${r.status}). Your text is still here.` : "Not sent: no connection or signed out. Your text is still here."; return; }
+        if (r.state === "error" || r.state === "refused") { draw(); say.textContent = `${r.state === "refused" ? `Not sent: ${dot(r.reason)}` : `Not kept: ${dot(r.error)}`} Your text is still here.`; return; }
         try { localStorage.removeItem(DRAFT); } catch { /* fine */ }
-        const root = (await r.json().catch(() => null))?.message?.id;
         buzz(12); sheet.close();
-        toast(who ? `Sent to ${who.displayName}.` : "Saved for the intake.", root ? { label: "Open", for: 6000, run: () => { location.hash = `#/chat/${place.id}/${root}`; } } : undefined);
+        if (r.state === "waiting") { toast("Waiting to send. It goes once, when the signal is back."); return; }
+        toast(who ? `Sent to ${who.displayName}.` : "Saved for the intake.", r.messageId ? { label: "Open", for: 6000, run: () => { location.hash = `#/chat/${place.id}/${r.messageId}`; } } : undefined);
       });
+      async function legacy(place, words) { // no outbox given (an old caller): send straight, as before
+        const r = await call(`/v1/spaces/${encodeURIComponent(place.id)}/messages`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ body: words, actingMode: "direct" }) }).catch(() => null);
+        if (!r?.ok) return { state: "refused", reason: r ? `HTTP ${r.status}.` : "no connection or signed out." };
+        return { state: "sent", messageId: (await r.json().catch(() => null))?.message?.id };
+      }
       async function aim() {
         busy = true; draw();
         const r = await fetch(`${api}/api/v1/idea`, { method: "POST", credentials: "include", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: area.value, repo: repo.id }) }).catch(() => null), a = await r?.json().catch(() => null);

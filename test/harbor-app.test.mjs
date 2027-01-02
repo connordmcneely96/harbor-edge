@@ -1207,3 +1207,247 @@ test("talk: helpers", () => {
   assert.equal(addTalkWords("a", "b"), "a b"); assert.equal(addTalkWords("a", " "), "a");
   assert.equal(lineFor(401, null), SAYS.signedOut); assert.equal(lineFor(413, null), SAYS.long); assert.equal(lineFor(502, null), SAYS.failed);
 });
+
+// Runway 172, part 2: read it to me.
+describe("Read it to me (172)", async () => {
+  const { createListener, createPlayer, pieces } = await import("../harbor-app/listen.js");
+  const { speechRules } = await import("../web-theme/apply.mjs");
+  const src = await import("../src/speech-text.ts");
+  const copy = await import(`data:text/javascript;base64,${Buffer.from(speechRules()).toString("base64")}`);
+  const FENCE = "`".repeat(3);
+  const MESSAGE = `**Result**\n\n| Job | State |\n|---|---|\n| build | passed |\n\nSee [the run](https://example.com/run/1) and https://example.com/x. Card #668 is in, commit 3f2a9c1d7e. [pause] Do not deploy yet.\n${FENCE}\nrm -rf /\n${FENCE}\nDone 😀`;
+  const MARKS = /[|`*#\[\]]|https?:|\/\/|\[pause\]|3f2a9c1d7e/;
+  // A made-up voice: it remembers what it was handed and ends a piece only when the test says so.
+  function voice(voices = [{ name: "Made-up" }]) {
+    const v = { spoken: [], live: [], cancelled: 0, paused: 0, resumed: 0, getVoices: () => voices, speak(u) { v.spoken.push(u.text); v.live.push(u); }, cancel() { v.cancelled++; const old = v.live; v.live = []; for (const u of old) u.onerror?.({ error: "canceled" }); }, pause() { v.paused++; }, resume() { v.resumed++; }, addEventListener() {}, removeEventListener() {} };
+    v.end = () => { const u = v.live.shift(); u?.onend?.(); };
+    return v;
+  }
+  class U { constructor(t) { this.text = t; } }
+  const made = (v, onChange) => createListener({ synth: v, Utterance: U, rules: copy, onChange });
+
+  test("the app's copy of the rules says what the source says", () => {
+    for (const t of [MESSAGE, "", "   ", "[pause] [whispers]", "Warning: do not deploy #12 at 14:05, 2/3 passed", "a".repeat(900), "Dr. Smith said 3.14. Then left.", "\u0000 odd ‮ name \uD83D", null, 5])
+      for (const f of ["forSpeech", "leftOver"]) assert.deepEqual(copy[f](t), src[f](t), `${f} of ${String(t).slice(0, 20)}`);
+    assert.deepEqual(copy.chunks(MESSAGE, 40), src.chunks(MESSAGE, 40));
+    assert.deepEqual(copy.STAGE_DIRECTIONS, src.STAGE_DIRECTIONS);
+  });
+  test("install writes that copy, made from the source (a changed rule can't go unnoticed)", () => {
+    const dist = mkdtempSync(join(tmpdir(), "speech-"));
+    installApp(dist, { APEX_DOMAIN: "spaces.example.com", AGENT_ORG: "lld-team" });
+    assert.equal(readFileSync(join(dist, "harbor", "speech-rules.js"), "utf8"), speechRules());
+    assert.match(readFileSync(join(dist, "harbor", "sw.js"), "utf8"), /speech-rules\.js/); // kept for no signal, too
+    assert.throws(() => speechRules(join(dist, "harbor", "config.js")), /no longer exports/);
+  });
+  test("proof: a table, a link, a card number, a commit and [pause]: no mark reaches the voice", () => {
+    const list = pieces(MESSAGE, copy);
+    assert.ok(list.length > 0);
+    for (const p of list) { assert.doesNotMatch(p, MARKS, p); assert.deepEqual(copy.leftOver(p), []); }
+    const all = list.join(" ");
+    assert.match(all, /number 668/); assert.match(all, /do not deploy yet/i); assert.match(all, /passed/);
+    const v = voice(), l = made(v); assert.ok(l.play("m1", MESSAGE));
+    for (let i = 0; i < 30 && v.live.length; i++) v.end();
+    assert.deepEqual(v.spoken, list);
+  });
+  test("a piece that still has something in it is left out, not spoken", () => {
+    const rules = { ...copy, leftOver: (p) => (/BAD/.test(p) ? ["bad"] : []), chunks: () => ["fine one.", "BAD piece.", "fine two."] };
+    assert.deepEqual(pieces("x", rules), ["fine one.", "fine two."]);
+    assert.deepEqual(pieces("x", null), []); // no rules: nothing is spoken on a guess
+  });
+  test("nothing to say: empty, blank, only marks, not text", () => {
+    const l = made(voice());
+    for (const t of ["", "   ", "[pause]", "😀", null, undefined, 7, {}]) assert.equal(l.play("x", t), false, String(t));
+    assert.equal(l.state, "idle");
+  });
+  test("no voice, no button; a voice that arrives late gets one", async () => {
+    assert.equal(made(voice([])).available(), false);
+    assert.equal(createListener({ synth: null, Utterance: null, rules: copy }).available(), false);
+    assert.equal(createListener({ synth: voice(), Utterance: U, rules: null }).available(), false);
+    assert.equal(made(voice([])).play("x", "Hello there."), false);
+    const v = voice([]); let fire; v.addEventListener = (_, f) => { fire = f; };
+    const l = made(v), p = l.whenVoices(5000); v.getVoices = () => [{ name: "late" }]; fire(); assert.equal(await p, true);
+    assert.equal(await made(voice([])).whenVoices(5), false); // says no, and does not hang
+  });
+  test("play, pause, resume, stop; it ends by itself and says so", () => {
+    const v = voice(), seen = [], l = made(v, (s, id) => seen.push(`${s}:${id}`));
+    assert.equal(l.state, "idle"); // never starts by itself
+    assert.deepEqual(v.spoken, []);
+    l.play("m1", "One. Two."); const first = v.spoken.at(-1); l.pause(); assert.equal(l.state, "paused"); assert.equal(v.live.length, 0);
+    l.pause(); assert.equal(v.spoken.length, 1); // twice is once
+    l.resume(); assert.equal(l.state, "playing"); assert.equal(v.spoken.at(-1), first); assert.equal(v.spoken.length, 2); // the piece is said again: on Android synth.resume() stays silent
+    l.resume(); assert.equal(v.spoken.length, 2); assert.equal(v.paused + v.resumed, 0);
+    v.end(); assert.equal(l.state, "idle"); assert.deepEqual(seen, ["playing:m1", "paused:m1", "playing:m1", "idle:null"]);
+    l.pause(); l.resume(); assert.equal(v.spoken.length, 2); // nothing is playing
+  });
+  test("another Listen stops the first, and the first one's late events change nothing", () => {
+    const v = voice(), l = made(v), first = "A".repeat(150) + ". " + "B".repeat(150) + ".";
+    l.play("a", first); const old = v.live[0]; l.play("b", "Second message."); assert.equal(l.id, "b");
+    old.onend(); old.onerror({ error: "interrupted" }); // the first piece's late end and error
+    assert.equal(l.id, "b"); assert.equal(l.state, "playing"); assert.deepEqual(v.spoken, ["A".repeat(150) + ".", "Second message."]);
+    v.end(); assert.equal(l.state, "idle");
+  });
+  test("a voice that errors stops cleanly; a voice that throws does too", () => {
+    const v = voice(), l = made(v); l.play("a", "One."); v.live[0].onerror({ error: "synthesis-failed" }); assert.equal(l.state, "idle");
+    const bad = voice(); bad.speak = () => { throw new Error("no"); }; const l2 = made(bad); assert.doesNotThrow(() => l2.play("a", "One.")); assert.equal(l2.state, "idle");
+    const l3 = made(voice(), () => { throw new Error("screen"); }); assert.doesNotThrow(() => l3.play("a", "One."));
+  });
+  test("the player: opens the sheet, Stop and closing the sheet stop it, leaving the screen stops it", async () => {
+    const el = (tag, cls, text) => { const n = { tag, cls, text, kids: [], on: {}, append(...k) { this.kids.push(...k); }, addEventListener(e, f) { this.on[e] = f; }, setAttribute() {} }; Object.defineProperty(n, "textContent", { get: () => n.text, set: (v) => { n.text = v; } }); return n; };
+    const v = voice(); let closed = null, open = false; const sheet = { get isOpen() { return open; }, open(t, b, o) { open = true; closed = o.closed; this.box = b; }, close() { if (open) { open = false; closed?.(); } } };
+    const p = createPlayer({ sheet, el, synth: v, Utterance: U, load: async () => copy });
+    assert.equal(p.ok("Hello."), false); // before it is ready: no button
+    assert.ok(await p.ready()); assert.equal(p.ok("Hello."), true); assert.equal(p.ok("[pause]"), false);
+    assert.equal(await p.open("m1", "Sam", "[pause]"), false); assert.equal(open, false);
+    assert.equal(await p.open("m1", "Sam", "Hello there."), true); assert.equal(open, true); assert.equal(v.spoken.length, 1);
+    await p.open("m2", "Kit", "Second."); assert.deepEqual(v.spoken, ["Hello there.", "Second."]);
+    p.stop(); assert.equal(open, false); assert.equal(v.live.length, 0);
+    await p.open("m3", "Sam", "Third."); const [, row] = sheet.box.kids; row.kids[1].on.click(); assert.equal(open, false); assert.equal(v.live.length, 0);
+    await p.open("m4", "Sam", "Fourth."); sheet.close(); assert.equal(v.live.length, 0); // Back, Escape or a drag down
+    const none = createPlayer({ sheet, el, synth: voice([]), Utterance: U, load: async () => copy }); assert.equal(await none.ready(), null);
+    const lost = createPlayer({ sheet, el, synth: v, Utterance: U, load: async () => null }); assert.equal(await lost.ready(), null); // rules file missing: no button
+  });
+  test("the app wires it: no new tab, leaving stops it, a voice is needed for the buttons", () => {
+    const app = readFileSync(new URL("../harbor-app/app.js", import.meta.url), "utf8"), html = readFileSync(new URL("../harbor-app/index.html", import.meta.url), "utf8");
+    assert.match(app, /function route\(\) \{\n  player\?\.stop\(\)/);
+    assert.match(app, /addEventListener\("pagehide", \(\) => player\.stop\(\)\)/);
+    assert.match(readFileSync(new URL("../harbor-app/chat.js", import.meta.url), "utf8"), /close\(\) \{\n      talk\?\.cancel\(\); listen\?\.stop\(\);/);
+    assert.match(html, /id="catchup-listen"[^>]*hidden/);
+    assert.equal((html.match(/<nav class="tabs"[\s\S]*?<\/nav>/)?.[0].match(/<a /g) ?? []).length, 5);
+    assert.doesNotMatch(readFileSync(new URL("../harbor-app/listen.js", import.meta.url), "utf8"), /speak\(.*\)\s*;?\s*\n.*DOMContentLoaded|\.click\(\)/);
+  });
+});
+
+test("the four jobs in words (runway 138, part 2): not sent, unreadable and nobody stay different", async () => {
+  const { jobLines } = await import("../harbor-app/agents.js");
+  assert.equal(jobLines(undefined), null);
+  assert.match(jobLines(null)[0].name, /Could not read/);
+  assert.match(jobLines("x")[0].name, /Could not read/);
+  const l = jobLines([{ id: "a", title: "Bug reproducer", charter: "docs/charters/bug-reproducer.md", who: null }, { title: "PR builder", charter: "https://evil.example/x", who: "The engine on the order" }, null]);
+  assert.equal(l.length, 2);
+  assert.deepEqual(l[0].meta, ["nobody yet", "charter"]);
+  assert.equal(l[0].href, "docs/charters/bug-reproducer.md");
+  assert.equal(l[1].href, null); // only a charter path is a link
+  assert.deepEqual(jobLines([]), []);
+});
+
+// Runway 311, part 2: what is written with no signal waits on the phone and arrives once.
+{
+const bare = (s) => s.replace(/\s+/g, "");
+const wait = await import("../harbor-app/waiting.js");
+const T = Date.UTC(2027, 0, 10, 14, 0, 0);
+const memStore = (m = new Map()) => ({ getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k), m });
+/** Harbor's side, as the Worker and the intake keep it: one answer per key, a card version, and a way to lose the answer on the way back. */
+function fakeServer() {
+  const keys = new Map(), posted = [], s = { keys, posted, version: "card:p1", loseNext: 0, down: false };
+  s.fetch = async (url, init) => {
+    if (s.down) throw new TypeError("no signal");
+    const b = JSON.parse(init.body), reply = (status, j) => new Response(JSON.stringify(j), { status, headers: { "content-type": "application/json" } });
+    if (keys.has(b.key)) { if (s.loseNext) { s.loseNext--; throw new TypeError("answer lost"); } return reply(200, { ...keys.get(b.key), repeated: true }); }
+    const answer = b.kind === "vote" && b.cardVersion !== s.version ? { outcome: "card changed", reason: "This card changed. Look again." } : { outcome: "sent" };
+    keys.set(b.key, answer); if (answer.outcome === "sent") posted.push({ kind: b.kind, key: b.key, text: b.text, card: b.card });
+    if (s.loseNext) { s.loseNext--; throw new TypeError("answer lost"); }
+    return reply(200, answer);
+  };
+  return s;
+}
+/** One lock shared by every window on the phone, with the same "ifAvailable" answer the browser gives. */
+const lockSet = () => { const l = { busy: false, async request(_name, _opts, f) { if (l.busy) return f(null); l.busy = true; try { return await f({}); } finally { l.busy = false; } } }; return l; };
+const make = (server, m = new Map(), extra = {}) => { let t = T; const clock = { now: () => t, set: (x) => { t = x; } }; const w = wait.createWaiting({ api: "https://api.example", apex: "https://apex.example", storage: memStore(m), now: clock.now, locks: null, f: server.fetch, ...extra }); w.enter("u1"); return { w, clock, m }; };
+const idea = (key, text) => ({ key, kind: "idea", thread: "inbox", text });
+
+describe("waiting.js (311)", () => {
+  test("proof: it is src/phone-outbox.ts with its types taken out (spaces do not count)", () => {
+    const ts = stripTypeScriptTypes(readFileSync(new URL("../src/phone-outbox.ts", import.meta.url), "utf8"));
+    const js = readFileSync(new URL("../harbor-app/waiting.js", import.meta.url), "utf8");
+    const a = js.indexOf("// ---- copy of src/phone-outbox.ts ----") + "// ---- copy of src/phone-outbox.ts ----".length, b = js.indexOf("// ---- end of the copy of src/phone-outbox.ts ----");
+    assert.ok(a > 40 && b > a);
+    assert.equal(bare(js.slice(a, b)), bare(ts));
+  });
+  test("two ideas and a vote with no signal arrive once each when the signal returns", async () => {
+    const srv = fakeServer(); let on = false; const { w } = make(srv, new Map(), { online: () => on });
+    assert.equal(w.add(idea("a", "First idea")).ok, true); assert.equal(w.add(idea("b", "Second idea")).ok, true);
+    assert.equal(w.add({ key: "c", kind: "vote", thread: "sp1/p1", card: "H-ABCDEF:1", cardVersion: "card:p1" }).ok, true);
+    assert.equal(w.summary(), "3 waiting to send");
+    assert.equal(await w.flush(), "offline"); assert.equal(srv.posted.length, 0);
+    on = true; assert.equal(await w.flush(), "done");
+    assert.deepEqual(srv.posted.map((p) => p.key), ["a", "b", "c"]); assert.equal(w.summary(), "Nothing waiting"); assert.equal(w.count(), 0);
+    assert.equal(await w.flush(), "done"); assert.equal(srv.posted.length, 3);
+  });
+  test("the answer to the first is lost: it is asked again with the same key and arrives once", async () => {
+    const srv = fakeServer(); srv.loseNext = 1; const { w, clock } = make(srv);
+    w.add(idea("a", "First idea")); w.add(idea("b", "Second idea"));
+    assert.equal(await w.flush(), "waiting"); assert.equal(srv.posted.length, 1); assert.equal(w.count(), 2); // the second waits behind it: same thread
+    await w.flush(); assert.equal(srv.posted.length, 1); // not due yet: nothing is sent
+    clock.set(T + 6000); await w.flush();
+    assert.deepEqual(srv.posted.map((p) => p.key), ["a", "b"]); assert.equal(w.count(), 0);
+    assert.equal(w.result("a").repeated, true);
+  });
+  test("a vote on a changed card is not counted and comes back as 'This card changed. Look again'", async () => {
+    const srv = fakeServer(); srv.version = "card:p2"; const { w } = make(srv);
+    w.add({ key: "v", kind: "vote", thread: "sp1/p1", card: "H-ABCDEF:1", cardVersion: "card:p1" });
+    await w.flush(); assert.equal(srv.posted.length, 0);
+    const it = w.list().list[0]; assert.equal(it.state, "refused"); assert.match(it.reason, /^This card changed\. Look again/);
+    assert.equal(w.summary(), "1 needs you");
+    const seen = []; w.listen((e) => seen.push(e.outcome)); assert.equal(w.remove("v").ok, true); assert.equal(w.count(), 0); assert.deepEqual(seen, []);
+  });
+  test("two windows on one phone never send the same thing twice", async () => {
+    for (const locks of [null, lockSet()]) {
+      const srv = fakeServer(), m = new Map(), one = make(srv, m, { locks }), two = make(srv, m, { locks });
+      one.w.add(idea("a", "Only once")); one.w.add({ key: "c", kind: "vote", thread: "sp1/p1", card: "H-ABCDEF:1", cardVersion: "card:p1" });
+      await Promise.all([one.w.flush(), two.w.flush(), one.w.flush(), two.w.flush()]);
+      one.clock.set(T + 999_000); two.clock.set(T + 999_000); await Promise.all([one.w.flush(), two.w.flush()]);
+      assert.deepEqual(srv.posted.map((p) => p.key).sort(), ["a", "c"]);
+    }
+  });
+  test("a restart in the middle of a send keeps the key; the server answers with what it did", async () => {
+    const srv = fakeServer(), m = new Map(), locks = lockSet(); const a = make(srv, m, { locks });
+    a.w.add(idea("a", "Half sent")); srv.keys.set("a", { outcome: "sent" }); srv.posted.push({ key: "a" }); // it arrived, and the app closed before it heard
+    const s = JSON.parse(m.get("harbor-waiting")); s.list = JSON.stringify(JSON.parse(s.list).map((x) => ({ ...x, state: "sending", sendingAt: T - 1000 }))); m.set("harbor-waiting", JSON.stringify(s));
+    const b = make(srv, m, { locks }); b.clock.set(T + 6000); await b.w.flush();
+    assert.equal(b.w.count(), 1); b.clock.set(T + 12_000); await b.w.flush(); // the left-over send counts as no answer, retried after 5 seconds
+    assert.equal(srv.posted.length, 1); assert.equal(b.w.count(), 0);
+  });
+  test("could not read, nothing waiting and not kept are three answers; a broken list is never replaced or counted as 0", () => {
+    const srv = fakeServer(), m = new Map([["harbor-waiting", "{broken"]]), w = make(srv, m).w;
+    assert.equal(w.count(), null); assert.equal(w.summary(), "Could not read the list."); assert.equal(w.list().ok, false);
+    assert.equal(w.add(idea("a", "x")).ok, false);
+    const fine = make(fakeServer()).w; assert.equal(fine.count(), 0); assert.equal(fine.summary(), "Nothing waiting");
+    const full = make(fakeServer(), new Map(), { storage: { getItem: () => JSON.stringify({ who: "u1", list: "[]" }), setItem() { throw new Error("QuotaExceededError"); }, removeItem() {} } });
+    assert.equal(full.w.add(idea("a", "x")).ok, false); assert.match(full.w.add(idea("a", "x")).error, /Could not keep/);
+  });
+  test("empty input, odd names and a merge are refused; words are kept exactly", () => {
+    const w = make(fakeServer()).w, odd = "  Tide ‮\u0000 \"quoted\" ünïcödé ☃ 潮 <b>x</b>\n";
+    assert.equal(w.add(idea("e", "")).ok, false); assert.equal(w.add(idea("e", "   \n")).ok, false);
+    assert.equal(w.add({ key: "m", kind: "merge", thread: "t" }).ok, false); assert.equal(w.add({ key: "d", kind: "deploy", thread: "t", text: "x" }).ok, false);
+    assert.equal(w.add(idea("o", odd)).ok, true); assert.equal(w.list().list[0].text, odd); assert.equal(w.count(), 1);
+  });
+  test("a different person signing in finds nothing of the last person's; sign-out can delete what waits", () => {
+    const m = new Map(), a = make(fakeServer(), m).w; a.add(idea("a", "mine")); a.add(idea("b", "mine too"));
+    const w = wait.createWaiting({ storage: memStore(m), now: () => T, locks: null });
+    assert.equal(w.enter("u1"), 0); assert.equal(w.count(), 2); // the same person: kept
+    assert.equal(w.enter("u2"), 2); assert.equal(w.count(), 0); assert.equal(w.person, "u2");
+    w.add(idea("c", "x")); assert.equal(w.clear(), true); assert.equal(w.count(), 0);
+  });
+  test("sendOnce: sent, waiting, refused (taken out, words handed back) and not kept", async () => {
+    const srv = fakeServer(), { w } = make(srv);
+    assert.equal((await wait.sendOnce(w, { kind: "message", thread: "sp1/r1", text: "hello" })).state, "sent");
+    srv.down = true; assert.equal((await wait.sendOnce(w, { kind: "message", thread: "sp1/r1", text: "later" })).state, "waiting"); assert.equal(w.count(), 1);
+    srv.down = false; srv.version = "card:p2";
+    const r = await wait.sendOnce(w, { kind: "vote", thread: "sp1/p1", card: "H-ABCDEF:1", cardVersion: "card:p1" }); assert.equal(r.state, "refused"); assert.equal(r.changed, true); assert.equal(w.has(w.list().list.find((x) => x.kind === "vote")?.key ?? "none"), false);
+    assert.equal((await wait.sendOnce(make(fakeServer()).w, { kind: "merge", thread: "t" })).state, "error");
+  });
+  test("another send holding the lock is not 'no signal': two quick votes are both sent (review)", async () => {
+    const srv = fakeServer(), slow = srv.fetch; srv.fetch = async (...x) => { await new Promise((r) => setTimeout(r, 120)); return slow(...x); };
+    const { w } = make(srv, new Map(), { locks: lockSet(), f: (...x) => srv.fetch(...x) }), v = (c) => wait.sendOnce(w, { kind: "vote", thread: "sp1/p1", card: `${c}:1`, cardVersion: "card:p1" });
+    assert.deepEqual((await Promise.all([v("H-AAAAAA"), v("H-BBBBBB")])).map((r) => r.state), ["sent", "sent"]); assert.equal(srv.posted.length, 2);
+  });
+  test("the screens use the outbox, say so on iPhone, and never put words in as markup", () => {
+    const src = (f) => readFileSync(new URL(`../harbor-app/${f}`, import.meta.url), "utf8");
+    for (const f of ["compose.js", "chat.js", "deck.js"]) assert.match(src(f), /sendOnce/, f);
+    assert.doesNotMatch(src("waiting.js"), /\.innerHTML\s*=|insertAdjacentHTML/);
+    assert.match(src("index.html"), /id="waiting-line"/);
+    assert.equal(wait.onIphone({ userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)" }), true); assert.equal(wait.onIphone({ userAgent: "Android", platform: "Linux armv8l" }), false);
+    assert.match(wait.IPHONE_LINE, /nothing is sent in the background/);
+  });
+});
+}

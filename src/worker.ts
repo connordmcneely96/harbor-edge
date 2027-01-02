@@ -22,6 +22,7 @@
  */
 import { DAILY_RECORDINGS, LINES as VOICE_LINES, WHISPER_MODEL, dayOf, heard, sizeCheck, toBase64 } from "./voice-text";
 import { readNotes } from "./fix";
+import { put as phonePut } from "./phone-outbox";
 import { focusOk, readQuiet } from "./later";
 import { readSub } from "./push";
 import { Container, getContainer } from "@cloudflare/containers";
@@ -311,6 +312,7 @@ const worker = {
     }
     if (url.pathname === CATCHUP_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) return catchUpRoute(request, env, url);
     if (url.pathname === IDEA_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) return ideaRoute(request, env, url);
+    if (url.pathname === PHONE_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) return phoneRoute(request, env, url);
     if (url.pathname === BUTTONS_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return buttonsRoute(request, env, url);
     }
@@ -667,6 +669,60 @@ async function buttonsRoute(request: Request, env: Env, url: URL): Promise<Respo
   return message ? p.say(200, { message }) : p.say(404, { error: "It isn't waiting any more." });
 }
 
+const PHONE_PATH = "/api/v1/phone/send";
+const ID = /^[^\s/?#%\\]{1,120}$/u;
+/**
+ * POST /api/v1/phone/send (311): one idea, message or vote that was written with no signal. The key is made on the phone and kept
+ * here 30 days: the same key again gives the first answer and sends nothing. The send itself goes to Rowboat as the person,
+ * with their own sign-in. A vote carries the card version the person saw; a changed card is not counted.
+ * thread: idea "<space>"; message "<space>" or "<space>/<root>"; vote "<space>/<poll message>" with card "<H-ID>:<answer>".
+ * People only. Merge, deploy, spending, sign-in and settings are not here and never will be.
+ */
+async function phoneRoute(request: Request, env: Env, url: URL): Promise<Response> {
+  const p = await personPost(request, env, url, 200_000);
+  if (p instanceof Response) return p;
+  const b = p.body ?? {};
+  const made = phonePut([], { key: b.key as string, kind: b.kind as "idea", thread: b.thread as string, text: b.text as string, card: b.card as string, cardVersion: b.cardVersion as string }, Date.now());
+  if (!made.ok || (b.key as string).length > 200 || ((b.text as string | undefined)?.length ?? 0) > 60_000) return p.say(400, { error: made.ok ? "That is too long to send." : made.error });
+  const item = made.item, who = p.member.id!;
+  const [space, second] = item.thread.split("/"), extra = item.thread.split("/").length;
+  if (!ID.test(space!) || extra > 2 || (second !== undefined && !ID.test(second))) return p.say(400, { error: "That thread can not be read." });
+  const vote = item.kind === "vote" ? /^(H-[0-9A-Z]{4,12}):(\d{1,3})$/.exec(item.card!) : null;
+  if (item.kind === "vote" && (!vote || !second)) return p.say(400, { error: "That vote can not be read." });
+  if (item.kind === "idea" && second) return p.say(400, { error: "An idea goes to a space, not a thread." });
+
+  const took = await (async () => intakeOf(env).phoneTake(who, item.key, Date.now(), item.kind === "vote"))().catch(() => null);
+  if (!took) return p.say(503, { outcome: "no answer", error: "Harbor could not look the key up. Nothing was sent." });
+  if (took.state === "done") return p.say(200, { ...took.answer, repeated: true });
+  if (took.state === "busy") return p.say(409, { outcome: "no answer", error: "It is being sent from another window." });
+
+  const keep = async (answer: { outcome: "sent" | "refused" | "card changed"; reason?: string; messageId?: string }) => {
+    await (async () => intakeOf(env).phoneDone(who, item.key, answer))().catch(() => {}); // unsaved: the key stays in flight, and a later try says it could not tell
+    return p.say(200, answer);
+  };
+  if (vote) {
+    const now = await (async () => intakeOf(env).phoneVersion(vote[1]!))().catch(() => undefined);
+    if (now === undefined) { await (async () => intakeOf(env).phoneRelease(who, item.key))().catch(() => {}); return p.say(503, { outcome: "no answer", error: "Harbor could not read the card." }); }
+    if (now === null) return keep({ outcome: "refused", reason: "This card is not waiting any more. It may be decided already." });
+    if (now !== String(item.cardVersion)) return keep({ outcome: "card changed", reason: "This card changed. Look again." });
+  }
+  const path = vote ? `/v1/spaces/${encodeURIComponent(space!)}/messages/${encodeURIComponent(second!)}/poll/votes` : `/v1/spaces/${encodeURIComponent(space!)}/messages`;
+  const payload = vote ? { answerId: Number(vote[2]), action: "add", actingMode: "direct" } : { ...(second ? { threadRoot: second } : {}), body: item.text, actingMode: "direct" };
+  const to = new URL(path, url);
+  const sent = await proxyToHarbor(new Request(to, { method: "POST", headers: { ...bridgeAuthHeaders(request), "content-type": "application/json" }, body: JSON.stringify(payload) }), env, to).catch(() => null);
+  // It never reached Rowboat, or Rowboat was not ready, or the sign-in ended: nothing was sent, the key is free, try again later.
+  if (!sent || sent.status === 401 || sent.status === 429 || sent.status === 502 || sent.status === 503 || sent.status === 504) {
+    await (async () => intakeOf(env).phoneRelease(who, item.key))().catch(() => {});
+    return p.say(sent?.status === 401 ? 401 : 503, { outcome: "no answer", error: sent?.status === 401 ? "signed out" : "Rowboat did not answer." });
+  }
+  if (sent.ok) {
+    const messageId = vote ? undefined : ((await sent.json().catch(() => null)) as { message?: { id?: unknown } } | null)?.message?.id;
+    return keep({ outcome: "sent", ...(typeof messageId === "string" ? { messageId } : {}) });
+  }
+  if (sent.status >= 400 && sent.status < 500) return keep({ outcome: "refused", reason: `Not accepted (HTTP ${sent.status}).${vote ? " It may be closed already." : ""}` });
+  return p.say(502, { outcome: "no answer", error: "Rowboat failed in the middle. Harbor can not tell if it was sent." }); // the key stays in flight; after a minute it comes back as "could not tell", never sent again
+}
+
 const IDEA_PATH = "/api/v1/idea";
 /** POST /api/v1/idea {text, repo}: an idea with its repo picked (65). People only. It drafts a spec; approving it stays a separate tap. */
 async function ideaRoute(request: Request, env: Env, url: URL): Promise<Response> {
@@ -835,7 +891,7 @@ const isAgent = (m: Member) => m.kind === "agent" || !!m.ownerId || !!m.agentKin
  * A tap from the Harbor app that changes something: POST, our own web origin, JSON, and a signed-in person.
  * Method and Origin are refused before anything is read or run; an agent's key is refused.
  */
-async function personPost(request: Request, env: Env, url: URL): Promise<Response | { say: Say; member: Member; body: Record<string, unknown> | null }> {
+async function personPost(request: Request, env: Env, url: URL, limit = 6000): Promise<Response | { say: Say; member: Member; body: Record<string, unknown> | null }> {
   const allowed = env.WEB_DOMAIN ? `https://${env.WEB_DOMAIN}` : "";
   const origin = request.headers.get("Origin");
   const originOk = !!allowed && origin === allowed;
@@ -855,7 +911,7 @@ async function personPost(request: Request, env: Env, url: URL): Promise<Respons
   if (isAgent(member)) return say(403, { error: "an agent is refused; sign in as a person" });
   const raw = await request.text().catch(() => "");
   let body: Record<string, unknown> | null = null;
-  try { body = raw.length <= 6000 ? JSON.parse(raw) : null; } catch { body = null; }
+  try { body = raw.length <= limit ? JSON.parse(raw) : null; } catch { body = null; }
   return { say, member, body: body && typeof body === "object" && !Array.isArray(body) ? body : null };
 }
 
