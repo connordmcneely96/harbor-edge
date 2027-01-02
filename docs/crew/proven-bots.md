@@ -100,6 +100,8 @@ Bug fix, Website Ops, Engineering manager. They end in a pull request or a ticke
 
 **Build first: Bug fix.** Reports come in already, and a fixed bug is easy to count. Start it on request, not nightly.
 
+One at a time: `@LLD Agent try bot <name>, for <job>`, `@LLD Agent bot verdict keep|change|stop, <why>`, `@LLD Agent bot trials`. A second trial is refused for seven days.
+
 ## The rules these teams share
 
 - One boss that never does the work, and at most six bots on a project.

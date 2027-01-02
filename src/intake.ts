@@ -129,6 +129,7 @@ import { heldLineToday, heldMailLine, mailRef, markRead as markMailRead, pending
 import { saveAndCheck, sameMeaning, sayResult } from "./read-back";
 import { ANSWER_MS, CHAT_MS, OnePass, within } from "./within";
 import { changeMap, readMap, sprintHistory, type Kv, type SprintMap } from "./state-writes"; // runway 165, part 2
+import { botTrial, dueQuestions, type BotTrialCmd } from "./bot-trial";
 import { dropReceipt, ensureDocReceipts, listReceipts, recordChange, undo as undoReceipt } from "./doc-receipt";
 import { countSay, fetchCopy, keepEvent, listCopies } from "./event-copy";
 import { dropOne, ensureResends, keep, keepFailed, listSetAside, noticeTick, sendOne, tick as resendTick, tryAgain, watchSend, type DeadLetterCmd, type Place, type Seen } from "./dead-letter";
@@ -4577,6 +4578,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const last = await this.ctx.storage.get<{ at?: string; status?: string }>("roomrec:last");
       if (last?.at && Date.parse(last.at) >= nightAt) this.routineRan("nightly-record", Date.parse(last.at), last.status !== "failed");
     } catch { /* never stops the watch */ }
+    await this.botTrialQuestions().catch(() => {}); // runway 175, part 2: never stops the watch
     if (!this.env.INTAKE_GH_TOKEN || (await this.paused())) return;
     for (const u of unsettled(this.ctx.storage.sql).filter((x) => !x.told)) { // 39: said once, by a person settled
       this.ctx.storage.sql.exec("UPDATE effects SET told = 1 WHERE key = ?", u.key);
@@ -7392,6 +7394,19 @@ msg.className=r.ok?'':'warn';msg.textContent=r.ok?'✅ '+r.text:r.error;if(r.ok)
         read: async (page) => { const { repo, path } = split(page); try { return fromB64(((await this.gh("GET", `/repos/${repo}/contents/${path}`)) as { content: string }).content); } catch (err) { if (String(err).includes("→ 404")) return null; throw err; } },
         write: async (page, text) => { const { repo, path } = split(page); await this.putFile(repo, path, () => text, `Undo: ${path.split("/").pop()} put back by ${who}`); } });
     } catch { return "Could not read the receipts. That is not the same as none on record."; }
+  }
+
+  /** Runway 175, part 2: `@LLD Agent try bot …`, `bot verdict …`, `bot trials` (src/bot-trial.ts). Never throws; an agent can't start, end or judge a trial. */
+  async botTrials(c: BotTrialCmd, who: { id: string; name: string; agent: boolean }, spaceId: string, rootId: string): Promise<string> {
+    try {
+      const priv = await this.isPrivateSpace(spaceId).catch(() => true); // can't tell: private
+      return botTrial(this.ctx.storage.sql, c, { id: who.id, name: who.name, person: !who.agent }, { spaceId, rootId, private: priv }, Date.now());
+    } catch { return "Could not read the bot trials. That is not the same as none on record."; }
+  }
+  /** The week-over question, in the thread where the trial was asked. Not while paused. */
+  private async botTrialQuestions(): Promise<void> {
+    if (await this.paused()) return;
+    for (const q of dueQuestions(this.ctx.storage.sql, Date.now())) await this.say(q.spaceId, q.rootId, q.body);
   }
 
   /** Runway 205, part 2: an agent's progress note or review form in a thread (src/progress-note.ts). Keeps it; never replies; never throws. */
