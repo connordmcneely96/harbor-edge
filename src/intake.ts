@@ -103,6 +103,7 @@ import type { Breakers } from "./breaker";
 import { promptHasNote, reuseKey, sqlReuseStore, withReuse, type ReuseStore } from "./answer-reuse";
 import { checkPull as checkRules, ruleStatusLine, KEY as RULES_KEY } from "./loop-rules";
 import { nameOf as briefName, threadNotes, writeBrief, type BriefMsg } from "./handoff-brief";
+import { claimNotes, DAILY_CAP as CLAIM_DAILY_CAP } from "./claim-source";
 import { failureSignature, judge, loadThread, loopStatusLine, noteDone, noteFailure, stopLine, type LoopEvent, type LoopRole, type ThreadLoop } from "./loop-guard";
 import { buildContract, checkContract, gateSpec, normalizeDraft, renderContract, renderSpec, specDigest, writerPrompt, type Draft, type GateResult } from "./spec";
 import { craftRoute, scrapeRoute } from "./craft-anything";
@@ -5361,6 +5362,24 @@ export class IntakeBrain extends DurableObject<Env> {
     const n = threadNotes(msgs, stopped, names ?? {}, Date.now());
     for (const body of [n.missing, n.ask]) {
       if (body) await this.harbor("POST", "/v1/spaces/" + encodeURIComponent(spaceId) + "/messages", { threadRoot: rootId, body, actingMode: "direct" });
+    }
+    await this.claimSourceNotes(spaceId, rootId, msgs, stopped);
+  }
+
+  /** Runway 147, part 2: an agent's hand-over that claims a finished thing with no link goes back once. At most CLAIM_DAILY_CAP lines a day. */
+  private async claimSourceNotes(spaceId: string, rootId: string, msgs: BriefMsg[], stopped: boolean): Promise<void> {
+    const day = new Date().toISOString().slice(0, 10);
+    let sent: number | null;
+    try {
+      const v = (await this.ctx.storage.get("claimsrc")) as { day?: string; n?: number } | undefined;
+      sent = v === undefined ? 0 : typeof v.n === "number" && Number.isFinite(v.n) && typeof v.day === "string" ? (v.day === day ? v.n : 0) : null; // unreadable is not 0
+    } catch { sent = null; }
+    const r = claimNotes(msgs, stopped, Date.now(), sent);
+    for (const body of r.posts) {
+      if (sent === null || sent >= CLAIM_DAILY_CAP) break;
+      await this.harbor("POST", "/v1/spaces/" + encodeURIComponent(spaceId) + "/messages", { threadRoot: rootId, body, actingMode: "direct" });
+      sent++;
+      await this.ctx.storage.put("claimsrc", { day, n: sent });
     }
   }
 

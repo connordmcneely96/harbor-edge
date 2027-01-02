@@ -126,6 +126,18 @@ export default { async test() {
   assert.equal(plainWords("_a_ @b"), "a b");
 } };`));
 
+test("the claim check reads a claim and a source in Cloudflare's own runtime", () => inWorkerd(`import assert from "node:assert/strict";
+import { claimNotes, findClaim, hasSource } from "./src/claim-source.ts";
+export default { async test() {
+  assert.deepEqual(findClaim("Tests pass, please merge"), { status: "claim", claim: "Tests pass" });
+  assert.equal(findClaim(7).status, "could not read");
+  assert.equal(hasSource("tests pass https://github.com/o/r/actions/runs/1"), true);
+  const now = 1_800_000_000_000;
+  const m = { id: "m1", authorId: "a", role: "agent", mentions: ["b"], body: "Tests pass, please merge", at: now - 1000 };
+  assert.equal(claimNotes([m], false, now, 0).posts.length, 1);
+  assert.equal(claimNotes([m], false, now, null).posts.length, 0);
+} };`));
+
 test("the silence watch stores its state and reads Harbor's own tables in a real Durable Object", () => inWorkerd(`import assert from "node:assert/strict";
 import { DurableObject } from "cloudflare:workers";
 import { silenceWatch, silenceLine } from "./src/silence.ts";
