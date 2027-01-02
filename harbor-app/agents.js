@@ -5,6 +5,7 @@
 import { mintSession } from "./session.js";
 import { el } from "./progress.js";
 import { buzz } from "./pwa.js";
+import { createBuilders } from "./builders.js";
 
 const NAME = { claude: "Claude", "grok-chief": "Chief of Staff, Grok", "gemini-agent": "Gemini", antigravity: "Antigravity" };
 const STATE = { working: ["Working", ""], quiet: ["No word", "blocked"], blocked: ["Needs you", "blocked"], failed: ["Failed", "fail"], done: ["Finished", "merged"] };
@@ -203,6 +204,7 @@ export function cardLines(c) {
 
 export function createAgents({ api, apex, $, sheet, ask }) {
   let data = null, budget = null, open = false, timer = 0, busy = false, shown = null; // shown: the run in the sheet
+  const builders = createBuilders({ api, apex, $, sheet }); // runway 320
   const send = async (path, body) => {
     const go = () => fetch(`${api}/api/v1/agents/${path}`, { method: "POST", credentials: "include", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     let r = await go(); if (r.status === 401 && apex && (await mintSession(apex))) r = await go();
@@ -375,6 +377,7 @@ export function createAgents({ api, apex, $, sheet, ask }) {
     $("agents-budget").replaceChildren(...budgetLis, ...usageLis);
     $("agents-budget-wrap").hidden = !rows.length && !use.length;
     try { drawWaiting(d.waiting); } catch { /* the waiting list never stops the rest of the screen */ }
+    try { builders.draw(); builders.load(); } catch { /* the builders never stop the rest of the screen */ }
     try { drawJobs(d.jobs); } catch { /* the jobs never stop the rest of the screen */ }
     try { drawPlan(d.notOnPlan); } catch { /* naming never stops the rest of the screen */ }
     try { drawTrust(d.trust); } catch { /* the levels never stop the rest of the screen */ }

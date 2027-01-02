@@ -1451,3 +1451,17 @@ describe("waiting.js (311)", () => {
   });
 });
 }
+
+// Runway 320, part 1: the Builders part of the Agents tab.
+test("builders part: rows in order, not on record is not 0, could not read is not nothing, no HTML from the server", async () => {
+  const { builderRows, ordersFor, givenList } = await import("../harbor-app/builders.js");
+  const b = (id, kind, state, count, x = {}) => ({ id, name: id, kind, state, stateText: state, cost: "Free", count, ...x });
+  const rows = builderRows({ builders: [b("a", "free", "proven", { text: "2 built, 1 merged", tone: "" }), b("m", "browser", "untried", { text: "not on record", tone: "" }, { page: "https://x.example" }), b("f", "free", "trial", { text: "could not read", tone: "blocked" }), b("j", "browser", "untried", undefined, { page: "javascript:alert(1)" }), null] });
+  assert.equal(rows.length, 4);
+  assert.match(rows[0].meta.join(), /2 built, 1 merged/); assert.match(rows[1].meta.join(), /not on record/); assert.equal(rows[2].warn, true); assert.match(rows[3].meta.join(), /Orders: not on record/); assert.equal(rows[3].page, null);
+  assert.equal(builderRows(undefined), null); assert.equal(builderRows({}), null);
+  const view = { orders: [{ number: 1, title: "<b>x</b>", free: true, browser: true }, { number: 2, title: "y", free: false, browser: true }], given: [2, "x", 3.5] };
+  assert.deepEqual(ordersFor(view, "free"), [{ number: 1, title: "<b>x</b>" }]); assert.equal(ordersFor(view, "browser").length, 2);
+  assert.equal(ordersFor({ orders: "could not read" }, "free"), null); assert.deepEqual(ordersFor({ orders: [] }, "free"), []); assert.deepEqual(givenList(view), [2]);
+  const src = readFileSync(new URL("../harbor-app/builders.js", import.meta.url), "utf8"); assert.ok(!/innerHTML|insertAdjacentHTML/.test(src));
+});

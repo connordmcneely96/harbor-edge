@@ -42,6 +42,7 @@ import { callTool, checkPlan, listGated, mcpIntent, mcpServers, tokenVar, type M
 import { LISTING_START, approveTool, checkTool, gateFor, gateStates, gateStatus, switchTool, toolGateIntent, turnOff, type SwitchAnswer, type SwitchRequest } from "./tool-gate";
 import { connectionsText, cutServer, openConnection, parseScopeCommand, scopeRefusal, spaceRefs, type ScopeCommand } from "./connection-scope";
 import { renderSkill, renderSkills, skillsIntent } from "./skills";
+import { buildersIntent } from "./builders";
 import { payIntent } from "./provider-rules";
 import { nightCommand } from "./night-shift"; // runway 284, part 2
 import { lookCommand } from "./second-look"; // runway 42
@@ -553,6 +554,8 @@ export class AgentBrain extends DurableObject<Env> {
       const qz = action === "chat" ? quizIntent(inv.trigger.body, selfName) : null;
       if (qz) await this.loadNames(); // who is an agent must be known before anything is stored
       if (qz) return void (await say(await intake.quizReply(qz, { id: inv.trigger.authorId, agent: this.agents.has(inv.trigger.authorId), admin: this.mayResume(inv.trigger.authorId, this.names.get(inv.trigger.authorId) ?? "someone") }, spaceId, inv.id)));
+      const bi = action === "chat" ? buildersIntent(withoutSelf(inv.trigger.body, selfName)) : null; // runway 320: the list of builders, and giving an order to one
+      if (bi) { await this.loadNames(); return void (await say(await intake.buildersSay(bi, { name: this.names.get(inv.trigger.authorId) ?? "someone", agent: this.agents.has(inv.trigger.authorId) }).catch(() => "Could not read GitHub, so nothing changed."))); }
       const ug = action === "chat" ? usageIntent(withoutSelf(inv.trigger.body, selfName)) : null; // runway 76: counts only, never a percent of a plan
       if (ug) return void (await say(ug === "plan" ? PLAN_NOT_ON_RECORD : await intake.usageReply()));
       if (action === "chat" && boxIntent(inv.trigger.body, selfName)) return void (await say(await intake.boxCheck().catch(() => "📦 Box check: could not read the workflow.")));

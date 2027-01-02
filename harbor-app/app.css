@@ -606,3 +606,7 @@ html[data-way="forward"]{--from:28px;--to:-28px}html[data-way="back"]{--from:-28
 .wait-head{margin:0 0 6px}.wait-text{margin:0 0 10px;white-space:pre-wrap}
 .wait-acts{display:flex;flex-wrap:wrap;gap:8px}.wait-acts button{min-height:44px}.wait-row textarea{width:100%;box-sizing:border-box;font:inherit;font-size:1rem}
 .foot-link{background:none;border:0;padding:12px 8px;font:inherit;color:inherit;text-decoration:underline;cursor:pointer;min-height:44px}
+
+/* Builders (runway 320): a tick row in the order picker keeps a 44px target and wraps long titles */
+.pick-row{display:flex;gap:8px;align-items:flex-start;min-height:44px;padding:8px 0;overflow-wrap:anywhere}.pick-row input{width:22px;height:22px;flex:none;margin:0}
+.builder-sheet textarea{width:100%;box-sizing:border-box;margin:8px 0;font:inherit;overflow-wrap:anywhere}
