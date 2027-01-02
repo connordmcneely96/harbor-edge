@@ -97,10 +97,6 @@ export const unreadText = () => `${MARK}: could not read GitHub, so this order w
 export const overlapText = (other: number, shared: string[]) => `${MARK}: #${other} is also running and wants ${list(shared)}. Both go on; the branches are joined afterwards. Nothing stopped.`;
 export const waitText = (other: number, made: string[]) => `${MARK}: waits. #${other} makes the same new file: ${list(made)}. This order starts when #${other} is done.`;
 export const strayText = (files: string[]) => `${MARK}: this pull request changes files its order does not list: ${list(files)}. Nothing is blocked; a person reads it.`;
-export const faultText = (a: Try, b: Try) => {
-  const day = (t: Try) => new Date(t.at).toISOString().slice(0, 16).replace("T", " ") + " UTC";
-  return `${MARK}: two tries failed the same way, so a person takes over.\n- ${day(a)} · ${plain(a.agent, 24)} · ${plain(a.why)}\n- ${day(b)} · ${plain(b.agent, 24)} · ${plain(b.why)}`;
-};
 
 // ── the flow, with every outside call passed in ─────────────────────────────────────────────────────────────────────
 export interface OrderIO {
@@ -246,8 +242,7 @@ export async function checkFaults(io: OrderIO, repo: string, n: number): Promise
     if (await io.get(key)) return "already told";
     await io.put(key, Date.now());
     try {
-      await io.gh("POST", `/repos/${repo}/issues/${n}/comments`, { body: faultText(pair[0], pair[1]) });
-      await io.gh("POST", `/repos/${repo}/issues/${n}/labels`, { labels: ["needs-human"] });
+      await io.gh("POST", `/repos/${repo}/issues/${n}/labels`, { labels: ["needs-human"] }); // the hand-over page (src/handover.ts) names both tries: no second comment
     } catch (err) { await io.del(key); throw err; }
     await takeReadyOff(io, repo, n);
     return "a person";

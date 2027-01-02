@@ -4442,7 +4442,7 @@ export class IntakeBrain extends DurableObject<Env> {
       if (payload.action === "synchronize" && pr.head?.sha) await this.fixAnswered(repo, pr.number, pr.head.sha); // 304
       recordPullWebhook(this.ctx.storage.sql, repo, payload.action, pr);
       if (payload.action !== "closed") await this.guardPull(repo, pr);
-      if (["opened", "synchronize", "reopened"].includes(String(payload.action)) && this.env.INTAKE_GH_TOKEN) { // runway 188: one line, blocks nothing
+      if (String(payload.action) === "opened" && this.env.INTAKE_GH_TOKEN) { // runway 188: one line, blocks nothing. Only when it opens: a later push may join other branches to it on purpose
         const no = Number((pr.body ?? "").match(PR_CLOSES)?.[1] ?? (pr.head?.ref ?? "").match(/issue-(\d+)/)?.[1] ?? 0);
         if (no) await checkPull(this.orderIO(), repo, pr, no).catch(() => {});
       }

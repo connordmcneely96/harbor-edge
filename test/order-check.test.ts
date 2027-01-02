@@ -181,18 +181,17 @@ describe("two failed tries with one fault", () => {
     assert.equal(sameFault([t(2, "details kept in its own thread"), t(1, "details kept in its own thread")]), null);
     assert.equal(sameFault([]), null);
   });
-  test("a person is told once, with both tries named, and the order leaves the train", async () => {
+  test("a person gets it once, and the order leaves the train; the hand-over page names both tries", async () => {
     const a = order(80, {}, ["train", "ready", "building"]), io = world([a]);
     io.tries = () => [t(Date.parse("2027-01-01T10:00:00Z"), "tests failed"), t(Date.parse("2027-01-01T08:00:00Z"), "tests failed", "failed", "grok")];
     assert.equal(await checkFaults(io, R, 80), "a person");
-    assert.match(io.comments[0]![1], /2027-01-01 10:00 UTC · claude · tests failed\n- 2027-01-01 08:00 UTC · grok/);
     assert.ok(a.labels.includes("needs-human") && !a.labels.includes("ready"));
     assert.equal(await checkFaults(io, R, 80), "already told");
-    assert.equal(io.comments.length, 1);
+    assert.equal(io.comments.length, 0);
   });
   test("a failed post is not 'told': it can be tried again", async () => {
     const a = order(81), io = world([a]); io.tries = () => [t(2, "x"), t(1, "x")];
-    const was = io.gh; io.gh = async (m, p, b) => { if (m === "POST" && /comments/.test(p)) throw new Error("no"); return was(m, p, b); };
+    const was = io.gh; io.gh = async (m, p, b) => { if (m === "POST" && /labels/.test(p)) throw new Error("no"); return was(m, p, b); };
     assert.equal(await checkFaults(io, R, 81), "could not read");
     io.gh = was;
     assert.equal(await checkFaults(io, R, 81), "a person");
