@@ -144,6 +144,7 @@ import { mayMerge, mergeBlock, type CheckRun, type MergePull } from "./merge";
 import { silenceLine, silenceWatch } from "./silence";
 import { tideReport, type Fact, type TideReport } from "./tide";
 import { readTeam, recordLine, recordNight, type RecordIO } from "./room-record";
+import { examplesAnswer, exampleStore, keepExample, type KeepInput } from "./build-example";
 import { ensureHealth, KEEP_MS as HEALTH_KEEP_MS, lookDue, ROLLBACK_PATH, ROWS_MAX, verdict, type Hit } from "./health";
 import { logFor, noteOf, readRunShapes, recordPullFiles, recordRun } from "./work-log";
 import { candidatesText, findCandidates } from "./script-candidates";
@@ -4423,6 +4424,9 @@ export class IntakeBrain extends DurableObject<Env> {
       const known = this.ctx.storage.sql.exec("SELECT item_id FROM pulls WHERE repo = ? AND pr = ?", repo, pr.number).toArray()[0];
       const issueNo = Number((pr.body ?? "").match(PR_CLOSES)?.[1] ?? (pr.head?.ref ?? "").match(/issue-(\d+)/)?.[1] ?? 0);
       const item = known ? this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ?", known.item_id).toArray()[0] : issueNo ? byIssue(issueNo) : undefined;
+      if (payload.action === "closed") { // 317: a train order has no card, so this runs before "no matching card"
+        await this.keepExampleOf({ repo, pr: pr.number, merged: !!pr.merged, repoPublic: typeof payload.repository?.private === "boolean" ? !payload.repository.private : null, issue: issueNo, prBody: pr.body ?? null, headSha: pr.head?.sha ?? null, mergeSha: pr.merged ? pr.merge_commit_sha ?? null : null });
+      }
       if (!item) return "no matching card";
       const link = `[PR #${pr.number}](${pr.html_url})`;
       if (payload.action === "opened" || payload.action === "reopened" || payload.action === "ready_for_review") {
@@ -4547,6 +4551,7 @@ export class IntakeBrain extends DurableObject<Env> {
     await this.silenceCheck().catch(() => {}); // runway 185: it never stops the rest of the watch
     await this.complaintsWeekly().catch((err) => console.error(JSON.stringify({ msg: "complaints weekly failed", error: String(err).slice(0, 200) }))); // runway 79: never stops the watch
     await recordNight(this.roomRecordIO(), Date.now()).catch(() => {}); // runway 68: the nightly copy; never throws, never stops the watch
+    if (this.env.INTAKE_GH_TOKEN) await this.examplesRetry().catch(() => {}); // runway 317: a lost answer is tried again, never half an example
     if (!this.env.INTAKE_GH_TOKEN || (await this.paused())) return;
     for (const u of unsettled(this.ctx.storage.sql).filter((x) => !x.told)) { // 39: said once, by a person settled
       this.ctx.storage.sql.exec("UPDATE effects SET told = 1 WHERE key = ?", u.key);
@@ -5071,6 +5076,31 @@ export class IntakeBrain extends DurableObject<Env> {
     }
     await this.payOnce(key, async () => this.pushTo({ level: "high", title: `${name} is waiting for a decision on how it pays`, body: `${g.line} It is not started until a person decides.`, url: this.webUrl() }, (await this.pushSubs()).filter((s) => mayMerge(this.env.MERGE_MEMBERS, s.memberId))));
     return false;
+  }
+
+  /** Runway 317, part 2: keep one example of a closed train build. Never throws. A lost answer waits in `exq:` and is tried again by the watch. */
+  async keepExampleOf(i: KeepInput, tries = 0): Promise<void> {
+    const key = `exq:${i.repo}#${i.pr}`;
+    try {
+      const k = await keepExample(i, (p) => this.ghCall("GET", p), exampleStore(this.env));
+      if (k.kind !== "retry") return void (await this.ctx.storage.delete(key));
+      throw new Error(k.why);
+    } catch (err) {
+      try {
+        if (tries >= 50) { await this.ctx.storage.delete(key); await this.ctx.storage.put(`exqgave:${i.repo}#${i.pr}`, Date.now()); return; }
+        await this.ctx.storage.put(key, { input: i, tries: tries + 1 });
+        console.error(JSON.stringify({ msg: "example kept for later", pr: i.pr, error: String(err).slice(0, 120) }));
+      } catch { /* the next closed event or watch tries again */ }
+    }
+  }
+  private async examplesRetry(): Promise<void> {
+    const waiting = await this.ctx.storage.list<{ input: KeepInput; tries: number }>({ prefix: "exq:", limit: 10 });
+    for (const v of waiting.values()) if (v?.input) await this.keepExampleOf(v.input, v.tries);
+  }
+  /** `@LLD Agent examples`: how many are kept, how many may train, and why not. Counts only. */
+  async examplesReply(): Promise<string> {
+    const waiting = (await this.ctx.storage.list({ prefix: "exq:" })).size, gave = (await this.ctx.storage.list({ prefix: "exqgave:" })).size;
+    return examplesAnswer(() => exampleStore(this.env), waiting, gave);
   }
 
   /** `@LLD Agent pay <agent>`: how it pays, whether that is allowed, and the source. Never a key, a balance or an account name. */
