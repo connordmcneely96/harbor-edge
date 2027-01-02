@@ -49,7 +49,7 @@
 import { takeSlot } from "./voice-text";
 import { atlasLinks, atlasRoute, renderLinks, specAtlasLines } from "./atlas-store";
 import { RULES_VERSION, brief, briefText, clock, ensureBriefing, holding, notesSince, seenAt, shiftOf, waitingFor, type Agent as ClockAgent, type Answer as ClockAnswer, type Briefing, type Change, type Task as BriefTask } from "./briefing";
-import { AGENT_RECORDS, SEATED_RECORDS, answersTo, payGateOf, recordForEngine } from "./agent-records";
+import { AGENT_RECORDS, JOBS, SEATED_RECORDS, answersTo, payGateOf, recordForEngine } from "./agent-records";
 import { plainName as payName } from "./provider-rules";
 import { dailyUnplanned, noteAgentSeen, scanUnplanned } from "./roster-guard"; // runway 135, part 2
 import { check as seatCheck, SEAT_GATE, watchCall, watchLine } from "./seat-rights";
@@ -3923,7 +3923,7 @@ export class IntakeBrain extends DurableObject<Env> {
     const data = {
       waiting: waiting && { rows: waiting.rows, blind: waiting.blind },
       at: new Date(now).toISOString(), paused: paused ? { by: paused.by, at: paused.at } : null, blind,
-      runs: list, held, crew: crewOf(list, held, seats), usage: usageWeek(this.ctx.storage.sql, now), usageLines: this.usageNow(now, false), trust: await this.trustForScreen(), notOnPlan: scanUnplanned(this.ctx.storage.sql, SEATED_RECORDS, now, await this.peopleNames()),
+      jobs: JOBS, runs: list, held, crew: crewOf(list, held, seats), usage: usageWeek(this.ctx.storage.sql, now), usageLines: this.usageNow(now, false), trust: await this.trustForScreen(), notOnPlan: scanUnplanned(this.ctx.storage.sql, SEATED_RECORDS, now, await this.peopleNames()),
       tries: tries.map((t) => ({ repo: String(t.repo), issue: Number(t.issue), agent: String(t.agent), at: Number(t.at), outcome: String(t.outcome), why: String(t.why), title: hidden(String(t.repo), Number(t.issue)) ? null : [...titles].find(([k]) => k.toLowerCase() === `${t.repo}#${t.issue}`)?.[1] ?? null })),
     };
     if (!blind.length) this.liveCache = { at: now, data };

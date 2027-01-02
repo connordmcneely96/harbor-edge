@@ -1207,3 +1207,16 @@ test("talk: helpers", () => {
   assert.equal(addTalkWords("a", "b"), "a b"); assert.equal(addTalkWords("a", " "), "a");
   assert.equal(lineFor(401, null), SAYS.signedOut); assert.equal(lineFor(413, null), SAYS.long); assert.equal(lineFor(502, null), SAYS.failed);
 });
+
+test("the four jobs in words (runway 138, part 2): not sent, unreadable and nobody stay different", async () => {
+  const { jobLines } = await import("../harbor-app/agents.js");
+  assert.equal(jobLines(undefined), null);
+  assert.match(jobLines(null)[0].name, /Could not read/);
+  assert.match(jobLines("x")[0].name, /Could not read/);
+  const l = jobLines([{ id: "a", title: "Bug reproducer", charter: "docs/charters/bug-reproducer.md", who: null }, { title: "PR builder", charter: "https://evil.example/x", who: "The engine on the order" }, null]);
+  assert.equal(l.length, 2);
+  assert.deepEqual(l[0].meta, ["nobody yet", "charter"]);
+  assert.equal(l[0].href, "docs/charters/bug-reproducer.md");
+  assert.equal(l[1].href, null); // only a charter path is a link
+  assert.deepEqual(jobLines([]), []);
+});

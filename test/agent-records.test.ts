@@ -58,3 +58,14 @@ describe("payment rules at the record (runway 250, part 2)", () => {
     assert.deepEqual(recordProblems([rec({ pays: null, engine: "claude" })]), []);
   });
 });
+
+describe("the four jobs (runway 138, part 2)", () => {
+  test("each job names who does it today; nobody is 'nobody yet' (null); no agent is added", async () => {
+    const { JOBS } = await import("../src/agent-records.ts");
+    assert.deepEqual(JOBS.map((j) => j.id), ["spec-writer", "bug-reproducer", "pr-builder", "pr-checker"]);
+    assert.equal(JOBS.find((j) => j.id === "bug-reproducer")!.who, null);
+    assert.match(String(JOBS.find((j) => j.id === "pr-checker")!.who), /did not build/);
+    assert.equal(AGENT_RECORDS.length, 4);
+    for (const j of JOBS) assert.match(j.charter, /^docs\/charters\/[\w-]+\.md$/);
+  });
+});

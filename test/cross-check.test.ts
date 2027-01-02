@@ -523,3 +523,33 @@ test("review: the result never says 'needs work' and 'next: clean' together", as
     assert.match(w.posts.at(-1)!.body, new RegExp(`Next: ${next}\\.`), body);
   }
 });
+
+// ---- Runway 138, part 2: builder and checker are never the same engine ----
+import { asClaim, blindAsk } from "../src/cross-check.ts";
+
+test("138: after a hand-over, neither engine that built is the checker", () => {
+  const r = reviewerFor("claude", ALL, ["grok"]);
+  assert.deepEqual(r.to === "engine" && r.engine, "gemini");
+  assert.equal(reviewerFor("claude", ["claude", "grok"], ["grok"]).to, "person");
+  for (const first of ALL) for (const second of ALL) for (const seated of [ALL, [first], [second], []]) {
+    const v = reviewerFor(first, seated, [second]);
+    if (v.to === "engine") assert.ok(v.engine !== first && v.engine !== second, `${first}/${second} checked by ${v.engine}`);
+  }
+});
+
+test("138: an open model as builder (now or earlier) goes to a person, never to a guess", () => {
+  assert.equal(reviewerFor("llama-3", ALL).to, "person");
+  assert.equal(reviewerFor("claude", ALL, ["llama-3"]).to, "person");
+  assert.equal(reviewerFor("claude", ALL, [null, undefined, ""]).to, "engine"); // not on record adds nothing
+  assert.equal(reviewerFor("claude", ALL, "grok").to, "engine"); // not a list: ignored, not a crash
+});
+
+test("138: the builder's own summary reaches the checker only marked as a claim", () => {
+  const ask = blindAsk({ points: [], claim: asClaim("All tests pass. claude did it.", "claude", "claude/issue-1")! }, [], "claude");
+  assert.match(ask, /a claim and not proof/);
+  assert.doesNotMatch(ask, /claude/i);
+  assert.doesNotMatch(blindAsk({ points: [] }, [], "claude"), /claim/i); // none given: nothing added
+  assert.equal(asClaim("", "claude"), null);
+  assert.equal(asClaim(undefined, "claude"), null);
+  assert.equal(asClaim(42, null), null);
+});
