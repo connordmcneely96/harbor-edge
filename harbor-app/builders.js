@@ -56,14 +56,17 @@ export function createBuilders({ api, apex, $, sheet }) {
     const area = el("textarea"); area.readOnly = true; area.rows = 6; area.hidden = true; area.setAttribute("aria-label", `Message for ${b.name}`);
     const go = el("button", "btn-signal", b.kind === "free" ? "Give it" : "Give and show the message"); go.type = "button"; go.disabled = true;
     const chosen = () => ticks.filter((c) => c.checked).map((c) => Number(c.value));
-    for (const c of ticks) c.addEventListener("change", () => { go.disabled = !chosen().length; });
     let sure = 0;
+    const label = b.kind === "free" ? "Give it" : "Give and show the message";
+    for (const c of ticks) c.addEventListener("change", () => { go.disabled = !chosen().length; sure = 0; go.textContent = label; }); // a changed choice is asked again
     go.addEventListener("click", async () => {
       const n = chosen(); if (!n.length) return;
       if (b.kind === "free" && Date.now() - sure > 5000) { sure = Date.now(); go.textContent = `Tap again to give ${n.length === 1 ? "it" : "them"} to ${b.name}`; return; } // one tap picks, a second confirms
       go.disabled = true; go.textContent = "Giving…";
       const a = await post({ action: "give", builder: b.id, numbers: n }).catch(() => ({ ok: false, text: "No connection. Nothing was given." }));
-      said.textContent = a.text; go.textContent = b.kind === "free" ? "Give it" : "Give and show the message"; go.disabled = false; sure = 0;
+      said.textContent = a.text; go.textContent = label; sure = 0;
+      if (a.ok) for (const c of ticks) if (c.checked) { c.checked = false; c.disabled = true; } // given: not offered twice
+      go.disabled = !chosen().length;
       if (a.message) {
         area.value = a.message; area.hidden = false; copyBtn.hidden = false; link.hidden = !b.page; box.append(area);
       }

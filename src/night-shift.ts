@@ -32,6 +32,8 @@ export interface NightIO {
   gh(method: string, path: string, body?: unknown): Promise<unknown>;
   save(r: NightRecord): Promise<void>;
   stopRun(run: string): Promise<{ ok: boolean; text: string }>;
+  /** Orders a browser builder has (runway 320): never started here too. */
+  given?(): readonly number[];
 }
 
 const names = (i: Issue) => (i.labels ?? []).map((l) => String(typeof l === "string" ? l : l?.name ?? "").toLowerCase());
@@ -155,10 +157,11 @@ export async function nightStep(io: NightIO, repo: string, settings: NightSettin
   if (state !== "open") return;
   const night = nightKey(settings, now); if (!night) return;
   let free = QUEUE_AT_ONCE - Object.keys(rec.added).filter((k) => !names(open.get(Number(k)) ?? { number: 0 }).includes("building")).length;
+  const held = new Set(io.given?.() ?? []);
   for (const i of [...open.values()].sort((a, b) => a.number - b.number)) {
     if (free <= 0) break;
     const labels = names(i), key = String(i.number);
-    if (rec.added[key] || inReview.has(i.number) || ["ready", "building", "needs-human", PARKED_LABEL].some((l) => labels.includes(l))) continue; // ready by a person is a person's, by day or night
+    if (rec.added[key] || inReview.has(i.number) || held.has(i.number) || ["ready", "building", "needs-human", PARKED_LABEL].some((l) => labels.includes(l))) continue; // ready by a person is a person's, by day or night
     const may = mayStart(ticketOf(i), state), entry = { id: `#${i.number}`, title: plain(i.title), url: String(i.html_url ?? "") };
     if (!may.allowed) {
       if (may.status !== "needs a person") continue;

@@ -26,11 +26,10 @@ export interface Builder {
   stateText: string;
 }
 
-const FREE_COST = "Free, on GitHub's computers";
-const TRIAL_COST = "Free, on GitHub's computers. Its maker may keep what it is sent, so it sees this public repo only";
+const FREE_COST = "Free, on GitHub's computers. Its maker may keep what it is sent, so it sees this public repo only";
 const free = (id: string, model: string, state: "proven" | "trial"): Builder => ({
   id, name: id, kind: "free", state, label: `open:${id}`, model, page: null,
-  cost: state === "proven" ? FREE_COST : TRIAL_COST, stateText: state === "proven" ? "Proven here" : "On trial",
+  cost: FREE_COST, stateText: state === "proven" ? "Proven here" : "On trial",
 });
 const browser = (id: string, name: string, page: string, cost: string): Builder => ({
   id, name, kind: "browser", state: "untried", label: null, model: null, page, cost, stateText: "Not tried here yet",
@@ -43,16 +42,16 @@ const seat = (id: string, name: string, cost: string): Builder => ({
 export const FREE_PROVEN: Readonly<Record<string, string>> = Object.freeze({
   deepseek: "opencode/deepseek-v4.1-flash-free",
   hy4: "opencode/hy4-flash-free",
-});
-export const FREE_TRIAL: Readonly<Record<string, string>> = Object.freeze({
   mimo: "opencode/mimo-v2.6-flash-free",
   nemotron: "opencode/nemotron-3.5-super-vl-free",
+  muse: "opencode/muse-ember-1.1-free",
+});
+export const FREE_TRIAL: Readonly<Record<string, string>> = Object.freeze({
   lightning: "opencode/nemotron-3.5-lightning-free",
   pickle: "opencode/big-pickle",
   iceman: "opencode/iceman-free",
   tidepool: "opencode/tidepool-alpha-free",
   flint: "opencode/flint-v1.1-free",
-  muse: "opencode/muse-ember-1.1-free",
 });
 
 /** The Gemini app is not a builder: it reads. */
@@ -62,10 +61,10 @@ export const BUILDERS: readonly Builder[] = Object.freeze([
   seat("claude", "Claude", "On the Claude subscription"),
   seat("grok", "Grok", "On its own plan"),
   seat("antigravity", "Antigravity", "On a Gemini key"),
-  browser("antigravity-browser", "Antigravity (browser)", "https://antigravity.google", "Not on record"),
-  browser("copilot", "GitHub Copilot", "https://github.com/copilot", "Not on record"),
-  browser("mistral", "Mistral Vibe Code", "https://chat.mistral.ai/code", "Not on record"),
-  browser("freebuff", "Freebuff Cloud", "https://freebuff.com/cloud", "Free, says its page"),
+  browser("antigravity-browser", "Antigravity (browser)", "https://antigravity.google.com", "In the Google plan"),
+  browser("copilot", "GitHub Copilot", "https://github.com/copilot/agents", "$10 a month for Pro, read 1 Jan 2027"),
+  browser("mistral", "Mistral Vibe Code", "https://chat.mistral.ai/code", "Free for 2 runs a day where it is on; $14.99 a month for Pro, read 1 Jan 2027"),
+  browser("freebuff", "Freebuff Cloud", "https://freebuff.com/cloud", "Free, paid for by ads, read 1 Jan 2027. Its maker may look at what it is sent"),
 ]);
 
 const ORDER_OF_STATE: Record<BuilderState, number> = { proven: 0, trial: 1, untried: 2 };
@@ -109,7 +108,8 @@ export function holder(i: IssueLike, given: readonly Given[]): string | null {
     const e = ls.find((l) => /^engine:/.test(l))?.slice(7);
     return e && e !== "claude" ? `the ${e[0]!.toUpperCase()}${e.slice(1)} builder` : "the Claude builder";
   }
-  return null;
+  const kept = ls.find((l) => /^engine:(?!claude$)./.test(l))?.slice(7); // kept for another agent, even before it starts
+  return kept ? `the ${kept[0]!.toUpperCase()}${kept.slice(1)} builder` : null;
 }
 
 /** Why a free builder may not take this order, in words. Null = it may. Same rules as `plan()` in scripts/open-builder.mjs. */
@@ -129,12 +129,13 @@ export function whyNotFree(i: IssueLike, given: readonly Given[] = []): string |
   if (bad) return "one file is not a plain file in src, test, scripts or docs";
   return null;
 }
-/** Why a browser builder may not take this order. Null = it may. Any open order nobody holds will do. */
+/** Why a browser builder may not take this order. Null = it may: any open order that lists its files and that nobody holds. */
 export function whyNotBrowser(i: IssueLike, given: readonly Given[] = []): string | null {
   if (!i || typeof i.number !== "number") return "the order could not be read";
   if (i.pull_request) return "it is a pull request, not an order";
   if (i.state !== "open") return "it is not open";
-  const h = holder(i, given); return h ? `${h} has it` : null;
+  const h = holder(i, given); if (h) return `${h} has it`;
+  return parseOrder(i.body).may?.length ? null : "it lists no files, so it is not an order";
 }
 
 /** The orders a free builder may take, newest last. Never shows a title of anything but a harbor-edge order (the caller reads only that repo). */
@@ -156,19 +157,25 @@ export function orderMessage(numbers: readonly unknown[]): string | null {
 
 // ── how many it built here, how many merged ────────────────────────────────────────────────
 
-export interface PullLike { head?: { ref?: string }; body?: string | null; merged_at?: string | null }
+/** A pull request as GitHub's search gives it. */
+export interface PullLike { body?: string | null; merged_at?: string | null; pull_request?: { merged_at?: string | null } }
 export interface Count { built: number; merged: number }
+/** The line a pull request carries when a free builder wrote it. GitHub won't let the free builder open its own, so Claude opens it, from any branch. */
+export const BUILT_LINE = /^Free builder: `?open:([a-z0-9-]+)`?\s*$/im;
+/** What to ask GitHub's search for. */
+export const builtQuery = (repo: string): string => `repo:${repo} is:pr in:body "Free builder"`;
 /**
- * Counts from the pull requests a free builder opened (branch `open/issue-…`, body "Built by a free open model (`model`)").
- * `null` in = the list could not be read: every free builder is "could not read". A builder with no pull request has `{0, 0}`
- * only because the list was read and holds none; a browser builder or a seat is "not on record" (absent from the result).
+ * Counts from those pull requests. `null` in = the list could not be read. A builder with no line on record is absent from the
+ * result ("not on record"): an older pull request may have no line, so this is never called 0.
  */
 export function freeCounts(pulls: readonly PullLike[] | null): Record<string, Count> | null {
   if (!Array.isArray(pulls)) return null;
   const out: Record<string, Count> = {};
-  for (const [id, model] of Object.entries({ ...FREE_PROVEN, ...FREE_TRIAL })) {
-    const mine = pulls.filter((p) => String(p?.head?.ref ?? "").startsWith("open/issue-") && String(p?.body ?? "").includes(`(\`${model}\`)`));
-    out[id] = { built: mine.length, merged: mine.filter((p) => !!p.merged_at).length };
+  for (const p of pulls) {
+    const id = BUILT_LINE.exec(String(p?.body ?? "").replace(/\r/g, ""))?.[1];
+    if (!id || !(Object.hasOwn(FREE_PROVEN, id) || Object.hasOwn(FREE_TRIAL, id))) continue;
+    const c = (out[id] ??= { built: 0, merged: 0 });
+    c.built++; if (p.pull_request?.merged_at ?? p.merged_at) c.merged++;
   }
   return out;
 }

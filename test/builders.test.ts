@@ -3,6 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { MODELS, TRIAL } from "../scripts/open-builder.mjs";
+import { nightStep, emptyRecord } from "../src/night-shift.ts";
 import { BUILDERS, FREE_PROVEN, FREE_TRIAL, MESSAGE_SLOTS, MESSAGE_TEMPLATE, buildersIntent, buildersText, countWords, findBuilder, freeCounts, freeOffers, holder, orderMessage, sortedBuilders, whyNotBrowser, whyNotFree } from "../src/builders";
 
 const body = (files: string) => `**Goal:** x\n\nDepends on: none\n\n## Files you may touch\n\n${files}\n\n## Files you may not touch\n\n\`.github/\`\n\n## Proof\n\nIt works.\n`;
@@ -52,6 +53,9 @@ test("an order given to a browser builder is not offered again, and the holder i
   assert.match(whyNotFree(order(1), given)!, /Mistral Vibe Code has it/);
   assert.match(whyNotBrowser(order(1), given)!, /Mistral Vibe Code has it/);
   assert.equal(whyNotBrowser(order(2), given), null);
+  assert.match(whyNotBrowser(order(4, { labels: ["engine:grok"] }), [])!, /^the Grok builder has it/); // kept for Grok before it starts
+  assert.equal(whyNotBrowser(order(4, { labels: ["engine:claude"] }), []), null);
+  assert.match(whyNotBrowser(order(5, { body: "a thought" }), [])!, /not an order/);
   assert.equal(whyNotBrowser(order(3, { labels: ["open:hy4"] }), [])!.startsWith("hy4"), true);
   assert.equal(freeOffers([order(1)], given).length, 0);
 });
@@ -63,14 +67,25 @@ test("the message is the one in docs/browser-builders.md, with the numbers, and 
   assert.ok(!orderMessage([12])!.includes("__"));
   for (const bad of [[], ["1"], [0], [-3], [1.5], [NaN], [1e9], Array.from({ length: 9 }, (_, i) => i + 1)]) assert.equal(orderMessage(bad as unknown[]), null);
 });
-test("counts: read and empty is 0, could not read and not on record are different words", () => {
-  const p = (model: string, merged: boolean, ref = "open/issue-5-1") => ({ head: { ref }, body: `Built by a free open model (\`${model}\`) from order #5.`, merged_at: merged ? "2027-01-01" : null });
-  const c = freeCounts([p(MODELS.deepseek, true), p(MODELS.deepseek, false), p(TRIAL.mimo, true, "claude/issue-4"), { head: { ref: "open/issue-1" }, body: null }])!;
-  assert.deepEqual(c.deepseek, { built: 2, merged: 1 }); assert.deepEqual(c.mimo, { built: 0, merged: 0 });
+test("counts: by the line in the pull request; no line is not on record, never 0; could not read stays apart", () => {
+  const p = (body: string | null, merged: boolean) => ({ body, pull_request: { merged_at: merged ? "2027-01-01" : null } });
+  const c = freeCounts([p("text\r\nFree builder: `open:deepseek`\r\nmore", true), p("Free builder: open:deepseek", false), p("Free builder: open:nobody", true), p("the Free builder: open:hy4 in a sentence", true), p("Free builder: open:constructor", true), p(null, true)])!;
+  assert.deepEqual(c, { deepseek: { built: 2, merged: 1 } });
   const get = (id: string, cs: typeof c | null) => countWords(BUILDERS.find((b) => b.id === id)!, cs).text;
-  assert.equal(get("deepseek", c), "2 built, 1 merged"); assert.equal(get("mistral", c), "not on record"); assert.equal(get("claude", c), "not on record");
+  assert.equal(get("deepseek", c), "2 built, 1 merged"); assert.equal(get("hy4", c), "not on record"); assert.equal(get("mistral", c), "not on record"); assert.equal(get("claude", c), "not on record");
   assert.equal(freeCounts(null), null); assert.equal(get("deepseek", null), "could not read"); assert.equal(get("mistral", null), "not on record");
-  assert.equal(freeCounts([])!.hy4!.built, 0);
+  assert.deepEqual(freeCounts([]), {});
+});
+test("the night shift never starts an order a browser builder has", async () => {
+  const night = (number: number) => ({ number, state: "open", title: `Thing ${number} (runway 9)`, labels: [{ name: "night" }, { name: "train" }, { name: "engine:claude" }], body: order(1).body, html_url: "" });
+  const run = async (given: number[]) => {
+    const put: string[] = [];
+    const gh = async (m: string, path: string) => { if (m === "POST" && path.endsWith("/labels")) put.push(path); return m === "GET" && path.includes("/issues?") ? [night(1), night(2)] : []; };
+    await nightStep({ gh, save: async () => {}, stopRun: async () => ({ ok: true, text: "" }), given: () => given }, "o/r", { enabled: true, startMinutes: 0, stopMinutes: 1439 } as never, emptyRecord(), Date.parse("2027-01-02T06:00:00Z"));
+    return put.map((x) => x.match(/issues\/(\d+)/)![1]);
+  };
+  const free = await run([]); assert.ok(free.includes("1"), `nothing started: ${free}`);
+  assert.ok(!(await run([1])).includes("1"));
 });
 test("words: builders, give, take back", () => {
   assert.deepEqual(buildersIntent("builders"), { kind: "list" }); assert.deepEqual(buildersIntent("Builders?"), { kind: "list" });

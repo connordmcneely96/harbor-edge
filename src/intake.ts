@@ -75,7 +75,7 @@ import { addRecord as addHookRecord, hookLine, type HookRecord } from "./tool-ho
 import { HANDOVER_MARK, buildHandover, COULD_NOT_READ, type Handover, type LinkState } from "./handover";
 import { checkFaults, checkPull, checkReady, retryHeld, type OrderIO } from "./order-check";
 import { agentOfPull, attemptsFor, closedIssues, creditAttempt, engineOfIssues, ensureAttempts, handoffRecord, privateTask, recordAttempt } from "./attempts";
-import { buildersText, countWords, findBuilder, freeCounts, holder, orderMessage, sortedBuilders, whyNotBrowser, whyNotFree, type Builder, type BuildersIntent, type Given, type IssueLike, type PullLike } from "./builders";
+import { builtQuery, buildersText, countWords, findBuilder, freeCounts, holder, orderMessage, sortedBuilders, whyNotBrowser, whyNotFree, type Builder, type BuildersIntent, type Given, type IssueLike, type PullLike } from "./builders";
 import { agentTime, agentTimeLine, agentTimeText } from "./usage-tips";
 import { declineProposal, monthlyNote, ruleStep, rulesReply, type AgentsRead } from "./rule-from-mistake";
 import { ASK_TEXT, claimAsk, closingReason, ensureMisses, fillMiss, missIssueText, missText, missesLine, missesList, pickReason, recordMiss } from "./misses";
@@ -4034,12 +4034,20 @@ export class IntakeBrain extends DurableObject<Env> {
   private ordersRepo(): string { return this.knowledgeRepo(); }
   private privateIssue(repo: string, n: number): boolean { try { return this.ctx.storage.sql.exec("SELECT 1 AS n FROM items WHERE issue = ? AND issue_repo = ? AND origin_space IS NOT NULL LIMIT 1", n, repo).toArray().length > 0; } catch { return false; } }
 
+  /** Every pull request a free builder wrote, by its line, or null when GitHub can't say (or says its search was cut short). */
+  private async freeBuilt(repo: string): Promise<PullLike[] | null> {
+    try {
+      const r = (await this.gh("GET", `/search/issues?q=${encodeURIComponent(builtQuery(repo))}&per_page=100`)) as { items?: PullLike[]; incomplete_results?: boolean };
+      return Array.isArray(r?.items) && !r.incomplete_results ? r.items : null;
+    } catch { return null; }
+  }
+
   /** The Builders part of the Agents tab. Each piece that can't be read says so on its own; none turns into "nothing". */
   async buildersView(): Promise<Record<string, unknown>> {
     const repo = this.ordersRepo(), given = this.givesNow();
     const [issues, pulls] = await Promise.all([
       (this.gh("GET", `/repos/${repo}/issues?state=open&per_page=100`) as Promise<IssueLike[]>).catch(() => null),
-      (this.gh("GET", `/repos/${repo}/pulls?state=all&per_page=100&sort=updated&direction=desc`) as Promise<PullLike[]>).catch(() => null),
+      this.freeBuilt(repo),
     ]);
     const counts = freeCounts(pulls);
     const orders = issues === null ? null : issues.filter((i) => !i.pull_request && typeof i.number === "number" && !this.privateIssue(repo, i.number)).map((i) => ({
@@ -4050,7 +4058,7 @@ export class IntakeBrain extends DurableObject<Env> {
       repo, paused: !!(await this.paused()),
       builders: sortedBuilders().map((b) => ({ ...b, count: countWords(b, counts) })),
       orders: orders === null ? "could not read" : orders,
-      given: given.map((g) => g.issue),
+      given: given.map((g) => g.issue).filter((n) => issues === null || issues.length >= 100 || issues.some((i) => i.number === n)), // a closed order needs no taking back
     };
   }
 
@@ -4100,6 +4108,15 @@ export class IntakeBrain extends DurableObject<Env> {
     return { status: 200, ok: results.every((r) => r.ok), text: results.map((r) => r.text).join(" "), message: b.kind === "browser" ? orderMessage(good) : null, results };
   }
 
+  /** `ready` on an order a browser builder has would start a second build of it: take the label off and say who has it. */
+  private async keepGiven(repo: string, n: number): Promise<boolean> {
+    if (repo !== this.ordersRepo()) return false;
+    const g = this.givesNow().find((x) => x.issue === n); if (!g) return false;
+    await this.gh("DELETE", `/repos/${repo}/issues/${n}/labels/ready`).catch((e) => { if (!/ → 404 /.test(String(e))) throw e; });
+    await this.gh("POST", `/repos/${repo}/issues/${n}/comments`, { body: `<!-- harbor-builders -->\n${findBuilder(g.builder)?.name ?? "Another builder"} has this order, so \`ready\` came off: two builders would make it twice. To free it: Harbor, Agents, Builders, "Take #${n} back".` }).catch(() => {});
+    return true;
+  }
+
   /** Free an order given to a browser builder. Only Harbor's own record changes. */
   async takeBackOrders(numbers: number[]): Promise<{ status: number; ok: boolean; text: string }> {
     const list = [...new Set(numbers)];
@@ -4118,8 +4135,7 @@ export class IntakeBrain extends DurableObject<Env> {
   /** `@LLD Agent builders` and `give #123 to mimo`, in a thread. An agent can't give out orders, and is told so. */
   async buildersSay(intent: BuildersIntent, who: { name: string; agent: boolean }): Promise<string> {
     if (intent.kind === "list") {
-      const pulls = await (this.gh("GET", `/repos/${this.ordersRepo()}/pulls?state=all&per_page=100&sort=updated&direction=desc`) as Promise<PullLike[]>).catch(() => null);
-      return buildersText(freeCounts(pulls));
+      return buildersText(freeCounts(await this.freeBuilt(this.ordersRepo())));
     }
     if (who.agent) return "An agent can't give out orders. A person does that.";
     if (intent.kind === "back") return (await this.takeBackOrders(intent.numbers)).text;
@@ -4705,7 +4721,7 @@ export class IntakeBrain extends DurableObject<Env> {
         await this.alert(needsHumanAlert(card)).catch(() => []);
         return "needs-human";
       }
-      if (String(payload.label?.name ?? "").toLowerCase() === "ready" && payload.issue && !payload.issue.pull_request && this.env.INTAKE_GH_TOKEN) await checkReady(this.orderIO(), repo, Number(payload.issue.number)).catch(() => {}); // runway 188: read the order before the train starts it
+      if (String(payload.label?.name ?? "").toLowerCase() === "ready" && payload.issue && !payload.issue.pull_request && this.env.INTAKE_GH_TOKEN && !(await this.keepGiven(repo, Number(payload.issue.number)).catch(() => false))) await checkReady(this.orderIO(), repo, Number(payload.issue.number)).catch(() => {}); // runway 188: read the order before the train starts it
       await this.handoffNote(repo, payload).catch(() => {}); // #251: past tries, as a record
       return this.trainNote(repo, payload);
     }
@@ -4768,7 +4784,7 @@ export class IntakeBrain extends DurableObject<Env> {
   }
   private async nightLook(now: number): Promise<void> {
     const { settings, rec } = await this.nightState(), repo = this.knowledgeRepo();
-    await nightStep({ gh: (m, p, b) => this.gh(m, p, b), save: (r) => this.ctx.storage.put("night:record", r), stopRun: (run) => this.stopRun(repo, run) }, repo, settings, rec, now);
+    await nightStep({ gh: (m, p, b) => this.gh(m, p, b), save: (r) => this.ctx.storage.put("night:record", r), stopRun: (run) => this.stopRun(repo, run), given: () => this.givesNow().map((g) => g.issue) }, repo, settings, rec, now);
     if (rec.trouble && settings?.enabled && !Object.keys(rec.added).length) { delete rec.trouble; await this.ctx.storage.put("night:record", rec); }
   }
   /** Runway 284: every five minutes. Off until a person sets the hours. Never throws; a night GitHub can't be read changes nothing. */
