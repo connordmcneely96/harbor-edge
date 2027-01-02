@@ -21,6 +21,9 @@ import { PROTECTED } from "./protected-paths.mjs";
 export const MODELS = Object.freeze({
   deepseek: "opencode/deepseek-v4.1-flash-free",
   hy4: "opencode/hy4-flash-free",
+  mimo: "opencode/mimo-v2.6-flash-free",
+  nemotron: "opencode/nemotron-3.5-super-vl-free",
+  muse: "opencode/muse-ember-1.1-free",
 });
 /**
  * Free models on trial: each has its own label (open:mimo, open:pickle …), and open:auto never picks one. When one has built a real
@@ -28,14 +31,11 @@ export const MODELS = Object.freeze({
  * (OpenCode's page, read 1 Jan 2027). That is why they see this public repo and nothing else: no key, no private code, no threads.
  */
 export const TRIAL = Object.freeze({
-  mimo: "opencode/mimo-v2.6-flash-free",
-  nemotron: "opencode/nemotron-3.5-super-vl-free",
   lightning: "opencode/nemotron-3.5-lightning-free",
   pickle: "opencode/big-pickle",
   iceman: "opencode/iceman-free",
   tidepool: "opencode/tidepool-alpha-free",
   flint: "opencode/flint-v1.1-free",
-  muse: "opencode/muse-ember-1.1-free",
 });
 export const MAX_FILES = 8;
 export const MAX_FILE_BYTES = 200_000;

@@ -17,7 +17,7 @@ describe("open builders (runway 41): what may come back", () => {
   });
 
   test("a batch is spread: each order starts at the next model, and every model is still tried", () => {
-    const all = Object.values(MODELS), first = [1, 2, 3, 4].map((number) => (plan(issue({ number })) as { models: string }).models.split(" "));
+    const all = Object.values(MODELS), first = Array.from({ length: all.length + 2 }, (_, i) => i + 1).map((number) => (plan(issue({ number })) as { models: string }).models.split(" "));
     for (const m of first) assert.deepEqual([...m].sort(), [...all].sort());
     assert.notEqual(first[0]![0], first[1]![0]); assert.equal(first[0]![0], first[all.length]![0]); assert.deepEqual(inTurn([], 5), []);
   });
