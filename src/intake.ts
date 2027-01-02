@@ -72,6 +72,7 @@ import { ensureFloor, floorGate, floorNext, floorRelease, usageLines, usageText,
 import { bookFrom, callNote, costReport, recordCall, type CallNote, type CostAsk } from "./cost-split"; // runway 158, part 2
 import { PRICES as MODEL_PRICES } from "./models";
 import { addRecord as addHookRecord, hookLine, type HookRecord } from "./tool-hook";
+import { HANDOVER_MARK, buildHandover, COULD_NOT_READ, type Handover, type LinkState } from "./handover";
 import { agentOfPull, attemptsFor, closedIssues, creditAttempt, engineOfIssues, ensureAttempts, handoffRecord, privateTask, recordAttempt } from "./attempts";
 import { agentTime, agentTimeLine, agentTimeText } from "./usage-tips";
 import { declineProposal, monthlyNote, ruleStep, rulesReply, type AgentsRead } from "./rule-from-mistake";
@@ -4526,6 +4527,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const issue = payload.issue as { number: number; html_url: string; pull_request?: unknown; labels?: unknown };
       const item = issue.pull_request ? undefined : byIssue(issue.number);
       if (!issue.pull_request) this.commentFlags(repo, issue.number, payload.comment, payload.issue); // #251: record, person's note, builder stopped
+      if (!issue.pull_request && fromTeam(payload.comment)) { const bv = builderVerdict([payload.comment as BuilderComment]); if (bv && bv.state !== "ok") await this.postHandover(repo, issue.number).catch(() => {}); } // 139: a build stopped
       const v = item ? builderVerdict([payload.comment as BuilderComment]) : null;
       if (!item || !v) return "not a builder verdict";
       if (v.state === "failed" || v.state === "blocked") {
@@ -4541,6 +4543,7 @@ export class IntakeBrain extends DurableObject<Env> {
     }
 
     if (event === "issues" && payload.action === "labeled") {
+      if (["building", "needs-human", "parked"].includes(String(payload.label?.name ?? "").toLowerCase()) && payload.issue && !payload.issue.pull_request) await this.postHandover(repo, Number(payload.issue.number), true, String(payload.label?.name ?? "").toLowerCase() === "building").catch(() => {}); // 139: given on, or parked
       const card = needsHumanCard(payload); // T13 (src/stall.ts): the dispatcher's needs-human label, read not counted
       if (card) { // a redelivered webhook was dropped above, so each time it lands here is news
         await this.alert(needsHumanAlert(card)).catch(() => []);
@@ -5008,6 +5011,61 @@ export class IntakeBrain extends DurableObject<Env> {
     if (await this.ctx.storage.get(key)) return;
     await this.ctx.storage.put(key, Date.now());
     await this.gh("POST", `/repos/${repo}/issues/${n}/comments`, { body: handoffRecord(rows) });
+  }
+
+  /** 139: the hand-over page for one task, from the record. A look-up that fails says so; it is never "none". Never throws. */
+  private async handoverFor(repo: string, n: number, resumed = false): Promise<Handover> {
+    const sql = this.ctx.storage.sql;
+    let rows: ReturnType<typeof attemptsFor> | null = null;
+    try { ensureAttempts(sql); rows = attemptsFor(sql, repo, n); } catch { rows = null; }
+    let title: string | null = COULD_NOT_READ;
+    try { title = String(((await this.gh("GET", `/repos/${repo}/issues/${n}`)) as { title?: unknown }).title ?? "") || null; } catch { /* stays "could not read" */ }
+    const pulls: Record<number, LinkState> = {};
+    for (const r of rows ?? []) {
+      const m = r.outcome === "worked" ? /pull request (\d+) merged/.exec(r.why) : null;
+      if (!m || Object.keys(pulls).length >= 5 || Number(m[1]) in pulls) continue;
+      try { await this.gh("GET", `/repos/${repo}/pulls/${m[1]}`); pulls[Number(m[1])] = true; } catch (err) { pulls[Number(m[1])] = / 404 /.test(String(err)) ? false : null; }
+    }
+    return buildHandover({ repo, issue: n, title, attempts: rows, pulls, resumed, private: privateTask(sql, repo, n) });
+  }
+
+  private handing = new Set<string>();
+  /**
+   * 139: the hand-over comment on an issue: posted once, later stops edit it. Two tries at the same fault take `ready` off
+   * and ask a person on one card. With `needRows` nothing is posted for a task that has no tries on record.
+   */
+  private async postHandover(repo: string, n: number, needRows = false, resumed = false): Promise<string> {
+    if (!this.env.INTAKE_GH_TOKEN || !this.buildRepos().includes(repo) || !Number.isInteger(n) || n <= 0) return "not here";
+    const key = `${repo.toLowerCase()}#${n}`;
+    if (this.handing.has(key)) return "busy"; // two events at once: the second changes nothing
+    this.handing.add(key);
+    try {
+      let found: Record<string, any> | undefined;
+      for (let page = 1; page <= 5; page++) {
+        const got = await this.gh("GET", `/repos/${repo}/issues/${n}/comments?per_page=100&page=${page}`);
+        if (!Array.isArray(got)) return "could not read comments"; // can't look is not "not there"
+        found = (got as Array<Record<string, any>>).find((c) => fromTeam(c) && String(c.body ?? "").startsWith(HANDOVER_MARK)) ?? found;
+        if (got.length < 100) break;
+      }
+      const h = await this.handoverFor(repo, n, resumed);
+      if (needRows && !found && h.tries === 0) return "nothing on record";
+      if (!found) await this.gh("POST", `/repos/${repo}/issues/${n}/comments`, { body: h.text });
+      else if (String(found.body) !== h.text) await this.gh("PATCH", `/repos/${repo}/issues/comments/${found.id}`, { body: h.text });
+      if (!h.stop) return found ? "edited" : "posted";
+      await this.gh("DELETE", `/repos/${repo}/issues/${n}/labels/ready`).catch((err) => { if (!/ 404 /.test(String(err))) throw err; });
+      const once = `handover:stop:${key}:${h.fault}`;
+      if (!(await this.ctx.storage.get(once))) {
+        await this.ctx.storage.put(once, Date.now());
+        await this.alert({ level: "high", title: `Issue #${n} stopped after two tries at one fault`, body: `${h.fault}. The order is off the train. Decide what changes; the hand-over is on the issue.`, url: `https://github.com/${repo}/issues/${n}` });
+      }
+      return "stopped";
+    } finally { this.handing.delete(key); }
+  }
+
+  /** `@LLD Agent hand over #12`: the page as it would be written now. Reads only. */
+  async handoverReply(n: number): Promise<string> {
+    try { return (await this.handoverFor(this.repo(), n)).text.replace(HANDOVER_MARK + "\n", ""); }
+    catch { return `Could not build the hand-over for #${n}. That is not the same as nothing on record.`; }
   }
 
   /** T01 (src/train.ts): a train issue turned `building` with a grok/gemini engine label → one mention in the team Space. */
