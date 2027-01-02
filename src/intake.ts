@@ -73,6 +73,7 @@ import { bookFrom, callNote, costReport, recordCall, type CallNote, type CostAsk
 import { PRICES as MODEL_PRICES } from "./models";
 import { addRecord as addHookRecord, hookLine, type HookRecord } from "./tool-hook";
 import { HANDOVER_MARK, buildHandover, COULD_NOT_READ, type Handover, type LinkState } from "./handover";
+import { checkFaults, checkPull, checkReady, retryHeld, type OrderIO } from "./order-check";
 import { agentOfPull, attemptsFor, closedIssues, creditAttempt, engineOfIssues, ensureAttempts, handoffRecord, privateTask, recordAttempt } from "./attempts";
 import { agentTime, agentTimeLine, agentTimeText } from "./usage-tips";
 import { declineProposal, monthlyNote, ruleStep, rulesReply, type AgentsRead } from "./rule-from-mistake";
@@ -4442,6 +4443,10 @@ export class IntakeBrain extends DurableObject<Env> {
       if (payload.action === "synchronize" && pr.head?.sha) await this.fixAnswered(repo, pr.number, pr.head.sha); // 304
       recordPullWebhook(this.ctx.storage.sql, repo, payload.action, pr);
       if (payload.action !== "closed") await this.guardPull(repo, pr);
+      if (String(payload.action) === "opened" && this.env.INTAKE_GH_TOKEN) { // runway 188: one line, blocks nothing. Only when it opens: a later push may join other branches to it on purpose
+        const no = Number((pr.body ?? "").match(PR_CLOSES)?.[1] ?? (pr.head?.ref ?? "").match(/issue-(\d+)/)?.[1] ?? 0);
+        if (no) await checkPull(this.orderIO(), repo, pr, no).catch(() => {});
+      }
       const known = this.ctx.storage.sql.exec("SELECT item_id FROM pulls WHERE repo = ? AND pr = ?", repo, pr.number).toArray()[0];
       const issueNo = Number((pr.body ?? "").match(PR_CLOSES)?.[1] ?? (pr.head?.ref ?? "").match(/issue-(\d+)/)?.[1] ?? 0);
       const item = known ? this.ctx.storage.sql.exec("SELECT * FROM items WHERE id = ?", known.item_id).toArray()[0] : issueNo ? byIssue(issueNo) : undefined;
@@ -4549,6 +4554,7 @@ export class IntakeBrain extends DurableObject<Env> {
         await this.alert(needsHumanAlert(card)).catch(() => []);
         return "needs-human";
       }
+      if (String(payload.label?.name ?? "").toLowerCase() === "ready" && payload.issue && !payload.issue.pull_request && this.env.INTAKE_GH_TOKEN) await checkReady(this.orderIO(), repo, Number(payload.issue.number)).catch(() => {}); // runway 188: read the order before the train starts it
       await this.handoffNote(repo, payload).catch(() => {}); // #251: past tries, as a record
       return this.trainNote(repo, payload);
     }
@@ -4589,6 +4595,7 @@ export class IntakeBrain extends DurableObject<Env> {
     // Builds approved from a card are not train issues: this reads GitHub for them and tells the team once if one failed.
     await this.syncBuilds([], true).catch((err) => console.error(JSON.stringify({ msg: "build sync failed", error: String(err).slice(0, 200) })));
     await crossCheckSweep(this.crossIO()).catch(() => {}); // runway 66
+    await retryHeld(this.orderIO(), this.knowledgeRepo()).catch(() => []); // runway 188: orders held for a missing part, a clash or an unreadable GitHub
     await this.backupLate();
     await this.waitingNow(); // runway 134: a circle or a missing blocker rings even when nobody opens the screen
     const repo = this.knowledgeRepo(); // Harbor's own repo holds the dispatcher
@@ -4915,7 +4922,8 @@ export class IntakeBrain extends DurableObject<Env> {
         const m = [...String(p?.body ?? "").matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)/gi)].map((x) => Number(x[1]))[0] ?? Number(String(p?.head?.ref ?? "").match(/issue-(\d+)/)?.[1] ?? 0);
         if (!m || typeof p.number !== "number" || p.state === "open") continue;
         const merged = !!p.merged_at;
-        recordAttempt(sql, { key: `pr:${repo.toLowerCase()}#${p.number}`, repo, issue: m, agent: agentOfPull(p.head?.ref, labels.get(m)), at: Date.parse(String(merged ? p.merged_at : p.closed_at)), outcome: merged ? "worked" : "failed", why: merged ? `pull request ${p.number} merged` : `pull request ${p.number} closed without merging` });
+        const added = recordAttempt(sql, { key: `pr:${repo.toLowerCase()}#${p.number}`, repo, issue: m, agent: agentOfPull(p.head?.ref, labels.get(m)), at: Date.parse(String(merged ? p.merged_at : p.closed_at)), outcome: merged ? "worked" : "failed", why: merged ? `pull request ${p.number} merged` : `pull request ${p.number} closed without merging` });
+        if (added && !merged) await checkFaults(this.orderIO(), repo, m).catch(() => {}); // runway 188
       }
       await this.rereadStages(repo, all);
       for (const p of all.filter((x) => x.state === "open").slice(0, 20)) await this.guardPull(repo, p as { number: number; head?: { sha?: string } });
@@ -4979,7 +4987,8 @@ export class IntakeBrain extends DurableObject<Env> {
     const v = builderVerdict([c as BuilderComment]);
     if (v && v.state !== "ok") {
       const engine = ((issue?.labels ?? []) as any[]).map((l) => String(l?.name ?? l).toLowerCase()).find((l) => l.startsWith("engine:"));
-      recordAttempt(sql, { key: `comment:${repo.toLowerCase()}#${c.id ?? c.html_url ?? v.at}`, repo, issue: n, agent: engine ? engine.slice(7) : "claude", at: Date.parse(v.at), outcome: v.state === "failed" ? "failed" : "blocked", why: v.state === "failed" ? `builder stopped with an error${v.after ? ` after ${v.after}` : ""}` : `builder stopped: ${v.reason ?? "blocked"}` });
+      const added = recordAttempt(sql, { key: `comment:${repo.toLowerCase()}#${c.id ?? c.html_url ?? v.at}`, repo, issue: n, agent: engine ? engine.slice(7) : "claude", at: Date.parse(v.at), outcome: v.state === "failed" ? "failed" : "blocked", why: v.state === "failed" ? `builder stopped with an error${v.after ? ` after ${v.after}` : ""}` : `builder stopped: ${v.reason ?? "blocked"}` });
+      if (added && v.state === "failed" && this.env.INTAKE_GH_TOKEN) { const p = checkFaults(this.orderIO(), repo, n).catch(() => {}); try { this.ctx.waitUntil(p); } catch { /* no waitUntil: it still runs */ } } // runway 188: two failed the same way goes to a person
     }
   }
 
@@ -4999,6 +5008,16 @@ export class IntakeBrain extends DurableObject<Env> {
       } catch { /* next run */ }
     }
     await this.ctx.storage.put(at, [...done].sort((a, b) => b - a).slice(0, 300));
+  }
+
+  /** Runway 188 (src/order-check.ts): GitHub and Harbor's store for the order check. */
+  private orderIO(): OrderIO {
+    const st = this.ctx.storage;
+    return {
+      gh: (m, p, b) => this.gh(m, p, b),
+      get: (k) => st.get(k), put: (k, v) => st.put(k, v), del: async (k) => { await st.delete(k); },
+      tries: (r, n) => attemptsFor(st.sql, r, n).map((a) => ({ agent: a.agent, at: a.at, outcome: a.outcome, why: a.why })),
+    };
   }
 
   /** #251: when a task goes to `building` and has past tries, put them on the issue for the next agent, once per new row. Marked as a record. */
