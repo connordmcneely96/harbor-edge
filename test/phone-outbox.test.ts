@@ -267,3 +267,54 @@ describe("added in review", () => {
     next(list, T + LOST_MS); const again = next(list, T + LOST_MS + 5_000); assert.equal(again.ok && again.item?.key, "a");
   });
 });
+
+// Server side (runway 311, part 2): the key table in the intake. A fake table stands in for the Durable Object's SQL.
+import { IntakeBrain, PHONE_KEEP_MS, PHONE_PENDING_MS } from "../src/intake.ts";
+
+function fakeBrain() {
+  const rows = new Map<string, { state: string; answer: string | null; at: number }>();
+  const id = (m: unknown, k: unknown) => `${m}\u0000${k}`;
+  const sql = {
+    exec(q: string, ...a: unknown[]) {
+      if (q.startsWith("DELETE FROM phone_keys WHERE at <")) { for (const [k, r] of rows) if (r.at < (a[0] as number)) rows.delete(k); }
+      else if (q.startsWith("DELETE FROM phone_keys WHERE member")) { const r = rows.get(id(a[0], a[1])); if (r?.state === "pending") rows.delete(id(a[0], a[1])); }
+      else if (q.startsWith("SELECT state, answer, at")) { const r = rows.get(id(a[0], a[1])); return { toArray: () => (r ? [r] : []) }; }
+      else if (q.startsWith("INSERT INTO phone_keys")) rows.set(id(a[0], a[1]), { state: "pending", answer: null, at: a[2] as number });
+      else if (q.startsWith("UPDATE phone_keys SET state = 'done'")) { const r = rows.get(id(a[2], a[3])); if (r) { r.state = "done"; r.answer = a[0] as string; r.at = a[1] as number; } }
+      else throw new Error(`unexpected sql: ${q}`);
+      return { toArray: () => [] };
+    },
+  };
+  const brain = { ctx: { storage: { sql } }, phoneDone: (IntakeBrain.prototype as never as { phoneDone: unknown }).phoneDone };
+  const call = <T>(name: string, ...args: unknown[]) => ((IntakeBrain.prototype as never as Record<string, (...x: unknown[]) => T>)[name]!).apply(brain, args);
+  return { rows, take: (m: string, k: string, now: number) => call<{ state: string; answer?: { outcome: string; reason?: string } }>("phoneTake", m, k, now), done: (m: string, k: string, a: unknown, now: number) => call<void>("phoneDone", m, k, a, now), release: (m: string, k: string) => call<void>("phoneRelease", m, k) };
+}
+
+describe("phone keys on the server (311)", () => {
+  test("the same key again gives the first answer and lets nothing through", () => {
+    const b = fakeBrain();
+    assert.equal(b.take("u1", "k", t0).state, "new");
+    assert.equal(b.take("u1", "k", t0 + 1000).state, "busy"); // another window while it is in flight
+    b.done("u1", "k", { outcome: "sent" }, t0 + 2000);
+    for (let i = 0; i < 3; i++) assert.deepEqual(b.take("u1", "k", t0 + 3000 + i), { state: "done", answer: { outcome: "sent" } });
+    assert.equal(b.take("u2", "k", t0).state, "new"); // a key belongs to one person
+  });
+  test("a card that changed keeps its answer too, and a release frees only a send that never left", () => {
+    const b = fakeBrain();
+    b.take("u1", "v", t0); b.done("u1", "v", { outcome: "card changed", reason: "This card changed. Look again." }, t0);
+    assert.equal(b.take("u1", "v", t0 + 5).answer?.outcome, "card changed");
+    b.release("u1", "v"); assert.equal(b.take("u1", "v", t0 + 6).state, "done"); // done is never released
+    b.take("u1", "w", t0); b.release("u1", "w"); assert.equal(b.take("u1", "w", t0 + 1).state, "new");
+  });
+  test("a key in flight for a minute is a lost answer: never sent again on a guess", () => {
+    const b = fakeBrain(); b.take("u1", "k", t0);
+    assert.equal(b.take("u1", "k", t0 + PHONE_PENDING_MS - 1).state, "busy");
+    const lost = b.take("u1", "k", t0 + PHONE_PENDING_MS); assert.equal(lost.state, "done"); assert.equal(lost.answer?.outcome, "refused"); assert.match(lost.answer?.reason ?? "", /Could not tell/);
+    assert.equal(b.take("u1", "k", t0 + PHONE_PENDING_MS + 1).state, "done");
+  });
+  test("a key lives 30 days from its answer, to the millisecond", () => {
+    const b = fakeBrain(); b.take("u1", "k", t0); b.done("u1", "k", { outcome: "sent" }, t0);
+    assert.equal(b.take("u1", "k", t0 + PHONE_KEEP_MS).state, "done");
+    assert.equal(b.take("u1", "k", t0 + PHONE_KEEP_MS + 1).state, "new");
+  });
+});
