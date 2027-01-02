@@ -17,7 +17,7 @@ test("the free builders match MODELS and TRIAL in scripts/open-builder.mjs", () 
 });
 test("the browser builders start as not tried; the Gemini app is not a builder; ids are unique", () => {
   const b = BUILDERS.filter((x) => x.kind === "browser");
-  assert.deepEqual(b.map((x) => x.name), ["Antigravity (browser)", "GitHub Copilot", "Mistral Vibe Code", "Freebuff Cloud"]);
+  assert.deepEqual(b.map((x) => x.name), ["Codex (ChatGPT)", "Antigravity (browser)", "GitHub Copilot", "Mistral Vibe Code", "Freebuff Cloud"]);
   assert.ok(b.every((x) => x.stateText === "Not tried here yet" && /^https:\/\//.test(x.page!)));
   assert.equal(findBuilder("gemini"), null);
   assert.equal(new Set(BUILDERS.map((x) => x.id)).size, BUILDERS.length);
@@ -29,7 +29,7 @@ test("proven first, then on trial, then the browser ones", () => {
 });
 test("names: id, full name, first word; odd or empty input finds nothing", () => {
   assert.equal(findBuilder("mimo")?.id, "mimo"); assert.equal(findBuilder("Mistral Vibe Code")?.id, "mistral"); assert.equal(findBuilder("mistral")?.id, "mistral");
-  assert.equal(findBuilder("antigravity")?.kind, "seat"); assert.equal(findBuilder("")?.id, undefined); assert.equal(findBuilder("💥 ../x\u0000"), null); assert.equal(findBuilder(undefined), null);
+  assert.equal(findBuilder("codex")?.id, "codex"); assert.equal(findBuilder("antigravity")?.kind, "seat"); assert.equal(findBuilder("")?.id, undefined); assert.equal(findBuilder("💥 ../x\u0000"), null); assert.equal(findBuilder(undefined), null);
 });
 test("a free builder is offered new-file orders only, with no ready, building or open: label", () => {
   assert.equal(whyNotFree(order(1)), null);

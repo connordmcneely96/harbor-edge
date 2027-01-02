@@ -411,6 +411,7 @@ export const BUILDERS: readonly Builder[] = Object.freeze([
   seat("claude", "Claude", "On the Claude subscription"),
   seat("grok", "Grok", "On its own plan"),
   seat("antigravity", "Antigravity", "On a Gemini key"),
+  browser("codex", "Codex (ChatGPT)", "https://chatgpt.com/codex", "In ChatGPT Plus, $20 a month, read 1 Jan 2027"),
   browser("antigravity-browser", "Antigravity (browser)", "https://antigravity.google.com", "In the Google plan"),
   browser("copilot", "GitHub Copilot", "https://github.com/copilot/agents", "$10 a month for Pro, read 1 Jan 2027"),
   browser("mistral", "Mistral Vibe Code", "https://chat.mistral.ai/code", "Free for 2 runs a day where it is on; $14.99 a month for Pro, read 1 Jan 2027"),
