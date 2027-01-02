@@ -16,7 +16,7 @@ export const SCREENS = [
   { id: "Bridge", go: "#/bridge", see: "#decide .row", files: ["app.js", "scene.js", "progress.js", "backups.js"] },
   { id: "Decide deck", go: "#/bridge", tap: "#hero-go", see: ".deck-card", files: ["deck.js", "later.js"] },
   { id: "Catch me up", go: "#/bridge", tap: "#catchup-go", see: "#catchup-out:not([hidden]) .catchup-text", files: ["app.js"] },
-  { id: "New", go: "#/bridge", tap: "[data-new]", see: ".compose textarea", files: ["compose.js"] },
+  { id: "New", go: "#/bridge", tap: "[data-new]", see: ".compose textarea, .compose .talk", files: ["compose.js", "talk.js"] },
   { id: "Pull request", go: "#/bridge", tap: "#pull-rows a", see: ".pull-part", files: ["pull.js", "notes.js"] },
   { id: "Settings", go: "#/bridge", tap: "#settings-open", see: ".seg button", files: ["settings.js"] },
   { id: "Find", go: "#/bridge", tap: "[data-find]", see: "dialog[open] input", files: ["find.js"] },
@@ -27,7 +27,7 @@ export const SCREENS = [
   { id: "Agents", go: "#/agents", see: "#agents-crew li", files: ["agents.js"] },
   { id: "Tool catalog", go: "#/catalog", see: "#catalog-list > *", files: ["catalog.js"] },
   { id: "AI models", go: "#/catalog", tap: "#catalog-tabs [data-show=models]", see: "#catalog-list .catalog-source", files: ["catalog.js", "ai-models.json"] },
-  { id: "Chat", go: "#/chat/sp1/r1", see: ".msgs", files: ["chat.js", "rich.js", "chips.js", "offline.js"] },
+  { id: "Chat", go: "#/chat/sp1/r1", see: ".msgs", files: ["chat.js", "rich.js", "chips.js", "offline.js", "talk.js"] },
   // Runway 310: read once, cut the connection, open the app again. The copy must show with its time.
   { id: "Thread with no signal", go: "#/chat/sp1/r1", see: ".msgs li", cut: true, seeCut: "#chat-status:has-text(No signal)", files: ["chat.js", "offline.js"] },
   { id: "Sprint map with no signal", go: "#/sprints", see: ".sp-row, .sp-sec", cut: true, seeCut: "#sprints-status:has-text(No signal)", files: ["sprints.js", "offline.js"] },

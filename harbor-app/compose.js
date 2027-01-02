@@ -5,6 +5,7 @@ import { el } from "./progress.js";
 import { agentsOf, composeBody } from "./chat.js";
 import { rowboatFetch } from "./session.js";
 import { buzz, toast } from "./pwa.js";
+import { createTalk } from "./talk.js";
 
 const DRAFT = "harbor-draft";
 /** Text handed over by another app's share button. */
@@ -69,8 +70,9 @@ export function createCompose({ api, apex, sheet, repos = () => [] }) {
         buzz(12); sheet.close();
         toast(a.text ?? "Writing the spec.", a.link ? { label: "Open", for: 6000, run: () => { location.hash = a.link; } } : undefined);
       }
-      box.append(area, kinds, where, say, send); draw();
-      sheet.open("New", box); area.focus();
+      const talk = createTalk({ api, area, say: (t) => { say.textContent = t; }, label: "Hold to talk" });
+      box.append(area, talk.button, kinds, where, say, send); draw();
+      sheet.open("New", box, { closed: () => talk.cancel() }); area.focus();
       info = await people(); if (!info) { say.textContent = "Can't read your team. Check the connection, or sign in through Rowboat."; return; }
       if (name) { to = info.agents.find((a) => new RegExp(`\\b${name}\\b`, "i").test(a.displayName))?.id ?? null; draw(); if (!to) say.textContent = `${name} isn't a member of your team yet. Add it under Agents.`; return; }
       draw();
