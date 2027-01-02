@@ -5,6 +5,7 @@
 import { mintSession } from "./session.js";
 import { PILES, bar, freshness, projectRow } from "./progress.js";
 import { buzz, toast } from "./pwa.js";
+import { NOT_SAVED, greyOut } from "./offline.js";
 
 const STATUS = { done: "Done", built: "Built", part: "Part built", review: "In review", building: "Building", todo: "To do", hold: "On hold", skip: "Set aside" };
 const BUILD = { ready: "Queued", building: "Building", waiting: "Filed", merged: "Merged", closed: "Closed" };
@@ -103,6 +104,7 @@ export function sprintBody(s, data, act) {
   if (can) {
     const [action, label, text] = can;
     const btn = el("button", `catalog-btn ${action === "approve" || action === "seen" ? "on" : "off"}`, label); btn.type = "button";
+    if (action === "approve") btn.dataset.act = "spending"; // approving starts a build, which costs money: it needs a connection
     const say = el("p", "hint", text); say.setAttribute("role", "status");
     btn.addEventListener("click", async () => {
       if (btn.disabled) return; // no double send
@@ -115,8 +117,8 @@ export function sprintBody(s, data, act) {
   return box;
 }
 
-export function createSprints({ api, apex, $, sheet }) {
-  let data = null, loading = false, group = "harbor", show = "open";
+export function createSprints({ api, apex, $, sheet, offline = null, off = () => false }) {
+  let data = null, loading = false, group = "harbor", show = "open", savedAge = "";
   const opened = new Set(); let showing = null;
 
   function row(s) {
@@ -132,7 +134,7 @@ export function createSprints({ api, apex, $, sheet }) {
   function content(s) {
     const st = stateOf(s, data.builds, data.approved, data.states), top = el("div", "sp-top");
     top.append(el("p", "sp-name", s.title), el("span", `sp-state ${st.code}`, st.label));
-    const box = el("div"); box.append(top, sprintBody(s, data, act)); return box;
+    const box = el("div"); box.append(top, sprintBody(s, data, act)); greyOut(box, off()); return box;
   }
   function show1(s) {
     if (!sheet) return;
@@ -177,7 +179,7 @@ export function createSprints({ api, apex, $, sheet }) {
       if (opened.has(key) || n <= 25) { sec.open = true; fill(); }
       list.append(sec);
     }
-    $("sprints-status").textContent = `${n ? `${n} sprint${n === 1 ? "" : "s"}` : show === "approved" && !query ? "Nothing approved yet." : "Nothing matches."}${n ? ` shown of ${data.sprints.length}. ${data.at ? freshness({ at: data.at, github: data.builds !== null && data.pulls !== null }) : `Plans as of ${data.asOf}`}.` : ""}`.replace("..", ".");
+    $("sprints-status").textContent = `${n ? `${n} sprint${n === 1 ? "" : "s"}` : show === "approved" && !query ? "Nothing approved yet." : "Nothing matches."}${n ? ` shown of ${data.sprints.length}. ${data.at ? freshness({ at: data.at, github: data.builds !== null && data.pulls !== null }) : `Plans as of ${data.asOf}`}.` : ""}`.replace("..", ".") + (savedAge ? ` Saved ${savedAge}. No signal.` : "");
   }
 
   async function act(id, action) {
@@ -196,6 +198,14 @@ export function createSprints({ api, apex, $, sheet }) {
     return { ok: true, text: body.text };
   }
 
+  /** No signal and no map on screen: the copy with its time, or the words that say there is none. Never an empty list. */
+  async function fromCopy() {
+    const r = offline?.working ? await offline.read("map:sprints") : null, say = $("sprints-status");
+    if (r?.state === "saved" && Array.isArray(r.data?.sprints) && Array.isArray(r.data?.groups)) {
+      data = r.data; savedAge = r.age; draw();
+    } else say.textContent = r?.state === "none" ? `${NOT_SAVED}. Check the connection.` : r?.state === "unreadable" ? "Can't read what is saved on this phone. Check the connection." : "Harbor can't read the sprint list right now. Try again in a moment.";
+  }
+
   async function load(again) {
     if (loading && !again) return;
     loading = true;
@@ -206,10 +216,12 @@ export function createSprints({ api, apex, $, sheet }) {
       if (res.status === 401 && apex && (await mintSession(apex))) res = await get();
       if (res.status === 401) { $("sprints-status").textContent = "Signed out. Sign in through Rowboat, then come back."; return; }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      data = await res.json();
+      data = await res.json(); savedAge = "";
       const y = scrollY; draw(); refresh(); scrollTo(0, y);
+      if (offline?.working) offline.keep([{ id: "map:sprints", kind: "map", owner: offline.person, private: false, data }]); // the plan is the team's, not one person's
     } catch {
-      if (!data) $("sprints-status").textContent = "Harbor can't read the sprint list right now. Try again in a moment.";
+      if (!data) await fromCopy();
+      else if (savedAge) $("sprints-status").textContent = `Saved ${savedAge}. No signal.`;
     } finally { loading = false; }
   }
 

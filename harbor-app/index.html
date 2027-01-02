@@ -32,6 +32,8 @@
     <p class="tide" id="tide" hidden></p>
   </section>
 
+  <p class="glass offline-note" id="offline-note" role="status" hidden></p>
+
   <section class="glass install" id="install" aria-label="Install Harbor" hidden>
     <p><b>Put Harbor on your home screen.</b> It opens full screen, and it opens with no signal.</p>
     <div class="install-row"><button class="btn-ghost" id="install-no" type="button">Not now</button><button class="btn-signal" id="install-yes" type="button">Install</button></div>
@@ -165,6 +167,7 @@
       <a class="icon-btn" id="chat-rowboat" href="#/spaces" aria-label="Open in Rowboat"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17L17 7M9 7h8v8"/></svg></a>
     </div>
   </header>
+  <div class="keep-row"><button class="btn-ghost" type="button" id="chat-keep" aria-pressed="false" hidden>Keep on this phone</button><span class="hint" id="chat-saved"></span></div>
   <p class="hint" id="chat-status" role="status"></p>
   <ol class="msgs" id="chat-msgs" tabindex="0" aria-label="Messages"></ol>
   <div class="chat-dock">
