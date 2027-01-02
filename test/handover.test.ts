@@ -165,3 +165,11 @@ describe("the Worker's hook", () => {
     assert.doesNotMatch(text, /harbor-handover/);
   });
 });
+
+test("a person who starts it again after a stop is not stopped for the old fault; a private task keeps its reasons (review)", () => {
+  const row = (at: number) => ({ agent: "Claude", at, outcome: "failed", why: "the Zephyr price table did not load" }) as never;
+  const base = { repo: "o/r", issue: 5, title: "x", attempts: [row(2), row(1)], now: 1_800_000_000_000 };
+  assert.equal(buildHandover(base).stop, true);
+  const again = buildHandover({ ...base, resumed: true }); assert.equal(again.stop, false); assert.match(again.text, /A person started this again/); assert.doesNotMatch(again.text, /- \*\*The next step:\*\* Stop/);
+  const p = buildHandover({ ...base, private: true }); assert.doesNotMatch(p.text + p.fault, /Zephyr/i); assert.equal(p.stop, true);
+});

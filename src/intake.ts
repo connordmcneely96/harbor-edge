@@ -4543,7 +4543,7 @@ export class IntakeBrain extends DurableObject<Env> {
     }
 
     if (event === "issues" && payload.action === "labeled") {
-      if (["building", "needs-human", "parked"].includes(String(payload.label?.name ?? "").toLowerCase()) && payload.issue && !payload.issue.pull_request) await this.postHandover(repo, Number(payload.issue.number), true).catch(() => {}); // 139: given on, or parked
+      if (["building", "needs-human", "parked"].includes(String(payload.label?.name ?? "").toLowerCase()) && payload.issue && !payload.issue.pull_request) await this.postHandover(repo, Number(payload.issue.number), true, String(payload.label?.name ?? "").toLowerCase() === "building").catch(() => {}); // 139: given on, or parked
       const card = needsHumanCard(payload); // T13 (src/stall.ts): the dispatcher's needs-human label, read not counted
       if (card) { // a redelivered webhook was dropped above, so each time it lands here is news
         await this.alert(needsHumanAlert(card)).catch(() => []);
@@ -5014,7 +5014,7 @@ export class IntakeBrain extends DurableObject<Env> {
   }
 
   /** 139: the hand-over page for one task, from the record. A look-up that fails says so; it is never "none". Never throws. */
-  private async handoverFor(repo: string, n: number): Promise<Handover> {
+  private async handoverFor(repo: string, n: number, resumed = false): Promise<Handover> {
     const sql = this.ctx.storage.sql;
     let rows: ReturnType<typeof attemptsFor> | null = null;
     try { ensureAttempts(sql); rows = attemptsFor(sql, repo, n); } catch { rows = null; }
@@ -5026,7 +5026,7 @@ export class IntakeBrain extends DurableObject<Env> {
       if (!m || Object.keys(pulls).length >= 5 || Number(m[1]) in pulls) continue;
       try { await this.gh("GET", `/repos/${repo}/pulls/${m[1]}`); pulls[Number(m[1])] = true; } catch (err) { pulls[Number(m[1])] = / 404 /.test(String(err)) ? false : null; }
     }
-    return buildHandover({ repo, issue: n, title, attempts: rows, pulls, private: privateTask(sql, repo, n) });
+    return buildHandover({ repo, issue: n, title, attempts: rows, pulls, resumed, private: privateTask(sql, repo, n) });
   }
 
   private handing = new Set<string>();
@@ -5034,7 +5034,7 @@ export class IntakeBrain extends DurableObject<Env> {
    * 139: the hand-over comment on an issue: posted once, later stops edit it. Two tries at the same fault take `ready` off
    * and ask a person on one card. With `needRows` nothing is posted for a task that has no tries on record.
    */
-  private async postHandover(repo: string, n: number, needRows = false): Promise<string> {
+  private async postHandover(repo: string, n: number, needRows = false, resumed = false): Promise<string> {
     if (!this.env.INTAKE_GH_TOKEN || !this.buildRepos().includes(repo) || !Number.isInteger(n) || n <= 0) return "not here";
     const key = `${repo.toLowerCase()}#${n}`;
     if (this.handing.has(key)) return "busy"; // two events at once: the second changes nothing
@@ -5047,7 +5047,7 @@ export class IntakeBrain extends DurableObject<Env> {
         found = (got as Array<Record<string, any>>).find((c) => fromTeam(c) && String(c.body ?? "").startsWith(HANDOVER_MARK)) ?? found;
         if (got.length < 100) break;
       }
-      const h = await this.handoverFor(repo, n);
+      const h = await this.handoverFor(repo, n, resumed);
       if (needRows && !found && h.tries === 0) return "nothing on record";
       if (!found) await this.gh("POST", `/repos/${repo}/issues/${n}/comments`, { body: h.text });
       else if (String(found.body) !== h.text) await this.gh("PATCH", `/repos/${repo}/issues/comments/${found.id}`, { body: h.text });

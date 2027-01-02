@@ -21,6 +21,8 @@ export interface HandoverInput {
   pulls?: Record<number, LinkState>;
   /** The issue belongs to a private Space: no words of its own. */
   private?: boolean;
+  /** A person started it again after it stopped: their decision, so it isn't stopped a second time for the old fault. */
+  resumed?: boolean;
   now?: number;
 }
 
@@ -82,18 +84,19 @@ export function buildHandover(inp: HandoverInput): Handover {
   const ref = `${repo || "this repo"}#${inp.issue}`;
   const goal = priv ? "private task: its title stays in its own thread" : scrub(inp.title ?? "", 160) || NOT_ON_RECORD;
   const fault = sameFaultTwice(rows);
-  const stop = !!fault;
+  const stop = !!fault && !inp.resumed;
+  const why = (w: string): string => (priv ? "its reason stays in its own thread" : scrub(w, 120));
 
   const stopped = rows ? rows.filter((r) => r.outcome !== "worked") : [];
   const d = rows ? doneParts(rows, inp.repo, inp.pulls ?? {}) : { done: [], left: [], again: [] };
   const unread = (): string => COULD_NOT_READ;
 
   const tried = (max: number): string[] => {
-    const shown = stopped.slice(0, max).map((r) => `${r.agent}, ${when(r.at)}: ${r.outcome}; ${scrub(r.why, 120)}`);
+    const shown = stopped.slice(0, max).map((r) => `${r.agent}, ${when(r.at)}: ${r.outcome}; ${why(r.why)}`);
     if (stopped.length > max) shown.push(`${stopped.length - max} older tries are in the attempt record`);
     return shown;
   };
-  const questions = (): string[] => stopped.filter((r) => r.outcome === "blocked").slice(0, 2).map((r) => `${r.agent} was blocked: ${scrub(r.why, 120)}`);
+  const questions = (): string[] => stopped.filter((r) => r.outcome === "blocked").slice(0, 2).map((r) => `${r.agent} was blocked: ${why(r.why)}`);
 
   const next = (): string => {
     if (!rows) return unread();
@@ -101,7 +104,8 @@ export function buildHandover(inp: HandoverInput): Handover {
     const last = rows[0];
     if (!last) return NOT_ON_RECORD;
     if (last.outcome === "worked") return "Check the merged work against the goal, then finish what is not done.";
-    const fix = `first deal with: ${scrub(last.why, 120)}`;
+    const fix = `first deal with: ${why(last.why)}`;
+    if (fault) return `A person started this again after the same fault twice. Say first what is different now, then ${fix}.`;
     return `Start at the unfinished step, ${fix}.` + (d.again.length ? " Finished work is below; do not do it again." : "");
   };
 
@@ -130,7 +134,7 @@ export function buildHandover(inp: HandoverInput): Handover {
 
   let max = 5, text = build(max);
   while (wordCount(text) > WORDS_MAX && max > 0) text = build(--max);
-  return { text, stop, fault: fault ? scrub(fault, 120) : null, words: wordCount(text), tries: rows ? rows.length : null };
+  return { text, stop, fault: fault ? why(fault) : null, words: wordCount(text), tries: rows ? rows.length : null };
 }
 
 /** `@LLD Agent hand over #12` (or `handover 12`, `hand-over #12`). Kept apart from repoCommand's type. */

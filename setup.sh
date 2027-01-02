@@ -15558,7 +15558,7 @@ export class IntakeBrain extends DurableObject<Env> {
     }
 
     if (event === "issues" && payload.action === "labeled") {
-      if (["building", "needs-human", "parked"].includes(String(payload.label?.name ?? "").toLowerCase()) && payload.issue && !payload.issue.pull_request) await this.postHandover(repo, Number(payload.issue.number), true).catch(() => {}); // 139: given on, or parked
+      if (["building", "needs-human", "parked"].includes(String(payload.label?.name ?? "").toLowerCase()) && payload.issue && !payload.issue.pull_request) await this.postHandover(repo, Number(payload.issue.number), true, String(payload.label?.name ?? "").toLowerCase() === "building").catch(() => {}); // 139: given on, or parked
       const card = needsHumanCard(payload); // T13 (src/stall.ts): the dispatcher's needs-human label, read not counted
       if (card) { // a redelivered webhook was dropped above, so each time it lands here is news
         await this.alert(needsHumanAlert(card)).catch(() => []);
@@ -16029,7 +16029,7 @@ export class IntakeBrain extends DurableObject<Env> {
   }
 
   /** 139: the hand-over page for one task, from the record. A look-up that fails says so; it is never "none". Never throws. */
-  private async handoverFor(repo: string, n: number): Promise<Handover> {
+  private async handoverFor(repo: string, n: number, resumed = false): Promise<Handover> {
     const sql = this.ctx.storage.sql;
     let rows: ReturnType<typeof attemptsFor> | null = null;
     try { ensureAttempts(sql); rows = attemptsFor(sql, repo, n); } catch { rows = null; }
@@ -16041,7 +16041,7 @@ export class IntakeBrain extends DurableObject<Env> {
       if (!m || Object.keys(pulls).length >= 5 || Number(m[1]) in pulls) continue;
       try { await this.gh("GET", `/repos/${repo}/pulls/${m[1]}`); pulls[Number(m[1])] = true; } catch (err) { pulls[Number(m[1])] = / 404 /.test(String(err)) ? false : null; }
     }
-    return buildHandover({ repo, issue: n, title, attempts: rows, pulls, private: privateTask(sql, repo, n) });
+    return buildHandover({ repo, issue: n, title, attempts: rows, pulls, resumed, private: privateTask(sql, repo, n) });
   }
 
   private handing = new Set<string>();
@@ -16049,7 +16049,7 @@ export class IntakeBrain extends DurableObject<Env> {
    * 139: the hand-over comment on an issue: posted once, later stops edit it. Two tries at the same fault take `ready` off
    * and ask a person on one card. With `needRows` nothing is posted for a task that has no tries on record.
    */
-  private async postHandover(repo: string, n: number, needRows = false): Promise<string> {
+  private async postHandover(repo: string, n: number, needRows = false, resumed = false): Promise<string> {
     if (!this.env.INTAKE_GH_TOKEN || !this.buildRepos().includes(repo) || !Number.isInteger(n) || n <= 0) return "not here";
     const key = `${repo.toLowerCase()}#${n}`;
     if (this.handing.has(key)) return "busy"; // two events at once: the second changes nothing
@@ -16062,7 +16062,7 @@ export class IntakeBrain extends DurableObject<Env> {
         found = (got as Array<Record<string, any>>).find((c) => fromTeam(c) && String(c.body ?? "").startsWith(HANDOVER_MARK)) ?? found;
         if (got.length < 100) break;
       }
-      const h = await this.handoverFor(repo, n);
+      const h = await this.handoverFor(repo, n, resumed);
       if (needRows && !found && h.tries === 0) return "nothing on record";
       if (!found) await this.gh("POST", `/repos/${repo}/issues/${n}/comments`, { body: h.text });
       else if (String(found.body) !== h.text) await this.gh("PATCH", `/repos/${repo}/issues/comments/${found.id}`, { body: h.text });
@@ -41610,6 +41610,8 @@ export interface HandoverInput {
   pulls?: Record<number, LinkState>;
   /** The issue belongs to a private Space: no words of its own. */
   private?: boolean;
+  /** A person started it again after it stopped: their decision, so it isn't stopped a second time for the old fault. */
+  resumed?: boolean;
   now?: number;
 }
 
@@ -41671,18 +41673,19 @@ export function buildHandover(inp: HandoverInput): Handover {
   const ref = `${repo || "this repo"}#${inp.issue}`;
   const goal = priv ? "private task: its title stays in its own thread" : scrub(inp.title ?? "", 160) || NOT_ON_RECORD;
   const fault = sameFaultTwice(rows);
-  const stop = !!fault;
+  const stop = !!fault && !inp.resumed;
+  const why = (w: string): string => (priv ? "its reason stays in its own thread" : scrub(w, 120));
 
   const stopped = rows ? rows.filter((r) => r.outcome !== "worked") : [];
   const d = rows ? doneParts(rows, inp.repo, inp.pulls ?? {}) : { done: [], left: [], again: [] };
   const unread = (): string => COULD_NOT_READ;
 
   const tried = (max: number): string[] => {
-    const shown = stopped.slice(0, max).map((r) => `${r.agent}, ${when(r.at)}: ${r.outcome}; ${scrub(r.why, 120)}`);
+    const shown = stopped.slice(0, max).map((r) => `${r.agent}, ${when(r.at)}: ${r.outcome}; ${why(r.why)}`);
     if (stopped.length > max) shown.push(`${stopped.length - max} older tries are in the attempt record`);
     return shown;
   };
-  const questions = (): string[] => stopped.filter((r) => r.outcome === "blocked").slice(0, 2).map((r) => `${r.agent} was blocked: ${scrub(r.why, 120)}`);
+  const questions = (): string[] => stopped.filter((r) => r.outcome === "blocked").slice(0, 2).map((r) => `${r.agent} was blocked: ${why(r.why)}`);
 
   const next = (): string => {
     if (!rows) return unread();
@@ -41690,7 +41693,8 @@ export function buildHandover(inp: HandoverInput): Handover {
     const last = rows[0];
     if (!last) return NOT_ON_RECORD;
     if (last.outcome === "worked") return "Check the merged work against the goal, then finish what is not done.";
-    const fix = `first deal with: ${scrub(last.why, 120)}`;
+    const fix = `first deal with: ${why(last.why)}`;
+    if (fault) return `A person started this again after the same fault twice. Say first what is different now, then ${fix}.`;
     return `Start at the unfinished step, ${fix}.` + (d.again.length ? " Finished work is below; do not do it again." : "");
   };
 
@@ -41719,7 +41723,7 @@ export function buildHandover(inp: HandoverInput): Handover {
 
   let max = 5, text = build(max);
   while (wordCount(text) > WORDS_MAX && max > 0) text = build(--max);
-  return { text, stop, fault: fault ? scrub(fault, 120) : null, words: wordCount(text), tries: rows ? rows.length : null };
+  return { text, stop, fault: fault ? why(fault) : null, words: wordCount(text), tries: rows ? rows.length : null };
 }
 
 /** `@LLD Agent hand over #12` (or `handover 12`, `hand-over #12`). Kept apart from repoCommand's type. */
