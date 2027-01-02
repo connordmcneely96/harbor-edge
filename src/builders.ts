@@ -26,9 +26,10 @@ export interface Builder {
   stateText: string;
 }
 
-const FREE_COST = "Free, on GitHub's computers. Its maker may keep what it is sent, so it sees this public repo only";
+const FREE_COST = "Free, on GitHub's computers";
+const NAMES: Readonly<Record<string, string>> = { deepseek: "DeepSeek", hy4: "Hy4", mimo: "MiMo", nemotron: "Nemotron", muse: "Muse", lightning: "Lightning", pickle: "Big Pickle", iceman: "Iceman", tidepool: "Tidepool", flint: "Flint" };
 const free = (id: string, model: string, state: "proven" | "trial"): Builder => ({
-  id, name: id, kind: "free", state, label: `open:${id}`, model, page: null,
+  id, name: NAMES[id] ?? id, kind: "free", state, label: `open:${id}`, model, page: null,
   cost: FREE_COST, stateText: state === "proven" ? "Proven here" : "On trial",
 });
 const browser = (id: string, name: string, page: string, cost: string): Builder => ({

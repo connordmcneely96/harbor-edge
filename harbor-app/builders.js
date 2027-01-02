@@ -13,7 +13,7 @@ export function builderRows(view) {
   if (!view || !Array.isArray(view.builders)) return null;
   return view.builders.filter((b) => b && typeof b.id === "string" && typeof b.name === "string").map((b) => ({
     id: b.id, kind: b.kind, name: b.name, tag: (TAG[b.state] ?? ["", ""])[0], tagClass: (TAG[b.state] ?? ["", ""])[1],
-    meta: [String(b.cost ?? "not on record"), String(b.stateText ?? ""), `Orders: ${b.count?.text ?? "not on record"}`].filter(Boolean),
+    meta: [String(b.cost ?? "not on record"), b.kind === "seat" ? String(b.stateText ?? "") : "", `Orders: ${b.count?.text ?? "not on record"}`].filter(Boolean),
     warn: b.count?.tone === "blocked", page: typeof b.page === "string" && /^https:\/\//.test(b.page) ? b.page : null,
   }));
 }
@@ -47,7 +47,7 @@ export function createBuilders({ api, apex, $, sheet }) {
     box.append(el("p", "hint", b.kind === "free" ? `${b.name} builds on GitHub's computers. Tick an order, then confirm: Harbor adds its label and its build starts.` : `${b.name} builds in its own page. Tick the orders, copy the message, and paste it there. Harbor sends nothing to it.`));
     if (choices === null) box.append(el("p", "hint blocked", "Harbor could not read the open orders. That is not the same as none."));
     else if (!choices.length) box.append(el("p", "hint", b.kind === "free" ? "Nothing found that it may take: it needs new files only, and no ready, building or open: label." : "Nothing found that is free to give."));
-    const ticks = [], list = el("ul", "steps");
+    const ticks = [], list = el("ul", "pick-list");
     for (const o of choices ?? []) {
       const li = el("li"), lab = el("label", "pick-row"), cb = el("input"); cb.type = "checkbox"; cb.value = String(o.number); ticks.push(cb);
       lab.append(cb, el("span", "", ` #${o.number} ${o.title}`)); li.append(lab); list.append(li);
@@ -81,7 +81,7 @@ export function createBuilders({ api, apex, $, sheet }) {
     if (b.kind === "browser") {
       const mine = givenList(view);
       if (mine.length) {
-        const back = el("details", "run-log"); back.append(el("summary", "", "Given to a browser builder"));
+        const back = el("details", "run-log"); back.append(el("summary", "pick-sum", "Given to a browser builder"));
         for (const n of mine) {
           const t = el("button", "btn-ghost", `Take #${n} back`); t.type = "button";
           t.addEventListener("click", async () => { t.disabled = true; const a = await post({ action: "take-back", numbers: [n] }).catch(() => ({ ok: false, text: "No connection. Nothing changed." })); said.textContent = a.text; t.disabled = a.ok; at = 0; load(); });
@@ -98,7 +98,7 @@ export function createBuilders({ api, apex, $, sheet }) {
     if (!wrap) {
       const anchor = $("agents-crew")?.closest("section"); if (!anchor) return null;
       wrap = el("section", "list"); wrap.id = "agents-builders-wrap"; wrap.setAttribute("aria-labelledby", "h-builders");
-      const h = el("h2", "", "Builders"); h.id = "h-builders"; const note = el("p", "hint", "Every AI that can build. Tap one to give it an order. Nothing here merges or deploys."), ol = el("ol", "rows"); ol.id = "agents-builders";
+      const h = el("h2", "", "Builders"); h.id = "h-builders"; const note = el("p", "hint", "Every AI that can build. Tap one to give it an order. Nothing here merges or deploys. A free model's maker may keep what it is sent, so it sees the public repo only."), ol = el("ol", "rows"); ol.id = "agents-builders";
       wrap.append(h, note, ol); anchor.after(wrap);
     }
     return wrap;

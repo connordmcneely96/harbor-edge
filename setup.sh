@@ -376,10 +376,10 @@ export interface Builder {
 }
 
 const FREE_COST = "Free, on GitHub's computers";
-const TRIAL_COST = "Free, on GitHub's computers. Its maker may keep what it is sent, so it sees this public repo only";
+const NAMES: Readonly<Record<string, string>> = { deepseek: "DeepSeek", hy4: "Hy4", mimo: "MiMo", nemotron: "Nemotron", muse: "Muse", lightning: "Lightning", pickle: "Big Pickle", iceman: "Iceman", tidepool: "Tidepool", flint: "Flint" };
 const free = (id: string, model: string, state: "proven" | "trial"): Builder => ({
-  id, name: id, kind: "free", state, label: `open:${id}`, model, page: null,
-  cost: state === "proven" ? FREE_COST : TRIAL_COST, stateText: state === "proven" ? "Proven here" : "On trial",
+  id, name: NAMES[id] ?? id, kind: "free", state, label: `open:${id}`, model, page: null,
+  cost: FREE_COST, stateText: state === "proven" ? "Proven here" : "On trial",
 });
 const browser = (id: string, name: string, page: string, cost: string): Builder => ({
   id, name, kind: "browser", state: "untried", label: null, model: null, page, cost, stateText: "Not tried here yet",
@@ -392,16 +392,16 @@ const seat = (id: string, name: string, cost: string): Builder => ({
 export const FREE_PROVEN: Readonly<Record<string, string>> = Object.freeze({
   deepseek: "opencode/deepseek-v4.1-flash-free",
   hy4: "opencode/hy4-flash-free",
-});
-export const FREE_TRIAL: Readonly<Record<string, string>> = Object.freeze({
   mimo: "opencode/mimo-v2.6-flash-free",
   nemotron: "opencode/nemotron-3.5-super-vl-free",
+  muse: "opencode/muse-ember-1.1-free",
+});
+export const FREE_TRIAL: Readonly<Record<string, string>> = Object.freeze({
   lightning: "opencode/nemotron-3.5-lightning-free",
   pickle: "opencode/big-pickle",
   iceman: "opencode/iceman-free",
   tidepool: "opencode/tidepool-alpha-free",
   flint: "opencode/flint-v1.1-free",
-  muse: "opencode/muse-ember-1.1-free",
 });
 
 /** The Gemini app is not a builder: it reads. */
@@ -411,10 +411,10 @@ export const BUILDERS: readonly Builder[] = Object.freeze([
   seat("claude", "Claude", "On the Claude subscription"),
   seat("grok", "Grok", "On its own plan"),
   seat("antigravity", "Antigravity", "On a Gemini key"),
-  browser("antigravity-browser", "Antigravity (browser)", "https://antigravity.google", "Not on record"),
-  browser("copilot", "GitHub Copilot", "https://github.com/copilot", "Not on record"),
-  browser("mistral", "Mistral Vibe Code", "https://chat.mistral.ai/code", "Not on record"),
-  browser("freebuff", "Freebuff Cloud", "https://freebuff.com/cloud", "Free, says its page"),
+  browser("antigravity-browser", "Antigravity (browser)", "https://antigravity.google.com", "In the Google plan"),
+  browser("copilot", "GitHub Copilot", "https://github.com/copilot/agents", "$10 a month for Pro, read 1 Jan 2027"),
+  browser("mistral", "Mistral Vibe Code", "https://chat.mistral.ai/code", "Free for 2 runs a day where it is on; $14.99 a month for Pro, read 1 Jan 2027"),
+  browser("freebuff", "Freebuff Cloud", "https://freebuff.com/cloud", "Free, paid for by ads, read 1 Jan 2027. Its maker may look at what it is sent"),
 ]);
 
 const ORDER_OF_STATE: Record<BuilderState, number> = { proven: 0, trial: 1, untried: 2 };
@@ -458,7 +458,8 @@ export function holder(i: IssueLike, given: readonly Given[]): string | null {
     const e = ls.find((l) => /^engine:/.test(l))?.slice(7);
     return e && e !== "claude" ? `the ${e[0]!.toUpperCase()}${e.slice(1)} builder` : "the Claude builder";
   }
-  return null;
+  const kept = ls.find((l) => /^engine:(?!claude$)./.test(l))?.slice(7); // kept for another agent, even before it starts
+  return kept ? `the ${kept[0]!.toUpperCase()}${kept.slice(1)} builder` : null;
 }
 
 /** Why a free builder may not take this order, in words. Null = it may. Same rules as `plan()` in scripts/open-builder.mjs. */
@@ -478,12 +479,13 @@ export function whyNotFree(i: IssueLike, given: readonly Given[] = []): string |
   if (bad) return "one file is not a plain file in src, test, scripts or docs";
   return null;
 }
-/** Why a browser builder may not take this order. Null = it may. Any open order nobody holds will do. */
+/** Why a browser builder may not take this order. Null = it may: any open order that lists its files and that nobody holds. */
 export function whyNotBrowser(i: IssueLike, given: readonly Given[] = []): string | null {
   if (!i || typeof i.number !== "number") return "the order could not be read";
   if (i.pull_request) return "it is a pull request, not an order";
   if (i.state !== "open") return "it is not open";
-  const h = holder(i, given); return h ? `${h} has it` : null;
+  const h = holder(i, given); if (h) return `${h} has it`;
+  return parseOrder(i.body).may?.length ? null : "it lists no files, so it is not an order";
 }
 
 /** The orders a free builder may take, newest last. Never shows a title of anything but a harbor-edge order (the caller reads only that repo). */
@@ -505,19 +507,25 @@ export function orderMessage(numbers: readonly unknown[]): string | null {
 
 // ── how many it built here, how many merged ────────────────────────────────────────────────
 
-export interface PullLike { head?: { ref?: string }; body?: string | null; merged_at?: string | null }
+/** A pull request as GitHub's search gives it. */
+export interface PullLike { body?: string | null; merged_at?: string | null; pull_request?: { merged_at?: string | null } }
 export interface Count { built: number; merged: number }
+/** The line a pull request carries when a free builder wrote it. GitHub won't let the free builder open its own, so Claude opens it, from any branch. */
+export const BUILT_LINE = /^Free builder: `?open:([a-z0-9-]+)`?\s*$/im;
+/** What to ask GitHub's search for. */
+export const builtQuery = (repo: string): string => `repo:${repo} is:pr in:body "Free builder"`;
 /**
- * Counts from the pull requests a free builder opened (branch `open/issue-…`, body "Built by a free open model (`model`)").
- * `null` in = the list could not be read: every free builder is "could not read". A builder with no pull request has `{0, 0}`
- * only because the list was read and holds none; a browser builder or a seat is "not on record" (absent from the result).
+ * Counts from those pull requests. `null` in = the list could not be read. A builder with no line on record is absent from the
+ * result ("not on record"): an older pull request may have no line, so this is never called 0.
  */
 export function freeCounts(pulls: readonly PullLike[] | null): Record<string, Count> | null {
   if (!Array.isArray(pulls)) return null;
   const out: Record<string, Count> = {};
-  for (const [id, model] of Object.entries({ ...FREE_PROVEN, ...FREE_TRIAL })) {
-    const mine = pulls.filter((p) => String(p?.head?.ref ?? "").startsWith("open/issue-") && String(p?.body ?? "").includes(`(\`${model}\`)`));
-    out[id] = { built: mine.length, merged: mine.filter((p) => !!p.merged_at).length };
+  for (const p of pulls) {
+    const id = BUILT_LINE.exec(String(p?.body ?? "").replace(/\r/g, ""))?.[1];
+    if (!id || !(Object.hasOwn(FREE_PROVEN, id) || Object.hasOwn(FREE_TRIAL, id))) continue;
+    const c = (out[id] ??= { built: 0, merged: 0 });
+    c.built++; if (p.pull_request?.merged_at ?? p.merged_at) c.merged++;
   }
   return out;
 }
@@ -11528,7 +11536,7 @@ import { addRecord as addHookRecord, hookLine, type HookRecord } from "./tool-ho
 import { HANDOVER_MARK, buildHandover, COULD_NOT_READ, type Handover, type LinkState } from "./handover";
 import { checkFaults, checkPull, checkReady, retryHeld, type OrderIO } from "./order-check";
 import { agentOfPull, attemptsFor, closedIssues, creditAttempt, engineOfIssues, ensureAttempts, handoffRecord, privateTask, recordAttempt } from "./attempts";
-import { buildersText, countWords, findBuilder, freeCounts, holder, orderMessage, sortedBuilders, whyNotBrowser, whyNotFree, type Builder, type BuildersIntent, type Given, type IssueLike, type PullLike } from "./builders";
+import { builtQuery, buildersText, countWords, findBuilder, freeCounts, holder, orderMessage, sortedBuilders, whyNotBrowser, whyNotFree, type Builder, type BuildersIntent, type Given, type IssueLike, type PullLike } from "./builders";
 import { agentTime, agentTimeLine, agentTimeText } from "./usage-tips";
 import { declineProposal, monthlyNote, ruleStep, rulesReply, type AgentsRead } from "./rule-from-mistake";
 import { ASK_TEXT, claimAsk, closingReason, ensureMisses, fillMiss, missIssueText, missText, missesLine, missesList, pickReason, recordMiss } from "./misses";
@@ -15487,12 +15495,20 @@ export class IntakeBrain extends DurableObject<Env> {
   private ordersRepo(): string { return this.knowledgeRepo(); }
   private privateIssue(repo: string, n: number): boolean { try { return this.ctx.storage.sql.exec("SELECT 1 AS n FROM items WHERE issue = ? AND issue_repo = ? AND origin_space IS NOT NULL LIMIT 1", n, repo).toArray().length > 0; } catch { return false; } }
 
+  /** Every pull request a free builder wrote, by its line, or null when GitHub can't say (or says its search was cut short). */
+  private async freeBuilt(repo: string): Promise<PullLike[] | null> {
+    try {
+      const r = (await this.gh("GET", `/search/issues?q=${encodeURIComponent(builtQuery(repo))}&per_page=100`)) as { items?: PullLike[]; incomplete_results?: boolean };
+      return Array.isArray(r?.items) && !r.incomplete_results ? r.items : null;
+    } catch { return null; }
+  }
+
   /** The Builders part of the Agents tab. Each piece that can't be read says so on its own; none turns into "nothing". */
   async buildersView(): Promise<Record<string, unknown>> {
     const repo = this.ordersRepo(), given = this.givesNow();
     const [issues, pulls] = await Promise.all([
       (this.gh("GET", `/repos/${repo}/issues?state=open&per_page=100`) as Promise<IssueLike[]>).catch(() => null),
-      (this.gh("GET", `/repos/${repo}/pulls?state=all&per_page=100&sort=updated&direction=desc`) as Promise<PullLike[]>).catch(() => null),
+      this.freeBuilt(repo),
     ]);
     const counts = freeCounts(pulls);
     const orders = issues === null ? null : issues.filter((i) => !i.pull_request && typeof i.number === "number" && !this.privateIssue(repo, i.number)).map((i) => ({
@@ -15503,7 +15519,7 @@ export class IntakeBrain extends DurableObject<Env> {
       repo, paused: !!(await this.paused()),
       builders: sortedBuilders().map((b) => ({ ...b, count: countWords(b, counts) })),
       orders: orders === null ? "could not read" : orders,
-      given: given.map((g) => g.issue),
+      given: given.map((g) => g.issue).filter((n) => issues === null || issues.length >= 100 || issues.some((i) => i.number === n)), // a closed order needs no taking back
     };
   }
 
@@ -15553,6 +15569,15 @@ export class IntakeBrain extends DurableObject<Env> {
     return { status: 200, ok: results.every((r) => r.ok), text: results.map((r) => r.text).join(" "), message: b.kind === "browser" ? orderMessage(good) : null, results };
   }
 
+  /** `ready` on an order a browser builder has would start a second build of it: take the label off and say who has it. */
+  private async keepGiven(repo: string, n: number): Promise<boolean> {
+    if (repo !== this.ordersRepo()) return false;
+    const g = this.givesNow().find((x) => x.issue === n); if (!g) return false;
+    await this.gh("DELETE", `/repos/${repo}/issues/${n}/labels/ready`).catch((e) => { if (!/ → 404 /.test(String(e))) throw e; });
+    await this.gh("POST", `/repos/${repo}/issues/${n}/comments`, { body: `<!-- harbor-builders -->\n${findBuilder(g.builder)?.name ?? "Another builder"} has this order, so \`ready\` came off: two builders would make it twice. To free it: Harbor, Agents, Builders, "Take #${n} back".` }).catch(() => {});
+    return true;
+  }
+
   /** Free an order given to a browser builder. Only Harbor's own record changes. */
   async takeBackOrders(numbers: number[]): Promise<{ status: number; ok: boolean; text: string }> {
     const list = [...new Set(numbers)];
@@ -15571,8 +15596,7 @@ export class IntakeBrain extends DurableObject<Env> {
   /** `@LLD Agent builders` and `give #123 to mimo`, in a thread. An agent can't give out orders, and is told so. */
   async buildersSay(intent: BuildersIntent, who: { name: string; agent: boolean }): Promise<string> {
     if (intent.kind === "list") {
-      const pulls = await (this.gh("GET", `/repos/${this.ordersRepo()}/pulls?state=all&per_page=100&sort=updated&direction=desc`) as Promise<PullLike[]>).catch(() => null);
-      return buildersText(freeCounts(pulls));
+      return buildersText(freeCounts(await this.freeBuilt(this.ordersRepo())));
     }
     if (who.agent) return "An agent can't give out orders. A person does that.";
     if (intent.kind === "back") return (await this.takeBackOrders(intent.numbers)).text;
@@ -16158,7 +16182,7 @@ export class IntakeBrain extends DurableObject<Env> {
         await this.alert(needsHumanAlert(card)).catch(() => []);
         return "needs-human";
       }
-      if (String(payload.label?.name ?? "").toLowerCase() === "ready" && payload.issue && !payload.issue.pull_request && this.env.INTAKE_GH_TOKEN) await checkReady(this.orderIO(), repo, Number(payload.issue.number)).catch(() => {}); // runway 188: read the order before the train starts it
+      if (String(payload.label?.name ?? "").toLowerCase() === "ready" && payload.issue && !payload.issue.pull_request && this.env.INTAKE_GH_TOKEN && !(await this.keepGiven(repo, Number(payload.issue.number)).catch(() => false))) await checkReady(this.orderIO(), repo, Number(payload.issue.number)).catch(() => {}); // runway 188: read the order before the train starts it
       await this.handoffNote(repo, payload).catch(() => {}); // #251: past tries, as a record
       return this.trainNote(repo, payload);
     }
@@ -16221,7 +16245,7 @@ export class IntakeBrain extends DurableObject<Env> {
   }
   private async nightLook(now: number): Promise<void> {
     const { settings, rec } = await this.nightState(), repo = this.knowledgeRepo();
-    await nightStep({ gh: (m, p, b) => this.gh(m, p, b), save: (r) => this.ctx.storage.put("night:record", r), stopRun: (run) => this.stopRun(repo, run) }, repo, settings, rec, now);
+    await nightStep({ gh: (m, p, b) => this.gh(m, p, b), save: (r) => this.ctx.storage.put("night:record", r), stopRun: (run) => this.stopRun(repo, run), given: () => this.givesNow().map((g) => g.issue) }, repo, settings, rec, now);
     if (rec.trouble && settings?.enabled && !Object.keys(rec.added).length) { delete rec.trouble; await this.ctx.storage.put("night:record", rec); }
   }
   /** Runway 284: every five minutes. Off until a person sets the hours. Never throws; a night GitHub can't be read changes nothing. */
@@ -38888,6 +38912,8 @@ export interface NightIO {
   gh(method: string, path: string, body?: unknown): Promise<unknown>;
   save(r: NightRecord): Promise<void>;
   stopRun(run: string): Promise<{ ok: boolean; text: string }>;
+  /** Orders a browser builder has (runway 320): never started here too. */
+  given?(): readonly number[];
 }
 
 const names = (i: Issue) => (i.labels ?? []).map((l) => String(typeof l === "string" ? l : l?.name ?? "").toLowerCase());
@@ -39011,10 +39037,11 @@ export async function nightStep(io: NightIO, repo: string, settings: NightSettin
   if (state !== "open") return;
   const night = nightKey(settings, now); if (!night) return;
   let free = QUEUE_AT_ONCE - Object.keys(rec.added).filter((k) => !names(open.get(Number(k)) ?? { number: 0 }).includes("building")).length;
+  const held = new Set(io.given?.() ?? []);
   for (const i of [...open.values()].sort((a, b) => a.number - b.number)) {
     if (free <= 0) break;
     const labels = names(i), key = String(i.number);
-    if (rec.added[key] || inReview.has(i.number) || ["ready", "building", "needs-human", PARKED_LABEL].some((l) => labels.includes(l))) continue; // ready by a person is a person's, by day or night
+    if (rec.added[key] || inReview.has(i.number) || held.has(i.number) || ["ready", "building", "needs-human", PARKED_LABEL].some((l) => labels.includes(l))) continue; // ready by a person is a person's, by day or night
     const may = mayStart(ticketOf(i), state), entry = { id: `#${i.number}`, title: plain(i.title), url: String(i.html_url ?? "") };
     if (!may.allowed) {
       if (may.status !== "needs a person") continue;

@@ -36,7 +36,7 @@ test("a free builder is offered new-file orders only, with no ready, building or
   assert.match(whyNotFree(order(2, { body: body("`src/a.ts`") }))!, /new files only/);
   assert.match(whyNotFree(order(3, { labels: [{ name: "ready" }] }))!, /Claude builder has it/);
   assert.match(whyNotFree(order(4, { labels: ["building", "engine:grok"] }))!, /Grok builder has it/);
-  assert.match(whyNotFree(order(5, { labels: ["open:mimo"] }))!, /^mimo has it/);
+  assert.match(whyNotFree(order(5, { labels: ["open:mimo"] }))!, /^MiMo has it/);
   assert.match(whyNotFree(order(6, { state: "closed" }))!, /not open/);
   assert.match(whyNotFree(order(7, { pull_request: {} }))!, /pull request/);
   assert.match(whyNotFree(order(8, { author_association: "NONE" }))!, /may write/);
@@ -56,7 +56,7 @@ test("an order given to a browser builder is not offered again, and the holder i
   assert.match(whyNotBrowser(order(4, { labels: ["engine:grok"] }), [])!, /^the Grok builder has it/); // kept for Grok before it starts
   assert.equal(whyNotBrowser(order(4, { labels: ["engine:claude"] }), []), null);
   assert.match(whyNotBrowser(order(5, { body: "a thought" }), [])!, /not an order/);
-  assert.equal(whyNotBrowser(order(3, { labels: ["open:hy4"] }), [])!.startsWith("hy4"), true);
+  assert.equal(whyNotBrowser(order(3, { labels: ["open:hy4"] }), [])!.startsWith("Hy4"), true);
   assert.equal(freeOffers([order(1)], given).length, 0);
 });
 test("the message is the one in docs/browser-builders.md, with the numbers, and nothing else of the order", () => {
@@ -77,7 +77,7 @@ test("counts: by the line in the pull request; no line is not on record, never 0
   assert.deepEqual(freeCounts([]), {});
 });
 test("the night shift never starts an order a browser builder has", async () => {
-  const night = (number: number) => ({ number, state: "open", title: `Thing ${number} (runway 9)`, labels: [{ name: "night" }, { name: "train" }, { name: "engine:claude" }], body: order(1).body, html_url: "" });
+  const night = (number: number) => ({ number, state: "open", title: `Thing ${number} (runway 9)`, labels: [{ name: "night" }, { name: "train" }, { name: "engine:claude" }], body: "**Goal:** the list sorts by age\n\nBudget: 60 minutes, 2 tries, 300 lines\n\n## Files you may touch\n`src/list.ts`\n\n## Files you may not touch\n`.github/`\n\n## Checks\n- `npm test` passes\n", html_url: "" });
   const run = async (given: number[]) => {
     const put: string[] = [];
     const gh = async (m: string, path: string) => { if (m === "POST" && path.endsWith("/labels")) put.push(path); return m === "GET" && path.includes("/issues?") ? [night(1), night(2)] : []; };
