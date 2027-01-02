@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
-import { accept, collect, filesOf, MAX_FILE_BYTES, MODELS, plan, whyNotPath } from "../scripts/open-builder.mjs";
+import { accept, collect, filesOf, inTurn, MAX_FILE_BYTES, MODELS, plan, TRIAL, whyNotPath } from "../scripts/open-builder.mjs";
 
 const order = (files = "`src/a.ts` (new), `test/a.test.ts` (new)") => `**Goal:** x\n\n## Files you may touch\n${files}\n\n## Files you may not touch\n\`src/worker.ts\`, \`.github/\`\n`;
 const issue = (over: object = {}) => ({ number: 7, state: "open", title: "A thing (runway 9, part 1)", body: order(), author_association: "OWNER", labels: [{ name: "open:auto" }], ...over });
@@ -12,8 +12,22 @@ const errs = (r: { ok: boolean; errors?: string[] }) => { assert.equal(r.ok, fal
 describe("open builders (runway 41): what may come back", () => {
   test("a good order gives its files and the models in the order they are tried", () => {
     const r = plan(issue());
-    assert.deepEqual(r, { ok: true, models: Object.values(MODELS).join(" "), files: ["src/a.ts", "test/a.test.ts"] });
+    assert.deepEqual(r, { ok: true, models: inTurn(Object.values(MODELS), 7).join(" "), files: ["src/a.ts", "test/a.test.ts"] });
     assert.equal((plan(issue({ labels: ["open:hy4"] })) as { models: string }).models, MODELS.hy4);
+  });
+
+  test("a batch is spread: each order starts at the next model, and every model is still tried", () => {
+    const all = Object.values(MODELS), first = [1, 2, 3, 4].map((number) => (plan(issue({ number })) as { models: string }).models.split(" "));
+    for (const m of first) assert.deepEqual([...m].sort(), [...all].sort());
+    assert.notEqual(first[0]![0], first[1]![0]); assert.equal(first[0]![0], first[all.length]![0]); assert.deepEqual(inTurn([], 5), []);
+  });
+
+  test("a model on trial is used only when its own label asks for it, and no name stands for two models", () => {
+    for (const [name, id] of Object.entries(TRIAL)) {
+      assert.equal((plan(issue({ labels: [`open:${name}`] })) as { models: string }).models, id);
+      assert.ok(!Object.hasOwn(MODELS, name) && name !== "auto"); assert.match(id, /^opencode\/[a-z0-9.-]+$/);
+      for (let number = 1; number < 9; number++) assert.ok(!(plan(issue({ number })) as { models: string }).models.includes(id));
+    }
   });
 
   test("the list of files it may NOT touch is never read as files it may", () => {
