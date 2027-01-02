@@ -170,3 +170,8 @@ describe("through a thread read", () => {
     assert.equal((await read(b, [root, hop])).length, 1);
   });
 });
+
+test("a pull request named by its number is a source; a bare number, or one inside a quote, is not (review)", () => {
+  assert.equal(hasSource("PR #829 is merged"), true); assert.equal(hasSource("Fixed in pull request #7."), true);
+  for (const t of ["#829 is merged", "`PR #829` merged", "> PR #829", "PR merged"]) assert.equal(hasSource(t), false, t);
+});

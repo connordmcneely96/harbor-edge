@@ -10161,9 +10161,13 @@ export function findClaim(text: unknown): ClaimRead {
 
 const SOURCE_PATH = /\/(?:pulls?|issues|commits?|blob|tree|runs|jobs|pipelines|merge_requests|actions\/runs)\/[\w.~%-]+/i;
 
-/** True when the text holds an https link to a pull request, an issue, a run, a commit or a file. */
+/** "PR #829": it names its pull request, and Harbor shows it as a link (chips). A bare "#12" could be anything, so it does not count. */
+const NAMED = /\b(?:pr|pull request|issue)s?\s*#\d{1,7}\b/i;
+
+/** True when the text holds an https link to a pull request, an issue, a run, a commit or a file, or names one ("PR #829"). */
 export function hasSource(text: unknown): boolean {
   if (typeof text !== "string") return false;
+  if (NAMED.test(unquoted(text.slice(0, MAX_TEXT)))) return true;
   for (const m of text.slice(0, MAX_TEXT).matchAll(/https:\/\/[^\s<>)\]"'`]+/gi)) {
     try {
       const u = new URL(m[0]);

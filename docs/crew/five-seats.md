@@ -51,7 +51,7 @@ One job: approve money, sending, publishing, merging and deploying.
 
 A claim with no source goes back, with the reason in one line. After two times back, a person decides.
 
-Code checks this now (`src/claim-source.ts`): a hand-over to another agent that claims tests pass, merged, deployed, fixed, verified or checked, with no link to a pull request, issue, run, commit or file, goes back once; after two times back in a thread Harbor leaves one line for a person, then says nothing. At most 10 a day.
+Code checks this now (`src/claim-source.ts`): a hand-over to another agent that claims tests pass, merged, deployed, fixed, verified or checked, with no link to a pull request, issue, run, commit or file (or its name, like "PR #829"), goes back once; after two times back in a thread Harbor leaves one line for a person, then says nothing. At most 10 a day.
 
 ## Worked example
 
