@@ -408,6 +408,7 @@ cat > src/worker.ts <<'HARBOR_EOF'
  */
 import { DAILY_RECORDINGS, LINES as VOICE_LINES, WHISPER_MODEL, dayOf, heard, sizeCheck, toBase64 } from "./voice-text";
 import { readNotes } from "./fix";
+import { put as phonePut } from "./phone-outbox";
 import { focusOk, readQuiet } from "./later";
 import { readSub } from "./push";
 import { Container, getContainer } from "@cloudflare/containers";
@@ -697,6 +698,7 @@ const worker = {
     }
     if (url.pathname === CATCHUP_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) return catchUpRoute(request, env, url);
     if (url.pathname === IDEA_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) return ideaRoute(request, env, url);
+    if (url.pathname === PHONE_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) return phoneRoute(request, env, url);
     if (url.pathname === BUTTONS_PATH && env.AGENT_ORG && url.hostname === `${env.AGENT_ORG}.${env.APEX_DOMAIN}`) {
       return buttonsRoute(request, env, url);
     }
@@ -1053,6 +1055,60 @@ async function buttonsRoute(request: Request, env: Env, url: URL): Promise<Respo
   return message ? p.say(200, { message }) : p.say(404, { error: "It isn't waiting any more." });
 }
 
+const PHONE_PATH = "/api/v1/phone/send";
+const ID = /^[^\s/?#%\\]{1,120}$/u;
+/**
+ * POST /api/v1/phone/send (311): one idea, message or vote that was written with no signal. The key is made on the phone and kept
+ * here 30 days: the same key again gives the first answer and sends nothing. The send itself goes to Rowboat as the person,
+ * with their own sign-in. A vote carries the card version the person saw; a changed card is not counted.
+ * thread: idea "<space>"; message "<space>" or "<space>/<root>"; vote "<space>/<poll message>" with card "<H-ID>:<answer>".
+ * People only. Merge, deploy, spending, sign-in and settings are not here and never will be.
+ */
+async function phoneRoute(request: Request, env: Env, url: URL): Promise<Response> {
+  const p = await personPost(request, env, url, 200_000);
+  if (p instanceof Response) return p;
+  const b = p.body ?? {};
+  const made = phonePut([], { key: b.key as string, kind: b.kind as "idea", thread: b.thread as string, text: b.text as string, card: b.card as string, cardVersion: b.cardVersion as string }, Date.now());
+  if (!made.ok || (b.key as string).length > 200 || ((b.text as string | undefined)?.length ?? 0) > 60_000) return p.say(400, { error: made.ok ? "That is too long to send." : made.error });
+  const item = made.item, who = p.member.id!;
+  const [space, second] = item.thread.split("/"), extra = item.thread.split("/").length;
+  if (!ID.test(space!) || extra > 2 || (second !== undefined && !ID.test(second))) return p.say(400, { error: "That thread can not be read." });
+  const vote = item.kind === "vote" ? /^(H-[0-9A-Z]{4,12}):(\d{1,3})$/.exec(item.card!) : null;
+  if (item.kind === "vote" && (!vote || !second)) return p.say(400, { error: "That vote can not be read." });
+  if (item.kind === "idea" && second) return p.say(400, { error: "An idea goes to a space, not a thread." });
+
+  const took = await (async () => intakeOf(env).phoneTake(who, item.key, Date.now(), item.kind === "vote"))().catch(() => null);
+  if (!took) return p.say(503, { outcome: "no answer", error: "Harbor could not look the key up. Nothing was sent." });
+  if (took.state === "done") return p.say(200, { ...took.answer, repeated: true });
+  if (took.state === "busy") return p.say(409, { outcome: "no answer", error: "It is being sent from another window." });
+
+  const keep = async (answer: { outcome: "sent" | "refused" | "card changed"; reason?: string; messageId?: string }) => {
+    await (async () => intakeOf(env).phoneDone(who, item.key, answer))().catch(() => {}); // unsaved: the key stays in flight, and a later try says it could not tell
+    return p.say(200, answer);
+  };
+  if (vote) {
+    const now = await (async () => intakeOf(env).phoneVersion(vote[1]!))().catch(() => undefined);
+    if (now === undefined) { await (async () => intakeOf(env).phoneRelease(who, item.key))().catch(() => {}); return p.say(503, { outcome: "no answer", error: "Harbor could not read the card." }); }
+    if (now === null) return keep({ outcome: "refused", reason: "This card is not waiting any more. It may be decided already." });
+    if (now !== String(item.cardVersion)) return keep({ outcome: "card changed", reason: "This card changed. Look again." });
+  }
+  const path = vote ? `/v1/spaces/${encodeURIComponent(space!)}/messages/${encodeURIComponent(second!)}/poll/votes` : `/v1/spaces/${encodeURIComponent(space!)}/messages`;
+  const payload = vote ? { answerId: Number(vote[2]), action: "add", actingMode: "direct" } : { ...(second ? { threadRoot: second } : {}), body: item.text, actingMode: "direct" };
+  const to = new URL(path, url);
+  const sent = await proxyToHarbor(new Request(to, { method: "POST", headers: { ...bridgeAuthHeaders(request), "content-type": "application/json" }, body: JSON.stringify(payload) }), env, to).catch(() => null);
+  // It never reached Rowboat, or Rowboat was not ready, or the sign-in ended: nothing was sent, the key is free, try again later.
+  if (!sent || sent.status === 401 || sent.status === 429 || sent.status === 502 || sent.status === 503 || sent.status === 504) {
+    await (async () => intakeOf(env).phoneRelease(who, item.key))().catch(() => {});
+    return p.say(sent?.status === 401 ? 401 : 503, { outcome: "no answer", error: sent?.status === 401 ? "signed out" : "Rowboat did not answer." });
+  }
+  if (sent.ok) {
+    const messageId = vote ? undefined : ((await sent.json().catch(() => null)) as { message?: { id?: unknown } } | null)?.message?.id;
+    return keep({ outcome: "sent", ...(typeof messageId === "string" ? { messageId } : {}) });
+  }
+  if (sent.status >= 400 && sent.status < 500) return keep({ outcome: "refused", reason: `Not accepted (HTTP ${sent.status}).${vote ? " It may be closed already." : ""}` });
+  return p.say(502, { outcome: "no answer", error: "Rowboat failed in the middle. Harbor can not tell if it was sent." }); // the key stays in flight; after a minute it comes back as "could not tell", never sent again
+}
+
 const IDEA_PATH = "/api/v1/idea";
 /** POST /api/v1/idea {text, repo}: an idea with its repo picked (65). People only. It drafts a spec; approving it stays a separate tap. */
 async function ideaRoute(request: Request, env: Env, url: URL): Promise<Response> {
@@ -1221,7 +1277,7 @@ const isAgent = (m: Member) => m.kind === "agent" || !!m.ownerId || !!m.agentKin
  * A tap from the Harbor app that changes something: POST, our own web origin, JSON, and a signed-in person.
  * Method and Origin are refused before anything is read or run; an agent's key is refused.
  */
-async function personPost(request: Request, env: Env, url: URL): Promise<Response | { say: Say; member: Member; body: Record<string, unknown> | null }> {
+async function personPost(request: Request, env: Env, url: URL, limit = 6000): Promise<Response | { say: Say; member: Member; body: Record<string, unknown> | null }> {
   const allowed = env.WEB_DOMAIN ? `https://${env.WEB_DOMAIN}` : "";
   const origin = request.headers.get("Origin");
   const originOk = !!allowed && origin === allowed;
@@ -1241,7 +1297,7 @@ async function personPost(request: Request, env: Env, url: URL): Promise<Respons
   if (isAgent(member)) return say(403, { error: "an agent is refused; sign in as a person" });
   const raw = await request.text().catch(() => "");
   let body: Record<string, unknown> | null = null;
-  try { body = raw.length <= 6000 ? JSON.parse(raw) : null; } catch { body = null; }
+  try { body = raw.length <= limit ? JSON.parse(raw) : null; } catch { body = null; }
   return { say, member, body: body && typeof body === "object" && !Array.isArray(body) ? body : null };
 }
 
@@ -11535,6 +11591,10 @@ export function originLine(stored: unknown): string {
 const localDay = () => new Date().toLocaleDateString("en-CA", { timeZone: "America/Chicago" });
 /** GitHub writes comment times in whole seconds, so the last comment waits until the parts are safely older. */
 export const PATCH_GAP_MS = 2_500;
+/** Phone outbox (311): a send key is kept 30 days; one in flight for a minute is a lost answer. */
+export const PHONE_KEEP_MS = 30 * 86_400_000;
+export const PHONE_PENDING_MS = 60_000;
+export type PhoneAnswer = { outcome: "sent" | "refused" | "card changed"; reason?: string; messageId?: string };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const cell = (s: string) => s.replace(/\|/g, "\\|").replace(/\s*\n\s*/g, " ").trim();
 const list = (v?: string) => (v ?? "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -11694,6 +11754,8 @@ export class IntakeBrain extends DurableObject<Env> {
       }
       // Later (306): one row per person and card. told = the return was announced.
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS snoozes (member TEXT, item TEXT, until INTEGER, told INTEGER DEFAULT 0, PRIMARY KEY (member, item))`);
+      // Phone outbox (311): one row per person and send key, kept 30 days. state pending = in flight, done = the answer it gave.
+      this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS phone_keys (member TEXT, key TEXT, state TEXT, answer TEXT, at INTEGER, PRIMARY KEY (member, key))`);
       // A fix sent back (304): the last one per pull request. told = its answer was announced.
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS fixes (repo TEXT, pr INTEGER, sha TEXT, at INTEGER, who TEXT, member TEXT, n INTEGER, told INTEGER DEFAULT 0, PRIMARY KEY (repo, pr))`);
       // 93: which files the notes named, and which others the answer touched ("?" = could not be read).
@@ -14818,6 +14880,45 @@ export class IntakeBrain extends DurableObject<Env> {
     if (!this.waitingItems().has(tracker)) return { status: 404, ok: false, text: "It isn't waiting any more." };
     this.ctx.storage.sql.exec("INSERT INTO snoozes (member, item, until, told) VALUES (?, ?, ?, 0) ON CONFLICT(member, item) DO UPDATE SET until = excluded.until, told = 0", memberId, tracker, until);
     return { status: 200, ok: true, text: "Put off." };
+  }
+  /**
+   * Phone outbox (311): claim a send key for one person. "new" = go ahead (the key is now held as in flight); "done" = it was
+   * sent before, here is the first answer, do nothing; "busy" = another window has it in flight now; a key in flight for over a
+   * minute is a lost answer and is never sent again on a guess: it comes back refused, and the person decides. Keys live 30 days.
+   * No await inside: two calls at once are taken one after the other.
+   */
+  phoneTake(memberId: string, key: string, now: number = Date.now(), twiceIsOnce = false): { state: "new" } | { state: "busy" } | { state: "done"; answer: PhoneAnswer } {
+    this.ctx.storage.sql.exec("DELETE FROM phone_keys WHERE at < ?", now - PHONE_KEEP_MS);
+    const row = this.ctx.storage.sql.exec("SELECT state, answer, at FROM phone_keys WHERE member = ? AND key = ?", memberId, key).toArray()[0];
+    if (!row) {
+      this.ctx.storage.sql.exec("INSERT INTO phone_keys (member, key, state, answer, at) VALUES (?, ?, 'pending', NULL, ?)", memberId, key, now);
+      return { state: "new" };
+    }
+    if (row.state === "done") return { state: "done", answer: JSON.parse(String(row.answer)) as PhoneAnswer };
+    if (now - Number(row.at) < PHONE_PENDING_MS) return { state: "busy" };
+    if (twiceIsOnce) { // the same vote by the same person counts once in Rowboat however often it arrives: a lost answer is simply sent again
+      this.ctx.storage.sql.exec("UPDATE phone_keys SET at = ? WHERE member = ? AND key = ?", now, memberId, key);
+      return { state: "new" };
+    }
+    const lost: PhoneAnswer = { outcome: "refused", reason: "Could not tell if this was sent. Look in the thread, then write it again if it is not there." };
+    this.phoneDone(memberId, key, lost);
+    return { state: "done", answer: lost };
+  }
+  /** Keep the first answer under the key. The key's 30 days start here. */
+  phoneDone(memberId: string, key: string, answer: PhoneAnswer, now: number = Date.now()): void {
+    this.ctx.storage.sql.exec("UPDATE phone_keys SET state = 'done', answer = ?, at = ? WHERE member = ? AND key = ?", JSON.stringify(answer), now, memberId, key);
+  }
+  /** The send never left (no connection to Rowboat): the key is free again. A send that may have arrived is never released. */
+  phoneRelease(memberId: string, key: string): void {
+    this.ctx.storage.sql.exec("DELETE FROM phone_keys WHERE member = ? AND key = ? AND state = 'pending'", memberId, key);
+  }
+  /** The version of a waiting card a person can vote on: its kind and newest buttons. Null = it is not waiting any more. */
+  async phoneVersion(tracker: string): Promise<string | null> {
+    const row = this.ctx.storage.sql.exec("SELECT id, status FROM items WHERE status IN ('posted','spec')").toArray().find((r) => trackerId(String(r.id)) === tracker);
+    if (!row) return null;
+    const prefix = row.status === "spec" ? "specpoll:" : "poll:";
+    const ids = [...(await this.ctx.storage.list<{ itemId?: string }>({ prefix }))].filter(([, v]) => v?.itemId === String(row.id)).map(([k]) => k.slice(prefix.length)).sort();
+    return `${row.status === "spec" ? "spec" : "card"}:${ids.at(-1) ?? ""}`;
   }
   private async focusUntil(memberId: string): Promise<number> { return (await this.ctx.storage.get<number>(`push:focus:${memberId}`)) ?? 0; }
   /** Focus (31): one person's phone is quiet for a while, then gets what it missed as one alert. */

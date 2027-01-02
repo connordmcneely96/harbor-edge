@@ -1329,3 +1329,125 @@ test("the four jobs in words (runway 138, part 2): not sent, unreadable and nobo
   assert.equal(l[1].href, null); // only a charter path is a link
   assert.deepEqual(jobLines([]), []);
 });
+
+// Runway 311, part 2: what is written with no signal waits on the phone and arrives once.
+{
+const bare = (s) => s.replace(/\s+/g, "");
+const wait = await import("../harbor-app/waiting.js");
+const T = Date.UTC(2027, 0, 10, 14, 0, 0);
+const memStore = (m = new Map()) => ({ getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k), m });
+/** Harbor's side, as the Worker and the intake keep it: one answer per key, a card version, and a way to lose the answer on the way back. */
+function fakeServer() {
+  const keys = new Map(), posted = [], s = { keys, posted, version: "card:p1", loseNext: 0, down: false };
+  s.fetch = async (url, init) => {
+    if (s.down) throw new TypeError("no signal");
+    const b = JSON.parse(init.body), reply = (status, j) => new Response(JSON.stringify(j), { status, headers: { "content-type": "application/json" } });
+    if (keys.has(b.key)) { if (s.loseNext) { s.loseNext--; throw new TypeError("answer lost"); } return reply(200, { ...keys.get(b.key), repeated: true }); }
+    const answer = b.kind === "vote" && b.cardVersion !== s.version ? { outcome: "card changed", reason: "This card changed. Look again." } : { outcome: "sent" };
+    keys.set(b.key, answer); if (answer.outcome === "sent") posted.push({ kind: b.kind, key: b.key, text: b.text, card: b.card });
+    if (s.loseNext) { s.loseNext--; throw new TypeError("answer lost"); }
+    return reply(200, answer);
+  };
+  return s;
+}
+/** One lock shared by every window on the phone, with the same "ifAvailable" answer the browser gives. */
+const lockSet = () => { const l = { busy: false, async request(_name, _opts, f) { if (l.busy) return f(null); l.busy = true; try { return await f({}); } finally { l.busy = false; } } }; return l; };
+const make = (server, m = new Map(), extra = {}) => { let t = T; const clock = { now: () => t, set: (x) => { t = x; } }; const w = wait.createWaiting({ api: "https://api.example", apex: "https://apex.example", storage: memStore(m), now: clock.now, locks: null, f: server.fetch, ...extra }); w.enter("u1"); return { w, clock, m }; };
+const idea = (key, text) => ({ key, kind: "idea", thread: "inbox", text });
+
+describe("waiting.js (311)", () => {
+  test("proof: it is src/phone-outbox.ts with its types taken out (spaces do not count)", () => {
+    const ts = stripTypeScriptTypes(readFileSync(new URL("../src/phone-outbox.ts", import.meta.url), "utf8"));
+    const js = readFileSync(new URL("../harbor-app/waiting.js", import.meta.url), "utf8");
+    const a = js.indexOf("// ---- copy of src/phone-outbox.ts ----") + "// ---- copy of src/phone-outbox.ts ----".length, b = js.indexOf("// ---- end of the copy of src/phone-outbox.ts ----");
+    assert.ok(a > 40 && b > a);
+    assert.equal(bare(js.slice(a, b)), bare(ts));
+  });
+  test("two ideas and a vote with no signal arrive once each when the signal returns", async () => {
+    const srv = fakeServer(); let on = false; const { w } = make(srv, new Map(), { online: () => on });
+    assert.equal(w.add(idea("a", "First idea")).ok, true); assert.equal(w.add(idea("b", "Second idea")).ok, true);
+    assert.equal(w.add({ key: "c", kind: "vote", thread: "sp1/p1", card: "H-ABCDEF:1", cardVersion: "card:p1" }).ok, true);
+    assert.equal(w.summary(), "3 waiting to send");
+    assert.equal(await w.flush(), "offline"); assert.equal(srv.posted.length, 0);
+    on = true; assert.equal(await w.flush(), "done");
+    assert.deepEqual(srv.posted.map((p) => p.key), ["a", "b", "c"]); assert.equal(w.summary(), "Nothing waiting"); assert.equal(w.count(), 0);
+    assert.equal(await w.flush(), "done"); assert.equal(srv.posted.length, 3);
+  });
+  test("the answer to the first is lost: it is asked again with the same key and arrives once", async () => {
+    const srv = fakeServer(); srv.loseNext = 1; const { w, clock } = make(srv);
+    w.add(idea("a", "First idea")); w.add(idea("b", "Second idea"));
+    assert.equal(await w.flush(), "waiting"); assert.equal(srv.posted.length, 1); assert.equal(w.count(), 2); // the second waits behind it: same thread
+    await w.flush(); assert.equal(srv.posted.length, 1); // not due yet: nothing is sent
+    clock.set(T + 6000); await w.flush();
+    assert.deepEqual(srv.posted.map((p) => p.key), ["a", "b"]); assert.equal(w.count(), 0);
+    assert.equal(w.result("a").repeated, true);
+  });
+  test("a vote on a changed card is not counted and comes back as 'This card changed. Look again'", async () => {
+    const srv = fakeServer(); srv.version = "card:p2"; const { w } = make(srv);
+    w.add({ key: "v", kind: "vote", thread: "sp1/p1", card: "H-ABCDEF:1", cardVersion: "card:p1" });
+    await w.flush(); assert.equal(srv.posted.length, 0);
+    const it = w.list().list[0]; assert.equal(it.state, "refused"); assert.match(it.reason, /^This card changed\. Look again/);
+    assert.equal(w.summary(), "1 needs you");
+    const seen = []; w.listen((e) => seen.push(e.outcome)); assert.equal(w.remove("v").ok, true); assert.equal(w.count(), 0); assert.deepEqual(seen, []);
+  });
+  test("two windows on one phone never send the same thing twice", async () => {
+    for (const locks of [null, lockSet()]) {
+      const srv = fakeServer(), m = new Map(), one = make(srv, m, { locks }), two = make(srv, m, { locks });
+      one.w.add(idea("a", "Only once")); one.w.add({ key: "c", kind: "vote", thread: "sp1/p1", card: "H-ABCDEF:1", cardVersion: "card:p1" });
+      await Promise.all([one.w.flush(), two.w.flush(), one.w.flush(), two.w.flush()]);
+      one.clock.set(T + 999_000); two.clock.set(T + 999_000); await Promise.all([one.w.flush(), two.w.flush()]);
+      assert.deepEqual(srv.posted.map((p) => p.key).sort(), ["a", "c"]);
+    }
+  });
+  test("a restart in the middle of a send keeps the key; the server answers with what it did", async () => {
+    const srv = fakeServer(), m = new Map(), locks = lockSet(); const a = make(srv, m, { locks });
+    a.w.add(idea("a", "Half sent")); srv.keys.set("a", { outcome: "sent" }); srv.posted.push({ key: "a" }); // it arrived, and the app closed before it heard
+    const s = JSON.parse(m.get("harbor-waiting")); s.list = JSON.stringify(JSON.parse(s.list).map((x) => ({ ...x, state: "sending", sendingAt: T - 1000 }))); m.set("harbor-waiting", JSON.stringify(s));
+    const b = make(srv, m, { locks }); b.clock.set(T + 6000); await b.w.flush();
+    assert.equal(b.w.count(), 1); b.clock.set(T + 12_000); await b.w.flush(); // the left-over send counts as no answer, retried after 5 seconds
+    assert.equal(srv.posted.length, 1); assert.equal(b.w.count(), 0);
+  });
+  test("could not read, nothing waiting and not kept are three answers; a broken list is never replaced or counted as 0", () => {
+    const srv = fakeServer(), m = new Map([["harbor-waiting", "{broken"]]), w = make(srv, m).w;
+    assert.equal(w.count(), null); assert.equal(w.summary(), "Could not read the list."); assert.equal(w.list().ok, false);
+    assert.equal(w.add(idea("a", "x")).ok, false);
+    const fine = make(fakeServer()).w; assert.equal(fine.count(), 0); assert.equal(fine.summary(), "Nothing waiting");
+    const full = make(fakeServer(), new Map(), { storage: { getItem: () => JSON.stringify({ who: "u1", list: "[]" }), setItem() { throw new Error("QuotaExceededError"); }, removeItem() {} } });
+    assert.equal(full.w.add(idea("a", "x")).ok, false); assert.match(full.w.add(idea("a", "x")).error, /Could not keep/);
+  });
+  test("empty input, odd names and a merge are refused; words are kept exactly", () => {
+    const w = make(fakeServer()).w, odd = "  Tide ‮\u0000 \"quoted\" ünïcödé ☃ 潮 <b>x</b>\n";
+    assert.equal(w.add(idea("e", "")).ok, false); assert.equal(w.add(idea("e", "   \n")).ok, false);
+    assert.equal(w.add({ key: "m", kind: "merge", thread: "t" }).ok, false); assert.equal(w.add({ key: "d", kind: "deploy", thread: "t", text: "x" }).ok, false);
+    assert.equal(w.add(idea("o", odd)).ok, true); assert.equal(w.list().list[0].text, odd); assert.equal(w.count(), 1);
+  });
+  test("a different person signing in finds nothing of the last person's; sign-out can delete what waits", () => {
+    const m = new Map(), a = make(fakeServer(), m).w; a.add(idea("a", "mine")); a.add(idea("b", "mine too"));
+    const w = wait.createWaiting({ storage: memStore(m), now: () => T, locks: null });
+    assert.equal(w.enter("u1"), 0); assert.equal(w.count(), 2); // the same person: kept
+    assert.equal(w.enter("u2"), 2); assert.equal(w.count(), 0); assert.equal(w.person, "u2");
+    w.add(idea("c", "x")); assert.equal(w.clear(), true); assert.equal(w.count(), 0);
+  });
+  test("sendOnce: sent, waiting, refused (taken out, words handed back) and not kept", async () => {
+    const srv = fakeServer(), { w } = make(srv);
+    assert.equal((await wait.sendOnce(w, { kind: "message", thread: "sp1/r1", text: "hello" })).state, "sent");
+    srv.down = true; assert.equal((await wait.sendOnce(w, { kind: "message", thread: "sp1/r1", text: "later" })).state, "waiting"); assert.equal(w.count(), 1);
+    srv.down = false; srv.version = "card:p2";
+    const r = await wait.sendOnce(w, { kind: "vote", thread: "sp1/p1", card: "H-ABCDEF:1", cardVersion: "card:p1" }); assert.equal(r.state, "refused"); assert.equal(r.changed, true); assert.equal(w.has(w.list().list.find((x) => x.kind === "vote")?.key ?? "none"), false);
+    assert.equal((await wait.sendOnce(make(fakeServer()).w, { kind: "merge", thread: "t" })).state, "error");
+  });
+  test("another send holding the lock is not 'no signal': two quick votes are both sent (review)", async () => {
+    const srv = fakeServer(), slow = srv.fetch; srv.fetch = async (...x) => { await new Promise((r) => setTimeout(r, 120)); return slow(...x); };
+    const { w } = make(srv, new Map(), { locks: lockSet(), f: (...x) => srv.fetch(...x) }), v = (c) => wait.sendOnce(w, { kind: "vote", thread: "sp1/p1", card: `${c}:1`, cardVersion: "card:p1" });
+    assert.deepEqual((await Promise.all([v("H-AAAAAA"), v("H-BBBBBB")])).map((r) => r.state), ["sent", "sent"]); assert.equal(srv.posted.length, 2);
+  });
+  test("the screens use the outbox, say so on iPhone, and never put words in as markup", () => {
+    const src = (f) => readFileSync(new URL(`../harbor-app/${f}`, import.meta.url), "utf8");
+    for (const f of ["compose.js", "chat.js", "deck.js"]) assert.match(src(f), /sendOnce/, f);
+    assert.doesNotMatch(src("waiting.js"), /\.innerHTML\s*=|insertAdjacentHTML/);
+    assert.match(src("index.html"), /id="waiting-line"/);
+    assert.equal(wait.onIphone({ userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)" }), true); assert.equal(wait.onIphone({ userAgent: "Android", platform: "Linux armv8l" }), false);
+    assert.match(wait.IPHONE_LINE, /nothing is sent in the background/);
+  });
+});
+}

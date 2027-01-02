@@ -31,6 +31,9 @@ export const SCREENS = [
   { id: "Tool catalog", go: "#/catalog", see: "#catalog-list > *", files: ["catalog.js"] },
   { id: "AI models", go: "#/catalog", tap: "#catalog-tabs [data-show=models]", see: "#catalog-list .catalog-source", files: ["catalog.js", "ai-models.json"] },
   { id: "Chat", go: "#/chat/sp1/r1", see: ".msgs", files: ["chat.js", "rich.js", "chips.js", "offline.js", "talk.js"] },
+  // Runway 311: three things waiting on the phone (one refused, a name with odd characters), the list behind the line, and the sign-out question.
+  { id: "Waiting to send", go: "#/bridge", store: "waiting", tap: "#waiting-line", see: ".wait-row .btn-signal", files: ["waiting.js", "app.js", "compose.js", "chat.js", "deck.js", "session.js"] },
+  { id: "Sign out with things waiting", go: "#/bridge", store: "waiting", tap: "#signout", see: "dialog[open] .wait .btn-signal", files: ["waiting.js", "app.js"] },
   // Runway 310: read once, cut the connection, open the app again. The copy must show with its time.
   { id: "Thread with no signal", go: "#/chat/sp1/r1", see: ".msgs li", cut: true, seeCut: "#chat-status:has-text(No signal)", files: ["chat.js", "offline.js"] },
   { id: "Sprint map with no signal", go: "#/sprints", see: ".sp-row, .sp-sec", cut: true, seeCut: "#sprints-status:has-text(No signal)", files: ["sprints.js", "offline.js"] },
@@ -87,6 +90,20 @@ function faults() {
   return [...new Set(out)].slice(0, 6);
 }
 
+/** What a screen needs before it opens: a made-up voice, or things waiting to send. The night check uses the same. */
+export async function prepare(page, s) {
+  if (s.voice) await page.addInitScript(() => { const synth = { getVoices: () => [{ name: "Made-up" }], speak() {}, cancel() {}, pause() {}, resume() {}, addEventListener() {}, removeEventListener() {} }; Object.defineProperty(window, "speechSynthesis", { value: synth }); window.SpeechSynthesisUtterance = function (t) { this.text = t; }; });
+  if (s.store === "waiting") await page.addInitScript(() => { // made-up words only; the person is the made-up "u1" of test/look/world.mjs
+    const t = Date.now(), base = { failures: 0, dueAt: t + 36e5, at: t - 6e4 };
+    const list = [{ key: "k1", kind: "idea", thread: "sp2", state: "waiting", text: "A tide table that says when the harbor floods, with a very long line that has to wrap on a small phone: ünïcödé ☃ 潮", ...base }, { key: "k2", kind: "message", thread: "sp1/r1", state: "no_answer", text: "On my way", ...base, failures: 1 }, { key: "k3", kind: "vote", thread: "sp1/m9", card: "H-ABCDEF:1", cardVersion: "card:m9", state: "refused", reason: "This card changed. Look again", ...base, dueAt: t }];
+    try { localStorage.setItem("harbor-waiting", JSON.stringify({ who: "u1", list: JSON.stringify(list) })); } catch { /* a blank page has no storage */ }
+  });
+}
+/** Taps what opens the screen, in order. `:has-text(word)` picks the one with that word. */
+export async function tapAll(page, s) {
+  for (const t of [].concat(s.tap ?? [])) { const [sel, word] = t.split(":has-text("); await page.locator(`${sel}:visible`, word ? { hasText: word.slice(0, -1) } : {}).first().click({ timeout: 6000 }); }
+}
+
 async function main(args) {
   const opt = (n) => (args.includes(n) ? args[args.indexOf(n) + 1] ?? "" : undefined), changed = opt("--changed")?.split(",").map((s) => s.trim()).filter(Boolean), out = opt("--out") ?? "look";
   const { screens, missed } = plan(changed), rows = [];
@@ -132,11 +149,11 @@ async function main(args) {
     });
     const page = await ctx.newPage(); page.on("pageerror", (e) => why.push(`error: ${e.message}`));
     if (big) await page.addInitScript(() => { localStorage.setItem("rowboat-theme", "light"); localStorage.setItem("harbor-text", "200"); addEventListener("DOMContentLoaded", () => { const c = document.createElement("style"); c.textContent = "html{font-size:200%!important}"; document.head.append(c); }); });
-    if (s.voice) await page.addInitScript(() => { const synth = { getVoices: () => [{ name: "Made-up" }], speak() {}, cancel() {}, pause() {}, resume() {}, addEventListener() {}, removeEventListener() {} }; Object.defineProperty(window, "speechSynthesis", { value: synth }); window.SpeechSynthesisUtterance = function (t) { this.text = t; }; });
+    await prepare(page, s);
     if (s.cut) await page.addInitScript(() => { localStorage.setItem("rowboat.spaces.web.session.v1", JSON.stringify({ issuer: "https://auth.example.com", clientId: "look", tokens: { access: "a", refresh: "r", expiresAt: Date.now() + 36e5 } })); }); // a stored sign-in, as on a real phone
     try {
       await page.goto(`${origin}/harbor/${s.go}`); await page.waitForLoadState("networkidle").catch(() => {});
-      for (const t of [].concat(s.tap ?? [])) { const [sel, word] = t.split(":has-text("); await page.locator(`${sel}:visible`, word ? { hasText: word.slice(0, -1) } : {}).first().click({ timeout: 6000 }); }
+      await tapAll(page, s);
       await page.locator(`${s.see.split(",").map((x) => `${x.trim()}:visible`).join(", ")}`).first().waitFor({ timeout: 8000 });
       if (s.cut) { // it was read and kept: now cut the connection, open the app again, and look for the copy with its time
         await page.waitForTimeout(1500); cut = true; await page.reload(); await page.waitForLoadState("networkidle").catch(() => {});

@@ -18,10 +18,11 @@ import { createAgents } from "./agents.js";
 import { el as make, percent, renderProgress } from "./progress.js";
 import { createSheet } from "./sheet.js";
 import { openFind } from "./find.js";
-import { startPwa } from "./pwa.js";
+import { startPwa, toast } from "./pwa.js";
 import { createDeck } from "./deck.js";
 import { awake, backWord } from "./later.js";
 import { createCompose, sharedText } from "./compose.js";
+import { askBeforeSignOut, createWaiting, createWaitingScreen } from "./waiting.js";
 import { createPull, pullOf } from "./pull.js";
 import { createSettings } from "./settings.js";
 import { createScene, heroWords, needsYou, sceneState, tideView } from "./scene.js";
@@ -32,6 +33,8 @@ const STORE = "harbor-bridge-last";
 const PROGRESS = "harbor-progress-last";
 // Copies for reading with no signal (runway 310), kept in this browser's own database by person. Never throws: a broken or full database means the app works as before.
 const offline = createOffline();
+let waitingScreen = null;
+const waiting = createWaiting({ api: CFG.api, apex: CFG.apex, changed: () => waitingScreen?.draw() });
 let isOff = false;
 const READ = { video: "video read", page: "page read", post: "post read", "note-only": "your note only", blocked: "could not be read" };
 
@@ -665,6 +668,8 @@ async function load() {
     if (res.status === 401) { await signedOut(); $("gate").hidden = false; set("asof", "Signed out"); set("b-asof", "Signed out"); return; }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const d = await res.json();
+    const dropped = waiting.enter(d.youId); if (dropped) toast(`${dropped} ${dropped === 1 ? "item" : "items"} waiting to send for someone else ${dropped === 1 ? "was" : "were"} deleted.`); // never left for the next person
+    waiting.flush(); // the signal is back and someone is signed in: what waits goes now
     await offline.enter(d.youId); // a different person from last time: the last person's copies go before this one is shown
     setOffline(false);
     $("gate").hidden = true; document.body.classList.remove("signed-out");
@@ -690,6 +695,9 @@ if (typeof document !== "undefined" && document.getElementById("app")) {
   $("catchup-plain")?.addEventListener("click", () => catchUpSimpler($("catchup-out"), $("catchup-text"), $("catchup-plain")));
   $("decide-more").addEventListener("click", () => { allDecide = !allDecide; if (bridge) render(bridge, shown); });
   tick(); setInterval(tick, 15_000);
+  waitingScreen = createWaitingScreen({ waiting, sheet: { open: (...a) => sheet.open(...a), fill: (c) => sheet.fill(c), get isOpen() { return sheet.isOpen; } }, line: $("waiting-line"), look: (t) => { if (t) toast(t); } });
+  waitingScreen.draw(); setInterval(() => { if (!document.hidden) waiting.flush(); }, 10_000); // retry times are kept in the list: this only asks whether one is due
+  $("signout")?.addEventListener("click", () => askBeforeSignOut({ waiting, sheet, signOut: () => { try { localStorage.removeItem(SESSION_KEY); } catch { /* storage off */ } signedOut(); $("gate").hidden = false; } }));
   try { tuckRailOnPhone(innerWidth, localStorage); } catch { /* storage off: the rail just starts docked */ }
   wireBoard();
   sheet = createSheet($("sheet"));
@@ -703,12 +711,12 @@ if (typeof document !== "undefined" && document.getElementById("app")) {
   if (!readSession()) { for (const k of [STORE, PROGRESS]) try { localStorage.removeItem(k); } catch { /* storage off */ } offline.leave(); } else offline.resume(); // the sign-in has ended: nothing kept is shown, and the database is emptied before it can be read
   addEventListener("storage", (e) => { if (e.key === SESSION_KEY && !e.newValue || e.key === null) { signedOut(); $("gate").hidden = false; } }); // another tab signed out
   addEventListener("offline", () => setOffline(true));
-  addEventListener("online", () => { load(); });
+  addEventListener("online", () => { load(); waiting.flush(); });
   if (navigator.onLine === false) setOffline(true);
   showLast();
   if (CFG.api && CFG.apex && CFG.org) {
     spaces = createSpaces({ api: CFG.api, apex: CFG.apex, $, sheet }); spaces.init();
-    chat = createChat({ listen: player, api: CFG.api, apex: CFG.apex, org: CFG.org, $, sheet, offline, read: () => spaces.unread(), decide: async (id) => { await load(); const list = (deck?.left(bridge?.decide) ?? []).filter((x) => x.link), i = list.findIndex((x) => x.polls?.includes(id)); return i >= 0 && deck.open(list, i); } }); chat.init();
+    chat = createChat({ listen: player, api: CFG.api, apex: CFG.apex, org: CFG.org, $, sheet, offline, waiting, read: () => spaces.unread(), decide: async (id) => { await load(); const list = (deck?.left(bridge?.decide) ?? []).filter((x) => x.link), i = list.findIndex((x) => x.polls?.includes(id)); return i >= 0 && deck.open(list, i); } }); chat.init();
     files = createFiles({ api: CFG.api, apex: CFG.apex, org: CFG.org, $ }); files.init();
     catalog = createCatalog({ api: CFG.api, apex: CFG.apex, $ }); catalog.init();
     sprints = createSprints({ api: CFG.api, apex: CFG.apex, $, sheet, offline, off: () => isOff }); sprints.init();
@@ -720,8 +728,8 @@ if (typeof document !== "undefined" && document.getElementById("app")) {
   });
   if (CFG.api && CFG.apex && CFG.org) {
     const door = { api: CFG.api, apex: CFG.apex, org: CFG.org, sheet };
-    deck = createDeck({ ...door, later: (id, until) => { if (!bridge) return; const { [id]: _, ...rest } = bridge.later ?? {}; bridge = { ...bridge, later: until ? { ...rest, [id]: until } : rest, back: (bridge.back ?? []).filter((x) => x !== id) }; }, done: () => { if (bridge) render(bridge, shown); setTimeout(load, 1500); } });
-    compose = createCompose({ ...door, repos: () => bridge?.repos ?? [] });
+    deck = createDeck({ ...door, waiting, later: (id, until) => { if (!bridge) return; const { [id]: _, ...rest } = bridge.later ?? {}; bridge = { ...bridge, later: until ? { ...rest, [id]: until } : rest, back: (bridge.back ?? []).filter((x) => x !== id) }; }, done: () => { if (bridge) render(bridge, shown); setTimeout(load, 1500); } });
+    compose = createCompose({ ...door, waiting, who: () => bridge?.youId ?? waiting.person, repos: () => bridge?.repos ?? [] });
     agents = createAgents({ ...door, $, ask: (name) => compose.open("", name) }); agents.init(); $("agents-manage").href = `#/r/${CFG.org}/agents`;
     const settings = createSettings({ ...door, info: { offline, org: CFG.org, you: () => bridge?.you, id: () => bridge?.youId, themed: () => scene?.wake(), changed: () => { progressAt = 0; loadProgress(); } } }), pull = createPull({ ...door, merged: () => load() });
     $("settings-open").addEventListener("click", () => settings.open());

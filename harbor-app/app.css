@@ -598,3 +598,11 @@ html[data-way="forward"]{--from:28px;--to:-28px}html[data-way="back"]{--from:-28
 
 /* Read it to me (172) */
 .listen-box{display:grid;gap:12px}.listen-box .hint{margin:0}.listen-row{display:flex;flex-wrap:wrap;gap:8px}.listen-row .btn-ghost{flex:1 1 120px;cursor:pointer}.listen-row .btn-ghost:disabled{opacity:.55}.catchup #catchup-listen{margin:8px 0 0}
+
+/* Waiting to send (311): one line at the top, and the list behind it. Same glass, ink and lamp as the offline note. */
+.waiting-line{display:block;width:100%;margin:0;padding:13px 16px;border:1px solid var(--line);text-align:left;font:inherit;font-weight:600;font-size:.9375rem;line-height:1.45;color:var(--ink);background:color-mix(in srgb,var(--lamp) 13%,var(--surface));min-height:44px;cursor:pointer;overflow-wrap:anywhere}.waiting-line[hidden]{display:none}
+.wait-list{list-style:none;margin:12px 0 0;padding:0;display:grid;gap:12px}
+.wait-row{padding:12px;border:1px solid var(--line);border-radius:12px;background:var(--surface);overflow-wrap:anywhere}.wait-row.refused{border-color:var(--lamp)}
+.wait-head{margin:0 0 6px}.wait-text{margin:0 0 10px;white-space:pre-wrap}
+.wait-acts{display:flex;flex-wrap:wrap;gap:8px}.wait-acts button{min-height:44px}.wait-row textarea{width:100%;box-sizing:border-box;font:inherit;font-size:1rem}
+.foot-link{background:none;border:0;padding:12px 8px;font:inherit;color:inherit;text-decoration:underline;cursor:pointer;min-height:44px}

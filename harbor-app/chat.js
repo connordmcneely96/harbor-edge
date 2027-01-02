@@ -11,6 +11,7 @@ import { toast } from "./pwa.js";
 import { NOT_SAVED } from "./offline.js";
 import { apiHostOf, attachmentMarkdown, blobApiUrl, filesHref, formatBytes, parseMessageParts, uploadBlob } from "./files.js";
 import { createTalk } from "./talk.js";
+import { sendOnce } from "./waiting.js";
 
 const ID = /^[A-Za-z0-9_-]{1,80}$/;
 const LIMIT = 200;
@@ -136,7 +137,7 @@ function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.
 function hhmm(iso) { const d = new Date(iso); return Number.isNaN(+d) ? "" : `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; }
 
 /** `decide(messageId)` opens the Decide deck on that poll's card and answers (as a promise) whether it did. `read()` is told when a mark moved. */
-export function createChat({ api: host, apex, org, $, sheet, decide = async () => false, read = () => {}, offline = null, listen = null }) {
+export function createChat({ api: host, apex, org, $, sheet, decide = async () => false, read = () => {}, offline = null, waiting = null, listen = null }) {
   let cur = null, members = new Map(), people = [], spaces = new Map(), timer = 0, me = null, sending = false;
   let attachments = [], attachSeq = 0, viewSeq = 0, talk = null;
   let msgs = [], rootMsg = null, more = false, drawn = "", newFrom = null, marked = 0, ready = false;
@@ -463,16 +464,18 @@ export function createChat({ api: host, apex, org, $, sheet, decide = async () =
     const body = composeMessage(input.value, people, attachments, hostName, cur.space);
     if (!body) return input.focus(); // nothing to send yet: put the cursor where the words go
     sending = true; $("chat-send").disabled = true;
-    const r = await post(`${base()}/messages`, { ...(cur.root ? { threadRoot: cur.root } : {}), body, actingMode: "direct" });
+    // Everything written goes through the outbox when there is one: one key, so a lost answer never posts it twice.
+    const o = waiting ? await sendOnce(waiting, { kind: "message", thread: cur.root ? `${cur.space}/${cur.root}` : cur.space, text: body }) : null;
+    const r = o ? (o.state === "sent" || o.state === "waiting" ? { ok: true, waiting: o.state === "waiting" } : { ok: false, why: o.state === "refused" ? `Not sent: ${o.reason}` : `Not kept: ${o.error}` }) : await post(`${base()}/messages`, { ...(cur.root ? { threadRoot: cur.root } : {}), body, actingMode: "direct" });
     sending = false;
     if (mySeq !== viewSeq) return renderAttachments(); // moved on meanwhile: the draft there is not ours to clear
     if (r?.ok) {
       input.value = ""; keep(); grow(); suggest();
       attachments = attachments.filter((a) => a.status === "error");
-      $("chat-status").textContent = ""; newFrom = null;
+      $("chat-status").textContent = r.waiting ? "Waiting to send. It goes once, when the signal is back." : ""; newFrom = null;
       $("chat-msgs").scrollTop = $("chat-msgs").scrollHeight;
       refresh();
-    } else $("chat-status").textContent = r ? `Not sent (HTTP ${r.status}). Your text is still here.` : "Not sent: no connection. Your text is still here.";
+    } else $("chat-status").textContent = r?.why ? `${/[.!?]$/.test(r.why) ? r.why : `${r.why}.`} Your text is still here.` : r ? `Not sent (HTTP ${r.status}). Your text is still here.` : "Not sent: no connection. Your text is still here.";
     renderAttachments();
   }
   function grow() { const i = $("chat-input"); i.style.height = "auto"; i.style.height = `${Math.min(160, i.scrollHeight + 2)}px`; }

@@ -520,6 +520,10 @@ export function originLine(stored: unknown): string {
 const localDay = () => new Date().toLocaleDateString("en-CA", { timeZone: "America/Chicago" });
 /** GitHub writes comment times in whole seconds, so the last comment waits until the parts are safely older. */
 export const PATCH_GAP_MS = 2_500;
+/** Phone outbox (311): a send key is kept 30 days; one in flight for a minute is a lost answer. */
+export const PHONE_KEEP_MS = 30 * 86_400_000;
+export const PHONE_PENDING_MS = 60_000;
+export type PhoneAnswer = { outcome: "sent" | "refused" | "card changed"; reason?: string; messageId?: string };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const cell = (s: string) => s.replace(/\|/g, "\\|").replace(/\s*\n\s*/g, " ").trim();
 const list = (v?: string) => (v ?? "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -679,6 +683,8 @@ export class IntakeBrain extends DurableObject<Env> {
       }
       // Later (306): one row per person and card. told = the return was announced.
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS snoozes (member TEXT, item TEXT, until INTEGER, told INTEGER DEFAULT 0, PRIMARY KEY (member, item))`);
+      // Phone outbox (311): one row per person and send key, kept 30 days. state pending = in flight, done = the answer it gave.
+      this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS phone_keys (member TEXT, key TEXT, state TEXT, answer TEXT, at INTEGER, PRIMARY KEY (member, key))`);
       // A fix sent back (304): the last one per pull request. told = its answer was announced.
       this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS fixes (repo TEXT, pr INTEGER, sha TEXT, at INTEGER, who TEXT, member TEXT, n INTEGER, told INTEGER DEFAULT 0, PRIMARY KEY (repo, pr))`);
       // 93: which files the notes named, and which others the answer touched ("?" = could not be read).
@@ -3803,6 +3809,45 @@ export class IntakeBrain extends DurableObject<Env> {
     if (!this.waitingItems().has(tracker)) return { status: 404, ok: false, text: "It isn't waiting any more." };
     this.ctx.storage.sql.exec("INSERT INTO snoozes (member, item, until, told) VALUES (?, ?, ?, 0) ON CONFLICT(member, item) DO UPDATE SET until = excluded.until, told = 0", memberId, tracker, until);
     return { status: 200, ok: true, text: "Put off." };
+  }
+  /**
+   * Phone outbox (311): claim a send key for one person. "new" = go ahead (the key is now held as in flight); "done" = it was
+   * sent before, here is the first answer, do nothing; "busy" = another window has it in flight now; a key in flight for over a
+   * minute is a lost answer and is never sent again on a guess: it comes back refused, and the person decides. Keys live 30 days.
+   * No await inside: two calls at once are taken one after the other.
+   */
+  phoneTake(memberId: string, key: string, now: number = Date.now(), twiceIsOnce = false): { state: "new" } | { state: "busy" } | { state: "done"; answer: PhoneAnswer } {
+    this.ctx.storage.sql.exec("DELETE FROM phone_keys WHERE at < ?", now - PHONE_KEEP_MS);
+    const row = this.ctx.storage.sql.exec("SELECT state, answer, at FROM phone_keys WHERE member = ? AND key = ?", memberId, key).toArray()[0];
+    if (!row) {
+      this.ctx.storage.sql.exec("INSERT INTO phone_keys (member, key, state, answer, at) VALUES (?, ?, 'pending', NULL, ?)", memberId, key, now);
+      return { state: "new" };
+    }
+    if (row.state === "done") return { state: "done", answer: JSON.parse(String(row.answer)) as PhoneAnswer };
+    if (now - Number(row.at) < PHONE_PENDING_MS) return { state: "busy" };
+    if (twiceIsOnce) { // the same vote by the same person counts once in Rowboat however often it arrives: a lost answer is simply sent again
+      this.ctx.storage.sql.exec("UPDATE phone_keys SET at = ? WHERE member = ? AND key = ?", now, memberId, key);
+      return { state: "new" };
+    }
+    const lost: PhoneAnswer = { outcome: "refused", reason: "Could not tell if this was sent. Look in the thread, then write it again if it is not there." };
+    this.phoneDone(memberId, key, lost);
+    return { state: "done", answer: lost };
+  }
+  /** Keep the first answer under the key. The key's 30 days start here. */
+  phoneDone(memberId: string, key: string, answer: PhoneAnswer, now: number = Date.now()): void {
+    this.ctx.storage.sql.exec("UPDATE phone_keys SET state = 'done', answer = ?, at = ? WHERE member = ? AND key = ?", JSON.stringify(answer), now, memberId, key);
+  }
+  /** The send never left (no connection to Rowboat): the key is free again. A send that may have arrived is never released. */
+  phoneRelease(memberId: string, key: string): void {
+    this.ctx.storage.sql.exec("DELETE FROM phone_keys WHERE member = ? AND key = ? AND state = 'pending'", memberId, key);
+  }
+  /** The version of a waiting card a person can vote on: its kind and newest buttons. Null = it is not waiting any more. */
+  async phoneVersion(tracker: string): Promise<string | null> {
+    const row = this.ctx.storage.sql.exec("SELECT id, status FROM items WHERE status IN ('posted','spec')").toArray().find((r) => trackerId(String(r.id)) === tracker);
+    if (!row) return null;
+    const prefix = row.status === "spec" ? "specpoll:" : "poll:";
+    const ids = [...(await this.ctx.storage.list<{ itemId?: string }>({ prefix }))].filter(([, v]) => v?.itemId === String(row.id)).map(([k]) => k.slice(prefix.length)).sort();
+    return `${row.status === "spec" ? "spec" : "card"}:${ids.at(-1) ?? ""}`;
   }
   private async focusUntil(memberId: string): Promise<number> { return (await this.ctx.storage.get<number>(`push:focus:${memberId}`)) ?? 0; }
   /** Focus (31): one person's phone is quiet for a while, then gets what it missed as one alert. */
