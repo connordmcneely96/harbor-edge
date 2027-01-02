@@ -12,6 +12,8 @@ A page an agent leaves so the next one can go on. Stop after two tries at the sa
 - **What it needs from a person:** yes or no, and what to decide.
 - **The time:** when this file was written.
 
+Harbor fills it from its own record in code (`src/handover.ts`, no model): the issue comment starts with `<!-- harbor-handover -->`, and `@LLD Agent hand over #<issue>` shows it.
+
 ## Filled example (made up)
 
 - **Goal:** add a login button to the small web app.

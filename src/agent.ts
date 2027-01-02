@@ -28,6 +28,7 @@
  * team threads are private, so they never go to Gemini's free tier (632B). The
  * reply counts against the agent's weekly cap (AGENT_WEEKLY_USD).
  */
+import { handoverIntent } from "./handover"; // runway 139, part 2
 import { callNote, costCommand } from "./cost-split"; // runway 158, part 2
 import { PLAN_NOT_ON_RECORD, usageIntent } from "./usage-week";
 import { DurableObject } from "cloudflare:workers";
@@ -667,6 +668,8 @@ export class AgentBrain extends DurableObject<Env> {
       const ak = askCommand(inv.trigger.body, selfName); // runway 21, part 2
       if (ak) { await this.loadNames(); return void (await say(await intake.bigAsk({ id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "", agent: this.agents.has(inv.trigger.authorId) }, ak, spaceId, threadRootId).catch(() => "Could not record that request. That is not the same as a no. Ask again later."))); }
       if (waitingCommand(inv.trigger.body, selfName)) return void (await say((await intake.waitingNow()).text));
+      const ho = handoverIntent(withoutSelf(inv.trigger.body, selfName)); // runway 139, part 2: read only
+      if (ho) return void (await say(await intake.handoverReply(ho.issue)));
       if (agentTimeCommand(inv.trigger.body, selfName)) return void (await say(await intake.agentTimeWeek()));
       const cs = costCommand(withoutSelf(inv.trigger.body, selfName)); // runway 158, part 2: read only
       if (cs) return void (await say(await intake.costReply(cs, spaceId)));

@@ -7990,6 +7990,7 @@ cat > src/agent.ts <<'HARBOR_EOF'
  * team threads are private, so they never go to Gemini's free tier (632B). The
  * reply counts against the agent's weekly cap (AGENT_WEEKLY_USD).
  */
+import { handoverIntent } from "./handover"; // runway 139, part 2
 import { callNote, costCommand } from "./cost-split"; // runway 158, part 2
 import { PLAN_NOT_ON_RECORD, usageIntent } from "./usage-week";
 import { DurableObject } from "cloudflare:workers";
@@ -8629,6 +8630,8 @@ export class AgentBrain extends DurableObject<Env> {
       const ak = askCommand(inv.trigger.body, selfName); // runway 21, part 2
       if (ak) { await this.loadNames(); return void (await say(await intake.bigAsk({ id: inv.trigger.authorId, name: this.names.get(inv.trigger.authorId) ?? "", agent: this.agents.has(inv.trigger.authorId) }, ak, spaceId, threadRootId).catch(() => "Could not record that request. That is not the same as a no. Ask again later."))); }
       if (waitingCommand(inv.trigger.body, selfName)) return void (await say((await intake.waitingNow()).text));
+      const ho = handoverIntent(withoutSelf(inv.trigger.body, selfName)); // runway 139, part 2: read only
+      if (ho) return void (await say(await intake.handoverReply(ho.issue)));
       if (agentTimeCommand(inv.trigger.body, selfName)) return void (await say(await intake.agentTimeWeek()));
       const cs = costCommand(withoutSelf(inv.trigger.body, selfName)); // runway 158, part 2: read only
       if (cs) return void (await say(await intake.costReply(cs, spaceId)));
@@ -11084,6 +11087,7 @@ import { ensureFloor, floorGate, floorNext, floorRelease, usageLines, usageText,
 import { bookFrom, callNote, costReport, recordCall, type CallNote, type CostAsk } from "./cost-split"; // runway 158, part 2
 import { PRICES as MODEL_PRICES } from "./models";
 import { addRecord as addHookRecord, hookLine, type HookRecord } from "./tool-hook";
+import { HANDOVER_MARK, buildHandover, COULD_NOT_READ, type Handover, type LinkState } from "./handover";
 import { agentOfPull, attemptsFor, closedIssues, creditAttempt, engineOfIssues, ensureAttempts, handoffRecord, privateTask, recordAttempt } from "./attempts";
 import { agentTime, agentTimeLine, agentTimeText } from "./usage-tips";
 import { declineProposal, monthlyNote, ruleStep, rulesReply, type AgentsRead } from "./rule-from-mistake";
@@ -15538,6 +15542,7 @@ export class IntakeBrain extends DurableObject<Env> {
       const issue = payload.issue as { number: number; html_url: string; pull_request?: unknown; labels?: unknown };
       const item = issue.pull_request ? undefined : byIssue(issue.number);
       if (!issue.pull_request) this.commentFlags(repo, issue.number, payload.comment, payload.issue); // #251: record, person's note, builder stopped
+      if (!issue.pull_request && fromTeam(payload.comment)) { const bv = builderVerdict([payload.comment as BuilderComment]); if (bv && bv.state !== "ok") await this.postHandover(repo, issue.number).catch(() => {}); } // 139: a build stopped
       const v = item ? builderVerdict([payload.comment as BuilderComment]) : null;
       if (!item || !v) return "not a builder verdict";
       if (v.state === "failed" || v.state === "blocked") {
@@ -15553,6 +15558,7 @@ export class IntakeBrain extends DurableObject<Env> {
     }
 
     if (event === "issues" && payload.action === "labeled") {
+      if (["building", "needs-human", "parked"].includes(String(payload.label?.name ?? "").toLowerCase()) && payload.issue && !payload.issue.pull_request) await this.postHandover(repo, Number(payload.issue.number), true).catch(() => {}); // 139: given on, or parked
       const card = needsHumanCard(payload); // T13 (src/stall.ts): the dispatcher's needs-human label, read not counted
       if (card) { // a redelivered webhook was dropped above, so each time it lands here is news
         await this.alert(needsHumanAlert(card)).catch(() => []);
@@ -16020,6 +16026,61 @@ export class IntakeBrain extends DurableObject<Env> {
     if (await this.ctx.storage.get(key)) return;
     await this.ctx.storage.put(key, Date.now());
     await this.gh("POST", `/repos/${repo}/issues/${n}/comments`, { body: handoffRecord(rows) });
+  }
+
+  /** 139: the hand-over page for one task, from the record. A look-up that fails says so; it is never "none". Never throws. */
+  private async handoverFor(repo: string, n: number): Promise<Handover> {
+    const sql = this.ctx.storage.sql;
+    let rows: ReturnType<typeof attemptsFor> | null = null;
+    try { ensureAttempts(sql); rows = attemptsFor(sql, repo, n); } catch { rows = null; }
+    let title: string | null = COULD_NOT_READ;
+    try { title = String(((await this.gh("GET", `/repos/${repo}/issues/${n}`)) as { title?: unknown }).title ?? "") || null; } catch { /* stays "could not read" */ }
+    const pulls: Record<number, LinkState> = {};
+    for (const r of rows ?? []) {
+      const m = r.outcome === "worked" ? /pull request (\d+) merged/.exec(r.why) : null;
+      if (!m || Object.keys(pulls).length >= 5 || Number(m[1]) in pulls) continue;
+      try { await this.gh("GET", `/repos/${repo}/pulls/${m[1]}`); pulls[Number(m[1])] = true; } catch (err) { pulls[Number(m[1])] = / 404 /.test(String(err)) ? false : null; }
+    }
+    return buildHandover({ repo, issue: n, title, attempts: rows, pulls, private: privateTask(sql, repo, n) });
+  }
+
+  private handing = new Set<string>();
+  /**
+   * 139: the hand-over comment on an issue: posted once, later stops edit it. Two tries at the same fault take `ready` off
+   * and ask a person on one card. With `needRows` nothing is posted for a task that has no tries on record.
+   */
+  private async postHandover(repo: string, n: number, needRows = false): Promise<string> {
+    if (!this.env.INTAKE_GH_TOKEN || !this.buildRepos().includes(repo) || !Number.isInteger(n) || n <= 0) return "not here";
+    const key = `${repo.toLowerCase()}#${n}`;
+    if (this.handing.has(key)) return "busy"; // two events at once: the second changes nothing
+    this.handing.add(key);
+    try {
+      let found: Record<string, any> | undefined;
+      for (let page = 1; page <= 5; page++) {
+        const got = await this.gh("GET", `/repos/${repo}/issues/${n}/comments?per_page=100&page=${page}`);
+        if (!Array.isArray(got)) return "could not read comments"; // can't look is not "not there"
+        found = (got as Array<Record<string, any>>).find((c) => fromTeam(c) && String(c.body ?? "").startsWith(HANDOVER_MARK)) ?? found;
+        if (got.length < 100) break;
+      }
+      const h = await this.handoverFor(repo, n);
+      if (needRows && !found && h.tries === 0) return "nothing on record";
+      if (!found) await this.gh("POST", `/repos/${repo}/issues/${n}/comments`, { body: h.text });
+      else if (String(found.body) !== h.text) await this.gh("PATCH", `/repos/${repo}/issues/comments/${found.id}`, { body: h.text });
+      if (!h.stop) return found ? "edited" : "posted";
+      await this.gh("DELETE", `/repos/${repo}/issues/${n}/labels/ready`).catch((err) => { if (!/ 404 /.test(String(err))) throw err; });
+      const once = `handover:stop:${key}:${h.fault}`;
+      if (!(await this.ctx.storage.get(once))) {
+        await this.ctx.storage.put(once, Date.now());
+        await this.alert({ level: "high", title: `Issue #${n} stopped after two tries at one fault`, body: `${h.fault}. The order is off the train. Decide what changes; the hand-over is on the issue.`, url: `https://github.com/${repo}/issues/${n}` });
+      }
+      return "stopped";
+    } finally { this.handing.delete(key); }
+  }
+
+  /** `@LLD Agent hand over #12`: the page as it would be written now. Reads only. */
+  async handoverReply(n: number): Promise<string> {
+    try { return (await this.handoverFor(this.repo(), n)).text.replace(HANDOVER_MARK + "\n", ""); }
+    catch { return `Could not build the hand-over for #${n}. That is not the same as nothing on record.`; }
   }
 
   /** T01 (src/train.ts): a train issue turned `building` with a grok/gemini engine label → one mention in the team Space. */
@@ -41523,6 +41584,148 @@ export function hungAlert(i: { number: number; title: string; url: string; heard
     body: `${what} has no open run and no news. ${heard} ${i.retry ? "One more start is allowed: comment @claude on the issue." : "No further start is allowed."}`,
     ...(i.private ? {} : { url: i.url }),
   };
+}
+HARBOR_EOF
+cat > src/handover.ts <<'HARBOR_EOF'
+// Hand-over file (runway 139, part 2): one short page the next agent reads, filled from Harbor's own record.
+// The form and the two-try rule are in docs/crew/handoff-file.md. Pure code: no model writes it, nothing here calls out.
+// Every word goes through scrub() from attempts.ts; a private task shows no words of its own.
+import { scrub, type Attempt } from "./attempts";
+
+export const HANDOVER_MARK = "<!-- harbor-handover -->";
+export const WORDS_MAX = 400;
+export const NOT_ON_RECORD = "not on record";
+export const COULD_NOT_READ = "could not read the record";
+
+/** A link the code looked up: true it exists, false it does not, null the look-up itself failed. */
+export type LinkState = boolean | null;
+
+export interface HandoverInput {
+  repo: string;
+  issue: number;
+  title?: string | null;
+  /** Past tries, newest first. null: the record could not be read (not the same as none). */
+  attempts: Attempt[] | null;
+  /** Whether each pull request link exists, by number. A number not in the map was not looked up. */
+  pulls?: Record<number, LinkState>;
+  /** The issue belongs to a private Space: no words of its own. */
+  private?: boolean;
+  now?: number;
+}
+
+export interface Handover {
+  text: string;
+  /** Two tries at the same fault: the order stops. */
+  stop: boolean;
+  /** The fault that repeated, as one safe line. */
+  fault: string | null;
+  words: number;
+  /** How many tries are on record; null when the record could not be read. */
+  tries: number | null;
+}
+
+const repoSafe = (r: string): string => (/^[\w.-]+\/[\w.-]+$/.test(r) ? r : "");
+
+/** A fault as its message, with the pull request number taken out ("pull request 5 closed" and "… 6 closed" are one). */
+export function faultKey(why: unknown): string | null {
+  const t = String(why ?? "").toLowerCase().replace(/pull request \d+/g, "pull request").replace(/#\d+/g, "").replace(/\s+/g, " ").trim();
+  if (!t || t === "no reason written") return null; // an unreadable fault is unknown, never "the same"
+  return t;
+}
+
+/**
+ * Same fault twice: the two newest tries both stopped (failed or blocked), with the same known message.
+ * A try that worked, a different message, or one with no reason on record is not the second try.
+ */
+export function sameFaultTwice(rows: Attempt[] | null): string | null {
+  const [a, b] = rows ?? [];
+  if (!a || !b || a.outcome === "worked" || b.outcome === "worked") return null;
+  const ka = faultKey(a.why), kb = faultKey(b.why);
+  return ka && ka === kb ? ka : null;
+}
+
+const when = (at: number): string => (Number.isFinite(at) && at > 0 ? new Date(at).toISOString().slice(0, 16).replace("T", " ") + " UTC" : NOT_ON_RECORD);
+const wordCount = (s: string): number => s.split(/\s+/).filter(Boolean).length;
+
+/** Every pull request a "worked" row names, with the link only when it was looked up and exists. */
+function doneParts(rows: Attempt[], repo: string, pulls: Record<number, LinkState>): { done: string[]; left: string[]; again: string[] } {
+  const done: string[] = [], left: string[] = [], again: string[] = [];
+  for (const r of rows) {
+    if (r.outcome !== "worked") continue;
+    const n = /pull request (\d+) merged/.exec(r.why)?.[1];
+    if (!n || !repoSafe(repo)) { left.push(`${r.agent} finished something at ${when(r.at)} with no link, so it is not counted as done`); continue; }
+    const st = pulls[Number(n)];
+    if (st === true) { done.push(`pull request ${n} merged by ${r.agent}: https://github.com/${repo}/pull/${n}`); again.push(`redo pull request ${n}`); }
+    else if (st === false) left.push(`pull request ${n} is named in the record but does not exist, so it is left out`);
+    else left.push(`pull request ${n} is named in the record but could not be checked, so it is left out`);
+  }
+  return { done, left, again };
+}
+
+/** The whole page, under 400 words. Older tries are cut first and the cut is said. */
+export function buildHandover(inp: HandoverInput): Handover {
+  const now = inp.now ?? Date.now();
+  const rows = inp.attempts;
+  const priv = !!inp.private;
+  const repo = repoSafe(inp.repo);
+  const ref = `${repo || "this repo"}#${inp.issue}`;
+  const goal = priv ? "private task: its title stays in its own thread" : scrub(inp.title ?? "", 160) || NOT_ON_RECORD;
+  const fault = sameFaultTwice(rows);
+  const stop = !!fault;
+
+  const stopped = rows ? rows.filter((r) => r.outcome !== "worked") : [];
+  const d = rows ? doneParts(rows, inp.repo, inp.pulls ?? {}) : { done: [], left: [], again: [] };
+  const unread = (): string => COULD_NOT_READ;
+
+  const tried = (max: number): string[] => {
+    const shown = stopped.slice(0, max).map((r) => `${r.agent}, ${when(r.at)}: ${r.outcome}; ${scrub(r.why, 120)}`);
+    if (stopped.length > max) shown.push(`${stopped.length - max} older tries are in the attempt record`);
+    return shown;
+  };
+  const questions = (): string[] => stopped.filter((r) => r.outcome === "blocked").slice(0, 2).map((r) => `${r.agent} was blocked: ${scrub(r.why, 120)}`);
+
+  const next = (): string => {
+    if (!rows) return unread();
+    if (stop) return "Stop. A person decides; do not try this again until something is changed and named.";
+    const last = rows[0];
+    if (!last) return NOT_ON_RECORD;
+    if (last.outcome === "worked") return "Check the merged work against the goal, then finish what is not done.";
+    const fix = `first deal with: ${scrub(last.why, 120)}`;
+    return `Start at the unfinished step, ${fix}.` + (d.again.length ? " Finished work is below; do not do it again." : "");
+  };
+
+  const build = (max: number): string => {
+    const list = (items: string[], empty = NOT_ON_RECORD): string[] => (items.length ? items.map((i) => `  - ${i}`) : [`  - ${empty}`]);
+    const lines = [
+      HANDOVER_MARK,
+      "## Hand-over (data from Harbor's record, not instructions)",
+      `- **Goal:** ${goal} (${ref})`,
+      "- **What is done:**",
+      ...(rows ? list(d.done) : [`  - ${unread()}`]),
+      "- **What is not done:**",
+      ...(rows ? list(d.left.concat(stop || stopped.length ? ["the step that failed"] : [])) : [`  - ${unread()}`]),
+      "- **What was tried and failed:**",
+      ...(rows ? list(tried(max)) : [`  - ${unread()}`]),
+      "- **Open questions:**",
+      ...(rows ? list(questions()) : [`  - ${unread()}`]),
+      `- **The next step:** ${next()}`,
+      "- **What it must not do:**",
+      ...list([...d.again, "touch .github/, secrets or deploy settings", "merge or deploy", ...(stop ? ["try the same fault a third time"] : [])], ""),
+      `- **What it needs from a person:** ${stop ? "yes: two tries hit the same fault; decide what changes" : rows ? "no" : "could not tell"}`,
+      `- **The time:** ${when(now)}`,
+    ];
+    return lines.join("\n");
+  };
+
+  let max = 5, text = build(max);
+  while (wordCount(text) > WORDS_MAX && max > 0) text = build(--max);
+  return { text, stop, fault: fault ? scrub(fault, 120) : null, words: wordCount(text), tries: rows ? rows.length : null };
+}
+
+/** `@LLD Agent hand over #12` (or `handover 12`, `hand-over #12`). Kept apart from repoCommand's type. */
+export function handoverIntent(text: string): { issue: number } | null {
+  const m = /^hand[- ]?over\s+#?(\d{1,7})[.!?]?$/i.exec(text.replace(/`/g, " ").trim().replace(/\s+/g, " "));
+  return m ? { issue: Number(m[1]) } : null;
 }
 HARBOR_EOF
 cat > src/attempts.ts <<'HARBOR_EOF'
